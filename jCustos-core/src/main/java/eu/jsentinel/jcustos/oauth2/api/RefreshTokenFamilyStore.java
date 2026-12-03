@@ -41,10 +41,12 @@ import java.util.Objects;
  * (the current one included) tells the caller, without side effects, whether a
  * presented hash is {@link PresentedHash#CURRENT current},
  * {@link PresentedHash#PREVIOUSLY_ISSUED previously issued} or
- * {@link PresentedHash#UNKNOWN unknown}. A caller that must not let an unknown hash
- * revoke the family classifies first, refuses an unknown hash without calling
- * anything else, and leaves the current and previously issued hashes to
- * {@link #detectReuse} and {@link #consumeAndRotate} as before — those two keep
+ * {@link PresentedHash#UNKNOWN unknown} — or, once a family has outgrown the history,
+ * {@link PresentedHash#UNDETERMINED undetermined} (00.84.20, SB50). A caller that must
+ * not let an unknown hash revoke the family classifies first, refuses an unknown hash
+ * without calling anything else, and leaves the current, previously issued and
+ * undetermined hashes to {@link #detectReuse} and {@link #consumeAndRotate} as
+ * before — those two keep
  * their semantics, so callers that do not classify (such as
  * {@code RefreshTokenRotator}) behave exactly as in earlier releases.
  *
@@ -63,10 +65,19 @@ public interface RefreshTokenFamilyStore {
 
   /**
    * How many hashes per family a store that overrides {@link #classify} remembers
-   * at least, the current one included: 16. An earlier token older than that is
-   * {@link PresentedHash#UNKNOWN} — refused without revoking anything. Sixteen
-   * rotations cover the retry of a lost refresh response many times over; a store
-   * may keep more.
+   * at least, the current one included: 16. A store may keep more.
+   *
+   * <p>A bounded history has a security consequence (00.84.20, SB50): a caller refuses
+   * an {@link PresentedHash#UNKNOWN} hash without revoking anything, so a thief who
+   * rotates a stolen token past the history would push the victim's copy out of the
+   * reuse detection and keep the family. A store therefore answers
+   * {@link PresentedHash#UNDETERMINED}, never {@code UNKNOWN}, for a hash outside its
+   * history once the family has rotated away more hashes than the history holds; the
+   * caller then falls back to {@link #detectReuse}, which revokes on any hash that is
+   * not current. The authorisation server of the enterprise edition no longer needs
+   * the history for grants it creates since 00.84.20 — the refresh secret carries a MAC
+   * that proves the server issued it — and relies on {@code classify} alone only for
+   * grants created before.
    *
    * @since 00.84.10
    */
@@ -120,11 +131,15 @@ public interface RefreshTokenFamilyStore {
    *   <li>{@link PresentedHash#PREVIOUSLY_ISSUED} for a hash it recorded for the family
    *       ({@link #recordIssued}) or rotated to ({@link #consumeAndRotate}) and has since
    *       rotated away, as long as it is among the last {@link #ISSUED_HASH_HISTORY};</li>
-   *   <li>{@link PresentedHash#UNKNOWN} for anything else: a hash never issued for the
-   *       family, one older than the history, any hash of a family it does not know.
-   *       A revoked family has no current hash; its hashes are {@code UNKNOWN} or, if
-   *       the store keeps the history beyond the revocation, {@code PREVIOUSLY_ISSUED}
-   *       — never {@code CURRENT}.</li>
+   *   <li>{@link PresentedHash#UNDETERMINED} for any other hash of a live family that
+   *       has rotated away more hashes than the store's history holds: the hash may have
+   *       fallen out of the history, so the store cannot call it never issued (00.84.20,
+   *       SB50, see {@link #ISSUED_HASH_HISTORY});</li>
+   *   <li>{@link PresentedHash#UNKNOWN} for anything else: a hash never issued for a
+   *       family whose complete history the store still holds, any hash of a family it
+   *       does not know. A revoked family has no current hash; its hashes are
+   *       {@code UNKNOWN} or, if the store keeps the history beyond the revocation,
+   *       {@code PREVIOUSLY_ISSUED} — never {@code CURRENT}.</li>
    * </ul>
    *
    * <p>The default keeps no history and answers {@link PresentedHash#UNDETERMINED}
@@ -162,11 +177,15 @@ public interface RefreshTokenFamilyStore {
     CURRENT,
     /** A hash the store issued for the family and has rotated away: reuse, revoke the family. */
     PREVIOUSLY_ISSUED,
-    /** A hash the store never issued for the family (as far as its history reaches): refuse, revoke nothing. */
+    /**
+     * A hash the store never issued for the family — it holds the family's complete
+     * history — or a hash of a family it does not know: refuse, revoke nothing.
+     */
     UNKNOWN,
     /**
-     * The store keeps no history (the {@code default} of {@link #classify}); the caller
-     * falls back to {@link #detectReuse}, which revokes on anything that is not current.
+     * The store keeps no history (the {@code default} of {@link #classify}), or the
+     * family has outgrown it (since 00.84.20, SB50); the caller falls back to
+     * {@link #detectReuse}, which revokes on anything that is not current.
      */
     UNDETERMINED
   }

@@ -110,15 +110,23 @@ class InMemoryRefreshTokenFamilyStoreTest {
   }
 
   @Test
-  @DisplayName("R9: the history holds exactly ISSUED_HASH_HISTORY hashes; the oldest falls out and is unknown")
+  @DisplayName("R9/SB50: the history holds exactly ISSUED_HASH_HISTORY hashes; beyond it a hash outside is undetermined, never unknown")
   void historyIsBounded() {
     InMemoryRefreshTokenFamilyStore store = new InMemoryRefreshTokenFamilyStore();
     store.recordIssued("fam", "h0");
     int rotations = RefreshTokenFamilyStore.ISSUED_HASH_HISTORY;
-    for (int i = 1; i <= rotations; i++) {
+    for (int i = 1; i < rotations; i++) {
       assertEquals(RotationResult.ROTATED, store.consumeAndRotate("fam", "h" + (i - 1), "h" + i));
     }
-    assertEquals(PresentedHash.UNKNOWN, store.classify("fam", "h0"), "older than the history");
+    assertEquals(PresentedHash.PREVIOUSLY_ISSUED, store.classify("fam", "h0"), "still in the history");
+    assertEquals(PresentedHash.UNKNOWN, store.classify("fam", "made-up"), "the history is complete");
+
+    assertEquals(RotationResult.ROTATED,
+        store.consumeAndRotate("fam", "h" + (rotations - 1), "h" + rotations));
+    assertEquals(PresentedHash.UNDETERMINED, store.classify("fam", "h0"),
+        "fell out of the history: the store cannot call it never issued (SB50)");
+    assertEquals(PresentedHash.UNDETERMINED, store.classify("fam", "made-up"),
+        "nor a made-up hash, which it can no longer tell apart");
     for (int i = 1; i < rotations; i++) {
       assertEquals(PresentedHash.PREVIOUSLY_ISSUED, store.classify("fam", "h" + i), "h" + i);
     }

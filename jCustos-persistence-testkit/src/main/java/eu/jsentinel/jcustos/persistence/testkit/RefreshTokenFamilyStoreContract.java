@@ -62,6 +62,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * it has caught up, which skips these tests and documents the gap in its own test
  * class.</p>
  *
+ * <p>The tests whose name starts with {@code SB50} cover the limit of that history
+ * (00.84.20): once a family has rotated away more hashes than the store keeps, a hash
+ * outside the history is never {@link PresentedHash#UNKNOWN} — the store answers
+ * {@link PresentedHash#PREVIOUSLY_ISSUED} if it still knows the hash, otherwise
+ * {@link PresentedHash#UNDETERMINED}. Otherwise a thief who rotates a stolen token past
+ * the history would make the victim's copy look made up and keep the family.</p>
+ *
  * <p>A store backed by durable storage also overrides {@link #reopen}: the restart
  * test then proves that the history survives a restart, which is the point of
  * keeping it in the store.</p>
@@ -279,6 +286,69 @@ public interface RefreshTokenFamilyStoreContract {
     for (int i = 0; i < rotations; i++) {
       assertEquals(PresentedHash.PREVIOUSLY_ISSUED, store.classify(FAMILY, hash("t" + i)), "t" + i);
     }
+    assertEquals(PresentedHash.UNKNOWN, store.classify(FAMILY, hash("made-up")),
+        "within the documented minimum the history is complete");
+
+    // SB50: one rotation more and the oldest hash may leave the history - never as UNKNOWN.
+    assertEquals(RotationResult.ROTATED, store.consumeAndRotate(FAMILY,
+        hash("t" + rotations), hash("t" + (rotations + 1))));
+    assertNotEquals(PresentedHash.UNKNOWN, store.classify(FAMILY, hash("t0")));
+  }
+
+  /**
+   * The answers a store may give for a hash that is not current, after the family has
+   * rotated {@code rotations} times: within the documented minimum the history is
+   * complete; beyond it an earlier hash is never {@link PresentedHash#UNKNOWN} (SB50).
+   */
+  private static void assertBeyondTheHistory(RefreshTokenFamilyStore store,
+                                             RefreshTokenFamilyStoreContract contract,
+                                             int rotations) {
+    assertEquals(PresentedHash.CURRENT,
+        store.classify(FAMILY, contract.hash("t" + rotations)), "after " + rotations);
+    int kept = RefreshTokenFamilyStore.ISSUED_HASH_HISTORY - 1;
+    for (int i = 0; i < rotations; i++) {
+      PresentedHash presented = store.classify(FAMILY, contract.hash("t" + i));
+      if (i >= rotations - kept) {
+        assertEquals(PresentedHash.PREVIOUSLY_ISSUED, presented,
+            "t" + i + " after " + rotations + " rotations is within the documented minimum");
+      } else {
+        assertTrue(presented == PresentedHash.PREVIOUSLY_ISSUED
+                || presented == PresentedHash.UNDETERMINED,
+            "t" + i + " after " + rotations + " rotations must not be " + presented);
+      }
+    }
+    PresentedHash madeUp = store.classify(FAMILY, contract.hash("made-up"));
+    assertTrue(madeUp == PresentedHash.UNKNOWN || madeUp == PresentedHash.UNDETERMINED,
+        "a made-up hash after " + rotations + " rotations must not be " + madeUp);
+  }
+
+  @Test
+  @DisplayName("SB50: at the edge of the history (15, 16, 17 rotations) an earlier hash is never UNKNOWN")
+  default void historyEdge() {
+    assumeTrue(implementsIssuedHashHistory());
+    int minimum = RefreshTokenFamilyStore.ISSUED_HASH_HISTORY;
+    for (int rotations : new int[] {minimum - 1, minimum, minimum + 1}) {
+      RefreshTokenFamilyStore store = newStore();
+      issueAndRotate(store, rotations);
+      assertBeyondTheHistory(store, this, rotations);
+    }
+  }
+
+  @Test
+  @DisplayName("SB50: after 40 rotations the first hash is not UNKNOWN, nor after a restart")
+  default void historyBeyondItsReachIsNeverUnknown() {
+    assumeTrue(implementsIssuedHashHistory());
+    RefreshTokenFamilyStore before = newStore();
+    int rotations = 40;
+    issueAndRotate(before, rotations);
+    assertNotEquals(PresentedHash.UNKNOWN, before.classify(FAMILY, hash("t0")));
+    assertBeyondTheHistory(before, this, rotations);
+
+    RefreshTokenFamilyStore after = reopen(before);
+    assertNotEquals(PresentedHash.UNKNOWN, after.classify(FAMILY, hash("t0")));
+    assertBeyondTheHistory(after, this, rotations);
+    assertEquals(RotationResult.REUSE_DETECTED, after.detectReuse(FAMILY, hash("t0")),
+        "the caller's fallback for an undetermined hash revokes the family");
   }
 
   @Test

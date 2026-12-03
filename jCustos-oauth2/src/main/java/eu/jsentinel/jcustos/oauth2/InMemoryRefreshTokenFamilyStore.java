@@ -76,6 +76,14 @@ import java.util.Objects;
  * Being in memory, the history does not outlive the process — which is why it is
  * part of the store: a persistent store keeps it in its storage.
  *
+ * <p>Since 00.84.20 (SB50) a family that has rotated away more hashes than the ring
+ * holds no longer calls a hash outside its history {@code UNKNOWN}: the store cannot
+ * tell a made-up hash from one that fell out of the ring, and a caller that refuses an
+ * {@code UNKNOWN} hash without revoking would let a thief who rotated a stolen token
+ * {@value RefreshTokenFamilyStore#ISSUED_HASH_HISTORY} times keep the family. Such a
+ * hash is {@link RefreshTokenFamilyStore.PresentedHash#UNDETERMINED}, and the caller
+ * falls back to {@link #detectReuse}, which revokes on any hash that is not current.
+ *
  * @since 00.77.00
  */
 public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamilyStore {
@@ -185,7 +193,8 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
 
   /**
    * Classifies a presented hash against the family's history without any side effect
-   * (00.84.10, R9).
+   * (00.84.10, R9). A hash outside the history of a family that has rotated away more
+   * hashes than the history holds is {@link PresentedHash#UNDETERMINED} (00.84.20, SB50).
    *
    * @since 00.84.10
    */
@@ -201,9 +210,11 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
     if (family.current.equals(presentedHash)) {
       return PresentedHash.CURRENT;
     }
-    return family.rotatedAway(fingerprint(presentedHash))
-        ? PresentedHash.PREVIOUSLY_ISSUED
-        : PresentedHash.UNKNOWN;
+    if (family.rotatedAway(fingerprint(presentedHash))) {
+      return PresentedHash.PREVIOUSLY_ISSUED;
+    }
+    // SB50: once the ring has overflowed, a hash outside it may be one the family issued.
+    return family.historyComplete() ? PresentedHash.UNKNOWN : PresentedHash.UNDETERMINED;
   }
 
   /** @return whether {@code familyId} is revoked and still within its retention (test/diagnostic aid). */
@@ -245,6 +256,8 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
     private String current;
     private int size;
     private int next;
+    /** Whether every hash the family rotated away is still in the ring (SB50). */
+    private boolean complete = true;
 
     Family(String current) {
       this.current = current;
@@ -254,10 +267,17 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
       if (current.equals(newHash)) {
         return; // the authorisation server kept the token; nothing was rotated away
       }
+      if (size == earlier.length) {
+        complete = false; // the oldest fingerprint is overwritten below
+      }
       earlier[next] = fingerprint(current);
       next = (next + 1) % earlier.length;
       size = Math.min(size + 1, earlier.length);
       current = newHash;
+    }
+
+    boolean historyComplete() {
+      return complete;
     }
 
     boolean rotatedAway(long fingerprint) {
