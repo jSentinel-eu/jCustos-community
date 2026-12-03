@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.ratelimiting;
 
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
@@ -27,6 +28,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
 
@@ -38,8 +40,9 @@ import static java.util.Objects.requireNonNull;
  * count is below the configured {@code limit} a fresh event is
  * recorded and {@link RateLimitDecision.Allowed} is returned;
  * otherwise the request is refused with
- * {@link RateLimitDecision.Throttled} and a
- * {@link RateLimitExceeded} audit event is published.
+ * {@link RateLimitDecision.Throttled} and audited as
+ * {@link RateLimitExceeded} - without an escalation at most once a second per
+ * key, see below.
  *
  * <h2>Retry-after (since 00.84.00)</h2>
  * <p>{@link RateLimitDecision.Throttled#retryAfter()} is the time until the
@@ -59,28 +62,40 @@ import static java.util.Objects.requireNonNull;
  * throttles cannot all stay below the threshold. The throttle that reaches it
  * blocks the key for the block duration ({@link RateLimitStore#block}) and is answered with
  * {@link RateLimitDecision.Blocked}, as is every request while the block lasts;
- * a blocked request records nothing. Each throttle publishes one
- * {@link RateLimitExceeded}, the one that starts the block included. The store has
+ * a blocked request records nothing. With an escalation each throttle publishes one
+ * {@link RateLimitExceeded} whose {@link RateLimitExceeded#eventsInWindow()} is the
+ * number of events in the window, the one that starts the block included: the
+ * escalation bounds their number by its threshold. The store has
  * to keep blocks: a store whose {@link RateLimitStore#blockedUntil} refuses with
  * {@link UnsupportedOperationException} is refused at construction. Without an
  * escalation the policy never blocks and never reads a block.</p>
  *
- * <h2>Audit of a blocked key (exit review RF11, CWE-779)</h2>
- * <p>The requests of a key that is already blocked are audited at most once a
- * second per key. The first refusal publishes a {@link RateLimitExceeded} at once;
+ * <h2>Audit of refused requests (exit review RF11, CWE-779)</h2>
+ * <p>The refusals the policy has no other bound for are audited at most once a
+ * second per key: with an escalation the requests of a key that is already
+ * blocked, without one every throttled request (since 00.84.20; until then each
+ * throttle published an event of its own, so the audit sink grew with a flood of
+ * requests). The first refusal publishes a {@link RateLimitExceeded} at once;
  * the refusals within the following second are counted, not published; the first
  * refusal one second or more after the last event publishes the next one. For these
  * events {@link RateLimitExceeded#eventsInWindow()} is the number of refusals the
  * event stands for: those of the key since its previous event of this kind, the one
  * that publishes it included - {@code 1} for the first refusal. Summed over these
  * events, those of {@link #UNTRACKED_KEYS_AUDIT_SCOPE} included, plus the refusals
- * still counted, it is the number of blocked requests. The other components keep their
+ * still counted, it is the number of refused requests audited this way - blocked
+ * requests with an escalation, throttled ones without. Until 00.84.20 the event of a
+ * throttle without escalation carried the events in the window instead; for the
+ * throttles of an escalating policy it still does. The other components keep their
  * meaning: the scope of the key, the policy's limit and window. A refusal that is
  * counted after the last event of its key is reported by the next refusal of that
- * key, or by {@link #purgeOldEvents()}, which publishes every count whose second is
- * over - a burst that ends within a second of the last event is not reported before
- * one of the two happens. Such an event carries the correlation id of the request,
- * or of the thread, that publishes it.</p>
+ * key, by the first {@link #tryAcquire tryAcquire} - of any key, allowed or not - a
+ * second or more after the previous such sweep (since 00.84.20), or by
+ * {@link #purgeOldEvents()}; the sweep and the purge publish every count whose second
+ * is over. So the trailing count of a burst is reported by the next request the
+ * policy sees once that second is over. A policy that sees no further request reports
+ * it only when {@link #purgeOldEvents()} runs: schedule it, for instance once a
+ * minute, where an idle policy must not hold back a count. Such an event carries the
+ * correlation id of the request, or of the thread, that publishes it.</p>
  *
  * <p>The counts of at most 10 000 keys are kept. A key that is refused for the first
  * time while all of them are taken evicts the key with the oldest event, if that event
@@ -88,9 +103,10 @@ import static java.util.Objects.requireNonNull;
  * aggregate scope {@link #UNTRACKED_KEYS_AUDIT_SCOPE}. When every tracked key has
  * published within the last second, the new key's refusals are counted under that
  * scope, again at most one event a second. However many keys a flood brings, the
- * blocked requests of one policy cost at most 10 001 events a second and a bounded
+ * refusals of one policy audited this way cost at most 10 001 events a second and a bounded
  * amount of memory; the refusals counted under the aggregate scope keep their count
- * but lose their scope. No refusal goes unaudited.</p>
+ * but lose their scope. No refusal is dropped: each one is counted in exactly one
+ * event - published late, as described above, when no request or purge follows.</p>
  *
  * <p>The audit emit-side optionally derives a {@code subjectId}
  * from the {@link RateLimitKey#scope()} when the scope begins
@@ -99,7 +115,8 @@ import static java.util.Objects.requireNonNull;
  * composite scope themselves. For other scopes the audit event's
  * {@code subjectId} is empty.
  *
- * <p>Thread-safe via the underlying store.
+ * <p>Thread-safe via the underlying store; the audit counts are kept under a lock of
+ * their own ({@link RefusalAuditThrottle}).
  *
  * <p>For brute-force / password-guessing detection, use
  * {@link eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy
@@ -133,16 +150,22 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   public static final String THROTTLE_SCOPE_PREFIX = "#throttled:";
 
   /**
-   * The {@link RateLimitExceeded#scope()} under which an escalating policy counts the
-   * refusals of blocked keys whose counts it cannot keep individually: {@value}. Its
+   * The {@link RateLimitExceeded#scope()} under which the policy counts the refusals whose
+   * counts it cannot keep individually - of blocked keys with an escalation, of throttled
+   * keys without one (since 00.84.20): {@value}. Its
    * {@link RateLimitExceeded#eventsInWindow()} is the number of such refusals since the
    * previous event of this scope; see the class description. It starts with
    * {@link #THROTTLE_SCOPE_PREFIX}, which an escalating policy refuses as the scope of a
-   * request, so no request key shares it.
+   * request, so no request key shares it. A policy without an escalation does not reserve
+   * the prefix; a request key with exactly this scope is then audited under the same scope.
    *
    * @since 00.84.00
    */
   public static final String UNTRACKED_KEYS_AUDIT_SCOPE = THROTTLE_SCOPE_PREFIX + "untracked-keys";
+
+  /** Key of the events of {@link #UNTRACKED_KEYS_AUDIT_SCOPE}. */
+  private static final RateLimitKey UNTRACKED_KEYS =
+      new RateLimitKey(TenantId.DEFAULT, UNTRACKED_KEYS_AUDIT_SCOPE);
 
   /** Key the constructor asks for a block, to learn whether the store keeps blocks. */
   private static final RateLimitKey BLOCK_PROBE =
@@ -155,8 +178,13 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   private final Clock clock;
   /** {@code null} when the policy does not escalate. */
   private final RateLimitEscalation escalation;
-  /** Audit throttle of the refusals of blocked keys; {@code null} when the policy does not escalate. */
-  private final RefusalAuditThrottle blockedRefusals;
+  /**
+   * Audit throttle of the refusals the policy has no other bound for: of blocked keys with an
+   * escalation, of throttled keys without one.
+   */
+  private final RefusalAuditThrottle<RateLimitKey> refusalAudit = new RefusalAuditThrottle<>();
+  /** Instant of the last sweep of {@link #refusalAudit} by a request; {@code null} before the first. */
+  private final AtomicReference<Instant> lastAuditSweep = new AtomicReference<>();
 
   /**
    * @param store        non-null
@@ -249,9 +277,6 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     this.window = window;
     this.clock = requireNonNull(clock, "clock must not be null");
     this.escalation = escalation.map(wanted -> requireStoreCanEscalate(store, wanted)).orElse(null);
-    this.blockedRefusals = this.escalation == null
-        ? null
-        : new RefusalAuditThrottle(new RateLimitKey(TenantId.DEFAULT, UNTRACKED_KEYS_AUDIT_SCOPE));
   }
 
   /** Refuses an escalation the store could not carry out - fail closed, at construction. */
@@ -277,6 +302,12 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   public RateLimitDecision tryAcquire(RateLimitKey key) {
     requireNonNull(key, "key must not be null");
     Instant now = clock.instant();
+    RateLimitDecision decision = decide(key, now);
+    sweepAuditIfDue(now);
+    return decision;
+  }
+
+  private RateLimitDecision decide(RateLimitKey key, Instant now) {
     if (escalation != null) {
       if (key.scope().startsWith(THROTTLE_SCOPE_PREFIX)) {
         throw new IllegalArgumentException("scopes that start with " + THROTTLE_SCOPE_PREFIX
@@ -287,7 +318,7 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
         // blocked: nothing is recorded, neither an event nor a throttle
         int events = store.countSince(key, minusSaturating(now, window));
         // RF11 (CWE-779): at most one audit event per key and second, carrying the count
-        publish(now, blockedRefusals.refused(key, now));
+        publish(now, refusalAudit.refused(key, now));
         return new RateLimitDecision.Blocked(events, limit, window,
             Duration.between(now, blockedUntil.get()), escalation.throttleThreshold());
       }
@@ -303,8 +334,16 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     if (admission.admitted()) {
       return new RateLimitDecision.Allowed(admission.eventsInWindow(), limit, window);
     }
+    if (escalation == null) {
+      // 3b182100 (RF11 follow-up, CWE-779): nothing bounds the throttles of a key without an
+      // escalation, so they are audited like the refusals of a blocked key
+      publish(now, refusalAudit.refused(key, now));
+      return new RateLimitDecision.Throttled(admission.eventsInWindow(), limit, window,
+          retryAfter(admission, now));
+    }
+    // with an escalation the throttles of a key are bounded by its threshold: one event each
     publishExceeded(now, key, admission.eventsInWindow());
-    if (escalation != null && reachesThreshold(key, now)) {
+    if (reachesThreshold(key, now)) {
       Instant until = store.block(key, plusSaturating(now, escalation.blockDuration()));
       // the throttles that caused this block do not count towards the next one
       store.reset(throttleKey(key));
@@ -395,21 +434,20 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * (JS-SEC-118). Purge with the longest window then, or give each policy
    * its own store.
    *
-   * <p>With an escalation it also publishes the counted refusals of blocked keys
-   * whose second is over, one {@link RateLimitExceeded} per key, and forgets the
-   * keys that have nothing counted (exit review RF11). Scheduled outside a request,
-   * those events carry no correlation id.</p>
+   * <p>It also publishes the counted refusals whose second is over - of blocked keys
+   * with an escalation, of throttled keys without one (since 00.84.20) - one
+   * {@link RateLimitExceeded} per key, and forgets the keys that have nothing counted
+   * (exit review RF11). Scheduled outside a request, those events carry no correlation
+   * id.</p>
    *
    * @return number of events removed
    */
   public int purgeOldEvents() {
     Instant now = clock.instant();
     Duration retention = window;
-    if (escalation != null) {
-      publish(now, blockedRefusals.flushDue(now));
-      if (escalation.escalationWindow().compareTo(window) > 0) {
-        retention = escalation.escalationWindow();
-      }
+    publish(now, refusalAudit.flushDue(now));
+    if (escalation != null && escalation.escalationWindow().compareTo(window) > 0) {
+      retention = escalation.escalationWindow();
     }
     return store.purgeOlderThan(minusSaturating(now, retention));
   }
@@ -432,15 +470,35 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     return Optional.ofNullable(escalation);
   }
 
-  /** @return the audit throttle of blocked keys, {@code null} without an escalation - for tests */
-  RefusalAuditThrottle blockedRefusalAudit() {
-    return blockedRefusals;
+  /** @return the audit throttle of the refusals audited at most once a second per key - for tests */
+  RefusalAuditThrottle<RateLimitKey> refusalAudit() {
+    return refusalAudit;
   }
 
-  /** Publishes what the audit throttle of blocked keys released - outside its lock. */
-  private void publish(Instant at, List<RefusalAuditThrottle.Publication> publications) {
-    for (RefusalAuditThrottle.Publication publication : publications) {
-      publishExceeded(at, publication.key(), publication.refusals());
+  /**
+   * 3b182100: publishes the counted refusals whose second is over, of every key, at most once per
+   * {@link RefusalAuditThrottle#INTERVAL} - or at once when {@code now} lies before the previous
+   * sweep. One request sweeps; concurrent ones skip. Without it, the trailing count of a burst
+   * waited for the key's next refusal or a scheduled {@link #purgeOldEvents()}.
+   */
+  private void sweepAuditIfDue(Instant now) {
+    Instant last = lastAuditSweep.get();
+    boolean due = last == null
+        || !now.isBefore(plusSaturating(last, RefusalAuditThrottle.INTERVAL))
+        || now.isBefore(last);
+    if (due && lastAuditSweep.compareAndSet(last, now)) {
+      publish(now, refusalAudit.flushDue(now));
+    }
+  }
+
+  /** Publishes what the audit throttle released - outside its lock. */
+  private void publish(Instant at, List<RefusalAuditThrottle.Publication<RateLimitKey>> publications) {
+    for (RefusalAuditThrottle.Publication<RateLimitKey> publication : publications) {
+      RateLimitKey key = switch (publication) {
+        case RefusalAuditThrottle.Publication.OfKey<RateLimitKey> ofKey -> ofKey.key();
+        case RefusalAuditThrottle.Publication.Aggregate<RateLimitKey> _ -> UNTRACKED_KEYS;
+      };
+      publishExceeded(at, key, publication.refusals());
     }
   }
 

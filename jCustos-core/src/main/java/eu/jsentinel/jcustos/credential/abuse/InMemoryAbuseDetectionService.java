@@ -24,18 +24,25 @@ package eu.jsentinel.jcustos.credential.abuse;
 
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * In-memory reference implementation of
@@ -74,10 +81,47 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link SubjectKeyCanonicalizer#exact()} here, to its credential store and
  * to its login policy alike.</p>
  *
- * <p>Auditing is best-effort: every block / step-up / delay decision
- * publishes a {@link RateLimitExceeded} event with the dimension
- * encoded in the {@code scope} field. Sink failures are swallowed
- * (CWE-778).</p>
+ * <p>Auditing is best-effort: block / step-up / delay decisions are
+ * published as {@link RateLimitExceeded} events with the attempt type and the
+ * dimension of the decision in the {@code scope} field
+ * ({@code ATTEMPTTYPE/DIMENSION}). Sink failures are swallowed (CWE-778).</p>
+ *
+ * <p>Audited at most once a second per counter (since 00.84.20, RF11 follow-up,
+ * CWE-779): until then every evaluation with such a decision published an event,
+ * so under a flood the audit sink - and with it an audit chain or an event store -
+ * grew at the pace of the requests. A counter is the key of the dimension that
+ * decided - the user name, the client address, the tenant, or the one global
+ * counter - per attempt type. The first such decision of a counter publishes at
+ * once; the decisions within the following second are counted, not published; the
+ * first one a second or more after the last event publishes the next one. In these
+ * events {@link RateLimitExceeded#eventsInWindow()} is the number of decisions the
+ * event stands for - those of the counter since its previous event, the one that
+ * publishes it included, so {@code 1} for a single decision. Until 00.84.20 it was the
+ * number of events in the counter's window. {@link RateLimitExceeded#limit()} and
+ * {@link RateLimitExceeded#window()} keep their meaning: the block threshold (the
+ * delay threshold when no block is configured) and the window of the dimension.
+ * {@link RateLimitExceeded#subjectId()} names the counter, because an event stands for
+ * every decision of its counter since the previous one - and those of a client-address,
+ * tenant or global counter come from many users: the user name as counted (canonical)
+ * for {@link AbuseDimension#USERNAME}, the client address for
+ * {@link AbuseDimension#CLIENT_ADDRESS}, and empty for {@link AbuseDimension#TENANT}
+ * and {@link AbuseDimension#GLOBAL}, whose counters belong to no subject. Until
+ * 00.84.20 it was the user name of the attempt, else its client address, else
+ * {@code anonymous} - for a client-address counter the user of one attempt, credited
+ * with a decision that a flood from that address had caused.</p>
+ *
+ * <p>Decisions counted after the last event of a counter are published by the next
+ * decision of that counter, or by the first evaluation - of any attempt - a second or
+ * more after the previous such sweep, which publishes every count whose second is
+ * over. A service that receives no further evaluation publishes nothing more: the
+ * decisions held back at its last event stay counted until the next evaluation. Per
+ * attempt type and dimension the counts of at most {@code maxEntries} counters are kept -
+ * the bound of the counters themselves (JS-SEC-030) - and never more than
+ * {@link RefusalAuditThrottle#MAX_TRACKED_KEYS}; beyond that the
+ * decisions are counted under the scope of the attempt type and dimension with an
+ * empty subject, again at most once a second - see {@link RefusalAuditThrottle}. No
+ * decision is dropped: each one is counted in exactly one event, but the event of a
+ * trailing burst is published only once a later evaluation comes.</p>
  */
 public final class InMemoryAbuseDetectionService implements AbuseDetectionService {
 
@@ -114,6 +158,14 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   private final SubjectKeyCanonicalizer canonicalizer;
   private final ConcurrentHashMap<String, Deque<Instant>> counters =
       new ConcurrentHashMap<>();
+  /**
+   * 3b182100 (RF11 follow-up, CWE-779): audit throttle per attempt type and dimension,
+   * keyed by the counter key of the dimension. Built once, never changed.
+   */
+  private final Map<AbuseAttemptType, Map<AbuseDimension, RefusalAuditThrottle<String>>>
+      decisionAudit;
+  /** Instant of the last sweep of the audit throttles; {@code null} before the first. */
+  private final AtomicReference<Instant> lastAuditSweep = new AtomicReference<>();
 
   public InMemoryAbuseDetectionService(
       AbuseLimitsPolicy policy, JCustosAuditService auditService) {
@@ -147,6 +199,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     }
     this.maxEntries = maxEntries;
     this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
+    this.decisionAudit = newDecisionAudit(maxEntries);
   }
 
   /** Package-visible for tests: number of tracked counter keys (JS-SEC-030 bound). */
@@ -184,6 +237,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (strongestRank > 0) {
       publish(context, strongest);
     }
+    sweepAuditIfDue(context.at());
     return strongest;
   }
 
@@ -382,30 +436,125 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (dim == null) {
       return;
     }
-    AbuseLimitsPolicy.Limit limit = policy.limit(context.attemptType(), dim)
-        .orElse(null);
-    if (limit == null) {
+    Optional<String> counterKey = keyFor(context, dim);
+    if (counterKey.isEmpty() || auditThreshold(context.attemptType(), dim) <= 0) {
+      return; // a decision of a dimension always has its key; no threshold, no event
+    }
+    // 3b182100 (RF11 follow-up, CWE-779): at most one event per counter and second
+    List<RefusalAuditThrottle.Publication<String>> publications =
+        decisionAudit.get(context.attemptType()).get(dim)
+            .refused(counterKey.get(), context.at());
+    publishAll(context.at(), context.attemptType(), dim, publications);
+  }
+
+  /**
+   * Publishes the counted decisions whose second is over, of every counter, at most once per
+   * {@link RefusalAuditThrottle#INTERVAL} - or at once when {@code now} lies before the previous
+   * sweep. One evaluation sweeps; concurrent ones skip.
+   */
+  private void sweepAuditIfDue(Instant now) {
+    Instant last = lastAuditSweep.get();
+    boolean due = last == null
+        || !now.isBefore(plusSaturating(last, RefusalAuditThrottle.INTERVAL))
+        || now.isBefore(last);
+    if (!due || !lastAuditSweep.compareAndSet(last, now)) {
       return;
     }
-    String subjectId = context.username().orElse(
-        context.clientAddress().orElse("anonymous"));
-    int events = currentCount(composite(
-        context.attemptType(), dim,
-        keyFor(context, dim).orElse("?")), limit.window(), context.at());
+    decisionAudit.forEach((attemptType, byDimension) ->
+        byDimension.forEach((dimension, throttle) ->
+            publishAll(now, attemptType, dimension, throttle.flushDue(now))));
+  }
+
+  /**
+   * Publishes what an audit throttle released, each event naming its counter - the same subject
+   * whether a decision of the counter or a sweep publishes it.
+   */
+  private void publishAll(Instant at, AbuseAttemptType attemptType, AbuseDimension dimension,
+                          List<RefusalAuditThrottle.Publication<String>> publications) {
+    for (RefusalAuditThrottle.Publication<String> publication : publications) {
+      String subject = switch (publication) {
+        case RefusalAuditThrottle.Publication.OfKey<String> ofKey ->
+            subjectOfCounter(dimension, ofKey.key());
+        case RefusalAuditThrottle.Publication.Aggregate<String> _ -> "";
+      };
+      publishExceeded(at, attemptType, dimension, subject, publication.refusals());
+    }
+  }
+
+  /**
+   * @return the subject of the events of the counter {@code key}: the counter key for the
+   *     user-name and client-address dimensions, empty for the tenant and global ones
+   */
+  private static String subjectOfCounter(AbuseDimension dimension, String key) {
+    return switch (dimension) {
+      case USERNAME, CLIENT_ADDRESS -> key;
+      case TENANT, GLOBAL -> "";
+    };
+  }
+
+  private void publishExceeded(Instant at, AbuseAttemptType attemptType,
+                               AbuseDimension dimension, String subjectId, int decisions) {
+    AbuseLimitsPolicy.Limit limit = policy.limit(attemptType, dimension).orElse(null);
+    int threshold = auditThreshold(attemptType, dimension);
+    if (limit == null || threshold <= 0) {
+      return;
+    }
     try {
-      int threshold = limit.blockAt() > 0 ? limit.blockAt() : limit.delayAt();
-      if (threshold <= 0) {
-        return;
-      }
       auditService.publish(new RateLimitExceeded(
-          context.at(),
-          context.attemptType().name() + "/" + dim.name(),
+          at,
+          attemptType.name() + "/" + dimension.name(),
           subjectId,
           threshold,
           limit.window(),
-          events));
+          decisions));
     } catch (RuntimeException ignored) {
       // Audit failure must not block the decision (CWE-778).
+    }
+  }
+
+  /**
+   * @return the {@link RateLimitExceeded#limit()} of the events of a dimension: its block
+   *     threshold, else its delay threshold; {@code 0} when it has neither or no limit at all
+   */
+  private int auditThreshold(AbuseAttemptType attemptType, AbuseDimension dimension) {
+    return policy.limit(attemptType, dimension)
+        .map(limit -> limit.blockAt() > 0 ? limit.blockAt() : Math.max(0, limit.delayAt()))
+        .orElse(0);
+  }
+
+  /** Package-visible for tests: the audit throttle of one attempt type and dimension. */
+  RefusalAuditThrottle<String> decisionAudit(AbuseAttemptType attemptType,
+                                             AbuseDimension dimension) {
+    return decisionAudit.get(attemptType).get(dimension);
+  }
+
+  /**
+   * One audit throttle per attempt type and dimension, each keeping the counts of at most
+   * {@code min(maxEntries, MAX_TRACKED_KEYS)} counters: no more than the counters themselves may
+   * be tracked (JS-SEC-030, CWE-770).
+   */
+  private static Map<AbuseAttemptType, Map<AbuseDimension, RefusalAuditThrottle<String>>>
+      newDecisionAudit(int maxEntries) {
+    int maxTrackedKeys = Math.min(maxEntries, RefusalAuditThrottle.MAX_TRACKED_KEYS);
+    Map<AbuseAttemptType, Map<AbuseDimension, RefusalAuditThrottle<String>>> byType =
+        new EnumMap<>(AbuseAttemptType.class);
+    for (AbuseAttemptType attemptType : AbuseAttemptType.values()) {
+      Map<AbuseDimension, RefusalAuditThrottle<String>> byDimension =
+          new EnumMap<>(AbuseDimension.class);
+      for (AbuseDimension dimension : AbuseDimension.values()) {
+        byDimension.put(dimension,
+            new RefusalAuditThrottle<>(RefusalAuditThrottle.INTERVAL, maxTrackedKeys));
+      }
+      byType.put(attemptType, Collections.unmodifiableMap(byDimension));
+    }
+    return Collections.unmodifiableMap(byType);
+  }
+
+  private static Instant plusSaturating(Instant instant, Duration duration) {
+    try {
+      return instant.plus(duration);
+    } catch (DateTimeException | ArithmeticException beyondTheTimeline) {
+      return Instant.MAX;
     }
   }
 

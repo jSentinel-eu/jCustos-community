@@ -14,9 +14,9 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.ratelimiting;
+package eu.jsentinel.jcustos.audit;
 
-import eu.jsentinel.jcustos.audit.RateLimitExceeded;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.time.DateTimeException;
 import java.time.Duration;
@@ -31,11 +31,17 @@ import java.util.concurrent.locks.ReentrantLock;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Decides which refusals of a blocked key {@link InMemoryRateLimitPolicy} publishes as
- * {@link RateLimitExceeded}: at most one event per key and {@link #INTERVAL}, carrying the number
- * of refusals it stands for (exit review RF11, CWE-779). Until then every refusal of a blocked key
- * was published, so under the very flood the block exists for the audit sink - and with it an
- * audit chain or an event store - grew at the attacker's pace.
+ * Decides which refusals a producer publishes as {@link RateLimitExceeded}: at most one event per
+ * key and {@link #INTERVAL}, carrying the number of refusals it stands for (exit review RF11,
+ * CWE-779). A producer that published one event per refusal let the audit sink - and with it an
+ * audit chain or an event store - grow at an attacker's pace under the very flood the refusal
+ * exists for.
+ *
+ * <p>Introduced in 00.84.00 as a package-private helper of {@code InMemoryRateLimitPolicy} for
+ * the refusals of blocked keys; public and generic in its key since 00.84.20, so that the
+ * throttles of a policy without escalation and the reactions of
+ * {@code InMemoryAbuseDetectionService} are bounded the same way. The key type {@code K} needs a
+ * consistent {@link Object#equals(Object) equals} and {@link Object#hashCode() hashCode}.</p>
  *
  * <p>Per key: the first refusal is published at once with a count of one. Refusals within the
  * following {@link #INTERVAL} are counted, not published. The first refusal at or after the end of
@@ -44,43 +50,90 @@ import static java.util.Objects.requireNonNull;
  * as well - fail towards more audit. Refusals counted after the last event of a key are published
  * by its next refusal, or by {@link #flushDue(Instant)}.</p>
  *
- * <p>Bounded: at most {@link #MAX_TRACKED_KEYS} keys, ordered by their last event. A key that
- * refuses for the first time while every slot is taken makes room by evicting the key whose last
- * event is the oldest - if that event is at least one interval old. The evicted key's counted
- * refusals are not dropped: they move to the aggregate key, under the scope
- * {@link InMemoryRateLimitPolicy#UNTRACKED_KEYS_AUDIT_SCOPE}. When every tracked key has published
- * within the last interval, the new key is not tracked and its refusal is counted under the
- * aggregate key. The aggregate key is throttled like any other key. A key leaves only once its
- * last event is an interval old, so within any interval there is at most one event per place in
- * the bound plus one aggregate event - {@link #MAX_TRACKED_KEYS} + 1, however many keys a flood
- * brings. The aggregate loses only the scope of the refusals it folds in. No refusal is lost.</p>
+ * <p>Bounded: at most {@code maxTrackedKeys} keys ({@link #MAX_TRACKED_KEYS} by default), ordered
+ * by their last event. A key that refuses for the first time while every slot is taken makes room
+ * by evicting the key whose last event is the oldest - if that event is at least one interval old.
+ * The evicted key's counted refusals are not dropped: they move to the aggregate, published as
+ * {@link Publication.Aggregate}. When every tracked key has published within the last interval,
+ * the new key is not tracked and its refusal is counted in the aggregate. The aggregate is
+ * throttled like any other key. A key leaves only once its last event is an interval old, so
+ * within any interval there is at most one event per place in the bound plus one aggregate event
+ * - {@code maxTrackedKeys + 1}, however many keys a flood brings. The aggregate loses only the key
+ * of the refusals it folds in. No refusal is lost.</p>
  *
  * <p>Thread-safe: every decision runs under one lock, so concurrent refusals of one key produce
  * exactly one event per interval and every refusal is counted once. The caller publishes the
- * returned {@link Publication}s after the lock is released.</p>
+ * returned {@link Publication}s after the lock is released, with the scope, limit and window of
+ * its own events and {@link Publication#refusals()} as {@link RateLimitExceeded#eventsInWindow()}.
+ * </p>
+ *
+ * @param <K> the key the refusals are counted under
+ * @since 00.84.20
  */
-final class RefusalAuditThrottle {
+@ExperimentalJCustosApi
+public final class RefusalAuditThrottle<K> {
 
   /**
-   * At most one {@link RateLimitExceeded} per key within this interval: one second. Fixed - not
-   * configurable - so that the audit volume of a block does not depend on configuration.
+   * At most one {@link RateLimitExceeded} per key within this interval by default: one second.
+   * The producers of jCustos use it as a fixed value - not configurable - so that the audit volume
+   * of a flood does not depend on configuration.
    */
-  static final Duration INTERVAL = Duration.ofSeconds(1);
+  public static final Duration INTERVAL = Duration.ofSeconds(1);
 
   /**
-   * Keys whose counts are kept individually: 10 000. Beyond that, refusals are counted under
-   * the aggregate key; see the class description.
+   * Keys whose counts are kept individually by default: 10 000. Beyond that, refusals are counted
+   * in the aggregate; see the class description.
    */
-  static final int MAX_TRACKED_KEYS = 10_000;
+  public static final int MAX_TRACKED_KEYS = 10_000;
 
   /**
    * One event to publish.
    *
-   * @param key      the key the refusals belong to - the aggregate key for refusals that could
-   *                 not be tracked individually
-   * @param refusals the refusals the event stands for; at least one
+   * @param <K> the key type of the throttle
+   * @since 00.84.20
    */
-  record Publication(RateLimitKey key, int refusals) {
+  @ExperimentalJCustosApi
+  public sealed interface Publication<K> permits Publication.OfKey, Publication.Aggregate {
+
+    /** @return the refusals the event stands for; at least one */
+    int refusals();
+
+    /**
+     * Refusals counted under their own key.
+     *
+     * @param key      the key the refusals belong to; non-null
+     * @param refusals the refusals the event stands for; at least one
+     * @param <K>      the key type of the throttle
+     */
+    record OfKey<K>(K key, int refusals) implements Publication<K> {
+
+      /** Validates the components. */
+      public OfKey {
+        requireNonNull(key, "key must not be null");
+        requirePositive(refusals);
+      }
+    }
+
+    /**
+     * Refusals that could not be counted under their own key: of keys beyond the bound, and the
+     * counted refusals of evicted keys.
+     *
+     * @param refusals the refusals the event stands for; at least one
+     * @param <K>      the key type of the throttle
+     */
+    record Aggregate<K>(int refusals) implements Publication<K> {
+
+      /** Validates the component. */
+      public Aggregate {
+        requirePositive(refusals);
+      }
+    }
+
+    private static void requirePositive(int refusals) {
+      if (refusals < 1) {
+        throw new IllegalArgumentException("refusals must be >= 1, was " + refusals);
+      }
+    }
   }
 
   /** Counting state of one key; guarded by the lock of the throttle. */
@@ -131,23 +184,25 @@ final class RefusalAuditThrottle {
 
   private final Duration interval;
   private final int maxTrackedKeys;
-  private final RateLimitKey aggregateKey;
   private final ReentrantLock lock = new ReentrantLock();
   /** The tracked keys, the one with the oldest last event first. */
-  private final LinkedHashMap<RateLimitKey, Slot> slots = new LinkedHashMap<>();
+  private final LinkedHashMap<K, Slot> slots = new LinkedHashMap<>();
   /** Refusals that are not counted under their own key. */
   private final Slot aggregate = new Slot();
 
-  /**
-   * @param aggregateKey   the key under which refusals are counted that cannot be tracked
-   *                       individually
-   */
-  RefusalAuditThrottle(RateLimitKey aggregateKey) {
-    this(INTERVAL, MAX_TRACKED_KEYS, aggregateKey);
+  /** A throttle with the defaults: {@link #INTERVAL} and {@link #MAX_TRACKED_KEYS}. */
+  public RefusalAuditThrottle() {
+    this(INTERVAL, MAX_TRACKED_KEYS);
   }
 
-  /** For tests: a smaller bound or a different interval. */
-  RefusalAuditThrottle(Duration interval, int maxTrackedKeys, RateLimitKey aggregateKey) {
+  /**
+   * A throttle with another interval or bound - for tests, or for a producer whose keys need a
+   * smaller bound.
+   *
+   * @param interval       at most one event per key within this interval; strictly positive
+   * @param maxTrackedKeys keys whose counts are kept individually; at least one
+   */
+  public RefusalAuditThrottle(Duration interval, int maxTrackedKeys) {
     requireNonNull(interval, "interval must not be null");
     if (interval.isZero() || interval.isNegative()) {
       throw new IllegalArgumentException("interval must be strictly positive");
@@ -157,29 +212,28 @@ final class RefusalAuditThrottle {
     }
     this.interval = interval;
     this.maxTrackedKeys = maxTrackedKeys;
-    this.aggregateKey = requireNonNull(aggregateKey, "aggregateKey must not be null");
   }
 
   /**
    * Counts one refusal of {@code key}.
    *
    * @param key the refused key; non-null
-   * @param now the instant of the refusal, from the policy's clock; non-null
-   * @return the events to publish now - none, one for {@code key}, one for the aggregate key, or
-   *         one for each when the refusal also evicted a key with counted refusals; never
+   * @param now the instant of the refusal, from the producer's clock; non-null
+   * @return the events to publish now - none, one for {@code key}, one for the aggregate, or one
+   *         for each when the refusal also evicted a key with counted refusals; never
    *         {@code null}
    */
-  List<Publication> refused(RateLimitKey key, Instant now) {
+  public List<Publication<K>> refused(K key, Instant now) {
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
-    List<Publication> publications = new ArrayList<>(1);
+    List<Publication<K>> publications = new ArrayList<>(1);
     lock.lock();
     try {
       Slot slot = slots.get(key);
       if (slot == null) {
         if (slots.size() >= maxTrackedKeys && !evictOldest(now, publications)) {
           // every tracked key published within the last interval: count it in the aggregate
-          addIfAny(publications, aggregateKey, aggregate.count(now, interval, 1));
+          addAggregateIfAny(publications, aggregate.count(now, interval, 1));
           return publications;
         }
         slot = new Slot();
@@ -188,7 +242,7 @@ final class RefusalAuditThrottle {
       int refusals = slot.count(now, interval, 1);
       if (refusals > 0) {
         slots.putLast(key, slot); // ordered by the last event
-        publications.add(new Publication(key, refusals));
+        publications.add(new Publication.OfKey<>(key, refusals));
       }
       return publications;
     } finally {
@@ -197,21 +251,21 @@ final class RefusalAuditThrottle {
   }
 
   /**
-   * Publishes what is counted and due - for every tracked key and the aggregate key - and forgets
-   * the keys that have nothing counted and whose interval is over.
+   * Publishes what is counted and due - for every tracked key and the aggregate - and forgets the
+   * keys that have nothing counted and whose interval is over.
    *
-   * @param now the current instant, from the policy's clock; non-null
+   * @param now the current instant, from the producer's clock; non-null
    * @return the events to publish now; never {@code null}
    */
-  List<Publication> flushDue(Instant now) {
+  public List<Publication<K>> flushDue(Instant now) {
     requireNonNull(now, "now must not be null");
-    List<Publication> publications = new ArrayList<>();
+    List<Publication<K>> publications = new ArrayList<>();
     lock.lock();
     try {
-      List<Map.Entry<RateLimitKey, Slot>> published = new ArrayList<>();
-      Iterator<Map.Entry<RateLimitKey, Slot>> entries = slots.entrySet().iterator();
+      List<Map.Entry<K, Slot>> published = new ArrayList<>();
+      Iterator<Map.Entry<K, Slot>> entries = slots.entrySet().iterator();
       while (entries.hasNext()) {
-        Map.Entry<RateLimitKey, Slot> entry = entries.next();
+        Map.Entry<K, Slot> entry = entries.next();
         Slot slot = entry.getValue();
         if (slot.isIdle(now)) {
           entries.remove();
@@ -221,21 +275,21 @@ final class RefusalAuditThrottle {
         if (refusals > 0) {
           entries.remove();
           published.add(entry);
-          publications.add(new Publication(entry.getKey(), refusals));
+          publications.add(new Publication.OfKey<>(entry.getKey(), refusals));
         }
       }
-      for (Map.Entry<RateLimitKey, Slot> entry : published) {
+      for (Map.Entry<K, Slot> entry : published) {
         slots.putLast(entry.getKey(), entry.getValue()); // ordered by the last event
       }
-      addIfAny(publications, aggregateKey, aggregate.flushIfDue(now, interval));
+      addAggregateIfAny(publications, aggregate.flushIfDue(now, interval));
       return publications;
     } finally {
       lock.unlock();
     }
   }
 
-  /** @return the number of keys tracked individually - for tests */
-  int trackedKeyCount() {
+  /** @return the number of keys tracked individually */
+  public int trackedKeyCount() {
     lock.lock();
     try {
       return slots.size();
@@ -244,8 +298,8 @@ final class RefusalAuditThrottle {
     }
   }
 
-  /** @return refusals counted and not yet published, the aggregate included - for tests */
-  long pendingRefusals() {
+  /** @return refusals counted and not yet published, the aggregate included */
+  public long pendingRefusals() {
     lock.lock();
     try {
       long pending = aggregate.pending;
@@ -260,26 +314,26 @@ final class RefusalAuditThrottle {
 
   /**
    * Evicts the key with the oldest last event if its interval is over; its counted refusals move
-   * to the aggregate key.
+   * to the aggregate.
    *
    * @return {@code false} when the oldest key is still within its interval - so is every other
    */
-  private boolean evictOldest(Instant now, List<Publication> publications) {
-    Map.Entry<RateLimitKey, Slot> oldest = slots.firstEntry();
+  private boolean evictOldest(Instant now, List<Publication<K>> publications) {
+    Map.Entry<K, Slot> oldest = slots.firstEntry();
     if (oldest == null || !oldest.getValue().isDue(now)) {
       return false;
     }
     slots.pollFirstEntry();
     long carried = oldest.getValue().pending;
     if (carried > 0) {
-      addIfAny(publications, aggregateKey, aggregate.count(now, interval, carried));
+      addAggregateIfAny(publications, aggregate.count(now, interval, carried));
     }
     return true;
   }
 
-  private static void addIfAny(List<Publication> publications, RateLimitKey key, int refusals) {
+  private static <K> void addAggregateIfAny(List<Publication<K>> publications, int refusals) {
     if (refusals > 0) {
-      publications.add(new Publication(key, refusals));
+      publications.add(new Publication.Aggregate<>(refusals));
     }
   }
 

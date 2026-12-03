@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -40,7 +41,6 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -184,7 +184,10 @@ class InMemoryRateLimitPolicyBlockedAuditTest {
     refuse(policy, BOB, 1);
     assertEquals(List.of(1, 20), audit.of("subject:bob").stream()
         .map(RateLimitExceeded::eventsInWindow).toList());
-    assertEquals(1, audit.of("subject:alice").size(), "Alice's count waits for Alice");
+    // 3b182100: since 00.84.20 a request a second later sweeps every count whose second is over
+    assertEquals(List.of(1, 49), audit.of("subject:alice").stream()
+        .map(RateLimitExceeded::eventsInWindow).toList(),
+        "Alice's count is swept by Bob's request, not kept until Alice returns");
   }
 
   @Test
@@ -206,11 +209,11 @@ class InMemoryRateLimitPolicyBlockedAuditTest {
     assertEquals(2, audit.events.size());
     assertEquals(24, audit.events.get(1).eventsInWindow(), "the trailing burst, published by the purge");
     assertEquals(25, audit.sum("subject:alice"));
-    assertEquals(0, policy.blockedRefusalAudit().pendingRefusals());
+    assertEquals(0, policy.refusalAudit().pendingRefusals());
 
     clock.set(T0.plusSeconds(5));
     policy.purgeOldEvents();
-    assertEquals(0, policy.blockedRefusalAudit().trackedKeyCount(),
+    assertEquals(0, policy.refusalAudit().trackedKeyCount(),
         "a key with nothing counted is forgotten");
     assertEquals(2, audit.events.size());
   }
@@ -235,7 +238,7 @@ class InMemoryRateLimitPolicyBlockedAuditTest {
     for (RateLimitKey key : keys) {
       refuse(policy, key, 2);
     }
-    assertEquals(bound, policy.blockedRefusalAudit().trackedKeyCount(), "the bound holds");
+    assertEquals(bound, policy.refusalAudit().trackedKeyCount(), "the bound holds");
     List<RateLimitExceeded> aggregated = audit.of(InMemoryRateLimitPolicy.UNTRACKED_KEYS_AUDIT_SCOPE);
     assertEquals(1, aggregated.size(), "one aggregate event, at once");
     RateLimitExceeded aggregate = aggregated.getFirst();
@@ -247,7 +250,7 @@ class InMemoryRateLimitPolicyBlockedAuditTest {
 
     long refused = 2L * keys.size();
     long published = audit.events.stream().mapToLong(RateLimitExceeded::eventsInWindow).sum();
-    assertEquals(refused, published + policy.blockedRefusalAudit().pendingRefusals(),
+    assertEquals(refused, published + policy.refusalAudit().pendingRefusals(),
         "no refusal lost");
     clock.set(T0.plusMillis(1).plus(SECOND));
     policy.purgeOldEvents();
@@ -288,7 +291,7 @@ class InMemoryRateLimitPolicyBlockedAuditTest {
     }
     int total = threads * perThread;
     assertEquals(1, audit.events.size(), "exactly one event within the second");
-    assertEquals(total - 1, policy.blockedRefusalAudit().pendingRefusals());
+    assertEquals(total - 1, policy.refusalAudit().pendingRefusals());
 
     clock.set(T0.plus(SECOND));
     refuse(policy, ALICE, 1);
@@ -298,18 +301,20 @@ class InMemoryRateLimitPolicyBlockedAuditTest {
   }
 
   @Test
-  @DisplayName("throttles are audited one by one, as before: the fix covers blocked keys only")
-  void throttlesAreStillAuditedEachTime() {
+  @DisplayName("with an escalation, throttles are audited one by one, as before: their threshold bounds them")
+  void throttlesOfAnEscalatingPolicyAreStillAuditedEachTime() {
     Audit audit = new Audit();
-    InMemoryRateLimitPolicy plain = new InMemoryRateLimitPolicy(new InMemoryRateLimitStore(), audit,
-        1, WINDOW, Clock.fixed(T0, ZoneOffset.UTC));
-    assertInstanceOf(RateLimitDecision.Allowed.class, plain.tryAcquire(ALICE));
+    InMemoryRateLimitPolicy escalating = new InMemoryRateLimitPolicy(new InMemoryRateLimitStore(),
+        audit, 1, WINDOW, Clock.fixed(T0, ZoneOffset.UTC),
+        new RateLimitEscalation(6, Duration.ofMinutes(5), Duration.ofHours(1)));
+    assertInstanceOf(RateLimitDecision.Allowed.class, escalating.tryAcquire(ALICE));
     for (int i = 0; i < 5; i++) {
-      assertInstanceOf(RateLimitDecision.Throttled.class, plain.tryAcquire(ALICE));
+      assertInstanceOf(RateLimitDecision.Throttled.class, escalating.tryAcquire(ALICE));
     }
     assertEquals(5, audit.events.size());
     audit.events.forEach(event -> assertEquals(1, event.eventsInWindow(),
         "the events in the window, as before"));
-    assertNull(plain.blockedRefusalAudit(), "no throttle state without an escalation");
+    assertEquals(0, escalating.refusalAudit().trackedKeyCount(),
+        "the throttles of an escalating policy do not pass the audit throttle");
   }
 }

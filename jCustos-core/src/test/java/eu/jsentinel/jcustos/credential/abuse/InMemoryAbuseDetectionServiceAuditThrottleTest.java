@@ -1,0 +1,309 @@
+/*-
+ * #%L
+ * Security Core
+ * %%
+ * Copyright (C) 2018 - 2026 Sven Ruppert
+ * %%
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ * #L%
+ */
+package eu.jsentinel.jcustos.credential.abuse;
+
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.RateLimitExceeded;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 3b182100 (follow-up of exit review RF11, CWE-779): the service audits the delay / step-up /
+ * block decisions of a counter at most once a second, and the next event carries the decisions
+ * that were held back. Until 00.84.20 every evaluation with such a decision published an event of
+ * its own. Real service, real policy, real threads; the instants come with the attempts.
+ */
+@DisplayName("3b182100 - InMemoryAbuseDetectionService audits a counter's decisions once a second, with the count")
+class InMemoryAbuseDetectionServiceAuditThrottleTest {
+
+  private static final Instant T0 = Instant.parse("2026-12-04T10:00:00Z");
+  private static final Duration SECOND = RefusalAuditThrottle.INTERVAL;
+  private static final Duration WINDOW = Duration.ofMinutes(15);
+  private static final String SCOPE = "LOGIN/USERNAME";
+  /** One failed login per user name blocks it. */
+  private static final AbuseLimitsPolicy BLOCK_AFTER_ONE_FAILURE = AbuseLimitsPolicy.builder()
+      .with(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(
+          WINDOW, 0, 0, 1, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+      .build();
+
+  /** Thread-safe audit recorder. */
+  private static final class Audit implements JCustosAuditService {
+    final List<RateLimitExceeded> events = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void publish(AuditEvent event) {
+      events.add(assertInstanceOf(RateLimitExceeded.class, event));
+    }
+
+    @Override
+    public List<AuditEvent> query(AuditQuery query) {
+      return List.copyOf(events);
+    }
+
+    List<RateLimitExceeded> of(String subjectId) {
+      return events.stream().filter(event -> event.subjectId().equals(subjectId)).toList();
+    }
+
+    long sum() {
+      return events.stream().mapToLong(RateLimitExceeded::eventsInWindow).sum();
+    }
+  }
+
+  private static AbuseAttemptContext login(String username, Instant at) {
+    return new AbuseAttemptContext(AbuseAttemptType.LOGIN, Optional.of(username),
+        Optional.empty(), TenantId.DEFAULT, at);
+  }
+
+  /** A service in which {@code usernames} each failed once at {@link #T0}, and so are blocked. */
+  private static InMemoryAbuseDetectionService blocked(Audit audit, List<String> usernames) {
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(BLOCK_AFTER_ONE_FAILURE, audit);
+    for (String username : usernames) {
+      service.recordOutcome(login(username, T0), AttemptOutcome.FAILURE);
+    }
+    return service;
+  }
+
+  private static void evaluateBlocked(InMemoryAbuseDetectionService service, String username,
+                                      Instant at, int times) {
+    for (int i = 0; i < times; i++) {
+      assertInstanceOf(AbuseDecision.Block.class, service.evaluate(login(username, at)));
+    }
+  }
+
+  @Test
+  @DisplayName("1 000 blocked attempts within one second: one event; the first one a second later carries 1 000")
+  void floodOfOneCounterIsAuditedOnceASecond() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service = blocked(audit, List.of("alice"));
+
+    Instant first = T0.plusMillis(1);
+    evaluateBlocked(service, "alice", first, 600);
+    evaluateBlocked(service, "alice", first.plus(SECOND).minusNanos(1), 400);
+    assertEquals(1, audit.events.size(), "one event for 1 000 decisions within one second");
+    RateLimitExceeded event = audit.events.getFirst();
+    assertEquals(SCOPE, event.scope());
+    assertEquals("alice", event.subjectId());
+    assertEquals(1, event.limit(), "the block threshold, as before");
+    assertEquals(WINDOW, event.window());
+    assertEquals(1, event.eventsInWindow(), "the first decision stands for itself");
+    assertEquals(first, event.timestamp());
+
+    Instant next = first.plus(SECOND);
+    evaluateBlocked(service, "alice", next, 1);
+    assertEquals(2, audit.events.size());
+    assertEquals(1_000, audit.events.get(1).eventsInWindow(), "999 held back + the publishing one");
+    assertEquals(next, audit.events.get(1).timestamp());
+    assertEquals(1_001, audit.sum(), "summed: every blocked attempt, once");
+  }
+
+  @Test
+  @DisplayName("two counters are audited independently")
+  void countersAreIndependent() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service = blocked(audit, List.of("alice", "bob"));
+
+    Instant at = T0.plusMillis(10);
+    evaluateBlocked(service, "alice", at, 50);
+    evaluateBlocked(service, "bob", at, 20);
+    assertEquals(1, audit.of("alice").size());
+    assertEquals(1, audit.of("bob").size(), "Alice's flood does not silence Bob");
+
+    evaluateBlocked(service, "bob", at.plus(SECOND), 1);
+    assertEquals(List.of(1, 20), audit.of("bob").stream()
+        .map(RateLimitExceeded::eventsInWindow).toList());
+  }
+
+  @Test
+  @DisplayName("an evaluation a second later publishes the held-back decisions of every counter")
+  void laterEvaluationSweepsHeldBackDecisions() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service = blocked(audit, List.of("Alice"));
+    evaluateBlocked(service, "Alice", T0.plusMillis(1), 25);
+    assertEquals(1, audit.events.size());
+    assertEquals("alice", audit.events.getFirst().subjectId(), "the counter: the canonical name");
+
+    // another user, allowed: within the second nothing is swept
+    assertSame(AbuseDecision.Allow.INSTANCE, service.evaluate(login("carol", T0.plusMillis(500))));
+    assertEquals(1, audit.events.size(), "not before the second is over");
+
+    assertSame(AbuseDecision.Allow.INSTANCE,
+        service.evaluate(login("carol", T0.plusMillis(1).plus(SECOND))));
+    assertEquals(2, audit.events.size());
+    RateLimitExceeded swept = audit.events.get(1);
+    assertEquals(SCOPE, swept.scope());
+    assertEquals("alice", swept.subjectId(), "a swept event names the same counter");
+    assertEquals(24, swept.eventsInWindow(), "the trailing burst, published by the sweep");
+    assertEquals(25, audit.sum());
+    RefusalAuditThrottle<String> throttle =
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME);
+    assertEquals(0, throttle.pendingRefusals());
+
+    service.evaluate(login("carol", T0.plusSeconds(5)));
+    assertEquals(0, throttle.trackedKeyCount(), "a counter with nothing counted is forgotten");
+    assertEquals(2, audit.events.size());
+  }
+
+  @Test
+  @DisplayName("an address sprays 505 user names, then Bob logs in from it: the events name the address, not Bob")
+  void addressCounterNamesTheAddressNotTheUserOfOneAttempt() {
+    Audit audit = new Audit();
+    String address = "203.0.113.7";
+    AbuseLimitsPolicy blockAddressAfterFive = AbuseLimitsPolicy.builder()
+        .with(AbuseAttemptType.LOGIN, AbuseDimension.CLIENT_ADDRESS, new AbuseLimitsPolicy.Limit(
+            WINDOW, 0, 0, 5, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .build();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(blockAddressAfterFive, audit);
+    for (int i = 0; i < 505; i++) {
+      Instant at = T0.plusMillis(i);
+      AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.LOGIN,
+          Optional.of("user" + i), Optional.of(address), TenantId.DEFAULT, at);
+      service.evaluate(attempt);
+      service.recordOutcome(attempt, AttemptOutcome.FAILURE);
+    }
+    assertEquals(1, audit.events.size(), "500 blocks within the second: one event");
+
+    AbuseAttemptContext bob = new AbuseAttemptContext(AbuseAttemptType.LOGIN,
+        Optional.of("bob"), Optional.of(address), TenantId.DEFAULT, T0.plusMillis(1_600));
+    assertInstanceOf(AbuseDecision.Block.class, service.evaluate(bob));
+    assertEquals(2, audit.events.size());
+    RateLimitExceeded event = audit.events.get(1);
+    assertEquals("LOGIN/CLIENT_ADDRESS", event.scope());
+    assertEquals(500, event.eventsInWindow(), "499 held back + Bob's");
+    assertEquals(address, event.subjectId(), "the counter, not the user of the publishing attempt");
+    assertTrue(audit.of("bob").isEmpty(), "Bob is not credited with the address's blocks");
+    assertTrue(audit.events.stream().allMatch(e -> e.subjectId().equals(address)));
+  }
+
+  @Test
+  @DisplayName("a service built with maxEntries = 3 tracks the audit counts of at most 3 counters per dimension")
+  void auditCountsHonourTheConfiguredBound() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(BLOCK_AFTER_ONE_FAILURE, audit, 3);
+    List<String> usernames = List.of("u0", "u1", "u2", "u3", "u4");
+    for (String username : usernames) {
+      service.recordOutcome(login(username, T0), AttemptOutcome.FAILURE);
+    }
+    Instant at = T0.plusMillis(1);
+    for (String username : usernames) {
+      evaluateBlocked(service, username, at, 2);
+    }
+    RefusalAuditThrottle<String> throttle =
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME);
+    assertEquals(3, throttle.trackedKeyCount(), "the bound of the counters caps the audit counts");
+    assertEquals(4, audit.events.size(), "one event per tracked counter plus the aggregate");
+    assertEquals(1, audit.of("").size());
+    long decisions = 2L * usernames.size();
+    assertEquals(decisions, audit.sum() + throttle.pendingRefusals(), "no decision lost");
+  }
+
+  @Test
+  @DisplayName("10 002 blocked counters within one second: 10 000 tracked, the last two counted without a subject")
+  void countersBeyondTheBoundAreAggregated() {
+    Audit audit = new Audit();
+    int bound = RefusalAuditThrottle.MAX_TRACKED_KEYS;
+    List<String> usernames = new ArrayList<>();
+    for (int i = 0; i < bound + 2; i++) {
+      usernames.add("user" + i);
+    }
+    InMemoryAbuseDetectionService service = blocked(audit, usernames);
+
+    Instant at = T0.plusMillis(1);
+    for (String username : usernames) {
+      evaluateBlocked(service, username, at, 2);
+    }
+    RefusalAuditThrottle<String> throttle =
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME);
+    assertEquals(bound, throttle.trackedKeyCount(), "the bound holds");
+    List<RateLimitExceeded> aggregated = audit.of("");
+    assertEquals(1, aggregated.size(), "one aggregate event, at once");
+    assertEquals(SCOPE, aggregated.getFirst().scope(), "the aggregate keeps attempt type and dimension");
+    assertEquals(1, aggregated.getFirst().eventsInWindow());
+    assertEquals(bound + 1, audit.events.size(), "one event per tracked counter plus the aggregate");
+
+    long decisions = 2L * usernames.size();
+    assertEquals(decisions, audit.sum() + throttle.pendingRefusals(), "no decision lost");
+    service.evaluate(login("carol", at.plus(SECOND)));
+    assertEquals(decisions, audit.sum(), "the sweep publishes the rest");
+    assertEquals(4, audit.of("").stream().mapToLong(RateLimitExceeded::eventsInWindow).sum(),
+        "the two untracked counters, evaluated twice each");
+  }
+
+  @Test
+  @DisplayName("32 threads evaluate one blocked counter 100 times each: one event; the next carries all 3 200")
+  void concurrentDecisionsOfOneCounter() throws Exception {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service = blocked(audit, List.of("alice"));
+    int threads = 32;
+    int perThread = 100;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      CountDownLatch ready = new CountDownLatch(threads);
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<?>> outcomes = new ArrayList<>();
+      for (int t = 0; t < threads; t++) {
+        outcomes.add(pool.submit(() -> {
+          ready.countDown();
+          start.await();
+          evaluateBlocked(service, "alice", T0, perThread);
+          return null;
+        }));
+      }
+      assertTrue(ready.await(10, TimeUnit.SECONDS));
+      start.countDown();
+      for (Future<?> outcome : outcomes) {
+        outcome.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    int total = threads * perThread;
+    assertEquals(1, audit.events.size(), "exactly one event within the second");
+
+    evaluateBlocked(service, "alice", T0.plus(SECOND), 1);
+    assertEquals(2, audit.events.size());
+    assertEquals(total, audit.events.get(1).eventsInWindow());
+    assertEquals(total + 1, audit.sum());
+  }
+}

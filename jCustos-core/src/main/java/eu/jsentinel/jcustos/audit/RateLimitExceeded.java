@@ -34,17 +34,22 @@ import static java.util.Objects.requireNonNull;
  * @param limit       configured per-window event limit; positive
  * @param window      configured window duration; non-null, positive
  * @param eventsInWindow events counted within the window at decision
- *                       time; non-negative. Two producers publish at
- *                       most one event a second - per gate, per key - and
- *                       record here how many refusals the event stands
- *                       for: those counted since the previous event of
- *                       the same gate or key, including the refusal that
- *                       publishes it (since 00.84.00, exit review RF11).
- *                       They are the credential-check gate (scope
- *                       {@code login:credential-check}) and
+ *                       time; non-negative. Some producers publish at
+ *                       most one event a second - per gate, per key, per
+ *                       counter - and record here how many refusals the
+ *                       event stands for: those counted since the previous
+ *                       event of the same gate, key or counter, including
+ *                       the refusal that publishes it (since 00.84.00, exit
+ *                       review RF11; see {@link RefusalAuditThrottle}). They
+ *                       are the credential-check gate (scope
+ *                       {@code login:credential-check}),
  *                       {@code InMemoryRateLimitPolicy} for a key that is
- *                       already blocked (and for its aggregate scope
- *                       {@code #throttled:untracked-keys})
+ *                       already blocked and, since 00.84.20, for every
+ *                       throttle of a policy without escalation (both with
+ *                       the aggregate scope {@code #throttled:untracked-keys}),
+ *                       and, since 00.84.20, {@code InMemoryAbuseDetectionService}
+ *                       for its delay, step-up and block decisions (scopes
+ *                       {@code ATTEMPTTYPE/DIMENSION})
  */
 public record RateLimitExceeded(
     Instant timestamp,

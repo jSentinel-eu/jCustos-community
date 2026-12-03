@@ -120,7 +120,8 @@ class InMemoryRateLimitPolicyTest {
     assertEquals("ip:1.2.3.4", event.scope());
     assertEquals("", event.subjectId(), "non-subject scope leaves subjectId empty");
     assertEquals(3, event.limit());
-    assertEquals(3, event.eventsInWindow());
+    // since 00.84.20 (3b182100): the throttles the event stands for, not the events in the window
+    assertEquals(1, event.eventsInWindow());
   }
 
   @Test
