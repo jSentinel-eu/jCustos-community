@@ -566,7 +566,30 @@ project is the security-for-flow reactor itself, swap to
   `SessionStoreProvider` + the `.audit(...)` sub-builder when wiring
   Eclipse-Store.
 - **REST or Standalone adapters.** Separate skills.
-- **i18n.** Use the `vaadin-i18n` skill alongside.
+- **i18n of the application's own views.** Use the `vaadin-i18n` skill
+  alongside. The library `LoginView` needs no subclass work for it: since
+  00.84.20 its texts come from the application's `I18NProvider` under
+  the keys below (constants `LoginView.KEY_*`, no parameters) and fall
+  back to the English texts when a key has no translation. Add them to
+  `vaadin-i18n/translations_<lang>.properties`, and keep an English
+  bundle (`translations_en.properties`, empty is enough) on a server
+  whose default locale is not English, or `ResourceBundle` serves the
+  default locale's texts to English visitors.
+
+  | Key | English fallback |
+  |---|---|
+  | `jcustos.login.title` | Sign In |
+  | `jcustos.login.username.label` | Username |
+  | `jcustos.login.username.placeholder` | Enter your username |
+  | `jcustos.login.password.label` | Password |
+  | `jcustos.login.password.placeholder` | Enter your password |
+  | `jcustos.login.remember-me` | Remember me |
+  | `jcustos.login.sign-in` | Sign In |
+  | `jcustos.login.clear` | Clear |
+
+  The view translates itself again on `UI.setLocale(...)`. Texts the
+  generated `MyLoginView` adds itself (notifications, custom elements)
+  stay the application's to translate.
 - **Mutation tests.** Use the `vaadin-mutation-browserless` skill
   alongside.
 - **Custom `JCustosSubject` mapping.** The default —

@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.authorization;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
@@ -26,6 +27,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
+import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionPolicy;
@@ -43,7 +45,10 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.textfield.Autocomplete;
 import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
+import com.vaadin.flow.i18n.LocaleChangeEvent;
+import com.vaadin.flow.i18n.LocaleChangeObserver;
 
+import java.io.Serial;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -59,6 +64,17 @@ import java.time.LocalDateTime;
  * <p>
  * The form can be extended with custom UI elements via
  * {@link #setCustomElements(Component)}.
+ * <p>
+ * <strong>Translations.</strong> Since 00.84.20 every text of the form is looked up in the
+ * application's Vaadin {@code I18NProvider} - for example
+ * {@code vaadin-i18n/translations_de.properties} - under the keys {@link #KEY_TITLE},
+ * {@link #KEY_USERNAME_LABEL}, {@link #KEY_USERNAME_PLACEHOLDER}, {@link #KEY_PASSWORD_LABEL},
+ * {@link #KEY_PASSWORD_PLACEHOLDER}, {@link #KEY_REMEMBER_ME}, {@link #KEY_SIGN_IN} and
+ * {@link #KEY_CLEAR}. None takes parameters. A key without a translation shows the English
+ * text of 00.84.10, so an application without translations sees no change. The texts follow
+ * the locale of the UI: they are set when the view is built, again when it is attached and
+ * whenever {@code UI.setLocale} changes the locale. Up to 00.84.10 the texts were fixed English
+ * and could be changed only by a subclass. See {@link VaadinTranslations}.
  * <p>
  * <strong>Login throttling (JS-SEC-124, CWE-307).</strong> Since 00.84.00 the view
  * consults the registered {@link LoginAttemptPolicy} itself, with the complete protocol
@@ -138,22 +154,96 @@ public abstract class LoginView
    */
   public static final String REASON_LOGIN_NOT_CONFIRMED = "LoginNotConfirmed";
 
+  /**
+   * Translation key of the form title; fallback "Sign In".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_TITLE = "jcustos.login.title";
+
+  /**
+   * Translation key of the label of the username field; fallback "Username".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_USERNAME_LABEL = "jcustos.login.username.label";
+
+  /**
+   * Translation key of the placeholder of the username field; fallback
+   * "Enter your username".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_USERNAME_PLACEHOLDER = "jcustos.login.username.placeholder";
+
+  /**
+   * Translation key of the label of the password field; fallback "Password".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_PASSWORD_LABEL = "jcustos.login.password.label";
+
+  /**
+   * Translation key of the placeholder of the password field; fallback
+   * "Enter your password".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_PASSWORD_PLACEHOLDER = "jcustos.login.password.placeholder";
+
+  /**
+   * Translation key of the label of the remember-me checkbox; fallback
+   * "Remember me".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_REMEMBER_ME = "jcustos.login.remember-me";
+
+  /**
+   * Translation key of the caption of the sign-in button; fallback "Sign In".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_SIGN_IN = "jcustos.login.sign-in";
+
+  /**
+   * Translation key of the caption of the clear button; fallback "Clear".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_CLEAR = "jcustos.login.clear";
+
+  private static final String FALLBACK_TITLE = "Sign In";
+  private static final String FALLBACK_USERNAME_LABEL = "Username";
+  private static final String FALLBACK_USERNAME_PLACEHOLDER = "Enter your username";
+  private static final String FALLBACK_PASSWORD_LABEL = "Password";
+  private static final String FALLBACK_PASSWORD_PLACEHOLDER = "Enter your password";
+  private static final String FALLBACK_REMEMBER_ME = "Remember me";
+  private static final String FALLBACK_SIGN_IN = "Sign In";
+  private static final String FALLBACK_CLEAR = "Clear";
+
   /** Form title heading. */
-  private final H2 title = new H2("Sign In");
+  private final H2 title = new H2();
 
   /** Username input field. */
-  private final TextField username = new TextField("Username") {{
+  private final TextField username = new TextField() {{
     setId(TF_USERNAME_ID);
-    setPlaceholder("Enter your username");
     setWidthFull();
     setAutocomplete(Autocomplete.USERNAME);
   }};
 
   /** Password input field. */
-  private final PasswordField password = new PasswordField("Password") {{
+  private final PasswordField password = new PasswordField() {{
     setId(PF_PASSWORD_ID);
     setRequired(true);
-    setPlaceholder("Enter your password");
     setWidthFull();
   }};
 
@@ -161,13 +251,13 @@ public abstract class LoginView
   private final Div customElements = new Div();
 
   /** Remember-me checkbox. */
-  private final Checkbox rememberMe = new Checkbox("Remember me") {{
+  private final Checkbox rememberMe = new Checkbox() {{
     setId(CB_REMEMBER_ME_ID);
     setIndeterminate(false);
   }};
 
   /** Sign-in button that triggers credential validation. */
-  private final Button btnLogin = new Button("Sign In") {{
+  private final Button btnLogin = new Button() {{
     setId(BTN_LOGIN_ID);
     addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_LARGE);
     addClickListener(e -> validate());
@@ -175,7 +265,7 @@ public abstract class LoginView
   }};
 
   /** Clear button that resets the form fields. */
-  private final Button btnCancel = new Button("Clear") {{
+  private final Button btnCancel = new Button() {{
     setId(BTN_CANCEL_ID);
     addThemeVariants(ButtonVariant.LUMO_TERTIARY);
     addClickListener(e -> clearFields());
@@ -189,16 +279,8 @@ public abstract class LoginView
     expand(btnLogin);
   }};
 
-  /** Card layout containing all form elements. */
-  private final VerticalLayout card = new VerticalLayout(
-      title, username, password, customElements, rememberMe, buttonRow) {{
-    addClassName("login-card");
-    setAlignItems(Alignment.STRETCH);
-    setWidth("22em");
-    setPadding(true);
-    setSpacing(false);
-    getThemeList().add("spacing-s");
-  }};
+  /** Card layout containing all form elements; translates them again when the locale changes. */
+  private final VerticalLayout card = new LoginCard();
 
   /**
    * Assembles the login form layout.
@@ -211,6 +293,51 @@ public abstract class LoginView
     wrapper.setJustifyContentMode(FlexComponent.JustifyContentMode.CENTER);
     wrapper.add(card);
     wrapper.setSizeFull();
+    applyTexts();
+  }
+
+  /**
+   * Sets every text of the form from the application's translations, with the English
+   * fallback where there is none (F29 follow-up). Runs at construction and whenever the card
+   * learns of a locale - on attach and on {@code UI.setLocale}.
+   */
+  private void applyTexts() {
+    title.setText(VaadinTranslations.tr(this, KEY_TITLE, FALLBACK_TITLE));
+    username.setLabel(VaadinTranslations.tr(this, KEY_USERNAME_LABEL, FALLBACK_USERNAME_LABEL));
+    username.setPlaceholder(
+        VaadinTranslations.tr(this, KEY_USERNAME_PLACEHOLDER, FALLBACK_USERNAME_PLACEHOLDER));
+    password.setLabel(VaadinTranslations.tr(this, KEY_PASSWORD_LABEL, FALLBACK_PASSWORD_LABEL));
+    password.setPlaceholder(
+        VaadinTranslations.tr(this, KEY_PASSWORD_PLACEHOLDER, FALLBACK_PASSWORD_PLACEHOLDER));
+    rememberMe.setLabel(VaadinTranslations.tr(this, KEY_REMEMBER_ME, FALLBACK_REMEMBER_ME));
+    btnLogin.setText(VaadinTranslations.tr(this, KEY_SIGN_IN, FALLBACK_SIGN_IN));
+    btnCancel.setText(VaadinTranslations.tr(this, KEY_CLEAR, FALLBACK_CLEAR));
+  }
+
+  /**
+   * The card of the form. It observes the locale on behalf of the view, so the view's own type
+   * does not gain {@link LocaleChangeObserver} - a subclass that implements it keeps its
+   * {@code localeChange} to itself.
+   */
+  private final class LoginCard extends VerticalLayout implements LocaleChangeObserver {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    private LoginCard() {
+      super(title, username, password, customElements, rememberMe, buttonRow);
+      addClassName("login-card");
+      setAlignItems(Alignment.STRETCH);
+      setWidth("22em");
+      setPadding(true);
+      setSpacing(false);
+      getThemeList().add("spacing-s");
+    }
+
+    @Override
+    public void localeChange(LocaleChangeEvent event) {
+      applyTexts();
+    }
   }
 
   private void clearFields() {

@@ -20,8 +20,10 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
+import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import eu.jsentinel.jcustos.identity.oidc.RpInitiatedLogoutInitiator;
 import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.oidc.api.LogoutInitiator;
@@ -88,7 +90,10 @@ import java.util.Objects;
  *       click -> UI.getCurrent().navigate(AbstractOidcLogoutView.logoutLocation(OidcLogoutView.class)));
  * }</pre>
  * Without a valid token the view shows a confirmation button; its click is an ordinary
- * Vaadin RPC, which a foreign page cannot forge.
+ * Vaadin RPC, which a foreign page cannot forge. Its texts come from
+ * {@link #confirmationMessage()} and {@link #confirmationButtonText()}, which since 00.84.20
+ * look up {@value #KEY_CONFIRMATION_MESSAGE} and {@value #KEY_CONFIRMATION_BUTTON} in the
+ * application's {@code I18NProvider} and fall back to the English texts.
  *
  * <p><strong>Where the provider may send the user afterwards (JS-SEC-089, CWE-601).</strong>
  * The view builds the end-session URL with {@link #initiator()}. Its default,
@@ -113,6 +118,27 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
    * @since 00.84.00
    */
   public static final String CONFIRM_BUTTON_ID = "oidc-logout-confirm";
+
+  /**
+   * Translation key of the text above the confirmation button, the default of
+   * {@link #confirmationMessage()}; no parameters, fallback "Do you want to sign out?".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_CONFIRMATION_MESSAGE = "jcustos.logout.confirmation.message";
+
+  /**
+   * Translation key of the caption of the confirmation button, the default of
+   * {@link #confirmationButtonText()}; no parameters, fallback "Sign out".
+   *
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_CONFIRMATION_BUTTON = "jcustos.logout.confirmation.button";
+
+  private static final String FALLBACK_CONFIRMATION_MESSAGE = "Do you want to sign out?";
+  private static final String FALLBACK_CONFIRMATION_BUTTON = "Sign out";
 
   /** How many unused logout tokens a session keeps; the oldest is dropped beyond that. */
   static final int MAX_PENDING_TOKENS = 8;
@@ -193,14 +219,26 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
     return contextPath == null ? "" : contextPath;
   }
 
-  /** @return the text above the confirmation button. */
+  /**
+   * The text above the confirmation button. Since 00.84.20 the default is the translation of
+   * {@value #KEY_CONFIRMATION_MESSAGE} in the application's {@code I18NProvider}, else
+   * "Do you want to sign out?" as before; an override wins over both.
+   *
+   * @return the text above the confirmation button.
+   */
   protected String confirmationMessage() {
-    return "Do you want to sign out?";
+    return VaadinTranslations.tr(this, KEY_CONFIRMATION_MESSAGE, FALLBACK_CONFIRMATION_MESSAGE);
   }
 
-  /** @return the caption of the confirmation button. */
+  /**
+   * The caption of the confirmation button. Since 00.84.20 the default is the translation of
+   * {@value #KEY_CONFIRMATION_BUTTON} in the application's {@code I18NProvider}, else
+   * "Sign out" as before; an override wins over both.
+   *
+   * @return the caption of the confirmation button.
+   */
   protected String confirmationButtonText() {
-    return "Sign out";
+    return VaadinTranslations.tr(this, KEY_CONFIRMATION_BUTTON, FALLBACK_CONFIRMATION_BUTTON);
   }
 
   /**

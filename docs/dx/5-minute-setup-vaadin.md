@@ -247,6 +247,39 @@ dialog, with a support address - subclass it, override `showReference(UI, String
 subclass with `event.getSource().addSessionInitListener(e -> e.getSession().setErrorHandler(new
 MyErrorHandler()))`.
 
+### Translating the login view and the logout confirmation (00.84.20)
+
+The library `LoginView` and the confirmation of `AbstractOidcLogoutView` (module
+`jCustos-identity-oidc-vaadin`) look their texts up in the application's Vaadin `I18NProvider`.
+An application that ships `src/main/resources/vaadin-i18n/translations_de.properties` with
+these keys sees them in German without writing a subclass; a key without a translation keeps the
+English text of 00.84.00, so an application without translations sees no change.
+
+| Key | English fallback | Where |
+|---|---|---|
+| `jcustos.login.title` | Sign In | heading of the login form |
+| `jcustos.login.username.label` | Username | label of the username field |
+| `jcustos.login.username.placeholder` | Enter your username | placeholder of the username field |
+| `jcustos.login.password.label` | Password | label of the password field |
+| `jcustos.login.password.placeholder` | Enter your password | placeholder of the password field |
+| `jcustos.login.remember-me` | Remember me | the remember-me checkbox |
+| `jcustos.login.sign-in` | Sign In | the sign-in button |
+| `jcustos.login.clear` | Clear | the button that empties the fields |
+| `jcustos.logout.confirmation.message` | Do you want to sign out? | text above the confirmation button of the OIDC logout route |
+| `jcustos.logout.confirmation.button` | Sign out | the confirmation button of the OIDC logout route |
+| `jcustos.error.reference` | An unexpected error occurred. Please quote reference {0} when you report it. | notification of `JCustosErrorHandler`; `{0}` is the reference |
+
+Only `jcustos.error.reference` takes a parameter. The keys are constants as well:
+`LoginView.KEY_*` and `AbstractOidcLogoutView.KEY_CONFIRMATION_*`. The login view follows the
+locale of the UI - it translates itself again when `UI.setLocale(...)` changes it. An override of
+`confirmationMessage()` or `confirmationButtonText()` wins over the translation. A translation
+counts as missing when the provider answers with the key (Vaadin's `!{key}!`, `!de: key` or the
+bare key), with a blank text or with an exception.
+
+Keep an English bundle, even an empty one (`translations_en.properties`), when the default
+locale of the server is not English: without it `ResourceBundle` falls back to the bundle of the
+JVM's default locale, and an English visitor on a German server would see German texts.
+
 ## 4. Guard a route
 
 ```java

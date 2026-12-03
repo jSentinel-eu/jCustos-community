@@ -209,6 +209,16 @@ allowlist, which refuses every `post_logout_redirect_uri` (JS-SEC-089). The temp
 further target you send to `allowOnly(...)`. Without it the logout looks successful locally
 but never reaches the IdP.
 
+### The logout confirmation is translatable
+Without a valid logout token the view shows a confirmation. Since 00.84.20 the defaults of
+`confirmationMessage()` and `confirmationButtonText()` look up `jcustos.logout.confirmation.message`
+(fallback "Do you want to sign out?") and `jcustos.logout.confirmation.button` (fallback
+"Sign out") in the application's `I18NProvider` (constants
+`AbstractOidcLogoutView.KEY_CONFIRMATION_MESSAGE` / `KEY_CONFIRMATION_BUTTON`, no parameters).
+Put the translations into `vaadin-i18n/translations_<lang>.properties` rather than overriding
+the two methods; an override still wins over the translation. The keys of the local
+`LoginView` are listed in the `jcustos-vaadin` skill.
+
 ### https / loopback only
 The DX bootstrap rejects a non-https redirect URI unless it's `localhost`/`127.0.0.1`
 (dev). Production must be https.
