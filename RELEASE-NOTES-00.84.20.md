@@ -107,11 +107,35 @@ The key contract is in `docs/dx/5-minute-setup-vaadin.md` and `FEATURES.md`. **C
 files every text stays as in 00.84.10. A server whose default locale is not English should ship an English bundle
 (an empty one is enough); otherwise `ResourceBundle` serves the default locale's texts to English visitors.
 
+## Release gates
+
+**Standards pass.** The community sources of this window needed no change: logging goes through HasLogger, and the
+sign-in and logout views take their texts through `VaadinTranslations` with key constants and English fallbacks.
+
+**Exit review.** Three reviewers read this window's delta of both editions; a second reviewer tried to refute each
+finding. Of 16 findings, 12 were confirmed and 4 refuted. The four community findings (RF09 to RF12: decision kind in
+abuse audit events, flushing held-back counts, no foreign correlation id on swept events, at most 256 events per
+request-triggered sweep) are fixed in this release and described above. Checked and found in order: the history
+rule of `InMemoryRefreshTokenFamilyStore` at 15, 16 and 17 rotations, the bound of the audit-throttle state, the
+tenant-level abuse events and the fallback behaviour of `VaadinTranslations`.
+
+## Mutation coverage
+
+Measured with pitest-maven 1.25.5 (JUnit 5 plugin 1.2.3, default mutators) on the modules this window changed.
+
+| Module | 00.84.00 | 00.84.20 (killed/generated) | Line coverage | Against 00.84.00 |
+|---|---:|---:|---:|---|
+| `jCustos-core` | 83 % | 83 % (4266/5115) | 90 % | flat |
+| `jCustos-oauth2` | 79 % | 80 % (207/258) | 91 % | +1 pp |
+| `jCustos-vaadin` | 84 % | 85 % (670/791) | 89 % | +1 pp |
+
+No module fell more than 3 pp under its baseline.
+
 ## Tests
 
-The community reactor runs 5794 tests in 51 modules, 41 of them skipped; the enterprise
-reactor runs 753 tests in 12 modules. None fails. Counted as `<testcase>` elements of the Surefire
-reports.
+The community reactor runs 5820 tests in 51 modules, 41 of them skipped; the enterprise
+reactor runs 793 tests in 12 modules. None fails. Counted as `<testcase>` elements of the
+Surefire reports.
 
 ## Upgrading
 
