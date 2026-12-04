@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -151,5 +152,44 @@ class AuditCorrelationTest {
     try (AuditCorrelation.Scope scope = AuditCorrelation.openFor(request)) {
       assertEquals(36, scope.correlationId().length());
     }
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: withoutCorrelation runs its action with no id and restores the request's id")
+  void withoutCorrelationSuspendsTheCurrentId() {
+    try (AuditCorrelation.Scope request = AuditCorrelation.open("c-B")) {
+      Optional<String> inside = AuditCorrelation.withoutCorrelation(AuditCorrelation::current);
+      assertEquals(Optional.empty(), inside, "no id within the action");
+      assertEquals(Optional.of("c-B"), AuditCorrelation.current(), "the request's id is back");
+
+      String nested = AuditCorrelation.withoutCorrelation(() -> {
+        try (AuditCorrelation.Scope sweep = AuditCorrelation.open("nested")) {
+          return AuditCorrelation.current().orElseThrow();
+        }
+      });
+      assertEquals("nested", nested, "scopes nest within the action as usual");
+      assertEquals(Optional.of("c-B"), AuditCorrelation.current());
+
+      assertThrows(IllegalStateException.class, () -> AuditCorrelation.withoutCorrelation(() -> {
+        throw new IllegalStateException("action failed");
+      }));
+      assertEquals(Optional.of("c-B"), AuditCorrelation.current(), "restored when the action throws");
+      assertTrue(request.isOpen());
+    }
+    assertEquals(Optional.empty(), AuditCorrelation.withoutCorrelation(AuditCorrelation::current),
+        "harmless outside a scope");
+    assertEquals(Optional.empty(), AuditCorrelation.current());
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: resetCurrentThread within withoutCorrelation ends every scope of the thread")
+  void resetWithinWithoutCorrelationEndsEveryScope() {
+    AuditCorrelation.Scope request = AuditCorrelation.open("c-B");
+    AuditCorrelation.withoutCorrelation(() -> {
+      AuditCorrelation.resetCurrentThread();
+      return null;
+    });
+    assertEquals(Optional.empty(), AuditCorrelation.current(), "the reset is not undone on return");
+    assertFalse(request.isOpen());
   }
 }

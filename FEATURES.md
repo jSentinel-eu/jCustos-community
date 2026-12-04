@@ -463,7 +463,12 @@ Korrelations-ID, die `CorrelationIdResolver` für den Request entschieden
 hat, und `LoggingAuditSink` beendet die Zeile mit `corr=<id>`. Außerhalb
 eines Requests — Hintergrund-Threads, `UI.access` aus einem anderen
 Thread, Standalone-Anwendungen — fehlt das Feld; es wird keine ID
-erfunden. Hinter einem Reverse Proxy soll der Proxy `X-Request-ID` setzen
+erfunden. Seit **V00.84.20** (RF11 des Exit-Reviews) fehlt es ebenso bei
+Ereignissen, die ein Request-Thread für andere Requests veröffentlicht:
+zurückgehaltene Zählungen von `InMemoryRateLimitPolicy` und
+`InMemoryAbuseDetectionService`, die ein Sweep, `publishDueAudit` oder
+`flushAudit` veröffentlicht, und deren Sammelereignisse. Solche Arbeit
+läuft in `AuditCorrelation.withoutCorrelation(Supplier)`. Hinter einem Reverse Proxy soll der Proxy `X-Request-ID` setzen
 und einen vom Client gesendeten Wert ersetzen (Caddy:
 `header_up X-Request-ID {http.request.uuid}`); der Proxy wird mit
 `ClientAddressResolver.trustedProxies(...)` registriert.
@@ -485,7 +490,7 @@ und `LoggingAuditSink` decken alle 31 Varianten ab.
 | `DefaultCompositeAuditService` | core | No-arg, SPI-registrierbar; RingBuffer + LoggingAuditSink |
 | `RingBufferAuditSink` | core | Default-Cap 256 Events, älteste fliegen raus, thread-safe |
 | `LoggingAuditSink` | core | JUL-basierter Sink, kompaktes `AUDIT type=… field=value …`-Format; seit **V00.84** `sessionRef=` (`sref-` + 16 Hex-Zeichen SHA-256, `SessionRef`) statt der Live-Session-ID (JS-SEC-079, CWE-532) und am Zeilenende `corr=<id>`, bereinigt wie jedes andere Feld (JS-SEC-066) |
-| `AuditCorrelation` ⚠️ | core/audit | **V00.84** (JS-SEC-066): trägt die Korrelations-ID für den Thread, der einen Request bedient — `current()`, `open(id)` / `openFor(request)` liefern einen `Scope` (`AutoCloseable`), `newId()` erzeugt eine serverseitige UUID. Geöffnet wird der Scope von `VaadinAuditCorrelation` (§ 8) und `RestAuditCorrelation` (§ 9) |
+| `AuditCorrelation` ⚠️ | core/audit | **V00.84** (JS-SEC-066): trägt die Korrelations-ID für den Thread, der einen Request bedient — `current()`, `open(id)` / `openFor(request)` liefern einen `Scope` (`AutoCloseable`), `newId()` erzeugt eine serverseitige UUID; seit **V00.84.20** führt `withoutCorrelation(supplier)` Arbeit ohne Korrelations-ID aus, die nicht zum laufenden Request gehört, und stellt dessen ID danach wieder her (RF11). Geöffnet wird der Scope von `VaadinAuditCorrelation` (§ 8) und `RestAuditCorrelation` (§ 9) |
 | `TrustedPeerCorrelationIdResolver` ⚠️ | core/audit | **V00.84**: Default-`CorrelationIdResolver` (§ 2) — `X-Request-ID` (`X_REQUEST_ID`, Headername konfigurierbar) nur von einem vertrauenswürdigen Proxy |
 | `SessionRef` ⚠️ | core | **V00.84** (JS-SEC-117, CWE-532): `SessionRef.of(id)` / `ofNullable(id)` bildet die Session-Referenz (`PREFIX` `sref-` + `HEX_LENGTH` 16 Hex-Zeichen SHA-256, 21 Zeichen); ein Wert dieser Form bleibt unverändert, `isReference(value)` erkennt ihn. Gemeinsame Referenz für Log-Zeile, Audit-Events, Session-Datensätze und Dashboards |
 
@@ -831,6 +836,7 @@ Alle Module grün.
 | `BoundedJson.parseObject(json)` | core | **V00.84** (JS-SEC-098): der begrenzte JSON-Leser (intern, ⚠️) |
 | `OAuth2FormPost.post(...)` / `.postWithoutClientAuthentication(...)` | core | **V00.84** (JS-SEC-098): der eine Form-POST an Token-Endpunkte |
 | `AuditCorrelation.current()` / `.open(id)` / `.openFor(request)` | core | **V00.84** (JS-SEC-066): Korrelations-ID des aktuellen Requests |
+| `AuditCorrelation.withoutCorrelation(supplier)` | core | **V00.84.20** (RF11): Arbeit eines Request-Threads ohne dessen Korrelations-ID ausführen, etwa das Veröffentlichen zurückgehaltener Audit-Zählungen |
 | `RestAuditCorrelation.run(request, action)` / `.call(request, supplier)` | rest | **V00.84** (JS-SEC-066): Korrelations-Scope für eigene REST-Handler und Router |
 | `RestRateLimit.respond(decision, response)` | rest | **V00.84** (JS-SEC-165): 429 mit `Retry-After` für `Throttled` und `Blocked` |
 | `RestOriginGuard.install(guard)` / `.installed()` / `.reset()` | rest | **V00.84** (JS-SEC-163): prozessweiter Origin-Guard |

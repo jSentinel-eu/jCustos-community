@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Carries the correlation id of the request the current thread works for
@@ -48,6 +49,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code JCustosServiceResolver.resetAll()} ends every scope of the calling
  * thread ({@link #resetCurrentThread()}), so a scope a test leaves open does
  * not hand its id to the next test on the same thread.
+ * <p>
+ * Work a request thread does that does not belong to its request - a producer
+ * publishing audit events it held back from other requests, say - runs in
+ * {@link #withoutCorrelation(Supplier)}, so that those events do not carry the
+ * id of a request they have nothing to do with (since 00.84.20).
  *
  * @since 00.84.00
  */
@@ -77,7 +83,38 @@ public final class AuditCorrelation {
    */
   public static Optional<String> current() {
     Scope scope = CURRENT.get();
-    return scope == null ? Optional.empty() : Optional.of(scope.correlationId);
+    return scope == null ? Optional.empty() : Optional.ofNullable(scope.correlationId);
+  }
+
+  /**
+   * Runs {@code action} with no correlation id current on the calling thread,
+   * and restores the scope that was current before when it returns or throws
+   * (exit review RF11 of 00.84.20). For work a request thread does on
+   * behalf of no request - typically a producer that publishes audit events it
+   * held back from earlier requests, or that stand for many requests at once:
+   * those events must not carry the id of the request that happens to publish
+   * them, but none at all, as if a background thread published them.
+   * <p>
+   * Within {@code action} {@link #current()} is empty; scopes opened inside it
+   * nest as usual and must be closed before it returns. Calling it outside a
+   * scope is harmless.
+   *
+   * @param action the work to run; non-null
+   * @param <T>    the result type of {@code action}
+   * @return what {@code action} returns
+   * @since 00.84.20
+   */
+  public static <T> T withoutCorrelation(Supplier<T> action) {
+    Objects.requireNonNull(action, "action");
+    // a scope without an id on the stack, so that nesting, closing and resetCurrentThread()
+    // treat it like any other scope
+    Scope detached = new Scope(null, CURRENT.get(), Thread.currentThread());
+    CURRENT.set(detached);
+    try {
+      return action.get();
+    } finally {
+      detached.close();
+    }
   }
 
   /**
@@ -190,6 +227,7 @@ public final class AuditCorrelation {
    */
   public static final class Scope implements AutoCloseable {
 
+    /** {@code null} only for the scopes of {@link #withoutCorrelation(Supplier)}, never handed out. */
     private final String correlationId;
     private final Scope previous;
     private final Thread owner;

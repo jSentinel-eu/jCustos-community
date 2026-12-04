@@ -16,11 +16,15 @@
  */
 package eu.jsentinel.jcustos.ratelimiting;
 
+import eu.jsentinel.jcustos.audit.AuditCorrelation;
+import eu.jsentinel.jcustos.audit.AuditEnvelope;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
+import eu.jsentinel.jcustos.audit.StoreBackedJCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -114,7 +119,7 @@ class InMemoryRateLimitPolicyThrottledAuditTest {
   }
 
   /** A policy without an escalation that admits one request per window. */
-  private static InMemoryRateLimitPolicy policy(Audit audit, Clock clock) {
+  private static InMemoryRateLimitPolicy policy(JCustosAuditService audit, Clock clock) {
     return new InMemoryRateLimitPolicy(new InMemoryRateLimitStore(), audit, 1, WINDOW, clock);
   }
 
@@ -369,5 +374,106 @@ class InMemoryRateLimitPolicyThrottledAuditTest {
     assertEquals(2, audit.events.size());
     assertEquals(total, audit.events.get(1).eventsInWindow());
     assertEquals(total + 1, audit.sum("subject:alice"));
+  }
+
+  /** RF11 of 00.84.20: the envelopes of {@code scope}, with the correlation id each was stored with. */
+  private static List<AuditEnvelope> envelopes(InMemoryAuditEventStore store, String scope) {
+    return store.query(TenantId.DEFAULT, AuditQuery.all()).stream()
+        .filter(envelope -> ((RateLimitExceeded) envelope.event()).scope().equals(scope))
+        .toList();
+  }
+
+  private static RateLimitDecision tryAcquireIn(String correlationId, InMemoryRateLimitPolicy policy,
+                                                RateLimitKey key) {
+    try (AuditCorrelation.Scope _ = AuditCorrelation.open(correlationId)) {
+      RateLimitDecision decision = policy.tryAcquire(key);
+      assertEquals(correlationId, AuditCorrelation.current().orElseThrow(),
+          "the request keeps its correlation id after the policy published");
+      return decision;
+    }
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: the sweep run by Bob's request publishes Alice's held-back count without Bob's correlation id")
+  void sweptEventDoesNotCarryTheCorrelationIdOfTheSweepingRequest() {
+    InMemoryAuditEventStore store = new InMemoryAuditEventStore();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(new StoreBackedJCustosAuditService(store), clock);
+    exhaust(policy, ALICE);
+    clock.set(T0.plusMillis(1));
+    assertInstanceOf(RateLimitDecision.Throttled.class, tryAcquireIn("c-A1", policy, ALICE));
+    assertInstanceOf(RateLimitDecision.Throttled.class, tryAcquireIn("c-A2", policy, ALICE));
+
+    clock.set(T0.plusMillis(1).plus(SECOND));
+    assertInstanceOf(RateLimitDecision.Allowed.class, tryAcquireIn("c-B", policy, BOB));
+
+    List<AuditEnvelope> alice = envelopes(store, "subject:alice");
+    assertEquals(2, alice.size(), "the first throttle, and the held-back one published by the sweep");
+    assertEquals("c-A1", alice.get(0).correlationId(), "a refusal's own event keeps its request's id");
+    assertEquals(1, ((RateLimitExceeded) alice.get(1).event()).eventsInWindow());
+    assertNull(alice.get(1).correlationId(),
+        "the swept event stands for the throttle of c-A2, not for Bob's request c-B");
+
+    clock.set(T0.plusMillis(1).plus(SECOND).plus(SECOND));
+    assertInstanceOf(RateLimitDecision.Throttled.class, tryAcquireIn("c-A3", policy, ALICE));
+    assertEquals("c-A3", envelopes(store, "subject:alice").get(2).correlationId(),
+        "the next refusal of Alice publishes under its own request's id again");
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: publishDueAudit, purgeOldEvents and flushAudit called within a request publish without its correlation id")
+  void flushesWithinARequestDoNotLendItsCorrelationId() {
+    InMemoryAuditEventStore store = new InMemoryAuditEventStore();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(new StoreBackedJCustosAuditService(store), clock);
+    exhaust(policy, ALICE);
+    clock.set(T0.plusMillis(1));
+    throttle(policy, ALICE, 4);
+    try (AuditCorrelation.Scope _ = AuditCorrelation.open("c-admin")) {
+      clock.set(T0.plusMillis(500));
+      throttle(policy, ALICE, 1);
+      assertEquals(1, policy.flushAudit());
+      throttle(policy, ALICE, 1);
+      clock.set(T0.plusMillis(500).plus(SECOND));
+      assertEquals(1, policy.publishDueAudit());
+      clock.set(T0.plusMillis(500).plus(SECOND).plus(SECOND));
+      throttle(policy, ALICE, 2);
+      clock.set(T0.plusMillis(500).plus(SECOND).plus(SECOND).plus(SECOND));
+      policy.purgeOldEvents();
+    }
+    List<AuditEnvelope> alice = envelopes(store, "subject:alice");
+    assertEquals(5, alice.size());
+    assertNull(alice.get(0).correlationId(), "the first throttle, outside any request");
+    assertNull(alice.get(1).correlationId(), "flushAudit");
+    assertNull(alice.get(2).correlationId(), "publishDueAudit");
+    assertEquals("c-admin", alice.get(3).correlationId(),
+        "a refusal a second after the previous event publishes its own event under its request's id");
+    assertNull(alice.get(4).correlationId(), "purgeOldEvents");
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: the aggregate event, which stands for refusals of many keys, carries no correlation id")
+  void aggregateEventCarriesNoCorrelationId() {
+    InMemoryAuditEventStore store = new InMemoryAuditEventStore();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(new StoreBackedJCustosAuditService(store), clock);
+    int bound = RefusalAuditThrottle.MAX_TRACKED_KEYS;
+    List<RateLimitKey> keys = new ArrayList<>();
+    for (int i = 0; i <= bound; i++) {
+      RateLimitKey key = new RateLimitKey(TenantId.DEFAULT, "ip:10.1." + (i / 256) + "." + (i % 256));
+      keys.add(key);
+      exhaust(policy, key);
+    }
+    clock.set(T0.plusMillis(1));
+    for (int i = 0; i < bound; i++) {
+      throttle(policy, keys.get(i), 1);
+    }
+    assertInstanceOf(RateLimitDecision.Throttled.class, tryAcquireIn("c-last", policy, keys.get(bound)));
+
+    List<AuditEnvelope> aggregated =
+        envelopes(store, InMemoryRateLimitPolicy.UNTRACKED_KEYS_AUDIT_SCOPE);
+    assertEquals(1, aggregated.size(), "the key beyond the bound is counted in the aggregate");
+    assertNull(aggregated.getFirst().correlationId(),
+        "the aggregate is not the event of the request that happens to publish it");
   }
 }

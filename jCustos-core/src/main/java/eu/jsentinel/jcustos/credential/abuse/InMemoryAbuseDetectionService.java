@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.abuse;
 
+import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
@@ -149,6 +150,14 @@ import java.util.concurrent.atomic.AtomicReference;
  * decision is dropped while the service lives: each one is counted in exactly one event,
  * but the event of a trailing burst is published only once a later evaluation or one of
  * the two flushes comes, and lost at shutdown without {@link #flushAudit(Instant)}.</p>
+ *
+ * <p>Correlation id (exit review RF11 of 00.84.20): only the event a decision publishes for
+ * its own counter carries the correlation id of the evaluated request
+ * ({@link AuditCorrelation#current()}). Every other event - one the sweep,
+ * {@link #publishDueAudit(Instant)} or {@link #flushAudit(Instant)} publishes, and one of the
+ * aggregate - stands for decisions of other requests and carries no correlation id, even when a
+ * request thread publishes it ({@link AuditCorrelation#withoutCorrelation}). Until then such an
+ * event carried the id of whichever request happened to publish it.</p>
  */
 public final class InMemoryAbuseDetectionService implements AbuseDetectionService {
 
@@ -476,7 +485,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     boolean escalation = escalates(byKind, counterKey.get(), kind);
     List<RefusalAuditThrottle.Publication<String>> publications =
         byKind.get(kind).refused(counterKey.get(), context.at(), escalation);
-    publishAll(context.at(), context.attemptType(), dim, kind, publications);
+    publishAll(context.at(), context.attemptType(), dim, kind, publications, counterKey.get());
   }
 
   /**
@@ -571,7 +580,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
           List<RefusalAuditThrottle.Publication<String>> publications = all
               ? throttle.getValue().flushAll(now)
               : throttle.getValue().flushDue(now);
-          publishAll(now, byDimension.getKey(), byKind.getKey(), throttle.getKey(), publications);
+          publishAll(now, byDimension.getKey(), byKind.getKey(), throttle.getKey(), publications,
+              null);
           published += publications.size();
         }
       }
@@ -581,18 +591,33 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
 
   /**
    * Publishes what an audit throttle released, each event naming its counter - the same subject
-   * whether a decision of the counter or a sweep publishes it.
+   * whether a decision of the counter or a sweep publishes it. RF11 of 00.84.20: only the event
+   * of {@code decidedKey} belongs to the evaluated request and carries its correlation id; every
+   * other one - of the aggregate, or of a sweep or flush, which pass {@code null} - carries none.
+   *
+   * @param decidedKey the counter the evaluated request decided on; {@code null} for a sweep or a
+   *                   flush
    */
   private void publishAll(Instant at, AbuseAttemptType attemptType, AbuseDimension dimension,
                           DecisionKind kind,
-                          List<RefusalAuditThrottle.Publication<String>> publications) {
+                          List<RefusalAuditThrottle.Publication<String>> publications,
+                          String decidedKey) {
     for (RefusalAuditThrottle.Publication<String> publication : publications) {
       String subject = switch (publication) {
         case RefusalAuditThrottle.Publication.OfKey<String> ofKey ->
             subjectOfCounter(dimension, ofKey.key());
         case RefusalAuditThrottle.Publication.Aggregate<String> _ -> "";
       };
-      publishExceeded(at, attemptType, dimension, kind, subject, publication.refusals());
+      boolean ofDecidedKey = publication instanceof RefusalAuditThrottle.Publication.OfKey<String>
+          ofKey && ofKey.key().equals(decidedKey);
+      if (ofDecidedKey) {
+        publishExceeded(at, attemptType, dimension, kind, subject, publication.refusals());
+      } else {
+        AuditCorrelation.withoutCorrelation(() -> {
+          publishExceeded(at, attemptType, dimension, kind, subject, publication.refusals());
+          return null;
+        });
+      }
     }
   }
 

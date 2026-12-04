@@ -56,12 +56,20 @@ flood of audit entries.
   `flushAudit(Instant)`, the instant from the clock of its attempts. All four are experimental, `@since 00.84.20`,
   and return the number of events published. Schedule `publishDueAudit` (or `purgeOldEvents()`), for instance once
   a minute, and call `flushAudit` when the product shuts down.
+- Held-back and aggregate events no longer carry the correlation id of a request they do not belong to (exit review
+  RF11 of 00.84.20). The sweep run by the first request after a second, the aggregate of keys beyond the bound and the
+  flushes were published on the thread of whichever request happened to trigger them, so a user's sign-in could be
+  recorded - and in an enterprise audit chain bound for good - as the request of another subject's flood. Only the
+  event a refusal or decision publishes for its own key keeps the id of its request; every other one carries none, as
+  if a background thread published it. The new `AuditCorrelation.withoutCorrelation(Supplier)` (`@since 00.84.20`)
+  runs work of that kind with no correlation id and restores the request's id afterwards.
 
 **Consumers:** for these producers `RateLimitExceeded.eventsInWindow` is the number of refusals or decisions an
 event stands for; sum it instead of counting events. `subjectId` of abuse-detection events names the counter, and
 `limit` the kind of decision: alert on blocks with `limit == blockAt` of the scope's dimension, not with
 `eventsInWindow >= limit`. Do not compare event counts or per-subject counts across this upgrade. Call `flushAudit`
-on shutdown, or the counts held back at that moment are lost.
+on shutdown, or the counts held back at that moment are lost. Do not expect every `RateLimitExceeded` of these
+producers to carry a correlation id: the swept, flushed and aggregate ones carry none.
 
 ## The library sign-in and OIDC logout views are translatable (1e1172c2, follow-up of F29)
 

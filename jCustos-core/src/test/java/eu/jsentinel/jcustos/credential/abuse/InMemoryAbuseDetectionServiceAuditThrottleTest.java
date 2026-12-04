@@ -20,11 +20,15 @@
  */
 package eu.jsentinel.jcustos.credential.abuse;
 
+import eu.jsentinel.jcustos.audit.AuditCorrelation;
+import eu.jsentinel.jcustos.audit.AuditEnvelope;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
+import eu.jsentinel.jcustos.audit.StoreBackedJCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -43,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -503,5 +508,97 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
     assertEquals(2, audit.events.size());
     assertEquals(total, audit.events.get(1).eventsInWindow());
     assertEquals(total + 1, audit.sum());
+  }
+
+  /** RF11 of 00.84.20: the envelopes naming {@code subjectId}, with the correlation id each was stored with. */
+  private static List<AuditEnvelope> envelopes(InMemoryAuditEventStore store, String subjectId) {
+    return store.query(TenantId.DEFAULT, AuditQuery.all()).stream()
+        .filter(envelope -> ((RateLimitExceeded) envelope.event()).subjectId().equals(subjectId))
+        .toList();
+  }
+
+  /** A store-backed service in which {@code usernames} each failed once at {@link #T0}. */
+  private static InMemoryAbuseDetectionService blocked(InMemoryAuditEventStore store, int maxEntries,
+                                                       List<String> usernames) {
+    InMemoryAbuseDetectionService service = new InMemoryAbuseDetectionService(
+        BLOCK_AFTER_ONE_FAILURE, new StoreBackedJCustosAuditService(store), maxEntries);
+    for (String username : usernames) {
+      service.recordOutcome(login(username, T0), AttemptOutcome.FAILURE);
+    }
+    return service;
+  }
+
+  private static void evaluateBlockedIn(String correlationId, InMemoryAbuseDetectionService service,
+                                        String username, Instant at) {
+    try (AuditCorrelation.Scope _ = AuditCorrelation.open(correlationId)) {
+      assertInstanceOf(AbuseDecision.Block.class, service.evaluate(login(username, at)));
+      assertEquals(correlationId, AuditCorrelation.current().orElseThrow(),
+          "the request keeps its correlation id after the service published");
+    }
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: the sweep run by Bob's evaluation publishes Alice's held-back block without Bob's correlation id")
+  void sweptEventDoesNotCarryTheCorrelationIdOfTheSweepingRequest() {
+    InMemoryAuditEventStore store = new InMemoryAuditEventStore();
+    InMemoryAbuseDetectionService service =
+        blocked(store, RefusalAuditThrottle.MAX_TRACKED_KEYS, List.of("alice", "bob"));
+    Instant first = T0.plusMillis(1);
+    evaluateBlockedIn("c-A1", service, "alice", first);
+    evaluateBlockedIn("c-A2", service, "alice", first);
+
+    evaluateBlockedIn("c-B", service, "bob", first.plus(SECOND));
+
+    List<AuditEnvelope> alice = envelopes(store, "alice");
+    assertEquals(2, alice.size(), "the first block, and the held-back one published by the sweep");
+    assertEquals("c-A1", alice.get(0).correlationId(), "a decision's own event keeps its request's id");
+    assertEquals(1, ((RateLimitExceeded) alice.get(1).event()).eventsInWindow());
+    assertNull(alice.get(1).correlationId(),
+        "the swept event stands for the decision of c-A2, not for Bob's request c-B");
+    List<AuditEnvelope> bob = envelopes(store, "bob");
+    assertEquals(1, bob.size());
+    assertEquals("c-B", bob.getFirst().correlationId(), "Bob's own block keeps Bob's request id");
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: publishDueAudit and flushAudit called within a request publish without its correlation id")
+  void flushesWithinARequestDoNotLendItsCorrelationId() {
+    InMemoryAuditEventStore store = new InMemoryAuditEventStore();
+    InMemoryAbuseDetectionService service =
+        blocked(store, RefusalAuditThrottle.MAX_TRACKED_KEYS, List.of("alice"));
+    Instant first = T0.plusMillis(1);
+    evaluateBlockedIn("c-A1", service, "alice", first);
+    evaluateBlockedIn("c-A2", service, "alice", first);
+    try (AuditCorrelation.Scope _ = AuditCorrelation.open("c-admin")) {
+      assertEquals(1, service.flushAudit(first.plusMillis(10)));
+      evaluateBlockedIn("c-A3", service, "alice", first.plusMillis(20));
+      assertEquals(1, service.publishDueAudit(first.plusMillis(10).plus(SECOND)));
+    }
+    List<AuditEnvelope> alice = envelopes(store, "alice");
+    assertEquals(3, alice.size());
+    assertEquals("c-A1", alice.get(0).correlationId());
+    assertNull(alice.get(1).correlationId(), "flushAudit");
+    assertNull(alice.get(2).correlationId(), "publishDueAudit");
+  }
+
+  @Test
+  @DisplayName("RF11 of 00.84.20: the aggregate event, which stands for decisions of many counters, carries no correlation id")
+  void aggregateEventCarriesNoCorrelationId() {
+    InMemoryAuditEventStore store = new InMemoryAuditEventStore();
+    List<String> usernames = List.of("u0", "u1", "u2", "u3");
+    InMemoryAbuseDetectionService service = blocked(store, 3, usernames);
+    Instant at = T0.plusMillis(1);
+    for (String username : usernames) {
+      evaluateBlockedIn("c-" + username, service, username, at);
+    }
+    List<AuditEnvelope> aggregated = envelopes(store, "");
+    assertEquals(1, aggregated.size(), "the counter beyond the bound is counted in the aggregate");
+    assertNull(aggregated.getFirst().correlationId(),
+        "the aggregate is not the event of the request that happens to publish it");
+    assertEquals(3, store.size() - aggregated.size());
+    for (String username : List.of("u0", "u1", "u2")) {
+      assertEquals("c-" + username, envelopes(store, username).getFirst().correlationId(),
+          "a tracked counter's own event keeps its request's id");
+    }
   }
 }
