@@ -63,13 +63,32 @@ flood of audit entries.
   event a refusal or decision publishes for its own key keeps the id of its request; every other one carries none, as
   if a background thread published it. The new `AuditCorrelation.withoutCorrelation(Supplier)` (`@since 00.84.20`)
   runs work of that kind with no correlation id and restores the request's id afterwards.
+- The sweep run by a request publishes at most 256 events (exit review RF12 of 00.84.20). It handed the request that
+  happened to trigger it the audit work of every held-back key - up to 10 001 synchronous publications, with a
+  persistent or chained audit store each one a write - before that request's own decision returned.
+  `RefusalAuditThrottle` gains `flushDue(Instant, int maxEvents)` and the constant
+  `MAX_EVENTS_PER_SWEEP` (256): the keys with the oldest event go first, the aggregate keeps its place within the
+  bound, and the rest stays counted for the next sweep or the key's next refusal. `InMemoryRateLimitPolicy` sweeps
+  with this bound; `InMemoryAbuseDetectionService` shares it across all its audit throttles and starts each sweep at
+  the next throttle, so that a backlog in one cannot starve the others. Nothing is lost or doubled, but with more
+  than 256 held-back keys a trailing count may appear some seconds later - for 10 000 keys up to about 40. A purge
+  or publication that a request rather than a schedule triggers is bounded the same way through the new overloads
+  `InMemoryRateLimitPolicy.purgeOldEvents(int maxAuditEvents)` and `publishDueAudit(int maxEvents)` (experimental,
+  `@since 00.84.20`); the enterprise authorisation server uses them for the clean-up its requests trigger.
+  `purgeOldEvents()`, `publishDueAudit()` and `flushAudit()` without a bound, and `publishDueAudit(Instant)` and
+  `flushAudit(Instant)` of `InMemoryAbuseDetectionService`, still publish everything before they return: call them
+  on a thread of their own, never from a request.
 
 **Consumers:** for these producers `RateLimitExceeded.eventsInWindow` is the number of refusals or decisions an
 event stands for; sum it instead of counting events. `subjectId` of abuse-detection events names the counter, and
 `limit` the kind of decision: alert on blocks with `limit == blockAt` of the scope's dimension, not with
 `eventsInWindow >= limit`. Do not compare event counts or per-subject counts across this upgrade. Call `flushAudit`
 on shutdown, or the counts held back at that moment are lost. Do not expect every `RateLimitExceeded` of these
-producers to carry a correlation id: the swept, flushed and aggregate ones carry none.
+producers to carry a correlation id: the swept, flushed and aggregate ones carry none. Schedule `publishDueAudit`
+on a thread of its own where a trailing count must appear promptly even under a flood of many keys: the request
+sweep publishes at most 256 events a second. Code that purges or publishes on a request thread calls
+`purgeOldEvents(RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP)` or `publishDueAudit(MAX_EVENTS_PER_SWEEP)` instead of
+the unbounded variants.
 
 ## The library sign-in and OIDC logout views are translatable (1e1172c2, follow-up of F29)
 

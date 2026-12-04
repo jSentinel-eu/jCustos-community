@@ -90,12 +90,21 @@ import static java.util.Objects.requireNonNull;
  * meaning: the scope of the key, the policy's limit and window. A refusal that is
  * counted after the last event of its key is reported by the next refusal of that
  * key, by the first {@link #tryAcquire tryAcquire} - of any key, allowed or not - a
- * second or more after the previous such sweep (since 00.84.20), or by
- * {@link #purgeOldEvents()}; the sweep and the purge publish every count whose second
- * is over. So the trailing count of a burst is reported by the next request the
- * policy sees once that second is over. A policy that sees no further request reports
- * it only when {@link #purgeOldEvents()} or {@link #publishDueAudit()} runs: schedule one
- * of them, for instance once a minute, where an idle policy must not hold back a count
+ * second or more after the previous such sweep (since 00.84.20), or by a purge;
+ * {@link #purgeOldEvents()} publishes every count whose second is over, the sweep at
+ * most {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} of them, those of the keys with
+ * the oldest event first, and leaves the rest to the next sweep
+ * (since 00.84.20, exit review RF12): the request that happens to sweep publishes these
+ * events before its own decision returns, and with a persistent or chained audit store
+ * each of them costs a write. A purge or publication that a request triggers rather than a
+ * schedule is bounded the same way: it calls {@link #purgeOldEvents(int)} or
+ * {@link #publishDueAudit(int)}. So the trailing count of a burst is reported by the next
+ * request the policy sees once that second is over - with more than 256 such keys partly
+ * by the following sweeps, at most one a second: for 10 000 keys up to some 40 seconds
+ * later, unless a key's own refusal or an unbounded {@link #publishDueAudit()} on a thread
+ * of its own comes first. A policy that sees no further request reports it only when
+ * {@link #purgeOldEvents()} or {@link #publishDueAudit()} runs: schedule one of them, for
+ * instance once a minute, where an idle policy must not hold back a count
  * (since 00.84.20, exit review RF10).</p>
  *
  * <p>Correlation id (exit review RF11 of 00.84.20): only the event a
@@ -454,12 +463,53 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * (exit review RF11). Those events carry no correlation id, whatever thread calls it
    * (exit review RF11 of 00.84.20).</p>
    *
+   * <p>It publishes them all - up to 10 001 events, each a write with a persistent or chained
+   * audit store - before it returns. Call it on a thread of its own, for instance from a
+   * schedule; a purge that a request triggers on its own thread calls
+   * {@link #purgeOldEvents(int)} instead (exit review RF12 of 00.84.20).</p>
+   *
    * @return number of events removed
    */
   public int purgeOldEvents() {
     Instant now = clock.instant();
-    Duration retention = window;
     publish(now, refusalAudit.flushDue(now), null);
+    return purgeStore(now);
+  }
+
+  /**
+   * Like {@link #purgeOldEvents()}, but publishes at most {@code maxAuditEvents} of the counted
+   * refusals whose second is over, those of the keys with the oldest event first (exit review
+   * RF12 of 00.84.20). For a purge that runs on the thread of a request, such as a clean-up the
+   * request triggers, so that this request does not carry the audit work of every held-back key
+   * before its own answer returns. The counts it does not reach stay held back, in their place,
+   * for the next sweep, purge or refusal of their key; none is lost or doubled. The store is
+   * purged in full either way.
+   *
+   * @param maxAuditEvents the most audit events to publish; zero publishes none and only purges
+   *                       the store - {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} for a
+   *                       purge on a request thread
+   * @return number of events removed from the store
+   * @throws IllegalArgumentException if {@code maxAuditEvents} is negative
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public int purgeOldEvents(int maxAuditEvents) {
+    if (maxAuditEvents < 0) {
+      throw new IllegalArgumentException("maxAuditEvents must be >= 0, was " + maxAuditEvents);
+    }
+    Instant now = clock.instant();
+    if (maxAuditEvents > 0) {
+      publish(now, refusalAudit.flushDue(now, maxAuditEvents), null);
+    }
+    return purgeStore(now);
+  }
+
+  /**
+   * Removes the events older than the window - with an escalation, older than the longer of the
+   * window and the escalation window.
+   */
+  private int purgeStore(Instant now) {
+    Duration retention = window;
     if (escalation != null && escalation.escalationWindow().compareTo(window) > 0) {
       retention = escalation.escalationWindow();
     }
@@ -472,7 +522,9 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * (exit review RF10). A product that cannot schedule {@link #purgeOldEvents()}, for instance
    * because its store is shared with a policy of a longer window (JS-SEC-118), schedules this
    * instead, so that the trailing count of a burst does not wait for the next request. The events
-   * carry no correlation id, whatever thread calls it (exit review RF11 of 00.84.20).
+   * carry no correlation id, whatever thread calls it (exit review RF11 of 00.84.20). It
+   * publishes them all before it returns: call it on a thread of its own; a request thread calls
+   * {@link #publishDueAudit(int)} instead (exit review RF12 of 00.84.20).
    *
    * @return the number of events published
    * @since 00.84.20
@@ -481,6 +533,25 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   public int publishDueAudit() {
     Instant now = clock.instant();
     return publish(now, refusalAudit.flushDue(now), null);
+  }
+
+  /**
+   * Like {@link #publishDueAudit()}, but publishes at most {@code maxEvents} events, those of the
+   * keys with the oldest event first (exit review RF12 of 00.84.20) - for a call on the thread of
+   * a request. The counts it does not reach stay held back, in their place, for the next call,
+   * sweep, purge or refusal of their key; none is lost or doubled. A caller that shares one
+   * budget across several policies subtracts the return value from it.
+   *
+   * @param maxEvents the most events to publish; at least one -
+   *                  {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} on a request thread
+   * @return the number of events published, at most {@code maxEvents}
+   * @throws IllegalArgumentException if {@code maxEvents} is less than one
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public int publishDueAudit(int maxEvents) {
+    Instant now = clock.instant();
+    return publish(now, refusalAudit.flushDue(now, maxEvents), null);
   }
 
   /**
@@ -529,7 +600,11 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * sweep. One request sweeps; concurrent ones skip. Without it, the trailing count of a burst
    * waited for the key's next refusal or a scheduled {@link #purgeOldEvents()}. The events stand
    * for refusals of earlier requests, not for the one that sweeps: they carry no correlation id
-   * (exit review RF11 of 00.84.20).
+   * (exit review RF11 of 00.84.20). RF12 of 00.84.20: at most
+   * {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} events, the oldest keys first - the request
+   * that sweeps publishes them synchronously before its own decision returns, so it must not
+   * carry the audit work of every held-back key. The rest waits for the next sweep, or for the
+   * key's next refusal.
    */
   private void sweepAuditIfDue(Instant now) {
     Instant last = lastAuditSweep.get();
@@ -537,7 +612,7 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
         || !now.isBefore(plusSaturating(last, RefusalAuditThrottle.INTERVAL))
         || now.isBefore(last);
     if (due && lastAuditSweep.compareAndSet(last, now)) {
-      publish(now, refusalAudit.flushDue(now), null);
+      publish(now, refusalAudit.flushDue(now, RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP), null);
     }
   }
 

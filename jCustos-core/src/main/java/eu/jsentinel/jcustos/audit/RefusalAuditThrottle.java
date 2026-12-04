@@ -49,7 +49,9 @@ import static java.util.Objects.requireNonNull;
  * the interval is published with the refusals counted since the previous event, itself included,
  * and starts the next interval. A clock that went back behind the previous event ends the interval
  * as well - fail towards more audit. Refusals counted after the last event of a key are published
- * by its next refusal, or by {@link #flushDue(Instant)}; {@link #flushAll(Instant)} publishes them
+ * by its next refusal, or by {@link #flushDue(Instant)}; {@link #flushDue(Instant, int)} returns
+ * at most {@code maxEvents} events per call, the aggregate's included, those of the keys with the
+ * oldest event first (since 00.84.20, exit review RF12); {@link #flushAll(Instant)} publishes them
  * whether due or not, for a producer that is shutting down (since 00.84.20, exit review RF10).
  * The throttle keeps its counts in memory only: what is still counted when the process ends
  * without such a flush is lost.</p>
@@ -101,6 +103,18 @@ public final class RefusalAuditThrottle<K> {
    * in the aggregate; see the class description.
    */
   public static final int MAX_TRACKED_KEYS = 10_000;
+
+  /**
+   * Events a flush on a request thread publishes at most: 256 (exit review RF12 of 00.84.20). A
+   * producer that flushes from the thread of an unrelated request - a sweep, or a clean-up the
+   * request triggers - passes it to {@link #flushDue(Instant, int)}, so that this request does not
+   * carry the audit work of every held-back key - up to {@code MAX_TRACKED_KEYS + 1} synchronous
+   * publications - before its own answer returns. What is left over is published by the next
+   * flush.
+   *
+   * @since 00.84.20
+   */
+  public static final int MAX_EVENTS_PER_SWEEP = 256;
 
   /**
    * One event to publish.
@@ -295,13 +309,38 @@ public final class RefusalAuditThrottle<K> {
 
   /**
    * Publishes what is counted and due - for every tracked key and the aggregate - and forgets the
-   * keys that have nothing counted and whose interval is over.
+   * keys that have nothing counted and whose interval is over. Unbounded: up to
+   * {@code maxTrackedKeys + 1} events. Meant for a call on a thread of its own, for instance a
+   * schedule; a flush on a request thread - a sweep, or a clean-up the request triggers - uses
+   * {@link #flushDue(Instant, int)}.
    *
    * @param now the current instant, from the producer's clock; non-null
    * @return the events to publish now; never {@code null}
    */
   public List<Publication<K>> flushDue(Instant now) {
-    return flush(now, false);
+    return flush(now, false, Integer.MAX_VALUE);
+  }
+
+  /**
+   * Publishes what is counted and due, at most {@code maxEvents} events (exit review RF12 of
+   * 00.84.20). The aggregate keeps its place among them, so that it is never starved by the keys;
+   * the keys follow the order of their last event, the oldest first. The flush stops as soon as
+   * {@code maxEvents} events are collected: the due keys it did not reach keep their counts and
+   * their place at the front of the order, and the next flush publishes them first. No count is
+   * lost or merged with another key's; a held-back count can only be published later - by the
+   * key's next refusal, or by a later flush. Idle keys are forgotten as far as the flush gets.
+   *
+   * @param now       the current instant, from the producer's clock; non-null
+   * @param maxEvents the most events to return; at least one -
+   *                  {@link #MAX_EVENTS_PER_SWEEP} for a sweep on a request thread
+   * @return the events to publish now, at most {@code maxEvents}; never {@code null}
+   * @since 00.84.20
+   */
+  public List<Publication<K>> flushDue(Instant now, int maxEvents) {
+    if (maxEvents < 1) {
+      throw new IllegalArgumentException("maxEvents must be >= 1, was " + maxEvents);
+    }
+    return flush(now, false, maxEvents);
   }
 
   /**
@@ -317,20 +356,25 @@ public final class RefusalAuditThrottle<K> {
    * @since 00.84.20
    */
   public List<Publication<K>> flushAll(Instant now) {
-    return flush(now, true);
+    return flush(now, true, Integer.MAX_VALUE);
   }
 
   /**
-   * Publishes what is counted - only what is due unless {@code all} - and forgets the idle keys.
+   * Publishes what is counted - only what is due unless {@code all}, at most {@code maxEvents}
+   * events - and forgets the idle keys it passes.
    */
-  private List<Publication<K>> flush(Instant now, boolean all) {
+  private List<Publication<K>> flush(Instant now, boolean all, int maxEvents) {
     requireNonNull(now, "now must not be null");
     List<Publication<K>> publications = new ArrayList<>();
     lock.lock();
     try {
+      // RF12: the aggregate is decided first and keeps its place within maxEvents - at most one
+      // event, never starved by a backlog of keys; it is still returned after them
+      int aggregateRefusals = aggregate.flush(now, interval, all);
+      int maxKeyEvents = aggregateRefusals > 0 ? maxEvents - 1 : maxEvents;
       List<Map.Entry<K, Slot>> published = new ArrayList<>();
       Iterator<Map.Entry<K, Slot>> entries = slots.entrySet().iterator();
-      while (entries.hasNext()) {
+      while (publications.size() < maxKeyEvents && entries.hasNext()) {
         Map.Entry<K, Slot> entry = entries.next();
         Slot slot = entry.getValue();
         if (slot.isIdle(now)) {
@@ -347,7 +391,7 @@ public final class RefusalAuditThrottle<K> {
       for (Map.Entry<K, Slot> entry : published) {
         slots.putLast(entry.getKey(), entry.getValue()); // ordered by the last event
       }
-      addAggregateIfAny(publications, aggregate.flush(now, interval, all));
+      addAggregateIfAny(publications, aggregateRefusals);
       return publications;
     } finally {
       lock.unlock();

@@ -34,6 +34,7 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.EnumMap;
@@ -44,6 +45,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -132,9 +134,15 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Decisions counted after the last event of a counter are published by the next
  * decision of that counter, by the first evaluation - of any attempt - a second or
- * more after the previous such sweep, which publishes every count whose second is
- * over, or by {@link #publishDueAudit(Instant)} (since 00.84.20, exit review RF10). A
- * service that receives no further evaluation publishes nothing more by itself: the
+ * more after the previous such sweep, which publishes the counts whose second is
+ * over, or by {@link #publishDueAudit(Instant)} (since 00.84.20, exit review RF10). The
+ * sweep runs on the thread of the evaluation that triggers it, before its decision
+ * returns, so it publishes at most {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP}
+ * events across all audit throttles - the counters with the oldest event first, starting
+ * each sweep at the next throttle - and leaves the rest to the following sweeps, at most one
+ * a second (since 00.84.20, exit review RF12); {@link #publishDueAudit(Instant)} has no such
+ * bound and belongs on a thread of its own, never on a request's. A service that receives
+ * no further evaluation publishes nothing more by itself: the
  * decisions held back at its last event stay counted until the next evaluation, so
  * schedule {@link #publishDueAudit(Instant)} - for instance once a minute - where a quiet
  * system must not hold back a count. The counts live in memory only: decisions still
@@ -201,6 +209,10 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    */
   private final Map<AbuseAttemptType,
       Map<AbuseDimension, Map<DecisionKind, RefusalAuditThrottle<String>>>> decisionAudit;
+  /** The throttles of {@link #decisionAudit} in a fixed order, for the sweep (RF12). */
+  private final List<AuditThrottle> auditThrottles;
+  /** Index of {@link #auditThrottles} the next sweep starts at, modulo its size (RF12). */
+  private final AtomicInteger nextSweepStart = new AtomicInteger();
   /** Instant of the last sweep of the audit throttles; {@code null} before the first. */
   private final AtomicReference<Instant> lastAuditSweep = new AtomicReference<>();
 
@@ -237,6 +249,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     this.maxEntries = maxEntries;
     this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
     this.decisionAudit = newDecisionAudit(maxEntries);
+    this.auditThrottles = listAuditThrottles(decisionAudit);
   }
 
   /** Package-visible for tests: number of tracked counter keys (JS-SEC-030 bound). */
@@ -519,7 +532,11 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   /**
    * Publishes the counted decisions whose second is over, of every counter, at most once per
    * {@link RefusalAuditThrottle#INTERVAL} - or at once when {@code now} lies before the previous
-   * sweep. One evaluation sweeps; concurrent ones skip.
+   * sweep. One evaluation sweeps; concurrent ones skip. RF12 of 00.84.20: at most
+   * {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} events across all throttles, so that the
+   * evaluation that sweeps does not carry the audit work of every held-back counter; each sweep
+   * starts at the throttle after the one the previous sweep started at, so that a backlog in one
+   * throttle cannot starve the others.
    */
   private void sweepAuditIfDue(Instant now) {
     Instant last = lastAuditSweep.get();
@@ -529,7 +546,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (!due || !lastAuditSweep.compareAndSet(last, now)) {
       return;
     }
-    flushAudit(now, false);
+    int start = Math.floorMod(nextSweepStart.getAndIncrement(), auditThrottles.size());
+    flushAudit(now, false, start, RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP);
   }
 
   /**
@@ -537,7 +555,9 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * {@link RateLimitExceeded} per counter and kind of decision (exit review RF10). Evaluations
    * do this themselves at most once a second; a service that may see no further evaluation -
    * a quiet system after a burst - needs it scheduled, for instance once a minute, or the
-   * trailing count of the burst waits for the next evaluation.
+   * trailing count of the burst waits for the next evaluation. It publishes every due count
+   * before it returns, one event per held-back counter and kind of decision: call it on a
+   * thread of its own, not on the thread of a request (exit review RF12 of 00.84.20).
    *
    * @param now the current instant, from the clock that sets {@link AbuseAttemptContext#at()};
    *            non-null
@@ -546,7 +566,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    */
   @ExperimentalJCustosApi
   public int publishDueAudit(Instant now) {
-    return flushAudit(Objects.requireNonNull(now, "now"), false);
+    return flushAudit(Objects.requireNonNull(now, "now"), false, 0, Integer.MAX_VALUE);
   }
 
   /**
@@ -564,29 +584,46 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    */
   @ExperimentalJCustosApi
   public int flushAudit(Instant now) {
-    return flushAudit(Objects.requireNonNull(now, "now"), true);
+    return flushAudit(Objects.requireNonNull(now, "now"), true, 0, Integer.MAX_VALUE);
   }
 
   /**
-   * Publishes what the audit throttles release - only what is due unless {@code all}.
+   * Publishes what the audit throttles release - only what is due unless {@code all} - starting
+   * at the throttle {@code start} of {@link #auditThrottles} and stopping once {@code maxEvents}
+   * events are published (RF12); {@code all} ignores the bound.
    *
    * @return the number of events published
    */
-  private int flushAudit(Instant now, boolean all) {
+  private int flushAudit(Instant now, boolean all, int start, int maxEvents) {
     int published = 0;
-    for (var byDimension : decisionAudit.entrySet()) {
-      for (var byKind : byDimension.getValue().entrySet()) {
-        for (var throttle : byKind.getValue().entrySet()) {
-          List<RefusalAuditThrottle.Publication<String>> publications = all
-              ? throttle.getValue().flushAll(now)
-              : throttle.getValue().flushDue(now);
-          publishAll(now, byDimension.getKey(), byKind.getKey(), throttle.getKey(), publications,
-              null);
-          published += publications.size();
-        }
-      }
+    int size = auditThrottles.size();
+    for (int i = 0; i < size && (all || published < maxEvents); i++) {
+      AuditThrottle audit = auditThrottles.get((start + i) % size);
+      List<RefusalAuditThrottle.Publication<String>> publications = all
+          ? audit.throttle().flushAll(now)
+          : audit.throttle().flushDue(now, maxEvents - published);
+      publishAll(now, audit.attemptType(), audit.dimension(), audit.kind(), publications, null);
+      published += publications.size();
     }
     return published;
+  }
+
+  /**
+   * One audit throttle together with the attempt type, dimension and kind of decision it counts.
+   */
+  private record AuditThrottle(AbuseAttemptType attemptType, AbuseDimension dimension,
+                               DecisionKind kind, RefusalAuditThrottle<String> throttle) {
+  }
+
+  /** @return the audit throttles of {@code decisionAudit} in a fixed order */
+  private static List<AuditThrottle> listAuditThrottles(Map<AbuseAttemptType,
+      Map<AbuseDimension, Map<DecisionKind, RefusalAuditThrottle<String>>>> decisionAudit) {
+    List<AuditThrottle> throttles = new ArrayList<>();
+    decisionAudit.forEach((attemptType, byDimension) ->
+        byDimension.forEach((dimension, byKind) ->
+            byKind.forEach((kind, throttle) ->
+                throttles.add(new AuditThrottle(attemptType, dimension, kind, throttle)))));
+    return List.copyOf(throttles);
   }
 
   /**

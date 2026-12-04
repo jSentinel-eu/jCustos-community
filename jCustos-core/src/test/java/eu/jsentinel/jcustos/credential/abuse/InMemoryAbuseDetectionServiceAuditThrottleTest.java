@@ -467,10 +467,98 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
 
     long decisions = 2L * usernames.size();
     assertEquals(decisions, audit.sum() + throttle.pendingRefusals(), "no decision lost");
+    int before = audit.events.size();
     service.evaluate(login("carol", at.plus(SECOND)));
-    assertEquals(decisions, audit.sum(), "the sweep publishes the rest");
+    assertEquals(RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP, audit.events.size() - before,
+        "RF12 of 00.84.20: the sweep publishes at most 256 events, the aggregate among them");
     assertEquals(4, audit.of("").stream().mapToLong(RateLimitExceeded::eventsInWindow).sum(),
         "the two untracked counters, evaluated twice each");
+    service.publishDueAudit(at.plus(SECOND));
+    assertEquals(decisions, audit.sum(), "publishDueAudit publishes the rest, unbounded");
+  }
+
+  /** {@code count} fresh user names, each blocked at {@code at} and evaluated twice: one held back. */
+  private static List<String> blockTwice(InMemoryAbuseDetectionService service, String prefix,
+                                         int count, Instant at) {
+    List<String> usernames = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      String username = prefix + i;
+      usernames.add(username);
+      service.recordOutcome(login(username, at), AttemptOutcome.FAILURE);
+      evaluateBlocked(service, username, at, 2);
+    }
+    return usernames;
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: 1 000 counters with held-back blocks - the sweeping evaluation publishes at most 256 events, the next sweeps the rest")
+  void sweepOnAnEvaluationThreadIsBounded() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(BLOCK_AFTER_ONE_FAILURE, audit);
+    int counters = 1_000;
+    int max = RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP;
+    Instant at = T0.plusMillis(1);
+    blockTwice(service, "user", counters, at);
+    assertEquals(counters, audit.events.size());
+    RefusalAuditThrottle<String> throttle =
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
+            InMemoryAbuseDetectionService.DecisionKind.BLOCK);
+    assertEquals(counters, throttle.pendingRefusals());
+
+    int sweeps = 0;
+    while (throttle.pendingRefusals() > 0) {
+      at = at.plus(SECOND);
+      int before = audit.events.size();
+      assertSame(AbuseDecision.Allow.INSTANCE, service.evaluate(login("carol", at)));
+      int swept = audit.events.size() - before;
+      assertTrue(swept > 0 && swept <= max, "every sweep is bounded: " + swept);
+      sweeps++;
+    }
+    assertEquals((counters + max - 1) / max, sweeps);
+    assertEquals(2L * counters, audit.sum(), "summed: every block once, none lost, none doubled");
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: a lasting backlog in one audit throttle does not starve the held-back count of another")
+  void sweepRotatesOverTheThrottles() {
+    Audit audit = new Audit();
+    String address = "198.51.100.7";
+    AbuseLimitsPolicy blockAfterOne = AbuseLimitsPolicy.builder()
+        .with(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(
+            WINDOW, 0, 0, 1, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .with(AbuseAttemptType.LOGIN, AbuseDimension.CLIENT_ADDRESS, new AbuseLimitsPolicy.Limit(
+            WINDOW, 0, 0, 1, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .build();
+    InMemoryAbuseDetectionService service = new InMemoryAbuseDetectionService(blockAfterOne, audit);
+    AbuseAttemptContext fromAddress = new AbuseAttemptContext(AbuseAttemptType.LOGIN,
+        Optional.empty(), Optional.of(address), TenantId.DEFAULT, T0);
+    service.recordOutcome(fromAddress, AttemptOutcome.FAILURE);
+    for (int i = 0; i < 2; i++) { // one event, one block held back
+      assertInstanceOf(AbuseDecision.Block.class, service.evaluate(fromAddress));
+    }
+    String scope = "LOGIN/CLIENT_ADDRESS";
+    assertEquals(1, audit.events.stream().filter(e -> e.scope().equals(scope)).count());
+
+    // every second 300 fresh user names leave a held-back block each - more than one sweep
+    // publishes - in the user-name throttle, which the sweep visits before the address throttle
+    Instant at = T0;
+    int throttles = AbuseAttemptType.values().length * AbuseDimension.values().length
+        * InMemoryAbuseDetectionService.DecisionKind.values().length;
+    boolean swept = false;
+    for (int second = 0; second < throttles && !swept; second++) {
+      blockTwice(service, "s" + second + "-", 300, at);
+      at = at.plus(SECOND);
+      int before = audit.events.size();
+      service.evaluate(login("carol", at));
+      assertTrue(audit.events.size() - before <= RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP);
+      swept = audit.events.stream().filter(e -> e.scope().equals(scope)).count() == 2;
+    }
+    assertTrue(swept, "a later sweep starts at another throttle and reaches the address count");
+    RateLimitExceeded event = audit.events.stream().filter(e -> e.scope().equals(scope))
+        .toList().get(1);
+    assertEquals(address, event.subjectId());
+    assertEquals(1, event.eventsInWindow());
   }
 
   @Test

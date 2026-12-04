@@ -79,6 +79,64 @@ class RefusalAuditThrottleTest {
   void defaults() {
     assertEquals(Duration.ofSeconds(1), RefusalAuditThrottle.INTERVAL);
     assertEquals(10_000, RefusalAuditThrottle.MAX_TRACKED_KEYS);
+    assertEquals(256, RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP);
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: 10 000 keys with held-back refusals - a bounded flush publishes at most 256, the oldest first, the next ones the rest")
+  void boundedFlushPublishesTheOldestKeysFirstAndLeavesTheRest() {
+    RefusalAuditThrottle<String> throttle = new RefusalAuditThrottle<>();
+    int keys = RefusalAuditThrottle.MAX_TRACKED_KEYS;
+    int max = RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP;
+    List<Publication<String>> published = new ArrayList<>();
+    long refused = 0;
+    for (int i = 0; i < keys; i++) {
+      refused += refuse(throttle, "k" + i, T0.plusNanos(i), 2, published); // one held back each
+    }
+    assertEquals(keys, published.size());
+    assertEquals(keys, throttle.pendingRefusals());
+
+    Instant due = T0.plus(SECOND).plusNanos(keys);
+    List<Publication<String>> first = throttle.flushDue(due, max);
+    assertEquals(max, first.size(), "at most 256 events in one flush");
+    for (int i = 0; i < max; i++) {
+      assertEquals(ofKey("k" + i, 1), first.get(i), "the keys with the oldest event first");
+    }
+    assertEquals(keys - max, throttle.pendingRefusals(), "the rest stays counted");
+    assertEquals(keys, throttle.trackedKeyCount(), "no key is dropped");
+    published.addAll(first);
+
+    int flushes = 1;
+    List<Publication<String>> next;
+    while (!(next = throttle.flushDue(due, max)).isEmpty()) {
+      assertTrue(next.size() <= max, "every flush is bounded: " + next.size());
+      assertEquals(ofKey("k" + (flushes * max), 1), next.getFirst(),
+          "the next flush continues where the previous one stopped");
+      published.addAll(next);
+      flushes++;
+    }
+    assertEquals((keys + max - 1) / max, flushes);
+    assertEquals(0, throttle.pendingRefusals());
+    assertEquals(refused, published.stream().mapToLong(Publication::refusals).sum(),
+        "every refusal is published once, none lost, none doubled");
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: the aggregate keeps its place within the bound of a flush, behind the keys")
+  void boundedFlushKeepsThePlaceOfTheAggregate() {
+    RefusalAuditThrottle<String> throttle = bounded(2);
+    List<Publication<String>> published = new ArrayList<>();
+    refuse(throttle, A, T0, 2, published);
+    refuse(throttle, B, T0.plusMillis(1), 2, published);
+    refuse(throttle, C, T0.plusMillis(2), 2, published); // beyond the bound: the aggregate
+    assertEquals(List.of(ofKey(A, 1), ofKey(B, 1), aggregate(1)), published);
+
+    Instant due = T0.plusMillis(2).plus(SECOND);
+    assertEquals(List.of(ofKey(A, 1), aggregate(1)), throttle.flushDue(due, 2),
+        "one key and the aggregate");
+    assertEquals(List.of(ofKey(B, 1)), throttle.flushDue(due, 2), "the next flush: the rest");
+    assertEquals(List.of(), throttle.flushDue(due, 2));
+    assertEquals(0, throttle.pendingRefusals());
   }
 
   @Test
@@ -324,6 +382,8 @@ class RefusalAuditThrottleTest {
     assertThrows(NullPointerException.class, () -> throttle.refused(null, T0));
     assertThrows(NullPointerException.class, () -> throttle.refused(A, null));
     assertThrows(NullPointerException.class, () -> throttle.flushDue(null));
+    assertThrows(NullPointerException.class, () -> throttle.flushDue(null, 1));
+    assertThrows(IllegalArgumentException.class, () -> throttle.flushDue(T0, 0));
     assertThrows(NullPointerException.class, () -> throttle.flushAll(null));
     assertThrows(NullPointerException.class, () -> throttle.refused(null, T0, true));
     assertThrows(NullPointerException.class, () -> throttle.lastEventAt(null));

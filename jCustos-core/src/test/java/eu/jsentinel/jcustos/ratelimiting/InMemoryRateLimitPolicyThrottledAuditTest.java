@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -333,6 +334,104 @@ class InMemoryRateLimitPolicyThrottledAuditTest {
     assertEquals(throttled, audit.sum());
     assertEquals(4, audit.sum(InMemoryRateLimitPolicy.UNTRACKED_KEYS_AUDIT_SCOPE),
         "the two untracked keys, throttled twice each");
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: 10 000 keys with held-back throttles - the sweeping request publishes at most 256 events, the next sweeps the rest")
+  void sweepOnARequestThreadIsBounded() {
+    Audit audit = new Audit();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(audit, clock);
+    int keys = RefusalAuditThrottle.MAX_TRACKED_KEYS;
+    int max = RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP;
+    List<RateLimitKey> attacker = new ArrayList<>();
+    for (int i = 0; i < keys; i++) {
+      RateLimitKey key = new RateLimitKey(TenantId.DEFAULT, "ip:10.1." + (i / 256) + "." + (i % 256));
+      attacker.add(key);
+      exhaust(policy, key);
+    }
+    clock.set(T0.plusMillis(1));
+    for (RateLimitKey key : attacker) {
+      throttle(policy, key, 2); // one event, one throttle held back
+    }
+    long throttled = 2L * keys;
+    assertEquals(keys, audit.events.size());
+    assertEquals(keys, policy.refusalAudit().pendingRefusals());
+
+    // a second later a regular user's request arrives first and runs the sweep
+    Instant at = T0.plusMillis(1).plus(SECOND);
+    clock.set(at);
+    int before = audit.events.size();
+    exhaust(policy, ALICE);
+    int swept = audit.events.size() - before;
+    assertEquals(max, swept, "the sweeping request publishes at most 256 events, not 10 000");
+    assertEquals(keys - max, policy.refusalAudit().pendingRefusals(), "the rest waits");
+    assertEquals(throttled, audit.sum() + policy.refusalAudit().pendingRefusals(), "nothing lost");
+
+    // the following sweeps, one a second, publish the rest - each one bounded as well
+    int sweeps = 1;
+    for (int i = 0; policy.refusalAudit().pendingRefusals() > 0; i++) {
+      at = at.plus(SECOND);
+      clock.set(at);
+      before = audit.events.size();
+      exhaust(policy, new RateLimitKey(TenantId.DEFAULT, "subject:regular-" + i));
+      swept = audit.events.size() - before;
+      assertTrue(swept > 0 && swept <= max, "every sweep is bounded: " + swept);
+      sweeps++;
+    }
+    assertEquals((keys + max - 1) / max, sweeps);
+    assertEquals(throttled, audit.sum(), "summed: every throttle once, none lost, none doubled");
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: purgeOldEvents(int) and publishDueAudit(int) publish at most so many events, purge the store in full and lose nothing")
+  void boundedPurgeAndPublication() {
+    Audit audit = new Audit();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(audit, clock);
+    int keys = 600;
+    List<RateLimitKey> attacker = new ArrayList<>();
+    for (int i = 0; i < keys; i++) {
+      RateLimitKey key = new RateLimitKey(TenantId.DEFAULT, "ip:10.2." + (i / 256) + "." + (i % 256));
+      attacker.add(key);
+      exhaust(policy, key);
+    }
+    clock.set(T0.plusMillis(1));
+    for (RateLimitKey key : attacker) {
+      throttle(policy, key, 2); // one event, one throttle held back
+    }
+    long throttled = 2L * keys;
+    assertEquals(keys, policy.refusalAudit().pendingRefusals());
+
+    // a second later: nothing published by a request yet, a bounded purge runs on a request thread
+    clock.set(T0.plusMillis(1).plus(SECOND));
+    int before = audit.events.size();
+    policy.purgeOldEvents(100);
+    assertEquals(100, audit.events.size() - before, "the purge publishes at most 100 events");
+    assertEquals(keys - 100, policy.refusalAudit().pendingRefusals(), "the rest waits");
+
+    before = audit.events.size();
+    assertEquals(0, policy.purgeOldEvents(0), "nothing in the store is older than the window");
+    assertEquals(before, audit.events.size(), "zero publishes nothing");
+
+    assertEquals(200, policy.publishDueAudit(200), "at most 200, reported");
+    assertEquals(keys - 300, policy.refusalAudit().pendingRefusals());
+    assertEquals(keys - 300, policy.publishDueAudit(keys), "the rest, fewer than the bound");
+    assertEquals(0, policy.publishDueAudit(1), "nothing left");
+    assertEquals(throttled, audit.sum(), "summed: every throttle once, none lost, none doubled");
+
+    // the store is purged in full however small the audit bound
+    clock.set(T0.plus(WINDOW).plus(SECOND));
+    assertEquals(keys, policy.purgeOldEvents(0), "the admitted events of the window are removed");
+    assertEquals(throttled, audit.sum());
+  }
+
+  @Test
+  @DisplayName("RF12 of 00.84.20: the bounded overloads refuse a bound below their minimum")
+  void boundedOverloadsCheckTheirBound() {
+    InMemoryRateLimitPolicy policy = policy(new Audit(), new SettableClock(T0));
+    assertThrows(IllegalArgumentException.class, () -> policy.purgeOldEvents(-1));
+    assertThrows(IllegalArgumentException.class, () -> policy.publishDueAudit(0));
   }
 
   @Test
