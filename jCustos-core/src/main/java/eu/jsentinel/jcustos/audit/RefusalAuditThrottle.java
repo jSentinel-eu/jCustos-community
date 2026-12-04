@@ -26,6 +26,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static java.util.Objects.requireNonNull;
@@ -49,6 +50,18 @@ import static java.util.Objects.requireNonNull;
  * and starts the next interval. A clock that went back behind the previous event ends the interval
  * as well - fail towards more audit. Refusals counted after the last event of a key are published
  * by its next refusal, or by {@link #flushDue(Instant)}.</p>
+ *
+ * <p>Immediate refusals (since 00.84.20, exit review RF09): a producer that must not hold a
+ * refusal back - {@code InMemoryAbuseDetectionService} for the start of a stronger reaction,
+ * such as the first block after delays - passes it to {@link #refused(Object, Instant, boolean)}
+ * with {@code immediately} set. It is published at once with the refusals counted before it, as
+ * if its interval were over, and starts the next interval. {@link #lastEventAt(Object)} tells
+ * such a producer when a key last published. Immediate refusals of tracked keys are outside the
+ * bound of events per interval below; the producer bounds them itself. For a key that is not
+ * tracked because every slot is taken the flag has no effect: the aggregate has lost the key
+ * anyway, so the refusal is counted there like any other, and the aggregate keeps to one event
+ * per interval whatever a producer passes - a flood of immediate refusals beyond the bound cannot
+ * drive the audit volume.</p>
  *
  * <p>Bounded: at most {@code maxTrackedKeys} keys ({@link #MAX_TRACKED_KEYS} by default), ordered
  * by their last event. A key that refuses for the first time while every slot is taken makes room
@@ -152,11 +165,12 @@ public final class RefusalAuditThrottle<K> {
     /**
      * Counts {@code refusals} and decides whether they are published now.
      *
+     * @param immediately publish now, even within the interval of the last event
      * @return the refusals to publish now, or {@code 0} to hold them back
      */
-    private int count(Instant now, Duration interval, long refusals) {
+    private int count(Instant now, Duration interval, long refusals, boolean immediately) {
       long total = pending + refusals;
-      if (isDue(now) || total >= Integer.MAX_VALUE) {
+      if (immediately || isDue(now) || total >= Integer.MAX_VALUE) {
         return publish(now, interval, total);
       }
       pending = total;
@@ -224,6 +238,27 @@ public final class RefusalAuditThrottle<K> {
    *         {@code null}
    */
   public List<Publication<K>> refused(K key, Instant now) {
+    return refused(key, now, false);
+  }
+
+  /**
+   * Counts one refusal of {@code key}, published at once when {@code immediately} is set.
+   *
+   * <p>With {@code immediately} the refusal of a tracked key - or of a key that gets a slot now -
+   * is published together with the refusals counted before it, even within the interval of the
+   * key's last event, and starts the next interval. If the key is not tracked because every slot
+   * is taken, the flag is ignored: the refusal is counted in the aggregate like any other, which
+   * publishes at most once per interval (CWE-779). Without the flag, this is
+   * {@link #refused(Object, Instant)}.</p>
+   *
+   * @param key         the refused key; non-null
+   * @param now         the instant of the refusal, from the producer's clock; non-null
+   * @param immediately publish now instead of holding the refusal back within the interval;
+   *                    ignored for a key beyond the bound
+   * @return the events to publish now; never {@code null}
+   * @since 00.84.20
+   */
+  public List<Publication<K>> refused(K key, Instant now, boolean immediately) {
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
     List<Publication<K>> publications = new ArrayList<>(1);
@@ -232,14 +267,16 @@ public final class RefusalAuditThrottle<K> {
       Slot slot = slots.get(key);
       if (slot == null) {
         if (slots.size() >= maxTrackedKeys && !evictOldest(now, publications)) {
-          // every tracked key published within the last interval: count it in the aggregate
-          addAggregateIfAny(publications, aggregate.count(now, interval, 1));
+          // every tracked key published within the last interval: count it in the aggregate.
+          // RF09 (CWE-779): never immediately - the aggregate has lost the key, and an immediate
+          // aggregate event per refusal would let a flood of untracked keys drive the volume
+          addAggregateIfAny(publications, aggregate.count(now, interval, 1, false));
           return publications;
         }
         slot = new Slot();
         slots.put(key, slot);
       }
-      int refusals = slot.count(now, interval, 1);
+      int refusals = slot.count(now, interval, 1, immediately);
       if (refusals > 0) {
         slots.putLast(key, slot); // ordered by the last event
         publications.add(new Publication.OfKey<>(key, refusals));
@@ -288,6 +325,25 @@ public final class RefusalAuditThrottle<K> {
     }
   }
 
+  /**
+   * The instant of the last event of {@code key}.
+   *
+   * @param key the key; non-null
+   * @return the instant of the key's last event; empty when the key is not tracked - it never
+   *     published, or it was forgotten or evicted since
+   * @since 00.84.20
+   */
+  public Optional<Instant> lastEventAt(K key) {
+    requireNonNull(key, "key must not be null");
+    lock.lock();
+    try {
+      Slot slot = slots.get(key);
+      return slot == null ? Optional.empty() : Optional.ofNullable(slot.lastPublished);
+    } finally {
+      lock.unlock();
+    }
+  }
+
   /** @return the number of keys tracked individually */
   public int trackedKeyCount() {
     lock.lock();
@@ -326,7 +382,7 @@ public final class RefusalAuditThrottle<K> {
     slots.pollFirstEntry();
     long carried = oldest.getValue().pending;
     if (carried > 0) {
-      addAggregateIfAny(publications, aggregate.count(now, interval, carried));
+      addAggregateIfAny(publications, aggregate.count(now, interval, carried, false));
     }
     return true;
   }

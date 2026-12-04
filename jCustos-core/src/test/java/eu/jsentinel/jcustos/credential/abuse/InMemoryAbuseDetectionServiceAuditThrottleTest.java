@@ -136,6 +136,153 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
     assertEquals(1_001, audit.sum(), "summed: every blocked attempt, once");
   }
 
+  /** One failed login: evaluated, then recorded as a failure, both at {@code at}. */
+  private static AbuseDecision failedLogin(InMemoryAbuseDetectionService service, String username,
+                                           Instant at) {
+    AbuseDecision decision = service.evaluate(login(username, at));
+    service.recordOutcome(login(username, at), AttemptOutcome.FAILURE);
+    return decision;
+  }
+
+  @Test
+  @DisplayName("RF09: a slow attacker under defaults() - the events of the blocks differ from those of the delays")
+  void slowAttackerEventsNameTheKindOfDecision() {
+    Audit audit = new Audit();
+    AbuseLimitsPolicy.Limit limit = AbuseLimitsPolicy.defaults()
+        .limit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME).orElseThrow();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit);
+    List<AbuseDecision> decisions = new ArrayList<>();
+    for (int attempt = 0; attempt < 20; attempt++) {
+      decisions.add(failedLogin(service, "victim", T0.plusSeconds(2L * attempt)));
+    }
+    assertInstanceOf(AbuseDecision.Block.class, decisions.get(15), "attempt 16 is blocked");
+    List<AbuseDecision> reported = decisions.stream()
+        .filter(decision -> !(decision instanceof AbuseDecision.Allow)).toList();
+    assertEquals(15, audit.events.size(), "every decision two seconds apart has an event");
+    for (int i = 0; i < reported.size(); i++) {
+      RateLimitExceeded event = audit.events.get(i);
+      int expected = switch (reported.get(i)) {
+        case AbuseDecision.Delay _ -> limit.delayAt();
+        case AbuseDecision.RequireAdditionalCheck _ -> limit.stepUpAt();
+        case AbuseDecision.Block _ -> limit.blockAt();
+        case AbuseDecision.Allow _ -> throw new AssertionError("Allow is not reported");
+      };
+      assertEquals(expected, event.limit(), "limit names the kind of decision " + i);
+      assertEquals(1, event.eventsInWindow());
+      assertEquals("victim", event.subjectId());
+    }
+    RateLimitExceeded blockOfAttempt16 = audit.events.get(10);
+    assertEquals(T0.plusSeconds(30), blockOfAttempt16.timestamp());
+    assertEquals(limit.blockAt(), blockOfAttempt16.limit(), "the start of the block is recognisable");
+    assertEquals(List.of(5, 5, 5, 5, 5, 10, 10, 10, 10, 10, 15, 15, 15, 15, 15),
+        audit.events.stream().map(RateLimitExceeded::limit).toList());
+  }
+
+  @Test
+  @DisplayName("RF09: a burst of 20 failures in 100 ms publishes the block event of victim2 during the burst")
+  void burstPublishesTheStartOfTheBlockAtOnce() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit);
+    Instant blockStart = null;
+    for (int attempt = 0; attempt < 20; attempt++) {
+      Instant at = T0.plusMillis(5L * attempt);
+      AbuseDecision decision = failedLogin(service, "victim2", at);
+      if (decision instanceof AbuseDecision.Block && blockStart == null) {
+        blockStart = at;
+        List<RateLimitExceeded> blocks = audit.of("victim2").stream()
+            .filter(event -> event.limit() == 15).toList();
+        assertEquals(1, blocks.size(), "the first block is published by the attempt itself");
+        assertEquals(at, blocks.getFirst().timestamp());
+      }
+    }
+    assertEquals(T0.plusMillis(75), blockStart, "attempt 16 is the first block");
+    assertEquals(List.of(5, 10, 15),
+        audit.of("victim2").stream().map(RateLimitExceeded::limit).toList(),
+        "one event per kind within the second: delay, step-up, block");
+    assertEquals(3, audit.sum());
+    InMemoryAbuseDetectionService.DecisionKind block =
+        InMemoryAbuseDetectionService.DecisionKind.BLOCK;
+    assertEquals(4, service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, block)
+        .pendingRefusals(), "the further blocks are counted, as before");
+  }
+
+  @Test
+  @DisplayName("RF09: a block stronger than the counter's latest event publishes within the second of an earlier block")
+  void escalationAfterADelayEventIsNotHeldBack() {
+    Audit audit = new Audit();
+    AbuseLimitsPolicy delayAtOneBlockAtTwo = AbuseLimitsPolicy.builder()
+        .with(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(
+            WINDOW, 1, 0, 2, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .build();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(delayAtOneBlockAtTwo, audit);
+    service.recordOutcome(login("dave", T0), AttemptOutcome.FAILURE);
+    assertInstanceOf(AbuseDecision.Delay.class, failedLogin(service, "dave", T0.plusMillis(1)));
+    evaluateBlocked(service, "dave", T0.plusMillis(2), 1);
+    evaluateBlocked(service, "dave", T0.plusMillis(3), 1);
+    assertEquals(List.of(1, 2), audit.events.stream().map(RateLimitExceeded::limit).toList());
+    service.recordOutcome(login("dave", T0.plusMillis(3)), AttemptOutcome.SUCCESS);
+
+    // a second episode: its delay is due, its block falls into the second of the first block
+    Instant delayAt = T0.plusMillis(1_001).plusNanos(500_000);
+    service.recordOutcome(login("dave", delayAt), AttemptOutcome.FAILURE);
+    assertInstanceOf(AbuseDecision.Delay.class, failedLogin(service, "dave", delayAt));
+    Instant blockAt = delayAt.plusNanos(100_000);
+    evaluateBlocked(service, "dave", blockAt, 1);
+    assertEquals(4, audit.events.size(), "the block after the delay is not held back");
+    RateLimitExceeded block = audit.events.get(3);
+    assertEquals(2, block.limit());
+    assertEquals(blockAt, block.timestamp());
+    assertEquals(2, block.eventsInWindow(), "the block held back at 3 ms and this one");
+
+    evaluateBlocked(service, "dave", blockAt.plusNanos(1), 1);
+    assertEquals(4, audit.events.size(), "a further block within the second is held back again");
+  }
+
+  @Test
+  @DisplayName("RF09 (CWE-779): a flood of an escalating counter beyond the bound yields at most one aggregate event a second")
+  void escalationBeyondTheBoundDoesNotDriveTheAggregate() {
+    Audit audit = new Audit();
+    AbuseLimitsPolicy delayAtOneBlockAtTwo = AbuseLimitsPolicy.builder()
+        .with(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(
+            WINDOW, 1, 0, 2, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .build();
+    // the default maxEntries, so that no counter is evicted and the audit bound is the default
+    int bound = RefusalAuditThrottle.MAX_TRACKED_KEYS;
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(delayAtOneBlockAtTwo, audit);
+    // fill every slot of the block throttle with counters that published within this second
+    Instant fill = T0.plusMillis(1);
+    for (int i = 0; i < bound; i++) {
+      String filler = "filler" + i;
+      service.recordOutcome(login(filler, T0), AttemptOutcome.FAILURE);
+      service.recordOutcome(login(filler, T0), AttemptOutcome.FAILURE);
+      evaluateBlocked(service, filler, fill, 1);
+    }
+    InMemoryAbuseDetectionService.DecisionKind block =
+        InMemoryAbuseDetectionService.DecisionKind.BLOCK;
+    RefusalAuditThrottle<String> blockAudit =
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, block);
+    assertEquals(bound, blockAudit.trackedKeyCount(), "every slot is taken");
+
+    // dave's delay event makes each of his blocks an escalation, but he gets no block slot
+    service.recordOutcome(login("dave", T0), AttemptOutcome.FAILURE);
+    assertInstanceOf(AbuseDecision.Delay.class, failedLogin(service, "dave", T0.plusMillis(2)));
+    int flood = 1_000;
+    evaluateBlocked(service, "dave", T0.plusMillis(3), flood);
+
+    List<RateLimitExceeded> aggregated = audit.of("");
+    assertEquals(1, aggregated.size(), "one aggregate event within the second, not one per block");
+    assertEquals(2, aggregated.getFirst().limit(), "the aggregate reports blocks");
+    assertEquals(bound + 2, audit.events.size(), "the fillers, dave's delay and the aggregate");
+    assertEquals(bound + 1 + flood, audit.sum() + blockAudit.pendingRefusals()
+        + service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
+            InMemoryAbuseDetectionService.DecisionKind.DELAY).pendingRefusals(),
+        "no decision lost");
+  }
+
   @Test
   @DisplayName("two counters are audited independently")
   void countersAreIndependent() {
@@ -175,7 +322,8 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
     assertEquals(24, swept.eventsInWindow(), "the trailing burst, published by the sweep");
     assertEquals(25, audit.sum());
     RefusalAuditThrottle<String> throttle =
-        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME);
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
+            InMemoryAbuseDetectionService.DecisionKind.BLOCK);
     assertEquals(0, throttle.pendingRefusals());
 
     service.evaluate(login("carol", T0.plusSeconds(5)));
@@ -230,7 +378,8 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
       evaluateBlocked(service, username, at, 2);
     }
     RefusalAuditThrottle<String> throttle =
-        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME);
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
+            InMemoryAbuseDetectionService.DecisionKind.BLOCK);
     assertEquals(3, throttle.trackedKeyCount(), "the bound of the counters caps the audit counts");
     assertEquals(4, audit.events.size(), "one event per tracked counter plus the aggregate");
     assertEquals(1, audit.of("").size());
@@ -254,7 +403,8 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
       evaluateBlocked(service, username, at, 2);
     }
     RefusalAuditThrottle<String> throttle =
-        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME);
+        service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
+            InMemoryAbuseDetectionService.DecisionKind.BLOCK);
     assertEquals(bound, throttle.trackedKeyCount(), "the bound holds");
     List<RateLimitExceeded> aggregated = audit.of("");
     assertEquals(1, aggregated.size(), "one aggregate event, at once");

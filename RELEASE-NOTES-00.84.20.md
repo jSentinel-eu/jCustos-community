@@ -33,15 +33,25 @@ flood of audit entries.
   each throttle still publishes one event. The first request at least one second after the previous sweep, for any
   key, publishes the counts that are due. An idle policy reports held-back counts only when `purgeOldEvents()`
   runs, so schedule it.
-- `InMemoryAbuseDetectionService` audits its decisions at most once a second per counter, and every event names its
-  counter: the canonical user name for `USERNAME`, the client address for `CLIENT_ADDRESS`, empty for `TENANT` and
-  `GLOBAL`. Before, an event named the user of whichever attempt published it, who could be credited with hundreds
-  of blocks a flood from the same address had caused. The audit throttles honour the configured `maxEntries`
-  bound (JS-SEC-030).
+- `InMemoryAbuseDetectionService` audits its decisions at most once a second per counter and kind of decision, and
+  every event names its counter: the canonical user name for `USERNAME`, the client address for `CLIENT_ADDRESS`,
+  empty for `TENANT` and `GLOBAL`. Before, an event named the user of whichever attempt published it, who could be
+  credited with hundreds of blocks a flood from the same address had caused. The audit throttles honour the
+  configured `maxEntries` bound (JS-SEC-030).
+- Its events name the kind of decision in `limit` (exit review RF09, CWE-778): the dimension's `delayAt` for
+  delays, `stepUpAt` for step-ups and `blockAt` for blocks. Until 00.84.10 `limit` was always the block threshold
+  and `eventsInWindow >= limit`, with `eventsInWindow` the counter's count, marked a block. Now that
+  `eventsInWindow` is a number of decisions, `limit` takes over that role, so a block - for `RESET_REQUEST`
+  recorded nowhere else - can still be told from a delay. A decision
+  stronger than the counter's latest event, such as the first block after delays, is published at once instead of
+  being held back for up to a second. This never lifts the bound of the audit volume: a counter beyond the bound of
+  tracked counters is counted in the aggregate event, which stays at one event a second. A dimension configured with a step-up threshold only now publishes its
+  step-ups. `RefusalAuditThrottle` gains `refused(key, now, immediately)` and `lastEventAt(key)` for this.
 
 **Consumers:** for these producers `RateLimitExceeded.eventsInWindow` is the number of refusals or decisions an
-event stands for; sum it instead of counting events. `subjectId` of abuse-detection events names the counter. Do
-not compare event counts or per-subject counts across this upgrade.
+event stands for; sum it instead of counting events. `subjectId` of abuse-detection events names the counter, and
+`limit` the kind of decision: alert on blocks with `limit == blockAt` of the scope's dimension, not with
+`eventsInWindow >= limit`. Do not compare event counts or per-subject counts across this upgrade.
 
 ## The library sign-in and OIDC logout views are translatable (1e1172c2, follow-up of F29)
 
@@ -69,4 +79,5 @@ reports.
 ## Upgrading
 
 Raise the jCustos modules to 00.84.20. Authors of a persistent refresh-token family store check `classify` against
-the updated contract. Dashboards and alerts that count `RateLimitExceeded` events sum `eventsInWindow` instead.
+the updated contract. Dashboards and alerts that count `RateLimitExceeded` events sum `eventsInWindow` instead;
+alerts on abuse-detection blocks compare `limit` with the dimension's `blockAt`.

@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -248,6 +249,43 @@ class RefusalAuditThrottleTest {
   }
 
   @Test
+  @DisplayName("RF09: an immediate refusal publishes within the interval, with the refusals counted before it")
+  void immediateRefusalPublishesAtOnce() {
+    RefusalAuditThrottle<String> throttle = new RefusalAuditThrottle<>();
+    assertEquals(Optional.empty(), throttle.lastEventAt(A), "nothing published yet");
+    assertEquals(List.of(ofKey(A, 1)), throttle.refused(A, T0));
+    assertEquals(Optional.of(T0), throttle.lastEventAt(A));
+    Instant within = T0.plusMillis(300);
+    assertEquals(List.of(), throttle.refused(A, within), "held back within the interval");
+    Instant later = T0.plusMillis(400);
+    assertEquals(List.of(ofKey(A, 2)), throttle.refused(A, later, true),
+        "the held-back refusal and the immediate one");
+    assertEquals(Optional.of(later), throttle.lastEventAt(A), "the immediate event starts the interval");
+    assertEquals(List.of(), throttle.refused(A, later.plusMillis(1)), "held back again");
+    assertEquals(List.of(ofKey(A, 2)), throttle.refused(A, later.plus(SECOND)),
+        "a second after the immediate event");
+    assertEquals(0, throttle.pendingRefusals());
+  }
+
+  @Test
+  @DisplayName("RF09 (CWE-779): an immediate refusal of an untracked key with every slot taken is counted in the aggregate like any other")
+  void immediateRefusalBeyondTheBoundIsCountedInTheAggregate() {
+    RefusalAuditThrottle<String> throttle = bounded(1);
+    assertEquals(List.of(ofKey(A, 1)), throttle.refused(A, T0));
+    assertEquals(List.of(aggregate(1)), throttle.refused(B, T0), "the first aggregate refusal");
+    assertEquals(List.of(), throttle.refused(B, T0.plusMillis(1)), "held back in the aggregate");
+    for (int i = 0; i < 1_000; i++) {
+      assertEquals(List.of(), throttle.refused(C, T0.plusMillis(2), true),
+          "the flag does not publish the aggregate within its interval");
+    }
+    assertEquals(Optional.empty(), throttle.lastEventAt(C), "C is not tracked");
+    assertEquals(1_001, throttle.pendingRefusals(), "every refusal is counted");
+    assertEquals(List.of(aggregate(1_001)), throttle.flushDue(T0.plus(SECOND)),
+        "the aggregate publishes once its interval is over");
+    assertEquals(0, throttle.pendingRefusals());
+  }
+
+  @Test
   @DisplayName("the constructor refuses a non-positive interval or bound")
   void validates() {
     assertThrows(IllegalArgumentException.class,
@@ -262,5 +300,7 @@ class RefusalAuditThrottleTest {
     assertThrows(NullPointerException.class, () -> throttle.refused(null, T0));
     assertThrows(NullPointerException.class, () -> throttle.refused(A, null));
     assertThrows(NullPointerException.class, () -> throttle.flushDue(null));
+    assertThrows(NullPointerException.class, () -> throttle.refused(null, T0, true));
+    assertThrows(NullPointerException.class, () -> throttle.lastEventAt(null));
   }
 }

@@ -37,7 +37,12 @@ from that version on.
 ### 1. Confirm the signal
 
 - Query the audit sink for `PasswordResetRequested` and
-  `RateLimitExceeded` events.
+  `RateLimitExceeded` events. For the scopes `RESET_REQUEST/USERNAME`
+  and `RESET_REQUEST/CLIENT_ADDRESS` the `limit` field names the
+  reaction (since V00.84.20): the delay threshold for delays, the
+  block threshold for blocks. An event whose `limit` equals the
+  block threshold marks a blocked account or address; nothing else
+  records that block.
 - Confirm the cardinality and time window. A burst of 5 requests
   for the same account within 60 minutes is the default
   threshold; deployments may have tightened it.

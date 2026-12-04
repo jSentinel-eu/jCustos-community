@@ -31,7 +31,12 @@ import static java.util.Objects.requireNonNull;
  *                    throttled; non-blank
  * @param subjectId   subject id when the scope is per-subject;
  *                    may be empty for IP / endpoint scopes
- * @param limit       configured per-window event limit; positive
+ * @param limit       configured per-window event limit; positive. For
+ *                    {@code InMemoryAbuseDetectionService} (since 00.84.20,
+ *                    exit review RF09) the threshold of the kind of decision
+ *                    the event reports - {@code delayAt}, {@code stepUpAt} or
+ *                    {@code blockAt} of the dimension's limit - so that an event
+ *                    with {@code limit == blockAt} reports blocks
  * @param window      configured window duration; non-null, positive
  * @param eventsInWindow events counted within the window at decision
  *                       time; non-negative. Some producers publish at
