@@ -93,9 +93,14 @@ import static java.util.Objects.requireNonNull;
  * {@link #purgeOldEvents()}; the sweep and the purge publish every count whose second
  * is over. So the trailing count of a burst is reported by the next request the
  * policy sees once that second is over. A policy that sees no further request reports
- * it only when {@link #purgeOldEvents()} runs: schedule it, for instance once a
- * minute, where an idle policy must not hold back a count. Such an event carries the
- * correlation id of the request, or of the thread, that publishes it.</p>
+ * it only when {@link #purgeOldEvents()} or {@link #publishDueAudit()} runs: schedule one
+ * of them, for instance once a minute, where an idle policy must not hold back a count
+ * (since 00.84.20, exit review RF10). Such an event carries the correlation id of the
+ * request, or of the thread, that publishes it.</p>
+ *
+ * <p>The counts live in memory only. Refusals still counted when the process ends are
+ * lost unless {@link #flushAudit()} publishes them first, whether their second is over or
+ * not: call it when the product shuts down.</p>
  *
  * <p>The counts of at most 10 000 keys are kept. A key that is refused for the first
  * time while all of them are taken evicts the key with the oldest event, if that event
@@ -105,8 +110,9 @@ import static java.util.Objects.requireNonNull;
  * scope, again at most one event a second. However many keys a flood brings, the
  * refusals of one policy audited this way cost at most 10 001 events a second and a bounded
  * amount of memory; the refusals counted under the aggregate scope keep their count
- * but lose their scope. No refusal is dropped: each one is counted in exactly one
- * event - published late, as described above, when no request or purge follows.</p>
+ * but lose their scope. No refusal is dropped while the policy lives: each one is counted
+ * in exactly one event - published late, as described above, when no request or purge
+ * follows, and lost at shutdown without {@link #flushAudit()}.</p>
  *
  * <p>The audit emit-side optionally derives a {@code subjectId}
  * from the {@link RateLimitKey#scope()} when the scope begins
@@ -452,6 +458,39 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     return store.purgeOlderThan(minusSaturating(now, retention));
   }
 
+  /**
+   * Publishes the counted refusals whose second is over - of blocked keys with an escalation, of
+   * throttled keys without one - one {@link RateLimitExceeded} per key, without purging the store
+   * (exit review RF10). A product that cannot schedule {@link #purgeOldEvents()}, for instance
+   * because its store is shared with a policy of a longer window (JS-SEC-118), schedules this
+   * instead, so that the trailing count of a burst does not wait for the next request. Outside a
+   * request, the events carry no correlation id.
+   *
+   * @return the number of events published
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public int publishDueAudit() {
+    Instant now = clock.instant();
+    return publish(now, refusalAudit.flushDue(now));
+  }
+
+  /**
+   * Publishes every counted refusal - whether its second is over or not - one
+   * {@link RateLimitExceeded} per key (exit review RF10). The counts live in memory only: call it
+   * when the product shuts down, after the last request, or the refusals counted since the last
+   * event of their key are lost with the process. Calling it while requests still arrive is
+   * harmless but publishes more events than once a second per key.
+   *
+   * @return the number of events published
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public int flushAudit() {
+    Instant now = clock.instant();
+    return publish(now, refusalAudit.flushAll(now));
+  }
+
   /** @return configured per-window limit */
   public int limit() {
     return limit;
@@ -491,8 +530,12 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     }
   }
 
-  /** Publishes what the audit throttle released - outside its lock. */
-  private void publish(Instant at, List<RefusalAuditThrottle.Publication<RateLimitKey>> publications) {
+  /**
+   * Publishes what the audit throttle released - outside its lock.
+   *
+   * @return the number of events published
+   */
+  private int publish(Instant at, List<RefusalAuditThrottle.Publication<RateLimitKey>> publications) {
     for (RefusalAuditThrottle.Publication<RateLimitKey> publication : publications) {
       RateLimitKey key = switch (publication) {
         case RefusalAuditThrottle.Publication.OfKey<RateLimitKey> ofKey -> ofKey.key();
@@ -500,6 +543,7 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
       };
       publishExceeded(at, key, publication.refusals());
     }
+    return publications.size();
   }
 
   private void publishExceeded(Instant at, RateLimitKey key, int observed) {

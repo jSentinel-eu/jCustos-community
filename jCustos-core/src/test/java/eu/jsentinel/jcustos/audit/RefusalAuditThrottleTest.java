@@ -146,6 +146,30 @@ class RefusalAuditThrottleTest {
   }
 
   @Test
+  @DisplayName("RF10: flushAll publishes every count at once, due or not, the aggregate included - nothing is left for a shutdown to lose")
+  void flushAllPublishesEveryCountWhetherDueOrNot() {
+    RefusalAuditThrottle<String> throttle = bounded(1);
+    List<Publication<String>> published = new ArrayList<>();
+    int refused = refuse(throttle, A, T0, 4, published);    // A: 3 held back
+    refused += refuse(throttle, B, T0.plusMillis(1), 2, published); // B beyond the bound: aggregate
+    assertEquals(List.of(ofKey(A, 1), aggregate(1)), published);
+    assertEquals(4, throttle.pendingRefusals());
+
+    Instant shutdown = T0.plusMillis(100);
+    assertEquals(List.of(), throttle.flushDue(shutdown), "within the second nothing is due");
+    List<Publication<String>> flushed = throttle.flushAll(shutdown);
+    assertEquals(List.of(ofKey(A, 3), aggregate(1)), flushed);
+    published.addAll(flushed);
+    assertEquals(0, throttle.pendingRefusals());
+    assertEquals(refused, published.stream().mapToInt(Publication::refusals).sum(),
+        "every refusal in exactly one event");
+    assertEquals(Optional.of(shutdown), throttle.lastEventAt(A), "the flush is A's last event");
+    assertEquals(List.of(), throttle.flushAll(shutdown), "nothing counted: nothing published");
+    assertEquals(List.of(), throttle.refused(A, shutdown.plusMillis(1)),
+        "the flush started A's next interval");
+  }
+
+  @Test
   @DisplayName("at the bound: a fresh key while all keys published within the second is counted under the aggregate scope")
   void freshKeysBeyondTheBoundAreAggregated() {
     RefusalAuditThrottle<String> throttle = bounded(2);
@@ -300,6 +324,7 @@ class RefusalAuditThrottleTest {
     assertThrows(NullPointerException.class, () -> throttle.refused(null, T0));
     assertThrows(NullPointerException.class, () -> throttle.refused(A, null));
     assertThrows(NullPointerException.class, () -> throttle.flushDue(null));
+    assertThrows(NullPointerException.class, () -> throttle.flushAll(null));
     assertThrows(NullPointerException.class, () -> throttle.refused(null, T0, true));
     assertThrows(NullPointerException.class, () -> throttle.lastEventAt(null));
   }

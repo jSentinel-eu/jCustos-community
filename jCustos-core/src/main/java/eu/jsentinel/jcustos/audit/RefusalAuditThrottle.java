@@ -49,7 +49,10 @@ import static java.util.Objects.requireNonNull;
  * the interval is published with the refusals counted since the previous event, itself included,
  * and starts the next interval. A clock that went back behind the previous event ends the interval
  * as well - fail towards more audit. Refusals counted after the last event of a key are published
- * by its next refusal, or by {@link #flushDue(Instant)}.</p>
+ * by its next refusal, or by {@link #flushDue(Instant)}; {@link #flushAll(Instant)} publishes them
+ * whether due or not, for a producer that is shutting down (since 00.84.20, exit review RF10).
+ * The throttle keeps its counts in memory only: what is still counted when the process ends
+ * without such a flush is lost.</p>
  *
  * <p>Immediate refusals (since 00.84.20, exit review RF09): a producer that must not hold a
  * refusal back - {@code InMemoryAbuseDetectionService} for the start of a stronger reaction,
@@ -72,7 +75,7 @@ import static java.util.Objects.requireNonNull;
  * throttled like any other key. A key leaves only once its last event is an interval old, so
  * within any interval there is at most one event per place in the bound plus one aggregate event
  * - {@code maxTrackedKeys + 1}, however many keys a flood brings. The aggregate loses only the key
- * of the refusals it folds in. No refusal is lost.</p>
+ * of the refusals it folds in. No refusal is lost while the throttle lives.</p>
  *
  * <p>Thread-safe: every decision runs under one lock, so concurrent refusals of one key produce
  * exactly one event per interval and every refusal is counted once. The caller publishes the
@@ -177,9 +180,12 @@ public final class RefusalAuditThrottle<K> {
       return 0;
     }
 
-    /** @return the counted refusals to publish now, or {@code 0} when none or not yet due */
-    private int flushIfDue(Instant now, Duration interval) {
-      return pending > 0 && isDue(now) ? publish(now, interval, pending) : 0;
+    /**
+     * @param all publish the counted refusals even when they are not yet due
+     * @return the counted refusals to publish now, or {@code 0} when none or not yet due
+     */
+    private int flush(Instant now, Duration interval, boolean all) {
+      return pending > 0 && (all || isDue(now)) ? publish(now, interval, pending) : 0;
     }
 
     /** @return {@code true} when nothing is counted and the interval of the last event is over */
@@ -295,6 +301,29 @@ public final class RefusalAuditThrottle<K> {
    * @return the events to publish now; never {@code null}
    */
   public List<Publication<K>> flushDue(Instant now) {
+    return flush(now, false);
+  }
+
+  /**
+   * Publishes everything counted - for every tracked key and the aggregate - whether its interval
+   * is over or not, and forgets the keys that have nothing counted and whose interval is over
+   * (exit review RF10). Meant for the end of a producer's life, typically its shutdown: the
+   * throttle lives in memory, so refusals still counted when the process ends are lost unless
+   * they are published here first. Each published key starts a new interval, as with any event,
+   * so calling it repeatedly bounds the audit volume no more than the caller's schedule does.
+   *
+   * @param now the current instant, from the producer's clock; non-null
+   * @return the events to publish now; never {@code null}
+   * @since 00.84.20
+   */
+  public List<Publication<K>> flushAll(Instant now) {
+    return flush(now, true);
+  }
+
+  /**
+   * Publishes what is counted - only what is due unless {@code all} - and forgets the idle keys.
+   */
+  private List<Publication<K>> flush(Instant now, boolean all) {
     requireNonNull(now, "now must not be null");
     List<Publication<K>> publications = new ArrayList<>();
     lock.lock();
@@ -308,7 +337,7 @@ public final class RefusalAuditThrottle<K> {
           entries.remove();
           continue;
         }
-        int refusals = slot.flushIfDue(now, interval);
+        int refusals = slot.flush(now, interval, all);
         if (refusals > 0) {
           entries.remove();
           published.add(entry);
@@ -318,7 +347,7 @@ public final class RefusalAuditThrottle<K> {
       for (Map.Entry<K, Slot> entry : published) {
         slots.putLast(entry.getKey(), entry.getValue()); // ordered by the last event
       }
-      addAggregateIfAny(publications, aggregate.flushIfDue(now, interval));
+      addAggregateIfAny(publications, aggregate.flush(now, interval, all));
       return publications;
     } finally {
       lock.unlock();

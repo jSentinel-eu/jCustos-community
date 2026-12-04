@@ -223,6 +223,50 @@ class InMemoryRateLimitPolicyThrottledAuditTest {
   }
 
   @Test
+  @DisplayName("RF10: publishDueAudit publishes the held-back throttles of an idle policy, without purging the store")
+  void publishDueAuditFlushesAnIdlePolicy() {
+    Audit audit = new Audit();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(audit, clock);
+    exhaust(policy, ALICE);
+    clock.set(T0.plusMillis(1));
+    throttle(policy, ALICE, 500);
+    assertEquals(1, audit.events.size());
+
+    clock.set(T0.plusMillis(900));
+    assertEquals(0, policy.publishDueAudit(), "not before the second is over");
+
+    clock.set(T0.plusMillis(1).plus(SECOND));
+    assertEquals(1, policy.publishDueAudit());
+    assertEquals(499, audit.events.get(1).eventsInWindow(), "the trailing burst, without a request");
+    assertEquals(500, audit.sum("subject:alice"));
+    assertInstanceOf(RateLimitDecision.Throttled.class, policy.tryAcquire(ALICE),
+        "the store keeps its events: the admission still counts");
+  }
+
+  @Test
+  @DisplayName("RF10: flushAudit publishes every held-back throttle at once, within the second - for shutdown")
+  void flushAuditPublishesEverythingAtShutdown() {
+    Audit audit = new Audit();
+    SettableClock clock = new SettableClock(T0);
+    InMemoryRateLimitPolicy policy = policy(audit, clock);
+    exhaust(policy, ALICE);
+    exhaust(policy, BOB);
+    clock.set(T0.plusMillis(1));
+    throttle(policy, ALICE, 30);
+    throttle(policy, BOB, 20);
+    assertEquals(2, audit.events.size());
+
+    clock.set(T0.plusMillis(100));
+    assertEquals(0, policy.publishDueAudit(), "nothing is due within the second");
+    assertEquals(2, policy.flushAudit());
+    assertEquals(30, audit.sum("subject:alice"));
+    assertEquals(20, audit.sum("subject:bob"));
+    assertEquals(0, policy.refusalAudit().pendingRefusals(), "nothing left for a shutdown to lose");
+    assertEquals(0, policy.flushAudit(), "nothing counted: nothing published");
+  }
+
+  @Test
   @DisplayName("purgeOldEvents publishes the held-back throttles once their second is over")
   void purgeFlushesHeldBackThrottles() {
     Audit audit = new Audit();

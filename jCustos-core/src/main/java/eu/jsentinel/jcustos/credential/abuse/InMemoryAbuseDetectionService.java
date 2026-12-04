@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.abuse;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
@@ -129,18 +130,25 @@ import java.util.concurrent.atomic.AtomicReference;
  * with a decision that a flood from that address had caused.</p>
  *
  * <p>Decisions counted after the last event of a counter are published by the next
- * decision of that counter, or by the first evaluation - of any attempt - a second or
+ * decision of that counter, by the first evaluation - of any attempt - a second or
  * more after the previous such sweep, which publishes every count whose second is
- * over. A service that receives no further evaluation publishes nothing more: the
- * decisions held back at its last event stay counted until the next evaluation. Per
+ * over, or by {@link #publishDueAudit(Instant)} (since 00.84.20, exit review RF10). A
+ * service that receives no further evaluation publishes nothing more by itself: the
+ * decisions held back at its last event stay counted until the next evaluation, so
+ * schedule {@link #publishDueAudit(Instant)} - for instance once a minute - where a quiet
+ * system must not hold back a count. The counts live in memory only: decisions still
+ * counted when the process ends are lost unless {@link #flushAudit(Instant)} publishes
+ * them first, whether their second is over or not - call it when the product shuts
+ * down. Per
  * attempt type, dimension and kind of decision the counts of at most {@code maxEntries}
  * counters are kept - the bound of the counters themselves (JS-SEC-030) - and never more
  * than {@link RefusalAuditThrottle#MAX_TRACKED_KEYS}; beyond that the
  * decisions are counted under the scope of the attempt type and dimension with an
  * empty subject and the threshold of their kind, again at most once a second - see
  * {@link RefusalAuditThrottle}. No
- * decision is dropped: each one is counted in exactly one event, but the event of a
- * trailing burst is published only once a later evaluation comes.</p>
+ * decision is dropped while the service lives: each one is counted in exactly one event,
+ * but the event of a trailing burst is published only once a later evaluation or one of
+ * the two flushes comes, and lost at shutdown without {@link #flushAudit(Instant)}.</p>
  */
 public final class InMemoryAbuseDetectionService implements AbuseDetectionService {
 
@@ -512,10 +520,63 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (!due || !lastAuditSweep.compareAndSet(last, now)) {
       return;
     }
-    decisionAudit.forEach((attemptType, byDimension) ->
-        byDimension.forEach((dimension, byKind) ->
-            byKind.forEach((kind, throttle) ->
-                publishAll(now, attemptType, dimension, kind, throttle.flushDue(now)))));
+    flushAudit(now, false);
+  }
+
+  /**
+   * Publishes the counted decisions whose second is over, of every counter, one
+   * {@link RateLimitExceeded} per counter and kind of decision (exit review RF10). Evaluations
+   * do this themselves at most once a second; a service that may see no further evaluation -
+   * a quiet system after a burst - needs it scheduled, for instance once a minute, or the
+   * trailing count of the burst waits for the next evaluation.
+   *
+   * @param now the current instant, from the clock that sets {@link AbuseAttemptContext#at()};
+   *            non-null
+   * @return the number of events published
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public int publishDueAudit(Instant now) {
+    return flushAudit(Objects.requireNonNull(now, "now"), false);
+  }
+
+  /**
+   * Publishes every counted decision - whether its second is over or not - one
+   * {@link RateLimitExceeded} per counter and kind of decision (exit review RF10). The counts
+   * live in memory only: call it when the product shuts down, after the last evaluation, or the
+   * decisions counted since the last event of their counter are lost with the process. Calling
+   * it while evaluations still arrive is harmless but publishes more events than once a second
+   * per counter.
+   *
+   * @param now the current instant, from the clock that sets {@link AbuseAttemptContext#at()};
+   *            non-null
+   * @return the number of events published
+   * @since 00.84.20
+   */
+  @ExperimentalJCustosApi
+  public int flushAudit(Instant now) {
+    return flushAudit(Objects.requireNonNull(now, "now"), true);
+  }
+
+  /**
+   * Publishes what the audit throttles release - only what is due unless {@code all}.
+   *
+   * @return the number of events published
+   */
+  private int flushAudit(Instant now, boolean all) {
+    int published = 0;
+    for (var byDimension : decisionAudit.entrySet()) {
+      for (var byKind : byDimension.getValue().entrySet()) {
+        for (var throttle : byKind.getValue().entrySet()) {
+          List<RefusalAuditThrottle.Publication<String>> publications = all
+              ? throttle.getValue().flushAll(now)
+              : throttle.getValue().flushDue(now);
+          publishAll(now, byDimension.getKey(), byKind.getKey(), throttle.getKey(), publications);
+          published += publications.size();
+        }
+      }
+    }
+    return published;
   }
 
   /**

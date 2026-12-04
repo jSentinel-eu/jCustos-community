@@ -331,6 +331,54 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
     assertEquals(2, audit.events.size());
   }
 
+  /** 20 failed logins of {@code victim2} within 100 ms under {@code defaults()}; the non-Allow decisions. */
+  private static int burstOfTwentyFailures(InMemoryAbuseDetectionService service) {
+    int decisions = 0;
+    for (int attempt = 0; attempt < 20; attempt++) {
+      if (!(failedLogin(service, "victim2", T0.plusMillis(5L * attempt))
+          instanceof AbuseDecision.Allow)) {
+        decisions++;
+      }
+    }
+    return decisions;
+  }
+
+  @Test
+  @DisplayName("RF10: a burst and then silence - publishDueAudit a second later publishes every held-back decision")
+  void publishDueAuditFlushesAQuietService() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit);
+    int decisions = burstOfTwentyFailures(service);
+    assertEquals(15, decisions, "delays, step-ups and blocks from the sixth failure on");
+    assertTrue(audit.sum() < decisions, "the burst holds decisions back: " + audit.events);
+
+    assertEquals(0, service.publishDueAudit(T0.plusMillis(500)), "not before the second is over");
+    assertTrue(service.publishDueAudit(T0.plusMillis(100).plus(SECOND)) > 0);
+    assertEquals(decisions, audit.sum(), "summed: every decision, once, without a later evaluation");
+    assertTrue(audit.events.stream().allMatch(event -> event.subjectId().equals("victim2")));
+    assertEquals(0, service.publishDueAudit(T0.plusSeconds(5)), "nothing left to publish");
+  }
+
+  @Test
+  @DisplayName("RF10: flushAudit publishes every held-back decision at once, within the second - for shutdown")
+  void flushAuditPublishesEverythingAtShutdown() {
+    Audit audit = new Audit();
+    InMemoryAbuseDetectionService service =
+        new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit);
+    int decisions = burstOfTwentyFailures(service);
+    Instant shutdown = T0.plusMillis(100);
+    assertEquals(0, service.publishDueAudit(shutdown), "nothing is due within the second");
+    assertTrue(service.flushAudit(shutdown) > 0);
+    assertEquals(decisions, audit.sum(), "nothing left for a shutdown to lose");
+    for (InMemoryAbuseDetectionService.DecisionKind kind
+        : InMemoryAbuseDetectionService.DecisionKind.values()) {
+      assertEquals(0, service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, kind)
+          .pendingRefusals(), kind.name());
+    }
+    assertEquals(0, service.flushAudit(shutdown), "nothing counted: nothing published");
+  }
+
   @Test
   @DisplayName("an address sprays 505 user names, then Bob logs in from it: the events name the address, not Bob")
   void addressCounterNamesTheAddressNotTheUserOfOneAttempt() {

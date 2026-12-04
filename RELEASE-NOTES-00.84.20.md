@@ -28,11 +28,12 @@ flood of audit entries.
 - `RefusalAuditThrottle` moves to `eu.jsentinel.jcustos.audit` and becomes public (experimental, `@since 00.84.20`,
   generic in its key). It publishes at most one `RateLimitExceeded` per key and second; the event carries the
   number of refusals it stands for. The number of tracked keys is bounded and refusals beyond the bound go to an
-  aggregate; no count is dropped, but one may be published late.
+  aggregate; no count is dropped while the throttle lives, but one may be published late. `flushAll(Instant)`
+  publishes every count whether due or not (exit review RF10).
 - `InMemoryRateLimitPolicy` audits its throttles through it, as it already did for blocked keys; with an escalation
   each throttle still publishes one event. The first request at least one second after the previous sweep, for any
-  key, publishes the counts that are due. An idle policy reports held-back counts only when `purgeOldEvents()`
-  runs, so schedule it.
+  key, publishes the counts that are due. An idle policy reports held-back counts only when `purgeOldEvents()` or
+  the new `publishDueAudit()` runs, so schedule one of them (exit review RF10).
 - `InMemoryAbuseDetectionService` audits its decisions at most once a second per counter and kind of decision, and
   every event names its counter: the canonical user name for `USERNAME`, the client address for `CLIENT_ADDRESS`,
   empty for `TENANT` and `GLOBAL`. Before, an event named the user of whichever attempt published it, who could be
@@ -47,11 +48,20 @@ flood of audit entries.
   being held back for up to a second. This never lifts the bound of the audit volume: a counter beyond the bound of
   tracked counters is counted in the aggregate event, which stays at one event a second. A dimension configured with a step-up threshold only now publishes its
   step-ups. `RefusalAuditThrottle` gains `refused(key, now, immediately)` and `lastEventAt(key)` for this.
+- Held-back counts can be published without further traffic, and are no longer lost at shutdown if the product
+  flushes them (exit review RF10). The counts live in memory only, so without a flush a quiet system published a
+  trailing burst only with its next request or evaluation - possibly hours later - and lost it on shutdown.
+  `InMemoryRateLimitPolicy` gains `publishDueAudit()` (what is due, without purging the store) and `flushAudit()`
+  (everything, due or not); `InMemoryAbuseDetectionService` gains `publishDueAudit(Instant)` and
+  `flushAudit(Instant)`, the instant from the clock of its attempts. All four are experimental, `@since 00.84.20`,
+  and return the number of events published. Schedule `publishDueAudit` (or `purgeOldEvents()`), for instance once
+  a minute, and call `flushAudit` when the product shuts down.
 
 **Consumers:** for these producers `RateLimitExceeded.eventsInWindow` is the number of refusals or decisions an
 event stands for; sum it instead of counting events. `subjectId` of abuse-detection events names the counter, and
 `limit` the kind of decision: alert on blocks with `limit == blockAt` of the scope's dimension, not with
-`eventsInWindow >= limit`. Do not compare event counts or per-subject counts across this upgrade.
+`eventsInWindow >= limit`. Do not compare event counts or per-subject counts across this upgrade. Call `flushAudit`
+on shutdown, or the counts held back at that moment are lost.
 
 ## The library sign-in and OIDC logout views are translatable (1e1172c2, follow-up of F29)
 
