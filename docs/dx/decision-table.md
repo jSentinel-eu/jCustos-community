@@ -67,6 +67,15 @@
   `.modern().pepper(p)` or `.pbkdf2Defaults().pepper(p)` (composed since
   00.84.00), or build the instance with the pepper
   (`BouncyCastleHashingServices.modern(policy, limiter, pepper)`).
+- Don't run `.modern()` (Argon2id, 64 MiB per derivation) on a heap sized
+  for PBKDF2. Since 00.84.30 the KDF limiter bounds the memory of
+  concurrent derivations to half of the heap (SB21): on 512 MiB it runs
+  three at a time and sheds further logins after 250 ms, and the bootstrap
+  reports `credentials/kdf-budget-exceeds-heap` (WARNING; ERROR in STRICT
+  only for a budget that admits more than half of the heap). Size the heap
+  after `heap >= baseline + concurrent KDF runs x 1.25 x 64 MiB`, or pass
+  `BouncyCastleHashingServices.modern(policy, new SemaphoreKdfExecutionLimiter(
+  new KdfResourceBudget(n, Duration.ofMillis(250))))` with an `n` that fits.
 - Don't expect `.credentialStore(...)`, `.passwordChange(...)` or
   `.passwordReset(...)` to activate anything — the bootstrap records them
   and reports `dx/credential-<entry>-recorded-not-wired` (WARNING;

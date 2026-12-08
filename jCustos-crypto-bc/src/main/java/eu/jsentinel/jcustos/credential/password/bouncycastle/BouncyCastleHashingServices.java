@@ -82,6 +82,19 @@ import java.util.Objects;
  * peppered Argon2id required the raw
  * {@link DefaultPasswordHashingService} constructor. The overloads without
  * a pepper service still use {@link NoOpPepperService}.</p>
+ *
+ * <p><strong>Memory budget (SB21, CWE-400, since 00.84.30).</strong> The
+ * factories without a limiter use
+ * {@link KdfResourceBudget#defaults()}: at most 16 concurrent derivations
+ * and at most half of the heap of KDF working memory. One Argon2id
+ * derivation of the reference policy takes 64&nbsp;MiB, weighed as
+ * 80&nbsp;MiB with the working structures, so a 512&nbsp;MiB heap runs
+ * three at a time and sheds the rest after the 250&nbsp;ms wait instead of
+ * running out of memory. Size the heap after
+ * {@code heap >= baseline + concurrent derivations x 1.25 x 64 MiB}, or
+ * pass a {@link SemaphoreKdfExecutionLimiter} with an explicit
+ * {@link KdfResourceBudget} to
+ * {@link #modern(PasswordHashPolicy, KdfExecutionLimiter)}.</p>
  */
 public final class BouncyCastleHashingServices {
 

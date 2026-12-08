@@ -205,9 +205,20 @@ this release; their limits therefore add up across the nodes.
   since V00.84.30, SB02), or a concurrent burst passes more attempts than the limit - and with
   the user-name counters keyed per tenant, as the shipped implementation does since V00.84.30
   (SB04), or equal names in different tenants share one budget.
-- **KDF limiter** (`SemaphoreKdfExecutionLimiter`, `KdfResourceBudget`). It bounds how many
-  memory-hard hash computations run at the same time **in this JVM** (default: 16, waiting at most
-  250 ms) - a protection of this node's CPU and memory. Sharing it would make no sense.
+- **KDF limiter** (`SemaphoreKdfExecutionLimiter`, `KdfResourceBudget`). It bounds the hash
+  computations that run at the same time **in this JVM** twice: by number (`maxConcurrent`,
+  default 16) and, since V00.84.30 (SB21, CWE-400), by the working memory they hold
+  (`maxMemoryBytes`, default half of the heap). Each computation weighs its provider's
+  `ResourceEstimate` plus a quarter, so the modern profile's Argon2id derivation of 64 MiB counts
+  as 80 MiB; a caller waits at most 250 ms for both, then the login is shed as
+  `TEMPORARILY_UNAVAILABLE`. Until V00.84.30 the limiter counted calls only, and sixteen
+  concurrent anonymous Argon2id logins could exhaust a 512 MiB heap. It protects this node's CPU
+  and memory; sharing it would make no sense. Size the heap of each node after
+  `heap >= baseline + concurrent KDF runs x 1.25 x memory per run` (modern profile:
+  `16 x 80 MiB = 1.25 GiB` above the baseline for sixteen concurrent logins). With a smaller heap
+  the default budget runs fewer at a time - three on 512 MiB - and the DX bootstrap reports
+  `credentials/kdf-budget-exceeds-heap` (WARNING); pass an explicit `KdfResourceBudget` whose
+  `maxConcurrent` matches the heap, or bound `LoginAttemptLimits.maxConcurrentCredentialChecks`.
 - **Credential-check gate** (`CredentialCheckGate`, R3, JS-SEC-063). The gate of a login policy
   (`LoginAttemptLimits.maxConcurrentCredentialChecks`) holds a fixed number of permits per policy
   instance, so it bounds the concurrent credential checks of one node. The cluster as a whole runs

@@ -147,6 +147,13 @@ public interface PasswordHashProvider {
   /**
    * Optional resource estimate for the supplied parameter map. Default:
    * {@link ResourceEstimate#UNKNOWN}.
+   *
+   * <p>Since 00.84.30 the verification pipeline weighs its
+   * {@code KdfExecutionLimiter} permit with this estimate (SB21, CWE-400):
+   * a memory-hard provider must report the peak memory of one derivation
+   * under {@code parameters}, otherwise the limiter cannot bound it. Must
+   * not run the KDF; must not throw for parameters that passed the policy's
+   * validation.</p>
    */
   default ResourceEstimate resourceEstimate(Map<String, String> parameters) {
     Objects.requireNonNull(parameters, "parameters");

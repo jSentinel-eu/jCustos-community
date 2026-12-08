@@ -97,6 +97,21 @@ The bound is global: a client that refreshes in a tight loop fills it with
 its own anchors and then pushes out other users' tokens, so put a rate
 limit on the refresh endpoint as well.
 
+## Heap for Argon2id (SB21)
+
+Argon2id also needs memory: 64 MiB per derivation, weighed as 80 MiB
+with its working structures. Since 00.84.30 the KDF limiter bounds the
+memory of concurrent derivations to half of the heap (SB21, CWE-400):
+on a 512 MiB heap it runs three at a time and answers further logins
+with `TEMPORARILY_UNAVAILABLE` after 250 ms instead of running out of
+memory, and the bootstrap reports `credentials/kdf-budget-exceeds-heap`
+(WARNING). Size the heap after
+`heap >= baseline + concurrent KDF runs x 1.25 x 64 MiB` (sixteen
+concurrent logins: 1.25 GiB above the baseline), or hand the bootstrap
+`BouncyCastleHashingServices.modern(BouncyCastleHashingServices.modernPolicy(),
+new SemaphoreKdfExecutionLimiter(new KdfResourceBudget(n, Duration.ofMillis(250))))`
+with an `n` the heap carries.
+
 ## Pitfall
 
 The `RestJCustosVersionFilter` reads the snapshot from the token

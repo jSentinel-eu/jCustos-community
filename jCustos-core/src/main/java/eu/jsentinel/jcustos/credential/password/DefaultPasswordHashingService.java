@@ -32,7 +32,9 @@ import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashFormatException;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashRecord;
+import eu.jsentinel.jcustos.credential.password.limiter.KdfBudgetReport;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfExecutionLimiter;
+import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperService;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
@@ -40,8 +42,10 @@ import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationExc
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidator;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderRegistry;
+import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
 import eu.jsentinel.jcustos.credential.password.rehash.RehashDecisionEngine;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -52,9 +56,6 @@ import java.util.Optional;
  * order:</p>
  *
  * <ol>
- *   <li><strong>acquire limiter permit</strong> &mdash; one
- *       {@link KdfExecutionLimiter} permit covers the whole call,
- *       including any dummy KDF taken on failure;</li>
  *   <li><strong>parse</strong> &mdash; decode the envelope through
  *       {@link PasswordHashCodec};</li>
  *   <li><strong>validate</strong> &mdash; gate the envelope through
@@ -62,6 +63,10 @@ import java.util.Optional;
  *       cheaply, CWE-400);</li>
  *   <li><strong>resolveProvider</strong> &mdash; look up the provider
  *       that produced the envelope (CWE-693);</li>
+ *   <li><strong>acquire limiter permit</strong> &mdash; one
+ *       {@link KdfExecutionLimiter} permit, weighed with the
+ *       {@link ResourceEstimate} of the work to come, covers the rest of
+ *       the call, including any dummy KDF taken on failure;</li>
  *   <li><strong>resolvePepper</strong> &mdash; ask the
  *       {@link PepperService} for the stored pepper key; a key id the
  *       service cannot resolve (with {@code NoOpPepperService}: every
@@ -103,6 +108,22 @@ import java.util.Optional;
  * preferred-cost dummy KDF, putting every outcome on the same floor. The price
  * is one extra KDF per unmigrated account, which disappears as the migration
  * completes.</p>
+ *
+ * <p><strong>Memory-weighted permits (SB21, CWE-400, CWE-770, since
+ * 00.84.30):</strong> the permit is acquired through
+ * {@link KdfExecutionLimiter#acquire(ResourceEstimate)} with the cost of the
+ * derivation that follows, so a memory-aware limiter bounds the working
+ * memory of concurrent memory-hard derivations, not only their number. The
+ * three steps before the permit are cheap and bound the parameters to the
+ * policy's maximum. A verification weighs the larger of the stored
+ * envelope's estimate and the dummy estimate &mdash; the preferred
+ * algorithm under the policy's default parameters, computed once at
+ * construction &mdash; because the cost floor and every failure path run
+ * the dummy KDF; an envelope rejected before the permit weighs the dummy
+ * estimate, and {@link #verifyAgainstNothing(char[])} as well. Until
+ * 00.84.30 the permit was a plain count: sixteen concurrent anonymous
+ * Argon2id runs of 64&nbsp;MiB each passed the default limiter and could
+ * exhaust a small heap.</p>
  */
 public final class DefaultPasswordHashingService implements PasswordHashingService {
 
@@ -114,6 +135,7 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
   private final RehashDecisionEngine rehashEngine;
   private final KdfExecutionLimiter limiter;
   private final DummyVerificationService dummyService;
+  private final ResourceEstimate dummyEstimate;
 
   public DefaultPasswordHashingService(
       PasswordHashCodec codec,
@@ -143,6 +165,7 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       throw new IllegalStateException(
           "preferred provider does not advertise the preferred algorithm");
     }
+    this.dummyEstimate = preferredEstimate(preferred);
   }
 
   @Override
@@ -153,7 +176,7 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
         .orElseThrow(() -> new IllegalStateException(
             "preferred provider disappeared after construction"));
     Optional<PepperReference> pepper = resolveActivePepper();
-    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire();
+    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(preferredEstimate(provider));
     if (lease.isEmpty()) {
       throw new KdfLimitExceededException();
     }
@@ -166,19 +189,29 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
   public CredentialVerificationResult verify(
       char[] password, String encodedHash) {
     Objects.requireNonNull(password, "password");
-    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire();
+    // SB21: decode, validate and resolve first - all cheap, no KDF - so the
+    // permit can be weighed with the cost of what follows.
+    PreparedVerification prepared = prepare(encodedHash);
+    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(prepared.estimate());
     if (lease.isEmpty()) {
       return shed();
     }
     try (KdfExecutionLimiter.Lease l = lease.get()) {
-      return verifyUnderLease(password, encodedHash);
+      return switch (prepared) {
+        case PreparedVerification.Rejected rejected -> {
+          dummyService.runDummyKdf(password, rejected.context());
+          yield failed(rejected.event());
+        }
+        case PreparedVerification.Ready ready ->
+            verifyUnderLease(password, ready.record(), ready.provider());
+      };
     }
   }
 
   @Override
   public CredentialVerificationResult verifyAgainstNothing(char[] password) {
     Objects.requireNonNull(password, "password");
-    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire();
+    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(dummyEstimate);
     if (lease.isEmpty()) {
       return shed();
     }
@@ -222,21 +255,42 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     }
   }
 
-  private CredentialVerificationResult verifyUnderLease(
-      char[] password, String encodedHash) {
+  /**
+   * How the limiter's budget fits the preferred derivation and the
+   * heap of this JVM (SB21). Read by the DX bootstrap, which reports
+   * {@code credentials/kdf-budget-exceeds-heap}; not part of
+   * {@link PasswordHashingService}.
+   *
+   * @return the report when the limiter is a
+   *         {@link SemaphoreKdfExecutionLimiter}, whose budget is known;
+   *         empty for any other limiter
+   * @since 00.84.30
+   */
+  public Optional<KdfBudgetReport> kdfBudgetReport() {
+    if (limiter instanceof SemaphoreKdfExecutionLimiter semaphoreLimiter) {
+      return Optional.of(KdfBudgetReport.of(semaphoreLimiter.budget(), dummyEstimate));
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * The cheap steps before the permit: decode, validate, resolve the
+   * provider. A failure here is carried to the lease, where the dummy KDF
+   * runs as before, so every path keeps the same observable profile
+   * (CWE-203, CWE-208).
+   */
+  private PreparedVerification prepare(String encodedHash) {
     if (encodedHash == null) {
-      dummyService.runDummyKdf(password,
-          DummyVerificationContext.ENVELOPE_DECODE_ERROR);
-      return failed(InternalAuditEventType.VERIFICATION_FAILED_DECODE_ERROR);
+      return rejected(DummyVerificationContext.ENVELOPE_DECODE_ERROR,
+          InternalAuditEventType.VERIFICATION_FAILED_DECODE_ERROR);
     }
 
     PasswordHashRecord record;
     try {
       record = codec.decode(encodedHash);
     } catch (PasswordHashFormatException e) {
-      dummyService.runDummyKdf(password,
-          DummyVerificationContext.ENVELOPE_DECODE_ERROR);
-      return failed(InternalAuditEventType.VERIFICATION_FAILED_DECODE_ERROR);
+      return rejected(DummyVerificationContext.ENVELOPE_DECODE_ERROR,
+          InternalAuditEventType.VERIFICATION_FAILED_DECODE_ERROR);
     }
 
     PasswordHashEnvelope envelope = record.envelope();
@@ -244,18 +298,32 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     try {
       validator.validate(envelope, policy);
     } catch (PasswordHashValidationException e) {
-      dummyService.runDummyKdf(password,
-          DummyVerificationContext.ENVELOPE_VALIDATION_ERROR);
-      return failed(InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS);
+      return rejected(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR,
+          InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS);
     }
 
     Optional<PasswordHashProvider> resolvedProvider = providerRegistry
         .resolve(envelope.providerId(), envelope.algorithm());
     if (resolvedProvider.isEmpty()) {
-      dummyService.runDummyKdf(password,
-          DummyVerificationContext.PROVIDER_MISSING);
-      return failed(InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER);
+      return rejected(DummyVerificationContext.PROVIDER_MISSING,
+          InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER);
     }
+    PasswordHashProvider provider = resolvedProvider.get();
+    // The cost floor and every failure under the lease add the dummy KDF, so
+    // the permit weighs at least the dummy estimate.
+    ResourceEstimate estimate = larger(
+        estimateOf(provider, envelope.parameters()), dummyEstimate);
+    return new PreparedVerification.Ready(record, provider, estimate);
+  }
+
+  private PreparedVerification rejected(
+      DummyVerificationContext context, InternalAuditEventType event) {
+    return new PreparedVerification.Rejected(context, event, dummyEstimate);
+  }
+
+  private CredentialVerificationResult verifyUnderLease(
+      char[] password, PasswordHashRecord record, PasswordHashProvider provider) {
+    PasswordHashEnvelope envelope = record.envelope();
 
     Optional<PepperReference> pepperReference;
     if (envelope.pepperKeyId().isPresent()) {
@@ -281,7 +349,7 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       pepperReference = Optional.empty();
     }
 
-    ProviderVerificationResult providerResult = resolvedProvider.get()
+    ProviderVerificationResult providerResult = provider
         .verify(password, envelope, pepperReference);
 
     // Cost floor (CWE-208). A stored hash on a non-preferred algorithm costs a
@@ -322,6 +390,47 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
         && envelope.algorithm().equals(policy.preferredAlgorithm());
   }
 
+  /**
+   * Estimate of one derivation of {@code provider} under the policy's
+   * default parameters for the preferred algorithm - what {@code hash} and
+   * the dummy KDF compute.
+   */
+  private ResourceEstimate preferredEstimate(PasswordHashProvider provider) {
+    Map<String, String> defaults;
+    try {
+      defaults = policy.defaultParameters(policy.preferredAlgorithm());
+    } catch (RuntimeException policyFailure) {
+      HasLogger.staticLogger().warn(
+          "credential/kdf-estimate-failed: the policy names no default parameters for the"
+              + " preferred algorithm: {}", policyFailure.getClass().getName());
+      return ResourceEstimate.UNKNOWN;
+    }
+    return estimateOf(provider, defaults);
+  }
+
+  /**
+   * The provider's estimate; a provider that fails to estimate weighs as
+   * {@link ResourceEstimate#UNKNOWN} - the pipeline then still weighs at
+   * least the dummy estimate.
+   */
+  private static ResourceEstimate estimateOf(
+      PasswordHashProvider provider, Map<String, String> parameters) {
+    try {
+      return Objects.requireNonNull(provider.resourceEstimate(parameters), "resourceEstimate");
+    } catch (RuntimeException estimateFailure) {
+      HasLogger.staticLogger().warn(
+          "credential/kdf-estimate-failed: provider {} could not estimate its cost: {}",
+          LogFieldScrubber.scrub(provider.providerId()), estimateFailure.getClass().getName());
+      return ResourceEstimate.UNKNOWN;
+    }
+  }
+
+  private static ResourceEstimate larger(ResourceEstimate a, ResourceEstimate b) {
+    return new ResourceEstimate(
+        Math.max(a.estimatedCpuTimeMicros(), b.estimatedCpuTimeMicros()),
+        Math.max(a.estimatedMemoryBytes(), b.estimatedMemoryBytes()));
+  }
+
   private static CredentialVerificationResult.Failed failed(
       InternalAuditEventType internal) {
     return new CredentialVerificationResult.Failed(
@@ -354,6 +463,25 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     } finally {
       java.util.Arrays.fill(keyBytes, (byte) 0);
     }
+  }
+
+  /**
+   * Outcome of the cheap steps before the permit, with the estimate the
+   * permit is weighed by.
+   */
+  private sealed interface PreparedVerification {
+
+    ResourceEstimate estimate();
+
+    /** Rejected before the KDF; under the lease only the dummy KDF runs. */
+    record Rejected(
+        DummyVerificationContext context, InternalAuditEventType event,
+        ResourceEstimate estimate) implements PreparedVerification { }
+
+    /** Decoded, validated and resolved; the real verification follows. */
+    record Ready(
+        PasswordHashRecord record, PasswordHashProvider provider,
+        ResourceEstimate estimate) implements PreparedVerification { }
   }
 
   /**

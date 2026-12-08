@@ -26,10 +26,15 @@ package eu.jsentinel.jcustos.credential.password.provider;
  * Coarse resource estimate produced by a {@link PasswordHashProvider}
  * for a given parameter set.
  *
- * <p>Phase-1a providers may return zeros; the type becomes meaningful
- * with the Phase-1b memory-hard algorithms (Argon2id, scrypt) where the
- * KDF execution limiter uses the estimate to enforce a process-wide
- * resource budget (CWE-400).</p>
+ * <p>The verification pipeline ({@code DefaultPasswordHashingService})
+ * hands the estimate of the derivation it is about to run to
+ * {@code KdfExecutionLimiter.acquire(ResourceEstimate)}; a memory-aware
+ * limiter such as {@code SemaphoreKdfExecutionLimiter} weighs the permit by
+ * {@link #estimatedMemoryBytes()} and so bounds the working memory of all
+ * concurrent derivations (SB21, CWE-400, CWE-770). The memory-hard
+ * providers (Argon2id, scrypt) report their memory; providers whose memory
+ * use is negligible (PBKDF2, bcrypt) may return {@link #UNKNOWN}, which the
+ * limiter weighs as one MiB. Until 00.84.30 no caller read the estimate.</p>
  *
  * @param estimatedCpuTimeMicros approximate wall time the verification
  *                               will spend in the KDF

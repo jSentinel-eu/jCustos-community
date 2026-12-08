@@ -34,8 +34,10 @@ import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 import eu.jsentinel.jcustos.logout.LogoutService;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitPolicy;
+import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
+import eu.jsentinel.jcustos.credential.password.limiter.KdfBudgetReport;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfResourceBudget;
 import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2Defaults;
@@ -1482,6 +1484,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       services.add(new RegisteredJCustosService(
           PasswordHashingService.class, cred.hashingService().getClass(),
           "bootstrap-explicit", false));
+      kdfBudgetProblem(cred.hashingService()).ifPresent(warnings::add);
     }
     // A pepper composed into that pipeline is active and listed as a service.
     // An uncomposed pepper and the remaining pipeline entries have no resolver and
@@ -1612,6 +1615,63 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         ".pepper(...) recorded " + pepper.getClass().getName() + ": " + problem
             + "; every new password hash would fail.",
         "Provision the active key in the pepper source, or make a key the source holds active."));
+  }
+
+  /**
+   * SB21 (CWE-400, CWE-770): {@code credentials/kdf-budget-exceeds-heap} when
+   * the KDF limiter of the wired pipeline admits fewer concurrent preferred
+   * derivations than its {@code maxConcurrent} because the memory budget
+   * binds, or when the derivations it admits need more than half of the heap.
+   * The first is safe - the limiter sheds load instead of exhausting the
+   * heap - and stays a WARNING in every mode, so the default budget on a
+   * small heap never stops a STRICT boot. The second means the budget does
+   * not protect the node: WARNING, an ERROR in STRICT. Silent for pipelines
+   * whose budget is not known - any {@link PasswordHashingService} other than
+   * {@link DefaultPasswordHashingService}, or a limiter other than
+   * {@code SemaphoreKdfExecutionLimiter}.
+   */
+  private Optional<JCustosBootstrapWarning> kdfBudgetProblem(PasswordHashingService service) {
+    if (!(service instanceof DefaultPasswordHashingService pipeline)) {
+      return Optional.empty();
+    }
+    Optional<KdfBudgetReport> report = pipeline.kdfBudgetReport()
+        .filter(KdfBudgetReport::exceedsBudgetOrHeap);
+    if (report.isEmpty()) {
+      return Optional.empty();
+    }
+    KdfBudgetReport r = report.get();
+    KdfResourceBudget budget = r.budget();
+    long mib = KdfResourceBudget.MEMORY_UNIT_BYTES;
+    StringBuilder message = new StringBuilder()
+        .append("The KDF limiter of the password-hashing pipeline (maxConcurrent ")
+        .append(budget.maxConcurrent()).append(", memory budget ")
+        .append(budget.maxMemoryBytes() / mib).append(" MiB, heap ")
+        .append(r.heapMaxBytes() / mib).append(" MiB) runs ")
+        .append(r.concurrentRuns()).append(" preferred derivation(s) of about ")
+        .append(r.bytesPerRun() / mib).append(" MiB at a time");
+    if (r.memoryBound()) {
+      message.append("; ").append(budget.maxConcurrent()).append(" would need ")
+          .append(r.requiredBytes() / mib)
+          .append(" MiB, so further logins wait and are refused after ")
+          .append(budget.maxWait().toMillis()).append(" ms");
+    }
+    if (r.admitsMoreThanHalfHeap()) {
+      message.append("; together they may hold ").append(r.admittedBytes() / mib)
+          .append(" MiB, more than half of the heap, so an anonymous login burst can exhaust it");
+    }
+    message.append('.');
+    Severity severity = state.mode() == JCustosBootstrapMode.STRICT && r.admitsMoreThanHalfHeap()
+        ? Severity.ERROR
+        : Severity.WARNING;
+    return Optional.of(new JCustosBootstrapWarning(
+        severity,
+        "credentials/kdf-budget-exceeds-heap",
+        message.toString(),
+        "Enlarge the heap (heap >= baseline + maxConcurrent x " + r.bytesPerRun() / mib
+            + " MiB), pass a SemaphoreKdfExecutionLimiter whose KdfResourceBudget matches"
+            + " the heap (for example new KdfResourceBudget(" + r.concurrentRuns()
+            + ", Duration.ofMillis(250))), or bound"
+            + " LoginAttemptLimits.maxConcurrentCredentialChecks."));
   }
 
   /**

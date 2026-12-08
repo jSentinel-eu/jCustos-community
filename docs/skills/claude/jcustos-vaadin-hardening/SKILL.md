@@ -248,6 +248,19 @@ Login throughput drops compared to PBKDF2-100k. Adjust via
 `Argon2idDefaults` overrides if your hardware can't sustain it; do
 not weaken below `iterations=2, memory=64 MiB`.
 
+Argon2id also needs memory: 64 MiB per derivation, weighed as 80 MiB
+with its working structures. Since 00.84.30 the KDF limiter bounds the
+memory of concurrent derivations to half of the heap (SB21, CWE-400):
+on a 512 MiB heap it runs three at a time and answers further logins
+with `TEMPORARILY_UNAVAILABLE` after 250 ms instead of running out of
+memory, and the bootstrap reports `credentials/kdf-budget-exceeds-heap`
+(WARNING). Size the heap after
+`heap >= baseline + concurrent KDF runs x 1.25 x 64 MiB` (sixteen
+concurrent logins: 1.25 GiB above the baseline), or hand the bootstrap
+`BouncyCastleHashingServices.modern(BouncyCastleHashingServices.modernPolicy(),
+new SemaphoreKdfExecutionLimiter(new KdfResourceBudget(n, Duration.ofMillis(250))))`
+with an `n` the heap carries.
+
 ### Mixed-algorithm verification
 
 Existing PBKDF2 hashes (created under `jcustos-vaadin`) still

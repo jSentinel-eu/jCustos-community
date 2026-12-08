@@ -75,6 +75,16 @@ public interface CredentialBootstrap {
    * (JS-SEC-073) the loaded Argon2id pipeline is wired like
    * {@link #hashing(PasswordHashingService)}, peppered by
    * {@link #pepper(PepperService)} when one is recorded.
+   *
+   * <p>Since 00.84.30 (SB21, CWE-400) the pipeline's KDF limiter bounds the
+   * memory of concurrent Argon2id derivations to half of the heap. When that
+   * admits fewer than its sixteen concurrent derivations - a heap below
+   * about 2.5&nbsp;GiB - {@code install()} reports
+   * {@code credentials/kdf-budget-exceeds-heap} (WARNING) with the number
+   * that runs at a time; the same check applies to a
+   * {@code DefaultPasswordHashingService} passed to
+   * {@link #hashing(PasswordHashingService)}, where a budget that admits more
+   * than half of the heap is an ERROR in STRICT.</p>
    */
   CredentialBootstrap modern();
 
