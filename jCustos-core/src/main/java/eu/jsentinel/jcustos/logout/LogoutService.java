@@ -29,11 +29,27 @@ package eu.jsentinel.jcustos.logout;
  *       the {@link SubjectSessionRegistry}.</li>
  * </ul>
  *
- * <p>Adapters that care about session invalidation register a
- * {@link LogoutListener} via {@link #addListener(LogoutListener)}. The
- * Vaadin adapter listens to invalidate the {@code VaadinSession} and
- * close the underlying servlet session; the REST adapter listens to
- * revoke the bearer token.
+ * <p><strong>Who ends the sessions (SB26).</strong> The core implementation ends none itself;
+ * it notifies the {@link LogoutListener}s an application registers via
+ * {@link #addListener(LogoutListener)}. No adapter registers a listener. Instead:
+ * <ul>
+ *   <li>The Vaadin adapter ({@code VaadinLogoutService}) ends the current session for
+ *       {@link LogoutScope#CurrentSession CurrentSession}. For
+ *       {@link LogoutScope#AllSessionsOfSubject AllSessionsOfSubject} it ends every session of
+ *       the subject on this node through {@code VaadinSessionRevocation.terminateAllOf} (needs a
+ *       {@code SubjectIdResolver}) and marks every active record of the subject
+ *       {@code REVOKED} in the session store registered with {@code VaadinSessionRevocation}, so
+ *       every other node refuses them on their next request. Without either it throws
+ *       {@link IllegalStateException}, unless a listener is registered.</li>
+ *   <li>The REST adapter has no logout service: a bearer token is withdrawn through its token
+ *       store, and a store-backed session through {@code RestSessionRevocation}. A logout of
+ *       all sessions of a REST subject is the application's task - an open gap, not a promise
+ *       of this interface. A {@link SubjectClearingLogoutService} with a
+ *       {@link StoreBackedSubjectSessionRegistry} over the store {@code RestSessionRevocation}
+ *       consults does end the sessions recorded there, because its
+ *       {@link SubjectSessionRegistry#clearAll(SubjectId) clearAll} marks them
+ *       {@code REVOKED}.</li>
+ * </ul>
  *
  * <p>The core implementation
  * ({@link SubjectClearingLogoutService}) clears the subject from the

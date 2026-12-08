@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.dx.vaadin.routes.SecureRouteDiscovery;
 import eu.jsentinel.jcustos.dx.vaadin.routes.SessionManagementContext;
 import eu.jsentinel.jcustos.dx.vaadin.routes.SessionManagementRoute;
 import eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext;
+import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
@@ -232,6 +233,10 @@ final class VaadinJCustosBootstrapImpl
     // that kept its session inventory but built its own administration ran without the check.
     publishSessionStoreForRevocation(services);
 
+    // SB26 (CWE-613): after the store is published - with neither a resolver nor a store a
+    // logout of all sessions of a subject cannot find a single session.
+    checkLogoutOfAllSessions(warnings);
+
     // V00.73 (Prompt 008): SessionManagementView activation.
     // Validates the prerequisite (SessionStore present) and
     // publishes the store into SessionManagementContext so the
@@ -318,6 +323,45 @@ final class VaadinJCustosBootstrapImpl
     services.add(new RegisteredJCustosService(
         VaadinSessionRevocation.class, sessionStore.getClass(),
         "bootstrap-session-revocation", false));
+  }
+
+  /** Key of the finding {@link #checkLogoutOfAllSessions(List)} reports (SB26). */
+  static final String LOGOUT_ALL_SESSIONS_INEFFECTIVE = "logout/all-sessions-ineffective";
+
+  /**
+   * SB26 (CWE-613, CWE-684): {@code VaadinLogoutService} ends the sessions of a subject for
+   * {@code LogoutScope.AllSessionsOfSubject} on this node through a {@code SubjectIdResolver}
+   * and on every node through the session store registered with
+   * {@link VaadinSessionRevocation}. With neither, such a call throws
+   * {@link IllegalStateException}.
+   * <ul>
+   *   <li>{@code logout/all-sessions-ineffective} - WARNING in every mode, never an ERROR: the
+   *       scope is optional, and an application that never logs a subject out everywhere needs
+   *       neither. Reported only for a registered {@code VaadinLogoutService}; a custom
+   *       {@code LogoutService} ends sessions its own way.</li>
+   * </ul>
+   */
+  private void checkLogoutOfAllSessions(List<JCustosBootstrapWarning> warnings) {
+    boolean vaadinLogout;
+    try {
+      vaadinLogout = JCustosServiceResolver.findLogoutService()
+          .filter(VaadinLogoutService.class::isInstance).isPresent();
+    } catch (RuntimeException ambiguous) {
+      return;
+    }
+    if (!vaadinLogout || VaadinSessionRevocation.subjectIdResolverAvailable()
+        || VaadinSessionRevocation.findSessionStore().isPresent()) {
+      return;
+    }
+    warnings.add(new JCustosBootstrapWarning(
+        Severity.WARNING,
+        LOGOUT_ALL_SESSIONS_INEFFECTIVE,
+        "VaadinLogoutService cannot log a subject out of all sessions: no SubjectIdResolver "
+            + "identifies the subject's sessions on this node and no session store is registered "
+            + "to revoke them on every node. logout(subject, AllSessionsOfSubject) throws "
+            + "IllegalStateException.",
+        "Register a SubjectIdResolver (.sessions(s -> s.subjectIdResolver(...))) and, for more "
+            + "than one node, configure .sessions(s -> s.storeBacked(sessionStore))."));
   }
 
   @SuppressWarnings("unused")

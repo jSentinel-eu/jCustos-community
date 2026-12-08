@@ -19,10 +19,10 @@ package eu.jsentinel.jcustos.logout;
 /**
  * Consumer-side callback for {@link LogoutService} events.
  * <p>
- * The Vaadin adapter registers a listener that invalidates the active
- * {@code VaadinSession} (via {@code VaadinSessionSubjectStore} in the
- * {@code security-vaadin} module); the REST adapter registers a listener
- * that revokes the bearer token. Listeners must not throw — the
+ * Registered by the application. No adapter registers one (SB26): the Vaadin adapter
+ * ({@code VaadinLogoutService}) ends sessions itself, and the REST adapter has no logout
+ * service - see {@link LogoutService}. A listener is the place for what the framework does not
+ * know about, such as revoking tokens an application issued itself. Listeners must not throw — the
  * {@link LogoutService} will swallow any exception so a misbehaving
  * listener cannot block the logout flow.
  */
@@ -37,7 +37,9 @@ public interface LogoutListener {
    * @param subjectId subject being logged out
    * @param sessionId session being logged out; may be {@code null} when
    *                  the caller did not supply a current session id
-   *                  (e.g. background-thread logout)
+   *                  (e.g. background-thread logout), and for
+   *                  {@link LogoutScope#AllSessionsOfSubject AllSessionsOfSubject}
+   *                  when the registry knows no session of the subject
    * @param scope     the requested scope
    */
   void onLogout(SubjectId subjectId, String sessionId, LogoutScope scope);

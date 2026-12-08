@@ -16,7 +16,15 @@
  */
 package eu.jsentinel.jcustos.logout.vaadin;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.InMemorySubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.LogoutListener;
 import eu.jsentinel.jcustos.logout.LogoutScope;
@@ -28,12 +36,22 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionPolicy;
+import eu.jsentinel.jcustos.session.SessionRecord;
+import eu.jsentinel.jcustos.session.SessionStore;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+import com.vaadin.flow.server.VaadinSession;
+import com.vaadin.flow.server.VaadinSessionState;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
 
 /**
@@ -60,12 +78,62 @@ import java.util.function.Supplier;
  *   <li>Vaadin session closed (when configured).</li>
  * </ol>
  *
+ * <p><strong>{@link LogoutScope#AllSessionsOfSubject} (SB26, CWE-613, since 00.84.30).</strong>
+ * Until then the scope ended no session at all - not even the caller's - and still audited a
+ * {@code LogoutPerformed} for it. Now:
+ * <ol>
+ *   <li><strong>This node, at once:</strong> with a registered {@code SubjectIdResolver},
+ *       {@link VaadinSessionRevocation#terminateAllOf(String)} ends every live session whose
+ *       bound subject resolves to the subject id - the caller's own session included, which is
+ *       redirected to the target route first, as on {@link LogoutScope#CurrentSession}.</li>
+ *   <li><strong>Every node, on its next request:</strong> with a session store registered
+ *       through {@link VaadinSessionRevocation#useSessionStore} (the bootstrap does that for
+ *       {@code .sessions(s -> s.storeBacked(...))}), every active record of the subject in the
+ *       tenant of {@link #useTenant(TenantId)} is marked {@code REVOKED} through
+ *       {@link VaadinSessionRevocation#revoke(SessionRecord)} and a {@code LogoutPerformed} with
+ *       its session reference is audited. A revoked record is kept, so also a node that never
+ *       saw the session, or restarted since, refuses it. A caller whose own session is among
+ *       the records is redirected and its session ended at once, as above.</li>
+ *   <li><strong>The application's registry and listeners:</strong> the core service is
+ *       consulted as before when the application supplied its own
+ *       {@link SubjectSessionRegistry} or registered a {@link LogoutListener} - the registry is
+ *       cleared and every session it knew is passed to the listeners one by one. The store
+ *       records are read before that, so a {@code StoreBackedSubjectSessionRegistry} over the
+ *       registered store, which marks them {@code REVOKED} itself, still yields one listener
+ *       call per session and the sessions are still ended here. A session the core audited is
+ *       not audited a second time.</li>
+ *   <li><strong>Neither possible:</strong> without a resolver, without a store, without an
+ *       application registry and without a registered listener, the call throws
+ *       {@link IllegalStateException} and changes and audits nothing - a forced logout that
+ *       cannot take place must not look like one that did.</li>
+ *   <li><strong>Nothing found:</strong> when the call ends, revokes and schedules no session -
+ *       no resolver checked one, the store holds no active record of the subject in the
+ *       tenant, no registry knew one - a warning with the key
+ *       {@value #ALL_SESSIONS_NOTHING_ENDED} is logged, without the subject id.</li>
+ * </ol>
+ *
+ * <p>Audit trail of one session ended this way: {@code LogoutPerformed} for the logout (from
+ * the store records or the application registry), and {@code SessionInvalidated} for the end
+ * of a live session on this node - with the reason {@code Revoked} when it was reached through
+ * its record, with {@code LogoutAllSessions} when it was reached through the resolver; a
+ * session reached both ways can carry both. {@link SessionPolicy#onLogout(SessionContext)} is
+ * not called for this scope.
+ *
  * <p>The Vaadin static APIs are isolated behind {@link VaadinLogoutGateway}
  * so this service can be unit-tested without a Vaadin runtime.
  *
  * @param <U> subject type
  */
 public final class VaadinLogoutService<U> implements LogoutService {
+
+  /**
+   * Key of the warning logged when a logout of all sessions of a subject ended, revoked and
+   * scheduled no session (SB26) - for instance because the session store holds no active
+   * record of the subject under the tenant of {@link #useTenant(TenantId)}.
+   *
+   * @since 00.84.30
+   */
+  public static final String ALL_SESSIONS_NOTHING_ENDED = "logout/all-sessions-nothing-ended";
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
@@ -74,11 +142,24 @@ public final class VaadinLogoutService<U> implements LogoutService {
   private final Supplier<String> targetRoute;
   private final boolean closeVaadinSessionOnLogout;
   private final boolean invalidateHttpSessionOnLogout;
+  /** SB26: whether the application supplied the registry, so the core has sessions to enumerate. */
+  private final boolean applicationRegistry;
+  /** SB26: mirror of the core's listeners - whether one can end a session the service cannot. */
+  private final List<LogoutListener> listeners = new CopyOnWriteArrayList<>();
+  /** SB26: the core's audit sink - the resolved one, noting what the core audited. */
+  private final CoreAuditSink coreAudit = new CoreAuditSink();
+  private volatile TenantId tenant = TenantId.DEFAULT;
 
   /**
    * Convenience: full-invalidate logout (close VaadinSession + invalidate
    * HttpSession) targeting {@code "/" + JCustosServiceResolver.loginRouteName()}
    * (JS-SEC-084; was a hard-coded {@code "/login"}).
+   *
+   * <p>{@link LogoutScope#AllSessionsOfSubject} ends the subject's sessions through
+   * {@link VaadinSessionRevocation} - on this node with a registered
+   * {@code SubjectIdResolver}, on every node with a registered session store; see the class
+   * comment (SB26). The private registry of this constructor stays empty and is not
+   * consulted.
    */
   public VaadinLogoutService(SubjectStore subjectStore, Class<U> subjectType) {
     this(subjectStore, subjectType, new DefaultVaadinLogoutGateway());
@@ -92,6 +173,8 @@ public final class VaadinLogoutService<U> implements LogoutService {
    * {@code .loginRoute("signin")} is sent there, not to a hard-coded
    * {@code /login}.
    *
+   * <p>{@link LogoutScope#AllSessionsOfSubject}: as the two-argument constructor (SB26).
+   *
    * @param subjectStore subject store to clear
    * @param subjectType  subject type
    * @param gateway      Vaadin gateway (redirect / session handling)
@@ -101,7 +184,7 @@ public final class VaadinLogoutService<U> implements LogoutService {
                              VaadinLogoutGateway gateway) {
     this(subjectStore, subjectType, gateway,
         () -> "/" + JCustosServiceResolver.loginRouteName(), true, true,
-        new InMemorySubjectSessionRegistry());
+        new InMemorySubjectSessionRegistry(), false);
   }
 
   /**
@@ -129,6 +212,8 @@ public final class VaadinLogoutService<U> implements LogoutService {
    * not implement it leaves them open and operable without a subject. Session
    * attributes of the application survive. Prefer the default (both {@code true})
    * unless the application needs the session after the logout.
+   *
+   * <p>{@link LogoutScope#AllSessionsOfSubject}: as the two-argument constructor (SB26).
    */
   public VaadinLogoutService(
       SubjectStore subjectStore,
@@ -137,9 +222,9 @@ public final class VaadinLogoutService<U> implements LogoutService {
       String targetRoute,
       boolean closeVaadinSessionOnLogout,
       boolean invalidateHttpSessionOnLogout) {
-    this(subjectStore, subjectType, gateway, targetRoute,
+    this(subjectStore, subjectType, gateway, fixedRoute(targetRoute),
         closeVaadinSessionOnLogout, invalidateHttpSessionOnLogout,
-        new InMemorySubjectSessionRegistry());
+        new InMemorySubjectSessionRegistry(), false);
   }
 
   /**
@@ -163,6 +248,13 @@ public final class VaadinLogoutService<U> implements LogoutService {
    * not implement it leaves them open and operable without a subject. Session
    * attributes of the application survive. Prefer the default (both {@code true})
    * unless the application needs the session after the logout.
+   *
+   * <p>{@link LogoutScope#AllSessionsOfSubject}: the sessions are ended as described in the
+   * class comment, and {@code registry} is cleared and its sessions passed to the listeners as
+   * before (SB26) - also when it is a {@code StoreBackedSubjectSessionRegistry} over the session
+   * store registered with {@link VaadinSessionRevocation}. Since 00.84.30 the call throws
+   * {@link IllegalStateException} only when nothing at all could end a session; a supplied
+   * registry counts, so this constructor never throws there.
    */
   public VaadinLogoutService(
       SubjectStore subjectStore,
@@ -173,7 +265,7 @@ public final class VaadinLogoutService<U> implements LogoutService {
       boolean invalidateHttpSessionOnLogout,
       SubjectSessionRegistry registry) {
     this(subjectStore, subjectType, gateway, fixedRoute(targetRoute),
-        closeVaadinSessionOnLogout, invalidateHttpSessionOnLogout, registry);
+        closeVaadinSessionOnLogout, invalidateHttpSessionOnLogout, registry, true);
   }
 
   private static Supplier<String> fixedRoute(String targetRoute) {
@@ -188,23 +280,44 @@ public final class VaadinLogoutService<U> implements LogoutService {
       Supplier<String> targetRoute,
       boolean closeVaadinSessionOnLogout,
       boolean invalidateHttpSessionOnLogout,
-      SubjectSessionRegistry registry) {
+      SubjectSessionRegistry registry,
+      boolean applicationRegistry) {
     this.subjectStore = Objects.requireNonNull(subjectStore, "subjectStore");
     this.subjectType = Objects.requireNonNull(subjectType, "subjectType");
     this.gateway = Objects.requireNonNull(gateway, "gateway");
     this.targetRoute = Objects.requireNonNull(targetRoute, "targetRoute");
     this.closeVaadinSessionOnLogout = closeVaadinSessionOnLogout;
     this.invalidateHttpSessionOnLogout = invalidateHttpSessionOnLogout;
+    this.applicationRegistry = applicationRegistry;
     this.coreService = new SubjectClearingLogoutService<>(
         subjectStore, subjectType,
         Objects.requireNonNull(registry, "registry"),
-        null);
+        coreAudit);
+  }
+
+  /**
+   * Sets the tenant whose session records {@link LogoutScope#AllSessionsOfSubject} revokes in
+   * the registered session store; {@link TenantId#DEFAULT} until set (SB26).
+   *
+   * @param tenant the tenant; {@code null} becomes {@link TenantId#DEFAULT}
+   * @return this service
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public VaadinLogoutService<U> useTenant(TenantId tenant) {
+    this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
+    return this;
   }
 
   @Override
   public void logout(SubjectId subjectId, LogoutScope scope) {
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(scope, "scope");
+
+    if (scope == LogoutScope.AllSessionsOfSubject) {
+      logoutAllSessions(subjectId);
+      return;
+    }
 
     if (scope == LogoutScope.CurrentSession) {
       notifySessionPolicyOnLogout();
@@ -230,14 +343,168 @@ public final class VaadinLogoutService<U> implements LogoutService {
     }
   }
 
+  /**
+   * SB26 (CWE-613, CWE-778): ends every session of the subject - on this node at once, on
+   * every node through the store - or fails before changing anything.
+   */
+  private void logoutAllSessions(SubjectId subjectId) {
+    boolean resolver = VaadinSessionRevocation.subjectIdResolverAvailable();
+    Optional<SessionStore> store = VaadinSessionRevocation.findSessionStore();
+    boolean consultCore = applicationRegistry || !listeners.isEmpty();
+    if (!resolver && store.isEmpty() && !consultCore) {
+      throw new IllegalStateException("A logout of all sessions of a subject cannot take place:"
+          + " no SubjectIdResolver identifies the subject's sessions on this node, no session"
+          + " store is registered with VaadinSessionRevocation to revoke them on every node, and"
+          + " neither a SubjectSessionRegistry nor a LogoutListener was supplied. Register a"
+          + " SubjectIdResolver or configure .sessions(s -> s.storeBacked(...)).");
+    }
+    // The records are read before anything changes: an application registry over the same
+    // store marks them REVOKED in the core call below, and they must still be ended here, on
+    // every node, and their sessions passed to the listeners one by one.
+    RuntimeException failure = null;
+    List<SessionRecord> records = List.of();
+    if (store.isPresent()) {
+      try {
+        records = activeRecords(store.get(), subjectId);
+      } catch (RuntimeException lookupFailure) {
+        failure = lookupFailure;
+      }
+    }
+    // The caller's own session is part of "all sessions": it is sent to the target route, as
+    // on CurrentSession - before it is closed, so the response still carries the redirect.
+    boolean callerIsSubject = callerIsSubject(subjectId, records);
+    if (callerIsSubject) {
+      gateway.redirectTo(targetRoute.get());
+    }
+    int checked = resolver ? VaadinSessionRevocation.terminateAllOf(subjectId.value()) : 0;
+    Set<String> auditedByCore = consultCore ? coreLogoutAll(subjectId) : Set.of();
+    RuntimeException revokeFailure = revokeRecords(records, subjectId, auditedByCore);
+    if (failure == null) {
+      failure = revokeFailure;
+    }
+    if (callerIsSubject) {
+      // found through its record only: end it now, not when its request releases the lock, so
+      // nothing later in this request runs with the subject
+      endOwnSessionIfOpen();
+    }
+    if (checked == 0 && records.isEmpty() && auditedByCore.isEmpty() && failure == null) {
+      // SB26: a forced logout that ended nothing must not pass in silence. Without the subject
+      // id - it is personal data.
+      HasLogger.staticLogger().warn("{}: a logout of all sessions of a subject ended no session:"
+              + " no SubjectIdResolver checked a session on this node, the session store holds"
+              + " no active record of the subject in tenant {}, and no SubjectSessionRegistry"
+              + " knew a session; only the {} LogoutListener(s) can have ended one. If the"
+              + " subject has sessions, check that they are recorded under this tenant and"
+              + " subject id, or register a SubjectIdResolver",
+          ALL_SESSIONS_NOTHING_ENDED, tenant.value(), listeners.size());
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  /** SB26: the active records of the subject in the tenant of {@link #useTenant(TenantId)}. */
+  private List<SessionRecord> activeRecords(SessionStore store, SubjectId subjectId) {
+    return store.findBySubject(tenant, subjectId).stream()
+        .filter(r -> r.status().isActive())
+        .toList();
+  }
+
+  /**
+   * SB26: the core half - the application's registry is cleared and its sessions passed to
+   * the listeners. Returns the references of the sessions the core audited a
+   * {@code LogoutPerformed} for, so they are not audited twice.
+   */
+  private Set<String> coreLogoutAll(SubjectId subjectId) {
+    Set<String> audited = new HashSet<>();
+    coreAudit.audited.set(audited);
+    try {
+      coreService.logout(subjectId, LogoutScope.AllSessionsOfSubject);
+    } finally {
+      coreAudit.audited.remove();
+    }
+    return audited;
+  }
+
+  /**
+   * SB26: marks every record {@code REVOKED} - again, when the application registry already
+   * did, which is harmless - ends its live session on this node and audits one
+   * {@code LogoutPerformed} per record with its reference, unless the core audited it
+   * already. A record whose revocation fails does not stop the others; the first failure is
+   * returned to be rethrown.
+   */
+  private static RuntimeException revokeRecords(List<SessionRecord> records, SubjectId subjectId,
+                                                Set<String> auditedByCore) {
+    RuntimeException firstFailure = null;
+    for (SessionRecord record : records) {
+      try {
+        VaadinSessionRevocation.revoke(record);
+        String sessionId = record.sessionId().value();
+        if (!auditedByCore.contains(SessionRef.of(sessionId))) {
+          auditLogout(subjectId, sessionId);
+        }
+      } catch (RuntimeException failure) {
+        if (firstFailure == null) {
+          firstFailure = failure;
+        }
+      }
+    }
+    return firstFailure;
+  }
+
+  private static void endOwnSessionIfOpen() {
+    VaadinSession own = VaadinSession.getCurrent();
+    if (own != null && own.hasLock() && own.getState() == VaadinSessionState.OPEN) {
+      VaadinSessionRevocation.endCurrentSession(VaadinSessionRevocation.REASON_LOGOUT_ALL_SESSIONS);
+    }
+  }
+
+  /** SB26: whether the session of the calling thread belongs to the subject logged out. */
+  private boolean callerIsSubject(SubjectId subjectId, List<SessionRecord> records) {
+    try {
+      Optional<U> current = subjectStore.currentSubject(subjectType);
+      if (current.isPresent() && CurrentSubject.resolvedSubjectIdOf(current.get())
+          .map(subjectId.value()::equals).orElse(false)) {
+        return true;
+      }
+      String ownSession = gateway.currentSessionId();
+      if (ownSession == null || ownSession.isBlank() || records.isEmpty()) {
+        return false;
+      }
+      String ownReference = SessionRef.of(ownSession);
+      return records.stream()
+          .anyMatch(r -> ownReference.equals(SessionRef.of(r.sessionId().value())));
+    } catch (RuntimeException lookupFailure) {
+      // the redirect is a courtesy for the caller; the sessions are ended regardless
+      HasLogger.staticLogger().warn("Logout of all sessions: the caller's session could not be"
+          + " matched ({}); it is not redirected", lookupFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  private static void auditLogout(SubjectId subjectId, String sessionId) {
+    try {
+      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
+      // JS-SEC-117 (CWE-532): the reference, never the session id
+      sink.publish(new LogoutPerformed(Instant.now(Clock.systemUTC()), subjectId.value(),
+          SessionRef.ofNullable(sessionId), LogoutScope.AllSessionsOfSubject));
+    } catch (RuntimeException auditFailure) {
+      // never undo a revocation because the audit sink failed
+    }
+  }
+
   @Override
   public void addListener(LogoutListener listener) {
     coreService.addListener(listener);
+    if (!listeners.contains(listener)) {
+      listeners.add(listener);
+    }
   }
 
   @Override
   public void removeListener(LogoutListener listener) {
     coreService.removeListener(listener);
+    listeners.remove(listener);
   }
 
   /**
@@ -279,6 +546,30 @@ public final class VaadinLogoutService<U> implements LogoutService {
       policy.onLogout(sessionContext);
     } catch (RuntimeException notifyFailure) {
       // never block the logout flow
+    }
+  }
+
+  /**
+   * SB26: the audit sink of the core service. Publishes to the sink resolved at publish time,
+   * as the core does without one, and notes on the calling thread the references the core
+   * audited a {@code LogoutPerformed} for - so a session ended through the application
+   * registry and through the session store is audited once.
+   */
+  private static final class CoreAuditSink implements JCustosAuditService {
+    private final ThreadLocal<Set<String>> audited = new ThreadLocal<>();
+
+    @Override
+    public void publish(AuditEvent event) {
+      Set<String> seen = audited.get();
+      if (seen != null && event instanceof LogoutPerformed logout && logout.sessionId() != null) {
+        seen.add(logout.sessionId());
+      }
+      JCustosServiceResolver.securityAuditService().publish(event);
+    }
+
+    @Override
+    public List<AuditEvent> query(AuditQuery query) {
+      return JCustosServiceResolver.securityAuditService().query(query);
     }
   }
 }

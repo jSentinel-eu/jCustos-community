@@ -109,6 +109,22 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   without a view, is an error in PRODUCTION and STRICT (JS-SEC-152).
 - **Logout service.** Without `.logout(...)` PRODUCTION and STRICT report
   `logout/missing-service` (JS-SEC-124).
+- **Sign out everywhere.** `logoutService.logout(subjectId, LogoutScope.AllSessionsOfSubject)`
+  - for "sign out on all devices", after a password change, or as an administrator's forced
+  logout - ends every session of the subject since 00.84.30 (SB26). With a `SubjectIdResolver`
+  the sessions on this node end at once, the caller's own session included (it is redirected
+  to the login route); with `.sessions(s -> s.storeBacked(...))` every active record of the
+  subject is marked `REVOKED`, so every other node refuses the session on its next request -
+  also a node that never saw it. Configure both in a cluster. With neither, the call throws
+  `IllegalStateException` instead of pretending, and the bootstrap reports
+  `logout/all-sessions-ineffective` (a warning in every mode). Records of a tenant other than
+  the default one are reached through `VaadinLogoutService.useTenant(...)`; a call that finds
+  no session to end logs the warning `logout/all-sessions-nothing-ended`. Until 00.84.30 the
+  scope ended no session and still audited a `LogoutPerformed` with `sessionId = null`; now
+  each ended session is audited under its session reference: one `LogoutPerformed`, and for a
+  session that was live on this node a `SessionInvalidated` (reason `Revoked` when reached
+  through its record, `LogoutAllSessions` when reached through the resolver - a session can
+  carry both).
 - **Throttling.** The library `LoginView` runs the `LoginAttemptPolicy` protocol itself; do
   not call the policy from your `AuthenticationService` (every attempt would count twice).
 - **Session inventory.** Record sessions in `LoginView.onSessionRotated(...)` under

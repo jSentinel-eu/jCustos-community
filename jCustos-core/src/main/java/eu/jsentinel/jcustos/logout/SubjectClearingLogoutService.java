@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.logout;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -29,6 +30,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Adapter-neutral default {@link LogoutService} implementation.
@@ -42,21 +44,50 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Listener exceptions are swallowed — a misbehaving listener cannot
  * block the logout flow.
  *
+ * <p><strong>This class ends no session itself (SB26, CWE-613, CWE-778).</strong> For
+ * {@link LogoutScope#AllSessionsOfSubject} it only clears the registry and notifies the
+ * listeners; whether a session really ends depends on them, or on a registry whose
+ * {@link SubjectSessionRegistry#clearAll(SubjectId) clearAll} revokes it - as
+ * {@link StoreBackedSubjectSessionRegistry} does together with an adapter that consults the
+ * same store. When the registry knows no session of the subject, nothing was logged out:
+ * since 00.84.30 no {@link LogoutPerformed} is audited then (until then one with
+ * {@code sessionId == null} claimed a logout that did not happen), the listeners are still
+ * notified once with {@code null}, and a warning with the key
+ * {@value #ALL_SESSIONS_WITHOUT_REGISTRY} is logged once per service instance. A
+ * {@link LogoutScope#CurrentSession} logout is unchanged: one notification and one
+ * {@code LogoutPerformed} with {@code null}. In a Vaadin application use
+ * {@code VaadinLogoutService}, which ends the sessions of the subject itself.
+ *
  * @param <U> subject type (only used when scope is CurrentSession,
  *            for the SubjectStore wipe)
  */
 public final class SubjectClearingLogoutService<U> implements LogoutService {
+
+  /**
+   * Key of the warning logged when a logout of all sessions finds no session in the registry
+   * (SB26).
+   *
+   * @since 00.84.30
+   */
+  public static final String ALL_SESSIONS_WITHOUT_REGISTRY = "logout/all-sessions-without-registry";
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
   private final SubjectSessionRegistry registry;
   private final JCustosAuditService auditService;
   private final List<LogoutListener> listeners = new CopyOnWriteArrayList<>();
+  private final AtomicBoolean emptyLogoutReported = new AtomicBoolean();
 
   /**
    * Constructs a logout service that only clears the subject store;
    * uses {@link SubjectSessionRegistry} no-op behaviour. Suitable for
    * applications that don't need multi-session logout.
+   *
+   * <p><strong>With this constructor {@link LogoutScope#AllSessionsOfSubject} ends no
+   * session (SB26).</strong> The registry is a private, empty
+   * {@link InMemorySubjectSessionRegistry} nobody registers sessions in, so the call only
+   * notifies the listeners once with {@code null}, audits nothing and logs the warning
+   * {@value #ALL_SESSIONS_WITHOUT_REGISTRY} once.
    *
    * @param subjectStore subject store to clear on CurrentSession scope
    * @param subjectType  subject type token
@@ -103,7 +134,12 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
 
     // Fan-out and audit one event per session. For CurrentSession
     // without a known session id, fire once with null.
-    if (targetedSessions.isEmpty()) {
+    if (targetedSessions.isEmpty() && scope == LogoutScope.AllSessionsOfSubject) {
+      // SB26 (CWE-613, CWE-778): nothing was logged out, so nothing is audited. Until 00.84.30
+      // a LogoutPerformed with a null session claimed that every session had ended.
+      notifyListeners(subjectId, null, scope);
+      reportEmptyLogout();
+    } else if (targetedSessions.isEmpty()) {
       fanOut(subjectId, null, scope);
     } else {
       for (String sessionId : targetedSessions) {
@@ -121,6 +157,11 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   }
 
   private void fanOut(SubjectId subjectId, String sessionId, LogoutScope scope) {
+    notifyListeners(subjectId, sessionId, scope);
+    audit(subjectId, sessionId, scope);
+  }
+
+  private void notifyListeners(SubjectId subjectId, String sessionId, LogoutScope scope) {
     for (LogoutListener listener : listeners) {
       try {
         listener.onLogout(subjectId, sessionId, scope);
@@ -128,7 +169,16 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
         // never block the logout because a listener threw
       }
     }
-    audit(subjectId, sessionId, scope);
+  }
+
+  /** SB26: once per instance, without the subject id - it is personal data. */
+  private void reportEmptyLogout() {
+    if (emptyLogoutReported.compareAndSet(false, true)) {
+      HasLogger.staticLogger().warn("{}: a logout of all sessions of a subject found no session in"
+              + " the SubjectSessionRegistry {}; no LogoutPerformed is audited and only the {}"
+              + " LogoutListener(s) can end a session (reported once per service)",
+          ALL_SESSIONS_WITHOUT_REGISTRY, registry.getClass().getSimpleName(), listeners.size());
+    }
   }
 
   private void audit(SubjectId subjectId, String sessionId, LogoutScope scope) {

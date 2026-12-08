@@ -212,6 +212,23 @@ wiring, call `VersionBumper.bump(user)` after the status change and revoke
 the tokens by hand - see
 `docs/security/credentials/playbooks/account-takeover.md`.
 
+### Sign out everywhere
+
+With the `SubjectIdResolverImpl` of this skill registered,
+`JCustosServiceResolver.logoutService().logout(SubjectId.of(id),
+LogoutScope.AllSessionsOfSubject)` ends every session of that user on
+the node at once - the caller's own session included, which is sent to
+the login route (since 00.84.30, SB26). Add
+`.sessions(s -> s.storeBacked(sessionStore))` (layer 2) so that every
+other node refuses those sessions as well: the user's records are kept
+as `REVOKED`. Use it after a password change or for an administrator's
+forced logout. Without resolver and store the call throws
+`IllegalStateException`, and the bootstrap reports
+`logout/all-sessions-ineffective`; a call that finds no session of the
+user logs `logout/all-sessions-nothing-ended` (check the tenant passed to
+`VaadinLogoutService.useTenant(...)`). Before 00.84.30 it ended nothing
+and still audited a `LogoutPerformed`.
+
 ### HIBP needs network egress
 
 The HIBP checker makes a `GET https://api.pwnedpasswords.com/range/<5-hex-prefix>`

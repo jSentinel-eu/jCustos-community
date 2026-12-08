@@ -192,17 +192,40 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
     return List.copyOf(ids);
   }
 
+  /**
+   * Ends every active session of the subject in the store: each {@link SessionStatus#ACTIVE}
+   * record is kept with the status {@link SessionStatus#REVOKED} and its
+   * {@link SessionRecord#lastActivityAt() last activity} moved to the instant of the call,
+   * which anchors the retention of the terminal record.
+   *
+   * <p><strong>A revocation is a record, not a deletion (SB26, JS-SEC-131, CWE-613).</strong>
+   * Until 00.84.30 the records were deleted. A missing record ends a session only on a node
+   * that saw the record on an earlier request; a node that never saw it, or restarted since,
+   * kept serving the session. A {@code REVOKED} record is refused on every node, also on its
+   * first request, and {@link #register(SubjectId, String) register} does not revive it.
+   * Records that are already terminal stay as they are.
+   *
+   * @param subjectId the subject; non-null
+   * @return the ids of the records that were active before the call
+   */
   @Override
   public synchronized Collection<String> clearAll(SubjectId subjectId) {
     requireNonNull(subjectId, "subjectId must not be null");
     List<SessionRecord> records = store.findBySubject(tenant, subjectId);
-    List<String> removed = new ArrayList<>(records.size());
+    List<String> revoked = new ArrayList<>(records.size());
+    java.time.Instant now = clock.instant();
     for (SessionRecord record : records) {
-      if (store.delete(record.sessionId())) {
-        removed.add(record.sessionId().value());
+      if (!record.status().isActive()) {
+        continue;
       }
+      SessionRecord terminal = record.withStatus(SessionStatus.REVOKED);
+      if (now.isAfter(terminal.lastActivityAt())) {
+        terminal = terminal.withLastActivityAt(now);
+      }
+      store.save(terminal);
+      revoked.add(record.sessionId().value());
     }
-    return List.copyOf(removed);
+    return List.copyOf(revoked);
   }
 
   private static SessionId sessionIdFrom(String sessionId) {

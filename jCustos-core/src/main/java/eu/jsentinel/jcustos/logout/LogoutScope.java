@@ -33,6 +33,14 @@ public enum LogoutScope {
    * Used for administrative "force-sign-out everywhere" actions or
    * when a session-fixation / password-change event invalidates all
    * existing sessions.
+   *
+   * <p><strong>Prerequisites (SB26).</strong> The scope ends sessions only where something can
+   * find them. {@code VaadinLogoutService} ends the subject's sessions on this node when a
+   * {@code SubjectIdResolver} is registered, and on every node when a session store is
+   * registered with {@code VaadinSessionRevocation} (as {@code .sessions(s -> s.storeBacked(...))}
+   * does); with neither, and without a {@link LogoutListener}, the call throws
+   * {@link IllegalStateException}. {@link SubjectClearingLogoutService} on its own ends no
+   * session - it only clears its registry and notifies its listeners.
    */
   AllSessionsOfSubject
 }

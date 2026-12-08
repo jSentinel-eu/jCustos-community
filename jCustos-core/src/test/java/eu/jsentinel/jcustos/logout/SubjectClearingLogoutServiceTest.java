@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -85,6 +86,32 @@ class SubjectClearingLogoutServiceTest {
 
     assertEquals(1, audit.events.size());
     assertEquals(null, ((LogoutPerformed) audit.events.get(0)).sessionId());
+  }
+
+  @Test
+  @DisplayName("SB26: the convenience constructor audits no LogoutPerformed for AllSessionsOfSubject - it ends no session")
+  void convenienceConstructor_allSessions_auditsNoLogout() {
+    RecordingAudit audit = new RecordingAudit();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    try {
+      LogoutService service = new SubjectClearingLogoutService<>(
+          new RecordingSubjectStore(), String.class);
+
+      service.logout(SubjectId.of("dave"), LogoutScope.AllSessionsOfSubject);
+
+      assertTrue(audit.events.stream().noneMatch(LogoutPerformed.class::isInstance),
+          "a LogoutPerformed with sessionId == null claimed a logout nobody performed: "
+              + audit.events);
+
+      // control: CurrentSession keeps its single event with a null session
+      service.logout(SubjectId.of("dave"), LogoutScope.CurrentSession);
+      assertEquals(1, audit.events.size());
+      LogoutPerformed event = (LogoutPerformed) audit.events.get(0);
+      assertEquals(LogoutScope.CurrentSession, event.scope());
+      assertEquals(null, event.sessionId());
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
   }
 
   @Test

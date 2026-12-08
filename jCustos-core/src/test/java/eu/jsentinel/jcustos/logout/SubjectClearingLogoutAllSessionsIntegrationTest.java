@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.authorization.api.InMemorySubjectStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionStatus;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -76,11 +77,14 @@ class SubjectClearingLogoutAllSessionsIntegrationTest {
     assertTrue(registry.sessionsOf(ALICE).isEmpty());
     assertEquals(1, registry.sessionsOf(BOB).size());
 
-    // Store view: the three alice records are gone, bob's record remains
-    assertTrue(sessionStore.findById(new SessionId("sid-alice-1")).isEmpty());
-    assertTrue(sessionStore.findById(new SessionId("sid-alice-2")).isEmpty());
-    assertTrue(sessionStore.findById(new SessionId("sid-alice-3")).isEmpty());
-    assertTrue(sessionStore.findById(new SessionId("sid-bob-1")).isPresent());
+    // Store view (SB26): the three alice records are kept as REVOKED - a revocation is a
+    // record, not a deletion - and bob's record stays ACTIVE
+    for (String sid : List.of("sid-alice-1", "sid-alice-2", "sid-alice-3")) {
+      assertEquals(SessionStatus.REVOKED,
+          sessionStore.findById(new SessionId(sid)).orElseThrow().status(), sid);
+    }
+    assertEquals(SessionStatus.ACTIVE,
+        sessionStore.findById(new SessionId("sid-bob-1")).orElseThrow().status());
 
     // Audit: one LogoutPerformed per removed session
     List<AuditEvent> events = audit.published;
@@ -105,23 +109,43 @@ class SubjectClearingLogoutAllSessionsIntegrationTest {
   }
 
   @Test
-  @DisplayName("AllSessionsOfSubject on a subject with no sessions still fans out exactly one event with null sessionId")
-  void emptySubjectStillFiresOnce() {
+  @DisplayName("SB26: AllSessionsOfSubject on a subject with no sessions notifies the listeners once with null but audits no logout")
+  void emptySubject_notifiesOnce_auditsNothing() {
     InMemorySessionStore sessionStore = new InMemorySessionStore();
     StoreBackedSubjectSessionRegistry registry = new StoreBackedSubjectSessionRegistry(
         sessionStore, TenantId.DEFAULT, Clock.fixed(T0, ZoneOffset.UTC));
 
     CollectingAuditService audit = new CollectingAuditService();
+    RecordingListener listener = new RecordingListener();
+    SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
+        new InMemorySubjectStore(), String.class, registry, audit);
+    service.addListener(listener);
+
+    service.logout(ALICE, LogoutScope.AllSessionsOfSubject);
+
+    assertTrue(audit.published.isEmpty(),
+        "no session was logged out, so no LogoutPerformed may claim one: " + audit.published);
+    assertEquals(List.of(new RecordingListener.Call(ALICE, null, LogoutScope.AllSessionsOfSubject)),
+        listener.callbacks, "a listener can still end sessions the registry does not know");
+  }
+
+  @Test
+  @DisplayName("SB26: a second logout of all sessions finds the REVOKED records and audits nothing more")
+  void secondLogout_findsNothingActive() {
+    InMemorySessionStore sessionStore = new InMemorySessionStore();
+    StoreBackedSubjectSessionRegistry registry = new StoreBackedSubjectSessionRegistry(
+        sessionStore, TenantId.DEFAULT, Clock.fixed(T0, ZoneOffset.UTC));
+    registry.register(ALICE, "sid-alice-1");
+    CollectingAuditService audit = new CollectingAuditService();
     SubjectClearingLogoutService<String> service = new SubjectClearingLogoutService<>(
         new InMemorySubjectStore(), String.class, registry, audit);
 
     service.logout(ALICE, LogoutScope.AllSessionsOfSubject);
+    service.logout(ALICE, LogoutScope.AllSessionsOfSubject);
 
-    assertEquals(1, audit.published.size());
-    LogoutPerformed lp = (LogoutPerformed) audit.published.get(0);
-    assertEquals("alice", lp.subjectId());
-    assertEquals(null, lp.sessionId());
-    assertEquals(LogoutScope.AllSessionsOfSubject, lp.scope());
+    assertEquals(1, audit.published.size(), "only the revocation that happened is audited");
+    assertEquals(SessionStatus.REVOKED,
+        sessionStore.findById(new SessionId("sid-alice-1")).orElseThrow().status());
   }
 
   private static final class CollectingAuditService implements JCustosAuditService {

@@ -123,6 +123,60 @@ class StoreBackedSubjectSessionRegistryTest {
   }
 
   @Test
+  @DisplayName("SB26: clearAll keeps the records as REVOKED instead of deleting them, and register does not revive them")
+  void clearAllRevokesAndKeepsTheRecords() {
+    InMemorySessionStore store = new InMemorySessionStore();
+    Instant later = T0.plusSeconds(60);
+    MutableClock clock = new MutableClock(T0);
+    StoreBackedSubjectSessionRegistry registry =
+        new StoreBackedSubjectSessionRegistry(store, TenantId.DEFAULT, clock);
+    registry.register(ALICE, "sid-1");
+    registry.register(ALICE, "sid-2");
+    registry.register(BOB, "sid-3");
+    store.save(store.findById(new SessionId("sid-2")).orElseThrow().withStatus(SessionStatus.EXPIRED));
+    clock.now = later;
+
+    Collection<String> revoked = registry.clearAll(ALICE);
+
+    assertEquals(List.of("sid-1"), List.copyOf(revoked), "only the record that was active");
+    SessionRecord kept = store.findById(new SessionId("sid-1")).orElseThrow(
+        () -> new AssertionError("a revocation is a record, not a deletion"));
+    assertEquals(SessionStatus.REVOKED, kept.status());
+    assertEquals(later, kept.lastActivityAt(), "the revocation anchors the retention");
+    assertEquals(SessionStatus.EXPIRED, store.findById(new SessionId("sid-2")).orElseThrow().status(),
+        "a terminal record stays as it is");
+    assertEquals(SessionStatus.ACTIVE, store.findById(new SessionId("sid-3")).orElseThrow().status());
+
+    // JS-SEC-131: a request of the revoked session that registers its id again does not revive it
+    registry.register(ALICE, "sid-1");
+    assertEquals(SessionStatus.REVOKED, store.findById(new SessionId("sid-1")).orElseThrow().status());
+    assertTrue(registry.sessionsOf(ALICE).isEmpty());
+  }
+
+  private static final class MutableClock extends Clock {
+    Instant now;
+
+    MutableClock(Instant now) {
+      this.now = now;
+    }
+
+    @Override
+    public java.time.ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(java.time.ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return now;
+    }
+  }
+
+  @Test
   @DisplayName("sessionsOf only returns ACTIVE records; REVOKED/EXPIRED filtered out")
   void sessionsOfSkipsNonActive() {
     InMemorySessionStore store = new InMemorySessionStore();
