@@ -387,10 +387,13 @@ public final class JCustosServiceResolver {
   // ── SessionPolicy ──────────────────────────────────────────────
 
   /**
-   * Returns the registered {@link SessionPolicy}, or the noop fallback
-   * if no SPI implementation is configured. This method
-   * <strong>never</strong> throws — session policies are optional
-   * infrastructure.
+   * Returns the registered {@link SessionPolicy}, or the enforcing secure
+   * default ({@link eu.jsentinel.jcustos.session.TimeoutSessionPolicy#secureDefault(String)}:
+   * 30 min idle, 12 h absolute lifetime, JS-SEC-065) if no SPI implementation
+   * is configured. A registered policy replaces that default; it must override
+   * {@link SessionPolicy#evaluate(eu.jsentinel.jcustos.session.SessionMetadata)} to
+   * enforce any lifetime (SB28). This method <strong>never</strong> throws —
+   * session policies are optional infrastructure.
    *
    * @param <U> subject type
    * @return the resolved policy, never {@code null}
@@ -401,7 +404,7 @@ public final class JCustosServiceResolver {
 
   /**
    * Returns the registered {@link SessionPolicy}, or empty if none is
-   * configured. Use {@link #sessionPolicy()} for the noop fallback.
+   * configured. Use {@link #sessionPolicy()} for the secure-default fallback.
    *
    * @param <U> subject type
    * @return the SPI-registered policy, or empty

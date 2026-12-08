@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.session.NoopSessionPolicy;
 import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.SessionPolicies;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 import com.vaadin.flow.component.PollEvent;
@@ -56,6 +57,8 @@ import java.io.Serializable;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -151,6 +154,12 @@ public class SessionLifetimeListener
 
   /** JS-SEC-035 (CWE-613): warn once when session-lifetime enforcement is inert. */
   private static final AtomicBoolean NOOP_POLICY_WARNED = new AtomicBoolean(false);
+
+  /**
+   * SB28 (CWE-613): warn once per policy class that inherits the default
+   * {@code evaluate(SessionMetadata)} and therefore enforces no lifetime.
+   */
+  private static final Set<Class<?>> INHERITED_EVALUATE_WARNED = ConcurrentHashMap.newKeySet();
 
   /** JS-SEC-155 (CWE-384): warn once when the push transport cannot rotate a session id. */
   private static final AtomicBoolean WEBSOCKET_TRANSPORT_WARNED = new AtomicBoolean(false);
@@ -378,6 +387,13 @@ public class SessionLifetimeListener
           + "explicitly, so SessionLifetimeListener enforces neither an idle timeout nor an "
           + "absolute-lifetime cap (the servlet container's idle timeout still applies). Remove the "
           + "registration to get the secure default (30 min idle, 12 h absolute).");
+    }
+    if (SessionPolicies.inheritsDefaultEvaluate(policy)
+        && INHERITED_EVALUATE_WARNED.add(policy.getClass())) {
+      // SB28 (CWE-613, CWE-636): a custom policy written against beforeNavigation alone
+      // inherits evaluate(), which answers Active for every session, and has displaced the
+      // secure default. Nothing below would ever end the session, so say so once.
+      logger().warn(SessionPolicies.inheritedEvaluateMessage(policy, "SessionLifetimeListener"));
     }
     SessionPolicyDecision decision = policy.evaluate(metadata);
 

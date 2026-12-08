@@ -307,7 +307,72 @@ class SessionLifetimeListenerTest {
     assertEquals("IdleTimeout", ((SessionExpired) audit.events().get(0)).reason());
   }
 
+  @Test
+  @DisplayName("SB28: a policy with beforeNavigation only is reported once, naming the policy, while it keeps a 30-day-old session")
+  void beforeNavigationOnlyPolicy_warnsOnce() {
+    bindSession(Instant.now().minus(Duration.ofDays(30)));
+    SubjectStores.setSubjectStore(new InMemorySubjectStore());
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    LoginListeners.setLoginListener(new TestLoginListener());
+    BeforeNavigationOnlyPolicy policy = new BeforeNavigationOnlyPolicy();
+    JCustosServiceResolver.setSessionPolicy(policy);
+    SessionLifetimeListener listener = new SessionLifetimeListener(Clock.systemUTC());
+
+    String log = capturingStdErr(() -> {
+      for (int i = 0; i < 3; i++) {
+        listener.beforeEnter(new RecordingEvent());
+      }
+    });
+
+    String warning = "SessionPolicy " + BeforeNavigationOnlyPolicy.class.getName()
+        + " does not override evaluate(SessionMetadata), the only lifetime check of "
+        + "SessionLifetimeListener";
+    assertEquals(1, occurrences(log, warning), "reported exactly once: " + log);
+    assertTrue(log.contains("TimeoutSessionPolicy"), "the warning names the remedy: " + log);
+    assertEquals(0, policy.calls, "no adapter calls beforeNavigation");
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isPresent(),
+        "the inherited evaluate keeps the session - the warning is what makes that visible");
+  }
+
+  @Test
+  @DisplayName("SB28 control: the secure default ends the idle session with exactly one SessionExpired and no SB28 warning")
+  void secureDefault_oneSessionExpired_noWarning() {
+    bindSession(Instant.now().minus(Duration.ofMinutes(31)));
+    SubjectStores.setSubjectStore(new InMemorySubjectStore());
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    LoginListeners.setLoginListener(new TestLoginListener());
+    JCustosServiceResolver.setSessionPolicy(TimeoutSessionPolicy.secureDefault("/login"));
+    SessionLifetimeListener listener = new SessionLifetimeListener(Clock.systemUTC());
+
+    String log = capturingStdErr(() -> listener.beforeEnter(new RecordingEvent()));
+
+    assertTrue(!log.contains("does not override evaluate"), log);
+    assertEquals(1, audit.events().stream().filter(e -> e instanceof SessionExpired).count(),
+        "one SessionExpired, none from beforeNavigation: " + audit.events());
+  }
+
   // ── Helpers ───────────────────────────────────────────────────
+
+  /** Runs {@code action} and returns what slf4j-simple wrote to {@code System.err} meanwhile. */
+  private static String capturingStdErr(Runnable action) {
+    java.io.PrintStream original = System.err;
+    java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+    System.setErr(new java.io.PrintStream(captured, true, java.nio.charset.StandardCharsets.UTF_8));
+    try {
+      action.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(java.nio.charset.StandardCharsets.UTF_8);
+  }
+
+  private static int occurrences(String text, String part) {
+    int count = 0;
+    for (int at = text.indexOf(part); at >= 0; at = text.indexOf(part, at + part.length())) {
+      count++;
+    }
+    return count;
+  }
 
   private InMemoryVaadinSession bindSession(Instant createdAt) {
     InMemoryVaadinSession session = new InMemoryVaadinSession(createdAt);
@@ -393,6 +458,16 @@ class SessionLifetimeListenerTest {
 
     @Override public <T> void deleteCurrentSubject(Class<T> subjectType) {
       throw new IllegalStateException(MESSAGE);
+    }
+  }
+
+  /** SB28: written after the class contract - the timeout lives in beforeNavigation alone. */
+  static final class BeforeNavigationOnlyPolicy implements SessionPolicy<String> {
+    int calls;
+
+    @Override public SessionDecision beforeNavigation(SessionContext<String> context) {
+      calls++;
+      return new SessionDecision.Invalidate("idle", "/login");
     }
   }
 

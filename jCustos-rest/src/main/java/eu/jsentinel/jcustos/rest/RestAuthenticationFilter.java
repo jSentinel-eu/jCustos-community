@@ -29,6 +29,8 @@ import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Authenticated-only REST filter for endpoints that require any subject but
@@ -64,6 +66,9 @@ import java.util.Optional;
  * first; a request it refuses gets its {@code 403} and is not looked at further.
  */
 public final class RestAuthenticationFilter {
+
+  /** SB28 (CWE-613): policy classes already reported for inheriting {@code evaluate}. */
+  private static final Set<Class<?>> INHERITED_EVALUATE_WARNED = ConcurrentHashMap.newKeySet();
 
   private final RestSubjectResolver subjectResolver;
 
@@ -101,8 +106,8 @@ public final class RestAuthenticationFilter {
     }
     Optional<SessionMetadata> metadata = subjectResolver.resolveSessionMetadata(request);
     if (metadata.isPresent()) {
-      SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
-      SessionPolicyDecision decision = policy.evaluate(metadata.get());
+      SessionPolicyDecision decision = RestSessionLifetime.evaluate(
+          metadata.get(), INHERITED_EVALUATE_WARNED, "RestAuthenticationFilter");
       if (!(decision instanceof SessionPolicyDecision.Active)) {
         auditExpired(metadata.get(), subject.orElse(null), decision);
         RestDecisionContext.mapperOrDefault()

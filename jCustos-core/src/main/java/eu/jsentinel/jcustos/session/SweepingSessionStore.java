@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.session;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -110,6 +111,12 @@ public final class SweepingSessionStore implements SessionStore {
                               JCustosAuditService auditService) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
     this.policy = Objects.requireNonNull(policy, "policy");
+    if (SessionPolicies.inheritsDefaultEvaluate(policy)) {
+      // SB28 (CWE-613): the sweep asks only evaluate(SessionMetadata); a policy that inherits
+      // the default never expires a record, so say so once, when the store is built.
+      HasLogger.staticLogger().warn(
+          SessionPolicies.inheritedEvaluateMessage(policy, "SweepingSessionStore"));
+    }
     Objects.requireNonNull(terminalRetention, "terminalRetention");
     if (terminalRetention.isNegative() || terminalRetention.isZero()) {
       throw new IllegalArgumentException("terminalRetention must be positive");

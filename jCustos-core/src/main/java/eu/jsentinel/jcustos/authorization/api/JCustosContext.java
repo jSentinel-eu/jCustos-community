@@ -840,7 +840,7 @@ public final class JCustosContext {
 
   /**
    * Returns the registered {@link SessionPolicy}, or empty if none is
-   * configured. Use {@link #sessionPolicy()} for the noop fallback.
+   * configured. Use {@link #sessionPolicy()} for the secure-default fallback.
    *
    * @param <U> subject type
    * @return the SPI-registered policy, or empty

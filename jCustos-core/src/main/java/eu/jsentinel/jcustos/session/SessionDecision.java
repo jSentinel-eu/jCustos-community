@@ -17,10 +17,15 @@
 package eu.jsentinel.jcustos.session;
 
 /**
- * Outcome of a {@link SessionPolicy#beforeNavigation(SessionContext)}
- * decision.
+ * Outcome of the {@link SessionPolicy} lifecycle hooks
+ * {@link SessionPolicy#onLogin(SessionContext)} and
+ * {@link SessionPolicy#beforeNavigation(SessionContext)}.
  * <p>
- * Adapters interpret the result:
+ * Only the decision of {@code onLogin} is acted upon today. No adapter calls
+ * {@code beforeNavigation} (SB28); the lifetime check of the Vaadin and REST
+ * adapters is {@link SessionPolicy#evaluate(SessionMetadata)} with its own
+ * result type {@link SessionPolicyDecision}. The list below describes the
+ * meaning the decisions were designed with:
  * <ul>
  *   <li>{@link Continue} — let the navigation proceed.</li>
  *   <li>{@link RequireLogin} — drop the subject (if any) and forward to
@@ -58,8 +63,11 @@ public sealed interface SessionDecision
    * lifecycle hook that returned the decision:
    * <ul>
    *   <li>From {@link SessionPolicy#beforeNavigation(SessionContext)} —
-   *       the session is expired/destroyed; drop the subject, invalidate
-   *       the session, forward to {@code loginRoute}.</li>
+   *       intended as: the session is expired/destroyed; drop the subject,
+   *       invalidate the session, forward to {@code loginRoute}. No adapter
+   *       calls {@code beforeNavigation} at present (SB28), so a lifetime
+   *       policy returns {@link SessionPolicyDecision} from
+   *       {@link SessionPolicy#evaluate(SessionMetadata)} instead.</li>
    *   <li>From {@link SessionPolicy#onLogin(SessionContext)} —
    *       session-fixation rotation. Since 00.84.00 (JS-SEC-060) the Vaadin
    *       adapter rotates the id through

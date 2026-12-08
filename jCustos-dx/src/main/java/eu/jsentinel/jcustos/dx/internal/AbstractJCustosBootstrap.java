@@ -46,6 +46,7 @@ import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.SessionPolicies;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
@@ -351,6 +352,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * development; also the error code passed to {@code EndpointSecurity.requireHttps}.
    */
   private static final String JWKS_URI_NOT_HTTPS = "jwks/uri-not-https";
+
+  /**
+   * SB28: code of the finding for a {@code .policy(...)} that inherits the default
+   * {@code SessionPolicy.evaluate(SessionMetadata)} and therefore enforces no lifetime.
+   */
+  static final String SESSION_POLICY_WITHOUT_EVALUATE = "sessions/policy-without-evaluate";
 
   /**
    * V00.76 — consume the {@link eu.jsentinel.jcustos.dx.internal.JwtState}
@@ -1013,6 +1020,22 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
               + "(30 min idle, 12 h absolute, rotation after login).",
           "Configure .timeout(Duration) and .absoluteLifetime(Duration) to choose your own "
               + "limits, or supply a custom .policy(...)."));
+    }
+
+    // SB28 (CWE-613, CWE-636): the Vaadin and REST adapters ask a policy only
+    // evaluate(SessionMetadata); no adapter calls beforeNavigation(SessionContext), the
+    // interface's only abstract method. A custom policy written against beforeNavigation
+    // alone inherits an evaluate() that answers Active for every session - and, because a
+    // custom .policy(...) wins below, it also replaces the secure default. NoopSessionPolicy
+    // is the documented opt-out and is not reported here.
+    if (session.policy() != null && SessionPolicies.inheritsDefaultEvaluate(session.policy())) {
+      Severity severity = switch (state.mode()) {
+        case STRICT, PRODUCTION -> Severity.ERROR;
+        default -> Severity.WARNING;
+      };
+      warnings.add(new JCustosBootstrapWarning(severity, SESSION_POLICY_WITHOUT_EVALUATE,
+          SessionPolicies.inheritedEvaluateMessage(session.policy(), "the Vaadin and REST adapters"),
+          SessionPolicies.inheritedEvaluateRemedy()));
     }
 
     // Policy: custom .policy(...) wins; otherwise construct TimeoutSessionPolicy

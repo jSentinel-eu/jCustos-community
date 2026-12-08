@@ -120,7 +120,7 @@ Befunde dieses Releases stehen bei ihrem Baustein):
 |---|---|---|---|
 | `LoginAttemptPolicy` | core | `InMemoryLoginAttemptPolicy` (seit **V00.84 auch Resolver-Default** statt `NoopLoginAttemptPolicy`: fünf Fehlversuche in 15 min sperren 15 min, verdoppelnd bis 4 h; ein ausdrücklich registrierter Noop meldet `bruteforce/noop-policy` — JS-SEC-124) | Login-Throttling + Lockout-Entscheidungen. Seit **V00.84** (JS-SEC-123) reserviert ein erlaubtes `beforeAttempt` den Versuch; danach folgt genau eines von `confirmSuccess`/`recordSuccess`, `recordFailure` oder `abandonAttempt`, `peek` liest ohne Reservierung. `recordFailure(context[, reason])` ist der einzige Audit-Punkt für `LoginFailed`; die Schlüssel laufen über `SubjectKeyCanonicalizer` (`alice` = `ALICE`). Ebenfalls seit **V00.84**: die Default-Methode `credentialCheckGate()` liefert ein `CredentialCheckGate` (Default unbegrenzt, JS-SEC-063), und beide mitgelieferten Policies nehmen ihre Grenzwerte als `LoginAttemptLimits` inklusive optionalem Adresslimit (JS-SEC-062) — siehe den folgenden Abschnitt |
 | `ClientAddressResolver` | core | `DefaultClientAddressResolver` (Verbindungs-Peer, kein Header) | **V00.84** (JS-SEC-061, CWE-348): entscheidet, welche Adresse Throttling, Abuse-Erkennung und Audit-Zeilen schlüsselt. `TrustedProxyClientAddressResolver` wertet `X-Forwarded-For` nur von konfigurierten Proxys (Adressen/CIDR) aus, liest von rechts, ignoriert `Forwarded`/`X-Real-IP`. Default-Methode `trustsPeer(request)` (für `TrustedPeerCorrelationIdResolver`, JS-SEC-066); `ClientAddressResolver.remoteAddress()` bestätigt ohne Proxy ausdrücklich den Verbindungs-Peer. Adapter: `VaadinClientAddress`, `RestClientAddress`, `RestRequest.remoteAddress()`, DX `.clientAddress(...)`. Doku: `docs/security/deployment/reverse-proxy.md`, für eingebettetes Jetty `docs/security/deployment/reverse-proxy-embedded-jetty.md` |
-| `SessionPolicy<U>` | core | `TimeoutSessionPolicy` (seit **V00.84 auch Resolver-Default**: 30 min Leerlauf, 12 h Gesamtlebensdauer, Rotation nach Login, Login-Route aus dem Resolver — JS-SEC-065; `NoopSessionPolicy` ist der ausdrückliche Opt-out) | Lifecycle-Hooks + Idle/Absolute-Timeout |
+| `SessionPolicy<U>` | core | `TimeoutSessionPolicy` (seit **V00.84 auch Resolver-Default**: 30 min Leerlauf, 12 h Gesamtlebensdauer, Rotation nach Login, Login-Route aus dem Resolver — JS-SEC-065; `NoopSessionPolicy` ist der ausdrückliche Opt-out) | Lifecycle-Hooks + Idle/Absolute-Timeout. Die Adapter (Vaadin, REST, `SweepingSessionStore`) prüfen die Lebensdauer ausschließlich über `evaluate(SessionMetadata)`; `beforeNavigation` ruft derzeit kein Adapter auf. Seit **V00.84.30** (SB28, CWE-613) meldet der Bootstrap eine eigene Richtlinie, die `evaluate` nicht überschreibt, als `sessions/policy-without-evaluate` (ERROR in PRODUCTION/STRICT, sonst WARNING), und Vaadin-Listener, REST-Filter und `SweepingSessionStore` warnen einmal je Richtlinienklasse; Erkennung über `SessionPolicies.inheritsDefaultEvaluate` |
 
 ### Login-Throttling: Grenzwerte, Schlüssel und Gate (seit V00.84 — ⚠️)
 
@@ -329,6 +329,8 @@ die Regel „eine Einschränkung pro Element“ bleibt.
 
 ### `SessionDecision`
 
+Ergebnis von `SessionPolicy.onLogin` und `beforeNavigation`. Ausgewertet wird derzeit nur die Entscheidung aus `onLogin`; `beforeNavigation` ruft kein Adapter auf (SB28). Die Lebensdauerprüfung liefert `SessionPolicyDecision` aus `evaluate`.
+
 | Variant | Felder | Bedeutung |
 |---|---|---|
 | `Continue` | — (singleton) | Session bleibt aktiv |
@@ -336,6 +338,8 @@ die Regel „eine Einschränkung pro Element“ bleibt.
 | `Invalidate` | `reason`, `loginRoute` | Session abbrechen + Session-ID-Rotation |
 
 ### `SessionPolicyDecision` (Pure-Query-Pfad)
+
+Ergebnis von `SessionPolicy.evaluate(SessionMetadata)` — der einzigen Lebensdauerprüfung, die Vaadin-Listener, REST-Filter und `SweepingSessionStore` durchführen. Eine eigene Richtlinie muss `evaluate` überschreiben; die geerbte Standardimplementierung liefert für jede Sitzung `Active`.
 
 | Variant | Bedeutung |
 |---|---|

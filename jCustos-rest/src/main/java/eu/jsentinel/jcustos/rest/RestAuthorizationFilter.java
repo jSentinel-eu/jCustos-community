@@ -31,7 +31,6 @@ import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
 import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.session.SessionMetadata;
-import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
 import java.lang.annotation.Annotation;
@@ -42,6 +41,8 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -74,6 +75,9 @@ public final class RestAuthorizationFilter {
 
   /** Scanner behind {@link #isOpenByOmission(Method, Class)}; scan results are cached. */
   private static final JCustosAnnotationScanner SHARED_SCANNER = new JCustosAnnotationScanner();
+
+  /** SB28 (CWE-613): policy classes already reported for inheriting {@code evaluate}. */
+  private static final Set<Class<?>> INHERITED_EVALUATE_WARNED = ConcurrentHashMap.newKeySet();
 
   private final RestSubjectResolver subjectResolver;
   private final JCustosAnnotationScanner scanner;
@@ -350,8 +354,8 @@ public final class RestAuthorizationFilter {
       }
       Optional<SessionMetadata> metadata = subjectResolver.resolveSessionMetadata(request);
       if (metadata.isPresent()) {
-        SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
-        SessionPolicyDecision sessionDecision = policy.evaluate(metadata.get());
+        SessionPolicyDecision sessionDecision = RestSessionLifetime.evaluate(
+            metadata.get(), INHERITED_EVALUATE_WARNED, "RestAuthorizationFilter");
         if (!(sessionDecision instanceof SessionPolicyDecision.Active)) {
           auditSessionExpired(metadata.get(), subject.get(), sessionDecision);
           // JS-SEC-026: route the third denial path through the same mapper

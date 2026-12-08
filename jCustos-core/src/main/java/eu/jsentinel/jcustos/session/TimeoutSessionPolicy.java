@@ -209,13 +209,12 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
    * idle timeout, mirroring the precedence in
    * {@link #beforeNavigation(SessionContext)}.
    * <p>
-   * Audit emit-sites are deliberately not duplicated here:
-   * {@link #beforeNavigation(SessionContext)} is the audit boundary,
-   * since the lifecycle hooks carry the richer
-   * {@link SessionContext#subject() subject} and
-   * {@link SessionContext#sessionId() sessionId}. The Vaadin / REST
-   * adapter that calls {@code evaluate(...)} is expected to emit the
-   * audit event itself when it acts on the decision.
+   * This method publishes no audit event: the Vaadin / REST adapter that
+   * calls {@code evaluate(...)} emits the {@code SessionExpired} event itself
+   * when it acts on the decision, so an expiry is audited exactly once.
+   * {@link #beforeNavigation(SessionContext)} publishes its own events, but no
+   * adapter calls it at present (SB28); this method is the lifetime check
+   * that is actually enforced.
    *
    * @param metadata current session view
    * @return decision; never {@code null}

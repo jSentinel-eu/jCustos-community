@@ -59,5 +59,21 @@ public interface SessionBootstrap {
 
   SessionBootstrap absoluteLifetime(Duration absoluteTimeout);
 
+  /**
+   * Registers a custom {@link SessionPolicy}; it wins over a policy derived from
+   * {@link #timeout(Duration)} / {@link #absoluteLifetime(Duration)} and replaces the
+   * resolver's enforcing secure default.
+   * <p>
+   * The adapters check the lifetime only through
+   * {@link SessionPolicy#evaluate(eu.jsentinel.jcustos.session.SessionMetadata)}, so the policy
+   * must override that method (or extend / delegate to
+   * {@link eu.jsentinel.jcustos.session.TimeoutSessionPolicy}). Since 00.84.30 (SB28) a policy
+   * other than {@link eu.jsentinel.jcustos.session.NoopSessionPolicy} that inherits the default
+   * {@code evaluate} is reported as {@code sessions/policy-without-evaluate} - an ERROR in
+   * {@code PRODUCTION} and {@code STRICT}, a WARNING otherwise.
+   *
+   * @param policy the policy to register
+   * @return this builder
+   */
   SessionBootstrap policy(SessionPolicy<?> policy);
 }

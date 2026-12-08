@@ -19,26 +19,43 @@ package eu.jsentinel.jcustos.session;
 /**
  * Pluggable session policy.
  * <p>
- * The expected call sequence inside a Vaadin or REST adapter:
+ * The call sequence inside the Vaadin and REST adapters:
  * <ol>
  *   <li>{@link #onLogin(SessionContext)} — after a successful login.
  *       Implementations may emit {@code SESSION_CREATED} audit events
  *       and signal "rotate session id now" via the return value.</li>
- *   <li>{@link #beforeNavigation(SessionContext)} — before each
- *       protected navigation (Vaadin: every {@code BeforeEnterEvent} on
- *       a restricted target; REST: every authenticated request). The
- *       returned {@link SessionDecision} drives whether the navigation
- *       continues, requires re-authentication, or invalidates the
- *       session.</li>
+ *   <li>{@link #evaluate(SessionMetadata)} — the lifetime check. The
+ *       Vaadin {@code SessionLifetimeListener} asks it on every request of a
+ *       session with a bound subject, the REST authentication and
+ *       authorisation filters on every authenticated request, and
+ *       {@link SweepingSessionStore} for every {@code ACTIVE} record it
+ *       reads. A {@link SessionPolicyDecision} other than
+ *       {@link SessionPolicyDecision.Active Active} ends the session
+ *       (Vaadin: identity cleared and the session closed; REST: 401).
+ *       <strong>A policy that enforces a lifetime must override this
+ *       method.</strong></li>
  *   <li>{@link #onLogout(SessionContext)} — when the subject explicitly
  *       logs out. Implementations may emit {@code SESSION_INVALIDATED}
  *       audit events.</li>
  * </ol>
  *
- * <p>The default implementation {@link NoopSessionPolicy} returns
- * {@link SessionDecision.Continue#INSTANCE} for every event. The provided
- * {@link TimeoutSessionPolicy} adds idle / absolute timeouts and
- * optional session-id rotation.
+ * <p><strong>{@link #beforeNavigation(SessionContext)} is currently not
+ * called by any adapter</strong> (SB28). It is the interface's only abstract
+ * method for historical reasons, so the compiler asks for it, but timeout
+ * logic placed there alone has no effect: the inherited
+ * {@link #evaluate(SessionMetadata)} answers
+ * {@link SessionPolicyDecision#active()} for every session, and a registered
+ * policy replaces the resolver's enforcing secure default (JS-SEC-065). The
+ * bootstrap reports such a policy as {@code sessions/policy-without-evaluate}
+ * (an error in {@code PRODUCTION} and {@code STRICT}), and the adapters log a
+ * warning; see {@link SessionPolicies#inheritsDefaultEvaluate(SessionPolicy)}.
+ *
+ * <p>Since 00.84.00 the resolver default is the enforcing
+ * {@link TimeoutSessionPolicy#secureDefault(String)}, which adds idle /
+ * absolute timeouts and optional session-id rotation; extend it or delegate
+ * to it rather than starting from scratch. {@link NoopSessionPolicy}
+ * returns {@link SessionDecision.Continue#INSTANCE} for every event and is
+ * the deliberate opt-out of lifetime enforcement.
  *
  * @param <U> the application's subject type
  */
@@ -60,10 +77,15 @@ public interface SessionPolicy<U> {
   }
 
   /**
-   * Called before each protected navigation. The implementation typically
-   * checks idle and absolute timeouts here and returns
-   * {@link SessionDecision.RequireLogin} or
-   * {@link SessionDecision.Invalidate} when a threshold has been exceeded.
+   * Intended as a hook before each protected navigation.
+   * <p>
+   * <strong>No adapter calls this method at present</strong> (SB28): the
+   * Vaadin and REST adapters and {@link SweepingSessionStore} ask only
+   * {@link #evaluate(SessionMetadata)}. Idle and absolute timeouts belong in
+   * {@link #evaluate(SessionMetadata)}; a {@link SessionDecision.RequireLogin}
+   * or {@link SessionDecision.Invalidate} returned here is not acted upon.
+   * Implementations that only need to satisfy the compiler return
+   * {@link SessionDecision.Continue#INSTANCE}.
    *
    * @param context current session view
    * @return decision for the navigation
@@ -101,7 +123,11 @@ public interface SessionPolicy<U> {
    *
    * <p>The default returns {@link SessionPolicyDecision#active()} so policies
    * that only care about the lifecycle hooks remain valid. Implementations
-   * with timeout logic — {@code TimeoutSessionPolicy} — override this method.
+   * with timeout logic — {@link TimeoutSessionPolicy} — override this method;
+   * this is the only lifetime check the adapters perform. A policy other than
+   * {@link NoopSessionPolicy} that keeps the default is reported by the
+   * bootstrap ({@code sessions/policy-without-evaluate}) and by the adapters
+   * (SB28).
    *
    * @param metadata current session view
    * @return decision; never {@code null}
