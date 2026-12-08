@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -504,5 +505,201 @@ class InMemoryAbuseDetectionServiceTest {
         TenantId.DEFAULT, T0);
     // No counters can match — the request is allowed and audit is empty.
     assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(ctx));
+  }
+
+  /**
+   * SB04 (CWE-653, CWE-307, CWE-645): the per-username counters are kept per tenant. Every attempt
+   * comes from an address of its own, so the per-address volume counter never decides.
+   */
+  @Nested
+  @DisplayName("SB04 - per-username counters are separated by tenant")
+  class TenantSeparation {
+
+    private static final TenantId ACME = new TenantId("acme");
+    private static final TenantId EVIL = new TenantId("evil");
+
+    private int sequence;
+
+    private AbuseAttemptContext login(String username, TenantId tenant) {
+      int n = sequence++;
+      return new AbuseAttemptContext(AbuseAttemptType.LOGIN, Optional.of(username),
+          Optional.of("2001:db8::" + Integer.toHexString(n + 1)), tenant, T0.plusSeconds(n));
+    }
+
+    private int loginBlockAt() {
+      return AbuseLimitsPolicy.defaults()
+          .limit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME).orElseThrow().blockAt();
+    }
+
+    @Test
+    @DisplayName("a success in another tenant does not clear the failures against alice@acme")
+    void successInOtherTenantDoesNotReset() {
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), new RecordingAudit());
+      for (int round = 0; round < 4; round++) {
+        for (int i = 0; i < 4; i++) {
+          svc.recordOutcome(login("alice", ACME), AttemptOutcome.FAILURE);
+        }
+        svc.recordOutcome(login("alice", EVIL), AttemptOutcome.SUCCESS);
+      }
+
+      AbuseDecision.Block block = assertInstanceOf(AbuseDecision.Block.class,
+          svc.evaluate(login("alice", ACME)),
+          "16 failures against alice@acme must block her, whatever happens to alice@evil");
+      assertEquals(AbuseDimension.USERNAME, block.dimension());
+      assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(login("alice", EVIL)));
+    }
+
+    @Test
+    @DisplayName("through admit/complete: a success in another tenant does not clear the failures")
+    void admittedSuccessInOtherTenantDoesNotReset() {
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), new RecordingAudit());
+      AbuseDecision last = AbuseDecision.Allow.INSTANCE;
+      for (int round = 0; round < 4 && !(last instanceof AbuseDecision.Block); round++) {
+        for (int i = 0; i < 4; i++) {
+          AbuseAttemptContext guess = login("alice", ACME);
+          last = svc.admit(guess);
+          if (last instanceof AbuseDecision.Block) {
+            break;
+          }
+          svc.complete(guess, AttemptOutcome.FAILURE);
+        }
+        AbuseAttemptContext own = login("alice", EVIL);
+        assertSame(AbuseDecision.Allow.INSTANCE, svc.admit(own));
+        svc.complete(own, AttemptOutcome.SUCCESS);
+      }
+
+      AbuseDecision.Block block = assertInstanceOf(AbuseDecision.Block.class,
+          svc.admit(login("alice", ACME)));
+      assertEquals(AbuseDimension.USERNAME, block.dimension());
+    }
+
+    @Test
+    @DisplayName("failures against admin@evil do not lock admin@acme out")
+    void failuresInOtherTenantDoNotBlock() {
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), new RecordingAudit());
+      for (int i = 0; i < loginBlockAt(); i++) {
+        svc.recordOutcome(login("admin", EVIL), AttemptOutcome.FAILURE);
+      }
+
+      assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(login("admin", ACME)));
+      AbuseDecision.Block block = assertInstanceOf(AbuseDecision.Block.class,
+          svc.evaluate(login("admin", EVIL)));
+      assertEquals(AbuseDimension.USERNAME, block.dimension());
+    }
+
+    @Test
+    @DisplayName("a '/' in the tenant cannot make (a/b, c) and (a, b/c) share a counter")
+    void slashInTenantDoesNotCollide() {
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), new RecordingAudit());
+      TenantId ab = new TenantId("a/b");
+      TenantId a = new TenantId("a");
+      for (int i = 0; i < loginBlockAt(); i++) {
+        svc.recordOutcome(login("c", ab), AttemptOutcome.FAILURE);
+      }
+
+      assertInstanceOf(AbuseDecision.Block.class, svc.evaluate(login("c", ab)));
+      assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(login("b/c", a)));
+    }
+
+    @Test
+    @DisplayName("a ':' in the tenant cannot make two accounts share a counter either")
+    void colonInTenantDoesNotCollide() {
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), new RecordingAudit());
+      // the length prefix says where the tenant ends, whatever characters it holds
+      TenantId colon = new TenantId("1:x");
+      TenantId plain = new TenantId("x");
+      for (int i = 0; i < loginBlockAt(); i++) {
+        svc.recordOutcome(login("y", colon), AttemptOutcome.FAILURE);
+      }
+
+      assertInstanceOf(AbuseDecision.Block.class, svc.evaluate(login("y", colon)));
+      assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(login("y", plain)));
+      assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(login("x/y", new TenantId("3:1"))));
+    }
+
+    @Test
+    @DisplayName("the account key is collision-free and gives the canonical name back")
+    void accountKeyRoundTrip() {
+      assertEquals("7:default/alice",
+          InMemoryAbuseDetectionService.accountKey(TenantId.DEFAULT, "alice"));
+      assertFalse(InMemoryAbuseDetectionService.accountKey(new TenantId("a/b"), "c")
+          .equals(InMemoryAbuseDetectionService.accountKey(new TenantId("a"), "b/c")));
+      for (String tenant : List.of("acme", "a/b", "1:x", "7:default/")) {
+        for (String name : List.of("alice", "b/c", "", "9:z/q")) {
+          assertEquals(name, InMemoryAbuseDetectionService.accountName(
+              InMemoryAbuseDetectionService.accountKey(new TenantId(tenant), name)));
+        }
+      }
+    }
+
+    @Test
+    @DisplayName("the block event of alice@acme names the canonical user name, not the account key")
+    void blockEventNamesTheUserName() {
+      RecordingAudit audit = new RecordingAudit();
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), audit);
+      for (int i = 0; i < loginBlockAt(); i++) {
+        svc.recordOutcome(login("ALICE", ACME), AttemptOutcome.FAILURE);
+      }
+      assertInstanceOf(AbuseDecision.Block.class, svc.evaluate(login("alice", ACME)));
+
+      RateLimitExceeded event = assertInstanceOf(RateLimitExceeded.class, audit.events.getLast());
+      assertEquals("LOGIN/USERNAME", event.scope());
+      assertEquals("alice", event.subjectId());
+    }
+
+    @Test
+    @DisplayName("RF01 with a tenant: a spray cannot evict the in-force block of alice@acme")
+    void sprayDoesNotEvictActiveBlockOfTenantAccount() {
+      AbuseLimitsPolicy usernameOnly = AbuseLimitsPolicy.builder()
+          .with(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
+              new AbuseLimitsPolicy.Limit(
+                  Duration.ofMinutes(15), 0, 0, 3,
+                  Duration.ofSeconds(1), Duration.ofMinutes(15)))
+          .build();
+      int cap = 20;
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          usernameOnly, new RecordingAudit(), cap);
+      for (int i = 0; i < 3; i++) {
+        svc.recordOutcome(login("alice", ACME), AttemptOutcome.FAILURE);
+      }
+      assertInstanceOf(AbuseDecision.Block.class, svc.evaluate(login("alice", ACME)));
+
+      for (int i = 0; i < cap * 3; i++) {
+        svc.recordOutcome(login("spray-" + i, i % 2 == 0 ? ACME : EVIL), AttemptOutcome.FAILURE);
+      }
+
+      assertInstanceOf(AbuseDecision.Block.class, svc.evaluate(login("alice", ACME)),
+          "the in-force block of alice@acme must survive the eviction pressure of the spray");
+      assertSame(AbuseDecision.Allow.INSTANCE, svc.evaluate(login("alice", EVIL)));
+    }
+
+    @Test
+    @DisplayName("the per-address counter stays shared across tenants")
+    void clientAddressCounterSpansTenants() {
+      AbuseLimitsPolicy addressOnly = AbuseLimitsPolicy.builder()
+          .with(AbuseAttemptType.LOGIN, AbuseDimension.CLIENT_ADDRESS,
+              new AbuseLimitsPolicy.Limit(
+                  Duration.ofMinutes(15), 0, 0, 4,
+                  Duration.ofSeconds(1), Duration.ofMinutes(15)))
+          .build();
+      InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+          addressOnly, new RecordingAudit());
+      List<TenantId> tenants = List.of(ACME, EVIL, new TenantId("t3"), new TenantId("t4"));
+      for (TenantId tenant : tenants) {
+        svc.recordOutcome(new AbuseAttemptContext(AbuseAttemptType.LOGIN, Optional.of("bob"),
+            Optional.of("10.0.0.9"), tenant, T0), AttemptOutcome.FAILURE);
+      }
+
+      AbuseDecision.Block block = assertInstanceOf(AbuseDecision.Block.class,
+          svc.evaluate(new AbuseAttemptContext(AbuseAttemptType.LOGIN, Optional.of("carol"),
+              Optional.of("10.0.0.9"), new TenantId("t5"), T0)));
+      assertEquals(AbuseDimension.CLIENT_ADDRESS, block.dimension());
+    }
   }
 }

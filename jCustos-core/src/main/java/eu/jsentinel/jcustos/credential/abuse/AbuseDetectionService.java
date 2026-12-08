@@ -61,6 +61,15 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * {@link #abandon} together; a caller uses either the old pair or the new
  * methods for an attempt, never a mixture.</p>
  *
+ * <h2>Counters per account and tenant</h2>
+ * <p>An implementation keeps the {@link AbuseDimension#USERNAME} counters
+ * per tenant: the key of an account is the
+ * {@link AbuseAttemptContext#tenant()} together with the user name after
+ * canonicalisation, so that failures and successes in one tenant never
+ * lock out or clear an account of the same name in another (since
+ * 00.84.30, SB04, CWE-653). The {@link AbuseDimension#CLIENT_ADDRESS}
+ * counters may span tenants.</p>
+ *
  * <h2>Cluster note</h2>
  * <p>The in-memory reference implementation
  * ({@link InMemoryAbuseDetectionService}) keeps state on the JVM heap

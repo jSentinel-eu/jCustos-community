@@ -29,9 +29,18 @@ package eu.jsentinel.jcustos.credential.abuse;
  * them so policies and audit events stay structural and consistent.</p>
  */
 public enum AbuseDimension {
-  /** Per-username counter — defends against targeted brute force. */
+  /**
+   * Per {@code (tenant, username)} counter — defends against targeted brute
+   * force. Equal user names in different tenants are different accounts with
+   * counters of their own (since 00.84.30, SB04, CWE-653).
+   */
   USERNAME,
-  /** Per-client-address counter — defends against client-level abuse. */
+  /**
+   * Per-client-address counter — defends against client-level abuse. It is
+   * deliberately shared across tenants: an address belongs to no tenant, and
+   * one counter per address limits an attacker who spreads guesses over many
+   * tenants (SB04).
+   */
   CLIENT_ADDRESS,
   /** Per-tenant counter — protects a shared customer slice. */
   TENANT,

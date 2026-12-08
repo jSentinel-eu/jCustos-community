@@ -133,6 +133,24 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link SubjectKeyCanonicalizer#exact()} here, to its credential store and
  * to its login policy alike.</p>
  *
+ * <p>One key per account <em>within its tenant</em> (since 00.84.30, SB04, CWE-653, CWE-307,
+ * CWE-645): the key of the {@link AbuseDimension#USERNAME} dimension is the
+ * {@link AbuseAttemptContext#tenant()} together with the canonical user name - the tenant
+ * length-prefixed, since it is free text - as the login throttle keys an account with
+ * {@code LoginAttemptKey.forAccount(tenant, userId)}. {@code alice} in tenant {@code acme} and
+ * {@code alice} in tenant {@code evil} are two accounts with two budgets. Until 00.84.30 the
+ * tenant was ignored there: failures against {@code admin} in one tenant locked {@code admin} out
+ * of every other tenant, and a success of {@code alice} in a tenant the attacker owned cleared the
+ * failures counted against {@code alice} in any other one. A deployment whose user names are
+ * global yet passes different tenants for one account gets one budget per tenant; it passes a
+ * fixed tenant here or limits the {@link AbuseDimension#TENANT} or
+ * {@link AbuseDimension#CLIENT_ADDRESS} dimension as well. With {@link TenantId#DEFAULT}
+ * everywhere nothing changes. The {@link AbuseDimension#CLIENT_ADDRESS} counters stay
+ * deliberately across tenants: an address belongs to no tenant, and one volume counter per
+ * address is the limit on an attacker who spreads guesses over many tenants.
+ * {@link RateLimitExceeded#subjectId()} of a {@link AbuseDimension#USERNAME} event remains the
+ * canonical user name, without the tenant.</p>
+ *
  * <p>Auditing is best-effort: block / step-up / delay decisions are
  * published as {@link RateLimitExceeded} events with the attempt type and the
  * dimension of the decision in the {@code scope} field
@@ -857,8 +875,12 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   private Optional<String> keyFor(
       AbuseAttemptContext context, AbuseDimension dimension) {
     return switch (dimension) {
-      // JS-SEC-123 (CWE-178): one key per account, whatever the spelling.
-      case USERNAME -> context.username().map(canonicalizer::canonicalize);
+      // JS-SEC-123 (CWE-178): one key per account, whatever the spelling;
+      // SB04 (CWE-653): and per tenant, as in LoginAttemptKey.forAccount.
+      case USERNAME -> context.username()
+          .map(canonicalizer::canonicalize)
+          .map(name -> accountKey(context.tenant(), name));
+      // SB04: deliberately across tenants - an address belongs to no tenant.
       case CLIENT_ADDRESS -> context.clientAddress();
       case TENANT -> Optional.of(tenantKey(context.tenant()));
       case GLOBAL -> Optional.of("*");
@@ -867,6 +889,27 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
 
   private static String tenantKey(TenantId tenant) {
     return tenant == null ? TenantId.DEFAULT.value() : tenant.value();
+  }
+
+  /**
+   * SB04 (CWE-653): the key of an account's counter - the tenant together with the canonical user
+   * name, so that equal names in different tenants never share a budget. The tenant is free text
+   * and may contain {@code '/'} or {@code ':'}; it is prefixed with its length, so that
+   * {@code ("a/b", "c")} and {@code ("a", "b/c")} can never produce the same key.
+   */
+  static String accountKey(TenantId tenant, String canonicalName) {
+    String t = tenantKey(tenant);
+    return t.length() + ":" + t + "/" + canonicalName;
+  }
+
+  /**
+   * @return the canonical user name in an {@link #accountKey(TenantId, String)}: what follows the
+   *     length-prefixed tenant and its separator
+   */
+  static String accountName(String accountKey) {
+    int colon = accountKey.indexOf(':');
+    int tenantLength = Integer.parseInt(accountKey, 0, colon, 10);
+    return accountKey.substring(colon + 1 + tenantLength + 1);
   }
 
   private static String composite(
@@ -1105,12 +1148,16 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   }
 
   /**
-   * @return the subject of the events of the counter {@code key}: the counter key for the
-   *     user-name and client-address dimensions, empty for the tenant and global ones
+   * @return the subject of the events of the counter {@code key}: the canonical user name of the
+   *     account key for the user-name dimension, the counter key for the client-address
+   *     dimension, empty for the tenant and global ones
    */
   private static String subjectOfCounter(AbuseDimension dimension, String key) {
     return switch (dimension) {
-      case USERNAME, CLIENT_ADDRESS -> key;
+      // SB04: the counter is per tenant, the subject stays the canonical user name (decision
+      // d05ff649 is open on adding the tenant to the event, together with SBK138)
+      case USERNAME -> accountName(key);
+      case CLIENT_ADDRESS -> key;
       case TENANT, GLOBAL -> "";
     };
   }

@@ -84,6 +84,17 @@ from that version on.
   A deployment with case-sensitive user names passes
   `SubjectKeyCanonicalizer.exact()`, as it does to its credential
   store and login policy.
+- The per-username counter is also kept per tenant (since V00.84.30,
+  SB04, CWE-653): the tenant passed in `AbuseAttemptContext` is part
+  of the key, so `alice` in tenant `acme` and `alice` in tenant
+  `evil` are two accounts with two budgets, and failures or successes
+  in one tenant never lock out or clear an account in another. The
+  per-client-address counter deliberately spans tenants. A deployment
+  with one user-name space for all tenants that nevertheless passes
+  different tenants for one account gets one budget per tenant; it
+  passes a fixed tenant to the abuse detection or limits the `TENANT`
+  or `CLIENT_ADDRESS` dimension as well. The `subjectId` of the audit
+  event remains the canonical user name, without the tenant.
 - Before V00.84.00 the per-username counter was a failure counter.
   A request that was accepted for an existing account is a success,
   so it was never counted and cleared the window; the limit only

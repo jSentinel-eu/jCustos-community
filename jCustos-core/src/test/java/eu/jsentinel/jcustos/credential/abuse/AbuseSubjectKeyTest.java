@@ -62,10 +62,15 @@ class AbuseSubjectKeyTest {
 
   private static AbuseAttemptContext attempt(
       AbuseAttemptType type, String username, int sequence) {
+    return attempt(type, username, TenantId.DEFAULT, sequence);
+  }
+
+  private static AbuseAttemptContext attempt(
+      AbuseAttemptType type, String username, TenantId tenant, int sequence) {
     // every attempt from another address, so only the USERNAME dimension can react
     return new AbuseAttemptContext(type, Optional.of(username),
         Optional.of("2001:db8::" + Integer.toHexString(sequence + 1)),
-        TenantId.DEFAULT, T0.plusSeconds(sequence));
+        tenant, T0.plusSeconds(sequence));
   }
 
   @Test
@@ -113,6 +118,32 @@ class AbuseSubjectKeyTest {
 
     assertSame(AbuseDecision.Allow.INSTANCE,
         service.evaluate(attempt(AbuseAttemptType.LOGIN, "alice", blockAt + 2)));
+  }
+
+  @Test
+  @DisplayName("SB04: within tenant acme the spellings still share one counter, and a success under another spelling clears it")
+  void spellingsShareOneLoginFailureCounterWithinTenant() {
+    InMemoryAbuseDetectionService service = service();
+    TenantId acme = new TenantId("acme");
+    int blockAt = AbuseLimitsPolicy.defaults()
+        .limit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME).orElseThrow().blockAt();
+    for (int i = 0; i < blockAt; i++) {
+      service.recordOutcome(
+          attempt(AbuseAttemptType.LOGIN, SPELLINGS.get(i % SPELLINGS.size()), acme, i),
+          AttemptOutcome.FAILURE);
+    }
+    assertInstanceOf(AbuseDecision.Block.class,
+        service.evaluate(attempt(AbuseAttemptType.LOGIN, "alice", acme, blockAt)),
+        blockAt + " failures spread over the spellings of alice@acme must block that account");
+    assertSame(AbuseDecision.Allow.INSTANCE,
+        service.evaluate(attempt(AbuseAttemptType.LOGIN, "ALICE", TenantId.DEFAULT, blockAt + 1)),
+        "alice in another tenant is another account");
+
+    service.recordOutcome(attempt(AbuseAttemptType.LOGIN, "ALICE", acme, blockAt + 2),
+        AttemptOutcome.SUCCESS);
+
+    assertSame(AbuseDecision.Allow.INSTANCE,
+        service.evaluate(attempt(AbuseAttemptType.LOGIN, "alice", acme, blockAt + 3)));
   }
 
   @Test

@@ -44,7 +44,11 @@ import java.util.Optional;
  *                       might not
  * @param clientAddress  optional — best-effort remote identifier
  * @param tenant         {@link TenantId#DEFAULT} for single-tenant
- *                       deployments
+ *                       deployments; it separates the
+ *                       {@link AbuseDimension#USERNAME} counters, so pass
+ *                       the tenant whose user-name space the name belongs
+ *                       to - equal names in different tenants are
+ *                       different accounts (since 00.84.30, SB04)
  * @param at             attempt timestamp; the service does not call
  *                       {@link Instant#now} on its own
  */

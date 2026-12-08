@@ -122,7 +122,9 @@ this release; their limits therefore add up across the nodes.
   of the login policy above are the cluster-wide limit on password guessing. For cluster-wide abuse
   limits, implement `AbuseDetectionService` over a shared store, as its Javadoc asks of
   multi-node deployments - with an atomic `admit` (decide and count in one step of the store,
-  since V00.84.30, SB02), or a concurrent burst passes more attempts than the limit.
+  since V00.84.30, SB02), or a concurrent burst passes more attempts than the limit - and with
+  the user-name counters keyed per tenant, as the shipped implementation does since V00.84.30
+  (SB04), or equal names in different tenants share one budget.
 - **KDF limiter** (`SemaphoreKdfExecutionLimiter`, `KdfResourceBudget`). It bounds how many
   memory-hard hash computations run at the same time **in this JVM** (default: 16, waiting at most
   250 ms) - a protection of this node's CPU and memory. Sharing it would make no sense.
