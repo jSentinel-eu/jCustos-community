@@ -23,9 +23,13 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitDecision;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitEscalation;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitKey;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
+import eu.jsentinel.jcustos.ratelimiting.RateLimitWindowSharing;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -85,6 +89,18 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * passes then. A store meant for several nodes overrides it with a second client of
  * the same backend, so that the two nodes meet in the backend as they do in a
  * cluster.</p>
+ *
+ * <p>Policies with different windows on one store (SB10, since 00.84.30): the tests
+ * whose name starts with {@code SB10} run a burst limit (20 a minute) and a long-term
+ * limit (100 an hour) on the store under test - the long-term one through
+ * {@link #secondNodeStore(RateLimitStore)} - with the same key. The long-term limit
+ * holds, the burst limit is not halved, and {@code reset} and blocks of one policy
+ * leave the other alone. {@link RateLimitStore#purgeOlderThan(String, Instant)} purges
+ * the keys of its prefix only; a store that inherits the SPI default overrides
+ * {@link #purgesByScopePrefix()}, and the contract then checks the documented fallback
+ * to every key. A store with the safety net of the shipped stores - the warning
+ * {@link RateLimitWindowSharing#LOG_CODE} when a narrower window meets a bucket a wider
+ * one used - opts in with {@link #reportsWindowSharing()}.</p>
  */
 @DisplayName("RateLimitStore — contract")
 public interface RateLimitStoreContract {
@@ -135,6 +151,28 @@ public interface RateLimitStoreContract {
    */
   default Optional<RateLimitStore> newBoundedStore(int maxKeys) {
     return Optional.empty();
+  }
+
+  /**
+   * @return {@code true} (the default) when the store under test overrides
+   *     {@link RateLimitStore#purgeOlderThan(String, Instant)}; {@code false} for a store that
+   *     inherits the SPI default, which purges every key
+   * @since 00.84.30
+   */
+  default boolean purgesByScopePrefix() {
+    return true;
+  }
+
+  /**
+   * @return {@code true} when the store under test logs {@link RateLimitWindowSharing#LOG_CODE}
+   *     through {@link RateLimitWindowSharing#reportNarrowerWindow} once per bucket, as both
+   *     shipped stores do; {@code false} (the default) skips those tests. The tests read the
+   *     warning from {@code System.err}, where slf4j-simple writes it, so a store that opts in
+   *     runs its contract test with slf4j-simple as the logging back end
+   * @since 00.84.30
+   */
+  default boolean reportsWindowSharing() {
+    return false;
   }
 
   Instant T0 = Instant.parse("2026-01-01T00:00:00Z");
@@ -586,12 +624,12 @@ public interface RateLimitStoreContract {
           policy.tryAcquire(key("login:user:junk-" + i)), "fresh key " + i);
     }
 
-    assertEquals(Optional.of(T0.plus(blockDuration)), store.blockedUntil(victim),
+    assertEquals(Optional.of(T0.plus(blockDuration)), store.blockedUntil(policy.storeKey(victim)),
         "the block survived the flood");
     assertInstanceOf(RateLimitDecision.Blocked.class, policy.tryAcquire(victim),
         "the key is still refused");
-    assertEquals(0, store.countSince(key("login:user:junk-0"), T0.minusSeconds(60)),
-        "an unblocked key made room");
+    assertEquals(0, store.countSince(policy.storeKey(key("login:user:junk-0")),
+        T0.minusSeconds(60)), "an unblocked key made room");
   }
 
   @Test
@@ -674,7 +712,7 @@ public interface RateLimitStoreContract {
         }
         assertEquals(limit, admitted, "round " + round + ": " + (2 * perNode)
             + " parallel callers on two nodes against limit " + limit);
-        assertEquals(limit, store.countSince(k, T0.minus(window)),
+        assertEquals(limit, store.countSince(nodes.get(0).storeKey(k), T0.minus(window)),
             "round " + round + ": the store holds exactly the admitted events");
         for (InMemoryRateLimitPolicy node : nodes) {
           assertInstanceOf(RateLimitDecision.Throttled.class, node.tryAcquire(k),
@@ -708,8 +746,9 @@ public interface RateLimitStoreContract {
     assertEquals(blockDuration, blocked.retryAfter());
     assertInstanceOf(RateLimitDecision.Blocked.class, nodeA.tryAcquire(k),
         "node A honours the block node B set");
-    assertEquals(Optional.of(T0.plus(blockDuration)), store.blockedUntil(k));
-    assertEquals(1, store.countSince(k, T0.minus(window)), "a refused request records nothing");
+    assertEquals(Optional.of(T0.plus(blockDuration)), store.blockedUntil(nodeA.storeKey(k)));
+    assertEquals(1, store.countSince(nodeA.storeKey(k), T0.minus(window)),
+        "a refused request records nothing");
 
     time.set(T0.plus(blockDuration));
     assertInstanceOf(RateLimitDecision.Allowed.class, nodeB.tryAcquire(k),
@@ -810,5 +849,216 @@ public interface RateLimitStoreContract {
         }
       }
     }
+  }
+
+  // ── policies with different windows on one store (SB10, since 00.84.30) ──────
+
+  /** One request every seven seconds for an hour; admitted when both policies allow it. */
+  private int sb10AdmittedInOneHour(boolean minuteFirst) {
+    RateLimitStore store = newStore();
+    SharedTime time = new SharedTime(T0);
+    InMemoryRateLimitPolicy minute = node(store, time.node(Duration.ZERO), 20,
+        Duration.ofMinutes(1));
+    InMemoryRateLimitPolicy hour = node(secondNodeStore(store), time.node(Duration.ZERO), 100,
+        Duration.ofHours(1));
+    // a key per order: a persistent store may hand both runs of one test the same data
+    RateLimitKey k = new RateLimitKey(new TenantId("acme"),
+        "ip:203.0.113." + (minuteFirst ? "7" : "17"));
+    int admitted = 0;
+    for (Instant at = T0; at.isBefore(T0.plus(Duration.ofHours(1))); at = at.plusSeconds(7)) {
+      time.set(at);
+      RateLimitDecision first = (minuteFirst ? minute : hour).tryAcquire(k);
+      RateLimitDecision second = (minuteFirst ? hour : minute).tryAcquire(k);
+      if (first instanceof RateLimitDecision.Allowed
+          && second instanceof RateLimitDecision.Allowed) {
+        admitted++;
+      }
+    }
+    return admitted;
+  }
+
+  @Test
+  @DisplayName("SB10: 20/min and 100/h on one store and one key - one request every 7 s for an hour admits 100, whatever the order")
+  default void sb10LongTermLimitHoldsBesideABurstLimit() {
+    assertEquals(100, sb10AdmittedInOneHour(true), "burst limit asked first");
+    assertEquals(100, sb10AdmittedInOneHour(false), "long-term limit asked first");
+  }
+
+  @Test
+  @DisplayName("SB10: a burst of 30 at one instant through both policies - the minute policy admits 20, not 10")
+  default void sb10BurstLimitIsNotHalved() {
+    RateLimitStore store = newStore();
+    Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
+    InMemoryRateLimitPolicy minute = node(store, clock, 20, Duration.ofMinutes(1));
+    InMemoryRateLimitPolicy hour = node(secondNodeStore(store), clock, 100, Duration.ofHours(1));
+    RateLimitKey k = key("ip:203.0.113.7");
+    int admittedByMinute = 0;
+    for (int i = 0; i < 30; i++) {
+      if (minute.tryAcquire(k) instanceof RateLimitDecision.Allowed) {
+        admittedByMinute++;
+      }
+      hour.tryAcquire(k);
+    }
+    assertEquals(20, admittedByMinute);
+  }
+
+  @Test
+  @DisplayName("SB10: reset of one policy leaves the count of the other; a block of one does not refuse the other")
+  default void sb10ResetAndBlockActOnTheirOwnPolicy() {
+    RateLimitStore store = newStore();
+    Clock clock = Clock.fixed(T0, ZoneOffset.UTC);
+    RateLimitKey k = key("ip:203.0.113.7");
+    InMemoryRateLimitPolicy minute = node(store, clock, 20, Duration.ofMinutes(1));
+    InMemoryRateLimitPolicy hour = node(secondNodeStore(store), clock, 100, Duration.ofHours(1));
+    for (int i = 0; i < 5; i++) {
+      minute.tryAcquire(k);
+      hour.tryAcquire(k);
+    }
+    minute.reset(k);
+    assertEquals(1, minute.tryAcquire(k).eventsInWindow(), "the minute policy starts afresh");
+    assertEquals(6, hour.tryAcquire(k).eventsInWindow(), "the hour policy kept its count");
+
+    assumeTrue(keepsBlocks(), "this store keeps no blocks");
+    RateLimitKey blocked = key("ip:203.0.113.8");
+    InMemoryRateLimitPolicy strict = node(store, clock, 1, Duration.ofMinutes(1),
+        new RateLimitEscalation(1, Duration.ofMinutes(5), Duration.ofMinutes(10)));
+    InMemoryRateLimitPolicy lenient = node(secondNodeStore(store), clock, 100,
+        Duration.ofHours(1), new RateLimitEscalation(3, Duration.ofHours(1), Duration.ofHours(1)));
+    assertInstanceOf(RateLimitDecision.Allowed.class, strict.tryAcquire(blocked));
+    assertInstanceOf(RateLimitDecision.Blocked.class, strict.tryAcquire(blocked));
+    assertInstanceOf(RateLimitDecision.Allowed.class, lenient.tryAcquire(blocked),
+        "the block of the strict policy does not refuse the lenient one");
+    lenient.reset(blocked);
+    assertInstanceOf(RateLimitDecision.Blocked.class, strict.tryAcquire(blocked),
+        "a reset of the lenient policy does not lift the block of the strict one");
+  }
+
+  @Test
+  @DisplayName("SB10: purgeOlderThan with a scope prefix purges the keys of that prefix only, in every tenant")
+  default void sb10PurgeByScopePrefix() {
+    RateLimitStore store = newStore();
+    RateLimitKey mine = key("#p:1|ip:1.2.3.4");
+    RateLimitKey mineAcme = new RateLimitKey(new TenantId("acme"), "#p:1|ip:1.2.3.4");
+    RateLimitKey other = key("#p:2|ip:1.2.3.4");
+    for (RateLimitKey k : List.of(mine, mineAcme, other)) {
+      store.recordEvent(k, T0);
+      store.recordEvent(k, T0.plusSeconds(20));
+    }
+
+    int purged = store.purgeOlderThan("#p:1|", T0.plusSeconds(10));
+
+    assertEquals(1, store.countSince(mine, T0));
+    assertEquals(1, store.countSince(mineAcme, T0));
+    if (purgesByScopePrefix()) {
+      assertEquals(2, purged);
+      assertEquals(2, store.countSince(other, T0), "a key outside the prefix keeps its events");
+    } else {
+      assertEquals(3, purged, "the SPI default purges every key");
+      assertEquals(1, store.countSince(other, T0));
+    }
+    assertThrows(NullPointerException.class, () -> store.purgeOlderThan(null, T0));
+    assertThrows(NullPointerException.class, () -> store.purgeOlderThan("#p:", null));
+  }
+
+  // ── the safety net for a bucket shared by windows (SB10, since 00.84.30) ──────
+
+  /** An admission of {@code k} at {@code at} with the given window and a limit never reached. */
+  private static void sb10Admit(RateLimitStore store, RateLimitKey k, Instant at,
+                                Duration window) {
+    store.tryAdmit(k, at, at.minus(window), 1_000);
+  }
+
+  /**
+   * Runs {@code action} with {@code System.err} captured; slf4j-simple writes there.
+   *
+   * @return the lines of {@link RateLimitWindowSharing#LOG_CODE} that name the fingerprint of
+   *     {@code k}
+   */
+  private static List<String> sb10Warnings(RateLimitKey k, Runnable action) {
+    String fingerprint = RateLimitWindowSharing.scopeFingerprint(k);
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      action.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8).lines()
+        .filter(line -> line.contains(RateLimitWindowSharing.LOG_CODE))
+        .filter(line -> line.contains(fingerprint))
+        .toList();
+  }
+
+  @Test
+  @DisplayName("SB10: a narrower window after a wider one logs ratelimit/bucket-shared-by-windows once per bucket - tenant and fingerprint, never the scope")
+  default void sb10NarrowerWindowIsReportedOncePerBucket() {
+    assumeTrue(reportsWindowSharing(), "this store has no warning for a shared bucket");
+    RateLimitStore store = newStore();
+    RateLimitStore secondNode = secondNodeStore(store);
+    RateLimitKey alice = new RateLimitKey(new TenantId("acme"),
+        "login:user:sb10-alice@example.org");
+    RateLimitKey bob = new RateLimitKey(new TenantId("acme"), "login:user:sb10-bob@example.org");
+
+    List<String> forAlice = sb10Warnings(alice, () -> {
+      sb10Admit(store, alice, T0, Duration.ofHours(1));
+      sb10Admit(secondNode, alice, T0.plusSeconds(1), Duration.ofMinutes(1));
+      sb10Admit(secondNode, alice, T0.plusSeconds(2), Duration.ofMinutes(1));
+      sb10Admit(store, alice, T0.plusSeconds(3), Duration.ofSeconds(30));
+    });
+    List<String> forBob = sb10Warnings(bob, () -> {
+      sb10Admit(store, bob, T0, Duration.ofHours(1));
+      sb10Admit(store, bob, T0.plusSeconds(1), Duration.ofMinutes(1));
+    });
+
+    assertEquals(1, forAlice.size(), "three narrower admissions, one warning: " + forAlice);
+    String line = forAlice.get(0);
+    assertTrue(line.contains("WARN"), line);
+    assertTrue(line.contains(RateLimitWindowSharing.LOG_CODE + ": tenant acme, scope fingerprint "
+        + RateLimitWindowSharing.scopeFingerprint(alice)), line);
+    assertFalse(line.contains("alice"), "the scope carries a user name: " + line);
+    assertEquals(1, forBob.size(), "every bucket is reported once of its own: " + forBob);
+  }
+
+  @Test
+  @DisplayName("SB10: no warning for one window, for a wider window, for a bucket recordEvent or block created first")
+  default void sb10NoWarningWithoutANarrowerWindow() {
+    assumeTrue(reportsWindowSharing(), "this store has no warning for a shared bucket");
+    RateLimitStore store = newStore();
+    Duration minute = Duration.ofMinutes(1);
+
+    RateLimitKey same = key("ip:198.51.100.1");
+    assertEquals(List.of(), sb10Warnings(same, () -> {
+      for (int i = 0; i < 5; i++) {
+        sb10Admit(store, same, T0.plusSeconds(10L * i), minute);
+      }
+      for (int i = 0; i < 3; i++) {
+        store.tryAdmit(same, T0.plusSeconds(50), T0.plusSeconds(50).minus(minute), 1); // refused
+      }
+    }), "one window throughout");
+
+    RateLimitKey widened = key("ip:198.51.100.2");
+    assertEquals(List.of(), sb10Warnings(widened, () -> {
+      sb10Admit(store, widened, T0, minute);
+      sb10Admit(store, widened, T0.plusSeconds(1), Duration.ofHours(1));
+    }), "a wider window after a narrower one prunes nothing the narrower one counts");
+    assertEquals(1, sb10Warnings(widened,
+            () -> sb10Admit(store, widened, T0.plusSeconds(2), minute)).size(),
+        "the widest window counts: the narrower one after it is reported");
+
+    RateLimitKey recorded = key("ip:198.51.100.3");
+    assertEquals(List.of(), sb10Warnings(recorded, () -> {
+      store.recordEvent(recorded, T0);
+      sb10Admit(store, recorded, T0.plusSeconds(1), minute);
+      sb10Admit(store, recorded, T0.plusSeconds(2), minute);
+    }), "recordEvent applies no window");
+
+    assumeTrue(keepsBlocks(), "this store keeps no blocks");
+    RateLimitKey blocked = key("ip:198.51.100.4");
+    assertEquals(List.of(), sb10Warnings(blocked, () -> {
+      store.block(blocked, T0.plus(Duration.ofHours(1)));
+      sb10Admit(store, blocked, T0.plusSeconds(1), minute);
+      sb10Admit(store, blocked, T0.plusSeconds(2), minute);
+    }), "a block applies no window");
   }
 }

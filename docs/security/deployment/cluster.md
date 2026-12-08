@@ -240,8 +240,16 @@ this release; their limits therefore add up across the nodes.
   own; it accepts them out of order, because a node whose clock is behind reports an earlier
   instant after a node whose clock is ahead.
 - **Keys are stored verbatim.** Login keys use reserved user ids - `#address`, the `#account:`
-  prefix with the address `#any` - and rate-limit keys the scope prefix `#throttled:`. A store that
+  prefix with the address `#any` - and rate-limit keys the scope prefixes `#p:` (the bucket
+  namespace of an `InMemoryRateLimitPolicy`, since 00.84.30) and `#throttled:`. A store that
   rewrites, truncates or case-folds keys merges counters that must stay apart.
+- **One rate-limit bucket, one window** (SB10, since 00.84.30). `tryAdmit` drops the events of a
+  bucket before its `since`, so callers with different windows must not share a key; the rate-limit
+  policy keeps its buckets under a namespace derived from its limit, window and escalation, so a
+  burst limit and a long-term limit can share one store. A store that several policies share
+  overrides `purgeOlderThan(String scopePrefix, Instant cutoff)`: the SPI default purges every
+  key, and the purge of the policy with the shorter window would then remove the events of the
+  longer one.
 - **The store is bounded and never evicts a live lockout.** It is keyed on values an attacker
   chooses; see the `LoginAttemptStore` Javadoc for what a bounded store must do when it is full.
 - **Lockouts follow from counter, last failure and the caller's limits.** The store keeps a

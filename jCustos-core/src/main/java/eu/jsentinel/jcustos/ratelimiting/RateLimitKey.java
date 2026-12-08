@@ -37,6 +37,14 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * itself dimension-agnostic; the policy decides naming conventions
  * and is free to evolve them without changing the store contract.
  *
+ * <p>{@link InMemoryRateLimitPolicy} does not hand the caller's key to the store
+ * as it is (SB10, since 00.84.30): it puts its bucket namespace in front of the
+ * scope ({@link InMemoryRateLimitPolicy#storeKey(RateLimitKey)}), so that two
+ * policies with different windows never share a bucket. Scopes that start with
+ * {@link InMemoryRateLimitPolicy#POLICY_SCOPE_PREFIX} are therefore reserved,
+ * and so are those that start with
+ * {@link InMemoryRateLimitPolicy#THROTTLE_SCOPE_PREFIX}, with and without an escalation.
+ *
  * @param tenant tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
  * @param scope  non-blank dimension string
  */

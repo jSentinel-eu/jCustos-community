@@ -45,6 +45,36 @@ import static java.util.Objects.requireNonNull;
  * {@link RateLimitExceeded} - without an escalation at most once a second per
  * key, see below.
  *
+ * <h2>Buckets of its own (since 00.84.30, SB10)</h2>
+ * <p>The policy does not hand the caller's {@link RateLimitKey} to the store as it is: it puts
+ * its bucket namespace in front of the scope ({@link #storeKey(RateLimitKey)}). The namespace
+ * is {@link #POLICY_SCOPE_PREFIX} followed by the configuration - the limit, the window and,
+ * with an escalation, its threshold, escalation window and block duration - and {@code |}, for
+ * instance {@code #p:20/PT1M|ip:203.0.113.7}; {@link #withPolicyId(String)} replaces the
+ * configuration by an explicit id ({@code #p:id:login|ip:203.0.113.7}). The throttles of an
+ * escalation are counted under the namespace as well
+ * ({@code #p:20/PT1M/3/PT5M/PT10M|#throttled:ip:203.0.113.7}).</p>
+ *
+ * <p>So two policies with different windows over one store and one key - a burst limit and a
+ * long-term limit, or two adapters of the Eclipse-Store storage, which share one table - keep
+ * separate buckets. Until 00.84.30 they shared one: every admission of the shorter window
+ * dropped the events the longer one still counted, so the longer limit never took effect; a
+ * request that both policies admitted was counted twice, which halved the shorter limit; and
+ * {@link #reset(RateLimitKey)}, blocks and throttle counts of one policy acted on the other.
+ * Policies with the same configuration still share their buckets - several instances of one
+ * policy, one per node of a cluster, count together. Two policies with the same configuration
+ * but a different purpose are kept apart with {@link #withPolicyId(String)}.</p>
+ *
+ * <p>Scopes that start with {@link #POLICY_SCOPE_PREFIX} or {@link #THROTTLE_SCOPE_PREFIX} are
+ * reserved: {@link #tryAcquire tryAcquire} refuses them, with or without an escalation (until
+ * 00.84.30 a policy without an escalation accepted the latter). The audit events
+ * keep the caller's scope, without the namespace. Code that reads or resets the store directly
+ * for a key the policy decides on passes {@link #storeKey(RateLimitKey)}, not the caller's
+ * key; {@link #reset(RateLimitKey)} is the supported way to lift a key's state. After the
+ * update the buckets stored under the caller's keys are no longer found: every limit and every
+ * block starts afresh once, and the Eclipse-Store adapter drops the old buckets as they age
+ * out.</p>
+ *
  * <h2>Retry-after (since 00.84.00)</h2>
  * <p>{@link RateLimitDecision.Throttled#retryAfter()} is the time until the
  * oldest event in the window has left it: {@code oldest + window - now}, plus
@@ -58,9 +88,10 @@ import static java.util.Objects.requireNonNull;
  *
  * <h2>Escalation (opt-in, since 00.84.00)</h2>
  * <p>With a {@link RateLimitEscalation} the policy also counts the key's
- * throttles - under the key {@link #THROTTLE_SCOPE_PREFIX}{@code + scope} in the
- * same store, admitted through {@link RateLimitStore#tryAdmit}, so that parallel
- * throttles cannot all stay below the threshold. The throttle that reaches it
+ * throttles - under the key {@code namespace +} {@link #THROTTLE_SCOPE_PREFIX}{@code + scope}
+ * in the same store (until 00.84.30 without the namespace), admitted through
+ * {@link RateLimitStore#tryAdmit}, so that parallel throttles cannot all stay below the
+ * threshold. The throttle that reaches it
  * blocks the key for the block duration ({@link RateLimitStore#block}) and is answered with
  * {@link RateLimitDecision.Blocked}, as is every request while the block lasts;
  * a blocked request records nothing. With an escalation each throttle publishes one
@@ -164,13 +195,32 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
 
   /**
    * Scope prefix of the keys under which an escalating policy counts the
-   * throttles of a key: {@value}. Reserved - with an escalation, {@link #tryAcquire}
-   * refuses keys whose scope starts with it, so that no request can be counted as
-   * another key's throttle.
+   * throttles of a key: {@value}; since 00.84.30 (SB10) it follows the policy's
+   * {@link #bucketNamespace()}. Reserved - {@link #tryAcquire} refuses keys whose scope
+   * starts with it, so that no request can be counted as another key's throttle; since
+   * 00.84.30 (SB10) with and without an escalation, because a policy without one may share
+   * the namespace of an escalating one ({@link #withPolicyId(String)}).
    *
    * @since 00.84.00
    */
   public static final String THROTTLE_SCOPE_PREFIX = "#throttled:";
+
+  /**
+   * Scope prefix of the bucket namespace under which the policy keeps the events, throttles and
+   * blocks of its keys in the store: {@value} (SB10). Reserved - {@link #tryAcquire} refuses keys
+   * whose scope starts with it, with or without an escalation, so that no request can reach the
+   * buckets of another policy. See the class description.
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static final String POLICY_SCOPE_PREFIX = "#p:";
+
+  /** Separates the bucket namespace from the caller's scope. */
+  private static final char NAMESPACE_END = '|';
+
+  /** Marks a namespace given by {@link #withPolicyId(String)}, apart from derived ones. */
+  private static final String POLICY_ID_MARK = "id:";
 
   /**
    * The {@link RateLimitExceeded#scope()} under which the policy counts the refusals whose
@@ -178,9 +228,8 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * keys without one (since 00.84.20): {@value}. Its
    * {@link RateLimitExceeded#eventsInWindow()} is the number of such refusals since the
    * previous event of this scope; see the class description. It starts with
-   * {@link #THROTTLE_SCOPE_PREFIX}, which an escalating policy refuses as the scope of a
-   * request, so no request key shares it. A policy without an escalation does not reserve
-   * the prefix; a request key with exactly this scope is then audited under the same scope.
+   * {@link #THROTTLE_SCOPE_PREFIX}, which every policy refuses as the scope of a request
+   * (until 00.84.30 only an escalating one), so no request key shares it.
    *
    * @since 00.84.00
    */
@@ -201,6 +250,10 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   private final Clock clock;
   /** {@code null} when the policy does not escalate. */
   private final RateLimitEscalation escalation;
+  /** Put in front of the scope of every key the policy hands to the store (SB10). */
+  private final String bucketNamespace;
+  /** The id given by {@link #withPolicyId(String)}; {@code null} for a derived namespace. */
+  private final String policyId;
   /**
    * Audit throttle of the refusals the policy has no other bound for: of blocked keys with an
    * escalation, of throttled keys without one.
@@ -279,6 +332,16 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
                                   Duration window,
                                   Clock clock,
                                   Optional<RateLimitEscalation> escalation) {
+    this(store, auditService, limit, window, clock, escalation, null);
+  }
+
+  private InMemoryRateLimitPolicy(RateLimitStore store,
+                                  JCustosAuditService auditService,
+                                  int limit,
+                                  Duration window,
+                                  Clock clock,
+                                  Optional<RateLimitEscalation> escalation,
+                                  String policyId) {
     this.store = requireNonNull(store, "store must not be null");
     this.auditService = requireNonNull(auditService, "auditService must not be null");
     if (limit <= 0) {
@@ -300,6 +363,48 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     this.window = window;
     this.clock = requireNonNull(clock, "clock must not be null");
     this.escalation = escalation.map(wanted -> requireStoreCanEscalate(store, wanted)).orElse(null);
+    this.policyId = policyId;
+    this.bucketNamespace = policyId == null
+        ? derivedNamespace(limit, window, this.escalation)
+        : POLICY_SCOPE_PREFIX + POLICY_ID_MARK + policyId + NAMESPACE_END;
+  }
+
+  /**
+   * A policy like this one whose buckets live under an explicit id instead of the namespace
+   * derived from its configuration (SB10, since 00.84.30): {@code #p:id:<policyId>|}. Two
+   * policies with the same limit and window but a different purpose - a login limit and an API
+   * limit on the same address key, say - then keep separate buckets; policies with the same id
+   * share theirs, whatever their configuration, so give policies with different windows
+   * different ids. Call it where the policy is built: the returned policy starts with no audit
+   * counts of its own.
+   *
+   * @param policyId the id; not blank, without {@code |}
+   * @return a new policy with the same store, audit service, limit, window, clock and escalation
+   * @throws IllegalArgumentException if the id is blank or contains {@code |}
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public InMemoryRateLimitPolicy withPolicyId(String policyId) {
+    requireNonNull(policyId, "policyId must not be null");
+    if (policyId.isBlank() || policyId.indexOf(NAMESPACE_END) >= 0) {
+      throw new IllegalArgumentException("policyId must not be blank and must not contain "
+          + NAMESPACE_END);
+    }
+    return new InMemoryRateLimitPolicy(store, auditService, limit, window, clock,
+        Optional.ofNullable(escalation), policyId);
+  }
+
+  /** @return the namespace of a policy without an explicit id: its configuration */
+  private static String derivedNamespace(int limit, Duration window,
+                                         RateLimitEscalation escalation) {
+    StringBuilder namespace = new StringBuilder(POLICY_SCOPE_PREFIX)
+        .append(limit).append('/').append(window);
+    if (escalation != null) {
+      namespace.append('/').append(escalation.throttleThreshold())
+          .append('/').append(escalation.escalationWindow())
+          .append('/').append(escalation.blockDuration());
+    }
+    return namespace.append(NAMESPACE_END).toString();
   }
 
   /** Refuses an escalation the store could not carry out - fail closed, at construction. */
@@ -331,15 +436,24 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   }
 
   private RateLimitDecision decide(RateLimitKey key, Instant now) {
+    if (key.scope().startsWith(POLICY_SCOPE_PREFIX)) {
+      throw new IllegalArgumentException("scopes that start with " + POLICY_SCOPE_PREFIX
+          + " are reserved for the bucket namespaces of rate-limit policies");
+    }
+    // SB10: refused with and without an escalation - a policy without one that shares the
+    // namespace of an escalating one (withPolicyId) must not write its throttle counts
+    if (key.scope().startsWith(THROTTLE_SCOPE_PREFIX)) {
+      throw new IllegalArgumentException("scopes that start with " + THROTTLE_SCOPE_PREFIX
+          + " are reserved for the throttle counts of rate-limit policies");
+    }
+    // SB10 (CWE-799): the buckets of this policy, apart from those of a policy with another
+    // window; the audit events below keep the caller's key
+    RateLimitKey bucket = storeKey(key);
     if (escalation != null) {
-      if (key.scope().startsWith(THROTTLE_SCOPE_PREFIX)) {
-        throw new IllegalArgumentException("scopes that start with " + THROTTLE_SCOPE_PREFIX
-            + " are reserved for the throttle counts of an escalating rate-limit policy");
-      }
-      Optional<Instant> blockedUntil = store.blockedUntil(key);
+      Optional<Instant> blockedUntil = store.blockedUntil(bucket);
       if (blockedUntil.isPresent() && now.isBefore(blockedUntil.get())) {
         // blocked: nothing is recorded, neither an event nor a throttle
-        int events = store.countSince(key, minusSaturating(now, window));
+        int events = store.countSince(bucket, minusSaturating(now, window));
         // RF11 (CWE-779): at most one audit event per key and second, carrying the count
         publish(now, refusalAudit.refused(key, now), key);
         return new RateLimitDecision.Blocked(events, limit, window,
@@ -353,7 +467,7 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     // atomically whether this event still fits the window, so N concurrent
     // callers at limit-1 cannot all pass. Throttled calls record nothing: only
     // admitted events count toward the window.
-    RateLimitStore.Admission admission = store.tryAdmit(key, now, cutoff, limit);
+    RateLimitStore.Admission admission = store.tryAdmit(bucket, now, cutoff, limit);
     if (admission.admitted()) {
       return new RateLimitDecision.Allowed(admission.eventsInWindow(), limit, window);
     }
@@ -367,7 +481,7 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     // with an escalation the throttles of a key are bounded by its threshold: one event each
     publishExceeded(now, key, admission.eventsInWindow());
     if (reachesThreshold(key, now)) {
-      Instant until = store.block(key, plusSaturating(now, escalation.blockDuration()));
+      Instant until = store.block(bucket, plusSaturating(now, escalation.blockDuration()));
       // the throttles that caused this block do not count towards the next one
       store.reset(throttleKey(key));
       return new RateLimitDecision.Blocked(admission.eventsInWindow(), limit, window,
@@ -380,8 +494,9 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   /**
    * Counts this throttle against the key's escalation window, as one step in the store, so
    * that parallel throttles cannot all stay below the threshold. A throttle that finds the
-   * count already at the threshold - a block lifted by {@code store.reset(key)} alone, or a
-   * parallel throttle that is about to block - escalates as well; the block only grows.
+   * count already at the threshold - a block lifted by {@code store.reset(storeKey(key))}
+   * alone, or a parallel throttle that is about to block - escalates as well; the block only
+   * grows.
    */
   private boolean reachesThreshold(RateLimitKey key, Instant now) {
     int threshold = escalation.throttleThreshold();
@@ -411,8 +526,46 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     return duration.isNegative() || duration.isZero() ? MIN_RETRY_AFTER : duration;
   }
 
-  private static RateLimitKey throttleKey(RateLimitKey key) {
-    return new RateLimitKey(key.tenant(), THROTTLE_SCOPE_PREFIX + key.scope());
+  /** @return the store key under which the throttles of the caller's {@code key} are counted */
+  private RateLimitKey throttleKey(RateLimitKey key) {
+    return new RateLimitKey(key.tenant(), bucketNamespace + THROTTLE_SCOPE_PREFIX + key.scope());
+  }
+
+  /**
+   * The key under which this policy keeps the events and the block of the caller's {@code key}
+   * in its store: the same tenant, the scope behind the policy's {@link #bucketNamespace()}
+   * (SB10, since 00.84.30). For code that reads the store directly - an administration view, a
+   * caller that looks at the window before it asks the policy; {@link #reset(RateLimitKey)}
+   * resets a key through the policy.
+   *
+   * @param key the caller's key; non-null
+   * @return the key in the store
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public RateLimitKey storeKey(RateLimitKey key) {
+    requireNonNull(key, "key must not be null");
+    return new RateLimitKey(key.tenant(), bucketNamespace + key.scope());
+  }
+
+  /**
+   * @return the prefix the policy puts in front of every scope it hands to the store, from
+   *         {@link #POLICY_SCOPE_PREFIX} to the closing {@code |}; see the class description
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public String bucketNamespace() {
+    return bucketNamespace;
+  }
+
+  /**
+   * @return the id given by {@link #withPolicyId(String)}; empty for a policy whose namespace
+   *         is derived from its configuration
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public Optional<String> policyId() {
+    return Optional.ofNullable(policyId);
   }
 
   private static Instant plusSaturating(Instant instant, Duration duration) {
@@ -434,13 +587,15 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
   /**
    * Resets the per-key state — typically after a successful
    * authentication that cancels the throttle. With an escalation it also
-   * lifts the key's block and forgets its throttles (since 00.84.00).
+   * lifts the key's block and forgets its throttles (since 00.84.00). Since
+   * 00.84.30 (SB10) it resets this policy's buckets only: another policy on the
+   * same store keeps its state for the key.
    *
    * @param key non-null
    */
   public void reset(RateLimitKey key) {
     requireNonNull(key, "key must not be null");
-    store.reset(key);
+    store.reset(storeKey(key));
     if (escalation != null) {
       store.reset(throttleKey(key));
     }
@@ -451,11 +606,14 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * across all keys - with an escalation, older than the longer of the window
    * and the escalation window, so that the throttles the escalation still counts
    * survive (since 00.84.00); blocks that ended before that go as well.
-   * Idempotent; safe to schedule — unless the store is
-   * shared with a policy that has a longer window: the purge covers all keys
-   * of the store and would remove events that policy still counts
-   * (JS-SEC-118). Purge with the longest window then, or give each policy
-   * its own store.
+   * Idempotent; safe to schedule. Since 00.84.30 (SB10) it purges this
+   * policy's buckets only - the keys under its {@link #bucketNamespace()},
+   * through {@link RateLimitStore#purgeOlderThan(String, Instant)} - so a
+   * policy with a longer window on the same store keeps the events it still
+   * counts. A store of the application's own that does not override that
+   * method purges every key with this policy's window, as all stores did until
+   * then (JS-SEC-118): on such a store, purge with the longest window of the
+   * policies that share it, or give each policy its own store.
    *
    * <p>It also publishes the counted refusals whose second is over - of blocked keys
    * with an escalation, of throttled keys without one (since 00.84.20) - one
@@ -513,14 +671,15 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     if (escalation != null && escalation.escalationWindow().compareTo(window) > 0) {
       retention = escalation.escalationWindow();
     }
-    return store.purgeOlderThan(minusSaturating(now, retention));
+    return store.purgeOlderThan(bucketNamespace, minusSaturating(now, retention));
   }
 
   /**
    * Publishes the counted refusals whose second is over - of blocked keys with an escalation, of
    * throttled keys without one - one {@link RateLimitExceeded} per key, without purging the store
    * (exit review RF10). A product that cannot schedule {@link #purgeOldEvents()}, for instance
-   * because its store is shared with a policy of a longer window (JS-SEC-118), schedules this
+   * because its own store purges every key and is shared with a policy of a longer window
+   * (JS-SEC-118), schedules this
    * instead, so that the trailing count of a burst does not wait for the next request. The events
    * carry no correlation id, whatever thread calls it (exit review RF11 of 00.84.20). It
    * publishes them all before it returns: call it on a thread of its own; a request thread calls

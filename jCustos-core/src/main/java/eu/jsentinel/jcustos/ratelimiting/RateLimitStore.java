@@ -62,6 +62,19 @@ import static java.util.Objects.requireNonNull;
  * and countSince happen on every protected endpoint. Events are a
  * multiset: two events recorded with the same instant count as two
  * (JS-SEC-118) — a clock with a coarse tick must not switch a limit off.
+ *
+ * <p><strong>One bucket, one window</strong> (SB10, since 00.84.30). The
+ * events of a key form one bucket, and {@link #tryAdmit} of the shipped stores
+ * drops the events of that bucket that lie before its {@code since}. A bucket
+ * must therefore be admitted with one window only: a caller with a shorter
+ * window removes the events a caller with a longer one still counts, so the
+ * longer limit never takes effect, and two callers that both record an event
+ * for one request count it twice. {@link InMemoryRateLimitPolicy} keeps its
+ * buckets under a scope prefix of its own
+ * ({@link InMemoryRateLimitPolicy#POLICY_SCOPE_PREFIX}); a caller that uses the
+ * store directly gives each window keys of its own. The shipped stores log the
+ * warning {@code ratelimit/bucket-shared-by-windows} once per bucket when an
+ * admission with a narrower window meets a bucket that a wider one used.
  */
 @ExperimentalJCustosApi
 public interface RateLimitStore {
@@ -103,6 +116,29 @@ public interface RateLimitStore {
    * @return number of events purged
    */
   int purgeOlderThan(Instant cutoff);
+
+  /**
+   * Like {@link #purgeOlderThan(Instant)}, but only for the keys whose
+   * {@link RateLimitKey#scope() scope} starts with {@code scopePrefix}, in every
+   * tenant (SB10, since 00.84.30). {@link InMemoryRateLimitPolicy#purgeOldEvents()}
+   * purges its own buckets this way, so that a purge with its window no longer
+   * removes the events of another policy on the same store that has a longer one.
+   *
+   * <p>The default ignores the prefix and purges every key, as the store did before;
+   * a store that is shared by callers with different windows must override it. The
+   * shipped in-memory and Eclipse-Store implementations do.</p>
+   *
+   * @param scopePrefix the prefix of the scopes to purge; must not be {@code null}; the
+   *                    empty prefix covers every key
+   * @param cutoff      retention boundary; must not be {@code null}
+   * @return number of events purged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default int purgeOlderThan(String scopePrefix, Instant cutoff) {
+    requireNonNull(scopePrefix, "scopePrefix must not be null");
+    return purgeOlderThan(cutoff);
+  }
 
   /**
    * The most events this store keeps under one key. {@link #tryAdmit} refuses
@@ -172,6 +208,12 @@ public interface RateLimitStore {
    * left in the window; the contract in {@code jCustos-persistence-testkit}
    * checks the admission under real concurrency. The default reports no oldest
    * event.</p>
+   *
+   * <p>Because the events before {@code since} are dropped, a bucket belongs to one
+   * window (SB10): callers whose {@code since} lies at different distances from
+   * {@code at} must not share a key - the shorter window would remove the events the
+   * longer one still counts. {@link InMemoryRateLimitPolicy} gives each configuration
+   * buckets of its own; see the type description.</p>
    *
    * @param key   bucket key
    * @param at    event instant

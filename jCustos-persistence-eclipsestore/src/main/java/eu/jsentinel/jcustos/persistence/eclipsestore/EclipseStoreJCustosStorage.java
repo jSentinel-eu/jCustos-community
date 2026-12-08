@@ -634,6 +634,13 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * atomic (JS-SEC-118). Bounded in keys and in events per key: dead buckets
    * go first, then the key used least recently.
    *
+   * <p>Every call returns a new adapter, but all of them work on the one
+   * table of this storage (SB10): a key means the same bucket through each of
+   * them. Policies with different windows can still share them, because
+   * {@code InMemoryRateLimitPolicy} keeps its buckets under a namespace of its
+   * own since 00.84.30; a caller that uses the store directly gives each
+   * window keys of its own.</p>
+   *
    * @return rate limit store
    */
   public RateLimitStore rateLimitStore() {

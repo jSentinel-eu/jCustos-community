@@ -56,4 +56,13 @@ class EclipseStoreRateLimitStoreContractTest
   public RateLimitStore secondNodeStore(RateLimitStore store) {
     return storage.rateLimitStore();
   }
+
+  /**
+   * SB10: the store logs ratelimit/bucket-shared-by-windows once per bucket - across the
+   * adapters of one storage, which share its table.
+   */
+  @Override
+  public boolean reportsWindowSharing() {
+    return true;
+  }
 }

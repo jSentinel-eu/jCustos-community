@@ -31,4 +31,10 @@ class InMemoryRateLimitStoreContractTest implements RateLimitStoreContract {
   public Optional<RateLimitStore> newBoundedStore(int maxKeys) {
     return Optional.of(new InMemoryRateLimitStore(maxKeys));
   }
+
+  /** SB10: the store logs ratelimit/bucket-shared-by-windows once per bucket. */
+  @Override
+  public boolean reportsWindowSharing() {
+    return true;
+  }
 }

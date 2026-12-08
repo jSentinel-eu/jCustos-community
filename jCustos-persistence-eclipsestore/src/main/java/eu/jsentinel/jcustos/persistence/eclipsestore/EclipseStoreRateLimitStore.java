@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosRoot.Rat
 import eu.jsentinel.jcustos.ratelimiting.InMemoryRateLimitStore;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitKey;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
+import eu.jsentinel.jcustos.ratelimiting.RateLimitWindowSharing;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -64,6 +65,15 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>An admitted event writes the key's event list; a refused request writes
  * nothing unless it pruned.</p>
+ *
+ * <h2>One bucket, one window (SB10, since 00.84.30)</h2>
+ * <p>Every adapter {@link EclipseStoreJCustosStorage#rateLimitStore()} returns works on
+ * the same table, so a key is one bucket for all of them. Because {@link #tryAdmit}
+ * drops the events before its {@code since}, a bucket must be admitted with one window
+ * only. The first admission whose window is narrower than the widest one the bucket was
+ * admitted with logs {@link RateLimitWindowSharing#LOG_CODE}, once per bucket and
+ * start of the storage. {@link #purgeOlderThan(String, Instant)} purges the keys of one
+ * scope prefix only.</p>
  *
  * <h2>Blocks (since 00.84.00)</h2>
  * <p>A key's block is a field of its bucket, so it is stored, evicted and reset
@@ -138,12 +148,18 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
     if (limit <= 0) {
       throw new IllegalArgumentException("limit must be strictly positive");
     }
+    long applied = windowMillis(at, since);
+    long[] widerBefore = {0L};
     // JS-SEC-118 (CWE-367): one critical section for count, prune and record.
-    return storage.write(() -> {
+    Admission admission = storage.write(() -> {
       sweepDeadBuckets(at);
       RateLimitBucket bucket = bucket(key);
       int current = 0;
       if (bucket != null) {
+        if (applied < bucket.retentionMillis && !bucket.narrowerWindowReported) {
+          bucket.narrowerWindowReported = true; // SB10: once per bucket
+          widerBefore[0] = bucket.retentionMillis;
+        }
         int stale = firstAtOrAfter(bucket.events, since);
         if (stale > 0) {
           bucket.events.subList(0, stale).clear(); // outside the window
@@ -168,6 +184,12 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
       rememberWindow(bucket, windowMillis(at, since));
       return new Admission(true, current + 1, oldestEvent(bucket));
     });
+    if (widerBefore[0] > 0L) {
+      // outside the write lock; the windows are rounded up to the millisecond
+      RateLimitWindowSharing.reportNarrowerWindow(key, Duration.ofMillis(applied),
+          Duration.ofMillis(widerBefore[0]));
+    }
+    return admission;
   }
 
   @Override
@@ -188,11 +210,27 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
 
   @Override
   public int purgeOlderThan(Instant cutoff) {
+    return purgeOlderThan("", cutoff);
+  }
+
+  /**
+   * Purges the keys whose scope starts with {@code scopePrefix} only, under the write lock
+   * (SB10).
+   *
+   * @return number of events purged
+   * @since 00.84.30
+   */
+  @Override
+  public int purgeOlderThan(String scopePrefix, Instant cutoff) {
+    requireNonNull(scopePrefix, "scopePrefix must not be null");
     requireNonNull(cutoff, "cutoff must not be null");
     return storage.write(() -> {
       int[] purged = {0};
       StoredTable<RateLimitKey, RateLimitBucket> buckets = storage.tables().rateLimitBuckets;
       buckets.removeIf((key, bucket) -> {
+        if (!key.scope().startsWith(scopePrefix)) {
+          return false;
+        }
         int stale = firstAtOrAfter(bucket.events, cutoff);
         if (stale > 0) {
           bucket.events.subList(0, stale).clear();

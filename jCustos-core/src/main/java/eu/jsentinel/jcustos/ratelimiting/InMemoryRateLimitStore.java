@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.ratelimiting;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -85,6 +86,12 @@ import static java.util.Objects.requireNonNull;
  * created {@code maxEntries} fresh ones and found the block gone. The bound stays
  * hard. {@link #block} has no instant of its own, so a key it adds at the bound
  * treats every block as lasting. Making room costs {@code O(log n)} at most per key.</p>
+ *
+ * <p><strong>One bucket, one window</strong> (SB10, since 00.84.30). {@link #tryAdmit}
+ * drops the events before its {@code since}, so a bucket must be admitted with one window
+ * only. The store notes the widest window each bucket was admitted with; the first admission
+ * with a narrower one logs {@link RateLimitWindowSharing#LOG_CODE} for that bucket.
+ * {@link #purgeOlderThan(String, Instant)} purges the keys of one scope prefix only.</p>
  */
 @ExperimentalJCustosApi
 public final class InMemoryRateLimitStore implements RateLimitStore {
@@ -108,6 +115,10 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
     Instant blockedUntil;
     /** {@code true} while the bucket is kept in {@code shielded}, not in {@code evictable}. */
     boolean shielded;
+    /** The widest window {@link #tryAdmit} applied to the bucket; {@code null} before the first. */
+    Duration widestWindow;
+    /** {@code true} once a narrower window was reported for this bucket (SB10). */
+    boolean narrowerWindowReported;
 
     Bucket(RateLimitKey key, long sequence) {
       this.key = key;
@@ -219,6 +230,9 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
     if (limit <= 0) {
       throw new IllegalArgumentException("limit must be strictly positive");
     }
+    Duration applied = since.isBefore(at) ? Duration.between(since, at) : Duration.ZERO;
+    Duration widerBefore = null;
+    Admission admission;
     // One critical section for count, prune and record: N concurrent callers at
     // limit-1 see each other's events instead of all passing (JS-SEC-078, CWE-367).
     lock.lock();
@@ -226,23 +240,50 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
       Bucket bucket = use(key);
       int current = 0;
       if (bucket != null) {
+        widerBefore = noteWindow(bucket, applied);
         // outside the window
         bucket.events.subList(0, firstAtOrAfter(bucket.events, since)).clear();
         current = bucket.events.size();
       }
       if (current >= limit || current >= maxEventsPerKey) {
         // the oldest event left in the window is the one whose departure frees a slot
-        return new Admission(false, current,
+        admission = new Admission(false, current,
             bucket == null ? Optional.empty() : bucket.oldestEvent());
+      } else {
+        if (bucket == null) {
+          bucket = newBucket(key, at);
+          bucket.widestWindow = applied;
+        }
+        insertInOrder(bucket.events, at);
+        admission = new Admission(true, current + 1, bucket.oldestEvent());
       }
-      if (bucket == null) {
-        bucket = newBucket(key, at);
-      }
-      insertInOrder(bucket.events, at);
-      return new Admission(true, current + 1, bucket.oldestEvent());
     } finally {
       lock.unlock();
     }
+    if (widerBefore != null) {
+      // SB10: outside the lock, once per bucket
+      RateLimitWindowSharing.reportNarrowerWindow(key, applied, widerBefore);
+    }
+    return admission;
+  }
+
+  /**
+   * Caller holds the lock. Keeps the widest window applied to {@code bucket} (SB10).
+   *
+   * @return the wider window the bucket was admitted with before, the first time a narrower
+   *         one meets it; {@code null} otherwise
+   */
+  private static Duration noteWindow(Bucket bucket, Duration applied) {
+    Duration widest = bucket.widestWindow;
+    if (widest == null || applied.compareTo(widest) > 0) {
+      bucket.widestWindow = applied;
+      return null;
+    }
+    if (applied.compareTo(widest) < 0 && !bucket.narrowerWindowReported) {
+      bucket.narrowerWindowReported = true;
+      return widest;
+    }
+    return null;
   }
 
   /**
@@ -338,6 +379,19 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
 
   @Override
   public int purgeOlderThan(Instant cutoff) {
+    return purgeOlderThan("", cutoff);
+  }
+
+  /**
+   * Purges the keys whose scope starts with {@code scopePrefix} only, under the store's lock
+   * (SB10).
+   *
+   * @return number of events purged
+   * @since 00.84.30
+   */
+  @Override
+  public int purgeOlderThan(String scopePrefix, Instant cutoff) {
+    requireNonNull(scopePrefix, "scopePrefix must not be null");
     requireNonNull(cutoff, "cutoff must not be null");
     lock.lock();
     try {
@@ -345,6 +399,9 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
       Iterator<Bucket> all = buckets.values().iterator();
       while (all.hasNext()) {
         Bucket bucket = all.next();
+        if (!bucket.key.scope().startsWith(scopePrefix)) {
+          continue;
+        }
         int stale = firstAtOrAfter(bucket.events, cutoff);
         bucket.events.subList(0, stale).clear();
         purged += stale;

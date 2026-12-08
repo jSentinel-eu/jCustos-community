@@ -87,7 +87,7 @@ class InMemoryRateLimitPolicyTest {
       pool.shutdownNow();
     }
     assertEquals(10, allowed.get(), "exactly the limit may pass, never more");
-    assertEquals(10, store.countSince(IP_KEY, T0.minusSeconds(1)));
+    assertEquals(10, store.countSince(policy.storeKey(IP_KEY), T0.minusSeconds(1)));
   }
 
   @Test

@@ -77,7 +77,7 @@ class InMemoryRateLimitPolicyEscalationTest {
       clock.set(T0.plusMillis(i));
       assertInstanceOf(RateLimitDecision.Throttled.class, policy.tryAcquire(KEY), "request " + i);
     }
-    assertEquals(Optional.empty(), store.blockedUntil(KEY), "nothing was blocked");
+    assertEquals(Optional.empty(), store.blockedUntil(policy.storeKey(KEY)), "nothing was blocked");
     assertEquals(1, store.trackedKeyCount(), "and no throttle was counted under a key of its own");
   }
 
@@ -105,7 +105,7 @@ class InMemoryRateLimitPolicyEscalationTest {
     assertEquals(1, blocked.eventsInWindow());
     assertEquals(1, blocked.limit());
     assertEquals(WINDOW, blocked.window());
-    assertEquals(Optional.of(third.plus(BLOCK)), store.blockedUntil(KEY));
+    assertEquals(Optional.of(third.plus(BLOCK)), store.blockedUntil(policy.storeKey(KEY)));
 
     // while blocked: answered as blocked, nothing recorded
     clock.set(third.plusSeconds(90)); // the window is empty again, the block is not over
@@ -113,7 +113,7 @@ class InMemoryRateLimitPolicyEscalationTest {
         policy.tryAcquire(KEY));
     assertEquals(BLOCK.minusSeconds(90), later.retryAfter());
     assertEquals(0, later.eventsInWindow(), "a blocked request records no event");
-    assertEquals(1, store.countSince(KEY, T0.minusSeconds(1)),
+    assertEquals(1, store.countSince(policy.storeKey(KEY), T0.minusSeconds(1)),
         "only the admitted event at T0 was ever recorded");
     clock.set(third.plus(BLOCK).minusNanos(1));
     assertEquals(Duration.ofNanos(1), assertInstanceOf(RateLimitDecision.Blocked.class,
@@ -170,7 +170,7 @@ class InMemoryRateLimitPolicyEscalationTest {
       // at most two throttles - 40 s apart - lie within any minute
       assertInstanceOf(RateLimitDecision.Throttled.class, policy.tryAcquire(KEY), "round " + round);
     }
-    assertEquals(Optional.empty(), store.blockedUntil(KEY));
+    assertEquals(Optional.empty(), store.blockedUntil(policy.storeKey(KEY)));
   }
 
   @Test
@@ -205,7 +205,7 @@ class InMemoryRateLimitPolicyEscalationTest {
         store, new NoAudit(), 1, WINDOW, clock, ESCALATION);
     driveToBlock(policy, clock);
     policy.reset(KEY);
-    assertEquals(Optional.empty(), store.blockedUntil(KEY));
+    assertEquals(Optional.empty(), store.blockedUntil(policy.storeKey(KEY)));
     assertInstanceOf(RateLimitDecision.Allowed.class, policy.tryAcquire(KEY));
   }
 
@@ -249,7 +249,7 @@ class InMemoryRateLimitPolicyEscalationTest {
 
     clock.set(T0.plusSeconds(181).plus(BLOCK).plusSeconds(301));
     assertEquals(1, policy.purgeOldEvents(), "the event at T0+180 s is older than five minutes");
-    assertEquals(Optional.empty(), store.blockedUntil(KEY),
+    assertEquals(Optional.empty(), store.blockedUntil(policy.storeKey(KEY)),
         "the block that ended before the cutoff is dropped as well");
     assertEquals(0, store.trackedKeyCount());
   }
@@ -293,7 +293,7 @@ class InMemoryRateLimitPolicyEscalationTest {
     assertEquals(threads, throttled + blocked);
     assertTrue(blocked >= 1, "the burst must escalate");
     assertTrue(throttled >= 4, "four throttles come before the one that blocks: " + throttled);
-    assertEquals(Optional.of(T0.plus(BLOCK)), store.blockedUntil(KEY));
+    assertEquals(Optional.of(T0.plus(BLOCK)), store.blockedUntil(policy.storeKey(KEY)));
     assertInstanceOf(RateLimitDecision.Blocked.class, policy.tryAcquire(KEY));
   }
 
@@ -320,17 +320,18 @@ class InMemoryRateLimitPolicyEscalationTest {
   }
 
   @Test
-  @DisplayName("with an escalation the scopes of the throttle counts are reserved")
+  @DisplayName("the scopes of the throttle counts are reserved, with and without an escalation (SB10)")
   void throttleScopesAreReserved() {
     RateLimitKey forged = new RateLimitKey(TenantId.DEFAULT,
         InMemoryRateLimitPolicy.THROTTLE_SCOPE_PREFIX + KEY.scope());
     InMemoryRateLimitPolicy escalating = new InMemoryRateLimitPolicy(
         new InMemoryRateLimitStore(), new NoAudit(), 1, WINDOW, Clock.systemUTC(), ESCALATION);
     assertThrows(IllegalArgumentException.class, () -> escalating.tryAcquire(forged));
+    // since 00.84.30: a policy without an escalation may share the namespace of an escalating
+    // one (withPolicyId), and would otherwise write into its throttle counts
     InMemoryRateLimitPolicy plain = new InMemoryRateLimitPolicy(
         new InMemoryRateLimitStore(), new NoAudit(), 1, WINDOW);
-    assertInstanceOf(RateLimitDecision.Allowed.class, plain.tryAcquire(forged),
-        "without an escalation nothing changes");
+    assertThrows(IllegalArgumentException.class, () -> plain.tryAcquire(forged));
   }
 
   @Test

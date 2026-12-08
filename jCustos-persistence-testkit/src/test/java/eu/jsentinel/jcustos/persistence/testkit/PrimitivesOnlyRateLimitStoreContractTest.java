@@ -60,6 +60,12 @@ class PrimitivesOnlyRateLimitStoreContractTest implements RateLimitStoreContract
     return false;
   }
 
+  /** SB10: the SPI default of the prefix purge purges every key. */
+  @Override
+  public boolean purgesByScopePrefix() {
+    return false;
+  }
+
   private static final class PrimitivesOnlyStore implements RateLimitStore {
 
     private final ConcurrentHashMap<RateLimitKey, List<Instant>> events = new ConcurrentHashMap<>();

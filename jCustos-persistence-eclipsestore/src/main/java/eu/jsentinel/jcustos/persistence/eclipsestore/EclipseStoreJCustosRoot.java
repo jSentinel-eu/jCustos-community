@@ -277,6 +277,13 @@ final class EclipseStoreJCustosRoot {
      */
     Instant blockedUntil;
 
+    /**
+     * {@code true} once an admission with a window narrower than {@link #retentionMillis}
+     * was reported for this bucket (SB10, since 00.84.30). Not stored: after a restart the
+     * first such admission is reported again.
+     */
+    transient boolean narrowerWindowReported;
+
     RateLimitBucket() {
     }
 
