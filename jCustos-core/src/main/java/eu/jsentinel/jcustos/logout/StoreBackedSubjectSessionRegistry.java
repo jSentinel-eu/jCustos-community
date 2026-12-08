@@ -66,6 +66,17 @@ import static java.util.Objects.requireNonNull;
  * the record {@code REVOKED} between the read and the write of a refresh can
  * still be overwritten by it.
  *
+ * <p><strong>Ending a session is a revocation by status (SB26, SB29, CWE-613).</strong>
+ * {@link #unregister(SubjectId, String) unregister} and
+ * {@link #clearAll(SubjectId) clearAll} never delete a record: they mark it
+ * {@link SessionStatus#REVOKED}, move its {@code lastActivityAt} to the instant of the call
+ * and leave a record that is already {@code REVOKED} untouched. The record stays in the store
+ * until the retention sweep of a
+ * {@link eu.jsentinel.jcustos.session.SweepingSessionStore SweepingSessionStore} removes it
+ * (30 days by default), so every node refuses the session, including one that never saw it,
+ * and administration views over {@link SessionStore#findAll()} show it as {@code REVOKED}.
+ * Without such a sweep the terminal records accumulate; run the store with one.
+ *
  * <p>Bound to one {@link TenantId} at construction. Multi-tenant
  * deployments instantiate one registry per tenant.
  *
@@ -168,13 +179,31 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
     return versionStore.current(new JCustosVersionKey(tenant, subjectId));
   }
 
+  /**
+   * Ends one session of the subject by status: its record is kept with the status
+   * {@link SessionStatus#REVOKED} and its {@link SessionRecord#lastActivityAt() last activity}
+   * moved to the instant of the call, which anchors the retention of the terminal record.
+   *
+   * <p><strong>A revocation is a record, not a deletion (SB29, CWE-613).</strong> Until
+   * 00.84.30 the record was deleted, an already {@code REVOKED} one included. A missing
+   * record ends a session only on a node that saw the record on an earlier request, and a
+   * later {@link #register(SubjectId, String) register} of the id wrote a fresh
+   * {@code ACTIVE} record. A record that is already {@code REVOKED} is left exactly as it is,
+   * {@code lastActivityAt} included. A record of another subject, or an unknown id, is not
+   * touched. The record is removed by the retention sweep of a
+   * {@link eu.jsentinel.jcustos.session.SweepingSessionStore SweepingSessionStore}, never
+   * here.
+   *
+   * @param subjectId the subject the session belongs to; non-null
+   * @param sessionId the session id; non-blank
+   */
   @Override
   public synchronized void unregister(SubjectId subjectId, String sessionId) {
     requireNonNull(subjectId, "subjectId must not be null");
     SessionId sid = sessionIdFrom(sessionId);
     store.findById(sid).ifPresent(record -> {
-      if (record.subjectId().equals(subjectId)) {
-        store.delete(sid);
+      if (record.subjectId().equals(subjectId) && record.status() != SessionStatus.REVOKED) {
+        store.save(revoked(record, clock.instant()));
       }
     });
   }
@@ -193,20 +222,35 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
   }
 
   /**
-   * Ends every active session of the subject in the store: each {@link SessionStatus#ACTIVE}
-   * record is kept with the status {@link SessionStatus#REVOKED} and its
+   * Ends every session of the subject in the store by status: each record that is not yet
+   * {@link SessionStatus#REVOKED} is kept with that status and its
    * {@link SessionRecord#lastActivityAt() last activity} moved to the instant of the call,
    * which anchors the retention of the terminal record.
    *
-   * <p><strong>A revocation is a record, not a deletion (SB26, JS-SEC-131, CWE-613).</strong>
-   * Until 00.84.30 the records were deleted. A missing record ends a session only on a node
-   * that saw the record on an earlier request; a node that never saw it, or restarted since,
-   * kept serving the session. A {@code REVOKED} record is refused on every node, also on its
-   * first request, and {@link #register(SubjectId, String) register} does not revive it.
-   * Records that are already terminal stay as they are.
+   * <p><strong>A revocation is a record, not a deletion (SB26, SB29, JS-SEC-131,
+   * CWE-613).</strong> Until 00.84.30 the records were deleted, those already
+   * {@code REVOKED} included. A missing record ends a session only on a node that saw the
+   * record on an earlier request; a node that never saw it, or restarted since, kept serving
+   * the session, and an earlier revocation by status was undone. A {@code REVOKED} record is
+   * refused on every node, also on its first request, and
+   * {@link #register(SubjectId, String) register} does not revive it.
+   *
+   * <ul>
+   *   <li>An {@code ACTIVE} record becomes {@code REVOKED}.</li>
+   *   <li>An {@link SessionStatus#EXPIRED} record becomes {@code REVOKED} as well (SB29). The
+   *       REST and Vaadin adapters do not refuse a session for an {@code EXPIRED} record, and
+   *       {@code register} replaces such a record with a fresh {@code ACTIVE} one; only
+   *       {@code REVOKED} keeps the id ended.</li>
+   *   <li>A record that is already {@code REVOKED} is left exactly as it is and is not part
+   *       of the result, so a second call audits nothing again.</li>
+   * </ul>
+   * The records are removed by the retention sweep of a
+   * {@link eu.jsentinel.jcustos.session.SweepingSessionStore SweepingSessionStore}, never
+   * here.
    *
    * @param subjectId the subject; non-null
-   * @return the ids of the records that were active before the call
+   * @return the ids of the records this call revoked, that is those that were not
+   *         {@code REVOKED} before the call
    */
   @Override
   public synchronized Collection<String> clearAll(SubjectId subjectId) {
@@ -215,17 +259,22 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
     List<String> revoked = new ArrayList<>(records.size());
     java.time.Instant now = clock.instant();
     for (SessionRecord record : records) {
-      if (!record.status().isActive()) {
+      if (record.status() == SessionStatus.REVOKED) {
         continue;
       }
-      SessionRecord terminal = record.withStatus(SessionStatus.REVOKED);
-      if (now.isAfter(terminal.lastActivityAt())) {
-        terminal = terminal.withLastActivityAt(now);
-      }
-      store.save(terminal);
+      store.save(revoked(record, now));
       revoked.add(record.sessionId().value());
     }
     return List.copyOf(revoked);
+  }
+
+  /**
+   * The record with the status {@code REVOKED}; its {@code lastActivityAt} moves to
+   * {@code now} when that lies later, the anchor of the retention of terminal records.
+   */
+  private static SessionRecord revoked(SessionRecord record, java.time.Instant now) {
+    SessionRecord terminal = record.withStatus(SessionStatus.REVOKED);
+    return now.isAfter(terminal.lastActivityAt()) ? terminal.withLastActivityAt(now) : terminal;
   }
 
   private static SessionId sessionIdFrom(String sessionId) {

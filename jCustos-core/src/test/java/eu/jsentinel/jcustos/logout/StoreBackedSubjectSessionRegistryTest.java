@@ -84,7 +84,7 @@ class StoreBackedSubjectSessionRegistryTest {
   }
 
   @Test
-  @DisplayName("unregister removes one association; foreign-subject calls are no-ops")
+  @DisplayName("unregister ends one association by status; foreign-subject calls are no-ops")
   void unregisterScoped() {
     InMemorySessionStore store = new InMemorySessionStore();
     StoreBackedSubjectSessionRegistry registry =
@@ -97,14 +97,19 @@ class StoreBackedSubjectSessionRegistryTest {
     Collection<String> sessions = registry.sessionsOf(ALICE);
     assertEquals(1, sessions.size());
     assertTrue(sessions.contains("sid-2"));
+    // SB29: the record is kept as REVOKED, not deleted
+    assertEquals(SessionStatus.REVOKED,
+        store.findById(new SessionId("sid-1")).orElseThrow().status());
 
     // BOB unregister on alice's session id must be no-op
     registry.unregister(BOB, "sid-2");
     assertTrue(registry.sessionsOf(ALICE).contains("sid-2"));
+    assertEquals(SessionStatus.ACTIVE,
+        store.findById(new SessionId("sid-2")).orElseThrow().status());
   }
 
   @Test
-  @DisplayName("clearAll removes every association of the subject and returns the ids")
+  @DisplayName("clearAll ends every association of the subject by status and returns the ids")
   void clearAllReturnsRemoved() {
     InMemorySessionStore store = new InMemorySessionStore();
     StoreBackedSubjectSessionRegistry registry =
@@ -120,6 +125,11 @@ class StoreBackedSubjectSessionRegistryTest {
     assertTrue(removed.contains("sid-2"));
     assertTrue(registry.sessionsOf(ALICE).isEmpty());
     assertEquals(1, registry.sessionsOf(BOB).size());
+    // SB29: the records are present with the status REVOKED
+    for (String sid : List.of("sid-1", "sid-2")) {
+      assertEquals(SessionStatus.REVOKED,
+          store.findById(new SessionId(sid)).orElseThrow().status(), sid);
+    }
   }
 
   @Test
@@ -138,13 +148,14 @@ class StoreBackedSubjectSessionRegistryTest {
 
     Collection<String> revoked = registry.clearAll(ALICE);
 
-    assertEquals(List.of("sid-1"), List.copyOf(revoked), "only the record that was active");
+    assertEquals(List.of("sid-1", "sid-2"), revoked.stream().sorted().toList(),
+        "every record that was not REVOKED before (SB29: EXPIRED included)");
     SessionRecord kept = store.findById(new SessionId("sid-1")).orElseThrow(
         () -> new AssertionError("a revocation is a record, not a deletion"));
     assertEquals(SessionStatus.REVOKED, kept.status());
     assertEquals(later, kept.lastActivityAt(), "the revocation anchors the retention");
-    assertEquals(SessionStatus.EXPIRED, store.findById(new SessionId("sid-2")).orElseThrow().status(),
-        "a terminal record stays as it is");
+    assertEquals(SessionStatus.REVOKED, store.findById(new SessionId("sid-2")).orElseThrow().status(),
+        "SB29: an EXPIRED record is revoked too, so register cannot replace it with an ACTIVE one");
     assertEquals(SessionStatus.ACTIVE, store.findById(new SessionId("sid-3")).orElseThrow().status());
 
     // JS-SEC-131: a request of the revoked session that registers its id again does not revive it

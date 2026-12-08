@@ -44,6 +44,13 @@ public interface SubjectSessionRegistry {
    * Removes the {@code (subjectId, sessionId)} association if present.
    * No-op for unknown sessions.
    *
+   * <p>For an implementation backed by a {@code SessionStore}, such as
+   * {@link StoreBackedSubjectSessionRegistry}, removing means revoking by
+   * status (SB29, CWE-613): the record is kept as {@code REVOKED} until the
+   * retention sweep, so every node refuses the session and a later
+   * {@link #register(SubjectId, String) register} of the id does not
+   * revive it.
+   *
    * @param subjectId subject the session belongs to
    * @param sessionId opaque session identifier
    */
@@ -66,8 +73,15 @@ public interface SubjectSessionRegistry {
    * removed session ids so the caller can drive downstream cleanup
    * (e.g. revoke tokens, invalidate Vaadin sessions).
    *
+   * <p>For an implementation backed by a {@code SessionStore}, such as
+   * {@link StoreBackedSubjectSessionRegistry}, forgetting means revoking by
+   * status (SB29, CWE-613): the records are kept as {@code REVOKED} until the
+   * retention sweep instead of being deleted, and the result holds only the
+   * ids this call ended - a session that was already revoked is not reported
+   * again.
+   *
    * @param subjectId subject whose sessions to forget
-   * @return removed session ids
+   * @return the session ids this call removed or revoked
    */
   Collection<String> clearAll(SubjectId subjectId);
 }

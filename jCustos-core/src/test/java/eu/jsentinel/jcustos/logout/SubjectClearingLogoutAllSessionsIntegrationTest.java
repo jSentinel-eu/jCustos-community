@@ -42,9 +42,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Phase 4c-4 — verifies that
- * {@link LogoutScope#AllSessionsOfSubject} cleanly removes every
- * persisted session of a subject when the registry is the
- * {@link StoreBackedSubjectSessionRegistry} from Phase 4b.
+ * {@link LogoutScope#AllSessionsOfSubject} ends every persisted session of
+ * a subject when the registry is the {@link StoreBackedSubjectSessionRegistry}
+ * from Phase 4b - by status: the records stay as {@code REVOKED} (SB26, SB29).
  */
 @DisplayName("SubjectClearingLogoutService — AllSessionsOfSubject store-backed")
 class SubjectClearingLogoutAllSessionsIntegrationTest {
@@ -54,7 +54,7 @@ class SubjectClearingLogoutAllSessionsIntegrationTest {
   private static final Instant T0 = Instant.parse("2026-01-01T00:00:00Z");
 
   @Test
-  @DisplayName("logout(ALICE, AllSessionsOfSubject) drops every persisted alice session and leaves bob's intact")
+  @DisplayName("logout(ALICE, AllSessionsOfSubject) revokes every persisted alice session and leaves bob's intact")
   void clearsAllAliceSessions() {
     InMemorySessionStore sessionStore = new InMemorySessionStore();
     StoreBackedSubjectSessionRegistry registry = new StoreBackedSubjectSessionRegistry(

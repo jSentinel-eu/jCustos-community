@@ -106,7 +106,11 @@ import static java.util.Objects.requireNonNull;
  * nor for a session that fell out of the memory. Deployments with several nodes, or with
  * more concurrent sessions than the bound, revoke by status ({@code REVOKED} is kept until
  * the retention sweep) or switch on {@link #requireRecord(boolean)}, which needs no
- * memory at all.
+ * memory at all. {@code SubjectClearingLogoutService} over a
+ * {@code StoreBackedSubjectSessionRegistry} on the same store revokes by status since
+ * 00.84.30 (SB26, SB29): {@code LogoutScope.AllSessionsOfSubject} and
+ * {@code unregister} keep the records as {@code REVOKED}, an existing {@code REVOKED} record
+ * included, so a logout of all sessions of a subject is refused on every node.
  *
  * <p>The holder is process-wide and the most recent caller owns it, as with
  * {@link RestDecisionContext}. {@code RestSecurity.bootstrap()} publishes the store
