@@ -39,18 +39,22 @@ import static java.lang.annotation.ElementType.TYPE;
  *   <li>{@link RequiresPermission}</li>
  *   <li>{@link RequiresAnyPermission}</li>
  *   <li>{@link RequiresAllPermissions}</li>
- *   <li>{@link RequiresPolicy}</li>
  * </ul>
  *
  * <p>Everything else goes through
  * {@code JCustosEnforcer.enforce(Method, Class)}, the call behind
  * {@code SecuredProxy}, so that both paths decide alike:
- * {@link ProtectedBy @ProtectedBy}, consumer-defined and composed
- * restriction annotations (JS-SEC-154), a restriction inherited from a
- * supertype, a restriction on a supertype declaration the class overrides
+ * {@link RequiresPolicy @RequiresPolicy} (since 00.84.30, SB11: the policy
+ * sees the method name as operation and the decision is audited as a
+ * {@code PolicyEvaluated} event), {@link ProtectedBy @ProtectedBy},
+ * consumer-defined and composed restriction annotations (JS-SEC-154), a
+ * restriction inherited from a supertype, a restriction on a supertype declaration the class overrides
  * without repeating it (JS-SEC-159), and a method without any restriction,
  * which deny-by-default then denies unless it carries
- * {@link PublicRoute @PublicRoute}.
+ * {@link PublicRoute @PublicRoute}. One difference remains by design: the
+ * resource name of the access context is the {@code @Secured} class in the
+ * wrapper and the interface passed to {@code SecuredProxy.wrap(..)} on the
+ * proxy path, so a policy that checks the resource name has to accept both.
  *
  * <p>This annotation itself does <strong>not</strong> trigger
  * runtime enforcement and carries no {@link JCustosAnnotation}

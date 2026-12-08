@@ -23,6 +23,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import javax.tools.JavaFileObject;
+import java.util.List;
 
 import static com.google.testing.compile.CompilationSubject.assertThat;
 
@@ -185,8 +186,15 @@ class SecuredAnnotationProcessorTest {
         .contains("JCustosEnforcer.requireAnyRole(\"ADMIN\", \"EDITOR\")");
   }
 
+  /**
+   * SB11 (CWE-863, CWE-778): {@code @RequiresPolicy} is no longer lowered into
+   * {@code requirePolicy(name)}, which evaluated the policy with the operation
+   * {@code "invoke"} and published no audit event, but takes the generic
+   * {@code enforce(Method, Class)} call {@code SecuredProxy} makes - on the method
+   * and on the class alike.
+   */
   @Test
-  @DisplayName("@RequiresPolicy generates requirePolicy(name)")
+  @DisplayName("SB11: @RequiresPolicy on method or class generates enforce(Method, Class), not requirePolicy(name)")
   void policyGenerated() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.PolicyService",
@@ -199,14 +207,37 @@ class SecuredAnnotationProcessorTest {
         "    @RequiresPolicy(\"doc.owner-or-admin\")",
         "    public void edit() {}",
         "}");
+    JavaFileObject classLevel = JavaFileObjects.forSourceLines(
+        "demo.ClassPolicyService",
+        "package demo;",
+        "import eu.jsentinel.jcustos.authorization.annotations.Secured;",
+        "import eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy;",
+        "",
+        "@Secured",
+        "@RequiresPolicy(\"doc.owner-or-admin\")",
+        "public class ClassPolicyService {",
+        "    public void edit() {}",
+        "}");
 
-    Compilation result = compile(source);
+    Compilation result = compile(source, classLevel);
 
     assertThat(result).succeeded();
-    assertThat(result)
-        .generatedSourceFile("demo.PolicyServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requirePolicy(\"doc.owner-or-admin\")");
+    String generated = generatedFileContent(result, "demo.PolicyServiceSecured");
+    String editBody = methodBody(generated, "public void edit(");
+    assertContains(editBody,
+        "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, PolicyService.class);");
+    assertBefore(editBody, "JCustosEnforcer.enforce(", "super.edit()");
+
+    String generatedForClass = generatedFileContent(result, "demo.ClassPolicyServiceSecured");
+    assertContains(methodBody(generatedForClass, "public void edit("),
+        "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, ClassPolicyService.class);");
+
+    for (String wrapper : List.of(generated, generatedForClass)) {
+      if (wrapper.contains("requirePolicy(")) {
+        throw new AssertionError("@RequiresPolicy must not be lowered into requirePolicy(..):\n"
+            + wrapper);
+      }
+    }
   }
 
   @Test

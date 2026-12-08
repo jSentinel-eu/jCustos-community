@@ -80,7 +80,7 @@ import java.util.stream.Stream;
  * pre-check ahead of the {@code super.<method>(...)} delegate of
  * <em>every</em> overridden method.
  *
- * <p>Five annotations are lowered natively, into a call of the explicit
+ * <p>Four annotations are lowered natively, into a call of the explicit
  * enforcer API:
  * <ul>
  *   <li>{@link RequiresPermission} (1 value)  →
@@ -95,9 +95,18 @@ import java.util.stream.Stream;
  *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireRole(String)}</li>
  *   <li>{@link RequiresRole} (n values) →
  *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireAnyRole(String...)}</li>
- *   <li>{@link RequiresPolicy} →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requirePolicy(String)}</li>
  * </ul>
+ *
+ * <p><strong>SB11 (CWE-863, CWE-778).</strong> {@link RequiresPolicy} is not
+ * lowered natively: it takes the generic call described below. Until 00.84.30
+ * it became {@code JCustosEnforcer.requirePolicy(String)}, which evaluated the
+ * policy with the operation {@code "invoke"} and the policy name as resource
+ * name, and published no {@code PolicyEvaluated} audit event - a policy that
+ * looks at the operation decided differently from {@code SecuredProxy}. Through
+ * {@code enforce(Method, Class)} the policy sees the method name as operation
+ * and the {@code @Secured} class as resource name, and the decision is audited.
+ * {@code SecuredProxy.wrap} names the interface as resource instead; a policy
+ * that checks the resource name has to accept both names.
  *
  * <p><strong>JS-SEC-156 (CWE-862, CWE-1068).</strong> Everything the
  * native mapping does not cover is routed through the generic
@@ -190,16 +199,15 @@ public final class SecuredAnnotationProcessor
       "eu.jsentinel.jcustos.authorization.api", "JCustosEnforcer");
 
   /**
-   * The method-security annotations this processor recognises. R031: at most
-   * one may appear on a single element, matching the runtime scanner's
-   * one-annotation-per-element contract.
+   * The restriction annotations lowered into a call of the explicit enforcer
+   * API. Every other restriction - {@link RequiresPolicy} included (SB11) -
+   * takes the generic {@code JCustosEnforcer.enforce(Method, Class)} call.
    */
-  private static final List<Class<? extends Annotation>> SECURITY_ANNOTATIONS = List.of(
+  private static final List<Class<? extends Annotation>> NATIVELY_LOWERED_ANNOTATIONS = List.of(
       RequiresPermission.class,
       RequiresAllPermissions.class,
       RequiresAnyPermission.class,
-      RequiresRole.class,
-      RequiresPolicy.class);
+      RequiresRole.class);
 
   // JS-SEC-156 (CWE-862): diagnostics and generated member names of the generic guard.
   private static final String DIAG_UNENFORCEABLE =
@@ -870,7 +878,7 @@ public final class SecuredAnnotationProcessor
       // The values sit on the composed annotation's type, not on the element.
       return Optional.empty();
     }
-    return SECURITY_ANNOTATIONS.stream()
+    return NATIVELY_LOWERED_ANNOTATIONS.stream()
         .filter(candidate -> binding.annotationType().getQualifiedName()
             .contentEquals(candidate.getCanonicalName()))
         .findFirst();
@@ -964,8 +972,8 @@ public final class SecuredAnnotationProcessor
           emitVarargsCall(body, "requireAnyRole", rr.value());
         }
       }
-      case RequiresPolicy rpol ->
-          body.addStatement("$T.requirePolicy($S)", ENFORCER, rpol.value());
+      // SB11 (CWE-863, CWE-778): no case for RequiresPolicy - it is not natively lowered, so the
+      // policy sees the method as operation and the decision is audited, as on SecuredProxy.
       default -> throw new IllegalStateException(
           "no native lowering for @" + nativeType.getSimpleName());
     }

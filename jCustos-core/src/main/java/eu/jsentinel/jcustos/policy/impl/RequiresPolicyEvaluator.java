@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.policy.impl;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.PolicyEvaluated;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy;
@@ -87,7 +88,28 @@ public final class RequiresPolicyEvaluator
 
   @Override
   public AuthorizationDecision evaluate(AccessContext context, RequiresPolicy annotation) {
-    String policyName = annotation.value();
+    return evaluate(context, annotation.value());
+  }
+
+  /**
+   * Evaluates the named policy for {@code context} exactly as
+   * {@code @RequiresPolicy(policyName)} would: the subject check of
+   * JS-SEC-157, the evaluation through the configured {@link PolicyRegistry}
+   * and one {@link PolicyEvaluated} audit event for the decision.
+   *
+   * <p>SB11 (CWE-778): the single code path for every policy check -
+   * {@code JCustosEnforcer.requirePolicy(..)} delegates here as well, so a
+   * hand-written check is as visible in the audit log as an annotated one.
+   *
+   * @param context    the access context of the call; its operation and
+   *                   resource name are what the policy sees
+   * @param policyName the registered policy name
+   * @return the bridged decision; {@code Unauthenticated} with
+   * {@link #REASON_NO_SUBJECT} when no subject is bound and the policy did
+   * not opt in to anonymous evaluation
+   * @since 00.84.30
+   */
+  public AuthorizationDecision evaluate(AccessContext context, String policyName) {
     Optional<ResourceRef> resourceRef = extractResourceRef(context);
     PolicyContext policyContext = new PolicyContext(
         context, policyName, resourceRef, Map.of());
@@ -138,7 +160,9 @@ public final class RequiresPolicyEvaluator
           label,
           reason));
     } catch (RuntimeException auditFailure) {
-      // never block authorisation because the audit sink failed
+      // never block authorisation because the audit sink failed - but say so (SB11, CWE-778)
+      HasLogger.staticLogger().warn("PolicyEvaluated for policy '{}' ({}) could not be published",
+          context.policyName(), label, auditFailure);
     }
   }
 

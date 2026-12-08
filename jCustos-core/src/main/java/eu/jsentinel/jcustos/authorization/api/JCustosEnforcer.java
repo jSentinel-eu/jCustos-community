@@ -27,9 +27,7 @@ import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
 import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
-import eu.jsentinel.jcustos.policy.api.PolicyContext;
-import eu.jsentinel.jcustos.policy.api.PolicyDecision;
-import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
+import eu.jsentinel.jcustos.policy.impl.RequiresPolicyEvaluator;
 
 import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
@@ -55,15 +53,24 @@ import java.util.stream.Collectors;
  *       method-security annotation at runtime, instantiates the
  *       configured evaluator and routes the resulting decision.
  *       Used by the dynamic-proxy path where the annotation set is
- *       only known at call time.
+ *       only known at call time, and by the generated wrappers for every
+ *       restriction without a native lowering - {@code @RequiresPolicy}
+ *       among them (SB11).
  *   </li>
  *   <li><strong>Explicit</strong>: {@link #requirePermission(String)},
  *       {@link #requireAllPermissions(String...)},
  *       {@link #requireAnyPermission(String...)},
- *       {@link #requireRole(String)}, {@link #requireAnyRole(String...)},
- *       {@link #requirePolicy(String)} — for the annotation-processor
- *       path where the constraint is already known at compile time and
- *       can be expanded inline.</li>
+ *       {@link #requireRole(String)}, {@link #requireAnyRole(String...)} —
+ *       for the annotation-processor path where the constraint is already
+ *       known at compile time and can be expanded inline.</li>
+ *   <li><strong>Hand-written policy checks</strong>:
+ *       {@link #requirePolicy(String, String, String, String)} and
+ *       {@link #requirePolicy(String)}. They take their access context from
+ *       the caller, not from a method, and are therefore <em>not</em>
+ *       equivalent to {@code @RequiresPolicy}: the annotation is evaluated
+ *       with the method name as operation. Each call publishes one
+ *       {@code PolicyEvaluated} audit event, as {@code @RequiresPolicy}
+ *       does.</li>
  * </ul>
  *
  * <p>All entry points read the current subject through
@@ -250,6 +257,13 @@ public final class JCustosEnforcer {
    * {@code JCustosPolicies.anonymous(policy)}; it is evaluated with an empty
    * subject.
    *
+   * <p>SB11 (CWE-778): the policy is evaluated through
+   * {@link RequiresPolicyEvaluator#evaluate(AccessContext, String)}, the code
+   * path of {@code @RequiresPolicy}, so every call publishes exactly one
+   * {@code PolicyEvaluated} audit event - for a grant, a denial, a step-up
+   * demand and the refusal of a call without a subject alike. A failing
+   * audit service does not change the decision.
+   *
    * @param policyName     the registered policy name
    * @param resourceType   adapter-neutral resource type
    * @param resourceName   adapter-neutral resource name
@@ -263,27 +277,25 @@ public final class JCustosEnforcer {
                                    String resourceType,
                                    String resourceName,
                                    String operation) {
-    Optional<JCustosSubject> subject = currentSubject();
-    PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
-    // JS-SEC-157 (CWE-306, CWE-684): the Javadoc always promised a refusal without a subject;
-    // the policy used to run with an empty one and subject-free policies granted anonymously.
-    if (subject.isEmpty() && !registry.allowsAnonymous(policyName)) {
-      throw new AccessDeniedException("Policy '" + policyName
-          + "' requires an authenticated subject: no subject is bound");
-    }
     AccessContext access = new AccessContext(
-        subject,
+        currentSubject(),
         resourceType,
         resourceName,
         operation,
         Map.of());
-    PolicyContext context = new PolicyContext(access, policyName);
-    PolicyDecision decision = registry.evaluate(policyName, context);
+    // JS-SEC-157 (CWE-306, CWE-684): the evaluator refuses a call without a subject unless the
+    // policy opted in to anonymous evaluation. SB11 (CWE-778): it also publishes the audit event
+    // this method used to skip.
+    AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(access, policyName);
     switch (decision) {
-      case PolicyDecision.Allowed ignored -> { /* fall through */ }
-      case PolicyDecision.Denied denied ->
-          throw new AccessDeniedException("Policy '" + policyName + "' denied: " + denied.reason());
-      case PolicyDecision.StepUpRequired stepUp ->
+      case AuthorizationDecision.Granted ignored -> { /* fall through */ }
+      case AuthorizationDecision.Unauthenticated ignored ->
+          throw new AccessDeniedException("Policy '" + policyName
+              + "' requires an authenticated subject: no subject is bound");
+      case AuthorizationDecision.Forbidden forbidden ->
+          throw new AccessDeniedException("Policy '" + policyName + "' denied: "
+              + forbidden.reason());
+      case AuthorizationDecision.StepUpRequired stepUp ->
           throw new AccessDeniedException("Policy '" + policyName
               + "' requires step-up: method=" + stepUp.method()
               + (stepUp.reason().isEmpty() ? "" : ", reason=" + stepUp.reason()));
@@ -291,9 +303,20 @@ public final class JCustosEnforcer {
   }
 
   /**
-   * Convenience overload using {@code "method"} as resource type and
-   * {@code "invoke"} as operation. Suitable for the annotation-processor
-   * path that has no domain-specific context.
+   * Context-free policy check for hand-written callers: resource type
+   * {@code "method"}, the policy name as resource name and {@code "invoke"}
+   * as operation.
+   *
+   * <p>SB11 (CWE-863): this is <em>not</em> equivalent to
+   * {@code @RequiresPolicy}. The annotation - on the {@code SecuredProxy}
+   * path and in the wrappers {@code jCustos-processor} generates - is
+   * evaluated through {@link #enforce(Method, Class)} with the method name as
+   * operation and the guarded type as resource name; a policy that looks at
+   * the operation, such as one built with
+   * {@code ContextPredicates.operationEquals(..)}, decides differently here.
+   * Generated wrappers no longer call this method since 00.84.30. Like the
+   * four-argument overload, every call publishes one {@code PolicyEvaluated}
+   * audit event.
    *
    * @param policyName the registered policy name
    * @throws AccessDeniedException when access is denied, including the case

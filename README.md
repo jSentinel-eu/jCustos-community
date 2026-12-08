@@ -980,9 +980,18 @@ classes) the framework offers two paths, both routed through the same
 | Runtime / JDK Dynamic Proxy | Java **interface** | `SecuredProxy.wrap(MyService.class, impl)` (in `jCustos-standalone`) | The service has a clean interface; you're happy paying a per-call reflection check. Works for callbacks / lambdas via `SecuredProxy.requireAllowed(Class, methodName)`. |
 | Compile-time / Annotation Processor | **Concrete class** annotated with `@Secured` | `<annotationProcessorPath>` for `jCustos-processor`; instantiate the generated `<Type>Secured` subclass | The class has no interface, or you want a stable stacktrace / no per-call reflection. A restriction on a method the wrapper cannot override (`final`, `private`, `static`, `protected` or package-private) is a compile error (`processing/unenforceable-security-annotation`). Underlying generator: `com.svenruppert:proxybuilder:00.11.01` + `proxybuilder-annotations:00.11.01`. |
 
-Both paths land in the same `JCustosEnforcer.require…(…)` helpers,
-so a permission rule applies identically regardless of which path
-expressed it. `demo-standalone` exercises both side by side
+`SecuredProxy` routes every call through `JCustosEnforcer.enforce(Method, Class)`;
+the generated wrapper lowers `@RequiresPermission`, `@RequiresAllPermissions`,
+`@RequiresAnyPermission` and `@RequiresRole` into the `JCustosEnforcer.require…(…)`
+helpers and sends everything else — `@RequiresPolicy` included since 00.84.30 (SB11) —
+through the same `enforce(Method, Class)`, so a rule decides identically on both paths.
+A policy sees the method name as operation on both paths, and each policy decision is
+audited as a `PolicyEvaluated` event. The resource name differs by design: on the proxy
+path it is the interface passed to `SecuredProxy.wrap(..)`, in the wrapper the
+`@Secured` class; a policy that checks the resource name has to accept both.
+`JCustosEnforcer.requirePolicy(String)` is a context-free check for hand-written callers
+(operation `"invoke"`, the policy name as resource name) and not equivalent to
+`@RequiresPolicy`. `demo-standalone` exercises both side by side
 (`LibraryService` via `SecuredProxy.wrap`, `MemberDirectory` via
 `MemberDirectorySecured`).
 
@@ -993,9 +1002,9 @@ expressed it. `demo-standalone` exercises both side by side
 | Type | Module / package | Purpose |
 |---|---|---|
 | `JCustosServiceResolver` | `jCustos-core/.../authorization/api` | Central SPI cache. Strict accessors throw `IllegalStateException`; `find…()` returns `Optional`; `set…(…)` is a programmatic test seam. Covers Authentication / Authorization / Audit / Action / LoginAttempt / Session / PasswordHasher / Logout / RoleHierarchy / ResourceResolver / JCustosVersionStore / SubjectIdResolver / Step-Up route, and since 00.84.00 ClientAddressResolver / CorrelationIdResolver. |
-| `JCustosEnforcer` | `jCustos-core/.../authorization/api` | Central enforcement entry point. Generic `enforce(Method, Class)` for the runtime/dynamic-proxy path; explicit `requirePermission` / `requireAllPermissions` / `requireAnyPermission` / `requireRole` / `requireAnyRole` / `requirePolicy` for the compile-time/annotation-processor path. Throws `AccessDeniedException` on deny. 00.84.00: under deny-by-default an element without a restriction is denied unless it or its class carries `@PublicRoute` (JS-SEC-081); `requirePolicy` needs a bound subject unless the policy allows anonymous calls (`PolicyBuilder.allowAnonymous()`, JS-SEC-157). |
+| `JCustosEnforcer` | `jCustos-core/.../authorization/api` | Central enforcement entry point. Generic `enforce(Method, Class)` for the runtime/dynamic-proxy path; explicit `requirePermission` / `requireAllPermissions` / `requireAnyPermission` / `requireRole` / `requireAnyRole` for the compile-time/annotation-processor path; `requirePolicy(…)` for hand-written policy checks with a caller-supplied context (00.84.30, SB11: publishes a `PolicyEvaluated` audit event per call; generated wrappers evaluate `@RequiresPolicy` through `enforce(Method, Class)` instead). Throws `AccessDeniedException` on deny. 00.84.00: under deny-by-default an element without a restriction is denied unless it or its class carries `@PublicRoute` (JS-SEC-081); `requirePolicy` needs a bound subject unless the policy allows anonymous calls (`PolicyBuilder.allowAnonymous()`, JS-SEC-157). |
 | `SecuredProxy` | `jCustos-standalone` | `SecuredProxy.wrap(Interface, impl)` returns a JDK dynamic proxy that routes every call through `JCustosEnforcer.enforce(method, declaringClass)`. `requireAllowed(Class, methodName)` is the single-shot variant for callbacks / lambdas. |
-| `SecuredAnnotationProcessor` | `jCustos-processor` | Compile-time annotation processor. For each `@Secured` concrete class it emits `<Type>Secured extends <Type>` and rewrites every annotated method as `JCustosEnforcer.require…(…)` + `super.<method>(…)`. Since 00.84.00 everything the native mapping does not cover — `@ProtectedBy`, custom and composed restrictions, restrictions inherited from supertypes, and un-annotated methods under deny-by-default — goes through `JCustosEnforcer.enforce(Method, Class)`, as `SecuredProxy` does. Built on `com.svenruppert:proxybuilder:00.11.01` (+ `proxybuilder-annotations:00.11.01`). |
+| `SecuredAnnotationProcessor` | `jCustos-processor` | Compile-time annotation processor. For each `@Secured` concrete class it emits `<Type>Secured extends <Type>` and rewrites every annotated method as `JCustosEnforcer.require…(…)` + `super.<method>(…)`. Since 00.84.00 everything the native mapping does not cover — since 00.84.30 `@RequiresPolicy` (SB11), `@ProtectedBy`, custom and composed restrictions, restrictions inherited from supertypes, and un-annotated methods under deny-by-default — goes through `JCustosEnforcer.enforce(Method, Class)`, as `SecuredProxy` does. Built on `com.svenruppert:proxybuilder:00.11.01` (+ `proxybuilder-annotations:00.11.01`). |
 | `PermissionGuard` | `jCustos-core/.../authorization/api` | Stateless `hasPermission` / `requirePermission` (and role variants) on any `HasPermissions`/`HasRoles`. |
 | `SubjectIdResolver<U>` | `jCustos-core/.../authorization/api` | Phase 4c-Followup. Maps a typed user to `SubjectId` (+ optional `TenantId`). Apps register to unlock Vaadin's automatic JCustosVersion-snapshot capture in `LoginView`. |
 | `CurrentSubject` | `jCustos-core/.../authorization/api` | 00.84.00 (JS-SEC-097). The one facade for the current subject and its id, used by the Vaadin stack and `JCustosEnforcer`: the registered resolver's value, otherwise the identity handle `SimpleClassName@identityHash` — never `toString()`, never empty. |
