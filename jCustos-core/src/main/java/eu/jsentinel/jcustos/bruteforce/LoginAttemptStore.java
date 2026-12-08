@@ -17,9 +17,11 @@
 package eu.jsentinel.jcustos.bruteforce;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -114,6 +116,16 @@ import java.util.Optional;
  * {@code BruteForceLimitReached} for it; a coarser store does not get its
  * lockouts audited. The contract in {@code jCustos-persistence-testkit} runs
  * with sub-millisecond instants.
+ *
+ * <h2>Operator access (since 00.84.30)</h2>
+ *
+ * <p>{@link StoreBackedLoginAttemptPolicy} implements
+ * {@link LoginAttemptAdministration} on top of {@link #reset},
+ * {@link #resetAccount} and {@link #lockedKeys} (SB07, CWE-645): an operator
+ * can see the lockouts and lift the one an attacker keeps on an account. The
+ * two new methods have defaults, so an existing store keeps compiling; with
+ * the defaults an unlock clears the account key only and the overview is
+ * empty.
  */
 @ExperimentalJCustosApi
 public interface LoginAttemptStore {
@@ -147,11 +159,102 @@ public interface LoginAttemptStore {
 
   /**
    * Clears any state associated with {@code key} — used after a
-   * successful login to start the counter from zero again.
+   * successful login to start the counter from zero again, and, since
+   * 00.84.30, to lift a lockout on an operator's request (SB07): a policy's
+   * {@link LoginAttemptAdministration#unlockAddress} resets the address key
+   * with it, and the default {@link #resetAccount} the account key. A store
+   * that wants operators to lift lockouts has nothing more to provide than
+   * this method; {@link #resetAccount} and {@link #lockedKeys} add the
+   * (account, address) keys and the overview.
    *
    * @param key failure dimension; must not be {@code null}
    */
   void reset(LoginAttemptKey key);
+
+  /**
+   * A key that is locked, as {@link #lockedKeys} reports it.
+   *
+   * @param key         the locked key; non-null
+   * @param failures    failures held against the key; not negative
+   * @param lockedUntil end of the lockout; non-null
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  record LockedKey(LoginAttemptKey key, int failures, Instant lockedUntil) {
+
+    /** Validates the components. */
+    public LockedKey {
+      Objects.requireNonNull(key, "key");
+      if (failures < 0) {
+        throw new IllegalArgumentException("failures must be >= 0");
+      }
+      Objects.requireNonNull(lockedUntil, "lockedUntil");
+    }
+  }
+
+  /**
+   * Lifts the lockout of an account on an operator's request (SB07, CWE-645): clears the
+   * account key {@link LoginAttemptKey#forAccount(TenantId, String) forAccount(tenant,
+   * canonicalUserName)} and every tuple key of {@code tenant} whose {@code userId} is
+   * {@link LoginAttemptKey#accountUserId(String) accountUserId(canonicalUserName)}, whatever its
+   * address. Address keys and the keys of other accounts stay. A store that keeps attempts in
+   * flight keeps them as well, so the reports that follow still release them.
+   *
+   * <p>The default resets the account key only - what the rightful user needs, because the
+   * account key is what refuses them from every address - and reports {@code 1} when that key
+   * held failures. A store that can find the tuple keys of an account overrides it;
+   * {@link InMemoryLoginAttemptStore} and the Eclipse-Store adapter do.
+   *
+   * @param tenant            tenant of the account; {@code null} becomes {@link TenantId#DEFAULT}
+   * @param canonicalUserName the user name after canonicalisation; non-blank
+   * @param now               current instant; must not be {@code null}
+   * @return the number of keys that held failures and were cleared
+   * @since 00.84.30
+   */
+  default int resetAccount(TenantId tenant, String canonicalUserName, Instant now) {
+    Objects.requireNonNull(now, "now must not be null");
+    LoginAttemptKey account = LoginAttemptKey.forAccount(tenant, canonicalUserName);
+    int held = failureCount(account) > 0 ? 1 : 0;
+    reset(account);
+    return held;
+  }
+
+  /**
+   * The keys that are locked at {@code now}, for an operator's overview (SB07). A store derives
+   * a lockout as the atomic operations do - from counter, last failure and the limits it last
+   * saw for the key.
+   *
+   * <p>The calling policy hands over the limits it counts with. A store that learns its limits
+   * from the atomic operations - {@link InMemoryLoginAttemptStore}, and the Eclipse-Store adapter
+   * after a restart, whose loaded counters carry none - takes them as the limits of the first
+   * operation, exactly as the first attempt would. Without them, an overview asked for right
+   * after a restart would list nothing until some attempt had run, while the accounts stayed
+   * locked.
+   *
+   * <p>The default reports nothing: a store that keeps only counter and timestamp cannot tell
+   * the lockout duration of a key it is not asked about. {@link InMemoryLoginAttemptStore} and
+   * the Eclipse-Store adapter override it.
+   *
+   * @param now           current instant; must not be {@code null}
+   * @param limit         the most keys to report; at least 1
+   * @param accountLimits the limits the policy counts account and (account, address) keys with;
+   *                      must not be {@code null}
+   * @param addressLimits the limits of the address keys (JS-SEC-062); {@code null} when the
+   *                      policy keeps no address counter
+   * @return at most {@code limit} locked keys, soonest-ending first where the store can tell;
+   *         never {@code null}
+   * @throws IllegalArgumentException when {@code limit} is below 1
+   * @since 00.84.30
+   */
+  default List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                     AttemptLimits addressLimits) {
+    Objects.requireNonNull(now, "now must not be null");
+    Objects.requireNonNull(accountLimits, "accountLimits must not be null");
+    if (limit < 1) {
+      throw new IllegalArgumentException("limit must be >= 1: " + limit);
+    }
+    return List.of();
+  }
 
   /**
    * The thresholds a policy hands to the atomic attempt operations.

@@ -1,0 +1,168 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.components;
+
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.RoleRevoked;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
+import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
+import eu.jsentinel.jcustos.bruteforce.UnlockError;
+import eu.jsentinel.jcustos.bruteforce.UnlockOutcome;
+import eu.jsentinel.jcustos.test.FakeAuthenticationService;
+import eu.jsentinel.jcustos.test.FakeAuthorizationService;
+import eu.jsentinel.jcustos.test.InMemorySubjectStore;
+import eu.jsentinel.jcustos.test.RecordingAuditSink;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * SB07 (CWE-645): the "locked accounts" view lists the lockouts of a real
+ * {@link InMemoryLoginAttemptPolicy} and lifts them through its {@link LoginAttemptAdministration},
+ * attributed to the administrator who clicked; without the permission the handler refuses and
+ * audits. No mocks: the fakes of {@code jCustos-test} are real in-memory SPI implementations.
+ */
+@DisplayName("LockoutManagementView (browserless) - SB07")
+class LockoutManagementViewTest {
+
+  private static final Instant T0 = Instant.parse("2026-12-08T09:00:00Z");
+  private static final PermissionName ADMIN_LOCKOUTS =
+      new PermissionName(LoginAttemptAdministration.PERMISSION);
+
+  private final RecordingAuditSink audit = new RecordingAuditSink();
+  private final InMemoryLoginAttemptPolicy policy = new InMemoryLoginAttemptPolicy(
+      LoginAttemptConfiguration.defaults(), Clock.fixed(T0, ZoneOffset.UTC), audit);
+
+  @AfterEach
+  void resetSecurityState() {
+    JCustosServiceResolver.resetAll();
+    SubjectStores.reset();
+  }
+
+  private static void bindSubject(String subject, Set<PermissionName> permissions) {
+    JCustosServiceResolver.setAuthenticationService(FakeAuthenticationService.forType(String.class));
+    FakeAuthorizationService<String> authz = new FakeAuthorizationService<>();
+    authz.putPermissions(subject, permissions);
+    JCustosServiceResolver.setAuthorizationService(authz);
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    subjectStore.setCurrentSubject(subject, String.class);
+    SubjectStores.setSubjectStore(subjectStore);
+    JCustosServiceResolver.<String>setSubjectIdResolver(SubjectId::of);
+  }
+
+  private void lock(String user) {
+    for (int i = 0; i < LoginAttemptConfiguration.defaults().failureThreshold(); i++) {
+      LoginAttemptContext guess = new LoginAttemptContext(user, "198.51.100." + (i + 1), null, T0);
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(guess));
+      policy.recordFailure(guess);
+    }
+  }
+
+  private static LockoutInfo accountRow(LockoutManagementView view, String user) {
+    return view.grid().getListDataView().getItems()
+        .filter(info -> info.scope() == LockoutInfo.Scope.ACCOUNT && info.userName().equals(user))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("no account row for " + user));
+  }
+
+  @Test
+  @DisplayName("the grid lists the locked account; Unlock by an administrator with the permission lifts it and is audited under their subject id")
+  void adminUnlocksTheLockedAccount() {
+    lock("admin");
+    lock("bob");
+    bindSubject("operator", Set.of(ADMIN_LOCKOUTS));
+    LockoutManagementView view = new LockoutManagementView(policy,
+        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS));
+    LockoutInfo admin = accountRow(view, "admin");
+    assertEquals(T0.plus(LoginAttemptConfiguration.defaults().initialLockout()), admin.lockedUntil());
+
+    Optional<Result<UnlockOutcome, UnlockError>> result = view.unlockIfAllowed(admin);
+    view.refresh();
+
+    assertTrue(result.orElseThrow().isSuccess(), String.valueOf(result));
+    assertTrue(view.grid().getListDataView().getItems()
+        .noneMatch(info -> info.userName().equals("admin")), "admin is no longer listed");
+    accountRow(view, "bob");
+    assertEquals(LoginAttemptDecision.allowed(),
+        policy.peek(new LoginAttemptContext("admin", "192.0.2.10", null, T0)));
+    RoleRevoked event = audit.single(RoleRevoked.class);
+    assertEquals("admin", event.subjectId());
+    assertEquals("operator", event.revokedBy(), "the actor is the administrator who clicked");
+    assertTrue(view.statusText().startsWith("Unlocked"), view.statusText());
+  }
+
+  @Test
+  @DisplayName("without the permission the Unlock handler refuses, audits AccessDenied and lifts nothing")
+  void unlockWithoutPermissionIsRefused() {
+    lock("admin");
+    bindSubject("mallory", Set.of());
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    LockoutManagementView view = new LockoutManagementView(policy,
+        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS));
+
+    assertEquals(Optional.empty(), view.unlockIfAllowed(accountRow(view, "admin")));
+
+    AccessDenied denied = audit.single(AccessDenied.class);
+    assertEquals(LockoutManagementView.AUDIT_ROUTE, denied.route());
+    assertEquals(LockoutManagementView.REASON_REQUIREMENT_NOT_MET, denied.reason());
+    assertTrue(audit.all(RoleRevoked.class).isEmpty(), "nothing was unlocked");
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        policy.peek(new LoginAttemptContext("admin", "192.0.2.10", null, T0)));
+  }
+
+  @Test
+  @DisplayName("an unlock nobody can be held to account for is refused by the policy")
+  void unattributedUnlockIsRefused() {
+    lock("admin");
+    LockoutManagementView view = new LockoutManagementView(policy);
+
+    Result<UnlockOutcome, UnlockError> result =
+        view.unlockIfAllowed(accountRow(view, "admin")).orElseThrow();
+
+    assertInstanceOf(UnlockError.MissingActor.class, result.fold(ok -> null, error -> error));
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        policy.peek(new LoginAttemptContext("admin", "192.0.2.10", null, T0)));
+  }
+
+  @Test
+  @DisplayName("grid exposes 8 columns; constructor rejects null arguments")
+  void layoutAndNulls() {
+    assertEquals(8, new LockoutManagementView(policy).grid().getColumns().size());
+    assertThrows(NullPointerException.class, () -> new LockoutManagementView(null));
+    assertThrows(NullPointerException.class, () -> new LockoutManagementView(policy, null));
+  }
+}

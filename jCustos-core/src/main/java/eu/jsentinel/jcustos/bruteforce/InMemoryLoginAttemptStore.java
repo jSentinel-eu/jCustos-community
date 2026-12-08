@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.bruteforce;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
@@ -26,6 +27,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -325,6 +327,86 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     }
   }
 
+  // ── operator access (SB07, CWE-645) ────────────────────────────────
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Walks the table once - at most the configured bound - under the monitor. Every matching
+   * entry loses counter and last failure; an entry that has an attempt in flight keeps the
+   * reservation and stays until it is reported, every other one is removed.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public int resetAccount(TenantId tenant, String canonicalUserName, Instant now) {
+    requireNonNull(now, "now must not be null");
+    LoginAttemptKey account = LoginAttemptKey.forAccount(tenant, canonicalUserName);
+    String tupleUserId = LoginAttemptKey.accountUserId(canonicalUserName);
+    synchronized (monitor) {
+      List<LoginAttemptKey> matching = new ArrayList<>();
+      table.forEach((key, ledger) -> {
+        if (key.equals(account)
+            || (key.tenant().equals(account.tenant()) && key.userId().equals(tupleUserId))) {
+          matching.add(key);
+        }
+      });
+      int cleared = 0;
+      for (LoginAttemptKey key : matching) {
+        Ledger ledger = table.peek(key);
+        if (ledger == null) {
+          continue;
+        }
+        if (ledger.count > 0) {
+          cleared++;
+        }
+        ledger.count = 0;
+        ledger.lastFailureAt = null;
+        ledger.pruneReservations(now);
+        store(key, ledger, now);
+      }
+      return cleared;
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Visits only the entries the table protects - live lockouts and attempts in flight -, not
+   * every key. Before the walk, the store adopts {@code accountLimits} and {@code addressLimits}
+   * as the limits of the first operation, as the first atomic operation would: entries written
+   * through the counter primitives only - the counters the Eclipse-Store adapter loads after a
+   * restart - then carry deadlines and are found. Limits the store already knows stay.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                    AttemptLimits addressLimits) {
+    requireNonNull(now, "now must not be null");
+    requireNonNull(accountLimits, "accountLimits must not be null");
+    if (limit < 1) {
+      throw new IllegalArgumentException("limit must be >= 1: " + limit);
+    }
+    List<LockedKey> locked = new ArrayList<>();
+    synchronized (monitor) {
+      adopt(false, accountLimits, now);
+      if (addressLimits != null) {
+        adopt(true, addressLimits, now);
+      }
+      table.forEachProtected((key, ledger) -> {
+        AttemptLimits effective = ledger.limits != null ? ledger.limits : knownLimitsFor(key);
+        Instant lockedUntil = effective == null ? null : lockedUntil(ledger, effective);
+        if (lockedUntil != null && now.isBefore(lockedUntil)) {
+          locked.add(new LockedKey(key, ledger.count, lockedUntil));
+        }
+        return locked.size() < limit;
+      });
+    }
+    locked.sort(Comparator.comparing(LockedKey::lockedUntil));
+    return List.copyOf(locked);
+  }
+
   // ── internals ──────────────────────────────────────────────────────
 
   /**
@@ -371,8 +453,12 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
    * and derives the deadlines of the entries of that kind that carry none.
    */
   private void adopt(LoginAttemptKey operationKey, AttemptLimits limits, Instant now) {
-    boolean address = operationKey.addressScoped();
-    if (knownLimitsFor(operationKey) != null) {
+    adopt(operationKey.addressScoped(), limits, now);
+  }
+
+  /** Caller holds the monitor. {@link #adopt(LoginAttemptKey, AttemptLimits, Instant)} by kind. */
+  private void adopt(boolean address, AttemptLimits limits, Instant now) {
+    if ((address ? knownAddressLimits : knownLimits) != null) {
       return;
     }
     if (address) {

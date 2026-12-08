@@ -16,12 +16,14 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
@@ -89,6 +91,17 @@ class MillisecondLoginAttemptStoreContractTest implements AtomicLoginAttemptStor
     @Override
     public void abandonAttempt(LoginAttemptKey key, Instant now) {
       inner.abandonAttempt(key, cut(now));
+    }
+
+    @Override
+    public int resetAccount(TenantId tenant, String canonicalUserName, Instant now) {
+      return inner.resetAccount(tenant, canonicalUserName, cut(now));
+    }
+
+    @Override
+    public List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                      AttemptLimits addressLimits) {
+      return inner.lockedKeys(cut(now), limit, accountLimits, addressLimits);
     }
   }
 }

@@ -545,6 +545,14 @@ The library `LoginView` runs the `LoginAttemptPolicy` protocol around
 authentication service must not call the policy itself — every attempt
 would be counted twice.
 
+Anybody who knows a user name can lock that account, and a correct
+password does not lift a lockout in force. Since 00.84.30 an operator
+lifts it with the policy's `LoginAttemptAdministration` (SB07): add an
+admin route that extends `LockoutManagementView` and carries
+`@RequiresPermission(LoginAttemptAdministration.PERMISSION)`
+(`admin:lockouts`), next to the session-management route. Every unlock
+is audited as `RoleRevoked` with the administrator as `revokedBy`.
+
 ### A denial points to another route
 
 `RoleAccessEvaluator` sends a subject without the required role to

@@ -128,6 +128,21 @@ Audit + sessions are in-memory (ring buffer + map). Layer 2
   check that throws counts as a failed attempt and answers 401.
   Every 401 goes through the published decision mapper and carries
   `WWW-Authenticate` (JS-SEC-086).
+- **Lifting a targeted lockout.** Anybody who knows a user name can
+  lock that account, and a correct password does not lift a lockout in
+  force. Since 00.84.30 the policy's `LoginAttemptAdministration`
+  (`LoginAttemptAdministration.of(policy)`) lists lockouts and unlocks
+  an account, audited as `RoleRevoked` with the caller as `revokedBy`
+  (SB07). `jCustos-rest` ships the handler for it:
+  `new RestLockoutAdministrationHandler(admin, subjectResolver)
+  .guardedBy(new RestAuthorizationFilter(subjectResolver))`, mounted at
+  a path such as `/admin/lockouts` - `GET` lists (JSON), `POST
+  ?user=admin` or `?address=...` lifts. The class carries
+  `@RequiresPermission(LoginAttemptAdministration.PERMISSION)`
+  (`admin:lockouts`); without it the filter answers 403. The unlock is
+  attributed to the resolved subject. Procedure:
+  `docs/security/deployment/cluster.md`, "Emergency procedure: a locked
+  account".
 - **Errors as plain text.** Production swaps the body strategy via
   `.errorBodies(new ProblemJsonErrorBodyStrategy())` in the bootstrap
   chain — that's a `jCustos-dx-rest` one-liner.

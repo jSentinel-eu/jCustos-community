@@ -22,10 +22,13 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptStatus;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.LockedKey;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -44,7 +47,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * forgotten once no failure has been recorded for a full window, and a
  * failure reported for a key without an attempt in flight - the address key
  * of {@code StoreBackedLoginAttemptPolicy} (exit review RF03) - releases
- * nothing.
+ * nothing. Since 00.84.30 (SB07) it also overrides
+ * {@link LoginAttemptStore#resetAccount} and {@link LoginAttemptStore#lockedKeys}:
+ * an operator's unlock clears every key of the account and keeps the attempts
+ * in flight, and the locked keys can be listed.
  *
  * <p>A store that passes this contract gives
  * {@code StoreBackedLoginAttemptPolicy} its full guarantees. A store that
@@ -214,6 +220,79 @@ public interface AtomicLoginAttemptStoreContract extends LoginAttemptStoreContra
     store.tryBeginAttempt(k, afterWindow, limits);
     assertFalse(store.completeFailure(k, afterWindow, limits).blocked());
     assertEquals(1, store.failureCount(k));
+  }
+
+  @Test
+  @DisplayName("SB07: resetAccount clears the account key and every tuple key of the account, nothing else; lockedKeys lists the lockouts")
+  default void resetAccountClearsTheAccountAndItsTupleKeys() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    AttemptLimits limits = limits();
+    TenantId other = new TenantId("other");
+    LoginAttemptKey aliceAccount = LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice");
+    LoginAttemptKey bobAccount = LoginAttemptKey.forAccount(TenantId.DEFAULT, "bob");
+    LoginAttemptKey aliceElsewhere = LoginAttemptKey.forAccount(other, "alice");
+    LoginAttemptKey address = LoginAttemptKey.forAddress(TenantId.DEFAULT, "10.0.0.1");
+    LoginAttemptKey bobTuple = key("bob", "10.0.0.1");
+    List<LoginAttemptKey> aliceTuples = new ArrayList<>();
+    for (int i = 0; i < limits.failureThreshold(); i++) {
+      LoginAttemptKey tuple = key(LoginAttemptKey.accountUserId("alice"), "10.0.0." + i);
+      aliceTuples.add(tuple);
+      store.completeFailure(tuple, t0, limits);
+      store.completeFailure(aliceAccount, t0, limits);
+      store.completeFailure(bobAccount, t0, limits);
+      store.completeFailure(aliceElsewhere, t0, limits);
+    }
+    store.completeFailure(address, t0, limits);
+    store.completeFailure(bobTuple, t0, limits);
+
+    List<LockedKey> locked = store.lockedKeys(t0, 10, limits, limits);
+    assertTrue(locked.contains(new LockedKey(aliceAccount, limits.failureThreshold(),
+        t0.plus(limits.lockout()))), "alice's account lockout is listed: " + locked);
+    assertTrue(locked.stream().anyMatch(entry -> entry.key().equals(bobAccount)), locked.toString());
+    assertEquals(1, store.lockedKeys(t0, 1, limits, limits).size(), "the limit bounds the listing");
+
+    int cleared = store.resetAccount(TenantId.DEFAULT, "alice", t0);
+
+    assertEquals(1 + aliceTuples.size(), cleared, "the account key and the tuple keys");
+    assertEquals(0, store.failureCount(aliceAccount));
+    for (LoginAttemptKey tuple : aliceTuples) {
+      assertEquals(0, store.failureCount(tuple), tuple.toString());
+    }
+    assertEquals(limits.failureThreshold(), store.failureCount(bobAccount), "another account stays");
+    assertEquals(1, store.failureCount(bobTuple), "another account's tuple key stays");
+    assertEquals(1, store.failureCount(address), "the address key stays");
+    assertEquals(limits.failureThreshold(), store.failureCount(aliceElsewhere),
+        "the same name in another tenant stays");
+    assertFalse(store.tryBeginAttempt(aliceAccount, t0, limits).blocked(), "alice is admitted");
+    assertTrue(store.lockedKeys(t0, 10, limits, limits).stream().noneMatch(entry -> entry.key().equals(aliceAccount)),
+        "alice is no longer listed");
+  }
+
+  @Test
+  @DisplayName("SB07: resetAccount keeps the attempts in flight - the threshold still bounds parallel attempts")
+  default void resetAccountKeepsReservations() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    AttemptLimits limits = limits();
+    LoginAttemptKey account = LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice");
+    for (int i = 0; i < limits.failureThreshold() - 1; i++) {
+      assertFalse(store.tryBeginAttempt(account, t0, limits).blocked());
+      store.completeFailure(account, t0, limits);
+    }
+    assertFalse(store.tryBeginAttempt(account, t0, limits).blocked(), "one attempt in flight");
+    assertTrue(store.tryBeginAttempt(account, t0, limits).blocked(), "failures + in flight = threshold");
+
+    store.resetAccount(TenantId.DEFAULT, "alice", t0);
+
+    int admitted = 0;
+    for (int i = 0; i < 2 * limits.failureThreshold(); i++) {
+      if (!store.tryBeginAttempt(account, t0, limits).blocked()) {
+        admitted++;
+      }
+    }
+    assertEquals(limits.failureThreshold() - 1, admitted,
+        "the attempt in flight before the reset still holds its slot");
   }
 
   @Test

@@ -139,4 +139,24 @@ class BoundedAttemptTableTest {
     assertEquals(List.of("a"), removed);
     assertTrue(table.earliestProtectionEnd().isEmpty());
   }
+
+  @Test
+  @DisplayName("SB07: forEachProtected visits only protected entries, soonest protection end first, and stops when asked")
+  void forEachProtectedVisitsProtectedEntriesInOrder() {
+    Instant far = T0.plusSeconds(3600);
+    table.put("open", "O", far, null, T0);
+    table.put("late", "L", far, T0.plusSeconds(90), T0);
+    table.put("soon", "S", far, T0.plusSeconds(30), T0);
+
+    List<String> visited = new ArrayList<>();
+    table.forEachProtected((key, state) -> visited.add(key));
+    assertEquals(List.of("soon", "late"), visited, "the unprotected entry is not visited");
+
+    List<String> first = new ArrayList<>();
+    table.forEachProtected((key, state) -> {
+      first.add(key);
+      return false;
+    });
+    assertEquals(List.of("soon"), first, "the visitor stops the walk");
+  }
 }

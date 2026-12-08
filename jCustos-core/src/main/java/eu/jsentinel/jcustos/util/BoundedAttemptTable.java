@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 
 /**
@@ -192,6 +193,24 @@ public final class BoundedAttemptTable<K, S> {
   /** Visits every entry; the visitor must not modify the table. */
   public void forEach(BiConsumer<K, S> visitor) {
     nodes.forEach((key, node) -> visitor.accept(key, node.state));
+  }
+
+  /**
+   * Visits the protected entries - live lockouts and attempts in flight - in the order their
+   * protection ends, soonest first, until the visitor returns {@code false} (SB07). Entries whose
+   * protection has run out since they were written may still be among them; the visitor checks
+   * its own state. Unprotected entries are not visited, so listing the lockouts of a full table
+   * does not walk every key. The visitor must not modify the table.
+   *
+   * @param visitor called per entry; returns {@code false} to stop
+   * @since 00.84.30
+   */
+  public void forEachProtected(BiPredicate<K, S> visitor) {
+    for (Node<K, S> node : byProtection) {
+      if (!visitor.test(node.key, node.state)) {
+        return;
+      }
+    }
   }
 
   private void dropExpired(Instant now) {

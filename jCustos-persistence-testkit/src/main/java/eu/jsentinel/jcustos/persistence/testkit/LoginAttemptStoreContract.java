@@ -103,6 +103,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * store whose atomicity rests on a lock inside the JVM passes then. A store meant
  * for several nodes overrides it with a second client of the same backend, so that
  * the two nodes meet in the backend as they do in a cluster.
+ *
+ * <p>Operator unlock (SB07, since 00.84.30): {@code StoreBackedLoginAttemptPolicy}
+ * implements {@code LoginAttemptAdministration}. Its unlock must lift an account
+ * lockout on every store - with the SPI default of
+ * {@link LoginAttemptStore#resetAccount}, which clears the account key only, as
+ * well as with an override.
  */
 @DisplayName("LoginAttemptStore — contract")
 public interface LoginAttemptStoreContract {
@@ -584,6 +590,41 @@ public interface LoginAttemptStoreContract {
         new LoginAttemptContext("fresh", "2001:db8:1:2::99", null, t0)), "the /64 is locked");
     assertEquals(LoginAttemptDecision.allowed(), policy.peek(
         new LoginAttemptContext("fresh", "2001:db8:1:3::1", null, t0)), "another /64 is not");
+  }
+
+  // ── operator unlock (SB07, since 00.84.30) ─────────────────────────
+
+  @Test
+  @DisplayName("SB07: an operator's unlock lifts an account lockout earned from many addresses - the rightful user is admitted, another account stays locked")
+  default void operatorUnlockLiftsTheAccountLockout() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    Clock clock = Clock.fixed(t0, ZoneOffset.UTC);
+    StoreBackedLoginAttemptPolicy policy = (StoreBackedLoginAttemptPolicy) node(store, clock);
+    int threshold = nodeLimits().perAccount().failureThreshold();
+    for (String user : List.of("Alice", "bob")) {
+      for (int i = 0; i < threshold; i++) {
+        LoginAttemptContext guess = new LoginAttemptContext(user, "10.0.0." + i, null, t0);
+        assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(guess), user + " " + i);
+        policy.recordFailure(guess);
+      }
+    }
+    LoginAttemptContext owner = new LoginAttemptContext("alice", "192.0.2.10", null, t0);
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class, policy.beforeAttempt(owner),
+        "the account is locked from an address the guesses never came from");
+    assertTrue(policy.lockoutOf(TenantId.DEFAULT, "alice").isPresent());
+
+    var unlocked = policy.unlock(TenantId.DEFAULT, "alice", "operator");
+    assertTrue(unlocked.isSuccess(), String.valueOf(unlocked));
+    assertTrue(unlocked.getOrThrow().keysReset() >= 1, "at least the account key held failures");
+
+    assertEquals(0, store.failureCount(LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice")),
+        "the account key is cleared - the SPI default of resetAccount does that much");
+    assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(owner),
+        "the rightful user is admitted from their own address");
+    assertEquals(LoginAttemptDecision.allowed(), policy.confirmSuccess(owner));
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class, policy.beforeAttempt(
+        new LoginAttemptContext("bob", "192.0.2.10", null, t0)), "bob's lockout stays");
   }
 
   // ── several nodes on one store (JS-SEC-166, since 00.84.00) ────────

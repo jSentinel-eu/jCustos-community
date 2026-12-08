@@ -92,6 +92,8 @@ policy (JS-SEC-166):
 The account counter is always on, as it is in the in-memory policy. The consequence is the same as
 there: whoever knows a user name can lock that account for `initialLockout` by failing
 `failureThreshold` times, from any addresses. A successful login never lifts a lockout in force.
+Since 00.84.30 an operator can see and lift such a lockout; see
+[Emergency procedure: a locked account](#emergency-procedure-a-locked-account) below.
 
 The policy keeps no state of its own. Every node asks the store, so a lockout earned through one
 node refuses the account on every node, and the attempts in flight on all nodes together never
@@ -109,6 +111,84 @@ lockout of one of them that sets in between them is caught by the next attempt. 
 has to answer `failureCount` and `lastFailureAt` of an address key from the same state its atomic
 operations write, and count a `completeFailure` for a key that has no attempt in flight without
 releasing anything.
+
+### Emergency procedure: a locked account
+
+Since 00.84.30 (SB07, CWE-645) both shipped policies implement `LoginAttemptAdministration`
+(`eu.jsentinel.jcustos.bruteforce`, experimental). Until then neither offered a way to lift a
+lockout: the rightful user - an administrator included - was refused from every address until the
+lockout ran out, and the attacker renewed it. With the in-memory policy's progressive backoff and
+the defaults (5 failures, 15 min, doubling up to 4 h) five requests every four hours - about 30 a
+day, from any addresses - keep an account locked; with the flat lockout of the store-backed policy
+it takes about five requests every 15 minutes.
+
+1. **See the lockout.** Get the administration of the resolved policy and ask it:
+
+   ```java
+   LoginAttemptAdministration admin = LoginAttemptAdministration
+       .of(JCustosServiceResolver.loginAttemptPolicy())
+       .orElseThrow();                                  // empty for NoopLoginAttemptPolicy
+   Optional<LockoutInfo> lockout = admin.lockoutOf(TenantId.DEFAULT, "admin");
+   List<LockoutInfo> all = admin.lockouts(100);         // account, (account, address), address
+   ```
+
+   `LockoutInfo` carries the canonical user name, the address or address bucket, the failures, the
+   end of the lockout and - for the in-memory policy - the lockout level; no secrets. With the
+   store-backed policy the overview comes from `LoginAttemptStore.lockedKeys`, which receives the
+   policy's limits; a store that keeps the SPI default lists nothing, but `lockoutOf` still works.
+   With the Eclipse-Store adapter the overview lists the lockouts that survived a restart straight
+   away, before any login attempt has run since.
+
+2. **Lift it.** `admin.unlock(tenant, userName, actorSubjectId)` resets the account counter and
+   every (account, address) counter of the user name - failures, lockout and lockout level, so the
+   next breach locks for `initialLockout` again - and keeps the attempts that are being checked at
+   that moment. The user name is canonicalised as a login does. `unlockAddress(tenant, address,
+   actor)` lifts an address lockout (only with an address limit). The result is a
+   `Result<UnlockOutcome, UnlockError>`; the store-backed policy refuses another tenant than its own
+   (`lockout/foreign-tenant`), and an unlock without an actor is refused (`lockout/missing-actor`).
+   With the store-backed policy the account is lifted through `LoginAttemptStore.resetAccount`; the
+   SPI default clears the account key - what the rightful user needs - and a store that can find
+   the tuple keys clears those as well. A shared store should override `resetAccount` and
+   `lockedKeys` as the in-memory store and the Eclipse-Store adapter do; the contract in
+   `jCustos-persistence-testkit` (`AtomicLoginAttemptStoreContract`) checks both.
+
+3. **Audit.** Every successful unlock publishes one `RoleRevoked` event - `subjectId` the canonical
+   user name (or the address bucket), `role` `jcustos:login-lockout` (or `jcustos:address-lockout`),
+   `revokedBy` the actor - and logs `bruteforce/lockout-lifted` at INFO with tenant, actor and the
+   number of counters reset. Dashboards that count `RoleRevoked` as a change of the role model
+   filter out these two reserved role names (decision `b780bf50`).
+
+4. **Offer it to administrators.** `jCustos-vaadin` ships `LockoutManagementView`: subclass it,
+   give it a route and protect the route with
+   `@RequiresPermission(LoginAttemptAdministration.PERMISSION)` (`admin:lockouts`), or pass a
+   `SecuredVisibility.Requirement` so that the Unlock handler re-checks the caller.
+   `jCustos-rest` ships `RestLockoutAdministrationHandler`: mount it at a path of your choosing
+   through `guardedBy(restAuthorizationFilter)`, which authorises every request against the
+   `@RequiresPermission(LoginAttemptAdministration.PERMISSION)` the class carries - a caller
+   without the permission gets `403` and the handler does not run.
+
+   ```java
+   RestHandler lockouts = new RestLockoutAdministrationHandler(admin, subjectResolver)
+       .guardedBy(new RestAuthorizationFilter(subjectResolver));
+   // GET  /admin/lockouts[?limit=100]           list (JSON array, soonest end first)
+   // GET  /admin/lockouts?user=admin[&tenant=]  the lockout of one account, or []
+   // POST /admin/lockouts?user=admin[&tenant=]  lift an account lockout
+   // POST /admin/lockouts?address=2001:db8:1:2::/64   lift an address lockout
+   ```
+
+   The unlock is attributed to the subject the resolver reports for the request. A `POST` changes
+   state: behind a cookie-based session install the `RestOriginGuard` as well.
+
+**What a restart does.** With the in-memory policy a restart forgets every counter - the lockouts
+of real attackers as well - and the attacker locks the account again with `failureThreshold`
+requests. With the Eclipse-Store adapter a lockout survives a restart, so a restart is no way out
+at all; an unlock is written through and survives it as well.
+
+**Limiting the damage.** The targeted lockout is a deliberate consequence of the account counter
+(decision F11, JS-SEC-166). Keep `maxLockout` short where administrator accounts matter - the
+in-memory policy escalates up to it -, give administrators a second account or a login path that
+the public cannot reach, and watch `BruteForceLimitReached` events for repeated lockouts of the
+same account.
 
 ## Building blocks that stay on each node
 

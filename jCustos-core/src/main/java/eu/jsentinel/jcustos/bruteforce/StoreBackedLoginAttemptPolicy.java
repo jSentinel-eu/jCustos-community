@@ -16,11 +16,13 @@
  */
 package eu.jsentinel.jcustos.bruteforce;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptStatus;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.LockedKey;
 import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
@@ -29,6 +31,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -144,12 +147,25 @@ import static java.util.Objects.requireNonNull;
  * UTF-16 text with {@link InMemoryLoginAttemptStore}'s default bound of
  * 100 000 keys.
  *
+ * <p><strong>Seeing and lifting lockouts (SB07, CWE-645).</strong> The policy
+ * implements {@link LoginAttemptAdministration}. {@link #unlock} clears the
+ * account key and the tuple keys of the canonical user name through
+ * {@link LoginAttemptStore#resetAccount}; {@link #unlockAddress} clears the
+ * address key through {@link LoginAttemptStore#reset}; {@link #lockouts}
+ * reports {@link LoginAttemptStore#lockedKeys} of this policy's tenant. Until
+ * 00.84.30 the only way out was {@code store.reset(LoginAttemptKey.forAccount(...))}
+ * in code of one's own - undocumented and unaudited -, and with the Eclipse-Store
+ * adapter a lockout survives a restart, so a restart was no way out at all.
+ *
  * <p>Bound to one {@link TenantId} at construction. Multi-tenant
  * deployments instantiate one policy per tenant or wrap with a
- * resolver.
+ * resolver. The administration answers for that tenant only: a lookup for
+ * another tenant finds nothing, an unlock for another tenant is refused with
+ * {@link UnlockError.ForeignTenant}.
  */
 @ExperimentalJCustosApi
-public final class StoreBackedLoginAttemptPolicy implements LoginAttemptPolicy {
+public final class StoreBackedLoginAttemptPolicy
+    implements LoginAttemptPolicy, LoginAttemptAdministration {
 
   /** Stands for a missing or blank user name or client address in a key. */
   private static final String NO_VALUE = "-";
@@ -528,6 +544,141 @@ public final class StoreBackedLoginAttemptPolicy implements LoginAttemptPolicy {
     for (LoginAttemptKey key : keys(context).reserving()) {
       store.abandonAttempt(key, now);
     }
+  }
+
+  // ── LoginAttemptAdministration (SB07, CWE-645) ────────────────
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public Optional<LockoutInfo> lockoutOf(TenantId tenant, String userName) {
+    if (!servesTenant(tenant) || userName == null || userName.isBlank()) {
+      return Optional.empty();
+    }
+    Instant now = clock.instant();
+    String canonical = canonicalUsername(userName);
+    LoginAttemptKey account = LoginAttemptKey.forAccount(this.tenant, canonical);
+    int failures = store.failureCount(account);
+    if (failures < limits.failureThreshold()) {
+      return Optional.empty();
+    }
+    return store.lastFailureAt(account)
+        .map(last -> plusLockout(last, limits))
+        .filter(now::isBefore)
+        .map(until -> new LockoutInfo(LockoutInfo.Scope.ACCOUNT, this.tenant, canonical, "",
+            failures, until, 0));
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Reports what {@link LoginAttemptStore#lockedKeys} reports for this policy's tenant; a
+   * store that keeps the SPI default reports nothing. The store is asked for {@code limit} keys
+   * of all tenants, so a store shared by several tenants may return fewer.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public List<LockoutInfo> lockouts(int limit) {
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    List<LockoutInfo> found = new ArrayList<>();
+    for (LockedKey locked : store.lockedKeys(clock.instant(), limit, limits, addressLimits)) {
+      LoginAttemptKey key = locked.key();
+      if (!key.tenant().equals(tenant)) {
+        continue;
+      }
+      found.add(lockoutInfo(locked));
+    }
+    return List.copyOf(found);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public Result<UnlockOutcome, UnlockError> unlock(TenantId tenant, String userName, String actor) {
+    Optional<UnlockError> invalid =
+        LockoutAdministrationSupport.invalidArguments(userName, actor, "user name");
+    if (invalid.isPresent()) {
+      return Result.failure(invalid.get());
+    }
+    if (!servesTenant(tenant)) {
+      return Result.failure(foreignTenant());
+    }
+    String canonical = canonicalUsername(userName);
+    int reset;
+    try {
+      reset = store.resetAccount(this.tenant, canonical, clock.instant());
+    } catch (RuntimeException storeFailure) {
+      return LockoutAdministrationSupport.storeFailed(storeFailure);
+    }
+    return LockoutAdministrationSupport.lifted(auditService, clock.instant(),
+        new UnlockOutcome(this.tenant, canonical, "", reset), AUDIT_ROLE_ACCOUNT_LOCKOUT, actor);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public Result<UnlockOutcome, UnlockError> unlockAddress(TenantId tenant, String address,
+                                                         String actor) {
+    Optional<UnlockError> invalid =
+        LockoutAdministrationSupport.invalidArguments(address, actor, "address");
+    if (invalid.isPresent()) {
+      return Result.failure(invalid.get());
+    }
+    if (!servesTenant(tenant)) {
+      return Result.failure(foreignTenant());
+    }
+    String bucket = LockoutAdministrationSupport.addressBucket(addressLimit, address);
+    int reset = 0;
+    if (addressLimit != null) {
+      LoginAttemptKey key = LoginAttemptKey.forAddress(this.tenant, bucket);
+      try {
+        reset = store.failureCount(key) > 0 ? 1 : 0;
+        store.reset(key);
+      } catch (RuntimeException storeFailure) {
+        return LockoutAdministrationSupport.storeFailed(storeFailure);
+      }
+    }
+    return LockoutAdministrationSupport.lifted(auditService, clock.instant(),
+        new UnlockOutcome(this.tenant, "", bucket, reset), AUDIT_ROLE_ADDRESS_LOCKOUT, actor);
+  }
+
+  private boolean servesTenant(TenantId requested) {
+    return LockoutAdministrationSupport.tenantOrDefault(requested).equals(tenant);
+  }
+
+  private static UnlockError foreignTenant() {
+    return new UnlockError.ForeignTenant("this policy counts the login attempts of another tenant");
+  }
+
+  /** Maps a key the store reports onto the operator's view of it. */
+  private LockoutInfo lockoutInfo(LockedKey locked) {
+    LoginAttemptKey key = locked.key();
+    if (key.addressScoped()) {
+      return new LockoutInfo(LockoutInfo.Scope.ADDRESS, key.tenant(), "", key.ip(),
+          locked.failures(), locked.lockedUntil(), 0);
+    }
+    if (key.accountScoped()) {
+      return new LockoutInfo(LockoutInfo.Scope.ACCOUNT, key.tenant(),
+          key.userId().substring(LoginAttemptKey.ACCOUNT_USER_ID_PREFIX.length()), "",
+          locked.failures(), locked.lockedUntil(), 0);
+    }
+    // the tuple key carries the canonical name escaped by accountUserId: undo the one prefix
+    String userId = key.userId();
+    String userName = userId.startsWith(LoginAttemptKey.RESERVED_PREFIX)
+        ? userId.substring(LoginAttemptKey.RESERVED_PREFIX.length())
+        : userId;
+    return new LockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.tenant(), userName,
+        key.ip(), locked.failures(), locked.lockedUntil(), 0);
   }
 
   private static LoginAttemptDecision decision(AttemptStatus status, Instant now) {

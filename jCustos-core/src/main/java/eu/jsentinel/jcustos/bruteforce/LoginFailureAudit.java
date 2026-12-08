@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
+import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 
 import java.time.Duration;
@@ -34,8 +35,10 @@ import java.util.function.Supplier;
  * Publishes the audit events of the shipped {@link LoginAttemptPolicy}
  * implementations: the one {@link LoginFailed} event of a rejected login - the single audit
  * point the SPI describes for {@link LoginAttemptPolicy#recordFailure(LoginAttemptContext)} -,
- * {@link BruteForceLimitReached} when a failure locks a key, and {@link RateLimitExceeded} when
- * the {@link CredentialCheckGate} defers attempts - at most one a second, with their count.
+ * {@link BruteForceLimitReached} when a failure locks a key, {@link RateLimitExceeded} when
+ * the {@link CredentialCheckGate} defers attempts - at most one a second, with their count -
+ * and, since 00.84.30, {@link RoleRevoked} when an operator lifts a lockout through
+ * {@link LoginAttemptAdministration} (SB07).
  *
  * <p>An audit sink that fails must never break the security decision that emitted the event,
  * so its exception is caught. Until 00.84.00 it was also swallowed without a trace - a sink that
@@ -115,6 +118,24 @@ final class LoginFailureAudit {
     Duration window = gateWait.isZero() || gateWait.isNegative() ? Duration.ofNanos(1) : gateWait;
     publishGuarded(auditService, () -> new RateLimitExceeded(
         at, CredentialCheckGate.AUDIT_SCOPE, "", maxConcurrent, window, deferrals));
+  }
+
+  /**
+   * Publishes the {@link RoleRevoked} event of an operator's unlock (SB07, CWE-645; decision
+   * {@code b780bf50}): the lockout is recorded as a revoked pseudo-role of the account or the
+   * address, {@code revokedBy} names the acting subject.
+   *
+   * @param auditService the policy's audit service, or {@code null} for the registered one
+   * @param at           event time
+   * @param subject      canonical user name, or the address bucket
+   * @param role         {@link LoginAttemptAdministration#AUDIT_ROLE_ACCOUNT_LOCKOUT} or
+   *                     {@link LoginAttemptAdministration#AUDIT_ROLE_ADDRESS_LOCKOUT}
+   * @param actor        subject id of whoever lifted the lockout
+   * @since 00.84.30
+   */
+  static void publishLockoutLifted(JCustosAuditService auditService, Instant at, String subject,
+                                   String role, String actor) {
+    publishGuarded(auditService, () -> new RoleRevoked(at, subject, role, actor));
   }
 
   /** @return audit-sink failures seen since the class was loaded - for tests */

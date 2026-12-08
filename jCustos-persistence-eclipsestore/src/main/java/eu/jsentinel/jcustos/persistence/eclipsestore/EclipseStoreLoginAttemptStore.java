@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
@@ -24,6 +25,7 @@ import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.time.Instant;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -72,6 +74,14 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>The storage is embedded in one process: it carries lockouts across a restart
  * of one node, but several nodes cannot share it (JS-SEC-166).</p>
+ *
+ * <p>SB07 (CWE-645): because a lockout survives a restart here, a restart is
+ * no way out of a lockout an attacker keeps on an account. {@link #resetAccount}
+ * and {@link #lockedKeys(Instant, int, AttemptLimits, AttemptLimits) lockedKeys}
+ * let an operator see and lift it through the policy's
+ * {@code LoginAttemptAdministration}; the unlock is written through and survives a
+ * restart as well, and the overview lists the surviving lockouts right after a
+ * restart, before any attempt has run.</p>
  */
 final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
 
@@ -177,6 +187,58 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     mutate(key, live -> {
       live.reset(key);
       return null;
+    });
+  }
+
+  // ── operator access (SB07, CWE-645) ────────────────────────────────
+
+  /**
+   * Clears the account key and the tuple keys of the account in the working state, then removes
+   * every persisted counter of that account - under the write lock, so the unlock survives a
+   * restart. Attempts in flight stay in the working state, which is not persisted anyway.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public int resetAccount(TenantId tenant, String canonicalUserName, Instant now) {
+    requireNonNull(now, "now must not be null");
+    LoginAttemptKey account = LoginAttemptKey.forAccount(tenant, canonicalUserName);
+    String tupleUserId = LoginAttemptKey.accountUserId(canonicalUserName);
+    return storage.write(() -> {
+      WorkingState runtime = runtime();
+      int cleared = runtime.live.resetAccount(tenant, canonicalUserName, now);
+      StoredTable<LoginAttemptKey, LoginAttemptLedger> persistent = storage.tables().loginAttempts;
+      removeDropped(runtime, persistent);
+      // the working state holds no counter for these keys any more; neither does the storage
+      persistent.removeIf((key, ledger) -> key.equals(account)
+          || (key.tenant().equals(account.tenant()) && key.userId().equals(tupleUserId)));
+      return cleared;
+    });
+  }
+
+  /**
+   * Answers from the working state, which derives each lockout from counter, last failure and
+   * the limits of the calling policy. After a restart the loaded counters carry no limits; the
+   * working state adopts the policy's limits first, so the overview lists the lockouts that
+   * survived the restart before any attempt has run.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                    AttemptLimits addressLimits) {
+    requireNonNull(now, "now must not be null");
+    requireNonNull(accountLimits, "accountLimits must not be null");
+    if (limit < 1) {
+      throw new IllegalArgumentException("limit must be >= 1: " + limit);
+    }
+    // the write lock: the first call after a restart builds the working state, and adopting the
+    // limits may let it drop counters that have run out, which the persistent copy follows
+    return storage.write(() -> {
+      WorkingState runtime = runtime();
+      List<LockedKey> locked = runtime.live.lockedKeys(now, limit, accountLimits, addressLimits);
+      removeDropped(runtime, storage.tables().loginAttempts);
+      return locked;
     });
   }
 

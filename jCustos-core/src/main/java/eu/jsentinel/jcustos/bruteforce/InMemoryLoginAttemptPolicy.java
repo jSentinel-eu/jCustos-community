@@ -17,10 +17,12 @@
 package eu.jsentinel.jcustos.bruteforce;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.BruteForceLimitReached;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
@@ -31,8 +33,12 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 /**
  * In-memory {@link LoginAttemptPolicy} suitable for single-node demos
@@ -155,8 +161,23 @@ import java.util.Optional;
  * {@code bruteforce/failure-not-recorded} at most once a minute, and the key
  * is not reported as locked by it. Attempts on that key are refused anyway
  * while the table stays full.</p>
+ *
+ * <h2>Seeing and lifting lockouts (SB07, CWE-645)</h2>
+ *
+ * <p>The policy implements {@link LoginAttemptAdministration}. Whoever knows a user name can
+ * lock that account through the user-name counter, and the progressive backoff lets them keep it
+ * locked with five requests every four hours; until 00.84.30 only a restart of the JVM - which
+ * forgets every counter - lifted it. {@link #unlock} resets the user-name counter and every
+ * (user, address) counter of the canonical user name - failures, lockout and lockout level -
+ * under the monitor, and keeps the attempts in flight. Finding the (user, address) counters
+ * walks the map once, at most {@code maxEntries} keys, while logins wait on the monitor; it is
+ * an operator's action, not a per-request one. {@link #lockouts} visits only the entries the
+ * table protects - live lockouts and attempts in flight. The policy keeps one set of counters
+ * for all tenants: the tenant argument does not narrow the keys, and every
+ * {@link LockoutInfo} reports {@link TenantId#DEFAULT}.</p>
  */
-public final class InMemoryLoginAttemptPolicy implements LoginAttemptPolicy, HasLogger {
+public final class InMemoryLoginAttemptPolicy
+    implements LoginAttemptPolicy, LoginAttemptAdministration, HasLogger {
 
   /**
    * How long an allowed attempt counts as in flight when no report follows. Long enough for a
@@ -565,6 +586,163 @@ public final class InMemoryLoginAttemptPolicy implements LoginAttemptPolicy, Has
     }
   }
 
+  // ── LoginAttemptAdministration (SB07, CWE-645) ────────────────
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
+   * lookup.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public Optional<LockoutInfo> lockoutOf(TenantId tenant, String userName) {
+    if (userName == null || userName.isBlank()) {
+      return Optional.empty();
+    }
+    Instant now = Instant.now(clock);
+    String usernameKey = canonicalUsername(userName);
+    synchronized (monitor) {
+      State user = byUsername.get(usernameKey, now);
+      return user == null || !user.isLocked(now)
+          ? Optional.empty()
+          : Optional.of(lockoutInfo(LockoutInfo.Scope.ACCOUNT, usernameKey, "", user));
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public List<LockoutInfo> lockouts(int limit) {
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    Instant now = Instant.now(clock);
+    List<LockoutInfo> found = new ArrayList<>();
+    synchronized (monitor) {
+      // every table contributes at most limit entries, the soonest-ending first
+      collectLockouts(byUsername, now, limit, found,
+          (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT, key, "", state));
+      collectLockouts(byCombinedKey, now, limit, found,
+          (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.username(),
+              key.clientAddress(), state));
+      if (byAddress != null) {
+        collectLockouts(byAddress, now, limit, found,
+            (key, state) -> lockoutInfo(LockoutInfo.Scope.ADDRESS, "", key, state));
+      }
+    }
+    found.sort(Comparator.comparing(LockoutInfo::lockedUntil));
+    return List.copyOf(found.size() > limit ? found.subList(0, limit) : found);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Resets the user-name counter and every (user, address) counter of the canonical name.
+   * The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
+   * keys and is reported back as given.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public Result<UnlockOutcome, UnlockError> unlock(TenantId tenant, String userName, String actor) {
+    Optional<UnlockError> invalid =
+        LockoutAdministrationSupport.invalidArguments(userName, actor, "user name");
+    if (invalid.isPresent()) {
+      return Result.failure(invalid.get());
+    }
+    Instant now = Instant.now(clock);
+    String usernameKey = canonicalUsername(userName);
+    int reset = 0;
+    synchronized (monitor) {
+      List<CombinedKey> combinedKeys = new ArrayList<>();
+      byCombinedKey.forEach((key, state) -> {
+        if (key.username().equals(usernameKey)) {
+          combinedKeys.add(key);
+        }
+      });
+      for (CombinedKey key : combinedKeys) {
+        reset += lift(byCombinedKey, key, now, config) ? 1 : 0;
+      }
+      reset += lift(byUsername, usernameKey, now, config) ? 1 : 0;
+    }
+    return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
+        new UnlockOutcome(LockoutAdministrationSupport.tenantOrDefault(tenant), usernameKey, "",
+            reset),
+        AUDIT_ROLE_ACCOUNT_LOCKOUT, actor);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
+   * key and is reported back as given.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public Result<UnlockOutcome, UnlockError> unlockAddress(TenantId tenant, String address,
+                                                         String actor) {
+    Optional<UnlockError> invalid =
+        LockoutAdministrationSupport.invalidArguments(address, actor, "address");
+    if (invalid.isPresent()) {
+      return Result.failure(invalid.get());
+    }
+    Instant now = Instant.now(clock);
+    String bucket = LockoutAdministrationSupport.addressBucket(addressLimit, address);
+    int reset = 0;
+    if (byAddress != null) {
+      synchronized (monitor) {
+        reset = lift(byAddress, bucket, now, addressConfig) ? 1 : 0;
+      }
+    }
+    return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
+        new UnlockOutcome(LockoutAdministrationSupport.tenantOrDefault(tenant), "", bucket, reset),
+        AUDIT_ROLE_ADDRESS_LOCKOUT, actor);
+  }
+
+  /**
+   * Caller holds the monitor. Forgets failures, lockout and lockout level of {@code key} like a
+   * successful login, keeps its attempts in flight (JS-SEC-122, JS-SEC-123), and writes the
+   * entry back - or drops it when nothing is left.
+   *
+   * @return whether the entry held failures or a lockout
+   */
+  private static <K> boolean lift(BoundedAttemptTable<K, State> table, K key, Instant now,
+                                  LoginAttemptConfiguration thresholds) {
+    State state = table.get(key, now);
+    if (state == null) {
+      return false;
+    }
+    boolean held = state.failures > 0 || state.lockedUntil != null || state.lockoutLevel > 0;
+    state.clear();
+    state.pruneReservations(now);
+    store(table, key, state, now, thresholds);
+    return held;
+  }
+
+  /** Caller holds the monitor. Adds the live lockouts of {@code table}, at most {@code limit}. */
+  private static <K> void collectLockouts(BoundedAttemptTable<K, State> table, Instant now,
+                                          int limit, List<LockoutInfo> found,
+                                          BiFunction<K, State, LockoutInfo> info) {
+    int[] taken = {0};
+    table.forEachProtected((key, state) -> {
+      if (state.isLocked(now)) {
+        found.add(info.apply(key, state));
+        taken[0]++;
+      }
+      return taken[0] < limit;
+    });
+  }
+
+  private static LockoutInfo lockoutInfo(LockoutInfo.Scope scope, String userName, String address,
+                                         State state) {
+    return new LockoutInfo(scope, TenantId.DEFAULT, userName, address,
+        state.totalFailuresObserved, state.lockedUntil, state.lockoutLevel);
+  }
+
   private <K> State recordOn(BoundedAttemptTable<K, State> table, K key, Instant now,
                              LoginAttemptConfiguration thresholds) {
     State state = prepare(table.get(key, now), now, thresholds);
@@ -805,7 +983,10 @@ public final class InMemoryLoginAttemptPolicy implements LoginAttemptPolicy, Has
       }
     }
 
-    /** A successful login: everything but the attempts still in flight is forgotten. */
+    /**
+     * A successful login, or an operator's unlock (SB07): everything but the attempts still in
+     * flight is forgotten.
+     */
     private void clear() {
       failures = 0;
       firstFailureAt = null;
