@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.button.Button;
@@ -242,6 +243,8 @@ public abstract class LoginView
     setId(TF_USERNAME_ID);
     setWidthFull();
     setAutocomplete(Autocomplete.USERNAME);
+    // SB06 (CWE-770): a client-side hint only - the throttle bounds its keys on the server
+    setMaxLength(SubjectKeyCanonicalizer.MAX_RAW_LENGTH);
   }};
 
   /** Password input field. */

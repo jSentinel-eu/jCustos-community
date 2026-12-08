@@ -18,6 +18,8 @@ package eu.jsentinel.jcustos.bruteforce;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.net.AddressBucket;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 /**
  * Composite key under which {@link LoginAttemptStore} tracks
@@ -53,6 +55,15 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * a tuple key passes through {@link #accountUserId(String)} and therefore either
  * does not start with the prefix or starts with it twice, so the three kinds of
  * key never share a counter.
+ *
+ * <p><strong>Size (SB06, CWE-770).</strong> A store bounds the number of keys it
+ * keeps; this record bounds their size. The constructor refuses a
+ * {@code userId} longer than {@link #MAX_USER_ID_LENGTH} and an {@code ip}
+ * longer than {@link #MAX_IP_LENGTH}. Both shipped policies bound the user
+ * name with {@link SubjectKeyCanonicalizer#boundedKey(String)} and the address
+ * at {@link AddressBucket#MAX_TEXT_LENGTH} before they build a key, so every
+ * key they build is accepted; the check is the last barrier for keys built
+ * through the public API.
  *
  * @param tenant tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
  * @param userId username dimension; non-blank
@@ -93,20 +104,51 @@ public record LoginAttemptKey(TenantId tenant, String userId, String ip) {
   public static final String ANY_ADDRESS = RESERVED_PREFIX + "any";
 
   /**
+   * Longest {@code userId} the constructor accepts (SB06, CWE-770): the
+   * longest canonical user name, {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH},
+   * behind {@link #ACCOUNT_USER_ID_PREFIX} - 265 code units. The escape of
+   * {@link #accountUserId(String)} adds one character only, so the key of a
+   * user name the policies have bounded is never refused.
+   *
+   * @since 00.84.30
+   */
+  public static final int MAX_USER_ID_LENGTH =
+      ACCOUNT_USER_ID_PREFIX.length() + SubjectKeyCanonicalizer.MAX_KEY_LENGTH;
+
+  /**
+   * Longest {@code ip} the constructor accepts (SB06, CWE-770):
+   * {@link AddressBucket#MAX_TEXT_LENGTH}, the bound the policies apply to the
+   * address text and to the address bucket.
+   *
+   * @since 00.84.30
+   */
+  public static final int MAX_IP_LENGTH = AddressBucket.MAX_TEXT_LENGTH;
+
+  /**
    * Validates the record components and normalises a {@code null}
    * tenant to {@link TenantId#DEFAULT}.
    *
    * @param tenant tenant scope; {@code null} becomes DEFAULT
-   * @param userId non-blank username
-   * @param ip     non-blank client address
+   * @param userId non-blank username, at most {@link #MAX_USER_ID_LENGTH} code units
+   * @param ip     non-blank client address, at most {@link #MAX_IP_LENGTH} code units
+   * @throws IllegalArgumentException when {@code userId} or {@code ip} is blank or too long
    */
   public LoginAttemptKey {
     tenant = tenant == null ? TenantId.DEFAULT : tenant;
     if (userId == null || userId.isBlank()) {
       throw new IllegalArgumentException("userId must not be blank");
     }
+    if (userId.length() > MAX_USER_ID_LENGTH) {
+      // SB06 (CWE-770): the length only - an over-long value does not belong in a message
+      throw new IllegalArgumentException("userId must not be longer than " + MAX_USER_ID_LENGTH
+          + " characters: " + userId.length());
+    }
     if (ip == null || ip.isBlank()) {
       throw new IllegalArgumentException("ip must not be blank");
+    }
+    if (ip.length() > MAX_IP_LENGTH) {
+      throw new IllegalArgumentException("ip must not be longer than " + MAX_IP_LENGTH
+          + " characters: " + ip.length());
     }
   }
 
@@ -135,8 +177,11 @@ public record LoginAttemptKey(TenantId tenant, String userId, String ip) {
    * equals a tuple key or an address key.
    *
    * @param tenant            tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
-   * @param canonicalUserName the user name after canonicalisation; non-blank
+   * @param canonicalUserName the user name after canonicalisation; non-blank, at most
+   *                          {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} code units
    * @return the account key
+   * @throws IllegalArgumentException when the name is blank or longer than
+   *                                  {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH}
    * @since 00.84.00
    */
   public static LoginAttemptKey forAccount(TenantId tenant, String canonicalUserName) {

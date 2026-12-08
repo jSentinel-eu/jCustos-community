@@ -111,9 +111,12 @@ public final class EnvelopeFieldLimits {
    *
    * <p>Apply it <em>after</em> any normalisation, never before: Unicode NFKC
    * can expand one character to eighteen (U+FDFA), so a name of 256 code
-   * units that {@link SubjectKeyCanonicalizer#defaults()} normalises can come
-   * out more than four thousand code units long. Only the final string that
-   * goes into the event is guaranteed to fit:
+   * units can come out more than four thousand code units long. Since
+   * 00.84.30 {@link SubjectKeyCanonicalizer#defaults()} bounds its result at
+   * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} (SB06); a canonicaliser of
+   * an application's own, or a pipeline with a shorter bound, still needs this
+   * step. Only the final string that goes into the event is guaranteed to
+   * fit:
    *
    * <pre>{@code
    * String key = SubjectKeyCanonicalizer.defaults().canonicalize(typedName);

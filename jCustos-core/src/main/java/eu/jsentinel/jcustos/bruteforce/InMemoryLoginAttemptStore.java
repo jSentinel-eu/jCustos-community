@@ -77,6 +77,14 @@ import static java.util.Objects.requireNonNull;
  * remembers the first limits of each kind separately: an address lockout
  * restored after a restart is not cut short by the shorter window of the
  * account limits that happen to arrive first.
+ *
+ * <p>SB06 (CWE-770): the bound counts keys, and {@link LoginAttemptKey} bounds
+ * their size - a {@code userId} of at most
+ * {@link LoginAttemptKey#MAX_USER_ID_LENGTH} (265) and an {@code ip} of at most
+ * {@link LoginAttemptKey#MAX_IP_LENGTH} (80) code units. The key text the store
+ * keeps is therefore at most {@code maxEntries} times 345 code units, roughly
+ * 66 MiB of UTF-16 text at the default bound of
+ * {@link CapacityBound#DEFAULT_MAX_ENTRIES} keys.
  */
 @ExperimentalJCustosApi
 public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLogger {

@@ -96,9 +96,13 @@ class SubjectKeyCanonicalizerTest {
     assertEquals(key, defaults.canonicalize(key), "idempotent");
     assertNotEquals(key, defaults.canonicalize(expanding + "x"), "different names, different keys");
 
+    String fitting = "\uFDFA".repeat(SubjectKeyCanonicalizer.MAX_KEY_LENGTH / 18);
+    assertEquals(18 * (SubjectKeyCanonicalizer.MAX_KEY_LENGTH / 18),
+        defaults.canonicalize(fitting).length(), "a name whose normalised form fits is normalised");
+    // SB06: up to the input cap the name is normalised, but the key is bounded as well
     String atTheCap = "\uFDFA".repeat(SubjectKeyCanonicalizer.MAX_RAW_LENGTH);
-    assertEquals(18 * SubjectKeyCanonicalizer.MAX_RAW_LENGTH,
-        defaults.canonicalize(atTheCap).length(), "up to the cap the name is normalised");
+    assertEquals(SubjectKeyCanonicalizer.OVERLONG_KEY_LENGTH,
+        defaults.canonicalize(atTheCap).length(), "a normalised form over the bound is hashed");
   }
 
   @Test

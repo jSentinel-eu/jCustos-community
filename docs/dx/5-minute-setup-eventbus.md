@@ -74,12 +74,14 @@ bound stays as it is, a longer one becomes `overlong-sha256:` followed by its
 SHA-256 (80 code units, the same for the same name), so the event is published
 and can still be correlated.
 
-Normalising alone is not enough. `SubjectKeyCanonicalizer.defaults()` hashes
-only an *input* longer than 256 code units; a shorter input is NFKC-normalised,
-and NFKC can expand one character to eighteen — `"\uFDFA".repeat(256)` comes out
-4 608 code units long. Without the final bound, an attacker who types such a
-login name would see exactly their own `LoginFailed` event rejected. Canonicalise
-first, then bound:
+Normalising alone is not enough. NFKC can expand one character to eighteen —
+`"\uFDFA".repeat(256)` comes out 4 608 code units long. Since 00.84.30
+`SubjectKeyCanonicalizer.defaults()` and `exact()` bound their result at
+`SubjectKeyCanonicalizer.MAX_KEY_LENGTH` (256 code units, SB06), which fits the
+default field bound; a canonicaliser of your own does not, and neither does a
+pipeline configured with a shorter bound. Without the final bound, an attacker
+who types such a login name would see exactly their own `LoginFailed` event
+rejected. Canonicalise first, then bound:
 
 ```java
 String key = SubjectKeyCanonicalizer.defaults().canonicalize(typedName);

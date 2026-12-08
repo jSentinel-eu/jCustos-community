@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.Normalizer;
 import java.util.HexFormat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -80,16 +81,20 @@ public class EnvelopeFieldLimitsTest {
   @DisplayName("SB54: canonicalising does not bound a name - NFKC expands, boundOrHash bounds")
   void canonicalisingThenBoundingFitsTheBound() {
     String typed = EXPANDING.repeat(LIMIT);
-    String canonical = SubjectKeyCanonicalizer.defaults().canonicalize(typed);
+    // an application's own canonicaliser without a bound of its own
+    SubjectKeyCanonicalizer nfkcOnly = raw -> Normalizer.normalize(raw, Normalizer.Form.NFKC);
+    String canonical = nfkcOnly.canonicalize(typed);
 
-    assertEquals(LIMIT * 18, canonical.length(),
-        "an input within MAX_RAW_LENGTH is normalised, not hashed - and grows eighteenfold");
+    assertEquals(LIMIT * 18, canonical.length(), "NFKC grows the name eighteenfold");
     assertFalse(EnvelopeFieldLimits.fits(canonical, LIMIT));
     String bounded = EnvelopeFieldLimits.boundOrHash(canonical);
     assertTrue(EnvelopeFieldLimits.fits(bounded, LIMIT));
     assertEquals(bounded,
         EnvelopeFieldLimits.boundOrHash(SubjectKeyCanonicalizer.defaults().canonicalize(bounded)),
         "the bounded key survives another canonicalisation and bounding unchanged");
+    // SB06: defaults() bounds its own result with the same digest construction
+    assertEquals(bounded, SubjectKeyCanonicalizer.defaults().canonicalize(typed),
+        "defaults() hashes the normalised form exactly as boundOrHash does");
   }
 
   @Test

@@ -66,6 +66,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.security.KeyPair;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.text.Normalizer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -345,9 +346,11 @@ public class PublishFieldBoundTest {
   @DisplayName("SB54: a name NFKC expands past the bound is rejected raw and published once bounded")
   void canonicalisedNameIsBoundedBeforePublish() {
     Wiring w = new Wiring();
-    // 256 x U+FDFA: within SubjectKeyCanonicalizer.MAX_RAW_LENGTH, so it is
-    // normalised rather than hashed - and comes out 4 608 code units long.
-    String canonical = SubjectKeyCanonicalizer.defaults().canonicalize("\uFDFA".repeat(LIMIT));
+    // 256 x U+FDFA through a canonicaliser of the application's own that
+    // normalises without a bound: 4 608 code units. (defaults() bounds its
+    // result since 00.84.30, SB06.)
+    SubjectKeyCanonicalizer nfkcOnly = raw -> Normalizer.normalize(raw, Normalizer.Form.NFKC);
+    String canonical = nfkcOnly.canonicalize("\uFDFA".repeat(LIMIT));
     assertEquals(LIMIT * 18, canonical.length());
 
     EventPublishException rejected = assertThrows(EventPublishException.class,

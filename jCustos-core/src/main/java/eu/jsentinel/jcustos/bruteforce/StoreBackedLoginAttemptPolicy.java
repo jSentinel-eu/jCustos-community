@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptStatus;
+import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Clock;
@@ -28,7 +29,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 import static java.util.Objects.requireNonNull;
 
@@ -130,6 +130,19 @@ import static java.util.Objects.requireNonNull;
  * <p><strong>Concurrent credential checks (JS-SEC-063, CWE-770).</strong>
  * {@link #credentialCheckGate()} returns the gate of the policy's
  * {@link LoginAttemptLimits}: unbounded by default.
+ *
+ * <p><strong>Key size (SB06, CWE-770, CWE-400).</strong> The canonicaliser's
+ * output passes through {@link SubjectKeyCanonicalizer#boundedKey(String)}, so
+ * a user name is at most {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} (256)
+ * code units whatever canonicaliser the policy was built with, and the address
+ * text is bounded at {@link AddressBucket#MAX_TEXT_LENGTH} (80). The policy
+ * hands the store one tuple key (at most 257 + 80 code units), one account key
+ * (at most 265 + 4) and, with the address counter, one address key (at most
+ * 8 + 80) per attempt; every key fits the limits of {@link LoginAttemptKey}.
+ * A store bounded at {@code maxEntries} keys thus keeps at most
+ * {@code maxEntries} times 345 code units of key text - roughly 66 MiB of
+ * UTF-16 text with {@link InMemoryLoginAttemptStore}'s default bound of
+ * 100 000 keys.
  *
  * <p>Bound to one {@link TenantId} at construction. Multi-tenant
  * deployments instantiate one policy per tenant or wrap with a
@@ -558,12 +571,14 @@ public final class StoreBackedLoginAttemptPolicy implements LoginAttemptPolicy {
     if (value == null || value.isBlank()) {
       return NO_VALUE;
     }
-    String canonical = canonicalizer.canonicalize(value);
+    // SB06 (CWE-770): bounded whatever the canonicaliser returns
+    String canonical = SubjectKeyCanonicalizer.boundedKey(canonicalizer.canonicalize(value));
     return canonical.isBlank() ? NO_VALUE : canonical;
   }
 
+  /** SB06 (CWE-770): the address text, bounded at {@link AddressBucket#MAX_TEXT_LENGTH}. */
   private static String address(String value) {
-    return value == null || value.isBlank() ? NO_VALUE : value.trim().toLowerCase(Locale.ROOT);
+    return value == null || value.isBlank() ? NO_VALUE : AddressBucket.boundedText(value);
   }
 
   /**

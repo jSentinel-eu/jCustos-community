@@ -72,6 +72,29 @@ public interface SubjectKeyCanonicalizer {
   String OVERLONG_KEY_PREFIX = "overlong-sha256:";
 
   /**
+   * Length, in UTF-16 code units, of a key that starts with {@link #OVERLONG_KEY_PREFIX}:
+   * {@value}, the prefix plus 64 hexadecimal digits of the SHA-256.
+   *
+   * @since 00.84.30
+   */
+  int OVERLONG_KEY_LENGTH = 80;
+
+  /**
+   * Longest key, in UTF-16 code units, that {@link #defaults()} and {@link #exact()} return and
+   * that the login throttles store: {@value}. A longer key is replaced by its digest key, see
+   * {@link #boundedKey(String)}.
+   *
+   * <p>SB06 (CWE-770, CWE-400): the throttle tables bound the <em>number</em> of keys (up to
+   * 100 000 per table), not their size. {@link #MAX_RAW_LENGTH} bounds only what is normalised;
+   * NFKC turns 256 code units of U+FDFA into 4 608, and {@link #exact()} or an application's own
+   * canonicaliser returns a name of any length. Bounding the key itself caps the memory of a
+   * table at entries times this length.
+   *
+   * @since 00.84.30
+   */
+  int MAX_KEY_LENGTH = 256;
+
+  /**
    * Returns the canonical key for {@code raw}.
    *
    * @param raw the name as supplied; never {@code null}
@@ -93,6 +116,11 @@ public interface SubjectKeyCanonicalizer {
    * credential store answers "unknown user" and a throttle counts the name on a key of its own;
    * nothing throws.</p>
    *
+   * <p>A name within {@link #MAX_RAW_LENGTH} whose normalised form is longer than
+   * {@link #MAX_KEY_LENGTH} - NFKC expands U+FDFA eighteenfold - gets the digest key of that
+   * normalised form (SB06, CWE-770): spellings that normalise alike still share one key, and the
+   * key stays a fixed point.</p>
+   *
    * @return the shared default canonicaliser
    */
   static SubjectKeyCanonicalizer defaults() {
@@ -103,14 +131,51 @@ public interface SubjectKeyCanonicalizer {
    * Leaves the name untouched. For user directories that treat every spelling as a distinct
    * account - use it for the throttle and the store alike, never for one of the two.
    *
-   * @return the identity canonicaliser
+   * <p>Since 00.84.30 a name longer than {@link #MAX_KEY_LENGTH} is the one exception (SB06,
+   * CWE-770): its key is the digest key of {@link #boundedKey(String)}, so a throttle never keeps
+   * a name of unbounded length. A credential store that uses the same instance for registering
+   * and looking up still finds such a name; a directory that stored the raw spelling of a name
+   * this long under an earlier version no longer matches it.</p>
+   *
+   * @return the identity canonicaliser, bounded at {@link #MAX_KEY_LENGTH}
    */
   static SubjectKeyCanonicalizer exact() {
-    return SubjectKeyCanonicalizer::unchanged;
+    return SubjectKeyCanonicalizer::boundedKey;
   }
 
-  private static String unchanged(String raw) {
-    return raw;
+  /**
+   * {@link #boundedKey(String, int)} with {@link #MAX_KEY_LENGTH}: {@code key} itself when it is
+   * at most {@link #MAX_KEY_LENGTH} code units long, otherwise its digest key. Both login
+   * policies apply it to the output of their canonicaliser, so an application's own
+   * canonicaliser cannot hand them a key of unbounded length either (SB06, CWE-770).
+   *
+   * @param key a key, typically the output of a canonicaliser; non-null
+   * @return {@code key} or its digest key; at most {@link #MAX_KEY_LENGTH} code units
+   * @since 00.84.30
+   */
+  static String boundedKey(String key) {
+    return boundedKey(key, MAX_KEY_LENGTH);
+  }
+
+  /**
+   * Returns {@code key} when it is at most {@code maxLength} UTF-16 code units long, otherwise
+   * its digest key: {@link #OVERLONG_KEY_PREFIX} followed by the lower-case hexadecimal SHA-256
+   * of its UTF-8 bytes ({@value #OVERLONG_KEY_LENGTH} code units). The digest key is the same for
+   * the same key, different for different keys, and a fixed point of this method (SB06,
+   * CWE-770).
+   *
+   * @param key       the key to bound; non-null
+   * @param maxLength the bound; at least {@link #OVERLONG_KEY_LENGTH}, so the digest key fits
+   * @return {@code key} or its digest key; at most {@code maxLength} code units
+   * @throws IllegalArgumentException when {@code maxLength} is below {@link #OVERLONG_KEY_LENGTH}
+   * @since 00.84.30
+   */
+  static String boundedKey(String key, int maxLength) {
+    if (maxLength < OVERLONG_KEY_LENGTH) {
+      throw new IllegalArgumentException("maxLength must be at least " + OVERLONG_KEY_LENGTH
+          + " to hold a digest key: " + maxLength);
+    }
+    return key.length() <= maxLength ? key : overlongKey(key);
   }
 
   private static String nfkcLowerTrim(String raw) {
@@ -127,10 +192,11 @@ public interface SubjectKeyCanonicalizer {
     while (to > from && isPadding(stable.charAt(to - 1))) {
       to--;
     }
-    return stable.substring(from, to);
+    // SB06 (CWE-770): NFKC expands up to eighteenfold, so the result needs a bound of its own
+    return boundedKey(stable.substring(from, to));
   }
 
-  /** JS-SEC-123 (CWE-400): a bounded key for a name too long to normalise. */
+  /** JS-SEC-123, SB06 (CWE-400, CWE-770): a bounded key for a name too long to keep. */
   private static String overlongKey(String raw) {
     try {
       byte[] digest = MessageDigest.getInstance("SHA-256")

@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.net;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -44,7 +45,9 @@ import java.util.Optional;
  *       dropped, as the client-address resolvers drop them;</li>
  *   <li>anything else - a host name, an IPv6 address with a named zone, text that is no IP
  *       literal - is trimmed and lower-cased and otherwise kept: one exact bucket, as before
- *       the prefix existed.</li>
+ *       the prefix existed. Text longer than {@link #MAX_TEXT_LENGTH} after trimming becomes
+ *       its digest key ({@link SubjectKeyCanonicalizer#boundedKey(String, int)}), so no bucket
+ *       is longer than {@link #MAX_TEXT_LENGTH} (SB06, CWE-770).</li>
  * </ul>
  *
  * <p>The result depends on the text and the length alone - no name resolution, no clock, no
@@ -60,6 +63,17 @@ public final class AddressBucket {
 
   /** Number of bits of an IPv6 address, the longest prefix: {@value}. */
   public static final int IPV6_BITS = 128;
+
+  /**
+   * Longest address text a login throttle keeps, in UTF-16 code units: {@value} (SB06,
+   * CWE-770). It is the length of a digest key
+   * ({@link SubjectKeyCanonicalizer#OVERLONG_KEY_LENGTH}), so bounding never lengthens a text,
+   * and well above the longest IP literal with port, brackets and zone. {@link #of(String, int)}
+   * and both login policies replace a longer text by its digest key.
+   *
+   * @since 00.84.30
+   */
+  public static final int MAX_TEXT_LENGTH = SubjectKeyCanonicalizer.OVERLONG_KEY_LENGTH;
 
   private static final int IPV6_GROUPS = 8;
 
@@ -84,7 +98,7 @@ public final class AddressBucket {
     }
     Optional<InetAddress> literal = IpLiterals.parse(clientAddress);
     if (literal.isEmpty()) {
-      return clientAddress.trim().toLowerCase(Locale.ROOT);
+      return boundedText(clientAddress);
     }
     InetAddress address = literal.get();
     if (address instanceof Inet4Address) {
@@ -97,6 +111,20 @@ public final class AddressBucket {
       bytes[i] = (byte) (bytes[i] & (0xFF << (8 - bitsKept)));
     }
     return canonicalIpv6(bytes) + "/" + ipv6PrefixLength;
+  }
+
+  /**
+   * The trimmed, lower-cased {@code text}, replaced by its digest key when it is longer than
+   * {@link #MAX_TEXT_LENGTH} (SB06, CWE-770). Both login policies key their per-address
+   * counters on it, and {@link #of(String, int)} returns it for text that is no IP literal.
+   *
+   * @param text an address text as an adapter or resolver reports it; non-null
+   * @return the bounded text; at most {@link #MAX_TEXT_LENGTH} code units
+   * @since 00.84.30
+   */
+  public static String boundedText(String text) {
+    return SubjectKeyCanonicalizer.boundedKey(text.trim().toLowerCase(Locale.ROOT),
+        MAX_TEXT_LENGTH);
   }
 
   /** RFC 5952, section 4: the canonical text of a 16-byte IPv6 address. */

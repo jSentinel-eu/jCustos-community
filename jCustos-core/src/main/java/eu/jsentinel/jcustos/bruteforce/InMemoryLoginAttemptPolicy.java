@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.BruteForceLimitReached;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
@@ -30,7 +31,6 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -109,6 +109,18 @@ import java.util.Optional;
  * longest ago goes; when every entry is protected, an attempt on a new key
  * is denied with {@link LoginAttemptDecision.LockedOut} until the first
  * lockout ends, and {@code bruteforce/capacity-exhausted} is logged.
+ *
+ * <p>SB06 (CWE-770, CWE-400): the size of every key is bounded as well. The
+ * user name is the canonicaliser's output passed through
+ * {@link SubjectKeyCanonicalizer#boundedKey(String)} - at most
+ * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} (256) code units, whatever
+ * canonicaliser the policy was built with - and the address text at most
+ * {@link AddressBucket#MAX_TEXT_LENGTH} (80). The key text of a table is
+ * therefore at most {@code maxEntries} times 336 code units for the
+ * (user, address) map, {@code maxEntries} times 256 for the user-name map and
+ * {@code maxEntries} times 80 for the address map - with the default bound of
+ * 100 000 keys roughly 64 MiB, 49 MiB and 15 MiB of UTF-16 text in the worst
+ * case (Latin-1 names take half).
  *
  * <h2>Audit</h2>
  *
@@ -300,6 +312,23 @@ public final class InMemoryLoginAttemptPolicy implements LoginAttemptPolicy, Has
   int trackedCombinedKeyCount() {
     synchronized (monitor) {
       return byCombinedKey.size();
+    }
+  }
+
+  /**
+   * Package-visible for tests: the longest key text any table holds, in UTF-16 code units - the
+   * user name, the address of a (user, address) key, or an address bucket (SB06 bound).
+   */
+  int longestTrackedKeyLength() {
+    synchronized (monitor) {
+      int[] longest = {0};
+      byCombinedKey.forEach((key, state) -> longest[0] = Math.max(longest[0],
+          Math.max(key.username().length(), key.clientAddress().length())));
+      byUsername.forEach((key, state) -> longest[0] = Math.max(longest[0], key.length()));
+      if (byAddress != null) {
+        byAddress.forEach((key, state) -> longest[0] = Math.max(longest[0], key.length()));
+      }
+      return longest[0];
     }
   }
 
@@ -684,12 +713,19 @@ public final class InMemoryLoginAttemptPolicy implements LoginAttemptPolicy, Has
         : addressLimit.bucketOf(address);
   }
 
+  /**
+   * SB06 (CWE-770): the canonical user name, bounded at
+   * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} whatever the canonicaliser returns.
+   */
   private String canonicalUsername(String value) {
-    return value == null ? "" : canonicalizer.canonicalize(value);
+    return value == null
+        ? ""
+        : SubjectKeyCanonicalizer.boundedKey(canonicalizer.canonicalize(value));
   }
 
+  /** SB06 (CWE-770): the address text, bounded at {@link AddressBucket#MAX_TEXT_LENGTH}. */
   private static String normaliseAddress(String value) {
-    return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    return value == null ? "" : AddressBucket.boundedText(value);
   }
 
   private static Duration nonNegative(Instant from, Instant to) {

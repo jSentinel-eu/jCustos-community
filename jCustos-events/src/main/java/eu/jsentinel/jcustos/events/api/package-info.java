@@ -57,11 +57,13 @@
  * a value within the bound stays as it is, a longer one becomes a
  * fixed-length SHA-256 key.
  *
- * <p>Normalising alone does not bound a name.
- * {@code SubjectKeyCanonicalizer.defaults()} hashes only an <em>input</em>
- * longer than 256 code units; a shorter input is NFKC-normalised, and NFKC
- * can expand one character to eighteen — 256 times U+FDFA comes out 4 608
- * code units long. An attacker who types such a name would see exactly their
+ * <p>Normalising alone does not bound a name: NFKC can expand one character
+ * to eighteen — 256 times U+FDFA comes out 4 608 code units long. Since
+ * 00.84.30 {@code SubjectKeyCanonicalizer.defaults()} and {@code exact()}
+ * bound their result at {@code SubjectKeyCanonicalizer.MAX_KEY_LENGTH} (256
+ * code units, SB06), which fits the default field bound; an application's own
+ * canonicaliser does not, and neither does a pipeline configured with a
+ * shorter bound. An attacker who types such a name would see exactly their
  * own {@code LoginFailed} event rejected. Canonicalise first, then bound:
  *
  * <pre>{@code
