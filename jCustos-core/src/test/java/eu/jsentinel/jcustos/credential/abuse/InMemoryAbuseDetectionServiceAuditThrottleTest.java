@@ -419,20 +419,29 @@ class InMemoryAbuseDetectionServiceAuditThrottleTest {
   @Test
   @DisplayName("a service built with maxEntries = 3 tracks the audit counts of at most 3 counters per dimension")
   void auditCountsHonourTheConfiguredBound() {
+    // Since 00.84.30 (SB03) the counter table itself holds at most maxEntries counters and a
+    // live block is never evicted, so more than three blocked counters cannot coexist. Delays of
+    // counters that do not block are evictable: five user names, each failing and then delayed
+    // twice within one second, pass five counters through the table and the audit throttle.
+    AbuseLimitsPolicy delayAfterOneFailure = AbuseLimitsPolicy.builder()
+        .with(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(
+            WINDOW, 1, 0, 0, Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .build();
     Audit audit = new Audit();
     InMemoryAbuseDetectionService service =
-        new InMemoryAbuseDetectionService(BLOCK_AFTER_ONE_FAILURE, audit, 3);
+        new InMemoryAbuseDetectionService(delayAfterOneFailure, audit, 3);
     List<String> usernames = List.of("u0", "u1", "u2", "u3", "u4");
-    for (String username : usernames) {
-      service.recordOutcome(login(username, T0), AttemptOutcome.FAILURE);
-    }
     Instant at = T0.plusMillis(1);
     for (String username : usernames) {
-      evaluateBlocked(service, username, at, 2);
+      service.recordOutcome(login(username, T0), AttemptOutcome.FAILURE);
+      for (int i = 0; i < 2; i++) {
+        assertInstanceOf(AbuseDecision.Delay.class, service.evaluate(login(username, at)));
+      }
     }
+    assertTrue(service.trackedCounterCount() <= 3, "the counters keep to their bound");
     RefusalAuditThrottle<String> throttle =
         service.decisionAudit(AbuseAttemptType.LOGIN, AbuseDimension.USERNAME,
-            InMemoryAbuseDetectionService.DecisionKind.BLOCK);
+            InMemoryAbuseDetectionService.DecisionKind.DELAY);
     assertEquals(3, throttle.trackedKeyCount(), "the bound of the counters caps the audit counts");
     assertEquals(4, audit.events.size(), "one event per tracked counter plus the aggregate");
     assertEquals(1, audit.of("").size());

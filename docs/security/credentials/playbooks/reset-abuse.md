@@ -55,6 +55,15 @@ from that version on.
   block threshold for blocks. An event whose `limit` equals the
   block threshold marks a blocked account or address; nothing else
   records that block.
+- A `RateLimitExceeded` with the scope
+  `abuse/counters-capacity-exceeded` (since V00.84.30, SB03) means the
+  counter table of `InMemoryAbuseDetectionService` was full of live
+  blocks: requests for accounts and addresses it did not track were
+  blocked from that moment on. It is published once per such phase,
+  with `limit` = `maxEntries`, `eventsInWindow` = the number of
+  tracked counters and an empty `subjectId`, and logged as a warning.
+  It points to a spray across many names or addresses; legitimate
+  users may have been refused during the phase.
 - Confirm the cardinality and time window. A burst of 5 requests
   for the same account within 60 minutes is the default
   threshold; deployments may have tightened it.
@@ -90,6 +99,21 @@ from that version on.
   limit also holds for concurrent requests: `admit` counts an
   accepted request the moment it is accepted, so a parallel burst
   is cut off at the limit as well (SB02).
+- The counters of `InMemoryAbuseDetectionService` are bounded hard
+  (`maxEntries`, default 100 000; since V00.84.30, SB03, CWE-770).
+  Only the dimensions the policy has a limit for are counted. A
+  counter expires once its latest request has left the window, and a
+  blocked counter is protected from eviction only until its count
+  falls below the block threshold - by the clock, whether the account
+  or address is asked about again or not. When the table is full of
+  live blocks, a request for an account or address the table does not
+  track is answered with `AbuseDecision.Block` until the first block
+  ends, at most one window later. Before V00.84.30 a counter that had
+  once reached its block threshold stayed protected until the process
+  ended; a flood of some 600 000 requests for made-up names could
+  fill the table with such stale blocks, after which every request
+  for any other account and from any address was accepted, without a
+  trace in the audit, until a restart.
 - An accepted request still retires the older open links of the
   account (only the newest link works). An attacker can therefore
   invalidate at most as many links per hour as the per-username

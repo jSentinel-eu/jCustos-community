@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.BruteForceLimitReached;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 

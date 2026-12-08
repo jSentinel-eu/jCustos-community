@@ -22,12 +22,15 @@
  */
 package eu.jsentinel.jcustos.credential.abuse;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.util.BoundedAttemptTable;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.DateTimeException;
@@ -39,14 +42,15 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * In-memory reference implementation of
@@ -74,10 +78,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * </ul>
  *
  * <p>Atomic admission (since 00.84.30, SB02, CWE-367, CWE-362):
- * {@link #admit} decides and takes the attempt into account in one step per
- * counter - one {@link ConcurrentHashMap#compute} of the counter key purges the
- * expired entries, decides on the count and, unless that counter blocks, adds
- * the attempt. A volume counter counts the attempt right there; a failure
+ * {@link #admit} decides and takes the attempt into account in one step - under
+ * the lock of the counter table it purges the expired entries of each counter,
+ * decides on the count and, unless that counter blocks, adds the attempt. A volume counter counts the attempt right there; a failure
  * counter holds it as an in-flight reservation until {@link #complete} turns it
  * into a failure or releases it on a success, or {@link #abandon} releases it
  * without a count. Decisions are made on the failures plus the reservations in
@@ -93,6 +96,30 @@ import java.util.concurrent.atomic.AtomicReference;
  * 50 reset requests for one account passed some 24 to 33 instead of 6.
  * {@link #evaluate} and {@link #recordOutcome} keep their behaviour for callers
  * of the old flow; they see the reservations of admitted attempts as well.</p>
+ *
+ * <p>Capacity (JS-SEC-030, since 00.84.30 SB03, CWE-770, CWE-307): the keys of
+ * the counters are user names and client addresses an attacker chooses, so the
+ * service tracks at most {@code maxEntries} counters - a hard bound - in a
+ * {@link BoundedAttemptTable}; every access is serialised by one lock and costs
+ * O(log n). Only the dimensions the policy has a limit for are counted. A
+ * counter expires once its latest event has left the window and its latest
+ * reservation has lapsed, and is dropped then through an expiry index, whether
+ * its key is evaluated again or not. A counter is protected from eviction while
+ * it blocks - until the event at position {@code size - blockAt} leaves the
+ * window and the count falls below {@code blockAt} - and while an attempt is in
+ * flight; protection ends by the clock. When room is needed the unprotected
+ * counter written longest ago is evicted. When every counter is protected, a
+ * key the table does not track is blocked ({@link AbuseDecision.Block} with the
+ * block length of its dimension) instead of going uncounted, until the first
+ * protection ends - at most one window later; the start of each such phase is
+ * published once as a {@link RateLimitExceeded} with the scope
+ * {@link #CAPACITY_EXCEEDED_CODE} and logged. Until 00.84.30 a counter counted as
+ * protected as long as it held {@code blockAt} timestamps, expired or not, and
+ * only a counter that was evaluated again was ever purged: once the map was full
+ * of such stale blocks, every new key evicted the fresh counters of the others,
+ * no new key got past a count of one, and the throttle allowed every request
+ * until the process restarted - while each new key cost a scan of the whole
+ * map.</p>
  *
  * <p>One key per account (JS-SEC-123, CWE-178): the key of the
  * {@link AbuseDimension#USERNAME} dimension is the username after the
@@ -188,7 +215,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * request thread publishes it ({@link AuditCorrelation#withoutCorrelation}). Until then such an
  * event carried the id of whichever request happened to publish it.</p>
  */
-public final class InMemoryAbuseDetectionService implements AbuseDetectionService {
+public final class InMemoryAbuseDetectionService implements AbuseDetectionService, HasLogger {
 
   /** Dimensions that count every attempt, not just failures, for every attempt type. */
   private static final Set<AbuseDimension> VOLUME_DIMENSIONS = EnumSet.of(
@@ -229,12 +256,36 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   @ExperimentalJCustosApi
   public static final Duration ATTEMPT_RESERVATION_TTL = Duration.ofSeconds(30);
 
+  /**
+   * The {@link RateLimitExceeded#scope()} of the event that marks the start of a phase in which the
+   * counter table is full of live blocks and attempts in flight, and keys it cannot take in are
+   * blocked (SB03): {@code abuse/counters-capacity-exceeded}. The event carries {@code maxEntries}
+   * as {@link RateLimitExceeded#limit()}, the number of tracked counters as
+   * {@link RateLimitExceeded#eventsInWindow()}, the window of the refused dimension and an empty
+   * subject; it is published once per phase.
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static final String CAPACITY_EXCEEDED_CODE =
+      CapacityBound.capacityExceededCode("abuse/counters");
+
   private final AbuseLimitsPolicy policy;
   private final JCustosAuditService auditService;
   private final int maxEntries;
   private final SubjectKeyCanonicalizer canonicalizer;
-  private final ConcurrentHashMap<String, Counter> counters =
-      new ConcurrentHashMap<>();
+  /** Serialises every access to {@link #counters} (SB03); held for O(log n) work only. */
+  private final ReentrantLock lock = new ReentrantLock();
+  /**
+   * The counters, at most {@code maxEntries} of them (JS-SEC-030, SB03); guarded by
+   * {@link #lock}.
+   */
+  private final BoundedAttemptTable<String, Counter> counters;
+  /**
+   * Whether the table is in a phase of refusing new keys because every counter in it is a live
+   * block or has an attempt in flight (SB03); guarded by {@link #lock}.
+   */
+  private boolean capacityExhausted;
   /**
    * 3b182100 (RF11 follow-up, CWE-779): audit throttle per attempt type, dimension and kind of
    * decision (RF09, CWE-778), keyed by the counter key of the dimension. Built once, never
@@ -280,6 +331,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       throw new IllegalArgumentException("maxEntries must be >= 1");
     }
     this.maxEntries = maxEntries;
+    this.counters = new BoundedAttemptTable<>(maxEntries, null);
     this.canonicalizer = Objects.requireNonNull(canonicalizer, "canonicalizer");
     this.decisionAudit = newDecisionAudit(maxEntries);
     this.auditThrottles = listAuditThrottles(decisionAudit);
@@ -287,91 +339,163 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
 
   /** Package-visible for tests: number of tracked counter keys (JS-SEC-030 bound). */
   int trackedCounterCount() {
-    return counters.size();
+    lock.lock();
+    try {
+      return counters.size();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Package-visible for tests: the count a decision on the counter of {@code dimension} for
+   * {@code context} is made on at {@link AbuseAttemptContext#at()} - events plus reservations in
+   * flight; {@code 0} when the counter is not tracked.
+   */
+  int countOf(AbuseAttemptContext context, AbuseDimension dimension) {
+    Optional<AbuseLimitsPolicy.Limit> limit = policy.limit(context.attemptType(), dimension);
+    Optional<String> key = keyFor(context, dimension);
+    if (limit.isEmpty() || key.isEmpty()) {
+      return 0;
+    }
+    lock.lock();
+    try {
+      Counter counter = counters.get(
+          composite(context.attemptType(), dimension, key.get()), context.at());
+      if (counter == null) {
+        return 0;
+      }
+      counter.purge(context.at().minus(limit.get().window()),
+          context.at().minus(ATTEMPT_RESERVATION_TTL));
+      return counter.size();
+    } finally {
+      lock.unlock();
+    }
   }
 
   /**
    * {@inheritDoc}
    *
    * <p>A read-only peek: the count it decides on includes the attempts {@link #admit} admitted
-   * and that are still in flight, but this attempt is not added to it.</p>
+   * and that are still in flight, but this attempt is not added to it. A key the full counter
+   * table could not take in is blocked (SB03), as {@link #admit} would block it.</p>
    */
   @Override
   public AbuseDecision evaluate(AbuseAttemptContext context) {
     Objects.requireNonNull(context, "context");
+    Instant at = context.at();
     AbuseDecision strongest = AbuseDecision.Allow.INSTANCE;
     int strongestRank = 0;
-    for (AbuseDimension dimension : AbuseDimension.values()) {
-      Optional<AbuseLimitsPolicy.Limit> maybeLimit =
-          policy.limit(context.attemptType(), dimension);
-      if (maybeLimit.isEmpty()) {
-        continue;
-      }
-      AbuseLimitsPolicy.Limit limit = maybeLimit.get();
-      Optional<String> key = keyFor(context, dimension);
-      if (key.isEmpty()) {
-        continue;
-      }
-      int count = currentCount(
-          composite(context.attemptType(), dimension, key.get()),
-          limit.window(),
-          context.at());
-      AbuseDecision dimensionDecision = mapToDecision(limit, count, dimension);
-      int rank = rank(dimensionDecision);
-      if (rank > strongestRank) {
-        strongest = dimensionDecision;
-        strongestRank = rank;
-      }
-    }
-    if (strongestRank > 0) {
-      publish(context, strongest);
-    }
-    sweepAuditIfDue(context.at());
-    return strongest;
-  }
-
-  @Override
-  public void recordOutcome(
-      AbuseAttemptContext context, AttemptOutcome outcome) {
-    Objects.requireNonNull(context, "context");
-    Objects.requireNonNull(outcome, "outcome");
-    for (AbuseDimension dimension : AbuseDimension.values()) {
-      Optional<String> key = keyFor(context, dimension);
-      if (key.isEmpty()) {
-        continue;
-      }
-      String composite = composite(context.attemptType(), dimension, key.get());
-      if (countsEveryAttempt(context.attemptType(), dimension)) {
-        // Volume counters tick on every attempt and are not reset by a success.
-        appendEvent(composite, context.at());
-      } else {
-        // Failure-only counters.
-        if (outcome == AttemptOutcome.FAILURE) {
-          appendEvent(composite, context.at());
+    boolean capacityDecided = false;
+    CapacityPhase capacityPhase = null;
+    lock.lock();
+    try {
+      for (AbuseDimension dimension : AbuseDimension.values()) {
+        Optional<AbuseLimitsPolicy.Limit> maybeLimit =
+            policy.limit(context.attemptType(), dimension);
+        if (maybeLimit.isEmpty()) {
+          continue;
+        }
+        AbuseLimitsPolicy.Limit limit = maybeLimit.get();
+        Optional<String> key = keyFor(context, dimension);
+        if (key.isEmpty()) {
+          continue;
+        }
+        String composite = composite(context.attemptType(), dimension, key.get());
+        Counter counter = counters.get(composite, at);
+        AbuseDecision dimensionDecision;
+        boolean noRoom = counter == null && !counters.hasRoomFor(composite, at);
+        if (noRoom) {
+          // SB03 (CWE-770, CWE-307): the table is full of live blocks and attempts in flight -
+          // a key it cannot track is blocked instead of going uncounted.
+          capacityPhase = latest(capacityPhase, capacityRefusal(limit, at));
+          dimensionDecision = new AbuseDecision.Block(limit.blockLen(), dimension);
         } else {
-          // R014: a success resets the window by clearing the failures IN PLACE,
-          // inside compute. It must NOT remove the mapping: the reservations of
-          // attempts in flight live in the same counter (SB02).
-          counters.computeIfPresent(composite, (k, counter) -> {
-            counter.events.clear();
-            return counter.isEmpty() ? null : counter;
-          });
+          dimensionDecision = mapToDecision(limit, currentCount(composite, counter, limit, at),
+              dimension);
+        }
+        int rank = rank(dimensionDecision);
+        if (rank > strongestRank) {
+          strongest = dimensionDecision;
+          strongestRank = rank;
+          capacityDecided = noRoom;
         }
       }
+    } finally {
+      lock.unlock();
     }
+    reportCapacity(capacityPhase);
+    if (strongestRank > 0 && !capacityDecided) {
+      publish(context, strongest);
+    }
+    sweepAuditIfDue(at);
+    return strongest;
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>Atomic per counter (SB02, CWE-367): for every dimension with a limit, in the order of
-   * {@link AbuseDimension#values()}, one {@link ConcurrentHashMap#compute} of the counter key
-   * purges the expired entries, decides on the failures or events plus the reservations in flight
-   * and - unless that dimension blocks - adds this attempt: as an event to a volume counter, as a
-   * reservation to a failure counter. The first dimension that blocks ends the evaluation, and what
-   * this call added to the dimensions before it is taken back, so a refused attempt counts
-   * nowhere. Decisions other than {@link AbuseDecision.Allow} are audited as {@link #evaluate}
-   * audits them.</p>
+   * <p>Since 00.84.30 (SB03) only the dimensions the policy has a limit for are counted - a
+   * counter no decision reads is not kept - and a counter the full table cannot take in is not
+   * stored: the table then is in a phase of refusing new keys, which {@link #evaluate} and
+   * {@link #admit} report as {@link AbuseDecision.Block}.</p>
+   */
+  @Override
+  public void recordOutcome(
+      AbuseAttemptContext context, AttemptOutcome outcome) {
+    Objects.requireNonNull(context, "context");
+    Objects.requireNonNull(outcome, "outcome");
+    Instant at = context.at();
+    CapacityPhase capacityPhase = null;
+    lock.lock();
+    try {
+      for (AbuseDimension dimension : AbuseDimension.values()) {
+        Optional<AbuseLimitsPolicy.Limit> maybeLimit =
+            policy.limit(context.attemptType(), dimension);
+        Optional<String> key = keyFor(context, dimension);
+        if (maybeLimit.isEmpty() || key.isEmpty()) {
+          continue; // SB03: a dimension without a limit is not counted
+        }
+        AbuseLimitsPolicy.Limit limit = maybeLimit.get();
+        String composite = composite(context.attemptType(), dimension, key.get());
+        Counter counter = counters.get(composite, at);
+        if (countsEveryAttempt(context.attemptType(), dimension)
+            || outcome == AttemptOutcome.FAILURE) {
+          // Volume counters tick on every attempt and are not reset by a success; failure
+          // counters tick on failures.
+          if (counter == null) {
+            counter = new Counter();
+          }
+          counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
+          counter.addEvent(at);
+          if (!store(composite, counter, limit, at)) {
+            capacityPhase = latest(capacityPhase, capacityRefusal(limit, at));
+          }
+        } else if (counter != null) {
+          // R014: a success resets the window by clearing the failures IN PLACE. It must NOT
+          // drop the counter: the reservations of attempts in flight live in it as well (SB02).
+          counter.clearEvents();
+          store(composite, counter, limit, at);
+        }
+      }
+    } finally {
+      lock.unlock();
+    }
+    reportCapacity(capacityPhase);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Atomic per attempt (SB02, CWE-367): under the lock of the counter table, for every
+   * dimension with a limit, in the order of {@link AbuseDimension#values()}, the expired entries
+   * of the counter are purged, the decision is made on the failures or events plus the
+   * reservations in flight and - unless that dimension blocks - this attempt is added: as an event
+   * to a volume counter, as a reservation to a failure counter. The first dimension that blocks
+   * ends the evaluation, and what this call added to the dimensions before it is taken back, so a
+   * refused attempt counts nowhere. A key the full counter table cannot take in blocks its
+   * dimension (SB03). Decisions other than {@link AbuseDecision.Allow} are audited as
+   * {@link #evaluate} audits them.</p>
    *
    * @since 00.84.30
    */
@@ -382,47 +506,73 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     Instant at = context.at();
     AbuseDecision strongest = AbuseDecision.Allow.INSTANCE;
     int strongestRank = 0;
+    boolean capacityDecided = false;
+    CapacityPhase capacityPhase = null;
     List<Admission> admitted = new ArrayList<>();
-    for (AbuseDimension dimension : AbuseDimension.values()) {
-      Optional<AbuseLimitsPolicy.Limit> maybeLimit =
-          policy.limit(context.attemptType(), dimension);
-      if (maybeLimit.isEmpty()) {
-        continue;
-      }
-      AbuseLimitsPolicy.Limit limit = maybeLimit.get();
-      Optional<String> key = keyFor(context, dimension);
-      if (key.isEmpty()) {
-        continue;
-      }
-      String composite = composite(context.attemptType(), dimension, key.get());
-      boolean volume = countsEveryAttempt(context.attemptType(), dimension);
-      enforceBound(composite);
-      AbuseDecision[] decided = new AbuseDecision[1];
-      counters.compute(composite, (k, existing) -> {
-        Counter counter = existing == null ? new Counter() : existing;
-        counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
-        decided[0] = mapToDecision(limit, counter.size(), dimension);
-        if (!(decided[0] instanceof AbuseDecision.Block)) {
-          (volume ? counter.events : counter.inFlight).addLast(at);
+    lock.lock();
+    try {
+      for (AbuseDimension dimension : AbuseDimension.values()) {
+        Optional<AbuseLimitsPolicy.Limit> maybeLimit =
+            policy.limit(context.attemptType(), dimension);
+        if (maybeLimit.isEmpty()) {
+          continue;
         }
-        return counter.isEmpty() ? null : counter;
-      });
-      AbuseDecision dimensionDecision = decided[0];
-      if (dimensionDecision instanceof AbuseDecision.Block) {
-        // A refused attempt takes no place anywhere: give back what this call took.
-        admitted.forEach(admission -> release(admission.composite(), admission.volume(), at));
-        strongest = dimensionDecision;
-        strongestRank = rank(dimensionDecision);
-        break;
+        AbuseLimitsPolicy.Limit limit = maybeLimit.get();
+        Optional<String> key = keyFor(context, dimension);
+        if (key.isEmpty()) {
+          continue;
+        }
+        String composite = composite(context.attemptType(), dimension, key.get());
+        boolean volume = countsEveryAttempt(context.attemptType(), dimension);
+        Counter counter = counters.get(composite, at);
+        AbuseDecision dimensionDecision;
+        boolean noRoom = counter == null && !counters.hasRoomFor(composite, at);
+        if (noRoom) {
+          dimensionDecision = new AbuseDecision.Block(limit.blockLen(), dimension);
+        } else {
+          if (counter == null) {
+            counter = new Counter();
+          }
+          counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
+          dimensionDecision = mapToDecision(limit, counter.size(), dimension);
+          if (!(dimensionDecision instanceof AbuseDecision.Block)) {
+            if (volume) {
+              counter.addEvent(at);
+            } else {
+              counter.inFlight.addLast(at);
+            }
+          }
+          if (!store(composite, counter, limit, at)) {
+            // hasRoomFor said yes under the same lock; fail closed all the same
+            noRoom = true;
+            dimensionDecision = new AbuseDecision.Block(limit.blockLen(), dimension);
+          }
+        }
+        if (noRoom) {
+          // SB03 (CWE-770, CWE-307): a key the full table cannot track is blocked.
+          capacityPhase = capacityRefusal(limit, at);
+        }
+        if (dimensionDecision instanceof AbuseDecision.Block) {
+          // A refused attempt takes no place anywhere: give back what this call took.
+          admitted.forEach(admission ->
+              release(admission.composite(), admission.volume(), admission.limit(), at));
+          strongest = dimensionDecision;
+          strongestRank = rank(dimensionDecision);
+          capacityDecided = noRoom;
+          break;
+        }
+        admitted.add(new Admission(composite, volume, limit));
+        int rank = rank(dimensionDecision);
+        if (rank > strongestRank) {
+          strongest = dimensionDecision;
+          strongestRank = rank;
+        }
       }
-      admitted.add(new Admission(composite, volume));
-      int rank = rank(dimensionDecision);
-      if (rank > strongestRank) {
-        strongest = dimensionDecision;
-        strongestRank = rank;
-      }
+    } finally {
+      lock.unlock();
     }
-    if (strongestRank > 0) {
+    reportCapacity(capacityPhase);
+    if (strongestRank > 0 && !capacityDecided) {
       publish(context, strongest);
     }
     sweepAuditIfDue(at);
@@ -436,7 +586,9 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * {@link AttemptOutcome#FAILURE} is counted - also when the reservation has lapsed meanwhile -
    * and a {@link AttemptOutcome#SUCCESS} clears the failures unless they have reached the block
    * threshold (SB02, the counterpart of SA23 for the login throttle: a block that started while
-   * the attempt was in flight stays). Volume counters counted the attempt in {@link #admit}.</p>
+   * the attempt was in flight stays). Volume counters counted the attempt in {@link #admit}. A
+   * failure whose counter has lapsed and that the full table cannot take in again is not counted;
+   * the table then is in a phase of refusing new keys (SB03).</p>
    *
    * @since 00.84.30
    */
@@ -446,33 +598,43 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     Objects.requireNonNull(context, "context");
     Objects.requireNonNull(outcome, "outcome");
     Instant at = context.at();
-    for (AbuseDimension dimension : AbuseDimension.values()) {
-      if (countsEveryAttempt(context.attemptType(), dimension)) {
-        continue; // counted when the attempt was admitted
-      }
-      Optional<AbuseLimitsPolicy.Limit> maybeLimit =
-          policy.limit(context.attemptType(), dimension);
-      Optional<String> key = keyFor(context, dimension);
-      if (maybeLimit.isEmpty() || key.isEmpty()) {
-        continue;
-      }
-      AbuseLimitsPolicy.Limit limit = maybeLimit.get();
-      String composite = composite(context.attemptType(), dimension, key.get());
-      if (outcome == AttemptOutcome.FAILURE) {
-        enforceBound(composite);
-      }
-      counters.compute(composite, (k, existing) -> {
-        Counter counter = existing == null ? new Counter() : existing;
+    CapacityPhase capacityPhase = null;
+    lock.lock();
+    try {
+      for (AbuseDimension dimension : AbuseDimension.values()) {
+        if (countsEveryAttempt(context.attemptType(), dimension)) {
+          continue; // counted when the attempt was admitted
+        }
+        Optional<AbuseLimitsPolicy.Limit> maybeLimit =
+            policy.limit(context.attemptType(), dimension);
+        Optional<String> key = keyFor(context, dimension);
+        if (maybeLimit.isEmpty() || key.isEmpty()) {
+          continue;
+        }
+        AbuseLimitsPolicy.Limit limit = maybeLimit.get();
+        String composite = composite(context.attemptType(), dimension, key.get());
+        Counter counter = counters.get(composite, at);
+        if (counter == null) {
+          if (outcome != AttemptOutcome.FAILURE) {
+            continue; // nothing to release, nothing to clear
+          }
+          counter = new Counter();
+        }
         counter.inFlight.removeFirstOccurrence(at);
         counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
         if (outcome == AttemptOutcome.FAILURE) {
-          counter.events.addLast(at);
+          counter.addEvent(at);
         } else if (limit.blockAt() <= 0 || counter.events.size() < limit.blockAt()) {
-          counter.events.clear();
+          counter.clearEvents();
         }
-        return counter.isEmpty() ? null : counter;
-      });
+        if (!store(composite, counter, limit, at)) {
+          capacityPhase = latest(capacityPhase, capacityRefusal(limit, at));
+        }
+      }
+    } finally {
+      lock.unlock();
     }
+    reportCapacity(capacityPhase);
   }
 
   /**
@@ -488,43 +650,124 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   @Override
   public void abandon(AbuseAttemptContext context) {
     Objects.requireNonNull(context, "context");
-    for (AbuseDimension dimension : AbuseDimension.values()) {
-      Optional<String> key = keyFor(context, dimension);
-      if (policy.limit(context.attemptType(), dimension).isEmpty() || key.isEmpty()) {
-        continue;
+    lock.lock();
+    try {
+      for (AbuseDimension dimension : AbuseDimension.values()) {
+        Optional<AbuseLimitsPolicy.Limit> limit = policy.limit(context.attemptType(), dimension);
+        Optional<String> key = keyFor(context, dimension);
+        if (limit.isEmpty() || key.isEmpty()) {
+          continue;
+        }
+        release(composite(context.attemptType(), dimension, key.get()),
+            countsEveryAttempt(context.attemptType(), dimension), limit.get(), context.at());
       }
-      release(composite(context.attemptType(), dimension, key.get()),
-          countsEveryAttempt(context.attemptType(), dimension), context.at());
+    } finally {
+      lock.unlock();
     }
   }
 
   /**
    * Takes one admission at {@code at} out of the counter {@code composite}: the latest event at
-   * that instant of a volume counter, a reservation at that instant of a failure counter.
+   * that instant of a volume counter, a reservation at that instant of a failure counter. Called
+   * under {@link #lock}.
    */
-  private void release(String composite, boolean volume, Instant at) {
-    counters.computeIfPresent(composite, (k, counter) -> {
-      if (volume) {
-        counter.events.removeLastOccurrence(at);
-      } else {
-        counter.inFlight.removeFirstOccurrence(at);
-      }
-      return counter.isEmpty() ? null : counter;
-    });
+  private void release(String composite, boolean volume, AbuseLimitsPolicy.Limit limit,
+                       Instant at) {
+    Counter counter = counters.get(composite, at);
+    if (counter == null) {
+      return;
+    }
+    if (volume) {
+      counter.events.removeLastOccurrence(at);
+    } else {
+      counter.inFlight.removeFirstOccurrence(at);
+    }
+    store(composite, counter, limit, at);
   }
 
-  /** A counter {@link #admit} added the attempt to, and how. */
-  private record Admission(String composite, boolean volume) {
+  /** A counter {@link #admit} added the attempt to, how, and the limit of its dimension. */
+  private record Admission(String composite, boolean volume, AbuseLimitsPolicy.Limit limit) {
+  }
+
+  /**
+   * Writes {@code counter} back under {@code composite} with the deadlines that follow from its
+   * content (SB03): it expires once its latest event has left the window and its latest
+   * reservation has lapsed, and it is protected from eviction while it blocks - until its count
+   * falls below the block threshold - and while an attempt is in flight. A counter that holds
+   * nothing any more is removed. Called under {@link #lock}.
+   *
+   * @return {@code false} when {@code composite} is new and the full table refused it
+   */
+  private boolean store(String composite, Counter counter, AbuseLimitsPolicy.Limit limit,
+                        Instant at) {
+    Instant expiresAt = counter.expiresAt(limit.window());
+    if (expiresAt == null || !expiresAt.isAfter(at)) {
+      counters.remove(composite);
+      return true;
+    }
+    boolean added = counters.peek(composite) == null;
+    if (!counters.put(composite, counter, expiresAt, counter.protectedUntil(limit), at)) {
+      return false;
+    }
+    if (added) {
+      capacityExhausted = false; // a new key found room: the phase of refusals is over
+    }
+    return true;
+  }
+
+  /**
+   * Notes that a key found no room in the counter table (SB03). Called under {@link #lock}.
+   *
+   * @return the report of a new phase of refusals - once per phase - or {@code null} when the
+   *     phase has been reported already
+   */
+  private CapacityPhase capacityRefusal(AbuseLimitsPolicy.Limit limit, Instant at) {
+    if (capacityExhausted) {
+      return null;
+    }
+    capacityExhausted = true;
+    return new CapacityPhase(
+        new RateLimitExceeded(at, CAPACITY_EXCEEDED_CODE, "", maxEntries, limit.window(),
+            counters.size()),
+        counters.earliestProtectionEnd().orElse(at));
+  }
+
+  private static CapacityPhase latest(CapacityPhase reported, CapacityPhase next) {
+    return next != null ? next : reported;
+  }
+
+  /**
+   * Publishes and logs the start of a phase of refusals for want of room (SB03), outside
+   * {@link #lock}; best-effort like every audit event of this service (CWE-778).
+   */
+  private void reportCapacity(CapacityPhase phase) {
+    if (phase == null) {
+      return;
+    }
+    try {
+      auditService.publish(phase.event());
+    } catch (RuntimeException ignored) {
+      // Audit failure must not block the decision (CWE-778).
+    }
+    logger().warn("{}: all {} tracked abuse counters are live blocks or attempts in flight; "
+            + "attempts on further keys are blocked until {} at the latest.",
+        CAPACITY_EXCEEDED_CODE, maxEntries, phase.firstRoomAt());
+  }
+
+  /** The audit event of a new phase of refusals, and when the table first has room again. */
+  private record CapacityPhase(RateLimitExceeded event, Instant firstRoomAt) {
   }
 
   /**
    * State of one counter key (SB02): the counted events of the sliding window, oldest first, and
-   * the reservations of admitted failure-counter attempts still in flight. Touched only inside a
-   * {@link ConcurrentHashMap#compute} of its key (R014), so the bin lock of the map guards it.
+   * the reservations of admitted failure-counter attempts still in flight. Touched only under
+   * {@link #lock} (R014, SB03).
    */
   private static final class Counter {
     private final Deque<Instant> events = new ArrayDeque<>();
     private final Deque<Instant> inFlight = new ArrayDeque<>();
+    /** The latest event ever added and not cleared; {@code null} while there is none. */
+    private Instant latestEventAt;
 
     /** @return the count decisions are made on: events plus reservations in flight */
     int size() {
@@ -535,6 +778,16 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       return events.isEmpty() && inFlight.isEmpty();
     }
 
+    void addEvent(Instant at) {
+      events.addLast(at);
+      latestEventAt = latestEventAt == null || at.isAfter(latestEventAt) ? at : latestEventAt;
+    }
+
+    void clearEvents() {
+      events.clear();
+      latestEventAt = null;
+    }
+
     /**
      * Drops the events at or before {@code eventCutoff} - R039: the window is the half-open
      * interval (now-window, now] - and the reservations at or before {@code reservationCutoff}.
@@ -543,7 +796,61 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       while (!events.isEmpty() && !events.peekFirst().isAfter(eventCutoff)) {
         events.pollFirst();
       }
+      if (events.isEmpty()) {
+        latestEventAt = null;
+      }
       inFlight.removeIf(reservedAt -> !reservedAt.isAfter(reservationCutoff));
+    }
+
+    /**
+     * @return the instant from which the counter carries no information any more - its latest
+     *     event has left the window and its latest reservation has lapsed; {@code null} when it
+     *     holds nothing
+     */
+    Instant expiresAt(Duration window) {
+      Instant end = events.isEmpty() || latestEventAt == null
+          ? null
+          : plusSaturating(latestEventAt, window);
+      return later(end, latestReservationEnd());
+    }
+
+    /**
+     * SB03 (CWE-770, CWE-307): the instant until which the counter must not be evicted - while an
+     * attempt is in flight, and while its events reach the block threshold of {@code limit}, that
+     * is until the event at position {@code size - blockAt} (oldest first) leaves the window and
+     * the count falls below {@code blockAt}. Until 00.84.30 a counter counted as protected as long
+     * as it held {@code blockAt} timestamps, expired or not, so a block that was never evaluated
+     * again stayed protected until the process ended.
+     *
+     * @return the instant, or {@code null} when the counter may be evicted at once
+     */
+    Instant protectedUntil(AbuseLimitsPolicy.Limit limit) {
+      Instant until = latestReservationEnd();
+      int blockAt = limit.blockAt();
+      if (blockAt > 0 && events.size() >= blockAt) {
+        Iterator<Instant> oldestFirst = events.iterator();
+        Instant pivot = oldestFirst.next();
+        for (int i = 0; i < events.size() - blockAt; i++) {
+          pivot = oldestFirst.next();
+        }
+        until = later(until, plusSaturating(pivot, limit.window()));
+      }
+      return until;
+    }
+
+    private Instant latestReservationEnd() {
+      Instant end = null;
+      for (Instant reservedAt : inFlight) {
+        end = later(end, plusSaturating(reservedAt, ATTEMPT_RESERVATION_TTL));
+      }
+      return end;
+    }
+
+    private static Instant later(Instant a, Instant b) {
+      if (a == null) {
+        return b;
+      }
+      return b == null || !b.isAfter(a) ? a : b;
     }
   }
 
@@ -569,109 +876,24 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     return attemptType.name() + "/" + dimension.name() + "/" + key;
   }
 
-  private int currentCount(String composite, Duration window, Instant now) {
-    Instant cutoff = now.minus(window);
-    int[] size = {0};
-    // R014: purge expired entries and read the size INSIDE compute, so the counter
-    // is only ever touched while the ConcurrentHashMap holds the per-key bin lock
-    // — the same discipline as appendEvent and the success-reset. No counter is ever
-    // accessed through a reference that a concurrent remove could have orphaned.
-    counters.computeIfPresent(composite, (k, counter) -> {
-      // R039: the sliding window is the half-open interval (now-window, now] —
-      // an event exactly `window` old has expired. Evict timestamps at or
-      // before the cutoff (was isBefore, which kept the boundary event and made
-      // the effective window one tick wider than "the last <window>").
-      counter.purge(cutoff, now.minus(ATTEMPT_RESERVATION_TTL));
-      // SB02: the reservations of admitted attempts in flight count as well.
-      size[0] = counter.size();
-      // JS-SEC-030 (CWE-770): drop a fully-expired (now-empty) counter so the map is
-      // self-reclaiming — the composite key embeds an attacker-controlled username /
-      // client address. Safe: appendEvent's add is atomic inside compute, so a
-      // concurrent record on this key just recreates the counter.
-      return counter.isEmpty() ? null : counter;
-    });
-    return size[0];
-  }
-
-  private void appendEvent(String composite, Instant at) {
-    enforceBound(composite);
-    // R014: create-or-append in a single atomic compute. The previous
-    // computeIfAbsent + synchronized(deque) left a window in which a concurrent
-    // success-reset could remove the freshly created deque before the add landed,
-    // losing the failure. Doing the add inside compute closes that window.
-    counters.compute(composite, (k, existing) -> {
-      Counter counter = (existing == null) ? new Counter() : existing;
-      counter.events.addLast(at);
-      return counter;
-    });
-  }
-
   /**
-   * JS-SEC-030 (CWE-770): hard cap on the counter map. The composite key embeds an
-   * attacker-controlled username / client address, and {@link #currentCount} only
-   * reclaims keys that are re-evaluated — a spray of distinct keys each recorded once
-   * and never re-evaluated would otherwise grow the map without limit. When a new key
-   * would exceed {@code maxEntries}, evict existing counters back under the bound via a
-   * safe {@code keySet().iterator().remove()}.
+   * Purges the expired entries of {@code counter} and writes it back - a counter left empty is
+   * dropped - and returns the count a decision is made on. Called under {@link #lock}.
    *
-   * <p>RF (exit-review, lockout-eviction bypass): eviction must never drop a counter
-   * that is <em>currently at or over its block threshold</em>. Otherwise an attacker
-   * spraying failures across ~{@code maxEntries} distinct throwaway usernames could push
-   * the map to capacity and evict a victim's (or their own IP-dimension's) in-force block
-   * before {@code blockAt} takes effect — turning the very map that JS-SEC-030 bounds into
-   * a brute-force-lockout bypass. Actively-blocking counters - since 00.84.30 (SB02) counting
-   * the reservations of admitted attempts in flight - are therefore skipped; if
-   * <em>every</em> remaining counter is an active block (pathological), a transient soft
-   * overshoot is accepted rather than resetting a live lockout — blocks are time-bounded
-   * and self-reclaim via {@link #currentCount}'s expiry purge.
+   * @param counter the counter of {@code composite}, or {@code null} when it is not tracked
    */
-  private void enforceBound(String incomingKey) {
-    if (counters.size() < maxEntries || counters.containsKey(incomingKey)) {
-      return;
+  private int currentCount(String composite, Counter counter, AbuseLimitsPolicy.Limit limit,
+                           Instant now) {
+    if (counter == null) {
+      return 0;
     }
-    var it = counters.keySet().iterator();
-    while (counters.size() >= maxEntries && it.hasNext()) {
-      String victim = it.next();
-      if (victim.equals(incomingKey) || isActivelyBlocking(victim)) {
-        continue; // never evict the incoming key or an in-force block
-      }
-      it.remove();
-    }
-    // Soft bound: if the loop protected every non-incoming counter (all active
-    // blocks), the map may briefly exceed maxEntries. That is the safe trade —
-    // preserving lockouts wins over the DoS-mitigation cap, and the overshoot is
-    // transient because blocks expire and are reclaimed on the next evaluation.
-  }
-
-  /**
-   * True when {@code composite} names a failure/volume counter that has reached its
-   * configured {@code blockAt} threshold and is therefore an in-force block. The
-   * composite key is {@code attemptType/dimension/key}; only the first two segments are
-   * parsed (the trailing key may itself contain {@code '/'}). An unparseable segment,
-   * an absent limit, or a non-positive {@code blockAt} means "not protected" — eviction
-   * proceeds. A stale over-count (expired timestamps not yet purged) only makes this more
-   * conservative, which is safe.
-   */
-  private boolean isActivelyBlocking(String composite) {
-    int firstSlash = composite.indexOf('/');
-    int secondSlash = firstSlash < 0 ? -1 : composite.indexOf('/', firstSlash + 1);
-    if (firstSlash < 0 || secondSlash < 0) {
-      return false;
-    }
-    AbuseAttemptType attemptType;
-    AbuseDimension dimension;
-    try {
-      attemptType = AbuseAttemptType.valueOf(composite.substring(0, firstSlash));
-      dimension = AbuseDimension.valueOf(composite.substring(firstSlash + 1, secondSlash));
-    } catch (IllegalArgumentException notParseable) {
-      return false;
-    }
-    Optional<AbuseLimitsPolicy.Limit> maybeLimit = policy.limit(attemptType, dimension);
-    if (maybeLimit.isEmpty() || maybeLimit.get().blockAt() <= 0) {
-      return false;
-    }
-    Counter counter = counters.get(composite);
-    return counter != null && counter.size() >= maybeLimit.get().blockAt();
+    // R039: the sliding window is the half-open interval (now-window, now] - an event exactly
+    // `window` old has expired.
+    counter.purge(now.minus(limit.window()), now.minus(ATTEMPT_RESERVATION_TTL));
+    // SB02: the reservations of admitted attempts in flight count as well.
+    int count = counter.size();
+    store(composite, counter, limit, now);
+    return count;
   }
 
   private static AbuseDecision mapToDecision(

@@ -14,9 +14,9 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.bruteforce;
+package eu.jsentinel.jcustos.util;
 
-import eu.jsentinel.jcustos.util.CapacityBound;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.time.Instant;
 import java.util.Comparator;
@@ -29,7 +29,13 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
- * The bounded map behind the in-memory login throttles.
+ * The bounded map behind the in-memory login throttles and the in-memory abuse detection.
+ *
+ * <p><strong>Internal - not part of the supported API.</strong> The class is public only so that
+ * {@code eu.jsentinel.jcustos.bruteforce} and {@code eu.jsentinel.jcustos.credential.abuse} share
+ * one implementation (SB03, decision 201ce585); it may change or move in any release without
+ * notice. Until 00.84.30 it was package-private in {@code eu.jsentinel.jcustos.bruteforce}, and the
+ * abuse detection kept a map of its own whose bound had the flaw this class was built to close.</p>
  *
  * <p>JS-SEC-122 (CWE-307, CWE-770): the keys are user names and client addresses an attacker
  * chooses freely, so the map needs a bound - and the bound must not become the way around the
@@ -54,8 +60,10 @@ import java.util.function.Consumer;
  * @param <K> key type
  * @param <S> state type; owned and mutated by the caller, who reports the entry's deadlines on
  *            every {@link #put}
+ * @since 00.84.30
  */
-final class BoundedAttemptTable<K, S> {
+@ExperimentalJCustosApi
+public final class BoundedAttemptTable<K, S> {
 
   private static final class Node<K, S> {
     private final K key;
@@ -89,12 +97,12 @@ final class BoundedAttemptTable<K, S> {
    * @param removalListener told about every key that leaves the table for any reason, or
    *                        {@code null}
    */
-  BoundedAttemptTable(int maxEntries, Consumer<K> removalListener) {
+  public BoundedAttemptTable(int maxEntries, Consumer<K> removalListener) {
     this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
     this.removalListener = removalListener;
   }
 
-  int size() {
+  public int size() {
     return nodes.size();
   }
 
@@ -104,14 +112,14 @@ final class BoundedAttemptTable<K, S> {
    *
    * @return the state, or {@code null} when the key is unknown or its entry had expired
    */
-  S get(K key, Instant now) {
+  public S get(K key, Instant now) {
     dropExpired(now);
     Node<K, S> node = nodes.get(key);
     return node == null ? null : node.state;
   }
 
   /** Returns the state stored under {@code key} without consulting a clock. */
-  S peek(K key) {
+  public S peek(K key) {
     Node<K, S> node = nodes.get(key);
     return node == null ? null : node.state;
   }
@@ -125,7 +133,7 @@ final class BoundedAttemptTable<K, S> {
    * @return {@code false} when {@code key} is new, the table is full and every entry is
    *         protected - nothing was stored
    */
-  boolean put(K key, S state, Instant expiresAt, Instant protectedUntil, Instant now) {
+  public boolean put(K key, S state, Instant expiresAt, Instant protectedUntil, Instant now) {
     dropExpired(now);
     Node<K, S> node = nodes.get(key);
     if (node == null) {
@@ -157,7 +165,7 @@ final class BoundedAttemptTable<K, S> {
    * @return {@code false} when {@code key} is new, the table is full and every entry is
    *         protected - a {@code put} would be refused
    */
-  boolean hasRoomFor(K key, Instant now) {
+  public boolean hasRoomFor(K key, Instant now) {
     dropExpired(now);
     if (nodes.containsKey(key) || nodes.size() < maxEntries || !evictable.isEmpty()) {
       return true;
@@ -166,7 +174,7 @@ final class BoundedAttemptTable<K, S> {
   }
 
   /** Removes {@code key}; unknown keys are ignored. */
-  void remove(K key) {
+  public void remove(K key) {
     Node<K, S> node = nodes.get(key);
     if (node != null) {
       drop(node);
@@ -177,12 +185,12 @@ final class BoundedAttemptTable<K, S> {
    * The instant at which the first protected entry stops being protected - the earliest moment
    * a refused key can find room.
    */
-  Optional<Instant> earliestProtectionEnd() {
+  public Optional<Instant> earliestProtectionEnd() {
     return byProtection.isEmpty() ? Optional.empty() : Optional.of(byProtection.first().protectedUntil);
   }
 
   /** Visits every entry; the visitor must not modify the table. */
-  void forEach(BiConsumer<K, S> visitor) {
+  public void forEach(BiConsumer<K, S> visitor) {
     nodes.forEach((key, node) -> visitor.accept(key, node.state));
   }
 

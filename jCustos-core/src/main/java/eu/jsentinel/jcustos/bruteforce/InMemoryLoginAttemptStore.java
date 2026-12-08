@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.bruteforce;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.time.DateTimeException;
