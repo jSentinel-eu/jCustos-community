@@ -13,6 +13,7 @@ package eu.jsentinel.jcustos.dx.rest.bootstrap;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
@@ -20,6 +21,7 @@ import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.rest.RestDecisionContext;
+import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
 import eu.jsentinel.jcustos.session.NoopSessionPolicy;
 import eu.jsentinel.jcustos.session.SessionContext;
@@ -72,7 +74,8 @@ class RestSessionPolicyWithoutEvaluateBootstrapTest {
         .audit(a -> a.logging())
         .authentication(FakeAuthenticationService.forType(String.class))
         .authorization(new FakeAuthorizationService<String>())
-        .subjectResolver((RestSubjectResolver) request -> Optional.empty())
+        // SB60: a lambda resolver would itself be reported as rest/session-lifetime-inert
+        .subjectResolver(new MetadataResolver())
         .logout(new SubjectClearingLogoutService<>(new InMemorySubjectStore(), String.class))
         .sessions(s -> s.policy(policy));
   }
@@ -134,6 +137,22 @@ class RestSessionPolicyWithoutEvaluateBootstrapTest {
   private static Optional<Severity> finding(List<JCustosBootstrapWarning> warnings) {
     return warnings.stream().filter(w -> CODE.equals(w.code()))
         .map(JCustosBootstrapWarning::severity).findFirst();
+  }
+
+  /**
+   * Resolves no subject, but overrides resolveSessionMetadata, so the bootstrap does not
+   * report rest/session-lifetime-inert and the policy is the only finding.
+   */
+  static final class MetadataResolver implements RestSubjectResolver {
+    @Override
+    public Optional<JCustosSubject> resolveSubject(RestRequest request) {
+      return Optional.empty();
+    }
+
+    @Override
+    public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) {
+      return Optional.empty();
+    }
   }
 
   /** Written after the class contract of SessionPolicy: the timeout lives in beforeNavigation. */

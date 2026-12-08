@@ -34,7 +34,25 @@ import java.time.Duration;
  *       store via SessionManagementView).</li>
  *   <li>REST — full consumption: policy / version / resolver, and
  *       since 00.84.00 the store of {@code .storeBacked(...)}, which the
- *       REST filters read to refuse revoked sessions (JS-SEC-131).</li>
+ *       REST filters read to refuse revoked sessions (JS-SEC-131).
+ *       <strong>Precondition (SB60):</strong> the REST filters take the
+ *       session data from the application's {@code RestSubjectResolver},
+ *       whose defaults supply none. The lifetime
+ *       ({@link #timeout(Duration)}, {@link #absoluteLifetime(Duration)},
+ *       {@link #policy(SessionPolicy)}, the secure default of
+ *       {@link #storeBacked(SessionStore)}) needs
+ *       {@code resolveSessionMetadata}; {@link #securityVersion(JCustosVersionStore)}
+ *       needs {@code resolveJCustosVersionContext} and a
+ *       {@code RestJCustosVersionFilter} in the request chain; revocation
+ *       needs {@code resolveSessionId}. A lambda resolver overrides none of
+ *       them. Since 00.84.30 the bootstrap reports a missing method as
+ *       {@code rest/session-lifetime-inert} or
+ *       {@code rest/security-version-inert} (WARNING in DEVELOPMENT and
+ *       COMMUNITY_DEFAULTS, ERROR in PRODUCTION and STRICT), next to
+ *       {@code rest/session-revocation-inert};
+ *       and a session whose record {@code resolveSessionId} finds is held to
+ *       the absolute lifetime of the policy even without
+ *       {@code resolveSessionMetadata}.</li>
  *   <li>Standalone — every selection produces
  *       {@code standalone/sessions-not-applicable} INFO; the call
  *       is accepted to keep the API symmetric.</li>

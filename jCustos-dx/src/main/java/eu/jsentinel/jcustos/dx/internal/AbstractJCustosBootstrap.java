@@ -945,7 +945,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *   <li>{@link AdapterKind#REST} and {@link AdapterKind#VAADIN} — full
    *       consumption; the store of {@code storeBacked} is listed here and
    *       wired by the adapter's bootstrap (REST: the revocation check of the
-   *       filters, JS-SEC-131; Vaadin: session management and revocation).</li>
+   *       filters, JS-SEC-131; Vaadin: session management and revocation).
+   *       On REST, lifetime and security-version drift additionally need a
+   *       subject resolver that supplies the session data; the REST bootstrap
+   *       reports one that does not (SB60, see
+   *       {@link #sessionLifetimeEvaluated(List)}).</li>
    * </ul>
    */
   protected final void applySessionConfiguration(AdapterKind adapter,
@@ -1009,7 +1013,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         && session.policy() == null
         && !session.timeoutConfigured()
         && !session.absoluteLifetimeConfigured();
-    if (storeWithoutLifetime) {
+    // SB60 (CWE-613): "the secure default applies" is only true where the adapter's request
+    // path can evaluate the policy; REST says otherwise for a resolver without session
+    // metadata and reports rest/session-lifetime-inert instead.
+    if (storeWithoutLifetime && sessionLifetimeEvaluated(services)) {
       // JS-SEC-065 (CWE-1188): since 00.84.00 the resolver default is an enforcing
       // TimeoutSessionPolicy (30 min idle / 12 h absolute), so an unconfigured lifetime is no
       // longer a silent no-op and no longer gates STRICT or PRODUCTION; the finding stays as
@@ -1083,6 +1090,24 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           SessionStore.class, session.sessionStore().getClass(),
           "bootstrap-explicit", false));
     }
+  }
+
+  /**
+   * Whether the adapter's request path can evaluate the session lifetime with what the
+   * application wired so far. {@link #applySessionConfiguration} announces the secure
+   * default (INFO {@code sessions/no-timeout-policy}) only when this answers {@code true}.
+   *
+   * <p>The default answers {@code true}: the Vaadin adapter reads the lifetime from its own
+   * session. SB60 (CWE-613): the REST bootstrap overrides it, because the REST filters get
+   * the lifetime only from a subject resolver that overrides
+   * {@code RestSubjectResolver.resolveSessionMetadata}; it reports such a resolver itself.
+   *
+   * @param services the services registered so far, the subject resolver among them
+   * @return whether the lifetime is evaluated on the adapter's request path
+   * @since 00.84.30
+   */
+  protected boolean sessionLifetimeEvaluated(List<RegisteredJCustosService> services) {
+    return true;
   }
 
   private static boolean isValidDuration(Duration d) {

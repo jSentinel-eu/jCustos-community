@@ -6,7 +6,9 @@ gone: `.audit(...)`, `.policies(...)`, `.roles(...)` and
 `SessionPolicy` / `JCustosVersionStore` / `SubjectIdResolver`, and
 since 00.84.00 `.storeBacked(...)` as well: the store is handed to the
 REST filters, which refuse a session whose record was revoked
-(JS-SEC-131, see "Session store and revocation" below).
+(JS-SEC-131, see "Session store and revocation" below). The filters take
+the session data from your `RestSubjectResolver`, whose defaults supply
+none — see "What the resolver has to supply" below (SB60).
 
 ```xml
 <dependency>
@@ -49,7 +51,14 @@ public final class TokenAuth implements AuthenticationService<Token, User> { /* 
 public final class Authz implements AuthorizationService<User> { /* ... */ }
 
 @JCustosAutoService(RestSubjectResolver.class)
-public final class HeaderResolver implements RestSubjectResolver { /* ... */ }
+public final class HeaderResolver implements RestSubjectResolver {
+  @Override public Optional<JCustosSubject> resolveSubject(RestRequest request) { /* ... */ }
+
+  // Needed as soon as .sessions(...) is configured - a lambda cannot override them:
+  @Override public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) { /* createdAt, lastActivityAt */ }
+  @Override public Optional<RestJCustosVersionContext> resolveJCustosVersionContext(RestRequest request) { /* version at login */ }
+  @Override public Optional<SessionId> resolveSessionId(RestRequest request) { /* key of the session record */ }
+}
 ```
 
 ```java
@@ -107,7 +116,7 @@ JDK `HttpServer`.
 | `.policies(...)` | Full — registers policies and resource resolvers into `PolicyRegistry` |
 | `.roles(...)` | `.hierarchy(...)` only (V00.73 deliberately keeps `RolePermissionMapping` out) |
 | `.credentials(...)` | `.passwordHasher(...)` wires the legacy `PasswordHasher` slot; `.hashing(...)`, `.modern()` and `.pbkdf2Defaults()` wire the V00.71 pipeline into `JCustosServiceResolver.credentialHashingService()` (00.84.00, JS-SEC-073). `.pepper(...)` is composed into the pipeline of `.modern()` or `.pbkdf2Defaults()` (00.84.00; next to `.hashing(...)` it is reported as `dx/credential-pepper-recorded-not-wired`). `.credentialStore(...)`, `.passwordChange(...)` and `.passwordReset(...)` are recorded only and reported as `dx/credential-<entry>-recorded-not-wired` (WARNING; STRICT → ERROR) — hand them to your own wiring. `.modern()` requires `jCustos-crypto-bc` |
-| `.sessions(...)` | `SessionPolicy` / `JCustosVersionStore` / `SubjectIdResolver`; `.storeBacked(...)` publishes the store to `RestSessionRevocation` (00.84.00, JS-SEC-131) |
+| `.sessions(...)` | `SessionPolicy` / `JCustosVersionStore` / `SubjectIdResolver`; `.storeBacked(...)` publishes the store to `RestSessionRevocation` (00.84.00, JS-SEC-131). Effective only with a resolver that overrides `resolveSessionMetadata` / `resolveJCustosVersionContext` / `resolveSessionId` — the bootstrap reports a missing one (00.84.30, SB60) |
 
 ## Session store and revocation (00.84.00)
 
@@ -121,6 +130,33 @@ decision mapper and a `SessionInvalidated` audit event with the reason
 `SessionId.of(SessionRef.of(token))` — never under the token itself.
 Several nodes revoke by status, or switch on
 `RestSessionRevocation.requireRecord(true)`.
+
+## What the resolver has to supply (00.84.30, SB60)
+
+REST has no server-side session: the filters learn everything about the
+session from the `RestSubjectResolver`, and its three session methods
+answer "no data" by default. `RestSubjectResolver` is a functional
+interface, so a lambda answers `resolveSubject` and nothing else.
+
+| Configured | Resolver method | Without it | Bootstrap code |
+|---|---|---|---|
+| `.timeout(...)`, `.absoluteLifetime(...)`, `.policy(...)`, or `.storeBacked(...)` with the secure default | `resolveSessionMetadata` | no idle timeout; the absolute lifetime only from the `createdAt` of a record that `resolveSessionId` finds, otherwise none | `rest/session-lifetime-inert` |
+| `.securityVersion(...)` | `resolveJCustosVersionContext`, plus a `RestJCustosVersionFilter` you put into the chain | no drift check — a role change does not reach existing sessions | `rest/security-version-inert` |
+| `.storeBacked(...)` | `resolveSessionId` | no revocation | `rest/session-revocation-inert` |
+
+`rest/session-lifetime-inert` and `rest/security-version-inert` are a
+WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS and an ERROR in PRODUCTION
+and STRICT, so STRICT does not start; the message names the resolver
+class and the missing method. Without `resolveSessionMetadata` the
+bootstrap no longer announces "the secure default applies".
+
+Since 00.84.30 the authentication and authorisation filters fall back to
+the session record when the resolver reports no metadata: they evaluate
+the registered `SessionPolicy` against the record's `createdAt`, with the
+request instant as the last activity. That enforces the absolute lifetime
+(12 h by default) and ends REST sessions that were served without limit
+before; the idle timeout still needs `resolveSessionMetadata`, because no
+adapter advances the record's `lastActivityAt`.
 
 ## STRICT mode
 

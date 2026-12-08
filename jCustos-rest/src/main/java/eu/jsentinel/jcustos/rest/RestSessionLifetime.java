@@ -23,6 +23,9 @@ import eu.jsentinel.jcustos.session.SessionPolicies;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -36,6 +39,9 @@ import java.util.Set;
  * repair that, but they say so - once per filter and policy class - so a registration made
  * outside the bootstrap ({@link JCustosServiceResolver#setSessionPolicy(SessionPolicy)},
  * {@code META-INF/services}) is visible in the log as well.
+ *
+ * <p>SB60 (CWE-613): {@link #metadata} picks the session view to evaluate, falling back to
+ * the session record when the resolver reports none.
  */
 final class RestSessionLifetime {
 
@@ -43,9 +49,31 @@ final class RestSessionLifetime {
   }
 
   /**
+   * The session view the lifetime check evaluates: what the resolver reports through
+   * {@link RestSubjectResolver#resolveSessionMetadata(RestRequest)}, otherwise - SB60
+   * (CWE-613), since 00.84.30 - the view of the record the revocation check found
+   * ({@link RestSessionRevocation.Check#recordedLifetime(Instant)}).
+   *
+   * @param resolver   the filter's subject resolver
+   * @param request    the current request
+   * @param revocation the outcome of the revocation check for the same request
+   * @return the view to evaluate, or empty when neither the resolver nor the store knows the
+   *         session
+   */
+  static Optional<SessionMetadata> metadata(RestSubjectResolver resolver,
+                                            RestRequest request,
+                                            RestSessionRevocation.Check revocation) {
+    Optional<SessionMetadata> reported = resolver.resolveSessionMetadata(request);
+    if (reported != null && reported.isPresent()) {
+      return reported;
+    }
+    return revocation.recordedLifetime(Instant.now(Clock.systemUTC()));
+  }
+
+  /**
    * Evaluates {@code metadata} against the registered policy.
    *
-   * @param metadata the session view the subject resolver reported
+   * @param metadata the session view to evaluate, as {@link #metadata} picked it
    * @param warned   the policy classes the calling filter has already warned about
    * @param site     the calling filter, named in the warning
    * @return the policy's decision; never {@code null}

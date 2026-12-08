@@ -113,7 +113,13 @@ Audit + sessions are in-memory (ring buffer + map). Layer 2
   session metadata (idle / absolute lifetime), the version snapshot
   (drift, layer 3) and `resolveSessionId`; the login saves a
   `SessionRecord` under the `SessionRef`, and a record set to
-  `REVOKED` ends the session on its next request (JS-SEC-131).
+  `REVOKED` ends the session on its next request (JS-SEC-131). Keep all
+  three overrides: a resolver written as a lambda, or one that drops
+  `resolveSessionMetadata` / `resolveJCustosVersionContext`, leaves
+  lifetime or drift unchecked, and since 00.84.30 the bootstrap reports
+  that as `rest/session-lifetime-inert` / `rest/security-version-inert`
+  (WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
+  and STRICT, SB60).
 - **Login protocol.** `AuthHandler.login` runs a per-address rate
   limit, then `beforeAttempt` and exactly one of `confirmSuccess`,
   `recordFailure`, `abandonAttempt` on the registered

@@ -54,6 +54,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link RestSessionRevocation}, a request whose session record was revoked is
  * refused in the same way, with a {@code SessionInvalidated} event.
  * <p>
+ * SB60 (CWE-613): the lifetime is checked against
+ * {@link RestSubjectResolver#resolveSessionMetadata(RestRequest)}. A resolver that reports
+ * none used to switch the check off; since 00.84.30 the record the revocation check found
+ * stands in for it, so the absolute lifetime of the registered policy still applies (see
+ * {@link RestSessionRevocation}).
+ * <p>
  * An audit sink that fails does not change the decision; since 00.84.00 the
  * failure is logged as {@code rest/audit-failed}, at most once per
  * {@link RestSessionRevocation#FAILURE_LOG_INTERVAL}.
@@ -107,11 +113,15 @@ public final class RestAuthenticationFilter {
     // JS-SEC-131 (CWE-613): a session whose record was revoked is refused before anything
     // else is looked at. A no-op unless a SessionStore is registered and the resolver
     // reports a session id; RestSessionRevocation wrote the 401 and the audit event.
-    if (RestSessionRevocation.refuseIfRevoked(
-        subjectResolver, request, response, subject.get(), null, null)) {
+    RestSessionRevocation.Check revocation = RestSessionRevocation.check(
+        subjectResolver, request, response, subject.get(), null, null);
+    if (revocation.refused()) {
       return;
     }
-    Optional<SessionMetadata> metadata = subjectResolver.resolveSessionMetadata(request);
+    // SB60 (CWE-613): a resolver without metadata no longer skips the lifetime check when the
+    // revocation check found the session's record - its createdAt bounds the absolute lifetime.
+    Optional<SessionMetadata> metadata = RestSessionLifetime.metadata(
+        subjectResolver, request, revocation);
     if (metadata.isPresent()) {
       SessionPolicyDecision decision = RestSessionLifetime.evaluate(
           metadata.get(), INHERITED_EVALUATE_WARNED, "RestAuthenticationFilter");

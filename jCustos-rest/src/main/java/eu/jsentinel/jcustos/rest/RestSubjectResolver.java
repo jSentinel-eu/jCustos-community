@@ -24,6 +24,15 @@ import java.util.Optional;
 
 /**
  * Resolves the current security subject from a REST request.
+ * <p>
+ * The interface is functional so a lambda can answer {@link #resolveSubject(RestRequest)}.
+ * The session checks of the REST filters need the other three methods, which a lambda
+ * cannot override: {@link #resolveSessionMetadata(RestRequest)} for the session lifetime,
+ * {@link #resolveJCustosVersionContext(RestRequest)} for the security-version drift and
+ * {@link #resolveSessionId(RestRequest)} for revocation. {@code RestSecurity.bootstrap()}
+ * reports each one that is missing while the matching session configuration is in effect
+ * ({@code rest/session-lifetime-inert}, {@code rest/security-version-inert},
+ * {@code rest/session-revocation-inert}).
  */
 @FunctionalInterface
 public interface RestSubjectResolver {
@@ -45,6 +54,16 @@ public interface RestSubjectResolver {
    * {@code SessionPolicy.evaluate(SessionMetadata)} should override
    * this and return a populated record built from their token
    * store's metadata (creation timestamp, last-activity timestamp).
+   * <p>
+   * SB60 (CWE-613): keeping the default is not neutral when the application configures a
+   * session lifetime. Without metadata the filters cannot check the idle timeout at all;
+   * since 00.84.30 they fall back to the record found through
+   * {@link #resolveSessionId(RestRequest)} for the absolute lifetime (see
+   * {@link RestSessionRevocation}), and nothing is checked without one either.
+   * {@code RestSecurity.bootstrap()} reports a resolver that keeps this default while a
+   * {@code SessionPolicy} is in effect as {@code rest/session-lifetime-inert}: WARNING in
+   * DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION and STRICT. A lambda cannot
+   * override this method; write a class.
    *
    * @param request request
    * @return metadata for the current request, or empty when the
@@ -64,6 +83,12 @@ public interface RestSubjectResolver {
    * the {@link eu.jsentinel.jcustos.session.JCustosVersion}
    * captured at login time and you want drifted sessions refused
    * with {@code 401 + WWW-Authenticate: SessionStale}.
+   * <p>
+   * SB60 (CWE-613): {@code RestSecurity.bootstrap()} reports a resolver that keeps this
+   * default while {@code .sessions(s -> s.securityVersion(...))} is configured as
+   * {@code rest/security-version-inert}: WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS,
+   * ERROR in PRODUCTION and STRICT. The drift check also needs {@link RestJCustosVersionFilter} in the request
+   * chain; the bootstrap does not install it.
    *
    * @param request request
    * @return security-version context, or empty when the resolver

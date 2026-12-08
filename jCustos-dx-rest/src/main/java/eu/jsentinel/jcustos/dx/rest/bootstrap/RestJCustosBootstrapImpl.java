@@ -13,6 +13,7 @@ package eu.jsentinel.jcustos.dx.rest.bootstrap;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
+import eu.jsentinel.jcustos.dx.internal.SessionState;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
@@ -22,11 +23,15 @@ import eu.jsentinel.jcustos.rest.RestOriginGuard;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestSessionRevocation;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
+import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.NoopSessionPolicy;
+import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionStore;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.function.Consumer;
@@ -48,6 +53,28 @@ final class RestJCustosBootstrapImpl
    * @since 00.84.00
    */
   static final String CODE_SESSION_REVOCATION_INERT = "rest/session-revocation-inert";
+
+  /**
+   * SB60 (CWE-613): a {@code SessionPolicy} is in effect - {@code .policy(...)},
+   * {@code .timeout(...)} / {@code .absoluteLifetime(...)}, or the secure default of
+   * {@code .storeBacked(...)} - but the subject resolver keeps the default
+   * {@code resolveSessionMetadata}, so the REST filters cannot check the idle timeout and
+   * the absolute lifetime at most through the session record. WARNING in DEVELOPMENT and
+   * COMMUNITY_DEFAULTS, ERROR in PRODUCTION and STRICT.
+   *
+   * @since 00.84.30
+   */
+  static final String CODE_SESSION_LIFETIME_INERT = "rest/session-lifetime-inert";
+
+  /**
+   * SB60 (CWE-613): {@code .securityVersion(...)} is configured, but the subject resolver
+   * keeps the default {@code resolveJCustosVersionContext}, so {@code RestJCustosVersionFilter}
+   * passes every request. WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
+   * and STRICT.
+   *
+   * @since 00.84.30
+   */
+  static final String CODE_SECURITY_VERSION_INERT = "rest/security-version-inert";
 
   /**
    * CORS allows credentials, so browsers call the API with a cookie from other origins, and no
@@ -76,6 +103,8 @@ final class RestJCustosBootstrapImpl
   static final String SOURCE_ORIGIN_GUARD = "bootstrap-origin-guard";
 
   private static final String RESOLVE_SESSION_ID = "resolveSessionId";
+  private static final String RESOLVE_SESSION_METADATA = "resolveSessionMetadata";
+  private static final String RESOLVE_JCUSTOS_VERSION_CONTEXT = "resolveJCustosVersionContext";
 
   private RestSubjectResolver subjectResolver;
   private RestHandlerDiscovery handlerDiscovery;
@@ -296,11 +325,8 @@ final class RestJCustosBootstrapImpl
     services.add(new RegisteredJCustosService(
         RestSessionRevocation.class, sessionStore.getClass(),
         "bootstrap-session-revocation", false));
-    services.stream()
-        .filter(service -> service.spi() == RestSubjectResolver.class)
-        .map(RegisteredJCustosService::impl)
-        .findFirst()
-        .filter(resolverClass -> !resolvesSessionIds(resolverClass))
+    registeredResolverClass(services)
+        .filter(resolverClass -> !overrides(resolverClass, RESOLVE_SESSION_ID))
         .ifPresent(resolverClass -> warnings.add(new JCustosBootstrapWarning(
             Severity.WARNING,
             CODE_SESSION_REVOCATION_INERT,
@@ -314,12 +340,118 @@ final class RestJCustosBootstrapImpl
   }
 
   /**
-   * Whether {@code resolverClass} replaces the default
-   * {@link RestSubjectResolver#resolveSessionId}, itself or through a supertype.
+   * SB60 (CWE-613): the lifetime and drift checks of the REST filters read their data from
+   * {@link RestSubjectResolver#resolveSessionMetadata} and
+   * {@link RestSubjectResolver#resolveJCustosVersionContext}, whose defaults answer "no
+   * data" - and a lambda resolver cannot override them. Until 00.84.30 the bootstrap listed
+   * the {@code SessionPolicy} and the {@code JCustosVersionStore} as registered, announced
+   * the secure default, and every REST request passed both checks. Reported independently of
+   * a session store, as {@value #CODE_SESSION_LIFETIME_INERT} and
+   * {@value #CODE_SECURITY_VERSION_INERT}; the severity follows JS-SEC-056, so STRICT does not
+   * start.
    */
-  private static boolean resolvesSessionIds(Class<?> resolverClass) {
+  private void reportInertSessionChecks(List<RegisteredJCustosService> services,
+                                        List<JCustosBootstrapWarning> warnings) {
+    if (!state.sessionsConfigured()) {
+      return;
+    }
+    Class<?> resolverClass = registeredResolverClass(services).orElse(null);
+    if (resolverClass == null) {
+      // missing-rest-subject-resolver / ambiguous-rest-subject-resolver already said so
+      return;
+    }
+    Severity severity = switch (state.mode()) {
+      case PRODUCTION, STRICT -> Severity.ERROR;
+      default -> Severity.WARNING;
+    };
+    SessionState session = state.sessionState();
+    if (sessionPolicyInEffect(services, session)
+        && !overrides(resolverClass, RESOLVE_SESSION_METADATA)) {
+      boolean recordFallback = session.sessionStore() != null
+          && overrides(resolverClass, RESOLVE_SESSION_ID);
+      warnings.add(new JCustosBootstrapWarning(
+          severity,
+          CODE_SESSION_LIFETIME_INERT,
+          "A SessionPolicy is in effect, but the RestSubjectResolver " + resolverClass.getName()
+              + " does not override " + RESOLVE_SESSION_METADATA + "(...): the REST filters "
+              + "cannot check the idle timeout, "
+              + (recordFallback
+                  ? "and the absolute lifetime only from the createdAt of the session record "
+                      + "that resolveSessionId(...) finds."
+                  : "nor the absolute lifetime - a session is served for as long as its token "
+                      + "is accepted."),
+          "Override RestSubjectResolver." + RESOLVE_SESSION_METADATA + "(...) in a resolver "
+              + "class (a lambda cannot) to return the session's createdAt and "
+              + "lastActivityAt, or remove the session lifetime configuration REST does not "
+              + "use."));
+    }
+    boolean versionStoreRegistered = services.stream()
+        .anyMatch(service -> service.spi() == JCustosVersionStore.class);
+    if (versionStoreRegistered && !overrides(resolverClass, RESOLVE_JCUSTOS_VERSION_CONTEXT)) {
+      warnings.add(new JCustosBootstrapWarning(
+          severity,
+          CODE_SECURITY_VERSION_INERT,
+          ".securityVersion(...) is configured, but the RestSubjectResolver "
+              + resolverClass.getName() + " does not override "
+              + RESOLVE_JCUSTOS_VERSION_CONTEXT + "(...): RestJCustosVersionFilter finds no "
+              + "version context and passes every request, so a role change does not reach "
+              + "existing sessions.",
+          "Override RestSubjectResolver." + RESOLVE_JCUSTOS_VERSION_CONTEXT + "(...) in a "
+              + "resolver class (a lambda cannot) and put RestJCustosVersionFilter into the "
+              + "request chain yourself - the bootstrap does not install it; or drop "
+              + ".securityVersion(...)."));
+    }
+  }
+
+  /**
+   * Whether a {@code SessionPolicy} that enforces a lifetime is in effect: one the shared
+   * base registered from {@code .policy(...)}, {@code .timeout(...)} or
+   * {@code .absoluteLifetime(...)}, or the resolver's secure default that applies to
+   * {@code .storeBacked(...)} without limits. {@link NoopSessionPolicy} is the documented
+   * opt-out and enforces nothing.
+   */
+  private static boolean sessionPolicyInEffect(List<RegisteredJCustosService> services,
+                                               SessionState session) {
+    if (session.policy() instanceof NoopSessionPolicy) {
+      return false;
+    }
+    boolean registered = services.stream()
+        .anyMatch(service -> service.spi() == SessionPolicy.class);
+    boolean secureDefault = session.sessionStore() != null
+        && session.policy() == null
+        && !session.timeoutConfigured()
+        && !session.absoluteLifetimeConfigured();
+    return registered || secureDefault;
+  }
+
+  /**
+   * SB60: the INFO "the secure default applies" of the shared base is only true when the
+   * registered resolver supplies session metadata; otherwise
+   * {@value #CODE_SESSION_LIFETIME_INERT} says what applies instead.
+   */
+  @Override
+  protected boolean sessionLifetimeEvaluated(List<RegisteredJCustosService> services) {
+    return registeredResolverClass(services)
+        .map(resolverClass -> overrides(resolverClass, RESOLVE_SESSION_METADATA))
+        .orElse(true);
+  }
+
+  /** The class of the subject resolver this bootstrap registered, if one was. */
+  private static Optional<Class<?>> registeredResolverClass(
+      List<RegisteredJCustosService> services) {
+    return services.stream()
+        .filter(service -> service.spi() == RestSubjectResolver.class)
+        .<Class<?>>map(RegisteredJCustosService::impl)
+        .findFirst();
+  }
+
+  /**
+   * Whether {@code resolverClass} replaces the default {@code methodName(RestRequest)} of
+   * {@link RestSubjectResolver}, itself or through a supertype. A lambda never does.
+   */
+  private static boolean overrides(Class<?> resolverClass, String methodName) {
     try {
-      return resolverClass.getMethod(RESOLVE_SESSION_ID, RestRequest.class)
+      return resolverClass.getMethod(methodName, RestRequest.class)
           .getDeclaringClass() != RestSubjectResolver.class;
     } catch (NoSuchMethodException | SecurityException unknown) {
       // Not inspectable: do not claim the check is inert.
@@ -429,6 +561,7 @@ final class RestJCustosBootstrapImpl
     applyCommonConfiguration(AdapterKind.REST, services, warnings);
 
     publishSessionStore(services, warnings);
+    reportInertSessionChecks(services, warnings);
 
     installOriginGuard(services);
 

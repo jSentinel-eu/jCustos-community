@@ -362,11 +362,15 @@ public final class RestAuthorizationFilter {
       // and authorisation are looked at. A no-op unless a SessionStore is registered and the
       // resolver reports a session id; RestSessionRevocation wrote the 401 and the one audit
       // event - no AccessDenied is added for the same request.
-      if (RestSessionRevocation.refuseIfRevoked(
-          subjectResolver, request, response, subject.get(), decisionMapper(), auditService)) {
+      RestSessionRevocation.Check revocation = RestSessionRevocation.check(
+          subjectResolver, request, response, subject.get(), decisionMapper(), auditService);
+      if (revocation.refused()) {
         return;
       }
-      Optional<SessionMetadata> metadata = subjectResolver.resolveSessionMetadata(request);
+      // SB60 (CWE-613): without metadata from the resolver, the record the revocation check
+      // found bounds the absolute lifetime; until 00.84.30 the lifetime check was skipped.
+      Optional<SessionMetadata> metadata = RestSessionLifetime.metadata(
+          subjectResolver, request, revocation);
       if (metadata.isPresent()) {
         SessionPolicyDecision sessionDecision = RestSessionLifetime.evaluate(
             metadata.get(), INHERITED_EVALUATE_WARNED, "RestAuthorizationFilter");

@@ -33,7 +33,11 @@ import java.util.stream.Collectors;
  * session lifetime ({@link #resolveSessionMetadata}), security-version
  * drift ({@link #resolveJCustosVersionContext}) and revocation through
  * the {@code SessionStore} ({@link #resolveSessionId}). All of them name
- * the session by its {@code SessionRef}, never by the token.
+ * the session by its {@code SessionRef}, never by the token. Do not
+ * drop them: {@code RestSecurity.bootstrap()} reports a resolver without
+ * them as {@code rest/session-lifetime-inert},
+ * {@code rest/security-version-inert} or
+ * {@code rest/session-revocation-inert} (SB60, since 00.84.30).
  */
 public final class MyRestSubjectResolver implements RestSubjectResolver {
 

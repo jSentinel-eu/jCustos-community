@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionMetadata;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
@@ -73,6 +74,15 @@ import static java.util.Objects.requireNonNull;
  * {@code lastActivityAt}, which no adapter advances, so treating it as a revocation would
  * end every session one idle timeout after the login. A session the application never
  * recorded is not affected either, unless a record is required.
+ *
+ * <p><strong>The record as a lifetime fallback.</strong> SB60 (CWE-613): when the resolver
+ * reports no {@code SessionMetadata} - a lambda resolver, or a class that keeps the default -
+ * {@link RestAuthenticationFilter} and {@link RestAuthorizationFilter} evaluate the
+ * registered {@code SessionPolicy} against the record this check found, since 00.84.30:
+ * its {@code createdAt}, and the instant of the request as the last activity. Only the
+ * absolute lifetime can end a session that way; the idle timeout needs an activity instant
+ * that no adapter writes into the record. Until 00.84.30 such a session was served for as
+ * long as its token was accepted, although the session management showed it as expired.
  *
  * <p><strong>What a refusal looks like.</strong> The request is answered as any other
  * unauthenticated request - through the decision mapper a bootstrap published to
@@ -252,34 +262,90 @@ public final class RestSessionRevocation {
                                  JCustosSubject subject,
                                  RestDecisionMapping mapper,
                                  JCustosAuditService auditService) {
+    return check(resolver, request, response, subject, mapper, auditService).refused();
+  }
+
+  /**
+   * The check as {@link #refuseIfRevoked} runs it, also handing back the record it found.
+   * SB60 (CWE-613): the filters fall back to that record for the lifetime check when the
+   * resolver reports no {@code SessionMetadata}.
+   *
+   * @return whether the request was refused, and the record of its session when one was
+   *         found; never {@code null}
+   * @since 00.84.30
+   */
+  static Check check(RestSubjectResolver resolver,
+                     RestRequest request,
+                     RestResponse response,
+                     JCustosSubject subject,
+                     RestDecisionMapping mapper,
+                     JCustosAuditService auditService) {
     SessionStore store = STORE.get();
     if (store == null) {
       // Not configured: the resolver is not asked, nothing changes for the application.
-      return false;
+      return Check.PASSED;
     }
     Optional<SessionId> sessionId = resolver.resolveSessionId(request);
     if (sessionId == null || sessionId.isEmpty()) {
-      return false;
+      return Check.PASSED;
     }
-    Optional<String> revokedSubject = revokedSubjectId(store, sessionId.get());
-    if (revokedSubject.isEmpty()) {
-      return false;
+    Lookup lookup = lookUp(store, sessionId.get());
+    if (lookup.revokedSubjectId() == null) {
+      return new Check(false, lookup.record());
     }
     String subjectId = subject != null
         ? subject.subjectId()
-        : resolver.resolveSubject(request).map(JCustosSubject::subjectId).orElse(revokedSubject.get());
+        : resolver.resolveSubject(request).map(JCustosSubject::subjectId).orElse(lookup.revokedSubjectId());
     audit(auditService, subjectId, sessionId.get());
     // The mapper renders the refusal, it does not decide it: the caller stops in any case.
     (mapper != null ? mapper : RestDecisionContext.mapperOrDefault())
         .apply(AuthorizationDecision.unauthenticated(DECISION_REASON), response);
-    return true;
+    return new Check(true, lookup.record());
   }
 
   /**
-   * @return empty when the session is not revoked; otherwise the subject id of its record,
-   *         or an empty string when the record is gone
+   * Outcome of {@link #check}: whether the request was refused, and the record of its
+   * session when the store had one.
+   *
+   * @param refused whether the request was refused; the response is then written
+   * @param record  the record found for the request's session, or {@code null}
+   * @since 00.84.30
    */
-  private static Optional<String> revokedSubjectId(SessionStore store, SessionId sessionId) {
+  record Check(boolean refused, SessionRecord record) {
+
+    static final Check PASSED = new Check(false, null);
+
+    /**
+     * SB60 (CWE-613): the lifetime view of the found record, for a resolver that reports no
+     * {@code SessionMetadata}. The last activity is the instant of the request - no adapter
+     * advances the record's own {@code lastActivityAt}, so evaluating it would end every
+     * session one idle timeout after the login - which leaves the absolute lifetime as the
+     * limit this view can enforce.
+     *
+     * @param now the instant of the request
+     * @return the view, or empty when no record was found
+     */
+    Optional<SessionMetadata> recordedLifetime(Instant now) {
+      if (record == null) {
+        return Optional.empty();
+      }
+      Instant createdAt = record.createdAt();
+      Instant lastActivity = now.isBefore(createdAt) ? createdAt : now;
+      return Optional.of(new SessionMetadata(record.subjectId().value(), createdAt, lastActivity));
+    }
+  }
+
+  /**
+   * What the store holds for a session id.
+   *
+   * @param record           the record, or {@code null} when the store has none or failed
+   * @param revokedSubjectId {@code null} when the session is not revoked; otherwise the
+   *                         subject id of its record, or an empty string when the record is gone
+   */
+  private record Lookup(SessionRecord record, String revokedSubjectId) {
+  }
+
+  private static Lookup lookUp(SessionStore store, SessionId sessionId) {
     Optional<SessionRecord> record;
     try {
       record = store.findById(sessionId);
@@ -289,16 +355,16 @@ public final class RestSessionRevocation {
       STORE_FAILURES.warn("the SessionStore failed (" + storeFailure.getClass().getName()
           + "), the revocation check was skipped and the request proceeds. A revoked session "
           + "is not recognised until the store answers again.");
-      return Optional.empty();
+      return new Lookup(null, null);
     }
     String reference = SessionRef.of(sessionId.value());
     if (record != null && record.isPresent()) {
       rememberSeen(reference);
-      return record.get().status() == SessionStatus.REVOKED
-          ? Optional.of(record.get().subjectId().value())
-          : Optional.empty();
+      SessionRecord found = record.get();
+      return new Lookup(found,
+          found.status() == SessionStatus.REVOKED ? found.subjectId().value() : null);
     }
-    return RECORD_REQUIRED.get() || wasSeen(reference) ? Optional.of("") : Optional.empty();
+    return new Lookup(null, RECORD_REQUIRED.get() || wasSeen(reference) ? "" : null);
   }
 
   private static void audit(JCustosAuditService auditService, String subjectId, SessionId sessionId) {
