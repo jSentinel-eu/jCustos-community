@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.StepUpChallenged;
+import eu.jsentinel.jcustos.authorization.DeniedErrorNavigationException;
 import eu.jsentinel.jcustos.authorization.LoginListener;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import eu.jsentinel.jcustos.authorization.LoginView;
@@ -243,9 +244,19 @@ public class AuthorizationListener
    * target and renders the navigation target, so a decision that denies a view by sending the
    * visitor to that very view rendered it. The event carried a target, and the check let it
    * pass.
+   * <p>
+   * SB62 (CWE-636, CWE-285): the fallback is itself a reroute to the error view, and on the
+   * error navigation to a denied application error view that error view is the navigation in
+   * progress. The fallback then aborts the navigation, and the post-condition is checked again
+   * after it: if the event still carries no usable target, whatever the reason, the navigation
+   * is aborted with {@link DeniedErrorNavigationException}. A restriction on an error view or
+   * on a layout it is rendered in therefore ends the error navigation without that error view;
+   * Vaadin falls back to its own error handling.
    *
    * @param decision the decision that was applied to the event
    * @param event    the navigation event
+   * @throws DeniedErrorNavigationException if no target other than the navigation in progress
+   *     can be set
    */
   static void failClosedIfUnhandled(AccessDecision decision, BeforeEnterEvent event) {
     if (decision instanceof AccessDecision.Granted || VaadinAccessDecisionMapper.hasTarget(event)) {
@@ -255,6 +266,12 @@ public class AuthorizationListener
         "Access to {} was denied, but the decision {} left the navigation without a target "
             + "- rerouting to the error view", event.getNavigationTarget().getName(), decision);
     VaadinAccessDecisionMapper.failClosed(event);
+    if (!VaadinAccessDecisionMapper.hasTarget(event)) {
+      // SB62: the fallback could not set a target either - never let Vaadin render the view
+      HasLogger.staticLogger().warn("The fallback for the denied navigation to {} left it "
+          + "without a target - aborting the navigation", event.getNavigationTarget().getName());
+      throw new DeniedErrorNavigationException();
+    }
   }
 
   /**

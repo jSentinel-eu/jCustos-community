@@ -17,14 +17,17 @@
 package eu.jsentinel.jcustos.authorization.impl;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.DeniedErrorNavigationException;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
 import com.vaadin.flow.component.Component;
+import com.vaadin.flow.internal.ReflectTools;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEvent;
 import com.vaadin.flow.router.Location;
 import com.vaadin.flow.router.NavigationHandler;
 import com.vaadin.flow.router.NavigationState;
 import com.vaadin.flow.router.RouteParameters;
+import com.vaadin.flow.router.internal.ErrorTargetEntry;
 
 import java.util.Optional;
 
@@ -47,6 +50,15 @@ import java.util.Optional;
  * {@link #hasTarget(BeforeEvent)} does not count it. A reroute to a <em>different</em> route
  * is carried out and evaluated again on its own navigation, so a denial that points into the
  * same restricted layout ends in the error view one navigation later.
+ * <p>
+ * <strong>No error view to the denied error view itself (SB62, CWE-636, CWE-285):</strong> the
+ * same holds for {@link BeforeEnterEvent#rerouteToError}, the answer to {@code Forbidden} and
+ * the fail-closed fallback. On the error navigation to an application error view that is
+ * denied - a restriction on the view or on a layout it is rendered in - the error view for the
+ * denial is the navigation in progress. Vaadin would skip the reroute and render that view
+ * inside the restricted layout. The mapper does not set such a reroute; it aborts the
+ * navigation with {@link DeniedErrorNavigationException}, and Vaadin falls back to its own
+ * error handling without the application's error view and layouts.
  */
 public final class VaadinAccessDecisionMapper implements HasLogger {
 
@@ -63,10 +75,13 @@ public final class VaadinAccessDecisionMapper implements HasLogger {
    * Every decision other than {@link AccessDecision.Granted} leaves the event with a
    * reroute or forward target. If the route a decision names is not registered, resolves to
    * the navigation target itself, or the reroute cannot be built, the event is rerouted to
-   * the error view for {@link SecurityException}.
+   * the error view for {@link SecurityException}. If the error view a decision or that
+   * fallback leads to is the navigation target itself (SB62), the navigation is aborted.
    *
    * @param decision the core decision
    * @param event    the Vaadin event
+   * @throws DeniedErrorNavigationException if the error view for the denial is the
+   *     navigation in progress - a denied error navigation
    */
   public void apply(AccessDecision decision, BeforeEnterEvent event) {
     switch (decision) {
@@ -92,13 +107,20 @@ public final class VaadinAccessDecisionMapper implements HasLogger {
         }
       }
       case AccessDecision.RerouteToError(Class<? extends Exception> errorType, String msg) -> {
+        // SB62 (CWE-636, CWE-285): build the exception first, so the error view it leads to
+        // can be compared with the navigation in progress before the reroute is set.
         if (msg != null) {
+          Exception error;
           try {
-            event.rerouteToError(errorType.getDeclaredConstructor().newInstance(), msg);
+            error = errorType.getDeclaredConstructor().newInstance();
           } catch (ReflectiveOperationException e) {
-            event.rerouteToError(new RuntimeException("Access denied", e), msg);
+            error = new RuntimeException("Access denied", e);
           }
+          abortIfErrorViewIsItself(event, error);
+          event.rerouteToError(error, msg);
         } else {
+          // probe with the instance BeforeEvent.rerouteToError(Class) creates as well
+          abortIfErrorViewIsItself(event, ReflectTools.createInstance(errorType));
           event.rerouteToError(errorType);
         }
       }
@@ -254,13 +276,69 @@ public final class VaadinAccessDecisionMapper implements HasLogger {
    * decided - reroute to the error view for {@link SecurityException} with a generic message.
    * A forward target set before is cleared (JS-SEC-158): Vaadin refuses an event that carries
    * a forward and a reroute target at the same time.
+   * <p>
+   * SB62 (CWE-636, CWE-285): the fallback is a reroute as well. When the error view for
+   * {@link SecurityException} is the navigation in progress - the error navigation to an
+   * application error view that was itself denied - Vaadin would skip the reroute and render
+   * that view inside its layouts. The navigation is then aborted with
+   * {@link DeniedErrorNavigationException} instead.
    *
    * @param event the navigation event
+   * @throws DeniedErrorNavigationException if the error view is the navigation in progress
    */
   static void failClosed(BeforeEvent event) {
     if (event.hasForwardTarget()) {
       event.forwardTo((NavigationHandler) null, (NavigationState) null);
     }
-    event.rerouteToError(new SecurityException(ACCESS_DENIED_MESSAGE), ACCESS_DENIED_MESSAGE);
+    SecurityException error = new SecurityException(ACCESS_DENIED_MESSAGE);
+    abortIfErrorViewIsItself(event, error);
+    event.rerouteToError(error, ACCESS_DENIED_MESSAGE);
+  }
+
+  /**
+   * SB62 (CWE-636, CWE-285): aborts the navigation when the error view for {@code error} is
+   * the navigation in progress; a reroute to it would be skipped by Vaadin.
+   *
+   * @param event the navigation event
+   * @param error the exception whose error view the visitor would be sent to
+   * @throws DeniedErrorNavigationException if the error view is the navigation in progress
+   */
+  private static void abortIfErrorViewIsItself(BeforeEvent event, Exception error) {
+    if (wouldRerouteToItself(event, error)) {
+      HasLogger.staticLogger().warn("Access to the error view {} was denied, and the error view "
+          + "for the denial is that view itself - aborting the navigation",
+          event.getNavigationTarget().getName());
+      throw new DeniedErrorNavigationException();
+    }
+  }
+
+  /**
+   * SB62 (CWE-636, CWE-285): tells whether a reroute to the error view for {@code error}
+   * would lead back to the navigation in progress. {@link BeforeEvent#rerouteToError} sets
+   * the error view with empty route parameters; Vaadin skips that target when it equals the
+   * navigation target (JS-SEC-158). On an error navigation
+   * ({@link BeforeEnterEvent#isErrorEvent()}) the class alone decides: the error view is
+   * rendered for the exception, never for route parameters.
+   *
+   * @param event the navigation event
+   * @param error the exception whose error view a reroute would lead to
+   * @return {@code true} when the error view for {@code error} is the navigation target of
+   *     {@code event}; {@code false} when it is another view or none is registered
+   */
+  static boolean wouldRerouteToItself(BeforeEvent event, Exception error) {
+    Optional<ErrorTargetEntry> target;
+    try {
+      target = event.getSource().getErrorNavigationTarget(error);
+    } catch (RuntimeException unresolvable) {
+      // rerouteToError resolves the target the same way and fails with the same exception
+      return false;
+    }
+    if (target.isEmpty()) {
+      return false;
+    }
+    Class<? extends Component> errorView = target.get().getNavigationTarget();
+    boolean errorNavigation = event instanceof BeforeEnterEvent enter && enter.isErrorEvent();
+    return (errorNavigation && errorView.equals(event.getNavigationTarget()))
+        || isNavigationTarget(event, errorView, RouteParameters.empty());
   }
 }

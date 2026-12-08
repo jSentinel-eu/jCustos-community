@@ -34,12 +34,16 @@ import java.util.Optional;
  *   <li>{@code audit/no-subject-id-resolver} — no {@link SubjectIdResolver} can be
  *       resolved, so the Vaadin stack identifies subjects by their identity handle
  *       (JS-SEC-097). The bootstrap reports it as a warning, and as an error in STRICT.</li>
+ *   <li>{@code vaadin/error-view-restricted} — a registered error view, or a layout it is
+ *       rendered in, carries a restriction (SB62). A visitor that restriction denies gets
+ *       Vaadin's built-in error page instead of the error view. One finding per error view;
+ *       the bootstrap reports it as a warning, and as an error in STRICT and PRODUCTION.</li>
  * </ul>
- * The two {@code -unresolved} rules need Vaadin's route registry. Where it cannot be
- * read - {@code inspect()} called without a current {@code VaadinService} - they stay
- * silent; the bootstrap reports that case as {@code vaadin/route-check-unavailable}.
- * The bootstrap also carries the severity: a warning, and an error in STRICT and
- * PRODUCTION (see {@code VaadinJCustosBootstrap}).
+ * The two {@code -unresolved} rules and {@code vaadin/error-view-restricted} need Vaadin's
+ * route registry. Where it cannot be read - {@code inspect()} called without a current
+ * {@code VaadinService} - they stay silent; the bootstrap reports that case as
+ * {@code vaadin/route-check-unavailable}. The bootstrap also carries the severity: a
+ * warning, and an error in STRICT and PRODUCTION (see {@code VaadinJCustosBootstrap}).
  * Additional rules (SessionManagementView without SessionStore,
  * {@code @SecureRoute} referencing an unknown policy,
  * {@code subjectType} without store) require a route registry that is
@@ -102,6 +106,24 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
           + "@JCustosAutoService(SubjectIdResolver.class) or "
           + "META-INF/services/eu.jsentinel.jcustos.authorization.api.SubjectIdResolver.";
 
+  /**
+   * Finding code: an error view, or a layout it is rendered in, carries a restriction (SB62,
+   * CWE-636, CWE-285); see {@link ErrorViewRestrictionCheck}.
+   *
+   * @since 00.84.30
+   */
+  public static final String ERROR_VIEW_RESTRICTED = "vaadin/error-view-restricted";
+
+  /**
+   * Suggested fix of {@link #ERROR_VIEW_RESTRICTED}.
+   *
+   * @since 00.84.30
+   */
+  public static final String ERROR_VIEW_RESTRICTED_FIX =
+      "Render the error view in a layout without a restriction, or without a layout, and remove "
+          + "any restriction from the error view itself: @ParentLayout must not point into a "
+          + "restricted application shell.";
+
   /** ServiceLoader requires a public no-arg constructor. */
   public VaadinDiagnosticContributor() {
   }
@@ -156,6 +178,13 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
           "route-name check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage(),
           "Inspect JCustosServiceResolver state."));
     }
+    // SB62 (CWE-636, CWE-285): an error view under a restriction is not shown to a visitor
+    // that restriction denies - the listener aborts the error navigation instead.
+    ErrorViewRestrictionCheck.check().peek(restricted -> restricted.forEach(finding ->
+        builder.addWarning(new ServiceWarning(
+            ERROR_VIEW_RESTRICTED,
+            ErrorViewRestrictionCheck.message(finding),
+            ERROR_VIEW_RESTRICTED_FIX))));
   }
 
   /**

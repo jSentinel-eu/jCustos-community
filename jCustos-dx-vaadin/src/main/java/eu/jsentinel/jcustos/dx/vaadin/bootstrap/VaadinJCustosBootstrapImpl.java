@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
+import eu.jsentinel.jcustos.dx.vaadin.diagnostics.ErrorViewRestrictionCheck;
 import eu.jsentinel.jcustos.dx.vaadin.diagnostics.RouteNameCheck;
 import eu.jsentinel.jcustos.dx.vaadin.diagnostics.VaadinDiagnosticContributor;
 import eu.jsentinel.jcustos.dx.vaadin.routes.SecureRouteDiscovery;
@@ -199,6 +200,10 @@ final class VaadinJCustosBootstrapImpl
     // JS-SEC-152 (CWE-636, CWE-285): the names the listener reroutes a denied visitor to
     // must resolve to registered routes.
     checkRerouteTargets(warnings);
+
+    // SB62 (CWE-636, CWE-285): an error view under a restriction is never shown to a visitor
+    // that restriction denies.
+    checkErrorViews(warnings);
 
     // JS-SEC-097 (CWE-778, CWE-1041): after applyCommonConfiguration, so a resolver passed
     // through .sessions(s -> s.subjectIdResolver(...)) is already registered.
@@ -397,6 +402,31 @@ final class VaadinJCustosBootstrapImpl
           VaadinDiagnosticContributor.stepUpRouteUnresolvedMessage(stepUp),
           VaadinDiagnosticContributor.STEP_UP_ROUTE_UNRESOLVED_FIX));
     }
+  }
+
+  /**
+   * SB62 (CWE-636, CWE-285): {@code AuthorizationListener} enforces a restriction on an error
+   * view and on every layout it is rendered in, on the error navigation as well. A visitor
+   * that restriction denies is not shown the error view; the listener aborts the error
+   * navigation and Vaadin shows its built-in error page.
+   * <ul>
+   *   <li>{@code vaadin/error-view-restricted} - one finding per restricted error view;
+   *       WARNING, ERROR in STRICT and PRODUCTION.</li>
+   * </ul>
+   * Skipped when the route registry cannot be read where {@code install()} runs; the login
+   * route check reports that case as {@code vaadin/route-check-unavailable}.
+   */
+  private void checkErrorViews(List<JCustosBootstrapWarning> warnings) {
+    Severity gated = switch (state.mode()) {
+      case STRICT, PRODUCTION -> Severity.ERROR;
+      default -> Severity.WARNING;
+    };
+    ErrorViewRestrictionCheck.check().peek(restricted -> restricted.forEach(finding ->
+        warnings.add(new JCustosBootstrapWarning(
+            gated,
+            VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED,
+            ErrorViewRestrictionCheck.message(finding),
+            VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED_FIX))));
   }
 
   /**

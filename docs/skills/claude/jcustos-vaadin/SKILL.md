@@ -179,7 +179,14 @@ reachable without login; a view somebody forgot to annotate is denied
 instead of silently public. A public view, the login view and a step-up
 view must not live inside a restricted layout — a restriction on a
 router layout applies to every view rendered in it (JS-SEC-154).
-`MainLayout` therefore carries no restriction.
+`MainLayout` therefore carries no restriction. The same holds for an
+application error view (`HasErrorParameter`, an access-denied or
+not-found page): no restriction on it and no restricted layout in its
+`@ParentLayout`. Since 00.84.30 a denied error navigation is aborted
+with `DeniedErrorNavigationException`, so a visitor the restriction
+denies gets Vaadin's built-in error page instead, and the bootstrap
+reports `vaadin/error-view-restricted` - an error in PRODUCTION and
+STRICT (SB62).
 
 The **navbar's Sign in / Sign out button** is dynamic — `MainLayout`
 implements `BeforeEnterObserver` and rebuilds the button on every

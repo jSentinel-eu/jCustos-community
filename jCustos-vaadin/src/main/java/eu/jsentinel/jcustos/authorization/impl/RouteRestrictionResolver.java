@@ -145,12 +145,35 @@ public final class RouteRestrictionResolver {
    * to: error views ({@link HasErrorParameter}) are the target of a denial, and Vaadin's
    * built-in ones cannot be annotated by the integrator. A restriction that applies to an
    * error view - its own or one of a layout it is rendered in - is still enforced.
+   * <p>
+   * SB62 (CWE-636, CWE-285): enforcing it on the error navigation means the error view is not
+   * shown to a visitor the restriction denies. Its own error view is the error view for that
+   * denial, so the authorisation listener aborts the error navigation with
+   * {@code DeniedErrorNavigationException} - neither the error view nor its layouts are
+   * created, and Vaadin falls back to its built-in error handling. Keep error views out of
+   * restricted layouts; the start-up diagnostic of {@code jCustos-dx-vaadin} reports the ones
+   * that are not.
    *
    * @param navigationTarget the navigation target class; non-null
    * @return {@code true} for error views
    */
   public static boolean isDenyByDefaultExempt(Class<?> navigationTarget) {
     return HasErrorParameter.class.isAssignableFrom(navigationTarget);
+  }
+
+  /**
+   * Lists the layout chain an error view is rendered in, the way Vaadin determines it for an
+   * error navigation: the {@code @ParentLayout} chain of the error view. An automatic
+   * {@code @Layout} does not apply to error views.
+   *
+   * @param errorView the error view class; non-null
+   * @return the layout chain, starting with the layout that immediately wraps the error view;
+   *         empty when it has no parent layout
+   * @since 00.84.30
+   */
+  public static List<Class<? extends RouterLayout>> errorViewLayoutChain(Class<?> errorView) {
+    requireNonNull(errorView, "errorView must not be null");
+    return List.copyOf(RouteUtil.getParentLayoutsForNonRouteTarget(errorView));
   }
 
   /**

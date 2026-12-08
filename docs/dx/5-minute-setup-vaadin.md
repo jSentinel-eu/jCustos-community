@@ -97,6 +97,13 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   (JS-SEC-085). Public views, the login view and a step-up view must not live inside a
   restricted router layout: a layout's restriction applies to every view in it
   (JS-SEC-154).
+- **Error views outside restricted layouts.** An application error view (`HasErrorParameter`,
+  such as an access-denied or not-found page) must carry no restriction and must not name a
+  restricted layout in `@ParentLayout`. The restriction is enforced on the error navigation
+  too, so a visitor it denies never sees that error view: since 00.84.30 the listener aborts
+  the error navigation with `DeniedErrorNavigationException`, and Vaadin shows its built-in
+  error page instead (SB62). The bootstrap reports such an error view as
+  `vaadin/error-view-restricted` - an error in PRODUCTION and STRICT.
 - **Login and step-up routes need views.** Configure `.stepUpRoute(...)` only together with
   a registered step-up view; an unresolved login route, or a configured step-up route
   without a view, is an error in PRODUCTION and STRICT (JS-SEC-152).
@@ -313,7 +320,8 @@ three V00.72-to-V00.73 promoted codes
 `security-version-without-subject-id-resolver`) and, since 00.84.00, on
 `authorization/allow-by-omission` (no `.denyByDefault(true)`),
 `audit/noop-fallback` (no `.audit(...)` and no registered audit
-service), `logout/missing-service` and `vaadin/login-route-unresolved` —
+service), `logout/missing-service` and `vaadin/login-route-unresolved`, and since
+00.84.30 on `vaadin/error-view-restricted` —
 clean those up before flipping the mode.
 
 Since 00.84.00 the session-management route also needs an access
