@@ -28,13 +28,19 @@ package eu.jsentinel.jcustos.events.bus;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits;
 import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 import eu.jsentinel.jcustos.events.store.DeadLetterRecorder;
 import eu.jsentinel.jcustos.events.store.JCustosEventDeadLetterStore;
 import eu.jsentinel.jcustos.events.store.RejectionReason;
+import org.slf4j.Logger;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -64,7 +70,7 @@ import java.util.function.Supplier;
  * {@code events/unauthenticated-rejections-throttled} line. The limit is
  * global — this handler has no trustworthy notion of a source; a transport
  * that knows the authenticated caller should throttle per caller before the
- * envelope gets here. Failures of authenticated envelopes are never throttled.
+ * envelope gets here.
  * <p>
  * A {@link JCustosEventVerificationResult.KeyNotAuthorizedForProducer}
  * rejection has a budget of its own
@@ -75,6 +81,24 @@ import java.util.function.Supplier;
  * to sign in another producer's name. Sharing the keyless budget let a key
  * holder spend that budget with unsigned junk first and then impersonate
  * another producer unreported.
+ * <p>
+ * Failures of authenticated envelopes — replay, expiry, acceptance window,
+ * sequence, producer policy, payload mismatch — are throttled as well (SB55,
+ * CWE-770, CWE-779). Their first submission needs the producer's key, but
+ * anybody holding a copy of a signed envelope (every stream subscriber, every
+ * relay) can submit it again without one. They are counted per scope — the
+ * kind of the result, the envelope's tenant and its producer, which are
+ * signed facts here — with at most {@link #DEFAULT_AUTHENTICATED_EVENT_LIMIT}
+ * reports per {@link #DEFAULT_AUTHENTICATED_EVENT_WINDOW} and scope; the rest
+ * are counted ({@link #suppressedAuthenticatedCount()}) and summarised in an
+ * {@code events/authenticated-rejections-throttled} line. Within one window a
+ * repeat of an envelope that was already reported for the same kind of
+ * failure is not reported again, so a single captured envelope cannot use up
+ * the budget that reports distinct replays of its producer. The table of
+ * scopes is bounded (1024 scopes); a scope
+ * beyond it shares one overflow budget of the same limit, never an unlimited
+ * one. The first reports of every scope keep their full severity, so
+ * detection is preserved.
  * <p>
  * A rejection that is not reported is still dead-lettered when the policy
  * says so — the record is the forensic trace — but its
@@ -126,6 +150,33 @@ public final class ConsumeFailureHandler implements HasLogger {
    */
   public static final Duration DEFAULT_KEY_NOT_AUTHORIZED_EVENT_WINDOW = Duration.ofMinutes(1);
 
+  /**
+   * Default number of failures of authenticated envelopes that are reported
+   * (event and log line) per {@link #DEFAULT_AUTHENTICATED_EVENT_WINDOW} and
+   * scope — the kind of the result, the envelope's tenant and its producer
+   * (SB55).
+   *
+   * @since 00.84.30
+   */
+  public static final int DEFAULT_AUTHENTICATED_EVENT_LIMIT = 20;
+
+  /**
+   * Default length of the throttling window for failures of authenticated
+   * envelopes.
+   *
+   * @since 00.84.30
+   */
+  public static final Duration DEFAULT_AUTHENTICATED_EVENT_WINDOW = Duration.ofMinutes(1);
+
+  /**
+   * Largest number of scopes of authenticated failures that hold a budget of
+   * their own; further scopes share one overflow budget.
+   */
+  static final int MAX_TRACKED_AUTHENTICATED_SCOPES = 1024;
+
+  /** Largest number of reported envelopes remembered to fold their repeats. */
+  static final int MAX_TRACKED_REPORTED_ENVELOPES = 4096;
+
   /** Longest envelope, producer or tenant id written to an operator log line. */
   static final int MAX_LOGGED_ID_LENGTH = 128;
 
@@ -137,6 +188,8 @@ public final class ConsumeFailureHandler implements HasLogger {
   private final Supplier<Instant> clock;
   private final ReportBudget unauthenticatedBudget;
   private final ReportBudget keyNotAuthorizedBudget;
+  private final AuthenticatedBudgets authenticatedBudgets;
+  private final Logger logger;
 
   /**
    * @param policy          reject-vs-dead-letter per failure kind
@@ -166,7 +219,9 @@ public final class ConsumeFailureHandler implements HasLogger {
    *                        reports none of them. Does not apply to
    *                        {@code KeyNotAuthorizedForProducer} rejections,
    *                        which have their own budget
-   *                        ({@link #DEFAULT_KEY_NOT_AUTHORIZED_EVENT_LIMIT})
+   *                        ({@link #DEFAULT_KEY_NOT_AUTHORIZED_EVENT_LIMIT}),
+   *                        nor to failures of authenticated envelopes
+   *                        ({@link #DEFAULT_AUTHENTICATED_EVENT_LIMIT})
    * @param unauthenticatedEventWindow the length of the throttling window;
    *                        positive
    * @since 00.84.00
@@ -177,18 +232,69 @@ public final class ConsumeFailureHandler implements HasLogger {
       Supplier<Instant> clock,
       int unauthenticatedEventLimit,
       Duration unauthenticatedEventWindow) {
+    this(policy, deadLetterStore, observability, clock,
+        unauthenticatedEventLimit, unauthenticatedEventWindow,
+        DEFAULT_AUTHENTICATED_EVENT_LIMIT, DEFAULT_AUTHENTICATED_EVENT_WINDOW);
+  }
+
+  /**
+   * @param policy          reject-vs-dead-letter per failure kind
+   * @param deadLetterStore the forensic store; may be {@code null} ONLY when
+   *                        the policy never dead-letters
+   * @param observability   the self-observability publisher (typically the
+   *                        bus itself); {@code null} skips events
+   * @param clock           the failure-event clock
+   * @param unauthenticatedEventLimit  how many failures of unauthenticated
+   *                        envelopes are reported per window; {@code 0}
+   *                        reports none of them. Does not apply to
+   *                        {@code KeyNotAuthorizedForProducer} rejections,
+   *                        which have their own budget
+   *                        ({@link #DEFAULT_KEY_NOT_AUTHORIZED_EVENT_LIMIT})
+   * @param unauthenticatedEventWindow the length of that throttling window;
+   *                        positive
+   * @param authenticatedEventLimit how many failures of authenticated
+   *                        envelopes are reported per window and scope (kind
+   *                        of result, tenant, producer); {@code 0} reports
+   *                        none of them. A repeat of an envelope already
+   *                        reported in the window is not reported again
+   * @param authenticatedEventWindow the length of that throttling window;
+   *                        positive
+   * @since 00.84.30
+   */
+  public ConsumeFailureHandler(ConsumeFailurePolicy policy,
+      JCustosEventDeadLetterStore deadLetterStore,
+      EventBusObservabilityPublisher observability,
+      Supplier<Instant> clock,
+      int unauthenticatedEventLimit,
+      Duration unauthenticatedEventWindow,
+      int authenticatedEventLimit,
+      Duration authenticatedEventWindow) {
+    this(policy, deadLetterStore, observability, clock,
+        unauthenticatedEventLimit, unauthenticatedEventWindow,
+        authenticatedEventLimit, authenticatedEventWindow, null);
+  }
+
+  // Test seam: `logger` receives the operator lines; null logs through HasLogger.
+  ConsumeFailureHandler(ConsumeFailurePolicy policy,
+      JCustosEventDeadLetterStore deadLetterStore,
+      EventBusObservabilityPublisher observability,
+      Supplier<Instant> clock,
+      int unauthenticatedEventLimit,
+      Duration unauthenticatedEventWindow,
+      int authenticatedEventLimit,
+      Duration authenticatedEventWindow,
+      Logger logger) {
+    this.logger = logger == null ? HasLogger.super.logger() : logger;
     this.policy = Objects.requireNonNull(policy, "policy");
     this.clock = Objects.requireNonNull(clock, "clock");
-    if (unauthenticatedEventLimit < 0) {
-      throw new IllegalArgumentException(
-          "unauthenticatedEventLimit must be >= 0, was " + unauthenticatedEventLimit);
-    }
-    Objects.requireNonNull(unauthenticatedEventWindow, "unauthenticatedEventWindow");
-    if (unauthenticatedEventWindow.isZero() || unauthenticatedEventWindow.isNegative()) {
-      throw new IllegalArgumentException("unauthenticatedEventWindow must be positive");
-    }
+    requireBudget("unauthenticatedEventLimit", unauthenticatedEventLimit,
+        "unauthenticatedEventWindow", unauthenticatedEventWindow);
+    requireBudget("authenticatedEventLimit", authenticatedEventLimit,
+        "authenticatedEventWindow", authenticatedEventWindow);
+    this.authenticatedBudgets = new AuthenticatedBudgets(authenticatedEventLimit,
+        authenticatedEventWindow);
     this.unauthenticatedBudget = new ReportBudget(unauthenticatedEventLimit,
-        unauthenticatedEventWindow,
+        unauthenticatedEventWindow, new AtomicLong(),
         "events/unauthenticated-rejections-throttled: more than {} envelopes without a valid"
             + " signature under a bound key were rejected within {} — further such rejections"
             + " are counted but neither logged nor published as events until the window ends."
@@ -196,7 +302,7 @@ public final class ConsumeFailureHandler implements HasLogger {
         "events/unauthenticated-rejections-throttled: {} further rejections of"
             + " unauthenticated envelopes were not reported in the window that started at {}.");
     this.keyNotAuthorizedBudget = new ReportBudget(DEFAULT_KEY_NOT_AUTHORIZED_EVENT_LIMIT,
-        DEFAULT_KEY_NOT_AUTHORIZED_EVENT_WINDOW,
+        DEFAULT_KEY_NOT_AUTHORIZED_EVENT_WINDOW, new AtomicLong(),
         "events/key-not-authorized-rejections-throttled: more than {} envelopes signed under a"
             + " trusted key for a producer the key is not bound to were rejected within {} —"
             + " further such rejections are counted but neither logged nor published as events"
@@ -238,7 +344,11 @@ public final class ConsumeFailureHandler implements HasLogger {
     Objects.requireNonNull(envelope, "envelope");
     Objects.requireNonNull(failure, "failure");
     boolean authenticated = failure.envelopeAuthenticated();
-    boolean reported = authenticated || budgetFor(failure).admit();
+    // SB55: an authenticated envelope is only authenticated, not fresh — a copy of it can be
+    // submitted again without a key, so its failures have a budget per scope as well.
+    boolean reported = authenticated
+        ? authenticatedBudgets.admit(failure, envelope)
+        : budgetFor(failure).admit();
     if (reported) {
       try {
         SelfObservabilityEvents.fromVerification(failure, envelope, clock.get())
@@ -286,6 +396,38 @@ public final class ConsumeFailureHandler implements HasLogger {
     return keyNotAuthorizedBudget.suppressedTotal();
   }
 
+  /**
+   * @return how many failures of authenticated envelopes were not reported
+   *     (no event, no log line) — because the limit of their scope's window was
+   *     used up, or because the same envelope was already reported for the same
+   *     kind of failure in that window — over this handler's lifetime
+   * @since 00.84.30
+   */
+  public long suppressedAuthenticatedCount() {
+    return authenticatedBudgets.suppressedTotal.get();
+  }
+
+  /**
+   * The operator log of this handler.
+   *
+   * @return the logger the handler writes its {@code events/...} lines to
+   */
+  @Override
+  public Logger logger() {
+    return logger;
+  }
+
+  private static void requireBudget(String limitName, int limit, String windowName,
+      Duration window) {
+    if (limit < 0) {
+      throw new IllegalArgumentException(limitName + " must be >= 0, was " + limit);
+    }
+    Objects.requireNonNull(window, windowName);
+    if (window.isZero() || window.isNegative()) {
+      throw new IllegalArgumentException(windowName + " must be positive");
+    }
+  }
+
   // Only a key holder can cause KeyNotAuthorizedForProducer — it gets its own
   // budget, so keyless junk cannot spend it (see the class Javadoc).
   private ReportBudget budgetFor(JCustosEventVerificationResult failure) {
@@ -297,23 +439,27 @@ public final class ConsumeFailureHandler implements HasLogger {
   // Fixed window on the handler's clock. admit() returns true while the
   // window has budget left; the first refusal of a window is announced, the
   // size of the suppressed remainder is logged when the next window opens.
+  // The scope arguments, if any, precede the arguments of both messages.
   private final class ReportBudget {
     private final int limit;
     private final Duration window;
     private final String firstRefusalMessage;
     private final String summaryMessage;
-    private final AtomicLong suppressedTotal = new AtomicLong();
+    private final Object[] scope;
+    private final AtomicLong suppressedTotal;
     // Guarded by `this`: the current throttling window.
     private Instant windowStart;
     private int reportedInWindow;
     private long suppressedInWindow;
 
-    private ReportBudget(int limit, Duration window, String firstRefusalMessage,
-        String summaryMessage) {
+    private ReportBudget(int limit, Duration window, AtomicLong suppressedTotal,
+        String firstRefusalMessage, String summaryMessage, Object... scope) {
       this.limit = limit;
       this.window = window;
+      this.suppressedTotal = suppressedTotal;
       this.firstRefusalMessage = firstRefusalMessage;
       this.summaryMessage = summaryMessage;
+      this.scope = scope.clone();
     }
 
     long suppressedTotal() {
@@ -327,24 +473,163 @@ public final class ConsumeFailureHandler implements HasLogger {
       } catch (RuntimeException clockFailure) {
         return false;
       }
-      if (windowStart == null || now.isBefore(windowStart)
-          || !now.isBefore(windowStart.plus(window))) {
-        if (suppressedInWindow > 0) {
-          logger().warn(summaryMessage, suppressedInWindow, windowStart);
-        }
-        windowStart = now;
-        reportedInWindow = 0;
-        suppressedInWindow = 0;
-      }
+      return admit(now);
+    }
+
+    synchronized boolean admit(Instant now) {
+      roll(now);
       if (reportedInWindow < limit) {
         reportedInWindow++;
         return true;
       }
       suppressedTotal.incrementAndGet();
       if (suppressedInWindow++ == 0) {
-        logger().warn(firstRefusalMessage, limit, window);
+        logger().warn(firstRefusalMessage, arguments(limit, window));
       }
       return false;
+    }
+
+    // Counts a failure that is not reported for another reason than the limit
+    // (a repeat of an envelope reported in this window); the window summary includes it.
+    synchronized void suppress(Instant now) {
+      roll(now);
+      suppressedTotal.incrementAndGet();
+      suppressedInWindow++;
+    }
+
+    // True when the current window has ended: dropping the budget now loses
+    // nothing that a new window would not reset anyway. Logs the pending summary.
+    synchronized boolean retire(Instant now) {
+      if (!windowEnded(now)) {
+        return false;
+      }
+      if (suppressedInWindow > 0) {
+        logger().warn(summaryMessage, arguments(suppressedInWindow, windowStart));
+        suppressedInWindow = 0;
+      }
+      return true;
+    }
+
+    private boolean windowEnded(Instant now) {
+      return windowStart == null || now.isBefore(windowStart)
+          || !now.isBefore(windowStart.plus(window));
+    }
+
+    private void roll(Instant now) {
+      if (windowEnded(now)) {
+        if (suppressedInWindow > 0) {
+          logger().warn(summaryMessage, arguments(suppressedInWindow, windowStart));
+        }
+        windowStart = now;
+        reportedInWindow = 0;
+        suppressedInWindow = 0;
+      }
+    }
+
+    private Object[] arguments(Object first, Object second) {
+      Object[] arguments = Arrays.copyOf(scope, scope.length + 2);
+      arguments[scope.length] = first;
+      arguments[scope.length + 1] = second;
+      return arguments;
+    }
+  }
+
+  // The signed facts an authenticated failure is counted under.
+  private record AuthenticatedScope(String kind, String tenant, String producer) {
+  }
+
+  // A reported envelope, remembered to fold its repeats within the window.
+  private record ReportedEnvelope(AuthenticatedScope scope, String envelopeId) {
+  }
+
+  // SB55: per-scope budgets for failures of authenticated envelopes, bounded in
+  // number. A new scope takes the place of scopes whose window has ended; while
+  // none has, it is counted in the shared overflow budget — so cycling through
+  // more scopes than the table holds never resets a budget early.
+  private final class AuthenticatedBudgets {
+    private final int limit;
+    private final Duration window;
+    private final AtomicLong suppressedTotal = new AtomicLong();
+    private final ReportBudget overflow;
+    // Guarded by `this`. Access order: the eldest entry was used least recently.
+    private final Map<AuthenticatedScope, ReportBudget> scopes =
+        new LinkedHashMap<>(16, 0.75f, true);
+    // Guarded by `this`. When each envelope was last reported; the eldest goes first.
+    private final Map<ReportedEnvelope, Instant> reported =
+        new LinkedHashMap<>(16, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<ReportedEnvelope, Instant> eldest) {
+            return size() > MAX_TRACKED_REPORTED_ENVELOPES;
+          }
+        };
+
+    private AuthenticatedBudgets(int limit, Duration window) {
+      this.limit = limit;
+      this.window = window;
+      this.overflow = new ReportBudget(limit, window, suppressedTotal,
+          "events/authenticated-rejections-throttled: more than {} rejections of authenticated"
+              + " envelopes beyond the " + MAX_TRACKED_AUTHENTICATED_SCOPES + " tracked scopes"
+              + " (kind, tenant, producer) were rejected within {} — further such rejections are"
+              + " counted but neither logged nor published as events until the window ends."
+              + " Captured envelopes of many producers are being submitted again; find who can"
+              + " submit to the ingest path.",
+          "events/authenticated-rejections-throttled: {} further rejections of authenticated"
+              + " envelopes beyond the tracked scopes were not reported in the window that"
+              + " started at {}.");
+    }
+
+    synchronized boolean admit(JCustosEventVerificationResult failure,
+        SignedJCustosEventEnvelope envelope) {
+      Instant now;
+      try {
+        now = clock.get();
+      } catch (RuntimeException clockFailure) {
+        return false;
+      }
+      // Tenant, producer and envelope id are signed here; long ones are kept as a digest.
+      AuthenticatedScope scope = new AuthenticatedScope(failure.getClass().getSimpleName(),
+          EnvelopeFieldLimits.boundOrHash(envelope.tenantId().value()),
+          EnvelopeFieldLimits.boundOrHash(envelope.producerId().value()));
+      ReportBudget budget = budgetOf(scope, now);
+      ReportedEnvelope repeat = new ReportedEnvelope(scope,
+          EnvelopeFieldLimits.boundOrHash(envelope.envelopeId().value()));
+      Instant lastReported = reported.get(repeat);
+      if (lastReported != null && !now.isBefore(lastReported)
+          && now.isBefore(lastReported.plus(window))) {
+        budget.suppress(now);
+        return false;
+      }
+      if (!budget.admit(now)) {
+        return false;
+      }
+      reported.put(repeat, now);
+      return true;
+    }
+
+    private ReportBudget budgetOf(AuthenticatedScope scope, Instant now) {
+      ReportBudget budget = scopes.get(scope);
+      if (budget != null) {
+        return budget;
+      }
+      Iterator<ReportBudget> leastRecentFirst = scopes.values().iterator();
+      while (scopes.size() >= MAX_TRACKED_AUTHENTICATED_SCOPES && leastRecentFirst.hasNext()) {
+        if (!leastRecentFirst.next().retire(now)) {
+          return overflow;
+        }
+        leastRecentFirst.remove();
+      }
+      budget = new ReportBudget(limit, window, suppressedTotal,
+          "events/authenticated-rejections-throttled: rejections of kind {} for envelopes of"
+              + " producer {} (tenant {}) exceeded {} within {} — further such"
+              + " rejections are counted but neither logged nor published as events until the"
+              + " window ends. A copy of a signed envelope is being submitted again and again,"
+              + " or the producer misbehaves; find who can submit envelopes of this producer.",
+          "events/authenticated-rejections-throttled: of the rejections of kind {} for"
+              + " envelopes of producer {} (tenant {}), {} further were not reported in the"
+              + " window that started at {}.",
+          scope.kind(), loggable(scope.producer()), loggable(scope.tenant()));
+      scopes.put(scope, budget);
+      return budget;
     }
   }
 

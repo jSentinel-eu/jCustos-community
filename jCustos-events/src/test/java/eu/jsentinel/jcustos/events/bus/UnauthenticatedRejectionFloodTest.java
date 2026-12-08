@@ -130,7 +130,7 @@ class UnauthenticatedRejectionFloodTest {
 
   @Test
   @DisplayName("a rejection of an authenticated envelope is reported in full while the junk budget is spent")
-  void authenticatedRejectionIsNeverThrottled() {
+  void authenticatedRejectionDoesNotShareTheJunkBudget() {
     ConsumePipeline consumer = fx.consumePipeline();
     ConsumeFailureHandler handler = new ConsumeFailureHandler(
         ConsumeFailurePolicy.strict(), null, bus, now::get);
