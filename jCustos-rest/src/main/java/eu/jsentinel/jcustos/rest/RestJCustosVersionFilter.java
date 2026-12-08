@@ -77,6 +77,13 @@ import static java.util.Objects.requireNonNull;
  * <p>CSRF (CWE-352): a {@link RestOriginGuard} installed for the process runs
  * first; {@code allow} returns {@code false} for a request it refuses.
  *
+ * <p>SB61 (CWE-488, CWE-226): {@code allow} restores the REST credential slot
+ * to its state on entry when it returns ({@link RestCredentialSlotScope}, since
+ * 00.84.30). On a revoked session the check asks the resolver for the subject;
+ * a resolver that binds the validated token would otherwise leave it on the
+ * worker thread after the {@code 401}, and since this filter runs first, the
+ * next request on the thread would start with it.
+ *
  * <p>If the {@link RestSubjectResolver} does not surface a
  * {@link RestJCustosVersionContext} (the default), the drift check is
  * skipped and the filter returns {@code true} unless the session was
@@ -119,9 +126,13 @@ public final class RestJCustosVersionFilter {
   public boolean allow(RestRequest request, RestResponse response, String route) {
     requireNonNull(request, "request must not be null");
     requireNonNull(response, "response must not be null");
-    // R5 (JS-SEC-066, CWE-778): the SessionInvalidated and SessionStale events of this filter
-    // carry the request's correlation id, like the events of the other two filters.
-    return RestAuditCorrelation.call(request, () -> allowInScope(request, response, route));
+    // SB61 (CWE-488): the revocation check may ask the resolver for the subject, and a resolver
+    // that binds the token would leave it on the worker thread after the 401 - and this filter
+    // usually runs first, so the next request would start with it.
+    return RestCredentialSlotScope.call(() ->
+        // R5 (JS-SEC-066, CWE-778): the SessionInvalidated and SessionStale events of this filter
+        // carry the request's correlation id, like the events of the other two filters.
+        RestAuditCorrelation.call(request, () -> allowInScope(request, response, route)));
   }
 
   private boolean allowInScope(RestRequest request, RestResponse response, String route) {

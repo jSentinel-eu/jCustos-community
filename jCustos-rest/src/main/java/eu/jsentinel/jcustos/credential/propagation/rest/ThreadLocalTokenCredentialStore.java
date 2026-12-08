@@ -24,6 +24,18 @@ import java.util.Optional;
  * {@code RestTokenCredentialFilter} for the duration of a single
  * request and cleared in the filter's {@code finally} block.
  *
+ * <p>The slot belongs to the worker thread, and servers reuse worker
+ * threads for the next request (SB61, CWE-226). Code that binds outside
+ * {@code RestTokenCredentialFilter.runWithCredential(...)} - a subject
+ * resolver that binds the validated token, for instance - must make sure
+ * {@link #clear()} runs in the same pass through the request.
+ * {@code RestAuthorizationFilter}, {@code RestAuthenticationFilter},
+ * {@code RestJCustosVersionFilter.allow(...)} and
+ * {@code RestSessionRevocation.allow(...)} restore the slot to its state on
+ * entry when they return (since 00.84.30), which covers a resolver that binds
+ * while one of them runs; code of its own that asks a resolver outside them
+ * runs through {@code RestCredentialSlotScope}.
+ *
  * <p>Not inherited across threads — async / background handlers that
  * need the credential must rebind it themselves on the worker thread.
  * V00.74 is synchronous by contract; reactive variants are deferred to

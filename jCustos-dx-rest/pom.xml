@@ -57,6 +57,13 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- SB61: end-to-end test of token propagation behind the real REST filters. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-propagation</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

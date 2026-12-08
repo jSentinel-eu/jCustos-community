@@ -31,6 +31,14 @@ import java.util.Optional;
  *       {@code StandaloneLoginFlow}.</li>
  * </ul>
  *
+ * <p><strong>Thread-bound stores outlive the request (SB61, CWE-226).</strong>
+ * A {@code ThreadLocal} slot stays on the worker thread, and servers reuse
+ * worker threads for the next request. In a REST service whoever binds
+ * outside {@code RestTokenCredentialFilter.runWithCredential(...)} must call
+ * {@link #clear()} in the same pass through the request; binding at login and
+ * clearing at logout is right only for session-bound stores such as the
+ * Vaadin one, and for the single-user standalone adapter.
+ *
  * <p>Consumers override the SPI default through the
  * {@code .propagation(p -> p.credentialStore(myStore))} sub-builder
  * (V00.74 Prompt 015 / 016).

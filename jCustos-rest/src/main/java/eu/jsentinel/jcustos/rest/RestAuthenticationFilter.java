@@ -64,6 +64,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * CSRF (CWE-352): a {@link RestOriginGuard} installed for the process runs
  * first; a request it refuses gets its {@code 403} and is not looked at further.
+ * <p>
+ * SB61 (CWE-488, CWE-226): since 00.84.30 the REST credential slot
+ * ({@code ThreadLocalTokenCredentialStore}) is restored to its state on entry
+ * when the filter returns, as in {@link RestAuthorizationFilter}: a token the
+ * subject resolver bound does not stay on the worker thread after a refusal.
  */
 public final class RestAuthenticationFilter {
 
@@ -77,8 +82,10 @@ public final class RestAuthenticationFilter {
   }
 
   public void requireAuthenticated(RestRequest request, RestResponse response, RestHandler handler) {
-    // R5 (JS-SEC-066): one correlation scope per request, closed when the handler returns
-    RestAuditCorrelation.run(request, () -> authenticate(request, response, handler));
+    // SB61 (CWE-488): a credential the resolver binds must not outlive a refused request
+    RestCredentialSlotScope.run(() ->
+        // R5 (JS-SEC-066): one correlation scope per request, closed when the handler returns
+        RestAuditCorrelation.run(request, () -> authenticate(request, response, handler)));
   }
 
   private void authenticate(RestRequest request, RestResponse response, RestHandler handler) {

@@ -217,10 +217,36 @@ JwtValidator validator = JCustosServiceResolver.findJwtValidator().orElseThrow()
 return new BearerTokenExtractor().extract(req)
     .flatMap(raw -> validator.validate(raw).toOptional())
     .map(validated -> {
-      TokenCredentialStores.current().bind(OidcAccessToken.fromValidated(raw, validated));
+      // optional - only for outbound token propagation (@PropagateToken)
+      JCustosServiceResolver.tokenCredentialStore()
+          .bind(OidcAccessToken.fromValidated(raw, validated));
       return toSubject(validated);
     });
 ```
+
+The REST credential store is a `ThreadLocal` on the worker thread, and the
+server hands that thread to the next request. A credential bound here must
+therefore be gone when the request ends (SB61):
+
+- wire `RestTokenCredentialFilter.runWithCredential(...)` as the outermost
+  step of every route — or at least around every handler that propagates
+  a token. A request without a usable bearer token (no `Authorization`,
+  another scheme, or `Authorization` on two lines) starts its handler with
+  an empty slot, and the slot is cleared when the handler returns;
+- since 00.84.30 `RestAuthorizationFilter`, `RestAuthenticationFilter`,
+  `RestJCustosVersionFilter.allow(...)` and `RestSessionRevocation.allow(...)`
+  restore the slot to its state on entry when they return, so a token the
+  resolver bound does not survive a `401`/`403` on a pooled thread;
+- code of your own that asks the resolver outside these filters - a guard
+  that resolves the subject once more, a background re-check - wraps the
+  call in `RestCredentialSlotScope.call(() -> resolver.resolveSubject(request))`;
+- code that binds anywhere else calls `.clear()` in a `finally` of the same
+  request.
+
+Restoring the entry state keeps whatever the thread held on entry. A slot
+left filled by an unscoped call earlier on the thread is carried into the
+handler, so every resolver call has to sit inside one of these scopes, or
+inside `runWithCredential(...)`.
 
 Notes:
 

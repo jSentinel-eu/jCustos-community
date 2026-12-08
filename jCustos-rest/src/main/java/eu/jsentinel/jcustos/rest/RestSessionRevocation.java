@@ -211,6 +211,11 @@ public final class RestSessionRevocation {
    * revoked; the response is then written and the audit event published, and the caller
    * must not invoke the handler.
    *
+   * <p>SB61 (CWE-488, CWE-226): the REST credential slot is restored to its state on entry
+   * when the check returns ({@link RestCredentialSlotScope}, since 00.84.30). On a revoked
+   * session the check asks the resolver for the subject, and a token the resolver binds then
+   * must not stay on the worker thread after the {@code 401}.
+   *
    * @param resolver resolver that knows the session id of the request; non-null
    * @param request  current request; non-null
    * @param response response to populate on a refusal; non-null
@@ -220,10 +225,13 @@ public final class RestSessionRevocation {
     requireNonNull(resolver, "resolver must not be null");
     requireNonNull(request, "request must not be null");
     requireNonNull(response, "response must not be null");
-    // R5 (JS-SEC-066): called outside the filters, so the SessionInvalidated it may publish
-    // needs a correlation scope of its own; inside an open scope that scope's id is kept.
-    return RestAuditCorrelation.call(request,
-        () -> !refuseIfRevoked(resolver, request, response, null, null, null));
+    // SB61 (CWE-488): on a revoked session the check asks the resolver for the subject; a
+    // resolver that binds the token must not leave it on the worker thread after the 401.
+    return RestCredentialSlotScope.call(() ->
+        // R5 (JS-SEC-066): called outside the filters, so the SessionInvalidated it may publish
+        // needs a correlation scope of its own; inside an open scope that scope's id is kept.
+        RestAuditCorrelation.call(request,
+            () -> !refuseIfRevoked(resolver, request, response, null, null, null)));
   }
 
   /**

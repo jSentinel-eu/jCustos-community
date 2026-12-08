@@ -23,6 +23,11 @@ import java.util.Optional;
  * per-thread {@link ThreadLocal} slot. The CLI / desktop demo binds
  * via {@code StandaloneLoginFlow.bindToken(...)}; logout clears.
  *
+ * <p>The binding lives as long as the login on that thread, which suits a
+ * single-user CLI or desktop process. It is not a request scope: on the
+ * pooled worker threads of a server use the REST adapter's store, scoped
+ * by {@code RestTokenCredentialFilter} (SB61).
+ *
  * <p>Marked {@code ThreadSafeTokenCredentialStore} (see V00.74 Phase 1
  * prompt 006).
  *

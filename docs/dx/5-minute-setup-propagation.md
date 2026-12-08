@@ -105,7 +105,10 @@ Adapter-specific stores ship with each adapter:
 `VaadinSessionTokenCredentialStore` for Vaadin,
 `ThreadLocalTokenCredentialStore` for REST and standalone.
 
-## 6. Bind the token at login
+## 6. Bind the token at login — or per request in REST
+
+With a session-bound store (`VaadinSessionTokenCredentialStore`) or in a
+single-user standalone process, bind the token at login:
 
 ```java
 JCustosServiceResolver.tokenCredentialStore()
@@ -113,6 +116,14 @@ JCustosServiceResolver.tokenCredentialStore()
 ```
 
 Clear it on logout with `.clear()`.
+
+**Not in a REST service.** There the store is a `ThreadLocal` on a pooled
+worker thread; a token bound "at login" would stay on the thread and travel
+with the next caller's outbound calls (SB61). Bind per request with
+`RestTokenCredentialFilter.runWithCredential(request, handler)` as the
+outermost step of the route: it binds the request's bearer token, starts a
+request without one with an empty slot, and clears the slot when the
+handler returns.
 
 A `BearerToken` knows nothing about its audience, so pass-through
 forwards it only to calls that declare none. Bind a credential whose

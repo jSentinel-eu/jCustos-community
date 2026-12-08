@@ -70,6 +70,16 @@ import java.util.function.BooleanSupplier;
  *
  * <p>CSRF (CWE-352): a {@link RestOriginGuard} installed for the process runs first, public
  * routes included; a request it refuses gets its {@code 403} and is not evaluated further.
+ *
+ * <p>SB61 (CWE-488, CWE-226): a subject resolver may bind the validated token into the REST
+ * credential slot ({@code ThreadLocalTokenCredentialStore}) for outbound propagation. When the
+ * request is then refused - revoked or expired session, {@code 403}, step-up, deny-by-default -
+ * no handler and no {@code RestTokenCredentialFilter} runs to clear it, and the token would stay
+ * on the pooled worker thread for the next request. Every overload therefore restores that slot
+ * to its state on entry when it returns, normally or exceptionally (since 00.84.30): what the
+ * resolver or the handler bound during this call is gone, a credential an enclosing
+ * {@code RestTokenCredentialFilter} bound before the call is kept. Stores of other types (a
+ * Vaadin session store, a store of the application's own) are not touched.
  */
 public final class RestAuthorizationFilter {
 
@@ -300,9 +310,13 @@ public final class RestAuthorizationFilter {
       BooleanSupplier publicRoute,
       String operation,
       Map<String, Object> attributes) {
-    // R5 (JS-SEC-066): one correlation scope per request, closed when the handler returns
-    RestAuditCorrelation.run(request, () ->
-        authorizeInScope(request, response, handler, pair, publicRoute, operation, attributes));
+    // SB61 (CWE-488): whatever the subject resolver or the handler binds into the REST credential
+    // slot must not outlive this call - a refused request reaches no handler and no credential
+    // filter that would clear it, and the worker thread serves the next caller.
+    RestCredentialSlotScope.run(() ->
+        // R5 (JS-SEC-066): one correlation scope per request, closed when the handler returns
+        RestAuditCorrelation.run(request, () ->
+            authorizeInScope(request, response, handler, pair, publicRoute, operation, attributes)));
   }
 
   private void authorizeInScope(

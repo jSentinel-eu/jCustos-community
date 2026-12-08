@@ -30,12 +30,32 @@ import java.util.Optional;
 /**
  * Request-scope filter that binds the inbound Bearer token into a
  * {@link TokenCredentialStore} and clears it in the {@code finally}
- * block. Wire <strong>after</strong>
- * {@code RestJCustosVersionFilter} but <strong>before</strong> the
- * authorization filter / handler so the credential is available to the
- * handler and downstream propagating wrappers.
+ * block, so the credential is available to the handler and downstream
+ * propagating wrappers for exactly the duration of the request.
  *
  * <p>Pattern parallel to {@code RestJCustosVersionFilter}.
+ *
+ * <p><strong>Where to wire it (SB61, CWE-488/CWE-226).</strong> The
+ * recommended place is the <em>outermost</em> step of every route, after
+ * {@code RestJCustosVersionFilter} and around the authorisation filter and
+ * the handler. It may also run inside
+ * {@code RestAuthorizationFilter.authorizeAndHandle(...)}, around the handler
+ * alone - that is the nesting in which step 1 below finds the credential the
+ * subject resolver bound. In that nesting a request the authorisation filter
+ * refuses never reaches this filter; since 00.84.30
+ * {@code RestAuthorizationFilter} (like {@code RestAuthenticationFilter})
+ * therefore restores the REST credential slot
+ * ({@link ThreadLocalTokenCredentialStore}) to its state on entry when it
+ * returns, so a credential the resolver bound does not outlive a refused
+ * request on a pooled worker thread.
+ *
+ * <p><strong>The scope starts on entry (SB61).</strong> A request without a
+ * usable bearer token - no {@code Authorization} header, another scheme such
+ * as {@code Basic}, or {@code Authorization} on more than one line
+ * (JS-SEC-113) - runs its handler with an <em>empty</em> slot: whatever the
+ * worker thread still carries is cleared before the handler starts. Code that
+ * binds a credential from another source (a session cookie, say) must
+ * therefore bind it inside the handler, not before this filter.
  *
  * <p><strong>What is bound (JS-SEC-151, CWE-441).</strong> Since 00.84.00
  * {@code PassThroughStrategy} forwards a token for a declared audience
@@ -103,9 +123,11 @@ public final class RestTokenCredentialFilter implements HasLogger {
   }
 
   /**
-   * Binds the Bearer token (if any) and runs the supplied handler. The
-   * slot is cleared regardless of how the handler returns — normal or
-   * exceptional.
+   * Binds the Bearer token (if any) and runs the supplied handler. A request
+   * without a usable Bearer token starts the handler with an empty slot
+   * (SB61): a credential left on the worker thread by an earlier request is
+   * never visible to it. The slot is cleared regardless of how the handler
+   * returns — normal or exceptional — and also when binding itself fails.
    *
    * @param request the incoming request
    * @param handler the downstream work to run
@@ -114,8 +136,14 @@ public final class RestTokenCredentialFilter implements HasLogger {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(handler, "handler");
     Optional<String> bearer = extractor.extract(request);
-    bearer.ifPresent(this::bind);
     try {
+      if (bearer.isPresent()) {
+        bind(bearer.get());
+      } else {
+        // SB61 (CWE-488): no usable bearer - the handler starts with an empty slot, never with
+        // the credential an earlier request left on this worker thread.
+        store.clear();
+      }
       handler.run();
     } finally {
       store.clear();
