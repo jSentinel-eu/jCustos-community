@@ -38,7 +38,10 @@ import java.util.Optional;
  * is an audit listener's job (Konzept §720).
  *
  * <p>The store guarantees a stable append order so the SSE bridge can resume
- * from a {@link JCustosEventCursor}.
+ * from a {@link JCustosEventCursor}. The
+ * {@link eu.jsentinel.jcustos.events.bus.DefaultJCustosEventBus} appends the
+ * envelopes of one scope (tenant, producer) in ascending sequence (SB53, since
+ * 00.84.30), so the append order of a scope matches its signed sequence.
  *
  * <p><strong>Retention (R07, V00.76.10): unbounded by design.</strong> A
  * {@link JCustosEventCursor} is a stable append position, and {@link
@@ -58,6 +61,11 @@ public interface JCustosEventEnvelopeStore {
 
   /**
    * Appends an envelope, assigning it the next position in the stable order.
+   *
+   * <p><strong>Ordering (SB53, since 00.84.30):</strong> per scope (tenant,
+   * producer) the bus calls this method in ascending sequence, one call at a
+   * time per scope; it holds the scope's lock meanwhile. An implementation
+   * should therefore return promptly.
    *
    * <p><strong>Atomic (JS-SEC-108):</strong> the method either stores the
    * envelope and returns its position, or throws and has stored nothing — no

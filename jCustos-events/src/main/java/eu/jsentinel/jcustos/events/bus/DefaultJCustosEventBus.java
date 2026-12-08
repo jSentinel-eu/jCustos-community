@@ -50,6 +50,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
@@ -72,6 +73,23 @@ import java.util.function.Supplier;
  * log-only. A publish-side pipeline rejection additionally emits an
  * {@link EnvelopeRejectedEvent} before the {@link EventPublishException}
  * propagates unchanged.
+ *
+ * <p><strong>Ordering (SB53, since 00.84.30).</strong> Per scope (tenant,
+ * producer) envelopes are appended to the envelope store and handed to the
+ * envelope taps in ascending sequence and without gaps (the sequence of a
+ * publish that fails after its reservation is handed back and reused),
+ * however many threads publish. Reserving, signing,
+ * replay-marking, the store append and the tap fan-out run as one section
+ * under the {@link PublishPipeline}'s scope lock of the event's tenant (a
+ * bounded table of striped locks); only the sequence-independent preparation
+ * (policy check, canonicalisation, hashing, key snapshot) and the dispatch to
+ * typed listeners run outside it. Consequently an envelope tap that blocks
+ * delays every other publish of the same tenant (and of the tenants sharing
+ * its lock stripe): taps must be fast or hand off, as the shipped webhook,
+ * SIEM, OpenTelemetry and SSE taps do. A tap must not publish on the bus
+ * synchronously from {@code onEnvelope}. One producer id must not be served by
+ * two {@link PublishPipeline} instances on the same sequence store, because
+ * their locks do not see each other.
  *
  * @since 00.75.00
  */
@@ -128,17 +146,28 @@ public final class DefaultJCustosEventBus
   @Override
   public void publish(JCustosEvent event) {
     Objects.requireNonNull(event, "event");
-    SignedJCustosEventEnvelope envelope;
+    PublishPipeline.PreparedEvent prepared;
     try {
-      envelope = publishPipeline.toEnvelope(event);
+      prepared = publishPipeline.prepare(event);
     } catch (EventPublishException rejection) {
       reportPublishRejected(event, rejection.reason());
       throw rejection;
     }
-    if (envelopeStore != null) {
-      appendOrAbandon(envelope);
+    // SB53 (CWE-362): sequence reservation, store append and tap fan-out form
+    // one section per scope. Without it two threads could reserve n and n+1
+    // and deliver n+1 first; a strict consumer then rejects n+1 as a gap, and
+    // after accepting n it waits for the n+1 it has already discarded.
+    ReentrantLock scopeLock = publishPipeline.scopeLock(prepared.tenantId());
+    scopeLock.lock();
+    try {
+      SignedJCustosEventEnvelope envelope = publishPipeline.seal(prepared);
+      if (envelopeStore != null) {
+        appendOrAbandon(envelope);
+      }
+      fanOutEnvelope(envelope);
+    } finally {
+      scopeLock.unlock();
     }
-    fanOutEnvelope(envelope);
     dispatch(event);
   }
 
@@ -148,7 +177,8 @@ public final class DefaultJCustosEventBus
   // envelope is neither fanned out nor dispatched, so its sequence is handed
   // back; otherwise a strict consumer would reject everything behind the hole.
   // The append failure propagates unchanged; a failing hand-back travels with
-  // it as a suppressed exception.
+  // it as a suppressed exception. Runs under the scope lock (SB53), so no
+  // later sequence of the scope can be reserved yet and the hand-back is exact.
   private void appendOrAbandon(SignedJCustosEventEnvelope envelope) {
     try {
       envelopeStore.append(envelope);
@@ -162,9 +192,18 @@ public final class DefaultJCustosEventBus
     }
   }
 
-  // publishAsync delegates to publish() on the executor, so a pipeline
-  // rejection emits the same EnvelopeRejectedEvent there and the future
-  // completes exceptionally with the unchanged EventPublishException.
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Delegates to {@link #publish} on the configured executor, so a pipeline
+   * rejection emits the same {@link EnvelopeRejectedEvent} there and the stage
+   * completes exceptionally with the unchanged {@link EventPublishException}.
+   * Because every publish runs through the scope lock (SB53), envelopes of a
+   * scope reach the store and the taps in ascending sequence. The order in
+   * which concurrently submitted asynchronous publishes are <em>assigned</em>
+   * their sequences is the order in which the executor runs them, not the
+   * order of the calls.
+   */
   @Override
   public CompletionStage<Void> publishAsync(JCustosEvent event) {
     Objects.requireNonNull(event, "event");
@@ -251,8 +290,9 @@ public final class DefaultJCustosEventBus
     return envelopePublisherFailures.get();
   }
 
-  // Runs after the envelope-store append and before typed dispatch. A
-  // publisher failure is isolated per entry: counted, WARN-logged
+  // Runs after the envelope-store append and before typed dispatch, under the
+  // scope lock (SB53), so every tap sees a scope's envelopes in ascending
+  // sequence. A publisher failure is isolated per entry: counted, WARN-logged
   // (rate-limited), and never breaks the publish or the remaining taps.
   private void fanOutEnvelope(SignedJCustosEventEnvelope envelope) {
     for (EnvelopePublisherEntry entry : envelopePublishers) {

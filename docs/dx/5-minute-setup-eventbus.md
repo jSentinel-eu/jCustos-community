@@ -40,6 +40,27 @@ var publish = new PublishPipeline(
 var bus = new DefaultJCustosEventBus(publish);
 ```
 
+The bus may be called from any number of threads — request threads or
+`publishAsync`. Per scope (tenant, producer) it signs, stores and hands
+envelopes to the envelope taps in ascending sequence (since 00.84.30, SB53), so
+a consumer with the strict default `new SequenceValidator()` and
+`SequenceViolationStrategy.REJECT` sees no gap and no reordering. Two rules
+keep that guarantee:
+
+* **One pipeline per producer id.** Serve a producer id from exactly one
+  `PublishPipeline` instance (and the buses built on it). Two pipeline instances
+  with the same producer id on the same sequence store do not share their locks
+  and can deliver out of order again.
+* **Taps hand off, they do not block.** Store append and tap fan-out run inside
+  the per-tenant section; a tap that blocks delays every other publish of the
+  same tenant. The shipped taps (webhook, SIEM, OpenTelemetry, SSE,
+  `EventStreamPublisher`) queue internally. A tap must not publish on the bus
+  from `onEnvelope`.
+
+`publishAsync` does not keep the call order between concurrently submitted
+publishes — the sequence follows the order in which the executor runs them —
+but the store and the taps still see ascending sequences.
+
 ## 3. Subscribe + publish
 
 ```java

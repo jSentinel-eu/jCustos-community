@@ -48,6 +48,7 @@ import eu.jsentinel.jcustos.events.sequence.JCustosEventSequenceStore;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
@@ -62,10 +63,24 @@ import java.util.function.Supplier;
  * envelope does not leave a hole in the producer's sequence. An envelope that
  * was produced but could not be stored is handed back with {@link #abandon}.
  *
+ * <p><strong>Ordering (SB53, since 00.84.30).</strong> The pipeline owns a
+ * bounded table of striped locks, one stripe per tenant hash. Reserving,
+ * signing and replay-marking run under the stripe of the event's tenant, and
+ * the {@link DefaultJCustosEventBus} holds the same stripe while it appends the
+ * envelope to the envelope store and hands it to the envelope taps. Within a
+ * scope (tenant, producer) envelopes therefore leave a bus in ascending
+ * sequence, however many threads publish. The guarantee holds per pipeline
+ * instance: one producer id must not be served by two pipeline instances on
+ * the same {@link JCustosEventSequenceStore}, because their locks would not
+ * see each other.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
 public final class PublishPipeline {
+
+  /** Number of lock stripes per pipeline (SB53). */
+  static final int SCOPE_LOCK_STRIPES = 64;
 
   private final JCustosEventSigningKeyProvider signingKeyProvider;
   private final JCustosEventCanonicalizer canonicalizer;
@@ -77,6 +92,11 @@ public final class PublishPipeline {
   private final JCustosEventProducerPolicy producerPolicy;
   private final Duration ttl;
   private final Supplier<Instant> clock;
+  // SB53 (CWE-362): bounded table of striped locks, indexed by the tenant's
+  // hash — never an unbounded map per tenant. Two tenants on one stripe merely
+  // serialise against each other; correctness only needs one tenant to map to
+  // exactly one stripe.
+  private final ReentrantLock[] scopeLocks = newScopeLocks();
 
   /**
    * @param ttl the time to live every envelope is signed with
@@ -112,6 +132,12 @@ public final class PublishPipeline {
   /**
    * Runs the pipeline and returns the signed envelope.
    *
+   * <p>Reserving, signing and the replay mark run under the scope lock of the
+   * event's tenant (SB53), so concurrent callers of this pipeline receive
+   * their envelopes' sequences in the order in which they were signed. A
+   * caller that delivers envelopes itself (instead of through a
+   * {@link DefaultJCustosEventBus}) has to keep that order on its own way out.
+   *
    * @param event the event to wrap
    * @return the signed envelope
    * @throws EventPublishException if the producer may not publish this type,
@@ -120,6 +146,23 @@ public final class PublishPipeline {
    *     the two apart
    */
   public SignedJCustosEventEnvelope toEnvelope(JCustosEvent event) {
+    PreparedEvent prepared = prepare(event);
+    ReentrantLock lock = scopeLock(prepared.tenantId());
+    lock.lock();
+    try {
+      return seal(prepared);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * The sequence-independent part of a publish (SB53): policy check,
+   * well-formedness, canonicalisation, payload encoding, hashing and the key
+   * snapshot. Runs outside the scope lock; whatever fails here consumes no
+   * sequence.
+   */
+  PreparedEvent prepare(JCustosEvent event) {
     Objects.requireNonNull(event, "event");
     TenantId tenantId = event.tenantId();
 
@@ -146,12 +189,26 @@ public final class PublishPipeline {
     byte[] canonicalPayload = codec.encode(payload);
     String canonicalPayloadHash = PayloadDigest.hash(hashAlgorithm, canonicalPayload);
 
-    Instant now = clock.get();
     // R00: exactly ONE key snapshot per publish — the keyId stamp and the
     // signing key come from the same consistent read, so a concurrent key
     // rotation between the builder stage and the sign stage can never yield an
     // envelope stamped keyId=OLD but signed with NEW private material.
     SigningKeySnapshot signingKey = signingKeyProvider.signingSnapshot();
+    return new PreparedEvent(event, tenantId, canonicalPayload, canonicalPayloadHash,
+        signingKey);
+  }
+
+  /**
+   * The sequence-dependent part of a publish (SB53): reserve, build, sign and
+   * replay-mark. The caller holds {@link #scopeLock} of the prepared tenant,
+   * so no later sequence of the scope can be reserved while this runs and the
+   * hand-back on failure is exact.
+   */
+  SignedJCustosEventEnvelope seal(PreparedEvent prepared) {
+    JCustosEvent event = prepared.event();
+    TenantId tenantId = prepared.tenantId();
+    SigningKeySnapshot signingKey = prepared.signingKey();
+    Instant now = clock.get();
 
     EventSequence sequence = reserveSequence(tenantId);
     try {
@@ -171,8 +228,8 @@ public final class PublishPipeline {
           .signatureAlgorithm(signingKey.algorithm().id())
           .payloadContentType(codec.contentType())
           .payloadHashAlgorithm(hashAlgorithm)
-          .canonicalPayloadHash(canonicalPayloadHash)
-          .canonicalPayload(canonicalPayload)
+          .canonicalPayloadHash(prepared.canonicalPayloadHash())
+          .canonicalPayload(prepared.canonicalPayload())
           .signature(new byte[]{0});
 
       byte[] signatureBase = EnvelopeSignatureBase.compute(builder.build());
@@ -185,8 +242,9 @@ public final class PublishPipeline {
       // The sequence is part of the signature base, so it has to be reserved
       // before signing. If building, signing or the replay mark fails, no
       // envelope leaves this method — hand the reservation back so the next
-      // publish reuses it (best effort: a concurrent publish that already
-      // reserved a later sequence keeps the hole, see releaseReservation).
+      // publish reuses it. Under the scope lock no later sequence of this
+      // pipeline can exist yet, so the hand-back succeeds (SB53); only another
+      // pipeline instance on the same sequence store could still prevent it.
       try {
         sequenceStore.releaseReservation(tenantId, producerId, sequence);
       } catch (RuntimeException releaseFailure) {
@@ -194,6 +252,33 @@ public final class PublishPipeline {
       }
       throw failure;
     }
+  }
+
+  /**
+   * The scope lock of a tenant (SB53): one stripe of a bounded table. Held
+   * around {@link #seal} by {@link #toEnvelope}, and by the
+   * {@link DefaultJCustosEventBus} around seal, store append and envelope
+   * fan-out. Re-entrant, so {@link #toEnvelope} may run while the bus already
+   * holds it.
+   */
+  ReentrantLock scopeLock(TenantId tenantId) {
+    return scopeLocks[Math.floorMod(tenantId.hashCode(), SCOPE_LOCK_STRIPES)];
+  }
+
+  private static ReentrantLock[] newScopeLocks() {
+    ReentrantLock[] locks = new ReentrantLock[SCOPE_LOCK_STRIPES];
+    for (int i = 0; i < locks.length; i++) {
+      locks[i] = new ReentrantLock();
+    }
+    return locks;
+  }
+
+  /**
+   * Result of {@link #prepare}: everything the signed envelope needs except
+   * the sequence, the timestamps, the ids and the signature.
+   */
+  record PreparedEvent(JCustosEvent event, TenantId tenantId, byte[] canonicalPayload,
+      String canonicalPayloadHash, SigningKeySnapshot signingKey) {
   }
 
   /**
@@ -211,9 +296,13 @@ public final class PublishPipeline {
    * {@link eu.jsentinel.jcustos.events.store.JCustosEventEnvelopeStore#append}
    * throws, which by that method's contract means nothing was stored.
    *
-   * <p>Like the hand-back inside {@link #toEnvelope}, this is best effort: if a
-   * concurrent publish already reserved a later sequence, the hole stays and
-   * {@code false} is returned (see
+   * <p>Called under the scope lock of the envelope's tenant — as the
+   * {@link DefaultJCustosEventBus} does (SB53, since 00.84.30) — the hand-back
+   * is exact: no later sequence of this pipeline can have been reserved, so
+   * {@code true} is returned. {@code false} remains possible when the call is
+   * made without that lock while a concurrent publish already reserved a later
+   * sequence, or when another pipeline instance serves the same producer on
+   * the same sequence store; the hole stays then (see
    * {@link JCustosEventSequenceStore#releaseReservation}).
    *
    * @param envelope an envelope returned by {@link #toEnvelope} of this pipeline

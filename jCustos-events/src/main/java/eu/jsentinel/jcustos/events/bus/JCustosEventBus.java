@@ -44,12 +44,26 @@ public interface JCustosEventBus {
   /**
    * Publishes an event synchronously.
    *
+   * <p><strong>Ordering (SB53, since 00.84.30):</strong> per scope (tenant,
+   * producer) the signed envelopes are appended to the envelope store and
+   * handed to the envelope taps in ascending sequence, also when several
+   * threads publish concurrently. The {@link DefaultJCustosEventBus} achieves
+   * this with a per-tenant lock around reservation, signing, store append and
+   * tap fan-out; one producer id must therefore not be served by two buses or
+   * pipelines on the same sequence store.
+   *
    * @param event the event to publish
    */
   void publish(JCustosEvent event);
 
   /**
    * Publishes an event asynchronously.
+   *
+   * <p>The ordering guarantee of {@link #publish} applies: envelopes of a
+   * scope reach the store and the taps in ascending sequence. Between
+   * asynchronous publishes submitted concurrently no call order is
+   * guaranteed — the sequence follows the order in which the executor runs
+   * them.
    *
    * @param event the event to publish
    * @return a stage completing when the publish pipeline has run
@@ -83,7 +97,12 @@ public interface JCustosEventBus {
   /**
    * Subscribes an envelope tap that receives every signed envelope this bus
    * publishes — after the envelope-store append (when a store is configured),
-   * on the publish thread, synchronously. Only signed-pipeline envelopes
+   * on the publish thread, synchronously. Per scope (tenant, producer) the tap
+   * sees the envelopes in ascending sequence (SB53, since 00.84.30), because
+   * the fan-out runs inside the publish's per-tenant section; a tap must
+   * therefore be fast or hand off to a queue — a blocking tap delays every
+   * other publish of the same tenant — and must not publish on the bus from
+   * {@code onEnvelope}. Only signed-pipeline envelopes
    * reach the tap: self-observability events are dispatched directly and
    * carry no envelope, so they never fan out here.
    *

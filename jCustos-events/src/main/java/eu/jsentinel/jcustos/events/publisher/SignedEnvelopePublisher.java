@@ -33,9 +33,15 @@ import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
  * envelope-store append (when a store is configured), on the <em>publish
  * thread</em>, synchronously.
  *
- * <p>Because delivery is synchronous on the publish thread, implementations
+ * <p>Per scope (tenant, producer) the bus hands envelopes to the tap in
+ * ascending sequence (SB53, since 00.84.30): the hand-off runs inside the
+ * publish's per-tenant section, after the store append. Because delivery is
+ * synchronous on the publish thread and inside that section, implementations
  * must be fast or hand off internally (see
- * {@code EventStreamPublisher} for a ready-made asynchronous hand-off). A
+ * {@code EventStreamPublisher} for a ready-made asynchronous hand-off); a
+ * blocking tap delays every other publish of the same tenant. An internal
+ * hand-off must keep the order it received (a single FIFO queue per scope),
+ * otherwise a sequence-checking consumer rejects the overtaken envelope. A
  * {@link RuntimeException} thrown by an implementation is isolated by the bus
  * — logged and counted — and never breaks the publish.
  *
@@ -50,7 +56,8 @@ import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
 public interface SignedEnvelopePublisher {
 
   /**
-   * Handles one published signed envelope.
+   * Handles one published signed envelope. Envelopes of one scope (tenant,
+   * producer) arrive in ascending sequence.
    *
    * @param envelope the signed envelope
    */
