@@ -53,6 +53,9 @@ import java.util.function.Supplier;
  *   <li>Browser redirect scheduled via {@code Page.setLocation(...)} —
  *       the response carries the redirect, so the next request creates a
  *       fresh session even if invalidation happens below.</li>
+ *   <li>When the Vaadin session is kept open: every other UI of the session
+ *       closed through {@link VaadinLogoutGateway#closeOtherUis(String)}
+ *       (SB63, since 00.84.30).</li>
  *   <li>HTTP session invalidated (when configured).</li>
  *   <li>Vaadin session closed (when configured).</li>
  * </ol>
@@ -117,6 +120,15 @@ public final class VaadinLogoutService<U> implements LogoutService {
    * @param invalidateHttpSessionOnLogout if {@code true},
    *                                      {@link VaadinLogoutGateway#invalidateHttpSession()}
    *                                      runs after subject removal
+   *
+   * <p><strong>Keeping the session (SB63, CWE-613).</strong> With both flags
+   * {@code false} the Vaadin session and the HTTP session survive the logout as
+   * an anonymous session. Since 00.84.30 the other UIs of the session - other
+   * tabs that may still show a restricted view - are closed through
+   * {@link VaadinLogoutGateway#closeOtherUis(String)}; a custom gateway that does
+   * not implement it leaves them open and operable without a subject. Session
+   * attributes of the application survive. Prefer the default (both {@code true})
+   * unless the application needs the session after the logout.
    */
   public VaadinLogoutService(
       SubjectStore subjectStore,
@@ -142,6 +154,15 @@ public final class VaadinLogoutService<U> implements LogoutService {
    * @param invalidateHttpSessionOnLogout invalidate HttpSession flag
    * @param registry                      session registry used for
    *                                      {@link LogoutScope#AllSessionsOfSubject}
+   *
+   * <p><strong>Keeping the session (SB63, CWE-613).</strong> With both flags
+   * {@code false} the Vaadin session and the HTTP session survive the logout as
+   * an anonymous session. Since 00.84.30 the other UIs of the session - other
+   * tabs that may still show a restricted view - are closed through
+   * {@link VaadinLogoutGateway#closeOtherUis(String)}; a custom gateway that does
+   * not implement it leaves them open and operable without a subject. Session
+   * attributes of the application survive. Prefer the default (both {@code true})
+   * unless the application needs the session after the logout.
    */
   public VaadinLogoutService(
       SubjectStore subjectStore,
@@ -193,7 +214,13 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
     if (scope == LogoutScope.CurrentSession) {
       clearBoundTokenCredential();
-      gateway.redirectTo(targetRoute.get());
+      String route = targetRoute.get();
+      gateway.redirectTo(route);
+      if (!closeVaadinSessionOnLogout) {
+        // SB63 (CWE-613): the session lives on, so its other tabs must not keep their
+        // restricted views operable without a subject
+        gateway.closeOtherUis(route);
+      }
       if (invalidateHttpSessionOnLogout) {
         gateway.invalidateHttpSession();
       }

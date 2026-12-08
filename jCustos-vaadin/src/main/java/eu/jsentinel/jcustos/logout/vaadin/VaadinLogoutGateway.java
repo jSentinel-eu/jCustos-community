@@ -49,4 +49,20 @@ public interface VaadinLogoutGateway {
   default String currentSessionId() {
     return null;
   }
+
+  /**
+   * SB63 (CWE-613): closes every UI of the current Vaadin session except the one the logout
+   * runs in, and sends those tabs to {@code routePath} where a push connection can still
+   * deliver it. {@code VaadinLogoutService} calls it when the Vaadin session itself is kept
+   * open ({@code closeVaadinSessionOnLogout == false}): without it another tab of the
+   * session kept its restricted view operable after the subject was gone. The default does
+   * nothing, so gateways written before 00.84.30 stay source-compatible; such a gateway
+   * leaves the other tabs open.
+   *
+   * @param routePath the path the other tabs are sent to, the same the logout redirects to
+   * @since 00.84.30
+   */
+  default void closeOtherUis(String routePath) {
+    // no-op by default - see the Javadoc
+  }
 }

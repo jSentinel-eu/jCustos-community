@@ -89,7 +89,9 @@ final class SessionTermination {
    *       {@linkplain #UNCHECKED_REQUEST_TYPES unchecked ones} - UIDL above all.</li>
    * </ul>
    * A request without a request type outside the stream paths is a page load or a static
-   * resource and is not checked here; the navigation it leads to is.
+   * resource and is not checked here; the navigation it leads to is, and an ending found
+   * there ends the whole session - closed and invalidated, with all its UIs - just as it does
+   * here (SB63, see {@link #endOnNavigation(VaadinSession)}).
    *
    * @return {@code true} when the request has to pass the checks before it is served
    */
@@ -175,6 +177,13 @@ final class SessionTermination {
    * Best-effort removal of everything that authenticates the session bound to the current
    * thread: the subject (through {@link CurrentSubject#clear()}, JS-SEC-097), the
    * security-version snapshot and a bound token credential. Never throws.
+   *
+   * <p>SB63 (CWE-613): on its own this call leaves the session open as an anonymous one, and
+   * every other UI of the session keeps its restricted view and stays operable - the
+   * per-request checks find no subject and no snapshot any more and let its client messages
+   * pass. It is therefore only permitted together with closing the session
+   * ({@link #closeAndInvalidate(VaadinSession)}, {@link #closeInvalidateAndDestroy(VaadinSession)})
+   * or through {@link #endOnNavigation(VaadinSession)}.
    */
   static void clearIdentity(VaadinSession session) {
     // never throws; a failure is logged there - the session is closed regardless
@@ -210,6 +219,26 @@ final class SessionTermination {
         // nothing left to invalidate
       }
     }
+  }
+
+  /**
+   * SB63 (CWE-613): ends a session whose end a navigation listener found - an idle timeout,
+   * an exceeded absolute lifetime, a revocation or a security-version drift. The identity is
+   * cleared and the session closed and invalidated, so it does not live on as an anonymous
+   * one: Vaadin destroys it when the surrounding request ends, detaches all its UIs, and the
+   * next request of every other tab meets an invalidated session and receives
+   * session-expired. Until then the navigation listeners only dropped the identity for an
+   * expiry or a drift, and another tab of the session kept its restricted view operable
+   * without any further check. The caller holds the session lock; the surrounding request
+   * still renders its response (typically the login view). A {@code null} session is
+   * ignored. Never throws.
+   */
+  static void endOnNavigation(VaadinSession session) {
+    if (session == null) {
+      return;
+    }
+    clearIdentity(session);
+    closeAndInvalidate(session);
   }
 
   /**

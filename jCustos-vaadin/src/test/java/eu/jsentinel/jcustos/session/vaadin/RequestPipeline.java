@@ -136,6 +136,45 @@ final class RequestPipeline implements AutoCloseable {
     return view.cast(ui.getInternals().getActiveRouterTargetsChain().get(0));
   }
 
+  /**
+   * SB63: opens a further UI in the pipeline's session - "another tab of the same browser" -
+   * the way {@code BootstrapHandler.createAndInitUI} does: a new UI with the next id, added
+   * to the session, with the service's UI-init listeners fired, so the navigation listeners
+   * of the checks are registered on it. Runs on the test thread, which holds the session lock.
+   */
+  UI openUi() {
+    reacquireLock();
+    MockedUI tab = new MockedUI();
+    tab.getInternals().setSession(session);
+    tab.doInit(VaadinRequest.getCurrent(), session.getNextUIid(), "ROOT-tab-" + session.getUIs().size());
+    session.addUI(tab);
+    service.fireUIInitListeners(tab);
+    return tab;
+  }
+
+  /**
+   * SB63: navigates {@code tab} on the test thread, as a navigation that no checked request
+   * precedes does - the page load with {@code eagerServerLoad}, or a server-side
+   * {@code UI.navigate} in {@code ui.access}. The pipeline's own UI stays the current one
+   * afterwards.
+   */
+  void navigate(UI tab, Class<? extends Component> view) {
+    reacquireLock();
+    UI.setCurrent(tab);
+    try {
+      tab.navigate(view);
+    } finally {
+      UI.setCurrent(ui);
+    }
+  }
+
+  /** As {@link #fire(Component, String)}, for a component of {@code tab}. */
+  Exchange fire(UI tab, Component component, String eventName) {
+    reacquireLock();
+    int node = component.getElement().getNode().getId();
+    return uidl(tab, "{\"type\":\"event\",\"node\":" + node + ",\"event\":\"" + eventName + "\",\"data\":{}}");
+  }
+
   /** A second, independent session of the same service - "another browser". */
   SessionObjects newSession() {
     SessionObjects objects = MockVaadin.createSessionObjects(service);
@@ -175,13 +214,18 @@ final class RequestPipeline implements AutoCloseable {
 
   /** Sends one UIDL request with the given RPC invocation through {@code handleRequest}. */
   Exchange uidl(String rpcJson) {
+    return uidl(ui, rpcJson);
+  }
+
+  /** As {@link #uidl(String)}, as a message of {@code tab}. */
+  Exchange uidl(UI tab, String rpcJson) {
     reacquireLock();
-    String body = "{\"csrfToken\":\"" + ui.getCsrfToken() + "\",\"rpc\":[" + rpcJson + "],\"syncId\":"
-        + ui.getInternals().getServerSyncId() + ",\"clientId\":"
-        + (ui.getInternals().getLastProcessedClientToServerId() + 1) + "}";
+    String body = "{\"csrfToken\":\"" + tab.getCsrfToken() + "\",\"rpc\":[" + rpcJson + "],\"syncId\":"
+        + tab.getInternals().getServerSyncId() + ",\"clientId\":"
+        + (tab.getInternals().getLastProcessedClientToServerId() + 1) + "}";
     BodyRequest raw = new BodyRequest(httpSession, "POST", body);
     raw.setParameter("v-r", "uidl");
-    raw.setParameter("v-uiId", String.valueOf(ui.getUIId()));
+    raw.setParameter("v-uiId", String.valueOf(tab.getUIId()));
     return send(raw, true);
   }
 

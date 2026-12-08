@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.session.vaadin.RequestPipeline.Exchange;
 import eu.jsentinel.jcustos.session.vaadin.RequestPipeline.PushOutcome;
 import eu.jsentinel.jcustos.session.vaadin.SessionLifetimePipelineTest.LockRecordingSubjectStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
+import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.router.Route;
 import com.vaadin.flow.server.VaadinSession;
@@ -87,7 +88,7 @@ class JCustosVersionEnforcerPipelineTest {
     JCustosVersionEnforcerListener listener = new JCustosVersionEnforcerListener(
         new JCustosVersionEnforcer(versionStore, audit), DriftLoginView.class);
     pipeline = RequestPipeline.start(Clock.systemUTC(), List.of(listener::register),
-        DriftWorkView.class, DriftLoginView.class);
+        DriftWorkView.class, DriftLoginView.class, DriftPublicView.class);
     session = pipeline.session();
     view = pipeline.navigate(DriftWorkView.class);
 
@@ -156,6 +157,30 @@ class JCustosVersionEnforcerPipelineTest {
     assertFalse(outcome.sessionFound(), "the push handler must find no session to run the RPC in");
     assertEquals("alice", audit.single(SessionStale.class).subjectId());
     assertTrue(subjects.currentSubject(String.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SB63 (3) a drift found by a navigation ends the session for every tab")
+  void drift_foundOnNavigation_endsTheOtherTabsToo() {
+    UI otherTab = pipeline.openUi();
+    versionStore.increment(ALICE_KEY);
+
+    // a navigation that no checked request precedes: the page load with eagerServerLoad
+    pipeline.navigate(otherTab, DriftPublicView.class);
+
+    assertEquals("alice", audit.single(SessionStale.class).subjectId());
+    assertTrue(subjects.currentSubject(String.class).isEmpty(), "the subject is dropped");
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(),
+        "a drifted session must not live on as an anonymous one");
+
+    Exchange click = pipeline.fire(view, "privileged");
+    assertNull(click.failure(), "the request must not fail");
+    assertTrue(click.sessionExpired(), "the other tab must receive session-expired: " + click.body());
+    assertEquals(0, DriftWorkView.ACTIONS.get(), "the restricted view of the other tab must not execute");
+  }
+
+  @Route("sb63-drift-public")
+  public static class DriftPublicView extends Div {
   }
 
   @Route("sa55-drift-work")

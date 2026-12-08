@@ -60,10 +60,16 @@ import static java.util.Objects.requireNonNull;
  *       actually enforced, not just deflected once (JS-SEC-002 / CWE-613).</li>
  *   <li>The recorded snapshot is cleared from the session, and a bound token
  *       credential is dropped as on the other paths (exit review RF20,
- *       CWE-613): the session stays open on the login view, and outbound
- *       propagation must not keep using the old bearer token there.</li>
+ *       CWE-613).</li>
+ *   <li>The Vaadin session is closed and the HTTP session invalidated, as on
+ *       a client message (SB63, CWE-613): a drifted session does not live on
+ *       as an anonymous one in which the other tabs keep their restricted
+ *       views. Vaadin destroys it when the navigating request ends; the next
+ *       request of every other tab receives session-expired. Until 00.84.30
+ *       the session stayed open on the login view.</li>
  *   <li>{@code BeforeEnterEvent#rerouteTo} sends the user to the
- *       supplied target — typically the login view.</li>
+ *       supplied target — typically the login view, which the navigating
+ *       request still renders.</li>
  * </ol>
  *
  * <p>On drift during a client message (a UIDL request, or a message that arrives through
@@ -136,10 +142,14 @@ public final class JCustosVersionEnforcerListener
       // granted against the stale subject, so revocation was never enforced
       // beyond the single reroute.
       // JS-SEC-097: best effort through the shared facade; a failure never blocks the reroute.
-      // The snapshot is cleared so subsequent requests aren't re-checked against the stale
-      // value while the user is on the login page. RF20 (CWE-613): the bound token credential
-      // goes as well - the UIDL, push and bridge paths dropped it, this one kept it.
-      SessionTermination.clearIdentity(VaadinSession.getCurrent());
+      // RF20 (CWE-613): the bound token credential goes as well - the UIDL, push and bridge
+      // paths dropped it, this one kept it.
+      // SB63 (CWE-613): the title of JS-SEC-002 already asked for the session to be
+      // invalidated. Dropping only the identity left the session open as an anonymous one;
+      // with the snapshot gone no later check found the drift again, and another tab of the
+      // session kept its restricted view operable. The session is closed and invalidated,
+      // as the request handler does.
+      SessionTermination.endOnNavigation(VaadinSession.getCurrent());
       event.rerouteTo(rerouteTargetOnStale);
     }
   }

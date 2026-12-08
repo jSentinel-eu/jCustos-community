@@ -127,6 +127,14 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   push messages, downloads (JS-SEC-155) - as soon as a `JCustosVersionStore` is registered.
   Register the store as an `ObservableJCustosVersionStore` and the open session of a user whose
   roles change ends at once instead of on the next click (R8, see below).
+- **An ended session ends for every tab.** Since 00.84.30 an idle timeout, an exceeded
+  absolute lifetime, a revocation or a drift that a navigation finds first - a page load with
+  `vaadin.eagerServerLoad=true`, or a server-side `UI.navigate` in `ui.access` - closes the
+  Vaadin session and invalidates the HTTP session, exactly as a client message does; the
+  navigating tab still shows the login view, every other tab receives session-expired with its
+  next request. Session attributes of the application go with it (SB63). A
+  `VaadinLogoutService` built with `closeVaadinSessionOnLogout = false` closes the other UIs of
+  the session; a custom `VaadinLogoutGateway` has to implement `closeOtherUis(String)` for that.
 - **Session cookie.** Give the application its own cookie name in `web.xml`
   (`<cookie-config><name>MYAPP_SESSION</name><http-only>true</http-only><secure>true</secure>`),
   never the shared `JSESSIONID`.

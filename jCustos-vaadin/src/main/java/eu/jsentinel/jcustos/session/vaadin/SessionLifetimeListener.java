@@ -90,10 +90,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>emits a {@link SessionExpired} audit event with an {@code IdleTimeout} or
  *       {@code AbsoluteLifetimeExceeded} reason, or {@code SessionInvalidated} with the
  *       reason {@code Revoked};</li>
+ *   <li>closes the Vaadin session and invalidates the HTTP session - on a navigation as well
+ *       as on a client message, whatever the reason (SB63; until 00.84.30 a navigation closed
+ *       the session for a revocation only and left it open, anonymous and with all its other
+ *       UIs, after an idle timeout or an exceeded lifetime);</li>
  *   <li>on a navigation forwards to the configured {@link LoginView} (resolved through the
- *       registered {@link LoginListener}); on a client message closes the Vaadin session,
- *       invalidates the HTTP session and answers with Vaadin's session-expired message
- *       <em>instead of</em> executing the message (JS-SEC-155).</li>
+ *       registered {@link LoginListener}) - the surrounding request still renders it, and
+ *       the next request of every other tab of the session receives session-expired; on a
+ *       client message answers with Vaadin's session-expired message <em>instead of</em>
+ *       executing the message (JS-SEC-155).</li>
  * </ol>
  *
  * <p><strong>Locking (JS-SEC-155, CWE-667).</strong> Vaadin calls a plain request handler
@@ -196,10 +201,9 @@ public class SessionLifetimeListener
       return;
     }
     endIfDue(session, VaadinRequest.getCurrent(), true).ifPresent(ending -> {
-      if (ending.revoked()) {
-        // JS-SEC-131 (CWE-613): a revoked session does not live on as an anonymous one.
-        SessionTermination.closeAndInvalidate(session);
-      }
+      // JS-SEC-131 / SB63 (CWE-613): an ended session - revoked, idle or past its lifetime -
+      // does not live on as an anonymous one; its other UIs go with it.
+      SessionTermination.endOnNavigation(session);
       forwardToLogin(event);
     });
   }

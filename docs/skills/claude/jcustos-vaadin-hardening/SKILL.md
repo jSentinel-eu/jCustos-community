@@ -143,6 +143,9 @@ Admin → /admin/roles → revokes role from user X
 User X without push, or on another node, clicks or navigates
   → JCustosVersionEnforcerListener (request handler / beforeEnter)
     → snapshot != current → session ended, reroute to {{SUBJECT_PREFIX}}LoginView
+      (on a navigation too since 00.84.30, SB63: the Vaadin session is closed and
+      the HTTP session invalidated, so every other tab of the session receives
+      session-expired instead of living on as an anonymous one)
     → audit SessionStale event
 ```
 

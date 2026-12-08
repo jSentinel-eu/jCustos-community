@@ -61,6 +61,7 @@ class VaadinLogoutServiceTest {
     assertEquals("/login", gateway.redirectTarget);
     assertEquals(1, gateway.closedVaadin);
     assertEquals(1, gateway.invalidatedHttp);
+    assertEquals(0, gateway.closedOtherUis, "closing the session takes every UI with it (SB63)");
     // redirect must happen before invalidation, so the response carries it
     assertTrue(gateway.redirectAt < gateway.invalidatedHttpAt);
     assertTrue(gateway.redirectAt < gateway.closedVaadinAt);
@@ -80,6 +81,9 @@ class VaadinLogoutServiceTest {
     assertEquals("/login", gateway.redirectTarget);
     assertEquals(0, gateway.closedVaadin);
     assertEquals(0, gateway.invalidatedHttp);
+    // SB63 (CWE-613): the session lives on, its other tabs must not
+    assertEquals(1, gateway.closedOtherUis);
+    assertEquals("/login", gateway.otherUisTarget);
   }
 
   @Test
@@ -94,6 +98,9 @@ class VaadinLogoutServiceTest {
 
     assertEquals(1, gateway.invalidatedHttp);
     assertEquals(0, gateway.closedVaadin);
+    assertEquals(1, gateway.closedOtherUis, "the Vaadin session is kept open, so its other UIs are closed (SB63)");
+    // closed while the session can still be read
+    assertTrue(gateway.closedOtherUisAt < gateway.invalidatedHttpAt);
   }
 
   @Test
@@ -274,6 +281,16 @@ class VaadinLogoutServiceTest {
     @Override public void invalidateHttpSession() {
       invalidatedHttp++;
       invalidatedHttpAt = ++counter;
+    }
+
+    int closedOtherUis;
+    String otherUisTarget;
+    long closedOtherUisAt;
+
+    @Override public void closeOtherUis(String routePath) {
+      closedOtherUis++;
+      otherUisTarget = routePath;
+      closedOtherUisAt = ++counter;
     }
 
     String sessionId;

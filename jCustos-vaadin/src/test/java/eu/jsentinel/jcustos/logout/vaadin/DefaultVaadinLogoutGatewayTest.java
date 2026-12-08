@@ -61,4 +61,10 @@ class DefaultVaadinLogoutGatewayTest {
   void invalidateHttpSession_noSession() {
     assertDoesNotThrow(gateway::invalidateHttpSession);
   }
+
+  @Test
+  @DisplayName("SB63: closeOtherUis is a safe no-op when no current session is bound")
+  void closeOtherUis_noSession() {
+    assertDoesNotThrow(() -> gateway.closeOtherUis("/login"));
+  }
 }

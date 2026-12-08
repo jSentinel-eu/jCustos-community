@@ -16,16 +16,19 @@
  */
 package eu.jsentinel.jcustos.logout.vaadin;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.WrappedSession;
+
+import java.util.List;
 
 /**
  * Default {@link VaadinLogoutGateway} backed by the static Vaadin APIs.
  * Calls become safe no-ops when there is no current UI / session, so the
  * gateway can be invoked from background threads without blowing up.
  */
-public final class DefaultVaadinLogoutGateway implements VaadinLogoutGateway {
+public final class DefaultVaadinLogoutGateway implements VaadinLogoutGateway, HasLogger {
 
   @Override
   public void redirectTo(String routePath) {
@@ -39,6 +42,58 @@ public final class DefaultVaadinLogoutGateway implements VaadinLogoutGateway {
   public void closeVaadinSession() {
     VaadinSession session = VaadinSession.getCurrent();
     if (session != null) session.close();
+  }
+
+  /**
+   * SB63 (CWE-613): under the session lock, every UI of the current session other than
+   * {@link UI#getCurrent()} is closed and removed from the session at once, so a client
+   * message it sends afterwards finds no UI and is answered with Vaadin's UI-not-found
+   * message instead of being executed. A UI with an active push connection is first sent to
+   * {@code routePath} and pushed, so the tab visibly leaves its view (best effort); every
+   * other tab learns of the logout with its next request. Without a current UI - a logout
+   * from a background thread - all UIs of the session are closed. A no-op without a current
+   * session. Never throws.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public void closeOtherUis(String routePath) {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) return;
+    UI current = UI.getCurrent();
+    session.lock();
+    try {
+      for (UI other : List.copyOf(session.getUIs())) {
+        if (other != current) {
+          closeAndRemove(session, other, routePath);
+        }
+      }
+    } catch (RuntimeException closeFailure) {
+      logger().warn("Closing the other UIs of the session after a logout failed ({})",
+          closeFailure.getClass().getName());
+    } finally {
+      session.unlock();
+    }
+  }
+
+  private void closeAndRemove(VaadinSession session, UI other, String routePath) {
+    try {
+      other.accessSynchronously(() -> {
+        if (routePath != null && other.getPushConfiguration().getPushMode().isEnabled()
+            && other.getInternals().getPushConnection() != null
+            && other.getInternals().getPushConnection().isConnected()) {
+          other.getPage().setLocation(routePath);
+          other.push();
+        }
+        other.close();
+        session.removeUI(other);
+      });
+    } catch (RuntimeException closeFailure) {
+      // the next UI is closed regardless; this one at least stays marked as closing
+      logger().warn("A UI of the session could not be closed after a logout ({})",
+          closeFailure.getClass().getName());
+      other.close();
+    }
   }
 
   @Override

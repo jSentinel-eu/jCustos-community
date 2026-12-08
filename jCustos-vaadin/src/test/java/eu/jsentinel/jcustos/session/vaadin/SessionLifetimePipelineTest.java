@@ -22,12 +22,16 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
+import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.logout.vaadin.DefaultVaadinLogoutGateway;
+import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.RequestPipeline.Exchange;
 import eu.jsentinel.jcustos.session.vaadin.RequestPipeline.PushOutcome;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import com.vaadin.flow.component.PushConfiguration;
+import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.router.Route;
 import com.vaadin.flow.server.VaadinSession;
@@ -52,6 +56,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -87,8 +92,9 @@ class SessionLifetimePipelineTest {
         new TimeoutSessionPolicy.Config(IDLE, ABSOLUTE, true, "/login"), clock, audit));
     SubjectStores.setSubjectStore(subjects);
     WorkView.ACTIONS.set(0);
+    LogoutView.logoutService = null;
 
-    pipeline = RequestPipeline.start(clock, WorkView.class);
+    pipeline = RequestPipeline.start(clock, WorkView.class, PublicView.class, LogoutView.class);
     session = pipeline.session();
     view = pipeline.navigate(WorkView.class);
     audit.clear();
@@ -295,6 +301,83 @@ class SessionLifetimePipelineTest {
     assertFalse(listener.warnIfWebSocketOnly(push), "without push there is no push transport");
   }
 
+  // ── SB63: an ending found on the navigation path, second UI of the session ──
+
+  @Test
+  @DisplayName("SB63 (1) an idle timeout found by a navigation ends the session for every tab")
+  void idleTimeout_foundOnNavigation_endsTheOtherTabsToo() {
+    login("alice");
+    UI otherTab = pipeline.openUi();
+    assertEquals(2, session.getUIs().size());
+
+    clock.advance(IDLE.plusMinutes(1));
+    // a navigation that no checked request precedes: the page load with eagerServerLoad
+    pipeline.navigate(otherTab, PublicView.class);
+
+    assertEquals(SessionExpired.REASON_IDLE_TIMEOUT, audit.single(SessionExpired.class).reason());
+    assertTrue(subjects.currentSubject(String.class).isEmpty(), "the subject is dropped");
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(),
+        "an expired session must not live on as an anonymous one");
+    assertRestrictedTabIsDead();
+  }
+
+  @Test
+  @DisplayName("SB63 (2) an exceeded absolute lifetime found by a navigation ends the session for every tab")
+  void absoluteLifetime_foundOnNavigation_endsTheOtherTabsToo() {
+    login("alice");
+    UI otherTab = pipeline.openUi();
+    for (int i = 0; i < 28; i++) {
+      clock.advance(Duration.ofMinutes(25));
+      assertFalse(pipeline.fire(view, "privileged").sessionExpired(), "click " + i);
+    }
+    clock.advance(Duration.ofMinutes(25));
+    WorkView.ACTIONS.set(0);
+
+    pipeline.navigate(otherTab, PublicView.class);
+
+    assertEquals(SessionExpired.REASON_ABSOLUTE_LIFETIME, audit.single(SessionExpired.class).reason());
+    assertNotEquals(VaadinSessionState.OPEN, session.getState());
+    assertRestrictedTabIsDead();
+  }
+
+  @Test
+  @DisplayName("SB63 (5) a logout that keeps the session closes the other tabs of the session")
+  void logoutKeepingTheSession_closesTheOtherTabs() {
+    login("alice");
+    UI otherTab = pipeline.openUi();
+    pipeline.navigate(otherTab, LogoutView.class);
+    LogoutView logoutView = (LogoutView) otherTab.getInternals().getActiveRouterTargetsChain().get(0);
+    LogoutView.logoutService = new VaadinLogoutService<>(subjects, String.class,
+        new DefaultVaadinLogoutGateway(), "/login", false, false);
+
+    Exchange logout = pipeline.fire(otherTab, logoutView, "logout");
+
+    assertNull(logout.failure());
+    assertFalse(logout.internalError(), logout.body());
+    assertTrue(subjects.currentSubject(String.class).isEmpty(), "the subject is dropped");
+    assertEquals(VaadinSessionState.OPEN, session.getState(), "both flags false: the session is kept");
+    assertNotNull(session.getSession(), "both flags false: the HTTP session is kept");
+    assertFalse(session.getUIs().contains(pipeline.ui()), "the other tab is closed and removed");
+    assertTrue(session.getUIs().contains(otherTab), "the tab the logout ran in stays");
+
+    Exchange click = pipeline.fire(view, "privileged");
+    assertNull(click.failure());
+    assertEquals(0, WorkView.ACTIONS.get(), "the closed tab's restricted view must not execute: " + click.body());
+  }
+
+  /**
+   * The restricted tab of the ended session: its next client message, which before SB63
+   * passed every check and ran the privileged listener, meets an ended session.
+   */
+  private void assertRestrictedTabIsDead() {
+    int before = WorkView.ACTIONS.get();
+    Exchange click = pipeline.fire(view, "privileged");
+
+    assertNull(click.failure(), "the request must not fail");
+    assertTrue(click.sessionExpired(), "the other tab must receive session-expired: " + click.body());
+    assertEquals(before, WorkView.ACTIONS.get(), "the restricted view of the other tab must not execute");
+  }
+
   // ── helpers ────────────────────────────────────────────────────
 
   /** Binds the subject on the test thread, which holds the session lock like a login RPC. */
@@ -309,6 +392,22 @@ class SessionLifetimePipelineTest {
 
     public WorkView() {
       getElement().addEventListener("privileged", event -> ACTIONS.incrementAndGet());
+    }
+  }
+
+  /** SB63: any other view - the tab that navigates. */
+  @Route("sb63-public")
+  public static class PublicView extends Div {
+  }
+
+  /** SB63: a view whose {@code logout} event runs the configured logout service. */
+  @Route("sb63-logout")
+  public static class LogoutView extends Div {
+    static volatile VaadinLogoutService<String> logoutService;
+
+    public LogoutView() {
+      getElement().addEventListener("logout",
+          event -> logoutService.logout(SubjectId.of("alice"), LogoutScope.CurrentSession));
     }
   }
 
