@@ -30,7 +30,10 @@
  *   <li>{@link eu.jsentinel.jcustos.events.integration.AuditEventBusListener}
  *       + {@link eu.jsentinel.jcustos.events.integration.AuditEventMapper}
  *       — audit as a separate bus <em>consumer</em>, mapping bus events to the
- *       core audit model with sink-failure isolation.</li>
+ *       core audit model with sink-failure isolation. Since 00.84.30 (SB52)
+ *       each event is audited by the service of its own tenant
+ *       ({@link eu.jsentinel.jcustos.events.integration.AuditServiceResolver},
+ *       {@code resolving(...)}, {@code forTenant(...)}).</li>
  *   <li>{@link eu.jsentinel.jcustos.events.integration.JCustosEventBusFeatureFlag}
  *       + {@link eu.jsentinel.jcustos.events.integration.FeatureFlaggedEventPublisher}
  *       — gate event emission behind {@code jcustos.events.bus.enabled} so

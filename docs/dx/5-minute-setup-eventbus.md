@@ -69,6 +69,42 @@ new AuditEventBusListener(audit).subscribeTo(bus);
 `LoginSucceeded` / `LoginFailed` / `PermissionDenied` events are mapped to the
 core `AuditEvent` model; a throwing audit sink is isolated.
 
+The bus delivers the events of every tenant to every listener, and the core
+`AuditEvent` carries no tenant, so the listener assigns each event to the audit
+service of the event's own tenant (since 00.84.30, SB52). The single-service
+form above is for single-tenant installations: it audits only the tenant the
+service is bound to (`StoreBackedJCustosAuditService.tenant()`, otherwise
+`TenantId.DEFAULT`). Events of any other tenant are dropped, counted
+(`unresolvedTenantDrops()`) and reported once per tenant as
+`events/audit-tenant-unresolved` at `WARN`.
+
+Multi-tenant hosts resolve the service per tenant:
+
+```java
+Map<TenantId, JCustosAuditService> auditByTenant = /* one service per tenant */;
+AuditEventBusListener
+    .resolving(tenant -> Optional.ofNullable(auditByTenant.get(tenant)))
+    .subscribeTo(bus);
+```
+
+or subscribe one listener per tenant, each ignoring the events of the others:
+
+```java
+AuditEventBusListener.forTenant(TenantId.of("tenant-a"), auditOfTenantA).subscribeTo(bus);
+AuditEventBusListener.forTenant(TenantId.of("tenant-b"), auditOfTenantB).subscribeTo(bus);
+```
+
+An event whose tenant the resolver does not know is never recorded under
+another tenant: it is dropped, counted and reported like above. A resolver that
+throws is isolated like a failing audit sink (`events/audit-resolver-failed`).
+
+> **Upgrading from 00.84.20 or earlier:** the single-service constructors used
+> to record the events of *every* tenant in the one service. A host that audited
+> events of tenants other than the one the service is bound to through
+> `new AuditEventBusListener(audit)` must switch to `resolving(...)` or
+> `forTenant(...)`; otherwise those events are now missing from the audit trail
+> (with the `WARN` above).
+
 ## 5. Verify an incoming envelope (consumer side)
 
 A remote consumer (e.g. a Vaadin app) verifies envelopes it receives:

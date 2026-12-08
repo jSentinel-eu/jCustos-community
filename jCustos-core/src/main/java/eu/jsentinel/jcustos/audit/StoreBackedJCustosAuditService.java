@@ -36,8 +36,14 @@ import static java.util.Objects.requireNonNull;
  * The service is bound to one {@link TenantId} at construction time —
  * single-tenant applications use the no-argument constructor and the
  * resolved tenant defaults to {@link TenantId#DEFAULT}. Multi-tenant
- * applications instantiate one service per tenant or wrap this class
- * with a tenant-resolving facade.
+ * applications instantiate one service per tenant. Note that a
+ * tenant-resolving facade behind {@link JCustosAuditService#publish(AuditEvent)}
+ * cannot work on its own: neither that method nor {@link AuditEvent} carries
+ * the tenant. Events from the security event bus are routed per tenant by
+ * {@code AuditEventBusListener.resolving(...)} or
+ * {@code AuditEventBusListener.forTenant(...)} in {@code jCustos-events}
+ * (SB52); the single-service {@code AuditEventBusListener} audits only the
+ * tenant returned by {@link #tenant()}.
  *
  * <p>Failures propagating from the underlying store are swallowed in
  * {@link #publish(AuditEvent)} so audit failure cannot break the
@@ -127,8 +133,9 @@ public final class StoreBackedJCustosAuditService implements JCustosAuditService
   }
 
   /**
-   * Returns the tenant this service is bound to. Test seam / debug
-   * accessor.
+   * Returns the tenant this service is bound to. Also read by the
+   * single-service {@code AuditEventBusListener}, which audits only the
+   * bus events of this tenant (SB52).
    *
    * @return tenant scope
    */

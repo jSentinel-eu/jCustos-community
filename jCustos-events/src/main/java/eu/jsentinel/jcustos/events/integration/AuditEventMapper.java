@@ -45,6 +45,12 @@ import java.util.Optional;
  * <p>Events without an audit counterpart map to {@link Optional#empty()} and are
  * skipped by the listener; the audit model can grow counterparts over time.
  *
+ * <p>The mapped {@link AuditEvent} does not carry the bus event's
+ * {@link JCustosEvent#tenantId() tenant} — the core audit model has no tenant
+ * field. The tenant assignment is made by {@link AuditEventBusListener}, which
+ * hands each mapped event to the audit service of the event's own tenant
+ * (SB52).
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
