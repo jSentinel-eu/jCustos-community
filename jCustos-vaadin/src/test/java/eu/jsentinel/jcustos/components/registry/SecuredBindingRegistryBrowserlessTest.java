@@ -152,6 +152,7 @@ class SecuredBindingRegistryBrowserlessTest extends BrowserlessTest {
     assertEquals(2, SecuredVisibility.refreshAll(ui));
 
     assertFalse(broken.isVisible(), "fail closed: a binding that cannot be evaluated is hidden");
+    assertFalse(broken.isEnabled(), "SB64: and disabled, so a parent such as Tabs refuses it");
     assertFalse(button.isEnabled(), "the other binding is still refreshed");
   }
 
@@ -215,6 +216,8 @@ class SecuredBindingRegistryBrowserlessTest extends BrowserlessTest {
 
     assertFalse(panel.isVisible(), "fail closed across bindings: alice holds the role, the other "
         + "binding cannot be evaluated");
+    assertFalse(panel.isEnabled(), "SB64: the binding that cannot be evaluated also disables the "
+        + "panel; the allowing binding does not re-enable it");
   }
 
   @Test

@@ -490,6 +490,28 @@ Tabs-based drawer instead, swap `SecuredUi.link(...)` for tabs
 with `SecuredUi.menuItem(...)` — the visibility discipline is the
 same.
 
+### Secured tabs: bind the content as well
+
+`SecuredUi.component(tab).requiresRole("ADMIN").bind()` protects the
+`Tab` and its children, not the content a `TabSheet` (or a
+`SelectedChangeListener` of `Tabs`) shows when the tab is selected.
+Selecting a tab is a sync of the `selected` property of the parent
+`Tabs`, which Vaadin refuses only for a **disabled** tab. Since
+00.84.30 a denied component is disabled in the default (hide) mode as
+well as hidden (SB64); until then a hidden, enabled tab could be
+selected from the browser console and its content attached. Bind the
+content container with the same requirement too:
+
+```java
+Div adminPanel = new Div();
+Tab adminTab = sheet.add("Administration", adminPanel);
+SecuredUi.component(adminTab).requiresRole("ADMIN").bind();
+SecuredUi.component(adminPanel).requiresRole("ADMIN").bind();
+```
+
+A custom `SecuredVisibility.Target` now receives `setEnabled(false)`
+on a hide denial (before: `setEnabled(true)`).
+
 ### Demo accounts with known passwords
 
 `InMemoryUserDirectory` creates `admin / admin` and `user / user` only

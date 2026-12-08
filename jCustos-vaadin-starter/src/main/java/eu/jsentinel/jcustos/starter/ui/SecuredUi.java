@@ -109,6 +109,20 @@ public final class SecuredUi {
    *   layout.add(SecuredUi.component(form).requiresRole("ADMIN").bind());
    * </pre>
    *
+   * <p>The binding protects the component and its children. It does not protect content that a
+   * parent container assigns to the component: the content of a {@code TabSheet} tab, or what
+   * a {@code SelectedChangeListener} of {@code Tabs} shows when the tab is selected. Since
+   * 00.84.30 a denied component is disabled in both modes where it supports
+   * {@code HasEnabled}, so {@code Tabs} refuses a client-side selection of a denied
+   * {@code Tab} (SB64). Bind the content container with the same requirement as well:
+   *
+   * <pre>
+   *   Div adminPanel = new Div();
+   *   Tab adminTab = sheet.add("Administration", adminPanel);
+   *   SecuredUi.component(adminTab).requiresRole("ADMIN").bind();
+   *   SecuredUi.component(adminPanel).requiresRole("ADMIN").bind();
+   * </pre>
+   *
    * @param component non-null Vaadin component
    * @param <C>       concrete component type — preserved through bind()
    * @return secured-component builder
@@ -403,7 +417,16 @@ public final class SecuredUi {
    * {@code setEnabled(false)}. Otherwise the disabled-mode falls back
    * to hide. A denied component without {@code HasEnabled} - a
    * {@code Composite}, a custom {@code @Tag} component, an {@code Icon} -
-   * is hidden in both modes (JS-SEC-153).
+   * is hidden in both modes (JS-SEC-153). In the default mode (hide) a
+   * denied component with {@code HasEnabled} is disabled as well as
+   * hidden, since 00.84.30 (SB64): {@code Tabs} and {@code TabSheet}
+   * accept a client-side selection of a hidden, enabled {@code Tab}.
+   *
+   * <p>The binding protects the component and its children, not content
+   * a parent container assigns to it (the content of a {@code TabSheet}
+   * tab, content shown by a {@code SelectedChangeListener}). Bind that
+   * content with the same requirement too; see
+   * {@link SecuredUi#component(Component)}.
    *
    * @param <C> concrete component type — preserved through {@code bind()}
    *

@@ -162,6 +162,12 @@ final class PolicyVisibility {
 
   private static void denyVisible(Component c, SecuredVisibilityMode mode) {
     if (mode == SecuredVisibilityMode.HIDE) {
+      // SB64 (CWE-602, CWE-285): hidden and disabled, as SecuredVisibility.apply does. Tabs
+      // and TabSheet accept a client-side selection of a hidden, enabled Tab and attach its
+      // content; a disabled Tab they refuse. setVisible(false) stays the last call.
+      if (c instanceof com.vaadin.flow.component.HasEnabled he) {
+        he.setEnabled(false);
+      }
       c.setVisible(false);
       return;
     }

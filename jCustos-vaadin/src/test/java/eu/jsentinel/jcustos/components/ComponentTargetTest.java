@@ -18,12 +18,15 @@ package eu.jsentinel.jcustos.components;
 
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import com.vaadin.flow.component.Component;
+import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.HasEnabled;
 import com.vaadin.flow.component.Tag;
 import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.html.Div;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -92,6 +95,41 @@ class ComponentTargetTest {
         Optional::empty);
 
     assertFalse(widget.isVisible());
+  }
+
+  @Test
+  @DisplayName("SB64: HIDE on denial leaves a HasEnabled component hidden and disabled; admission restores both")
+  void hideMode_hasEnabled_hiddenAndDisabled_admissionRestores() {
+    Button button = new Button("Administration");
+    ComponentTarget target = new ComponentTarget(button);
+    SecuredVisibility.Requirement admin = SecuredVisibility.Requirement.role(new RoleName("ADMIN"));
+
+    SecuredVisibility.apply(target, admin, SecuredVisibilityMode.HIDE, Optional::empty);
+
+    assertFalse(button.isVisible());
+    assertFalse(button.isEnabled(),
+        "a hidden but enabled child is still selectable through its parent (Tabs, TabSheet)");
+
+    SecuredVisibility.apply(target, admin, SecuredVisibilityMode.HIDE,
+        () -> Optional.of(new SecuredVisibility.JCustosView(
+            () -> List.of(new RoleName("ADMIN")), List::of)));
+
+    assertTrue(button.isVisible(), "R8: a later admission shows the component again");
+    assertTrue(button.isEnabled(), "R8: a later admission enables the component again");
+  }
+
+  @Test
+  @DisplayName("SB64 / JS-SEC-153: HIDE on denial keeps a Composite hidden")
+  void hideMode_composite_staysHidden() {
+    Composite<Div> panel = new Composite<>() {
+    };
+
+    SecuredVisibility.apply(new ComponentTarget(panel),
+        SecuredVisibility.Requirement.role(new RoleName("ADMIN")), SecuredVisibilityMode.HIDE,
+        Optional::empty);
+
+    assertFalse(panel instanceof HasEnabled, "precondition: a Composite has no HasEnabled");
+    assertFalse(panel.isVisible());
   }
 
   @Test

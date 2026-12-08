@@ -129,7 +129,16 @@ public final class SecuredVisibility {
     }
   }
 
-  /** Target a SecuredVisibility helper toggles. */
+  /**
+   * Target a SecuredVisibility helper toggles.
+   * <p>
+   * On admission {@link SecuredVisibility#apply apply(...)} calls {@code setVisible(true)}
+   * and then {@code setEnabled(true)}. On denial in {@link SecuredVisibilityMode#HIDE} it
+   * calls {@code setEnabled(false)} and then {@code setVisible(false)}; in
+   * {@link SecuredVisibilityMode#DISABLE} {@code setVisible(true)} and then
+   * {@code setEnabled(false)}. Until 00.84.30 the HIDE denial called {@code setEnabled(true)}
+   * (SB64); an implementation that relied on that must not re-enable the target itself.
+   */
   public interface Target {
     /** Set component visibility (Vaadin {@code Component.setVisible}). */
     void setVisible(boolean visible);
@@ -226,9 +235,13 @@ public final class SecuredVisibility {
     }
     switch (mode) {
       case HIDE -> {
-        // JS-SEC-153 (CWE-636, CWE-200): setVisible(false) comes last. A target whose
+        // SB64 (CWE-602, CWE-285): a hidden control is disabled as well. A parent such as
+        // Tabs or TabSheet accepts a client-side selection of a hidden child, but refuses one
+        // of a disabled child; a hidden, enabled Tab let a forged "selected" property attach
+        // the content of the denied tab.
+        // JS-SEC-153 (CWE-636, CWE-200): setVisible(false) stays the last call. A target whose
         // enabled-state is backed by visibility must not be able to undo the hiding.
-        target.setEnabled(true);
+        target.setEnabled(false);
         target.setVisible(false);
       }
       case DISABLE -> {

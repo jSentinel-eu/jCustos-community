@@ -91,20 +91,20 @@ class SecuredVisibilityTest {
   }
 
   @Test
-  @DisplayName("apply: HIDE on denial sets visible=false; enabled is actively set to true (kills the 'removed setEnabled' mutation)")
+  @DisplayName("SB64: apply: HIDE on denial sets visible=false and enabled=false (kills the 'removed setEnabled' mutation)")
   void hideOnDenial() {
     RecordingTarget t = new RecordingTarget();
     // Pre-flip both flags away from the expected end state so that
     // each setter call has an observable effect — removing either
     // call leaves the wrong flag value and fails the assertion.
     t.visible = true;
-    t.enabled = false;
+    t.enabled = true;
     SecuredVisibility.apply(t,
         SecuredVisibility.Requirement.role(ADMIN),
         SecuredVisibilityMode.HIDE,
         () -> Optional.of(view(Set.of(EDITOR), Set.of())));
     assertFalse(t.visible, "HIDE on denial must call setVisible(false)");
-    assertTrue(t.enabled, "HIDE on denial must call setEnabled(true)");
+    assertFalse(t.enabled, "SB64: HIDE on denial must call setEnabled(false), so Tabs refuses to select it");
   }
 
   @Test
@@ -201,7 +201,7 @@ class SecuredVisibilityTest {
         SecuredVisibilityMode.HIDE,
         () -> Optional.of(view(Set.of(EDITOR), Set.of())));
 
-    assertEquals(List.of("enabled=true", "visible=false"), calls,
+    assertEquals(List.of("enabled=false", "visible=false"), calls,
         "a target that backs 'enabled' with visibility must not be able to undo the hiding");
   }
 

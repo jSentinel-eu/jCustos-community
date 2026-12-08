@@ -64,8 +64,9 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * <strong>Several bindings on one component</strong> (exit review RF18) combine with AND: the
  * component is shown and enabled only when every binding allows it, hidden when one of them
- * hides it or cannot be evaluated, and disabled when one disables it. A {@code SecuredButton}
- * that {@code SecuredUi.action(...)} binds to a second requirement therefore needs both. Until
+ * hides it, disabled when one disables it, and both hidden and disabled when one cannot be
+ * evaluated. A {@code SecuredButton} that {@code SecuredUi.action(...)} binds to a second
+ * requirement therefore needs both. Until
  * then each binding applied its own verdict and the last one won - a later binding could show
  * a control an earlier one had hidden, a failing one included. The combined verdict is applied
  * by {@link #refreshAll(UI)}, when a second binding is registered, and after every attach, once
@@ -126,9 +127,11 @@ public final class SecuredBindingRegistry {
   /**
    * Evaluates every binding registered with {@code ui} again and drops the components that
    * were garbage-collected or now belong to another UI. A refresh that throws is logged with
-   * the class of the component and of the exception, and the component is hidden: a binding
-   * that cannot be evaluated does not show its control (fail closed). Several bindings of one
-   * component combine with AND (RF18).
+   * the class of the component and of the exception, and the component is disabled and then
+   * hidden: a binding that cannot be evaluated neither shows nor enables its control (fail
+   * closed). SB64: hiding alone is not enough, as a hidden but enabled {@code Tab} can still be
+   * selected through the {@code selected} property of its visible {@code Tabs}. Several bindings
+   * of one component combine with AND (RF18).
    * <p>
    * RF19: the bindings are evaluated with {@code ui} - and with it its session and service -
    * bound as current, as {@code ui.access(...)} binds them, so they decide on the subject of
@@ -193,9 +196,10 @@ public final class SecuredBindingRegistry {
       try {
         refreshers.getFirst().run();
       } catch (RuntimeException refreshFailure) {
-        // fail closed: a control whose requirement cannot be evaluated is not shown
+        // fail closed: a control whose requirement cannot be evaluated is neither shown nor
+        // usable (SB64: a hidden but enabled Tab can still be selected through its Tabs)
         logRefreshFailure(component, refreshFailure);
-        component.setVisible(false);
+        applyCombined(component, false, false);
       }
       return;
     }
@@ -209,7 +213,9 @@ public final class SecuredBindingRegistry {
         enabled &= isEnabledSelf(component);
       } catch (RuntimeException refreshFailure) {
         logRefreshFailure(component, refreshFailure);
-        visible = false; // a binding that cannot be evaluated hides its control
+        // a binding that cannot be evaluated hides and disables its control (SB64)
+        visible = false;
+        enabled = false;
       }
     }
     applyCombined(component, visible, enabled);
@@ -238,7 +244,7 @@ public final class SecuredBindingRegistry {
 
   private static void logRefreshFailure(Component component, RuntimeException refreshFailure) {
     HasLogger.staticLogger().warn("Refreshing the secured binding of a {} failed with {}; "
-            + "the component is hidden", component.getClass().getName(),
+            + "the component is disabled and hidden", component.getClass().getName(),
         refreshFailure.getClass().getName());
   }
 

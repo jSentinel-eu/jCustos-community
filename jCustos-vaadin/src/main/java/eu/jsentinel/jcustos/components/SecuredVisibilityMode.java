@@ -23,9 +23,13 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * permitted.
  *
  * <ul>
- *   <li>{@link #HIDE} — set the component invisible. Standard
- *       affordance for menu items and links where the affordance
- *       itself should disappear.</li>
+ *   <li>{@link #HIDE} — set the component invisible and disabled.
+ *       Standard affordance for menu items and links where the
+ *       affordance itself should disappear. Since 00.84.30 the denied
+ *       component is disabled as well as hidden (SB64): a container such
+ *       as {@code Tabs} or {@code TabSheet} lets the client select a
+ *       hidden child, but refuses to select a disabled one. A component
+ *       without {@code HasEnabled} is hidden only.</li>
  *   <li>{@link #DISABLE} — keep the component visible but disable
  *       it. Standard affordance for primary buttons where the
  *       absence would be confusing ("why is this gone?").</li>
