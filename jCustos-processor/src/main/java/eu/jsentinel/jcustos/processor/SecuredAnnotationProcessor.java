@@ -62,12 +62,15 @@ import java.io.InputStream;
 import java.io.Writer;
 import java.lang.annotation.Annotation;
 import java.lang.annotation.Repeatable;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -196,6 +199,19 @@ import java.util.stream.Stream;
  * compile error: the run-time scanner resolves composition one level deep
  * and refuses anything deeper.
  *
+ * <p><strong>SB43 (CWE-862, CWE-693).</strong> The run-time scanner reads
+ * annotations through reflection and therefore sees only those with
+ * {@code @Retention(RetentionPolicy.RUNTIME)}. A restriction annotation
+ * without it - Java's default is {@code CLASS} - is visible to the processor
+ * but not to {@code JCustosEnforcer}, so the generated guard would grant every
+ * call under allow-by-omission. Every element of the walk is therefore checked:
+ * the annotation written on it, the restriction a composed annotation carries,
+ * and the container of a repeated one must all be retained at run time,
+ * otherwise the compilation fails with
+ * {@code processing/restriction-not-runtime-retained} and no wrapper is
+ * generated. A binding the run-time scanner cannot see is not counted as a
+ * restriction either, so the wrapper index never lists it as guarded.
+ *
  * <p>The generated class carries
  * {@code @GeneratedByProxyBuilder(...)} and
  * {@code @DelegatesTo(...)} from the {@code proxybuilder-annotations}
@@ -227,6 +243,9 @@ public final class SecuredAnnotationProcessor
       "processing/deny-by-default-not-applied";
   private static final String DIAG_NESTED_COMPOSITION =
       "processing/nested-composed-security-annotation";
+  // SB43 (CWE-862): a restriction the run-time scanner cannot see through reflection.
+  private static final String DIAG_NOT_RUNTIME_RETAINED =
+      "processing/restriction-not-runtime-retained";
   private static final String GUARD_FIELD_PREFIX = "JCUSTOS_GUARD_METHOD_";
   private static final String GUARD_RESOLVER = "jcustosGuardMethod";
 
@@ -600,7 +619,9 @@ public final class SecuredAnnotationProcessor
    * time as well - and run for every caller when the wrapper leaves them out.
    * A public instance method left out without any restriction is a warning,
    * because deny-by-default cannot reach it. Every element of the walk is also
-   * checked for a restriction composed more than one level deep.
+   * checked for a restriction composed more than one level deep, and (SB43) for
+   * a restriction annotation the run-time scanner cannot see because it is not
+   * retained at run time.
    *
    * @return {@code true} when every restricted method is overridden by the wrapper
    */
@@ -610,8 +631,10 @@ public final class SecuredAnnotationProcessor
     boolean enforceable = true;
     for (TypeElement type : typeClosure(securedType)) {
       enforceable &= verifyNoNestedComposition(type);
+      enforceable &= verifyRuntimeRetained(type);
       for (ExecutableElement method : ElementFilter.methodsIn(type.getEnclosedElements())) {
         enforceable &= verifyNoNestedComposition(method);
+        enforceable &= verifyRuntimeRetained(method);
         boolean overridden = moreDerived.stream()
             .anyMatch(derived -> elementUtils.overrides(derived, method, securedType));
         moreDerived.add(method);
@@ -755,6 +778,64 @@ public final class SecuredAnnotationProcessor
       }
     }
     return resolvable;
+  }
+
+  /**
+   * SB43 (CWE-862, CWE-693): the run-time scanner reads restrictions through
+   * reflection ({@code getDeclaredAnnotations()}), which returns only annotations
+   * with {@code @Retention(RetentionPolicy.RUNTIME)}. A restriction annotation
+   * without it - Java's default retention is {@code CLASS} - is present in the
+   * annotation mirrors the processor sees, yet {@code JCustosEnforcer.enforce}
+   * finds nothing at run time and grants every call under allow-by-omission. The
+   * processor is the only component that sees such an annotation, so it fails the
+   * compilation. Checked are the annotation written on {@code element}, for a
+   * composed one the restriction its type carries, and the container a repeated
+   * restriction is held in; each one has to be retained at run time.
+   *
+   * @return {@code true} when every restriction on {@code element} is visible at run time
+   */
+  private boolean verifyRuntimeRetained(Element element) {
+    Set<TypeElement> reported = new LinkedHashSet<>();
+    for (Binding binding : declaredBindings(element)) {
+      if (!binding.evaluatorBound()) {
+        continue;
+      }
+      for (TypeElement involved : binding.involvedTypes()) {
+        RetentionPolicy retention = retentionOf(involved);
+        if (retention == RetentionPolicy.RUNTIME || !reported.add(involved)) {
+          continue;
+        }
+        String via = involved.equals(binding.annotationType())
+            ? ""
+            : " (through " + binding.display() + ")";
+        messager.printMessage(Diagnostic.Kind.ERROR,
+            DIAG_NOT_RUNTIME_RETAINED + ": @" + involved.getSimpleName() + " on "
+                + element.getSimpleName() + via + " is not @Retention(RUNTIME) but "
+                + retention + (involved.getAnnotation(Retention.class) == null
+                ? " (the Java default)" : "")
+                + "; JCustosEnforcer cannot see it at run time, so the element would "
+                + "stay unguarded. Add @Retention(RetentionPolicy.RUNTIME) to @"
+                + involved.getSimpleName() + ".",
+            element);
+      }
+    }
+    return reported.isEmpty();
+  }
+
+  /**
+   * The retention of {@code annotationType}; {@code CLASS} when it declares none.
+   * {@code @Retention} is itself retained at run time, so it is readable for source
+   * and binary types alike.
+   */
+  private static RetentionPolicy retentionOf(TypeElement annotationType) {
+    Retention retention = annotationType.getAnnotation(Retention.class);
+    return retention == null ? RetentionPolicy.CLASS : retention.value();
+  }
+
+  /** Whether the run-time scanner can see every annotation type {@code binding} involves. */
+  private static boolean runtimeRetained(Binding binding) {
+    return binding.involvedTypes().stream()
+        .allMatch(type -> retentionOf(type) == RetentionPolicy.RUNTIME);
   }
 
   /** Whether {@code @JCustosAnnotation} on {@code annotationType} binds an evaluator. */
@@ -913,6 +994,17 @@ public final class SecuredAnnotationProcessor
           : "@" + annotationType.getSimpleName() + " (composed of @" + composedOf.getSimpleName() + ")";
       return repeatedIn == null ? shown : shown + " [in container @" + repeatedIn.getSimpleName() + "]";
     }
+
+    /**
+     * SB43: the annotation types the run-time scanner has to see through reflection
+     * to find this restriction - the annotation, the restriction it is composed of,
+     * and the container it is held in.
+     */
+    List<TypeElement> involvedTypes() {
+      return Stream.of(annotationType, composedOf, repeatedIn)
+          .filter(Objects::nonNull)
+          .toList();
+    }
   }
 
   private List<Binding> declaredBindings(Element element) {
@@ -953,9 +1045,10 @@ public final class SecuredAnnotationProcessor
     jCustosAnnotationOf(annotationType).ifPresent(binding ->
         bindings.add(new Binding(annotationType, bindsEvaluator(binding), null, repeatedIn)));
     // JS-SEC-154 (CWE-862): the run-time scanner resolves a composed annotation such as
-    // `@RequiresRole("ADMIN") @interface AdminOnly` one level deep. The processor did not:
-    // on a class with a native class-level restriction it lowered the class restriction for
-    // such a method, and the wrapper granted what SecuredProxy denied.
+    // `@Retention(RUNTIME) @RequiresRole("ADMIN") @interface AdminOnly` one level deep. The
+    // processor did not: on a class with a native class-level restriction it lowered the class
+    // restriction for such a method, and the wrapper granted what SecuredProxy denied.
+    // Mirrors include annotations of every retention; SB43 rejects those reflection cannot see.
     for (AnnotationMirror meta : annotationType.getAnnotationMirrors()) {
       if (!(meta.getAnnotationType().asElement() instanceof TypeElement metaType)) {
         continue;
@@ -996,10 +1089,16 @@ public final class SecuredAnnotationProcessor
     return Optional.empty();
   }
 
-  /** The restriction annotations directly present on {@code element}. */
+  /**
+   * The restriction annotations directly present on {@code element} that the run-time
+   * scanner can see. SB43: a binding that is not retained at run time is no restriction
+   * at run time, so it neither selects a guard nor lists the method as guarded in the
+   * wrapper index; {@link #verifyRuntimeRetained(Element)} reports it as an error.
+   */
   private List<Binding> restrictionsOn(Element element) {
     return declaredBindings(element).stream()
         .filter(Binding::evaluatorBound)
+        .filter(SecuredAnnotationProcessor::runtimeRetained)
         .toList();
   }
 

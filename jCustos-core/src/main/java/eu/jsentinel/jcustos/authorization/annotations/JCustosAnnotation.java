@@ -28,6 +28,15 @@ import java.lang.annotation.*;
  * Take for example the case that a certain route-target is only to be accessed by users that have
  * the role 'administrator'. Now the first step would be to create an annotation called VisibleTo
  * and annotate it with JCustosAnnotation.
+ * <p>
+ * <strong>A restriction annotation must be declared
+ * {@code @Retention(RetentionPolicy.RUNTIME)}.</strong> The scanner and every adapter find
+ * it through reflection, which sees run-time retained annotations only; Java's default
+ * retention is {@code CLASS}, and an annotation without the declaration leaves the element
+ * it sits on unguarded. The same holds for an annotation composed of a restriction
+ * ({@code @Retention(RUNTIME) @RequiresRole("ADMIN") @interface AdminOnly}). Since
+ * 00.84.30 (SB43) the {@code @Secured} processor fails the compilation with
+ * {@code processing/restriction-not-runtime-retained} when it meets one.
  *
  * <pre>
  *     &#064;Retention(RUNTIME)

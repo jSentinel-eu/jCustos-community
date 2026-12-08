@@ -55,13 +55,22 @@ import java.util.concurrent.ConcurrentHashMap;
  * A restriction is found in three places: written on the element itself, inherited
  * from the superclass or an implemented interface (JS-SEC-040, JS-SEC-081), or
  * declared on an annotation type the element carries - a <em>composed</em>
- * annotation such as {@code @RequiresRole("ADMIN") @interface AdminOnly}
+ * annotation such as {@code @Retention(RUNTIME) @RequiresRole("ADMIN") @interface AdminOnly}
  * (JS-SEC-154). Composition is resolved exactly one level deep. A restriction
  * composed more deeply - {@code @AdminOnly @interface SuperAdmin} - is not resolved,
  * and it is not ignored either: it raises {@link IllegalStateException}, because
  * treating the element as unrestricted would open what its author meant to close
  * (since 00.84.00). An element may carry one restriction only, however it is
  * written; a second one raises {@link IllegalStateException}.
+ * <p>
+ * <strong>Retention (SB43, CWE-862).</strong> The scanner reads annotations through
+ * reflection, so it sees only those declared {@code @Retention(RetentionPolicy.RUNTIME)}
+ * - the annotation written on the element as well as the restriction a composed
+ * annotation carries. A restriction annotation without it (Java's default is
+ * {@code CLASS}) does not exist at run time, and the element scans as unrestricted.
+ * The {@code @Secured} processor refuses such an annotation at compile time with
+ * {@code processing/restriction-not-runtime-retained} (since 00.84.30); the run-time
+ * paths cannot detect it.
  * <p>
  * <strong>Repeated restrictions (SB14, CWE-862).</strong> A restriction annotation type
  * declared {@link Repeatable @Repeatable} and written twice on one element is stored by

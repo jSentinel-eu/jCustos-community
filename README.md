@@ -981,6 +981,24 @@ annotation is used (one level deep, in every adapter and in the
 the restrictions of every router layout in a route's chain;
 `@PublicRoute` on a view does not lift the restriction of its layout.
 
+A restriction annotation of your own must be retained at run time, because
+every adapter finds it through reflection. Java's default retention is
+`CLASS`, so always declare it in full:
+
+```java
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.METHOD, ElementType.TYPE})
+@RequiresRole("ADMIN")
+public @interface AdminOnly { }
+```
+
+Without `@Retention(RetentionPolicy.RUNTIME)` the annotation is invisible at
+run time and the element stays unguarded. Since 00.84.30 (SB43) the
+`@Secured` processor refuses such an annotation - on the annotation itself,
+on the restriction a composed annotation carries, and on the container of a
+repeated one - with `processing/restriction-not-runtime-retained`, and
+generates no wrapper.
+
 A type without a restriction of its own inherits the restriction of its
 superclass and of the interfaces it implements or extends. Since 00.84.30
 (SB12) the scanner consults every direct supertype rather than the first

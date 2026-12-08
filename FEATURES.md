@@ -290,6 +290,25 @@ einem Annotationstyp sitzt (`@RequiresRole("ADMIN") @interface AdminOnly`,
 eine Ebene tief) — in Vaadin, REST, Standalone und im `@Secured`-Processor;
 die Regel „eine Einschränkung pro Element“ bleibt.
 
+Eine projekt-eigene Einschränkungsannotation muss zur Laufzeit sichtbar
+sein, weil alle Adapter sie per Reflection lesen. Java setzt ohne Angabe
+die Retention `CLASS`; die Annotation daher immer vollständig deklarieren:
+
+```java
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.METHOD, ElementType.TYPE})
+@RequiresRole("ADMIN")
+public @interface AdminOnly { }
+```
+
+Seit **V00.84.30** (SB43, CWE-862) bricht der `@Secured`-Processor die
+Kompilierung mit `processing/restriction-not-runtime-retained` ab, wenn eine
+Einschränkung — die Annotation selbst, die von einer zusammengesetzten
+Annotation getragene Einschränkung oder der Container einer wiederholten —
+nicht `@Retention(RUNTIME)` trägt, und erzeugt keinen Wrapper. Bis dahin
+entstand ein Guard, der zur Laufzeit nichts sah, und der Wrapper-Index
+führte die Methode als geschützt.
+
 ---
 
 ## 4. Built-in Evaluatoren
