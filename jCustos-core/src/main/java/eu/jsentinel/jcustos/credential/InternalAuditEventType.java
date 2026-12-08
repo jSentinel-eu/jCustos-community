@@ -65,5 +65,16 @@ public enum InternalAuditEventType {
    *
    * @since 00.84.30
    */
-  REFRESH_TOKEN_ACCOUNT_INACTIVE
+  REFRESH_TOKEN_ACCOUNT_INACTIVE,
+  /**
+   * The walk along a refresh-token family - after a replay or a logout with an
+   * already rotated token - could not reach the end of the chain: a successor
+   * was missing, the chain was cyclic or longer than the safety bound (SB09,
+   * CWE-613, CWE-754). Every refresh token of the subject is revoked when this
+   * is recorded, instead of the family alone; the perimeter sees only the
+   * generic refusal.
+   *
+   * @since 00.84.30
+   */
+  REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE
 }

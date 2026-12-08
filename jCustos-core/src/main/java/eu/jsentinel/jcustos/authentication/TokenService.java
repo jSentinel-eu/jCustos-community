@@ -33,7 +33,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
@@ -70,13 +72,17 @@ import static java.util.Objects.requireNonNull;
  *       revoked and a {@link CredentialVerificationFailed} with
  *       {@link InternalAuditEventType#REFRESH_TOKEN_REPLAY} is
  *       emitted, so the legitimate holder is signed out and the
- *       incident is visible. Operators who prefer the broader
- *       response call {@link #revokeAll(SubjectId)}.</li>
+ *       incident is visible. When the family cannot be walked to its
+ *       end, every refresh token of the subject is revoked instead
+ *       (SB09, see "Family revocation" below). Operators who prefer the
+ *       broader response in every case call
+ *       {@link #revokeAll(SubjectId)}.</li>
  *   <li>{@link #revoke(String) revoke(refreshPlain)} — marks the
  *       refresh token revoked. When the token was already rotated,
  *       every successor reachable from it is revoked as well, so a
  *       logout that arrives just after a rotation still ends the
- *       chain (JS-SEC-129).</li>
+ *       chain (JS-SEC-129); with the same subject-wide fallback when
+ *       the chain cannot be walked to its end (SB09).</li>
  * </ol>
  *
  * <p>Replay defence: when {@link #rotate rotate} is called with a
@@ -84,6 +90,25 @@ import static java.util.Objects.requireNonNull;
  * {@link RefreshTokenRecord#replacedByHash() replacedByHash}, that
  * is a strong signal of replay — the token was already rotated.
  * The service refuses the request and revokes the chain of successors.
+ *
+ * <h2>Family revocation (SB09, CWE-613, CWE-754)</h2>
+ * <p>The family is found by walking {@code replacedByHash} from the
+ * presented token to the newest successor. The walk is complete when it
+ * reaches a record without a successor. It is <em>incomplete</em> when a
+ * successor named by a link cannot be found in the store (purged, evicted or
+ * deleted), when a hash appears a second time (a cyclic, corrupted store), or
+ * when it reaches a safety bound of 10 000 hops - a holder
+ * of a stolen token who rotates faster than that would otherwise keep the
+ * head of the chain. An incomplete walk does not end silently: the service
+ * fails closed and revokes every refresh token of the subject in this tenant
+ * through {@link RefreshTokenStore#deleteBySubject(TenantId, SubjectId, Instant)},
+ * which also leaves the "invalid before" mark, so a rotation running at the
+ * same time cannot store a successor afterwards. It logs
+ * {@code authentication/refresh-token-family-walk-incomplete} (without any
+ * token hash) and emits a {@link CredentialVerificationFailed} with
+ * {@link InternalAuditEventType#REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE}. The
+ * subject's other devices are signed out as well; a legitimate client that
+ * rotates at its regular pace never comes near the bound.</p>
  *
  * <p>{@link #revokeAll(SubjectId)} leaves an "invalid before" mark in the
  * store. {@link #issue} and {@link #rotate} hand the store records stamped
@@ -425,8 +450,13 @@ public final class TokenService implements HasLogger {
     return Optional.of(pair);
   }
 
-  /** Upper bound on the chain walk; protects against a corrupted, cyclic store. */
-  private static final int MAX_FAMILY_HOPS = 10_000;
+  /**
+   * Safety bound on the family walk (SB09). Reaching it does not end the walk
+   * silently: the walk counts as incomplete and the service revokes every
+   * refresh token of the subject. A cycle in a corrupted store is detected by
+   * the set of visited hashes, not by this bound.
+   */
+  static final int MAX_FAMILY_HOPS = 10_000;
   /**
    * How often the walk re-reads a successor the winning rotation has claimed but
    * not yet persisted. Only a store that keeps the non-atomic default of
@@ -435,16 +465,74 @@ public final class TokenService implements HasLogger {
   private static final int SUCCESSOR_LOOKUP_ATTEMPTS = 20;
 
   private void onReplay(RefreshTokenRecord replayed, Instant now) {
-    revokeFamily(replayed, now);
-    publishReplay(now, replayed.subjectId().value());
+    try {
+      revokeFamily(replayed, now);
+    } finally {
+      publishReplay(now, replayed.subjectId().value());
+    }
+  }
+
+  /** How a family walk ended (SB09). */
+  private enum WalkEnd {
+    /** The walk reached a record without a successor. */
+    COMPLETE,
+    /** A link named a successor the store does not hold (any longer). */
+    MISSING_SUCCESSOR,
+    /** A hash appeared a second time: the store holds a cyclic chain. */
+    CYCLE,
+    /** The walk reached {@link #MAX_FAMILY_HOPS}. */
+    HOP_LIMIT
+  }
+
+  /**
+   * Outcome of a family walk.
+   *
+   * @param revoked number of successors the walk revoked
+   * @param hops    number of links the walk followed
+   * @param end     why the walk ended
+   */
+  private record FamilyWalk(int revoked, int hops, WalkEnd end) {
+    boolean complete() {
+      return end == WalkEnd.COMPLETE;
+    }
+  }
+
+  /**
+   * Revokes the token family that follows {@code start}: every successor
+   * reachable through {@code replacedByHash}. When the walk cannot reach the
+   * end of the chain, every refresh token of the subject is revoked instead
+   * (SB09, fail closed) - see the class comment, section "Family revocation".
+   *
+   * @return number of records revoked or removed
+   */
+  private int revokeFamily(RefreshTokenRecord start, Instant now) {
+    FamilyWalk walk = walkFamily(start, now);
+    if (walk.complete()) {
+      return walk.revoked();
+    }
+    String subject = start.subjectId().value();
+    logger().warn("authentication/refresh-token-family-walk-incomplete: the walk along a refresh "
+            + "token family of subject '{}' ended early ({}) after {} hops; every refresh token "
+            + "of the subject is revoked",
+        LogFieldScrubber.scrub(subject), walk.end(), walk.hops());
+    // The mark must not predate the instant the walk began; a fresh reading also
+    // covers a rotation that read its clock while the walk was running.
+    Instant later = clock.instant();
+    Instant invalidBefore = later.isAfter(now) ? later : now;
+    try {
+      return walk.revoked() + store.deleteBySubject(tenant, start.subjectId(), invalidBefore);
+    } finally {
+      publishRefusal(now, subject, InternalAuditEventType.REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE);
+    }
   }
 
   /**
    * Revokes every still-active successor reachable from {@code start} through
-   * {@code replacedByHash}. With a store whose rotation is not atomic, a
-   * successor that was claimed by a concurrent rotation a moment ago may not be
-   * persisted yet; the lookup is retried a bounded number of times before the
-   * walk gives up on that hop.
+   * {@code replacedByHash} and reports whether the walk reached the end of the
+   * chain. With a store whose rotation is not atomic, a successor that was
+   * claimed by a concurrent rotation a moment ago may not be persisted yet; the
+   * lookup is retried a bounded number of times before the walk gives up on
+   * that hop, which then counts as incomplete.
    *
    * <p>JS-SEC-129 (CWE-367): each record is read again <em>after</em> it was
    * revoked. A rotation that claimed it between the walk's read and the walk's
@@ -452,15 +540,28 @@ public final class TokenService implements HasLogger {
    * record by its first read, saw no successor and stopped one hop short of the
    * live token.</p>
    *
-   * @return number of records revoked
+   * <p>SB09 (CWE-754): before 00.84.30 the walk stopped silently at the hop
+   * bound and at a missing successor, so a chain rotated more than
+   * 10 000 times kept its head alive.</p>
    */
-  private int revokeFamily(RefreshTokenRecord start, Instant now) {
+  private FamilyWalk walkFamily(RefreshTokenRecord start, Instant now) {
     int revoked = 0;
+    int hops = 0;
+    Set<String> visited = new HashSet<>();
+    visited.add(start.tokenHash());
     RefreshTokenRecord current = start;
-    for (int hop = 0; hop < MAX_FAMILY_HOPS && current.replacedByHash().isPresent(); hop++) {
-      Optional<RefreshTokenRecord> next = awaitSuccessor(current.replacedByHash().get());
+    while (current.replacedByHash().isPresent()) {
+      if (hops >= MAX_FAMILY_HOPS) {
+        return new FamilyWalk(revoked, hops, WalkEnd.HOP_LIMIT);
+      }
+      String successorHash = current.replacedByHash().get();
+      if (!visited.add(successorHash)) {
+        return new FamilyWalk(revoked, hops, WalkEnd.CYCLE);
+      }
+      hops++;
+      Optional<RefreshTokenRecord> next = awaitSuccessor(successorHash);
       if (next.isEmpty()) {
-        break;
+        return new FamilyWalk(revoked, hops, WalkEnd.MISSING_SUCCESSOR);
       }
       RefreshTokenRecord successor = next.get();
       // The successor may have been persisted by a concurrent rotation whose clock
@@ -473,7 +574,7 @@ public final class TokenService implements HasLogger {
       // than the record this hop started from.
       current = store.findByHash(successor.tokenHash()).orElse(successor);
     }
-    return revoked;
+    return new FamilyWalk(revoked, hops, WalkEnd.COMPLETE);
   }
 
   private Optional<RefreshTokenRecord> awaitSuccessor(String successorHash) {
@@ -537,7 +638,10 @@ public final class TokenService implements HasLogger {
    * the successors reachable from it are revoked too (JS-SEC-129, CWE-613):
    * a logout names the token the client held when it was sent, and a
    * rotation that completed a moment earlier must not leave the session's
-   * newer token alive.</p>
+   * newer token alive. When that chain cannot be walked to its end - a
+   * successor is missing, the chain is cyclic or longer than the safety bound
+   * - every refresh token of the subject is revoked instead and the event is
+   * audited (SB09); see the class comment, section "Family revocation".</p>
    *
    * @param refreshPlain plain refresh token; null/blank → false
    * @return {@code true} when a not-yet-revoked record was just

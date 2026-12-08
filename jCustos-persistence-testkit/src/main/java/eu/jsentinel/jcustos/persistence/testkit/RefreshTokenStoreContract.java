@@ -18,7 +18,9 @@ package eu.jsentinel.jcustos.persistence.testkit;
 
 import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
+import eu.jsentinel.jcustos.authentication.TokenService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -53,6 +55,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * releases. Such a store overrides {@link #implementsAtomicRotation()} to
  * return {@code false} until it has caught up, which skips these tests and
  * documents the gap in its own test class.</p>
+ *
+ * <p>The tests whose name starts with {@code SB09} drive a real
+ * {@link TokenService} over the store under test: a refresh-token family that
+ * cannot be walked to its end - longer than the walk's safety bound, cyclic, or
+ * with a missing successor - must end in the revocation of every refresh token
+ * of the subject, never leave the head of the chain alive.</p>
  */
 @DisplayName("RefreshTokenStore — contract")
 public interface RefreshTokenStoreContract {
@@ -313,6 +321,81 @@ public interface RefreshTokenStoreContract {
         () -> store.deleteBySubject(null, ALICE, T0));
     assertThrows(NullPointerException.class,
         () -> store.deleteBySubject(TenantId.DEFAULT, null, T0));
+  }
+
+  @Test
+  @DisplayName("SB09: a replay after more rotations than the walk's bound leaves no token of the chain alive")
+  default void sb09ReplayAfterLongChainRevokesHead() {
+    FamilyWalkFixture f = new FamilyWalkFixture(newStore(), T0);
+    String[] chain = f.stealAndRotate(ALICE);
+
+    assertTrue(f.service.rotate(chain[0]).isEmpty(), "the owner's replay is refused");
+
+    assertTrue(f.service.rotate(chain[1]).isEmpty(),
+        "the thief's newest token must not rotate after the replay");
+    assertFalse(f.isActive(chain[1]), "the head of the chain must not stay active");
+    assertEquals(1, f.refusals(InternalAuditEventType.REFRESH_TOKEN_REPLAY));
+    assertEquals(1, f.refusals(InternalAuditEventType.REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE));
+  }
+
+  @Test
+  @DisplayName("SB09: a logout after more rotations than the walk's bound ends the whole chain")
+  default void sb09LogoutAfterLongChainRevokesHead() {
+    FamilyWalkFixture f = new FamilyWalkFixture(newStore(), T0);
+    String[] chain = f.stealAndRotate(ALICE);
+
+    f.service.revoke(chain[0]);
+
+    assertTrue(f.service.rotate(chain[1]).isEmpty(),
+        "the thief's newest token must not rotate after the logout");
+    assertFalse(f.isActive(chain[1]), "the head of the chain must not stay active");
+  }
+
+  @Test
+  @DisplayName("SB09: a cyclic chain terminates and revokes every token of the subject, leaving the mark")
+  default void sb09CyclicChainFailsClosed() {
+    RefreshTokenStore store = newStore();
+    FamilyWalkFixture f = new FamilyWalkFixture(store, T0);
+    TokenService.TokenPair other = f.service.issue(ALICE);
+    TokenService.TokenPair bobs = f.service.issue(BOB);
+    String a = f.hasher.hash("plain-a".toCharArray());
+    String b = f.hasher.hash("plain-b".toCharArray());
+    store.save(token(a, ALICE));
+    store.save(token(b, ALICE));
+    assertTrue(store.markReplaced(a, b, T0));
+    assertTrue(store.markReplaced(b, a, T0));
+    f.clock.set(T0.plusSeconds(60));
+
+    assertTrue(f.service.rotate("plain-a").isEmpty());
+
+    assertEquals(1, f.refusals(InternalAuditEventType.REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE));
+    assertTrue(f.service.rotate(other.refreshToken()).isEmpty(),
+        "an unrelated token of the subject is revoked as well");
+    assertTrue(f.service.rotate(bobs.refreshToken()).isPresent(), "another subject is untouched");
+    if (implementsAtomicRotation()) {
+      RefreshTokenRecord older = new RefreshTokenRecord("older", TenantId.DEFAULT, ALICE,
+          T0.plusSeconds(30), EXPIRY, Optional.empty(), Optional.empty());
+      assertFalse(store.saveUnlessInvalidated(older),
+          "the subject-wide revocation leaves the \"invalid before\" mark");
+    }
+  }
+
+  @Test
+  @DisplayName("SB09: a link to a successor the store does not hold ends in a subject-wide revocation")
+  default void sb09MissingSuccessorFailsClosed() {
+    RefreshTokenStore store = newStore();
+    FamilyWalkFixture f = new FamilyWalkFixture(store, T0);
+    TokenService.TokenPair other = f.service.issue(ALICE);
+    String a = f.hasher.hash("plain-a".toCharArray());
+    store.save(token(a, ALICE));
+    assertTrue(store.markReplaced(a, f.hasher.hash("never-stored".toCharArray()), T0));
+    f.clock.set(T0.plusSeconds(60));
+
+    assertTrue(f.service.rotate("plain-a").isEmpty());
+
+    assertEquals(1, f.refusals(InternalAuditEventType.REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE));
+    assertTrue(f.service.rotate(other.refreshToken()).isEmpty(),
+        "every token of the subject is revoked");
   }
 
   @Test
