@@ -137,6 +137,16 @@ generated wrapper, format
 through that file. Running `./mvnw -pl :demo-standalone -am compile`
 produces an entry for `MemberDirectorySecured`.
 
+Since 00.84.30 (SB44) the index names the wrapper actually written
+(`@ProxyName` included) and lists a class only once its wrapper has been
+written; a wrapper name already taken in the compilation is the compile
+error `processing/wrapper-not-written`. A loadable class is no longer taken
+as proof of a guard: `inspect()` reports `processor/wrapper-not-generated`
+for an indexed wrapper without the `@GeneratedByProxyBuilder` marker of
+`jCustos-processor` for its source class, and
+`processor/wrapper-missing-guarded-methods` for a guarded method the
+wrapper does not declare (a stale wrapper of an earlier build).
+
 ## STRICT mode
 
 `mode(STRICT)` breaks on the three V00.72-to-V00.73 promotions and the

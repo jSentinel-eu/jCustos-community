@@ -6,3 +6,8 @@ eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureSourceType:eu.jsentinel.jcust
 com.example.UnknownSourceType:com.example.UnknownSourceTypeSecured:test-processor:00.11.00:
 java.lang.String:java.lang.Object:test-processor:00.11.00:length
 eu.jsentinel.jcustos.dx.diagnostics.fixture.FixturePropagatingSource:eu.jsentinel.jcustos.dx.diagnostics.fixture.FixturePropagatingSourcePropagating:test-processor:00.11.00:load:propagating
+# SB44 (00.84.30): a stale wrapper that does not declare a listed method, a hand-written
+# class under the wrapper name, and a valid wrapper under a @ProxyName.
+eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureStaleSource:eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureStaleSourceSecured:proxybuilder:00.11.01:read,wipe:secured
+eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureHandWrittenSource:eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureHandWrittenSourceSecured:proxybuilder:00.11.01:open:secured
+eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureNamedSource:eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureNamedGuard:proxybuilder:00.11.01:run:secured

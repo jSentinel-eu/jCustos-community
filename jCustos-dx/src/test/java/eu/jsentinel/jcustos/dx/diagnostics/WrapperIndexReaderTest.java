@@ -10,11 +10,16 @@
  */
 package eu.jsentinel.jcustos.dx.diagnostics;
 
+import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureHandWrittenSourceSecured;
+import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureNamedGuard;
 import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixturePropagatingSource;
 import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixturePropagatingSourcePropagating;
 import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureSourceType;
 import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureSourceTypeSecured;
+import eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureStaleSourceSecured;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,7 +27,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Verifies WrapperIndexReader + JCustosDiagnostics integration. The
  * src/test/resources/META-INF/jcustos/generated-wrappers.idx
- * fixture contains one valid entry plus two failure cases.
+ * fixture contains one valid entry plus two failure cases; since 00.84.30 (SB44) also a
+ * stale wrapper, a hand-written class under the wrapper name and a valid wrapper under a
+ * {@code @ProxyName}.
  */
 class WrapperIndexReaderTest {
 
@@ -103,5 +110,63 @@ class WrapperIndexReaderTest {
 
     assertTrue(found, "V00.74 :propagating line must yield kind=PROPAGATING; got: "
         + report.processorReport().wrappers());
+  }
+
+  // ── SB44 (CWE-862, CWE-636): a loadable class is not proof of a guard ──
+
+  @Test
+  void validWrapperRaisesNoSb44Warning() {
+    JCustosServiceReport report = JCustosDiagnostics.inspect();
+
+    List<ProcessorWarning> aboutValid = warningsNaming(report, FixtureSourceTypeSecured.class);
+    assertTrue(aboutValid.isEmpty(),
+        "a marked wrapper that declares its guarded methods is valid; got: " + aboutValid);
+  }
+
+  @Test
+  void staleWrapperMissingAListedMethodIsReported() {
+    JCustosServiceReport report = JCustosDiagnostics.inspect();
+
+    List<ProcessorWarning> found = report.processorReport().warnings().stream()
+        .filter(w -> "processor/wrapper-missing-guarded-methods".equals(w.code()))
+        .filter(w -> w.message().contains(FixtureStaleSourceSecured.class.getName()))
+        .toList();
+    assertEquals(1, found.size(), "expected one warning for the stale wrapper; got: "
+        + report.processorReport().warnings());
+    assertTrue(found.getFirst().message().contains(
+            "index lists guarded methods that the wrapper "),
+        found.getFirst().message());
+    assertTrue(found.getFirst().message().contains("does not declare: wipe ("),
+        "only wipe() is missing, read() is declared: " + found.getFirst().message());
+  }
+
+  @Test
+  void handWrittenClassUnderTheWrapperNameIsReported() {
+    JCustosServiceReport report = JCustosDiagnostics.inspect();
+
+    List<ProcessorWarning> aboutHandWritten =
+        warningsNaming(report, FixtureHandWrittenSourceSecured.class);
+    assertEquals(List.of("processor/wrapper-not-generated"),
+        aboutHandWritten.stream().map(ProcessorWarning::code).toList(),
+        "a class without the marker of jCustos-processor is no proof of a guard; got: "
+            + aboutHandWritten);
+  }
+
+  @Test
+  void markedWrapperUnderAProxyNameIsNotAMismatch() {
+    JCustosServiceReport report = JCustosDiagnostics.inspect();
+
+    List<ProcessorWarning> aboutNamed = warningsNaming(report, FixtureNamedGuard.class);
+    assertTrue(aboutNamed.isEmpty(),
+        "a marked wrapper may carry a @ProxyName; got: " + aboutNamed);
+    assertTrue(report.processorReport().wrappers().stream()
+            .anyMatch(w -> w.generatedType() == FixtureNamedGuard.class),
+        "the named wrapper must be listed");
+  }
+
+  private static List<ProcessorWarning> warningsNaming(JCustosServiceReport report, Class<?> type) {
+    return report.processorReport().warnings().stream()
+        .filter(w -> w.message().contains(type.getName()))
+        .toList();
   }
 }

@@ -1064,6 +1064,24 @@ path it is the interface passed to `SecuredProxy.wrap(..)`, in the wrapper the
 (`LibraryService` via `SecuredProxy.wrap`, `MemberDirectory` via
 `MemberDirectorySecured`).
 
+The wrapper's name must be free in the compilation. Since 00.84.30 (SB44) the
+processor fails the build with `processing/wrapper-not-written` at the `@Secured`
+class when it cannot write the wrapper: a hand-written or left-over class of that
+name, a stale generated wrapper among the compiler inputs (generated sources marked
+as a source folder in the IDE, checked-in generated code, a build-helper source
+directory without `clean`), or a second `@Secured` class with the same `@ProxyName`.
+Before, the class holding the name was compiled in place of the wrapper, without
+the guards, and the build stayed green. A wrapper of an earlier build that is only
+in the class output is replaced as before. The remedy is to remove the class of
+that name, keep `target/generated-sources/annotations` out of the source folders,
+build with `clean`, or give each `@Secured` class its own `@ProxyName`. The wrapper
+index (`META-INF/jcustos/generated-wrappers.idx`) lists a class only once its
+wrapper is written, under the name actually written, and
+`JCustosDiagnostics.inspect()` reports `processor/wrapper-not-generated` for an
+indexed wrapper without the `@GeneratedByProxyBuilder` marker of `jCustos-processor`
+and `processor/wrapper-missing-guarded-methods` when the wrapper does not declare a
+method the index lists as guarded.
+
 ## Reusable security building blocks
 
 ### Core SPI + enforcement

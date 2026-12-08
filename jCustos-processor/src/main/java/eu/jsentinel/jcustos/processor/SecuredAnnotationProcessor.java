@@ -20,9 +20,11 @@ import com.squareup.javapoet.ArrayTypeName;
 import com.squareup.javapoet.ClassName;
 import com.squareup.javapoet.CodeBlock;
 import com.squareup.javapoet.FieldSpec;
+import com.squareup.javapoet.JavaFile;
 import com.squareup.javapoet.MethodSpec;
 import com.squareup.javapoet.ParameterizedTypeName;
 import com.squareup.javapoet.TypeName;
+import com.squareup.javapoet.TypeSpec;
 import com.squareup.javapoet.WildcardTypeName;
 import com.svenruppert.proxybuilder.annotations.ProxyBuilderOptions;
 import com.svenruppert.proxybuilder.annotations.SkipProxy;
@@ -55,6 +57,7 @@ import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.ElementFilter;
 import javax.tools.Diagnostic;
 import javax.tools.FileObject;
+import javax.tools.JavaFileObject;
 import javax.tools.StandardLocation;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -67,6 +70,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -75,6 +79,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -212,6 +217,23 @@ import java.util.stream.Stream;
  * generated. A binding the run-time scanner cannot see is not counted as a
  * restriction either, so the wrapper index never lists it as guarded.
  *
+ * <p><strong>SB44 (CWE-862, CWE-390, CWE-636).</strong> The wrapper source is
+ * written by this processor, not by the inherited proxybuilder logic, which
+ * swallowed a refused write without a diagnostic. When the wrapper's name is
+ * already taken in the compilation - a hand-written or left-over class of that
+ * name, a stale generated wrapper among the compiler inputs, or a second
+ * {@code @Secured} class with the same {@code @ProxyName} - the javac filer
+ * refuses to create the file; the class that holds the name is then compiled
+ * in place of the wrapper, without the guards. Since 00.84.30 such a refusal,
+ * an I/O failure while writing, and a foreign type of the wrapper's name that
+ * is not a wrapper this processor generated for the same source class all fail
+ * the compilation with {@code processing/wrapper-not-written} at the
+ * {@code @Secured} class. A wrapper of an earlier build that is only on the
+ * class path (the class output of a build without {@code clean}) is not a
+ * conflict: it is replaced. The wrapper index lists a class only after its
+ * wrapper has been written, and names the wrapper actually written, so a
+ * {@code @ProxyName} or suffix is reflected as well.
+ *
  * <p>The generated class carries
  * {@code @GeneratedByProxyBuilder(...)} and
  * {@code @DelegatesTo(...)} from the {@code proxybuilder-annotations}
@@ -246,6 +268,13 @@ public final class SecuredAnnotationProcessor
   // SB43 (CWE-862): a restriction the run-time scanner cannot see through reflection.
   private static final String DIAG_NOT_RUNTIME_RETAINED =
       "processing/restriction-not-runtime-retained";
+  // SB44 (CWE-862, CWE-636): the wrapper source could not be written, so another class of its
+  // name would be compiled in its place.
+  private static final String DIAG_WRAPPER_NOT_WRITTEN = "processing/wrapper-not-written";
+  private static final String GENERATED_MARKER =
+      "com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder";
+  private static final String GENERATED_MARKER_PROCESSOR = "processor";
+  private static final String GENERATED_MARKER_SOURCE_CLASS = "sourceClass";
   private static final String GUARD_FIELD_PREFIX = "JCUSTOS_GUARD_METHOD_";
   private static final String GUARD_RESOLVER = "jcustosGuardMethod";
 
@@ -273,14 +302,30 @@ public final class SecuredAnnotationProcessor
   private static final String INDEX_KIND_SECURED = "secured";
 
   /**
-   * Per-source-FQN list of guarded method names collected during this
+   * Per-source-FQN index entry of every wrapper written during this
    * compilation. Iteration order is alphabetical (TreeMap) so the
-   * written file is deterministic across runs.
+   * written file is deterministic across runs. SB44: an entry is added only
+   * once the wrapper source has been written.
    */
-  private final Map<String, List<String>> indexBySource = new TreeMap<>();
+  private final Map<String, IndexEntry> indexBySource = new TreeMap<>();
+
+  /**
+   * SB44: the source FQNs whose wrapper could not be written in this compilation;
+   * an index row of an earlier compilation is dropped for them.
+   */
+  private final Set<String> unwrittenSources = new TreeSet<>();
+
+  /** SB44: wrapper FQN to the source FQN it was written for, in this compilation. */
+  private final Map<String, String> sourceByWrittenWrapper = new HashMap<>();
 
   /** The source FQN currently being processed; set by {@link #addClassLevelSpecs}. */
   private String currentSourceFqn;
+
+  /**
+   * The guarded method names of the wrapper currently being generated; they enter
+   * {@link #indexBySource} only when the wrapper has been written (SB44).
+   */
+  private List<String> currentGuardedMethods = new ArrayList<>();
 
   /** Number of guard-method fields added to the wrapper currently being generated. */
   private int guardMethodCount;
@@ -311,7 +356,7 @@ public final class SecuredAnnotationProcessor
     // The hook is used to capture the FQN of the class being processed so
     // that index entries can be attributed to it later.
     currentSourceFqn = typeElement.getQualifiedName().toString();
-    indexBySource.computeIfAbsent(currentSourceFqn, k -> new ArrayList<>());
+    currentGuardedMethods = new ArrayList<>();
     guardMethodCount = 0;
     // R031: a class carrying more than one security annotation is a configuration
     // error — the dropped constraint would otherwise be silently unenforced.
@@ -333,11 +378,8 @@ public final class SecuredAnnotationProcessor
     verifyNoEmptySecurityAnnotation(methodElement);
 
     boolean guarded = emitGuard(body, methodElement, typeElementTargetClass);
-    if (guarded && currentSourceFqn != null) {
-      List<String> methods = indexBySource.get(currentSourceFqn);
-      if (methods != null && !methods.contains(methodName)) {
-        methods.add(methodName);
-      }
+    if (guarded && currentSourceFqn != null && !currentGuardedMethods.contains(methodName)) {
+      currentGuardedMethods.add(methodName);
     }
 
     String paramList = methodElement.getParameters().stream()
@@ -352,6 +394,139 @@ public final class SecuredAnnotationProcessor
     }
 
     return body.build();
+  }
+
+  /**
+   * SB44 (CWE-862, CWE-390, CWE-636): writes the wrapper source itself instead of
+   * leaving it to the proxybuilder base processor, whose {@code writeDefinedClass}
+   * swallows a {@link FilerException} and only logs an {@link IOException} - the
+   * build stayed green while a class of the wrapper's name was compiled in place of
+   * the wrapper. The file is built exactly as the base processor builds it.
+   *
+   * <p>Before the write, the name is checked: a wrapper of the same name already
+   * written in this compilation (a duplicate {@code @ProxyName}) and a type of that
+   * name that is not a wrapper this processor generated for the same source class
+   * are refused. A refused or failed write is the compile error
+   * {@code processing/wrapper-not-written} at the {@code @Secured} class, and the
+   * class gets no row in the wrapper index. Only a written wrapper enters the index,
+   * under the name it was written with.
+   *
+   * @return the written type, or {@link Optional#empty()} when no wrapper was written
+   */
+  @Override
+  protected Optional<TypeSpec> writeDefinedClass(String pkgName, TypeSpec.Builder typeSpecBuilder) {
+    TypeSpec typeSpec = typeSpecBuilder.build();
+    JavaFile.Builder javaFileBuilder = JavaFile.builder(pkgName, typeSpec)
+        .skipJavaLangImports(true);
+    addStaticImports(javaFileBuilder);
+    JavaFile javaFile = javaFileBuilder.build();
+    String wrapperFqn = javaFile.packageName.isEmpty()
+        ? typeSpec.name
+        : javaFile.packageName + "." + typeSpec.name;
+    TypeElement source = actualProcessedTypeElement;
+
+    Optional<String> conflict = nameConflict(wrapperFqn, source);
+    if (conflict.isPresent()) {
+      return wrapperNotWritten(wrapperFqn, source, conflict.get());
+    }
+    try {
+      JavaFileObject file = source == null
+          ? filer.createSourceFile(wrapperFqn)
+          : filer.createSourceFile(wrapperFqn, source);
+      try (Writer writer = file.openWriter()) {
+        javaFile.writeTo(writer);
+      }
+    } catch (FilerException refused) {
+      return wrapperNotWritten(wrapperFqn, source, refusalCause(wrapperFqn, source, refused));
+    } catch (IOException failed) {
+      return wrapperNotWritten(wrapperFqn, source,
+          "the source file could not be written: " + failed.getMessage());
+    }
+    if (source != null) {
+      String sourceFqn = source.getQualifiedName().toString();
+      sourceByWrittenWrapper.put(wrapperFqn, sourceFqn);
+      unwrittenSources.remove(sourceFqn);
+      indexBySource.put(sourceFqn, new IndexEntry(wrapperFqn, List.copyOf(currentGuardedMethods)));
+    }
+    return Optional.of(typeSpec);
+  }
+
+  /**
+   * SB44: the reason the wrapper must not be written under {@code wrapperFqn}, checked
+   * before the write. A wrapper of an earlier build that this processor generated for
+   * the same source class is not a conflict - on the class path it is replaced; among
+   * the compiler inputs the filer refuses it, which {@link #refusalCause} reports.
+   */
+  private Optional<String> nameConflict(String wrapperFqn, TypeElement source) {
+    String sourceFqn = source == null ? null : source.getQualifiedName().toString();
+    String earlier = sourceByWrittenWrapper.get(wrapperFqn);
+    if (earlier != null && !earlier.equals(sourceFqn)) {
+      return Optional.of(duplicateNameCause(earlier));
+    }
+    TypeElement existing = elementUtils.getTypeElement(wrapperFqn);
+    if (existing != null && source != null && !generatedFor(existing, source)) {
+      return Optional.of("a type of that name already exists in this compilation, and it is not "
+          + "a wrapper jCustos-processor generated for " + sourceFqn);
+    }
+    return Optional.empty();
+  }
+
+  /** SB44: why the filer refused to create the wrapper source, for the diagnostic. */
+  private String refusalCause(String wrapperFqn, TypeElement source, FilerException refused) {
+    String earlier = sourceByWrittenWrapper.get(wrapperFqn);
+    if (earlier != null) {
+      return duplicateNameCause(earlier);
+    }
+    TypeElement existing = elementUtils.getTypeElement(wrapperFqn);
+    if (existing != null && source != null && generatedFor(existing, source)) {
+      return "stale generated wrapper among the compiler inputs: it cannot be regenerated and "
+          + "may lack guards for the current source class";
+    }
+    return "a type of that name already exists in this compilation (" + refused.getMessage() + ")";
+  }
+
+  private static String duplicateNameCause(String earlierSourceFqn) {
+    return "the wrapper of @Secured " + earlierSourceFqn + " in this compilation already has "
+        + "that name - give each @Secured class its own @ProxyName";
+  }
+
+  /**
+   * SB44: whether {@code type} carries the {@code @GeneratedByProxyBuilder} marker of this
+   * processor for {@code source}.
+   */
+  private boolean generatedFor(TypeElement type, TypeElement source) {
+    String sourceBinaryName = elementUtils.getBinaryName(source).toString();
+    for (AnnotationMirror mirror : type.getAnnotationMirrors()) {
+      TypeElement annotationType = (TypeElement) mirror.getAnnotationType().asElement();
+      if (!annotationType.getQualifiedName().contentEquals(GENERATED_MARKER)) {
+        continue;
+      }
+      Object processor = annotationValue(mirror, GENERATED_MARKER_PROCESSOR);
+      Object sourceClass = annotationValue(mirror, GENERATED_MARKER_SOURCE_CLASS);
+      return getClass().getName().equals(processor) && sourceBinaryName.equals(sourceClass);
+    }
+    return false;
+  }
+
+  /**
+   * SB44: reports a wrapper that was not written as a compile error at the
+   * {@code @Secured} class and keeps the class out of the wrapper index.
+   */
+  private Optional<TypeSpec> wrapperNotWritten(String wrapperFqn, TypeElement source, String cause) {
+    String sourceFqn = source == null ? "<unknown>" : source.getQualifiedName().toString();
+    messager.printMessage(Diagnostic.Kind.ERROR,
+        DIAG_WRAPPER_NOT_WRITTEN + ": the wrapper " + wrapperFqn + " for @Secured " + sourceFqn
+            + " could not be generated (" + cause + "); the class of that name would be "
+            + "compiled in its place without the guards. Remove it, exclude generated sources "
+            + "from the compiler inputs (do not add target/generated-sources/annotations as a "
+            + "source folder, do not check generated code in, build with clean), or give the "
+            + "@Secured class a @ProxyName of its own.",
+        source);
+    if (source != null) {
+      indexBySource.remove(sourceFqn);
+      unwrittenSources.add(sourceFqn);
+    }
+    return Optional.empty();
   }
 
   /**
@@ -1249,6 +1424,10 @@ public final class SecuredAnnotationProcessor
    * {@link Diagnostic.Kind#WARNING} — wrapper generation success is
    * never affected by index-write problems.
    *
+   * <p>SB44: a row names the wrapper actually written ({@code @ProxyName} and
+   * suffix included), and a source class whose wrapper could not be written in
+   * this compilation has no row - its row from an earlier build is dropped.
+   *
    * <p>Implementation notes (matching Konzept §11.3):
    * <ul>
    *   <li>{@link javax.annotation.processing.Filer#getResource} may throw
@@ -1262,10 +1441,12 @@ public final class SecuredAnnotationProcessor
    * </ul>
    */
   private void writeIndex() {
-    Map<String, List<String>> merged = readExistingIndex();
-    indexBySource.forEach(merged::put);
+    Map<String, IndexEntry> merged = readExistingIndex();
+    // SB44: a source whose wrapper could not be written loses the row of an earlier build.
+    unwrittenSources.forEach(merged::remove);
+    merged.putAll(indexBySource);
 
-    if (merged.isEmpty()) {
+    if (merged.isEmpty() && unwrittenSources.isEmpty()) {
       return;
     }
 
@@ -1275,11 +1456,12 @@ public final class SecuredAnnotationProcessor
       try (Writer w = out.openWriter()) {
         w.write(INDEX_MARKER_COMMENT);
         w.write("\n");
-        for (Map.Entry<String, List<String>> e : merged.entrySet()) {
+        for (Map.Entry<String, IndexEntry> e : merged.entrySet()) {
           String sourceFqn = e.getKey();
-          String generatedFqn = sourceFqn + "Secured";
+          // SB44: the name the wrapper was written with, @ProxyName and suffix included.
+          String generatedFqn = e.getValue().generatedFqn();
           // de-dup methods while preserving insertion order
-          String methods = new LinkedHashSet<>(e.getValue()).stream()
+          String methods = new LinkedHashSet<>(e.getValue().methods()).stream()
               .collect(Collectors.joining(INDEX_METHOD_SEPARATOR));
           w.write(sourceFqn);
           w.write(INDEX_FIELD_SEPARATOR);
@@ -1329,8 +1511,8 @@ public final class SecuredAnnotationProcessor
     }
   }
 
-  private Map<String, List<String>> readExistingIndex() {
-    Map<String, List<String>> result = new TreeMap<>();
+  private Map<String, IndexEntry> readExistingIndex() {
+    Map<String, IndexEntry> result = new TreeMap<>();
     try {
       FileObject existing = filer.getResource(
           StandardLocation.CLASS_OUTPUT, "", INDEX_RESOURCE_PATH);
@@ -1348,7 +1530,7 @@ public final class SecuredAnnotationProcessor
               ? new ArrayList<>()
               : new ArrayList<>(Arrays.asList(parts[4].split(INDEX_METHOD_SEPARATOR)));
           methods.replaceAll(String::trim);
-          result.put(parts[0].trim(), methods);
+          result.put(parts[0].trim(), new IndexEntry(parts[1].trim(), methods));
         }
       }
     } catch (IOException | RuntimeException ignored) {
@@ -1357,5 +1539,9 @@ public final class SecuredAnnotationProcessor
       // UnsupportedOperationException from some Filer implementations.
     }
     return result;
+  }
+
+  /** One row of the wrapper index: the wrapper written for a source class and its guarded methods. */
+  private record IndexEntry(String generatedFqn, List<String> methods) {
   }
 }

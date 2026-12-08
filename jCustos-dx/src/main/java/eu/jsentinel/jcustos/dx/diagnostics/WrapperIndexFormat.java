@@ -41,6 +41,18 @@ final class WrapperIndexFormat {
   /** V00.74: optional sixth field — wrapper kind. */
   static final String KIND_PROPAGATING = "propagating";
 
+  /**
+   * SB44: the marker annotation proxybuilder writes on every generated wrapper. The reader
+   * matches it by name, because {@code proxybuilder-annotations} is not a dependency of
+   * {@code jCustos-dx}.
+   */
+  static final String GENERATED_MARKER =
+      "com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder";
+
+  /** SB44: the {@code processor} value of the marker on a {@code secured} wrapper. */
+  static final String SECURED_PROCESSOR =
+      "eu.jsentinel.jcustos.processor.SecuredAnnotationProcessor";
+
   private WrapperIndexFormat() {
     throw new AssertionError("no instances");
   }

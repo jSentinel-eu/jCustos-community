@@ -10,6 +10,20 @@
  */
 package eu.jsentinel.jcustos.dx.diagnostics.fixture;
 
-/** Test fixture: matching "Secured" wrapper of {@link FixtureSourceType}. */
+import com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder;
+
+/**
+ * Test fixture: matching "Secured" wrapper of {@link FixtureSourceType}. Since 00.84.30
+ * (SB44) it carries the marker of jCustos-processor and declares the guarded method, as a
+ * generated wrapper does.
+ */
+@GeneratedByProxyBuilder(
+    processor = "eu.jsentinel.jcustos.processor.SecuredAnnotationProcessor",
+    sourceClass = "eu.jsentinel.jcustos.dx.diagnostics.fixture.FixtureSourceType")
 public final class FixtureSourceTypeSecured extends FixtureSourceType {
+
+  @Override
+  public void doWork() {
+    super.doWork();
+  }
 }

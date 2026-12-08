@@ -56,6 +56,17 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!--
+      SB44 (00.84.30): the wrapper-index reader checks the @GeneratedByProxyBuilder
+      marker of a wrapper by name; the test fixtures carry the real marker annotation.
+      Test scope only - the reader itself does not depend on proxybuilder.
+    -->
+    <dependency>
+      <groupId>com.svenruppert</groupId>
+      <artifactId>proxybuilder-annotations</artifactId>
+      <version>00.11.01</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

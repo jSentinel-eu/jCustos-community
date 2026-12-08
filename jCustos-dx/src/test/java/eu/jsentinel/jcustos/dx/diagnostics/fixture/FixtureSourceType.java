@@ -12,4 +12,8 @@ package eu.jsentinel.jcustos.dx.diagnostics.fixture;
 
 /** Test fixture: a fake @Secured source type for the wrapper-index reader. */
 public class FixtureSourceType {
+
+  /** The guarded method the index lists. */
+  public void doWork() {
+  }
 }
