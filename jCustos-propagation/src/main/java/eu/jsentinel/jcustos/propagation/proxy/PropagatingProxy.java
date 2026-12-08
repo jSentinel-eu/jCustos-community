@@ -30,9 +30,14 @@ import java.util.Optional;
  * Runtime / JDK Dynamic Proxy path for {@code @PropagateToken}.
  *
  * <p>{@code PropagatingProxy.wrap(Interface.class, impl)} returns a
- * proxy that, on every annotated method call, binds the advisor-resolved
- * {@link HeaderValue} into {@link OutboundHeaderContext} for the
- * duration of the delegate call and clears in {@code finally}. Useful
+ * proxy that, on every annotated method call, opens an
+ * {@link OutboundHeaderContext#open(java.util.Optional) OutboundHeaderContext scope}
+ * with the advisor-resolved {@link HeaderValue} for the duration of the
+ * delegate call. A header applies to exactly the call it was resolved for:
+ * when the strategy resolves none, the delegate sees no header even inside
+ * another annotated call on the same thread, and the enclosing call's header
+ * is back in place once the delegate returns or throws (SB56, since
+ * 00.84.30; before, the inner call inherited the outer header). Useful
  * for tests, lambdas, and consumers that already work with interfaces;
  * production code on concrete classes uses the compile-time
  * {@code <Type>Propagating} wrapper (V00.74 Prompt 013).
@@ -76,8 +81,8 @@ public final class PropagatingProxy {
 
   /**
    * Invocation handler — looks up {@code @PropagateToken} per method,
-   * runs the advisor, binds {@link OutboundHeaderContext}, delegates,
-   * clears.
+   * runs the advisor and delegates inside an {@link OutboundHeaderContext}
+   * scope that carries exactly the resolved header, or none.
    */
   private static final class Handler<T> implements InvocationHandler {
 
@@ -106,14 +111,10 @@ public final class PropagatingProxy {
           Map.of());
       Optional<HeaderValue> header = PropagateTokenAdvisor.Default.INSTANCE
           .adviseFor(annotation, call, store);
-      if (header.isEmpty()) {
+      // SB56: open a scope even without a header, so the delegate never sees the header of an
+      // enclosing annotated call; the scope restores that header when the delegate returns
+      try (OutboundHeaderContext.Scope ignored = OutboundHeaderContext.open(header)) {
         return invokeDirect(method, args);
-      }
-      OutboundHeaderContext.bind(header.get());
-      try {
-        return invokeDirect(method, args);
-      } finally {
-        OutboundHeaderContext.clear();
       }
     }
 

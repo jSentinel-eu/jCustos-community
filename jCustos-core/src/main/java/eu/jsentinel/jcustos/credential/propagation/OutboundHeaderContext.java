@@ -11,16 +11,20 @@
 package eu.jsentinel.jcustos.credential.propagation;
 
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.util.Objects;
 import java.util.Optional;
 
 /**
  * Thread-local bridge between the V00.74 wrapper (runtime
  * {@code PropagatingProxy} or compile-time {@code <Type>Propagating})
- * and the application's HTTP client. The wrapper
- * {@link #bind(HeaderValue) bind}s a header, runs the delegate, and
- * {@link #clear()}s in a {@code finally}. The HTTP client reads
- * {@link #current()} just before sending and applies it on the request.
+ * and the application's HTTP client. Since 00.84.30 the wrapper
+ * {@link #open(Optional) open}s a {@link Scope} with the header the
+ * strategy resolved for the annotated call - or with none - runs the
+ * delegate inside it, and closes it in a try-with-resources block. The
+ * HTTP client reads {@link #current()} just before sending and applies
+ * it on the request.
  *
  * <p>Two-line interceptor pattern (JDK {@link java.net.http.HttpClient}):
  * <pre>{@code
@@ -28,10 +32,22 @@ import java.util.Optional;
  *     .ifPresent(h -> requestBuilder.header(h.name(), h.value()));
  * }</pre>
  *
- * <p>Single slot per thread, never inherited. Nested
- * {@link #bind(HeaderValue) bind}s raise — the wrapper resets in
- * {@code finally}, so a second bind without an intervening clear is a
- * programming error.
+ * <p><strong>A header applies to exactly the annotated call it was
+ * resolved for (SB56, CWE-441, CWE-522).</strong> Single slot per thread,
+ * never inherited by other threads. A scope replaces the slot for its
+ * duration and restores the enclosing value when it closes, so nested
+ * annotated calls on one thread each see their own header: an inner call
+ * whose strategy resolves no header (an audience mismatch, an
+ * unregistered strategy, a strategy that deliberately sends nothing) sees
+ * <em>no</em> header, not the one of the enclosing call. Up to 00.84.20
+ * the wrappers left the slot untouched in that case, so the inner HTTP
+ * client sent the outer call's token to a service the strategy had just
+ * refused it to.
+ *
+ * <p>The older {@link #bind(HeaderValue) bind} / {@link #clear()} pair
+ * stays for existing callers and keeps its contract: a nested
+ * {@code bind} raises, {@code clear} empties the slot. New code uses
+ * {@link #open(Optional)}.
  *
  * @since 00.74.00
  */
@@ -44,7 +60,9 @@ public final class OutboundHeaderContext {
   }
 
   /**
-   * Bind a header to the current thread.
+   * Bind a header to the current thread. Prefer {@link #open(Optional)},
+   * which nests and restores the enclosing header; {@code bind} refuses to
+   * nest and {@link #clear()} does not restore anything.
    *
    * @param value the header to bind; non-null
    * @throws IllegalStateException if the slot is already bound — a
@@ -68,9 +86,107 @@ public final class OutboundHeaderContext {
   }
 
   /**
-   * Reset the slot. Idempotent — repeated calls are no-ops.
+   * Reset the slot. Idempotent — repeated calls are no-ops. Counterpart of
+   * {@link #bind(HeaderValue)}; a {@link Scope} restores the enclosing value
+   * itself and needs no {@code clear}.
    */
   public static void clear() {
     SLOT.remove();
+  }
+
+  /**
+   * Opens a scope in which {@link #current()} returns exactly {@code header}:
+   * the header when present, nothing when empty - whatever an enclosing call
+   * had bound (SB56). Closing the scope restores the value the slot held
+   * when it was opened. Use it in a try-with-resources block on the thread
+   * that runs the outbound call:
+   * <pre>{@code
+   * try (OutboundHeaderContext.Scope scope = OutboundHeaderContext.open(header)) {
+   *   return delegate.call();
+   * }
+   * }</pre>
+   *
+   * <p>Scopes nest; close them in reverse order of opening, as
+   * try-with-resources does. A {@link #bind(HeaderValue) bind} inside a scope
+   * that carries a header raises as before; inside a scope without a header
+   * it succeeds, and the matching {@link #clear()} leaves the scope to restore
+   * the enclosing value.
+   *
+   * @param header the header resolved for the call, or empty for none; non-null
+   * @return the open scope; close it on this thread
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static Scope open(Optional<HeaderValue> header) {
+    Objects.requireNonNull(header, "header");
+    HeaderValue installed = header.orElse(null);
+    Scope scope = new Scope(SLOT.get(), installed, Thread.currentThread());
+    if (installed == null) {
+      SLOT.remove();
+    } else {
+      SLOT.set(installed);
+    }
+    return scope;
+  }
+
+  /**
+   * A header scope opened by {@link #open(Optional)}. Closing it restores the
+   * value the slot held when it was opened; closing it twice has no effect.
+   *
+   * <p>If the slot no longer holds what the scope installed when it closes -
+   * a {@link #bind(HeaderValue) bind} without its {@link #clear()}, a scope
+   * closed out of order, or a {@link #clear()} that emptied a scope's header -
+   * the scope empties the slot instead of restoring: no header is sent rather
+   * than one that belongs to another call.
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static final class Scope implements AutoCloseable {
+
+    private final HeaderValue previous;
+    private final HeaderValue installed;
+    private final Thread owner;
+    private boolean closed;
+
+    private Scope(HeaderValue previous, HeaderValue installed, Thread owner) {
+      this.previous = previous;
+      this.installed = installed;
+      this.owner = owner;
+    }
+
+    /**
+     * Whether the scope is still open. Meant for the thread that opened it.
+     *
+     * @return {@code true} until {@link #close()} has run
+     */
+    public boolean isOpen() {
+      return !closed;
+    }
+
+    /**
+     * Restores the header that was current when the scope was opened.
+     *
+     * @throws IllegalStateException when called on a thread other than the one
+     *                               that opened the scope; the slot of the
+     *                               opening thread stays as it is
+     */
+    @Override
+    public void close() {
+      if (closed) {
+        return;
+      }
+      if (Thread.currentThread() != owner) {
+        throw new IllegalStateException(
+            "OutboundHeaderContext.Scope closed on a thread that did not open it");
+      }
+      closed = true;
+      // identity on purpose: the scope restores only over the very value it installed
+      if (SLOT.get() == installed && previous != null) {
+        SLOT.set(previous);
+      } else {
+        SLOT.remove();
+      }
+    }
   }
 }
