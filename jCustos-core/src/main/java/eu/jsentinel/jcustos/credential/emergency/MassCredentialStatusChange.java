@@ -25,6 +25,9 @@ package eu.jsentinel.jcustos.credential.emergency;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
@@ -67,20 +70,59 @@ import java.util.Optional;
  * {@code DEPRECATED_ALGORITHM}: such a credential is skipped and counted in
  * {@link Report#rotationRequired()}. Until 00.84.00 the bulk path could
  * re-enable a whole set of compromised credentials without a new secret.</p>
+ *
+ * <h2>Revocation (SB08, CWE-613, CWE-285)</h2>
+ * <p>A status alone does not end what an account already holds - refresh
+ * tokens, remember-me tokens, sessions. A helper configured with
+ * {@link #withCredentialChangeListener(CredentialChangeListener)} calls the
+ * listener for every credential it moved to {@link CredentialStatus#DISABLED},
+ * {@link CredentialStatus#LOCKED} or {@link CredentialStatus#COMPROMISED};
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+ * revokes the tokens and raises the security version. A listener that throws
+ * is counted in {@link Report#revocationFailures()} and logged, and the run
+ * continues with the next account (as for the audit, JS-SEC-077).</p>
  */
 public final class MassCredentialStatusChange implements HasLogger {
 
   private final CredentialStore store;
   private final JCustosAuditService audit;
   private final Clock clock;
+  /** Called for every credential moved to DISABLED, LOCKED or COMPROMISED (SB08). */
+  private final CredentialChangeListener changeListener;
 
   public MassCredentialStatusChange(
       CredentialStore store,
       JCustosAuditService audit,
       Clock clock) {
+    this(store, audit, clock, CredentialChangeListener.noop());
+  }
+
+  private MassCredentialStatusChange(
+      CredentialStore store,
+      JCustosAuditService audit,
+      Clock clock,
+      CredentialChangeListener changeListener) {
     this.store = Objects.requireNonNull(store, "store");
     this.audit = Objects.requireNonNull(audit, "audit");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
+  }
+
+  /**
+   * Returns a copy of this helper that notifies {@code listener} for every
+   * credential it moves to {@link CredentialStatus#DISABLED},
+   * {@link CredentialStatus#LOCKED} or {@link CredentialStatus#COMPROMISED}
+   * (SB08, CWE-613, CWE-285) - see the class comment.
+   *
+   * @param listener the hook; non-null
+   * @return a new helper; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public MassCredentialStatusChange withCredentialChangeListener(
+      CredentialChangeListener listener) {
+    return new MassCredentialStatusChange(store, audit, clock,
+        Objects.requireNonNull(listener, "listener"));
   }
 
   /**
@@ -109,6 +151,9 @@ public final class MassCredentialStatusChange implements HasLogger {
     int stale = 0;
     int auditFailures = 0;
     int rotationRequired = 0;
+    int revocationFailures = 0;
+    Optional<CredentialChangeListener.Cause> revocationCause =
+        CredentialChangeListener.Cause.forStatus(targetStatus);
     boolean admitsStoredSecret = admitsStoredSecret(targetStatus);
     Instant when = Instant.now(clock);
     String reason = override.incidentId()
@@ -151,6 +196,12 @@ public final class MassCredentialStatusChange implements HasLogger {
           if (!publish(new CredentialStatusChanged(when, username, from, targetStatus, reason))) {
             auditFailures++;
           }
+          // SB08 (CWE-613): a shut account loses its tokens; a failing listener
+          // must not leave the remaining accounts untouched either.
+          if (revocationCause.isPresent()
+              && !notifyListener(u.newRecord().username(), revocationCause.get(), when)) {
+            revocationFailures++;
+          }
         }
         case CredentialUpdateResult.Stale s -> stale++;
         case CredentialUpdateResult.NotFound nf -> notFound++;
@@ -161,7 +212,26 @@ public final class MassCredentialStatusChange implements HasLogger {
           + " secret that was declared compromised and were not moved to {}; a password change"
           + " or a reset has to replace the secret first", rotationRequired, targetStatus);
     }
-    return new Report(changed, alreadyAtTarget, notFound, stale, auditFailures, rotationRequired);
+    if (revocationFailures > 0) {
+      logger().warn("credential/mass-change-revocation-failed: the change listener failed for {}"
+          + " credential(s) moved to {}; their tokens and sessions may still be valid",
+          revocationFailures, targetStatus);
+    }
+    return new Report(changed, alreadyAtTarget, notFound, stale, auditFailures, rotationRequired,
+        revocationFailures);
+  }
+
+  private boolean notifyListener(String username, CredentialChangeListener.Cause cause,
+                                 Instant when) {
+    try {
+      changeListener.credentialChanged(username, cause, when);
+      return true;
+    } catch (RuntimeException failure) {
+      logger().warn("credential/change-listener-failed: listener failed during emergency "
+          + "status change of {} ({}): {}", LogFieldScrubber.scrub(username), cause,
+          failure.toString());
+      return false;
+    }
   }
 
   /** Statuses whose lifecycle decision lets the stored secret sign in. */
@@ -197,14 +267,34 @@ public final class MassCredentialStatusChange implements HasLogger {
    * @param rotationRequired credentials left alone because they still hold a
    *                         secret that was declared compromised and the target
    *                         would let it sign in (JS-SEC-161); since 00.84.00
+   * @param revocationFailures changes after which the configured
+   *                         {@link CredentialChangeListener} threw; they are
+   *                         counted in {@code changed} as well (SB08); since
+   *                         00.84.30
    */
   public record Report(int changed, int alreadyAtTarget, int notFound, int stale, int auditFailures,
-                       int rotationRequired) {
+                       int rotationRequired, int revocationFailures) {
     public Report {
       if (changed < 0 || alreadyAtTarget < 0 || notFound < 0 || stale < 0 || auditFailures < 0
-          || rotationRequired < 0) {
+          || rotationRequired < 0 || revocationFailures < 0) {
         throw new IllegalArgumentException("counts must be >= 0");
       }
+    }
+
+    /**
+     * Report without revocation failures - the shape of 00.84.00 to 00.84.20.
+     *
+     * @param changed          credentials moved to the target status
+     * @param alreadyAtTarget  credentials already at the target status
+     * @param notFound         usernames without a credential (or blank)
+     * @param stale            credentials whose status changed concurrently
+     * @param auditFailures    changes whose audit event the sink refused
+     * @param rotationRequired credentials left alone because their compromised
+     *                         secret was not replaced yet
+     */
+    public Report(int changed, int alreadyAtTarget, int notFound, int stale, int auditFailures,
+                  int rotationRequired) {
+      this(changed, alreadyAtTarget, notFound, stale, auditFailures, rotationRequired, 0);
     }
 
     /**
@@ -216,7 +306,7 @@ public final class MassCredentialStatusChange implements HasLogger {
      * @param stale           credentials whose status changed concurrently
      */
     public Report(int changed, int alreadyAtTarget, int notFound, int stale) {
-      this(changed, alreadyAtTarget, notFound, stale, 0, 0);
+      this(changed, alreadyAtTarget, notFound, stale, 0, 0, 0);
     }
 
     /**
@@ -229,12 +319,13 @@ public final class MassCredentialStatusChange implements HasLogger {
      * @param auditFailures   changes whose audit event the sink refused
      */
     public Report(int changed, int alreadyAtTarget, int notFound, int stale, int auditFailures) {
-      this(changed, alreadyAtTarget, notFound, stale, auditFailures, 0);
+      this(changed, alreadyAtTarget, notFound, stale, auditFailures, 0, 0);
     }
 
     /**
      * @return the number of usernames the run handled: every outcome bucket,
-     *     not {@code auditFailures}, which overlaps {@code changed}
+     *     not {@code auditFailures} or {@code revocationFailures}, which
+     *     overlap {@code changed}
      */
     public int total() {
       return changed + alreadyAtTarget + notFound + stale + rotationRequired;

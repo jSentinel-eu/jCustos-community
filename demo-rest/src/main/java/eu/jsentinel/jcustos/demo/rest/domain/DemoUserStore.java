@@ -28,6 +28,10 @@ import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
+import eu.jsentinel.jcustos.credential.store.CredentialRecord;
+import eu.jsentinel.jcustos.credential.store.CredentialStatus;
+import eu.jsentinel.jcustos.credential.store.CredentialStore;
+import eu.jsentinel.jcustos.credential.store.CredentialUpdateResult;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -51,8 +55,15 @@ import java.util.Optional;
  * well (CWE-203, CWE-208) and reports a verification the KDF limiter shed as
  * {@link CredentialVerificationUnavailableException}, never as a wrong password
  * (JS-SEC-126).
+ * <p>
+ * SB08 (CWE-613, CWE-285): the store is also the demo's {@link CredentialStore}. Every
+ * account carries a {@link CredentialStatus} - {@code ACTIVE} when it is created - that
+ * {@code CredentialLifecycleService} moves, {@link #authenticate} honours and the
+ * {@code CredentialStatusSignInGate} of the refresh-token service reads. A disabled, locked
+ * or compromised account therefore neither signs in with its password nor renews its
+ * refresh tokens.
  */
-public final class DemoUserStore implements HasLogger {
+public final class DemoUserStore implements CredentialStore, HasLogger {
 
   /**
    * Development switch for the fixed-password demo accounts (JS-SEC-137). Off unless the
@@ -71,6 +82,8 @@ public final class DemoUserStore implements HasLogger {
   }
 
   private final Map<String, DemoUser> users = new LinkedHashMap<>();
+  /** Lifecycle state per account (SB08); the hash component is taken from {@link #users}. */
+  private final Map<String, CredentialRecord> accounts = new LinkedHashMap<>();
   private final PasswordHashingService hashingService;
 
   /**
@@ -113,7 +126,14 @@ public final class DemoUserStore implements HasLogger {
 
   private void register(String username, String plaintextPassword, String displayName, DemoRole role) {
     String hash = hashingService.hash(plaintextPassword.toCharArray()).encodedHash();
-    users.put(username, new DemoUser(username, displayName, hash, role));
+    put(new DemoUser(username, displayName, hash, role));
+  }
+
+  /** Stores a new account, ACTIVE (SB08). Caller holds the monitor or runs in the constructor. */
+  private void put(DemoUser user) {
+    users.put(user.username(), user);
+    accounts.put(user.username(), CredentialRecord.initial(
+        user.username(), user.passwordHash(), CredentialStatus.ACTIVE, Instant.now(Clock.systemUTC())));
   }
 
   /**
@@ -121,7 +141,9 @@ public final class DemoUserStore implements HasLogger {
    *
    * @param username user name as typed
    * @param password password as typed
-   * @return the user when the password verified, otherwise empty
+   * @return the user when the password verified and the account admits a sign-in
+   *         (SB08: not {@code DISABLED}, {@code LOCKED}, {@code COMPROMISED},
+   *         {@code MUST_CHANGE} or {@code RESET_PENDING}), otherwise empty
    * @throws CredentialVerificationUnavailableException when the verification could not be
    *         carried out - the KDF limiter shed it (JS-SEC-126). That is no verdict: the
    *         caller answers "try again later" and counts no failed attempt.
@@ -141,6 +163,11 @@ public final class DemoUserStore implements HasLogger {
     // JS-SEC-126 (CWE-703): a shed verification is "could not verify", not "wrong".
     CredentialVerificationUnavailableException.throwIfUnavailable(result);
     if (!(result instanceof CredentialVerificationResult.Verified)) {
+      return Optional.empty();
+    }
+    // SB08: the account's status decides after the password, so the answer costs
+    // the same KDF run as a wrong password.
+    if (!admitsSignIn(accounts.get(username))) {
       return Optional.empty();
     }
     DemoUser current = user;
@@ -175,7 +202,7 @@ public final class DemoUserStore implements HasLogger {
     if (users.containsKey(user.username())) {
       throw new IllegalStateException("user already exists: " + user.username());
     }
-    users.put(user.username(), user);
+    put(user);
     audit(new UserCreated(
         Instant.now(Clock.systemUTC()),
         user.username(), user.role().name(), null));
@@ -197,7 +224,7 @@ public final class DemoUserStore implements HasLogger {
     String hash = hashingService.hash(plaintextPassword.toCharArray()).encodedHash();
     DemoUser user = new DemoUser(
         username, displayName == null ? username : displayName, hash, role);
-    users.put(username, user);
+    put(user);
     audit(new UserCreated(
         Instant.now(Clock.systemUTC()), username, role.name(), null));
     return user;
@@ -212,6 +239,7 @@ public final class DemoUserStore implements HasLogger {
   public synchronized boolean deleteUser(String username) {
     Objects.requireNonNull(username, "username");
     DemoUser removed = users.remove(username);
+    accounts.remove(username);
     if (removed == null) {
       return false;
     }
@@ -259,6 +287,72 @@ public final class DemoUserStore implements HasLogger {
         Instant.now(Clock.systemUTC()),
         username, newRole.name(), null));
     return true;
+  }
+
+  /**
+   * SB08: the account as a credential record - the current hash of the user, the status the
+   * lifecycle service last wrote.
+   */
+  @Override
+  public synchronized Optional<CredentialRecord> findByUsername(String username) {
+    if (username == null) {
+      return Optional.empty();
+    }
+    DemoUser user = users.get(username);
+    CredentialRecord account = accounts.get(username);
+    if (user == null || account == null) {
+      return Optional.empty();
+    }
+    return Optional.of(withCurrentHash(account, user));
+  }
+
+  @Override
+  public synchronized CredentialUpdateResult updateHashIfCurrent(
+      String username, String expectedEncodedHash, String newEncodedHash, Instant when) {
+    DemoUser user = users.get(username);
+    CredentialRecord account = accounts.get(username);
+    if (user == null || account == null) {
+      return CredentialUpdateResult.NotFound.INSTANCE;
+    }
+    if (!user.passwordHash().equals(expectedEncodedHash)) {
+      return CredentialUpdateResult.Stale.INSTANCE;
+    }
+    users.put(username, new DemoUser(
+        user.username(), user.displayName(), newEncodedHash, user.role()));
+    CredentialRecord updated = withCurrentHash(account, user).withHash(newEncodedHash, when);
+    accounts.put(username, updated);
+    return new CredentialUpdateResult.Updated(updated);
+  }
+
+  @Override
+  public synchronized CredentialUpdateResult updateStatusIfCurrent(
+      String username, CredentialStatus expectedStatus, CredentialStatus newStatus,
+      Instant when) {
+    DemoUser user = users.get(username);
+    CredentialRecord account = accounts.get(username);
+    if (user == null || account == null) {
+      return CredentialUpdateResult.NotFound.INSTANCE;
+    }
+    if (account.status() != expectedStatus) {
+      return CredentialUpdateResult.Stale.INSTANCE;
+    }
+    CredentialRecord updated = withCurrentHash(account, user).withStatus(newStatus, when);
+    accounts.put(username, updated);
+    return new CredentialUpdateResult.Updated(updated);
+  }
+
+  private static CredentialRecord withCurrentHash(CredentialRecord account, DemoUser user) {
+    return new CredentialRecord(account.username(), user.passwordHash(), account.status(),
+        account.version(), account.createdAt(), account.updatedAt(),
+        account.secretChangedAt(), account.compromisedSince());
+  }
+
+  /** The statuses whose lifecycle decision lets the password sign-in proceed. */
+  private static boolean admitsSignIn(CredentialRecord account) {
+    return account != null && switch (account.status()) {
+      case ACTIVE, REHASH_REQUIRED, DEPRECATED_ALGORITHM -> true;
+      default -> false;
+    };
   }
 
   private static void audit(AuditEvent event) {

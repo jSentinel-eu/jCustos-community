@@ -25,6 +25,9 @@ import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.TokenService;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
+import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
+import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
@@ -102,6 +105,12 @@ import java.util.Optional;
  * JS-SEC-131 (CWE-613): the bootstrap publishes an in-memory {@link SessionStore}; every
  * login is recorded there under its session reference, and a record set to
  * {@code REVOKED} ends the session on its next request.
+ * <p>
+ * SB08 (CWE-613, CWE-285): the refresh-token service checks the account on every issue and
+ * rotation through a {@link CredentialStatusSignInGate} over the user store, and the
+ * {@link CredentialLifecycleService} that moves account statuses revokes the subject's
+ * refresh tokens and raises its security version when it disables, locks or marks an
+ * account compromised ({@link RevokingCredentialChangeListener}). Copy both halves.
  */
 public final class DemoRestServer {
 
@@ -113,13 +122,16 @@ public final class DemoRestServer {
   private final int port;
   private final RestSubjectResolver subjectResolver;
   private final SessionStore sessionStore;
+  private final CredentialLifecycleService accountLifecycle;
 
   private DemoRestServer(HttpServer httpServer, int port,
-                         RestSubjectResolver subjectResolver, SessionStore sessionStore) {
+                         RestSubjectResolver subjectResolver, SessionStore sessionStore,
+                         CredentialLifecycleService accountLifecycle) {
     this.httpServer = httpServer;
     this.port = port;
     this.subjectResolver = subjectResolver;
     this.sessionStore = sessionStore;
+    this.accountLifecycle = accountLifecycle;
   }
 
   public static DemoRestServer start(int port) throws IOException {
@@ -232,10 +244,21 @@ public final class DemoRestServer {
     // V00.70 Phase-7b — rotating refresh tokens. Uses the same
     // Sha256TokenHasher as API keys (deterministic lookup) and a
     // dedicated InMemoryRefreshTokenStore.
+    // SB08 (CWE-613, CWE-285): the gate refuses issue and rotation for an account that
+    // is not ACTIVE - without it, a disabled account renews its tokens without end.
+    CredentialLifecycleService statusDecisions = new CredentialLifecycleService(
+        users, JCustosServiceResolver.securityAuditService(), Clock.systemUTC());
     TokenService tokenService = new TokenService(
         new InMemoryRefreshTokenStore(),
         apiKeyHasher,
-        JCustosServiceResolver.securityAuditService());
+        JCustosServiceResolver.securityAuditService())
+        .withSignInGate(new CredentialStatusSignInGate(users, statusDecisions));
+    // ... and a status change that shuts the account revokes what it holds at once.
+    CredentialLifecycleService accountLifecycle = statusDecisions.withCredentialChangeListener(
+        RevokingCredentialChangeListener.builder()
+            .versionStore(versionStore)
+            .refreshTokens(tokenService)
+            .build());
     DemoHandlers handlers = new DemoHandlers(
         users, tokens, documents, registry, resolver, loginAttemptPolicy,
         versionStore, passwordResetService, loginRateLimit,
@@ -315,7 +338,8 @@ public final class DemoRestServer {
         new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
     server.createContext(DemoEndpoints.API_PREFIX, router);
     server.start();
-    return new DemoRestServer(server, server.getAddress().getPort(), resolver, sessionStore);
+    return new DemoRestServer(server, server.getAddress().getPort(), resolver, sessionStore,
+        accountLifecycle);
   }
 
   private static LoginAttemptPolicy defaultBootstrapAttemptPolicy() {
@@ -350,6 +374,15 @@ public final class DemoRestServer {
   /** @return the address the server is bound to - the loopback interface (JS-SEC-137) */
   public InetSocketAddress address() {
     return httpServer.getAddress();
+  }
+
+  /**
+   * @return the lifecycle service that moves account statuses; a transition to
+   *     {@code DISABLED}, {@code LOCKED} or {@code COMPROMISED} revokes the account's
+   *     refresh tokens (SB08). Test seam - the demo has no endpoint for it.
+   */
+  public CredentialLifecycleService accountLifecycle() {
+    return accountLifecycle;
   }
 
   /** @return the session store the REST filters consult (JS-SEC-131); test seam */

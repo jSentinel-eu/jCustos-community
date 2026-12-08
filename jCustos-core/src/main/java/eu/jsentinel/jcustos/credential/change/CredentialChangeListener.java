@@ -23,24 +23,38 @@
 package eu.jsentinel.jcustos.credential.change;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 
 import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
- * Hook that the credential services call after a password was replaced
- * successfully — by {@link PasswordChangeService#change} or by
- * {@link eu.jsentinel.jcustos.credential.reset.PasswordResetService#consume}.
+ * Hook that the credential services call after a change that has to retire the
+ * artefacts issued to the account: a password replaced by
+ * {@link PasswordChangeService#change} or
+ * {@link eu.jsentinel.jcustos.credential.reset.PasswordResetService#consume},
+ * and since 00.84.30 an account disabled, locked or marked compromised through
+ * {@link eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#transition}
+ * or {@link eu.jsentinel.jcustos.credential.emergency.MassCredentialStatusChange#forceAllToStatus}.
  *
  * <p>JS-SEC-128 (CWE-613): a new password must not extend the life of the
- * artefacts that were obtained with the old one. The services themselves only
- * know the credential store; what else has to die — sessions, remember-me
- * tokens, refresh tokens — is the listener's business.
- * {@link RevokingCredentialChangeListener} is the shipped implementation.</p>
+ * artefacts that were obtained with the old one. SB08 (CWE-613, CWE-285): an
+ * account that an operator shut down must not stay reachable through them
+ * either. The services themselves only know the credential store; what else
+ * has to die - sessions, remember-me tokens, refresh tokens - is the
+ * listener's business. {@link RevokingCredentialChangeListener} is the shipped
+ * implementation.</p>
  *
  * <p>The hook is optional: a service without a listener behaves as before
- * 00.84.00. It is called after the new hash is stored, so it cannot veto the
+ * 00.84.00. It is called after the change is stored, so it cannot veto the
  * change; an exception it throws is logged by the calling service and does
  * not alter the result.</p>
+ *
+ * <p><strong>Implementers:</strong> {@link Cause} gained values in 00.84.30. A
+ * listener that switches over it exhaustively has to handle
+ * {@link Cause#ACCOUNT_DISABLED}, {@link Cause#ACCOUNT_LOCKED} and
+ * {@link Cause#ACCOUNT_COMPROMISED}.</p>
  *
  * @since 00.84.00
  */
@@ -53,20 +67,59 @@ public interface CredentialChangeListener {
     /** The owner replaced the password and proved knowledge of the current one. */
     PASSWORD_CHANGED,
     /** A reset link was consumed. */
-    PASSWORD_RESET
+    PASSWORD_RESET,
+    /**
+     * The account was moved to
+     * {@link CredentialStatus#DISABLED} (SB08).
+     *
+     * @since 00.84.30
+     */
+    ACCOUNT_DISABLED,
+    /**
+     * The account was moved to
+     * {@link CredentialStatus#LOCKED} (SB08).
+     *
+     * @since 00.84.30
+     */
+    ACCOUNT_LOCKED,
+    /**
+     * The account was moved to
+     * {@link CredentialStatus#COMPROMISED} (SB08).
+     *
+     * @since 00.84.30
+     */
+    ACCOUNT_COMPROMISED;
+
+    /**
+     * @param status the status an account was moved to; non-null
+     * @return the cause for a status that has to retire the account's
+     *     artefacts - {@code DISABLED}, {@code LOCKED}, {@code COMPROMISED} -
+     *     or empty for every other status
+     * @since 00.84.30
+     */
+    public static Optional<Cause> forStatus(
+        CredentialStatus status) {
+      Objects.requireNonNull(status, "status");
+      return switch (status) {
+        case DISABLED -> Optional.of(ACCOUNT_DISABLED);
+        case LOCKED -> Optional.of(ACCOUNT_LOCKED);
+        case COMPROMISED -> Optional.of(ACCOUNT_COMPROMISED);
+        default -> Optional.empty();
+      };
+    }
   }
 
   /**
-   * Called once per successful change, after the new hash was stored.
+   * Called once per successful change, after it was stored.
    *
    * @param username the credential's username; non-blank
-   * @param cause    which flow replaced the password; non-null
+   * @param cause    which flow changed the credential; non-null
    * @param at       the instant the calling service stamped on the change; non-null
    */
   void credentialChanged(String username, Cause cause, Instant at);
 
   /**
-   * @return a listener that does nothing — the default of both services
+   * @return a listener that does nothing — the default of every calling service
    */
   static CredentialChangeListener noop() {
     return (username, cause, at) -> { };

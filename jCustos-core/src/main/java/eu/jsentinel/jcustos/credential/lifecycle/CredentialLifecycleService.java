@@ -22,8 +22,12 @@
  */
 package eu.jsentinel.jcustos.credential.lifecycle;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
@@ -78,8 +82,23 @@ import java.util.Set;
  * {@code COMPROMISED -> MUST_CHANGE} are refused with
  * {@link InvalidStatusTransitionException.Reason#ROTATION_NOT_RECORDED}; the
  * way out of {@code COMPROMISED} is the reset.</p>
+ *
+ * <h2>Revocation on shutdown (SB08, CWE-613, CWE-285)</h2>
+ * <p>Writing a status does not by itself end what the account already holds:
+ * refresh tokens, remember-me tokens and sessions stay valid until something
+ * revokes them, and the password sign-in is the only path that reads the
+ * status. A service configured with
+ * {@link #withCredentialChangeListener(CredentialChangeListener)} therefore
+ * calls the listener after every successful transition to
+ * {@link CredentialStatus#DISABLED}, {@link CredentialStatus#LOCKED} or
+ * {@link CredentialStatus#COMPROMISED}, with the matching
+ * {@link CredentialChangeListener.Cause}.
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+ * raises the subject's security version and revokes its remember-me and
+ * refresh tokens. Without a listener the service behaves as before 00.84.30,
+ * and the caller revokes those artefacts itself.</p>
  */
-public final class CredentialLifecycleService {
+public final class CredentialLifecycleService implements HasLogger {
 
   private static final Map<CredentialStatus, Set<CredentialStatus>> ALLOWED =
       buildAllowedTransitions();
@@ -87,14 +106,47 @@ public final class CredentialLifecycleService {
   private final CredentialStore store;
   private final JCustosAuditService auditService;
   private final Clock clock;
+  /** Called after a transition to DISABLED, LOCKED or COMPROMISED (SB08); no-op by default. */
+  private final CredentialChangeListener changeListener;
 
   public CredentialLifecycleService(
       CredentialStore store,
       JCustosAuditService auditService,
       Clock clock) {
+    this(store, auditService, clock, CredentialChangeListener.noop());
+  }
+
+  private CredentialLifecycleService(
+      CredentialStore store,
+      JCustosAuditService auditService,
+      Clock clock,
+      CredentialChangeListener changeListener) {
     this.store = Objects.requireNonNull(store, "store");
     this.auditService = Objects.requireNonNull(auditService, "auditService");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
+  }
+
+  /**
+   * Returns a copy of this service that notifies {@code listener} after every
+   * successful transition to {@link CredentialStatus#DISABLED},
+   * {@link CredentialStatus#LOCKED} or {@link CredentialStatus#COMPROMISED}
+   * (SB08, CWE-613, CWE-285). The listener runs after the status was written
+   * and the audit event published; an exception it throws is logged and does
+   * not change the result.
+   * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+   * raises the subject's security version and revokes remember-me and refresh
+   * tokens.
+   *
+   * @param listener the hook; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public CredentialLifecycleService withCredentialChangeListener(
+      CredentialChangeListener listener) {
+    return new CredentialLifecycleService(store, auditService, clock,
+        Objects.requireNonNull(listener, "listener"));
   }
 
   /**
@@ -136,6 +188,10 @@ public final class CredentialLifecycleService {
    * while the credential still holds a secret that was declared compromised
    * (JS-SEC-161, see the class comment); {@code Stale} and {@code NotFound}
    * are returned as for any other transition.</p>
+   *
+   * <p>After a successful transition to {@code DISABLED}, {@code LOCKED} or
+   * {@code COMPROMISED} the configured {@link CredentialChangeListener} is
+   * called (SB08, see the class comment).</p>
    *
    * @param reason optional structural reason key (kept short; audit-only)
    * @throws InvalidStatusTransitionException if {@code expected → target}
@@ -186,11 +242,31 @@ public final class CredentialLifecycleService {
     } else {
       result = store.updateStatusIfCurrent(username, expected, target, when);
     }
-    if (result instanceof CredentialUpdateResult.Updated) {
+    if (result instanceof CredentialUpdateResult.Updated updated) {
       safePublish(new CredentialStatusChanged(
           when, username, expected, target, reason));
+      // the stored spelling, so a listener keys on the account the store knows
+      notifyShutdown(updated.newRecord().username(), target, when);
     }
     return result;
+  }
+
+  /**
+   * SB08 (CWE-613): a status that shuts the account retires what it holds. The
+   * status is already written; a failing listener is logged, not rethrown.
+   */
+  private void notifyShutdown(String username, CredentialStatus target, Instant when) {
+    Optional<CredentialChangeListener.Cause> cause =
+        CredentialChangeListener.Cause.forStatus(target);
+    if (cause.isEmpty()) {
+      return;
+    }
+    try {
+      changeListener.credentialChanged(username, cause.get(), when);
+    } catch (RuntimeException failure) {
+      logger().warn("credential/change-listener-failed: listener failed after user '{}' was "
+          + "moved to {}: {}", LogFieldScrubber.scrub(username), target, failure.toString());
+    }
   }
 
   private void safePublish(CredentialStatusChanged event) {

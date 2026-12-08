@@ -1922,6 +1922,20 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
               + "jCustos module — no enforcement is wired.",
           "Read BootstrapState / JCustosRuntime and wire enforcement yourself, or drop the "
               + ".refreshTokens(...) call."));
+      // SB08 (CWE-613, CWE-285): without a sign-in gate the service renews the tokens
+      // of a disabled, locked or compromised account, without end.
+      if (!state.tokenService().checksAccountState()) {
+        warnings.add(new JCustosBootstrapWarning(
+            Severity.WARNING,
+            "dx/refresh-tokens-without-account-check",
+            "TokenService was registered without a SubjectSignInGate: rotate(...) and "
+                + "issue(...) do not check the account, so a disabled, locked or compromised "
+                + "account keeps renewing its refresh tokens.",
+            "Build the service with .withSignInGate(new CredentialStatusSignInGate("
+                + "credentialStore)), or check the account in the refresh handler before a "
+                + "pair is handed out; wire a RevokingCredentialChangeListener into "
+                + "CredentialLifecycleService as well."));
+      }
     }
   }
 

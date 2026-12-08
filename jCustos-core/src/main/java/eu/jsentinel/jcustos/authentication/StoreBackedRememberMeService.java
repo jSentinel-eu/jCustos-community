@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.authentication;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -83,6 +84,26 @@ import static java.util.Objects.requireNonNull;
  * The guarantees hold with a store that implements the atomic operations; both
  * shipped stores do.</p>
  *
+ * <h2>Account state (SB08, CWE-613, CWE-285)</h2>
+ * <p>The service judges a token by its record alone. Without a gate it does
+ * <strong>not</strong> look at the account the token was issued for: a
+ * subject whose account was disabled, locked or marked compromised is still
+ * signed in by its cookie until the cookie expires. A caller that runs the
+ * service without a gate checks the account before it establishes a session
+ * from {@link #validate} or {@link #rotate}, or configures one with
+ * {@link #withSignInGate(SubjectSignInGate)};
+ * {@link eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate}
+ * is the shipped gate over a credential store. With a gate, {@link #issue}
+ * throws an {@link IllegalStateException} with the code
+ * {@value #ACCOUNT_INACTIVE_CODE} when the gate refuses the subject, and
+ * {@link #validate} and {@link #rotate} answer empty, revoke every remember-me
+ * token of the subject and audit a {@link SessionInvalidated} with the reason
+ * {@value #REASON_ACCOUNT_INACTIVE}. To revoke the tokens at the moment of the
+ * status change, wire a
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+ * into {@code CredentialLifecycleService} and {@code MassCredentialStatusChange}
+ * as well.</p>
+ *
  * <p>Bound to one {@link TenantId} at construction. Multi-tenant
  * deployments instantiate one service per tenant.
  *
@@ -123,6 +144,23 @@ public final class StoreBackedRememberMeService implements HasLogger {
    */
   public static final String SUPERSEDED_CODE = "authentication/remember-me-token-superseded";
 
+  /**
+   * Reason key of the {@link SessionInvalidated} event that records a
+   * remember-me token refused because the subject's account no longer admits
+   * a sign-in, and the revocation that followed (SB08, CWE-613).
+   *
+   * @since 00.84.30
+   */
+  public static final String REASON_ACCOUNT_INACTIVE = "RememberMeAccountInactive";
+
+  /**
+   * Diagnostic code of the {@link IllegalStateException} that {@link #issue}
+   * throws when the {@link SubjectSignInGate} refuses the subject (SB08).
+   *
+   * @since 00.84.30
+   */
+  public static final String ACCOUNT_INACTIVE_CODE = "authentication/account-inactive";
+
   private final RememberMeTokenStore store;
   private final TokenHasher hasher;
   private final TenantId tenant;
@@ -130,6 +168,8 @@ public final class StoreBackedRememberMeService implements HasLogger {
   private final Supplier<String> tokenSource;
   /** Audit sink for replays; {@code null} resolves the registered service per event. */
   private final JCustosAuditService auditService;
+  /** Asked before a token is issued, accepted or rotated (SB08); allow-all by default. */
+  private final SubjectSignInGate signInGate;
 
   /**
    * Convenience constructor: binds to {@link TenantId#DEFAULT},
@@ -185,12 +225,48 @@ public final class StoreBackedRememberMeService implements HasLogger {
                                       Clock clock,
                                       Supplier<String> tokenSource,
                                       JCustosAuditService auditService) {
+    this(store, hasher, tenant, clock, tokenSource, auditService, SubjectSignInGate.allowAll());
+  }
+
+  private StoreBackedRememberMeService(RememberMeTokenStore store,
+                                       TokenHasher hasher,
+                                       TenantId tenant,
+                                       Clock clock,
+                                       Supplier<String> tokenSource,
+                                       JCustosAuditService auditService,
+                                       SubjectSignInGate signInGate) {
     this.store = requireNonNull(store, "store must not be null");
     this.hasher = requireNonNull(hasher, "hasher must not be null");
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
     this.tokenSource = requireNonNull(tokenSource, "tokenSource must not be null");
     this.auditService = auditService;
+    this.signInGate = requireNonNull(signInGate, "signInGate must not be null");
+  }
+
+  /**
+   * Returns a copy of this service that asks {@code gate} whether the subject
+   * may still be signed in before it issues, accepts or rotates a token (SB08,
+   * CWE-613, CWE-285) - see the class comment, section "Account state". The
+   * copy shares the store.
+   *
+   * @param gate the gate; non-null. {@link SubjectSignInGate#allowAll()}
+   *             restores the behaviour without a gate
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  public StoreBackedRememberMeService withSignInGate(SubjectSignInGate gate) {
+    return new StoreBackedRememberMeService(store, hasher, tenant, clock, tokenSource,
+        auditService, requireNonNull(gate, "gate must not be null"));
+  }
+
+  /**
+   * @return {@code true} when a gate other than {@link SubjectSignInGate#allowAll()}
+   *     is configured, so that the service checks the account (SB08)
+   * @since 00.84.30
+   */
+  public boolean checksAccountState() {
+    return signInGate != SubjectSignInGate.allowAll();
   }
 
   /**
@@ -239,6 +315,9 @@ public final class StoreBackedRememberMeService implements HasLogger {
    *     login that led here predates the revocation, so no token is handed out.
    *     A revocation that read the same instant as this call does not count as
    *     later. The caller treats it like a failed sign-in.
+   * @throws IllegalStateException with the code {@value #ACCOUNT_INACTIVE_CODE}
+   *     when the configured {@link SubjectSignInGate} refuses the subject
+   *     (SB08); nothing is stored
    */
   public IssuedToken issue(SubjectId subjectId, Duration ttl) {
     requireNonNull(subjectId, "subjectId must not be null");
@@ -250,7 +329,13 @@ public final class StoreBackedRememberMeService implements HasLogger {
     if (plain == null || plain.isBlank()) {
       throw new IllegalStateException("tokenSource produced a blank token");
     }
+    // Clock before gate: a revocation that follows a stale answer leaves a later
+    // mark, and the store refuses the record (JS-SEC-129).
     Instant now = clock.instant();
+    if (!maySignIn(subjectId)) {
+      throw new IllegalStateException(ACCOUNT_INACTIVE_CODE
+          + ": the subject's account does not admit a sign-in");
+    }
     String hash = hasher.hash(plain.toCharArray());
     RememberMeTokenRecord record = new RememberMeTokenRecord(
         hash, tenant, subjectId, now, now.plus(ttl));
@@ -267,7 +352,9 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * Validates the supplied plain token. Returns the matching
    * record only when the hash is known, the record is in the
    * configured tenant, and the token has not expired. Expired
-   * matches are removed from the store as a side effect.
+   * matches are removed from the store as a side effect. With a
+   * {@link SubjectSignInGate}, a token whose subject the gate refuses is
+   * not returned; every remember-me token of the subject is revoked (SB08).
    *
    * @param plainToken plain token from the carrier; null/blank
    *                   yields {@code Optional.empty()}
@@ -278,7 +365,8 @@ public final class StoreBackedRememberMeService implements HasLogger {
       return Optional.empty();
     }
     String hash = hasher.hash(plainToken.toCharArray());
-    return findLive(hash, clock.instant());
+    Instant now = clock.instant();
+    return findLive(hash, now).filter(record -> admitted(record, now));
   }
 
   /**
@@ -293,6 +381,10 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * was rotated earlier and is presented again is a replay — see the class
    * comment for what follows.</p>
    *
+   * <p>With a {@link SubjectSignInGate}, a token whose subject the gate refuses
+   * is not rotated: every remember-me token of the subject is revoked and the
+   * result is empty (SB08).</p>
+   *
    * @param plainToken plain token from the carrier; null/blank yields empty
    * @return the successor, or empty when the token is unknown, expired,
    *     from another tenant, already rotated or lost a concurrent rotation
@@ -304,7 +396,8 @@ public final class StoreBackedRememberMeService implements HasLogger {
     }
     String hash = hasher.hash(plainToken.toCharArray());
     Instant now = clock.instant();
-    Optional<RememberMeTokenRecord> live = findLive(hash, now);
+    Optional<RememberMeTokenRecord> live = findLive(hash, now)
+        .filter(record -> admitted(record, now));
     if (live.isEmpty()) {
       return Optional.empty();
     }
@@ -351,6 +444,41 @@ public final class StoreBackedRememberMeService implements HasLogger {
   }
 
   /**
+   * SB08 (CWE-613, CWE-285): whether the account behind a live token still
+   * admits a sign-in. A refusal revokes every remember-me token of the subject,
+   * with the mark, and is audited.
+   */
+  private boolean admitted(RememberMeTokenRecord record, Instant now) {
+    if (maySignIn(record.subjectId())) {
+      return true;
+    }
+    try {
+      int revoked = store.deleteBySubject(tenant, record.subjectId(), now);
+      logger().info("authentication/remember-me-account-inactive: a remember-me token of "
+          + "subject '{}' was refused because the account does not admit a sign-in; "
+          + "revoked {} token(s)", LogFieldScrubber.scrub(record.subjectId().value()), revoked);
+    } catch (RuntimeException storeFailure) {
+      logger().warn("authentication/remember-me-account-inactive-revoke-failed: the "
+          + "remember-me tokens of subject '{}' could not be revoked: {}",
+          LogFieldScrubber.scrub(record.subjectId().value()), storeFailure.toString());
+    }
+    publishInvalidated(now, record.subjectId(), REASON_ACCOUNT_INACTIVE);
+    return false;
+  }
+
+  /** SB08: asks the gate; an exception of the gate counts as a refusal. */
+  private boolean maySignIn(SubjectId subjectId) {
+    try {
+      return signInGate.maySignIn(tenant, subjectId);
+    } catch (RuntimeException gateFailure) {
+      logger().warn("authentication/sign-in-gate-failed: the sign-in gate failed for subject "
+          + "'{}'; the token is refused: {}",
+          LogFieldScrubber.scrub(subjectId.value()), gateFailure.toString());
+      return false;
+    }
+  }
+
+  /**
    * JS-SEC-128 (CWE-613, CWE-294): a hash that is not live but was consumed by
    * a rotation means the token exists in two places. Outside the tolerance for
    * parallel requests every remember-me token of the subject is revoked — the
@@ -374,25 +502,29 @@ public final class StoreBackedRememberMeService implements HasLogger {
     logger().warn("authentication/remember-me-replay: a remember-me token that was "
         + "already rotated was presented again; revoked {} token(s) of subject '{}'",
         revoked, consumed.subjectId().value());
-    publishReplay(now, consumed.subjectId());
+    publishInvalidated(now, consumed.subjectId(), REASON_TOKEN_REPLAY);
   }
 
   /**
    * JS-SEC-128 (CWE-778): a replay is a security incident and belongs in the
    * audit trail, not only in the application log - the log line above is not
    * what a SIEM or the audit view reads. Published after the revocation, so
-   * the event states what has already happened.
+   * the event states what has already happened. The same holds for the
+   * refusal of an inactive account (SB08).
    */
-  private void publishReplay(Instant at, SubjectId subjectId) {
+  private void publishInvalidated(Instant at, SubjectId subjectId, String reason) {
     try {
       JCustosAuditService sink = auditService != null
           ? auditService
           : JCustosServiceResolver.securityAuditService();
-      sink.publish(new SessionInvalidated(at, subjectId.value(), null, REASON_TOKEN_REPLAY));
+      sink.publish(new SessionInvalidated(at, subjectId.value(), null, reason));
     } catch (RuntimeException sinkFailure) {
       // The tokens are revoked; a failing sink must not turn the refusal into an error.
-      logger().warn("authentication/remember-me-replay-not-audited: the audit sink "
-          + "failed for the replay event: {}", sinkFailure.toString());
+      String code = REASON_TOKEN_REPLAY.equals(reason)
+          ? "authentication/remember-me-replay-not-audited"
+          : "authentication/remember-me-account-inactive-not-audited";
+      logger().warn("{}: the audit sink failed for the {} event: {}",
+          code, reason, sinkFailure.toString());
     }
   }
 

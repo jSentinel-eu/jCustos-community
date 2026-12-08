@@ -32,8 +32,10 @@ import java.util.Objects;
  * classification so audit sinks can distinguish unknown user from
  * wrong password, broken envelope, missing provider or rejected pepper
  * key. Since 00.84.00 the same event records a replayed refresh token
- * ({@link InternalAuditEventType#REFRESH_TOKEN_REPLAY}, JS-SEC-071); the
- * {@code username} then carries the subject id of the token family.
+ * ({@link InternalAuditEventType#REFRESH_TOKEN_REPLAY}, JS-SEC-071), and since
+ * 00.84.30 a refresh token refused because the subject's account no longer
+ * admits a sign-in ({@link InternalAuditEventType#REFRESH_TOKEN_ACCOUNT_INACTIVE},
+ * SB08); the {@code username} then carries the subject id of the token.
  *
  * <p>The {@code internalAuditEventType} stays strictly inside audit
  * sinks; the perimeter still sees the generic

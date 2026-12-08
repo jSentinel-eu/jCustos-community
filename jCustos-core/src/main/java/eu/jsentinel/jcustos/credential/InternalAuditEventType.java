@@ -55,5 +55,15 @@ public enum InternalAuditEventType {
    *
    * @since 00.84.00
    */
-  REFRESH_TOKEN_REPLAY
+  REFRESH_TOKEN_REPLAY,
+  /**
+   * A refresh token was presented for a subject whose account no longer admits
+   * a sign-in - disabled, locked, marked compromised, waiting for a password
+   * change or reset, or unknown (SB08, CWE-613). The subject's refresh tokens
+   * are revoked when this is recorded; the perimeter sees only the generic
+   * refusal.
+   *
+   * @since 00.84.30
+   */
+  REFRESH_TOKEN_ACCOUNT_INACTIVE
 }

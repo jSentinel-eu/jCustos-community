@@ -801,6 +801,8 @@ public final class DemoHandlers {
    * {@link TokenService.TokenPair} for the supplied subject id.
    * Body: {@code {"subjectId":"…"}}. Demo-only: unauthenticated;
    * production would couple this to a credential challenge.
+   * SB08: the subject has to be an account that admits a sign-in; any other subject
+   * - unknown, disabled, locked, compromised - is answered with 401.
    */
   public void issueTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
@@ -824,7 +826,14 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
-    TokenService.TokenPair pair = tokenService.issue(SubjectId.of(subjectId));
+    TokenService.TokenPair pair;
+    try {
+      pair = tokenService.issue(SubjectId.of(subjectId));
+    } catch (IllegalStateException refused) {
+      // SB08 (account not active) or JS-SEC-129 (revoked meanwhile): no pair.
+      unauthenticated(response, "token-issue-refused");
+      return;
+    }
     response.status(HttpStatus.OK.code());
     response.body(DemoJson.encode(tokenPairToJson(pair)));
   }
@@ -833,7 +842,8 @@ public final class DemoHandlers {
    * V00.70 Phase-7b — rotates a refresh token. Body
    * {@code {"refreshToken":"…"}}. On success returns a fresh pair
    * + 200; on every failure mode (unknown, replayed, revoked,
-   * expired) returns 401 + {@code WWW-Authenticate: TokenRotated}.
+   * expired, and since 00.84.30 an account that no longer admits a
+   * sign-in, SB08) returns 401 + {@code WWW-Authenticate: TokenRotated}.
    */
   public void rotateTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service

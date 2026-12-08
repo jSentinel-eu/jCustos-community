@@ -19,6 +19,8 @@ import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
 import eu.jsentinel.jcustos.authentication.TokenService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
+import eu.jsentinel.jcustos.credential.store.InMemoryCredentialStore;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
@@ -184,6 +186,28 @@ class DirectServiceBootstrapTest {
     assertTrue(runtime.warnings().stream()
         .anyMatch(w -> "dx/refresh-tokens-recorded-not-wired".equals(w.code())
             && w.severity() == Severity.WARNING));
+  }
+
+  @Test
+  @DisplayName("SB08: .refreshTokens(svc) without a sign-in gate warns that accounts are not checked")
+  void refreshTokensWithoutGateWarns() {
+    TokenService withoutGate = new TokenService(
+        new InMemoryRefreshTokenStore(),
+        new Sha256TokenHasher(),
+        new NoopJCustosAuditService());
+    JCustosRuntime plain = new TestBootstrap()
+        .refreshTokens(withoutGate)
+        .install();
+    assertTrue(plain.warnings().stream()
+        .anyMatch(w -> "dx/refresh-tokens-without-account-check".equals(w.code())
+            && w.severity() == Severity.WARNING));
+
+    JCustosRuntime gated = new TestBootstrap()
+        .refreshTokens(withoutGate.withSignInGate(
+            new CredentialStatusSignInGate(new InMemoryCredentialStore())))
+        .install();
+    assertFalse(gated.warnings().stream()
+        .anyMatch(w -> "dx/refresh-tokens-without-account-check".equals(w.code())));
   }
 
   @Test

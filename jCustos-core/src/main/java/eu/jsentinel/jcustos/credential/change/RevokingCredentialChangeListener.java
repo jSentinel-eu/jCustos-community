@@ -40,7 +40,12 @@ import java.util.function.IntSupplier;
 
 /**
  * Shipped {@link CredentialChangeListener}: after a password change or reset
- * it invalidates what was issued under the old password (JS-SEC-128, CWE-613).
+ * it invalidates what was issued under the old password (JS-SEC-128, CWE-613),
+ * and since 00.84.30 it does the same when an account is disabled, locked or
+ * marked compromised (SB08, CWE-613, CWE-285) - wired into
+ * {@link eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#withCredentialChangeListener}
+ * and {@link eu.jsentinel.jcustos.credential.emergency.MassCredentialStatusChange#withCredentialChangeListener}.
+ * Every {@link CredentialChangeListener.Cause} is handled the same way:
  *
  * <ul>
  *   <li>It raises the subject's
@@ -130,7 +135,7 @@ public final class RevokingCredentialChangeListener
       revoked += Math.max(count, 0);
     }
     if (tokenSteps > 0 && !tokenStepFailed && revoked == 0) {
-      reportEmptyRevocation(username, subject);
+      reportEmptyRevocation(username, subject, cause);
     }
   }
 
@@ -140,18 +145,18 @@ public final class RevokingCredentialChangeListener
    * another subject id than the one the listener derived from the user name - in
    * which case they all survived the password change.
    */
-  private void reportEmptyRevocation(String username, SubjectId subject) {
+  private void reportEmptyRevocation(String username, SubjectId subject, Cause cause) {
     emptyRevocations.incrementAndGet();
-    String message = "credential/change-revoked-nothing: after the password change of user '{}'"
+    String message = "credential/change-revoked-nothing: after the change {} of user '{}'"
         + " no remember-me or refresh token of subject '{}' was found. If the tokens are issued"
         + " for another subject id than this, they survived the change - configure"
         + " RevokingCredentialChangeListener.Builder.subjectResolver(...).";
     String user = LogFieldScrubber.scrub(username);
     String id = LogFieldScrubber.scrub(subject.value());
     if (defaultSubjectResolver) {
-      logger().warn(message, user, id);
+      logger().warn(message, cause, user, id);
     } else {
-      logger().info(message, user, id);
+      logger().info(message, cause, user, id);
     }
   }
 
@@ -171,7 +176,7 @@ public final class RevokingCredentialChangeListener
     try {
       action.run();
     } catch (RuntimeException failure) {
-      // JS-SEC-128: the password is already replaced. Report the artefact class
+      // JS-SEC-128, SB08: the change is already stored. Report the artefact class
       // that survived instead of hiding it behind the first failure.
       logger().warn("credential/change-revocation-failed: step {} failed for user '{}': {}",
           step, LogFieldScrubber.scrub(username), failure.toString());

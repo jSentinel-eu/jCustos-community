@@ -156,6 +156,22 @@ deployments add device binding or move to short-lived JWT +
 refresh-token flow (`jCustos-rest`'s `TokenService` shipping in
 V00.71).
 
+### Refresh and remember-me tokens do not check the account
+
+`TokenService` and `StoreBackedRememberMeService` judge a token by its
+record only (SB08). Without a sign-in gate a disabled, locked or
+compromised account keeps rotating its refresh token - every rotation
+sets a new expiry, so without end - and keeps redeeming its
+remember-me cookie. Build the services with
+`.withSignInGate(new CredentialStatusSignInGate(credentialStore))`, or
+check the account in the refresh handler before a pair goes out, and
+wire `RevokingCredentialChangeListener` into
+`CredentialLifecycleService.withCredentialChangeListener(...)` (and
+`MassCredentialStatusChange`), so that disabling an account revokes
+its tokens at once. A service registered through `.refreshTokens(...)`
+without a gate is reported as `dx/refresh-tokens-without-account-check`.
+`demo-rest` (`DemoRestServer`) shows both halves.
+
 ### Cookie sessions need the origin guard
 
 The skill authenticates with bearer tokens, which a browser never sends

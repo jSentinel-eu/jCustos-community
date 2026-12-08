@@ -51,6 +51,20 @@ User makes any request
     → mismatch → 401 + audit SessionStale event
 ```
 
+## Account shutdown and tokens (SB08)
+
+The version bump covers sessions that carry a security version. Refresh
+and remember-me tokens need their own wiring once the project uses
+`TokenService` or `StoreBackedRememberMeService`: give both services
+`.withSignInGate(new CredentialStatusSignInGate(credentialStore))`
+(issue, rotation and validation refuse a `DISABLED`, `LOCKED`,
+`COMPROMISED`, `MUST_CHANGE` or `RESET_PENDING` account, fail closed),
+and build the `CredentialLifecycleService` that disables accounts with
+`.withCredentialChangeListener(RevokingCredentialChangeListener.builder()
+.versionStore(...).refreshTokens(...).rememberMe(...).build())`, so the
+change revokes the tokens and bumps the version in one step. Without the
+gate the services do not look at the account at all.
+
 ## Pitfall
 
 The `RestJCustosVersionFilter` reads the snapshot from the token

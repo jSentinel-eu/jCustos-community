@@ -16,7 +16,9 @@
  */
 package eu.jsentinel.jcustos.authentication;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.audit.TokenRotated;
 import eu.jsentinel.jcustos.audit.CredentialVerificationFailed;
@@ -93,10 +95,38 @@ import static java.util.Objects.requireNonNull;
  * that implements the atomic operations — both shipped stores do; see
  * {@link RefreshTokenStore} for the defaults a third-party store inherits.
  *
+ * <h2>Account state (SB08, CWE-613, CWE-285)</h2>
+ * <p>The service judges a refresh token by its record alone. Without a gate it
+ * does <strong>not</strong> look at the account the token was issued for: a
+ * subject whose account was disabled, locked or marked compromised keeps
+ * renewing its pair - and every rotation sets a new refresh expiry, so the
+ * renewals have no end. A caller that runs the service without a gate checks
+ * the account before it hands out a pair, or configures one with
+ * {@link #withSignInGate(SubjectSignInGate)};
+ * {@link eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate}
+ * is the shipped gate over a credential store. With a gate:</p>
+ * <ul>
+ *   <li>{@link #issue} asks it first and throws an
+ *       {@link IllegalStateException} with the code
+ *       {@value #ACCOUNT_INACTIVE_CODE} when it refuses;</li>
+ *   <li>{@link #rotate} asks it after the token checks and before the claim.
+ *       A refusal revokes every refresh token of the subject
+ *       ({@link #revokeAll}, which also leaves the "invalid before" mark),
+ *       emits a {@link CredentialVerificationFailed} with
+ *       {@link InternalAuditEventType#REFRESH_TOKEN_ACCOUNT_INACTIVE} and
+ *       answers empty.</li>
+ * </ul>
+ * <p>The gate is asked on each renewal; a status change takes effect at the
+ * next one. To end the renewals at the moment of the change, wire a
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+ * into {@code CredentialLifecycleService} and {@code MassCredentialStatusChange}
+ * as well, which revokes the subject's tokens when the account is disabled,
+ * locked or marked compromised.</p>
+ *
  * <p>Bound to one {@link TenantId} at construction.
  */
 @ExperimentalJCustosApi
-public final class TokenService {
+public final class TokenService implements HasLogger {
 
   /** Default token entropy in bytes (256 bits). */
   public static final int DEFAULT_TOKEN_BYTES = 32;
@@ -109,6 +139,14 @@ public final class TokenService {
    */
   public static final String SUPERSEDED_CODE = "authentication/refresh-token-superseded";
 
+  /**
+   * Diagnostic code of the {@link IllegalStateException} that {@link #issue}
+   * throws when the {@link SubjectSignInGate} refuses the subject (SB08).
+   *
+   * @since 00.84.30
+   */
+  public static final String ACCOUNT_INACTIVE_CODE = "authentication/account-inactive";
+
   private final RefreshTokenStore store;
   private final TokenHasher hasher;
   private final JCustosAuditService auditService;
@@ -117,6 +155,8 @@ public final class TokenService {
   private final Supplier<String> tokenSource;
   private final Duration accessTtl;
   private final Duration refreshTtl;
+  /** Asked before a pair is issued or rotated (SB08); allow-all by default. */
+  private final SubjectSignInGate signInGate;
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -157,6 +197,19 @@ public final class TokenService {
                       Supplier<String> tokenSource,
                       Duration accessTtl,
                       Duration refreshTtl) {
+    this(store, hasher, auditService, tenant, clock, tokenSource, accessTtl, refreshTtl,
+        SubjectSignInGate.allowAll());
+  }
+
+  private TokenService(RefreshTokenStore store,
+                       TokenHasher hasher,
+                       JCustosAuditService auditService,
+                       TenantId tenant,
+                       Clock clock,
+                       Supplier<String> tokenSource,
+                       Duration accessTtl,
+                       Duration refreshTtl,
+                       SubjectSignInGate signInGate) {
     this.store = requireNonNull(store, "store must not be null");
     this.hasher = requireNonNull(hasher, "hasher must not be null");
     this.auditService = requireNonNull(auditService, "auditService must not be null");
@@ -165,6 +218,32 @@ public final class TokenService {
     this.tokenSource = requireNonNull(tokenSource, "tokenSource must not be null");
     this.accessTtl = requirePositive(accessTtl, "accessTtl");
     this.refreshTtl = requirePositive(refreshTtl, "refreshTtl");
+    this.signInGate = requireNonNull(signInGate, "signInGate must not be null");
+  }
+
+  /**
+   * Returns a copy of this service that asks {@code gate} whether the subject
+   * may still be signed in before it issues or rotates a pair (SB08, CWE-613,
+   * CWE-285) - see the class comment, section "Account state". The copy
+   * shares the store, so tokens issued by either instance are the same tokens.
+   *
+   * @param gate the gate; non-null. {@link SubjectSignInGate#allowAll()}
+   *             restores the behaviour without a gate
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  public TokenService withSignInGate(SubjectSignInGate gate) {
+    return new TokenService(store, hasher, auditService, tenant, clock, tokenSource,
+        accessTtl, refreshTtl, requireNonNull(gate, "gate must not be null"));
+  }
+
+  /**
+   * @return {@code true} when a gate other than {@link SubjectSignInGate#allowAll()}
+   *     is configured, so that issuing and rotating check the account (SB08)
+   * @since 00.84.30
+   */
+  public boolean checksAccountState() {
+    return signInGate != SubjectSignInGate.allowAll();
   }
 
   /**
@@ -225,10 +304,20 @@ public final class TokenService {
    *     call does not refuse it - the store keeps a record created at the
    *     mark - so that a sign-in which follows a revocation within one clock
    *     tick is served. The window this leaves is one tick of the clock.
+   * @throws IllegalStateException with the code {@value #ACCOUNT_INACTIVE_CODE}
+   *     when the configured {@link SubjectSignInGate} refuses the subject
+   *     (SB08); nothing is stored
    */
   public TokenPair issue(SubjectId subjectId) {
     requireNonNull(subjectId, "subjectId must not be null");
+    // The clock is read before the gate: a status change with revocation that
+    // follows the gate's answer leaves a mark later than this instant, and the
+    // store then refuses the record (JS-SEC-129).
     Instant now = clock.instant();
+    if (!maySignIn(subjectId)) {
+      throw new IllegalStateException(ACCOUNT_INACTIVE_CODE
+          + ": the subject's account does not admit a sign-in");
+    }
     String accessPlain = nextToken();
     String refreshPlain = nextToken();
     RefreshTokenRecord record = newRecord(
@@ -271,6 +360,12 @@ public final class TokenService {
    * losing the race — is treated as a replay (CWE-294): every successor
    * reachable from it is revoked and a {@link CredentialVerificationFailed}
    * with {@link InternalAuditEventType#REFRESH_TOKEN_REPLAY} is emitted.
+   * <p>
+   * With a {@link SubjectSignInGate} (SB08), a token whose subject the gate
+   * refuses is not rotated: every refresh token of the subject is revoked, a
+   * {@link CredentialVerificationFailed} with
+   * {@link InternalAuditEventType#REFRESH_TOKEN_ACCOUNT_INACTIVE} is emitted
+   * and the result is empty.
    *
    * @param refreshPlain plain refresh token; null/blank yields empty
    * @return fresh pair on the successful transition
@@ -295,6 +390,13 @@ public final class TokenService {
       return Optional.empty();
     }
     if (!old.isActive(now)) {
+      return Optional.empty();
+    }
+    // SB08 (CWE-613, CWE-285): the token is sound; the account behind it may not
+    // be. Asked after the clock was read, so a revocation that follows a stale
+    // answer still refuses the successor through the "invalid before" mark.
+    if (!maySignIn(old.subjectId())) {
+      onAccountInactive(old.subjectId(), now);
       return Optional.empty();
     }
     // JS-SEC-071 (CWE-367): claim the old token first. Nothing is persisted
@@ -386,12 +488,45 @@ public final class TokenService {
   }
 
   private void publishReplay(Instant at, String subjectId) {
+    publishRefusal(at, subjectId, InternalAuditEventType.REFRESH_TOKEN_REPLAY);
+  }
+
+  private void publishRefusal(Instant at, String subjectId, InternalAuditEventType type) {
     try {
-      auditService.publish(new CredentialVerificationFailed(
-          at, subjectId, null, InternalAuditEventType.REFRESH_TOKEN_REPLAY));
+      auditService.publish(new CredentialVerificationFailed(at, subjectId, null, type));
     } catch (RuntimeException ignored) {
       // sinks must not block the refusal
     }
+  }
+
+  /** SB08: asks the gate; an exception of the gate counts as a refusal. */
+  private boolean maySignIn(SubjectId subjectId) {
+    try {
+      return signInGate.maySignIn(tenant, subjectId);
+    } catch (RuntimeException gateFailure) {
+      logger().warn("authentication/sign-in-gate-failed: the sign-in gate failed for subject "
+          + "'{}'; the token is refused: {}",
+          LogFieldScrubber.scrub(subjectId.value()), gateFailure.toString());
+      return false;
+    }
+  }
+
+  /**
+   * SB08 (CWE-613): the subject's account no longer admits a sign-in. Every
+   * refresh token of the subject is revoked - with the mark, so a rotation that
+   * passed the gate a moment earlier cannot store its successor afterwards -
+   * and the refusal is audited.
+   */
+  private void onAccountInactive(SubjectId subjectId, Instant now) {
+    try {
+      revokeAll(subjectId);
+    } catch (RuntimeException storeFailure) {
+      // The rotation is refused either way; the next presentation tries again.
+      logger().warn("authentication/refresh-token-account-inactive-revoke-failed: the refresh "
+          + "tokens of subject '{}' could not be revoked: {}",
+          LogFieldScrubber.scrub(subjectId.value()), storeFailure.toString());
+    }
+    publishRefusal(now, subjectId.value(), InternalAuditEventType.REFRESH_TOKEN_ACCOUNT_INACTIVE);
   }
 
   /**

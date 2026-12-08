@@ -32,6 +32,7 @@ import java.util.Map;
 
 import static com.svenruppert.dependencies.core.net.HttpStatus.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
@@ -47,6 +48,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
  *       {@code WWW-Authenticate: TokenRotated}.</li>
  *   <li>{@code POST /api/auth/token/revoke} invalidates an active
  *       refresh token; rotating it afterwards fails.</li>
+ *   <li>SB08: the subject has to be an account that admits a sign-in;
+ *       pairs are issued for the seeded demo accounts only.</li>
  * </ul>
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -70,18 +73,18 @@ class DemoTokenServiceTest {
   @Test
   @DisplayName("issue → returns access + refresh tokens with TTLs")
   void issueReturnsTokenPair() throws IOException, InterruptedException {
-    Map<String, Object> pair = issue("alice");
+    Map<String, Object> pair = issue("viewer");
     assertNotNull(pair.get("accessToken"));
     assertNotNull(pair.get("refreshToken"));
     assertNotNull(pair.get("accessExpiresAt"));
     assertNotNull(pair.get("refreshExpiresAt"));
-    assertEquals("alice", pair.get("subjectId"));
+    assertEquals("viewer", pair.get("subjectId"));
   }
 
   @Test
   @DisplayName("refresh → consumes the old refresh token + returns a new pair")
   void refreshRotatesPair() throws IOException, InterruptedException {
-    Map<String, Object> first = issue("rotate-me");
+    Map<String, Object> first = issue("editor");
     String originalRefresh = (String) first.get("refreshToken");
 
     HttpResponse<String> response = client.call(
@@ -100,7 +103,7 @@ class DemoTokenServiceTest {
   @Test
   @DisplayName("Replaying a consumed refresh token → 401 + WWW-Authenticate: TokenRotated")
   void replayDetectsConsumedRefresh() throws IOException, InterruptedException {
-    Map<String, Object> first = issue("replay-detector");
+    Map<String, Object> first = issue("viewer");
     String refresh = (String) first.get("refreshToken");
 
     // First rotation succeeds.
@@ -120,7 +123,7 @@ class DemoTokenServiceTest {
   @Test
   @DisplayName("revoke → kills the refresh token, subsequent refresh fails")
   void revokeKillsRefresh() throws IOException, InterruptedException {
-    Map<String, Object> first = issue("revokable");
+    Map<String, Object> first = issue("editor");
     String refresh = (String) first.get("refreshToken");
 
     HttpResponse<String> revoke = client.call(
@@ -142,6 +145,16 @@ class DemoTokenServiceTest {
         "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
         "{\"subjectId\":\"\"}");
     assertEquals(BAD_REQUEST.code(), response.statusCode());
+  }
+
+  @Test
+  @DisplayName("SB08: issue for a subject without an account → 401, no pair")
+  void issueRejectsUnknownAccount() throws IOException, InterruptedException {
+    HttpResponse<String> response = client.call(
+        "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
+        "{\"subjectId\":\"no-such-account\"}");
+    assertEquals(UNAUTHORIZED.code(), response.statusCode());
+    assertFalse(response.body().contains("refreshToken"));
   }
 
   @Test
