@@ -36,6 +36,14 @@ package eu.jsentinel.jcustos.authorization.api.tenant;
  *       resolvers) through the usual SPI mechanism.</li>
  * </ul>
  *
+ * <p>A tenant resolved from the request identifies the tenant the caller
+ * <em>acts in</em>; put into a {@code ResourceRef} it is a claim about the
+ * resource, not a property of it (SB16, CWE-639). Tenant isolation of
+ * individual resources needs the stored tenant: a {@code ResourceResolver}
+ * that implements {@code tenantOf(resource)}, which
+ * {@code JCustosPolicies.sameTenant(..)} and the resolver registry consult
+ * before they trust the tenant of a reference.
+ *
  * <p>The {@code value} component is intentionally a free-form
  * {@code String} so applications can use whatever identifier shape
  * their persistence layer prefers (UUID, slug, opaque token). The

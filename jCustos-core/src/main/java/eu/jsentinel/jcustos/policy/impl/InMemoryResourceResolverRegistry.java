@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.policy.impl;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
@@ -38,6 +39,14 @@ import static java.util.Objects.requireNonNull;
  * {@code JCustosServiceResolver.resourceResolverRegistry()} when no
  * SPI override is registered. Applications register their domain
  * resolvers into the cached instance at startup.
+ *
+ * <p>SB16 (CWE-639): resolution goes through
+ * {@link ResourceResolver#resolve(ResourceRef)}, so a resolver sees the tenant
+ * of the reference, and a reference whose tenant contradicts the tenant the
+ * resolver declares for the stored resource
+ * ({@link ResourceResolver#tenantOf(Object)}) resolves to nothing.
+ * {@link #resolveTenant(ResourceRef)} is the inherited default of
+ * {@link ResourceResolverRegistry}.
  */
 @ExperimentalJCustosApi
 public final class InMemoryResourceResolverRegistry implements ResourceResolverRegistry {
@@ -74,14 +83,21 @@ public final class InMemoryResourceResolverRegistry implements ResourceResolverR
     if (resolver == null) {
       return Optional.empty();
     }
-    return resolveAttributesOf(resolver, ref.resourceId());
+    return resolveAttributesOf(resolver, ref);
   }
 
   @SuppressWarnings({"rawtypes", "unchecked"})
   private static Optional<Map<String, Object>> resolveAttributesOf(
-      ResourceResolver resolver, String id) {
-    Optional<Object> resource = resolver.resolve(id);
-    if (resource.isEmpty()) {
+      ResourceResolver resolver, ResourceRef ref) {
+    // SB16: the resolver gets the whole reference, tenant included
+    Optional<Object> resource = resolver.resolve(ref);
+    if (resource == null || resource.isEmpty()) {
+      return Optional.empty();
+    }
+    Optional<TenantId> stored = resolver.tenantOf(resource.get());
+    if (stored != null && stored.isPresent() && !stored.get().equals(ref.tenant())) {
+      // SB16 (CWE-639): the reference claims another tenant than the resource is stored under -
+      // it does not denote this resource, so no predicate may reason about its attributes
       return Optional.empty();
     }
     Map<String, Object> attributes = resolver.attributes(resource.get());

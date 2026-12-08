@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
 import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
+import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.impl.RequiresPolicyEvaluator;
 
 import java.lang.annotation.Annotation;
@@ -34,6 +35,7 @@ import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -64,8 +66,9 @@ import java.util.stream.Collectors;
  *       for the annotation-processor path where the constraint is already
  *       known at compile time and can be expanded inline.</li>
  *   <li><strong>Hand-written policy checks</strong>:
- *       {@link #requirePolicy(String, String, String, String)} and
- *       {@link #requirePolicy(String)}. They take their access context from
+ *       {@link #requirePolicy(String, String, String, String)},
+ *       {@link #requirePolicy(String, String, String, String, ResourceRef)}
+ *       and {@link #requirePolicy(String)}. They take their access context from
  *       the caller, not from a method, and are therefore <em>not</em>
  *       equivalent to {@code @RequiresPolicy}: the annotation is evaluated
  *       with the method name as operation. Each call publishes one
@@ -268,6 +271,13 @@ public final class JCustosEnforcer {
    * demand and the refusal of a call without a subject alike. A failing
    * audit service does not change the decision.
    *
+   * <p>SB16 (CWE-639): the check carries no {@link ResourceRef}, so the
+   * policy sees neither a resource reference nor resolved resource
+   * attributes; {@code JCustosPolicies.sameTenant(..)} and the
+   * {@code ResourcePredicates} deny here. Use
+   * {@link #requirePolicy(String, String, String, String, ResourceRef)} for a
+   * check about a concrete resource.
+   *
    * @param policyName     the registered policy name
    * @param resourceType   adapter-neutral resource type
    * @param resourceName   adapter-neutral resource name
@@ -281,12 +291,55 @@ public final class JCustosEnforcer {
                                    String resourceType,
                                    String resourceName,
                                    String operation) {
-    AccessContext access = new AccessContext(
+    requirePolicy(new AccessContext(
         currentSubject(),
         resourceType,
         resourceName,
         operation,
-        Map.of());
+        Map.of()), policyName);
+  }
+
+  /**
+   * Asserts the named policy admits the current subject for a concrete
+   * domain resource - the hand-written counterpart of a
+   * {@code @RequiresPolicy} call whose access attributes carry a
+   * {@link ResourceRef}.
+   *
+   * <p>SB16 (CWE-639, CWE-863): the reference is evaluated exactly as on the
+   * annotation path. Its attributes are resolved once through the
+   * {@code ResourceResolverRegistry} and handed to the policy as
+   * {@code PolicyContext.resourceAttributes()}, together with the stored
+   * tenant when the resolver declares one; {@code JCustosPolicies.sameTenant(..)}
+   * compares the subject's tenant with that stored tenant, not with the tenant
+   * the reference claims. Subject check and audit event are those of
+   * {@link #requirePolicy(String, String, String, String)}.
+   *
+   * @param policyName   the registered policy name
+   * @param resourceType adapter-neutral resource type
+   * @param resourceName adapter-neutral resource name
+   * @param operation    requested operation
+   * @param resource     the domain resource the check is about; non-null
+   * @throws AccessDeniedException when no subject is bound (and the policy
+   *                               did not opt in to anonymous evaluation),
+   *                               the policy is unknown, or evaluation does
+   *                               not return {@code Allowed}
+   * @since 00.84.30
+   */
+  public static void requirePolicy(String policyName,
+                                   String resourceType,
+                                   String resourceName,
+                                   String operation,
+                                   ResourceRef resource) {
+    Objects.requireNonNull(resource, "resource must not be null");
+    requirePolicy(new AccessContext(
+        currentSubject(),
+        resourceType,
+        resourceName,
+        operation,
+        Map.of(ResourceRef.ATTRIBUTE_KEY, resource)), policyName);
+  }
+
+  private static void requirePolicy(AccessContext access, String policyName) {
     // JS-SEC-157 (CWE-306, CWE-684): the evaluator refuses a call without a subject unless the
     // policy opted in to anonymous evaluation. SB11 (CWE-778): it also publishes the audit event
     // this method used to skip.

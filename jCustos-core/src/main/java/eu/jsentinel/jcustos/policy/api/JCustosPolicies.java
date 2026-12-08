@@ -11,10 +11,12 @@
 package eu.jsentinel.jcustos.policy.api;
 
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.policy.spi.StoredTenant;
 
 import java.time.Clock;
 import java.time.LocalTime;
@@ -121,30 +123,85 @@ public final class JCustosPolicies {
 
   /** Default attribute key for the subject's tenant (see {@link #sameTenant(String)}). */
   public static final String SUBJECT_TENANT_KEY = "subjectTenantId";
-  /** Default attribute key for the resource's tenant when no {@link ResourceRef} is present. */
+  /**
+   * Default attribute key for the resource's tenant when no {@link ResourceRef}
+   * is present; {@code @RequiresPolicy} also puts the stored tenant of a
+   * resolved {@link ResourceRef} under this key into
+   * {@link PolicyContext#resourceAttributes()} (SB16).
+   */
   public static final String RESOURCE_TENANT_KEY = "resourceTenantId";
+
+  /**
+   * How much evidence {@link #sameTenant(String, String, String, TenantEvidence)}
+   * demands for the resource's tenant (SB16, CWE-639, CWE-863).
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public enum TenantEvidence {
+    /**
+     * The stored tenant decides wherever a resolver declares one; where none
+     * does, the tenant the caller claims - {@link ResourceRef#tenant()}, or
+     * the resource-tenant attribute of the access context - is accepted.
+     * This is the behaviour of the overloads without this parameter.
+     */
+    CLAIMED_ALLOWED,
+    /**
+     * Only the stored tenant counts: the resolver of the {@link ResourceRef}
+     * must declare it through
+     * {@link eu.jsentinel.jcustos.policy.spi.ResourceResolver#tenantOf(Object)},
+     * or - without a reference - it must be among the resolved
+     * {@link PolicyContext#resourceAttributes()}. A tenant that only the
+     * request claims denies.
+     */
+    STORED_REQUIRED
+  }
 
   /**
    * Tenant-isolation pattern: the subject's tenant and the resource's
    * tenant must be equal; the policy denies when either side is unknown.
+   * Same as {@link #sameTenant(String, String, String, TenantEvidence)} with
+   * {@link TenantEvidence#CLAIMED_ALLOWED}.
    *
-   * <p><strong>Where the two tenants come from (JS-SEC-069, CWE-863).</strong>
-   * Until 00.84.00 both sides were read from the same attribute map of the
-   * {@code AccessContext}, so a request only had to carry <em>some</em>
-   * value under the key — and the one-argument variant compared the key
-   * {@code tenantId} with itself, admitting everything. Now:
+   * <p><strong>Where the two tenants come from (JS-SEC-069, SB16; CWE-639,
+   * CWE-863).</strong> Until 00.84.00 both sides were read from the same
+   * attribute map of the {@code AccessContext}, so a request only had to carry
+   * <em>some</em> value under the key — and the one-argument variant compared
+   * the key {@code tenantId} with itself, admitting everything. Until 00.84.30
+   * the resource side was the tenant the {@link ResourceRef} claimed, which the
+   * router usually takes from the request. Now:
    * <ul>
-   *   <li><em>Resource side:</em> {@link ResourceRef#tenant()} when the
-   *   context carries a {@link ResourceRef}; otherwise the
+   *   <li><em>Resource side, with a {@link ResourceRef}:</em> the registry's
+   *   resolver is asked for the tenant the resource is stored under
+   *   ({@link eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry#resolveTenant(ResourceRef)}).
+   *   A stored tenant decides, and a reference whose tenant contradicts it is
+   *   denied; a reference the resolver does not know is denied. Only when no
+   *   resolver is registered for the type, or the resolver does not implement
+   *   {@code tenantOf}, does {@link ResourceRef#tenant()} count - as a
+   *   <em>claimed</em> tenant, which the policy cannot verify.</li>
+   *   <li><em>Resource side, without a {@link ResourceRef}:</em> the
    *   {@code resourceTenantKey} attribute, first among the resolved
    *   {@link PolicyContext#resourceAttributes()}, then among the access
-   *   attributes.</li>
+   *   attributes (a claim).</li>
    *   <li><em>Subject side:</em> the {@code subjectTenantKey} access
    *   attribute when the adapter or application set one; otherwise the
    *   tenant of the current subject through the registered
    *   {@link SubjectIdResolver#tenantFor(Object)}.</li>
    * </ul>
-   * Attribute values may be {@link TenantId} or {@code String}. The two
+   * A tenant taken from the request - subdomain, header, the tenant of the
+   * signed-in subject - is only a claim about the resource. Multi-tenant
+   * applications register a {@code ResourceResolver} that implements
+   * {@code tenantOf}, or choose {@link TenantEvidence#STORED_REQUIRED} to deny
+   * whenever the stored tenant is not known.
+   *
+   * <p>{@code @RequiresPolicy} resolves the attributes of a {@link ResourceRef}
+   * in the access attributes (key {@link ResourceRef#ATTRIBUTE_KEY}); paths
+   * without a resource - {@code JCustosEnforcer.requirePolicy} without a
+   * {@code ResourceRef}, {@code PolicyVisibility}, {@code @SecureRoute} -
+   * offer neither a reference nor resolved attributes, so this policy denies
+   * there unless the access attributes claim a resource tenant.
+   *
+   * <p>Attribute values may be {@link TenantId} or {@code String}. The two
    * keys must differ — equal keys would compare an attribute with itself.
    *
    * @param policyName        non-blank policy name
@@ -156,9 +213,44 @@ public final class JCustosPolicies {
   public static Policy sameTenant(String policyName,
                                   String subjectTenantKey,
                                   String resourceTenantKey) {
+    return sameTenant(policyName, subjectTenantKey, resourceTenantKey,
+        TenantEvidence.CLAIMED_ALLOWED);
+  }
+
+  /**
+   * Tenant-isolation pattern with an explicit demand on the evidence for the
+   * resource's tenant (SB16). The sources are those of
+   * {@link #sameTenant(String, String, String)}; with
+   * {@link TenantEvidence#STORED_REQUIRED} the claimed sources drop out: a
+   * {@link ResourceRef} whose resolver does not declare a stored tenant (or has
+   * no resolver) denies, and without a reference only the resolved
+   * {@link PolicyContext#resourceAttributes()} count, never the access
+   * attributes.
+   *
+   * <pre>
+   * registry.register(JCustosPolicies.sameTenant("docs.same-tenant",
+   *     JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+   *     JCustosPolicies.TenantEvidence.STORED_REQUIRED));
+   * </pre>
+   *
+   * @param policyName        non-blank policy name
+   * @param subjectTenantKey  access-attribute key for the subject's tenant
+   * @param resourceTenantKey attribute key for the resource's tenant when no
+   *                          {@link ResourceRef} is present
+   * @param evidence          what counts as the resource's tenant
+   * @return ready-to-register policy
+   * @throws IllegalArgumentException when both keys are equal
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static Policy sameTenant(String policyName,
+                                  String subjectTenantKey,
+                                  String resourceTenantKey,
+                                  TenantEvidence evidence) {
     Objects.requireNonNull(policyName, "policyName");
     Objects.requireNonNull(subjectTenantKey, "subjectTenantKey");
     Objects.requireNonNull(resourceTenantKey, "resourceTenantKey");
+    Objects.requireNonNull(evidence, "evidence");
     if (subjectTenantKey.equals(resourceTenantKey)) {
       // JS-SEC-069 (CWE-863): the same key on both sides is a tautology, never a check.
       throw new IllegalArgumentException(
@@ -167,7 +259,7 @@ public final class JCustosPolicies {
     }
     Predicate<PolicyContext> sameTenant = ctx -> {
       Optional<TenantId> subjectTenant = subjectTenantOf(ctx, subjectTenantKey);
-      Optional<TenantId> resourceTenant = resourceTenantOf(ctx, resourceTenantKey);
+      Optional<TenantId> resourceTenant = resourceTenantOf(ctx, resourceTenantKey, evidence);
       return subjectTenant.isPresent() && subjectTenant.equals(resourceTenant);
     };
     return Policy.named(policyName)
@@ -179,8 +271,10 @@ public final class JCustosPolicies {
   /**
    * Convenience variant of {@link #sameTenant(String, String, String)}
    * with the keys {@link #SUBJECT_TENANT_KEY} and
-   * {@link #RESOURCE_TENANT_KEY}: the resource tenant comes from the
-   * {@link ResourceRef}, the subject tenant from the registered
+   * {@link #RESOURCE_TENANT_KEY} and {@link TenantEvidence#CLAIMED_ALLOWED}:
+   * the resource tenant is the stored tenant when the resolver of the
+   * {@link ResourceRef} declares one, otherwise the tenant the reference
+   * claims; the subject tenant comes from the registered
    * {@link SubjectIdResolver} unless an explicit attribute overrides it.
    */
   public static Policy sameTenant(String policyName) {
@@ -192,14 +286,38 @@ public final class JCustosPolicies {
     return explicit.isPresent() ? explicit : currentSubjectTenant();
   }
 
-  static Optional<TenantId> resourceTenantOf(PolicyContext ctx, String resourceTenantKey) {
+  static Optional<TenantId> resourceTenantOf(PolicyContext ctx, String resourceTenantKey,
+                                             TenantEvidence evidence) {
     if (ctx.resourceRef().isPresent()) {
-      return Optional.of(ctx.resourceRef().get().tenant());
+      ResourceRef ref = ctx.resourceRef().get();
+      boolean claimAllowed = evidence == TenantEvidence.CLAIMED_ALLOWED;
+      // SB16 (CWE-639): the stored tenant decides; the reference's tenant is only a claim
+      return switch (storedTenantOf(ref)) {
+        case StoredTenant.Stored stored -> stored.tenant().equals(ref.tenant())
+            ? Optional.of(stored.tenant())
+            : Optional.empty();
+        case StoredTenant.NotFound ignored -> Optional.empty();
+        case StoredTenant.NotDeclared ignored ->
+            claimAllowed ? Optional.of(ref.tenant()) : Optional.empty();
+        case StoredTenant.NoResolver ignored ->
+            claimAllowed ? Optional.of(ref.tenant()) : Optional.empty();
+      };
     }
     Optional<TenantId> resolved = tenantAttribute(ctx.resourceAttributes().get(resourceTenantKey));
-    return resolved.isPresent()
-        ? resolved
-        : tenantAttribute(ctx.accessContext().attributes().get(resourceTenantKey));
+    if (resolved.isPresent() || evidence == TenantEvidence.STORED_REQUIRED) {
+      return resolved;
+    }
+    return tenantAttribute(ctx.accessContext().attributes().get(resourceTenantKey));
+  }
+
+  private static StoredTenant storedTenantOf(ResourceRef ref) {
+    try {
+      StoredTenant stored = JCustosServiceResolver.resourceResolverRegistry().resolveTenant(ref);
+      return stored == null ? StoredTenant.notFound() : stored;
+    } catch (RuntimeException unresolvable) {
+      // a registry that cannot answer must deny, never fall back to the claim
+      return StoredTenant.notFound();
+    }
   }
 
   private static Optional<TenantId> tenantAttribute(Object value) {

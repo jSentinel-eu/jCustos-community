@@ -26,14 +26,18 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.PolicyDecisions;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
+import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
+import eu.jsentinel.jcustos.policy.spi.StoredTenant;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -52,7 +56,15 @@ import java.util.Optional;
  *       policy that looks at no subject — a time window, an address
  *       allow-list — used to admit anonymous callers.</li>
  *   <li>Build a {@link PolicyContext} from the inbound
- *       {@link AccessContext}.</li>
+ *       {@link AccessContext}. SB16 (CWE-639): when the access attributes
+ *       carry a {@link ResourceRef} (key {@link ResourceRef#ATTRIBUTE_KEY}),
+ *       its attributes are resolved once through the
+ *       {@link ResourceResolverRegistry} and handed to the policy as
+ *       {@link PolicyContext#resourceAttributes()}; a stored tenant the
+ *       resolver declares is added under
+ *       {@link JCustosPolicies#RESOURCE_TENANT_KEY}. A reference the resolver
+ *       does not know, or whose tenant contradicts the stored one, yields an
+ *       empty map.</li>
  *   <li>Evaluate the named policy. If the policy is not registered, the
  *       registry returns a {@code Denied("unknown policy: ...")} — this
  *       evaluator never throws.</li>
@@ -111,8 +123,6 @@ public final class RequiresPolicyEvaluator
    */
   public AuthorizationDecision evaluate(AccessContext context, String policyName) {
     Optional<ResourceRef> resourceRef = extractResourceRef(context);
-    PolicyContext policyContext = new PolicyContext(
-        context, policyName, resourceRef, Map.of());
 
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
 
@@ -120,9 +130,15 @@ public final class RequiresPolicyEvaluator
     // the policy is not consulted - a subject-free policy (timeWindow, ipAllowList) would grant
     // to anybody who matches. Only a policy that opted in explicitly decides anonymous requests.
     if (context.subject().isEmpty() && !registry.allowsAnonymous(policyName)) {
-      publish(PolicyDecision.denied(REASON_NO_SUBJECT), policyContext);
+      publish(PolicyDecision.denied(REASON_NO_SUBJECT),
+          new PolicyContext(context, policyName, resourceRef, Map.of()));
       return AuthorizationDecision.unauthenticated(REASON_NO_SUBJECT);
     }
+
+    // SB16 (CWE-639): the documented source "resolved resource attributes" - the resource is
+    // resolved only once the request is allowed to reach the policy
+    PolicyContext policyContext = new PolicyContext(context, policyName, resourceRef,
+        resourceRef.map(RequiresPolicyEvaluator::resolvedAttributes).orElse(Map.of()));
 
     PolicyDecision policyDecision = registry.evaluate(policyName, policyContext);
 
@@ -145,6 +161,31 @@ public final class RequiresPolicyEvaluator
       return Optional.of(ref);
     }
     return Optional.empty();
+  }
+
+  /**
+   * The resolver's attributes of {@code ref}, plus its stored tenant under
+   * {@link JCustosPolicies#RESOURCE_TENANT_KEY} when the resolver declares
+   * one; empty when the reference does not resolve. A failing registry
+   * yields an empty map, so tenant and attribute checks deny.
+   */
+  private static Map<String, Object> resolvedAttributes(ResourceRef ref) {
+    try {
+      ResourceResolverRegistry resources = JCustosServiceResolver.resourceResolverRegistry();
+      Optional<Map<String, Object>> attributes = resources.resolveAttributes(ref);
+      if (attributes == null || attributes.isEmpty()) {
+        return Map.of();
+      }
+      Map<String, Object> resolved = new HashMap<>(attributes.get());
+      if (resources.resolveTenant(ref) instanceof StoredTenant.Stored stored) {
+        resolved.put(JCustosPolicies.RESOURCE_TENANT_KEY, stored.tenant());
+      }
+      return resolved;
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("Attributes of resource '{}' of type '{}' could not be "
+          + "resolved; the policy sees none", ref.resourceId(), ref.resourceType(), failure);
+      return Map.of();
+    }
   }
 
   private static void publish(PolicyDecision decision, PolicyContext context) {

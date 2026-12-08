@@ -45,6 +45,12 @@ import java.util.Optional;
  *   <li>"unknown policy" — log WARNING {@code secured-ui/unknown-policy}</li>
  * </ul>
  *
+ * <p>SB16 (CWE-639): the context is resource-free - no {@code ResourceRef},
+ * no resolved resource attributes, no access attributes - so a
+ * {@code JCustosPolicies.sameTenant(..)} policy always denies here, and so do
+ * the {@code ResourcePredicates}. Components that depend on a concrete
+ * resource are guarded with {@code JCustosEnforcer.requirePolicy(.., ResourceRef)}.
+ *
  * @since 00.73.00
  */
 final class PolicyVisibility {

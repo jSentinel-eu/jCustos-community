@@ -26,12 +26,16 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.policy.api.Policy;
+import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.PolicyDecisions;
+import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.api.SubjectPredicates;
+import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -385,6 +389,164 @@ class RequiresPolicyEvaluatorTest {
     new RequiresPolicyEvaluator().evaluate(ctx, annotationFor("p"));
 
     assertTrue(captured.get().resourceRef().isEmpty());
+  }
+
+  // ── SB16: resolved resource attributes ─────────────────────────
+
+  /** Document 42 is stored under globex (owner bob). */
+  private static final class TenantDocuments implements ResourceResolver<String[]> {
+    private final List<ResourceRef> lookups = new ArrayList<>();
+
+    @Override
+    public String resourceType() {
+      return "document";
+    }
+
+    @Override
+    public Optional<String[]> resolve(String id) {
+      return "42".equals(id) ? Optional.of(new String[]{"globex", "bob"}) : Optional.empty();
+    }
+
+    @Override
+    public Optional<String[]> resolve(ResourceRef ref) {
+      lookups.add(ref);
+      return resolve(ref.resourceId());
+    }
+
+    @Override
+    public Optional<TenantId> tenantOf(String[] resource) {
+      return Optional.of(TenantId.of(resource[0]));
+    }
+
+    @Override
+    public Map<String, Object> attributes(String[] resource) {
+      return Map.of("ownerId", resource[1]);
+    }
+  }
+
+  private static TenantDocuments registerDocuments() {
+    TenantDocuments documents = new TenantDocuments();
+    InMemoryResourceResolverRegistry resources = new InMemoryResourceResolverRegistry();
+    resources.register(documents);
+    JCustosServiceResolver.setResourceResolverRegistry(resources);
+    return documents;
+  }
+
+  private static AccessContext ctxForDocument(Optional<JCustosSubject> subject, ResourceRef ref,
+                                              Map<String, Object> extra) {
+    Map<String, Object> attributes = new java.util.HashMap<>(extra);
+    attributes.put(ResourceRef.ATTRIBUTE_KEY, ref);
+    return new AccessContext(subject, "rest-endpoint", "/documents/" + ref.resourceId(), "read",
+        attributes);
+  }
+
+  private java.util.concurrent.atomic.AtomicReference<PolicyContext> capturing(String name) {
+    java.util.concurrent.atomic.AtomicReference<PolicyContext> captured =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    registry.register(Policy.named(name)
+        .allowIf(policyCtx -> {
+          captured.set(policyCtx);
+          return true;
+        })
+        .build());
+    return captured;
+  }
+
+  @Test
+  @DisplayName("SB16: resourceAttributes carry the resolved attributes and the stored tenant")
+  void resolvedAttributesArePassedToThePolicy() {
+    registerDocuments();
+    var captured = capturing("p");
+
+    new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+        Optional.of(new JCustosSubject("bob", "bob", Set.of(), Set.of())),
+        new ResourceRef("document", "42", TenantId.of("globex")), Map.of()), "p");
+
+    assertEquals(Map.of("ownerId", "bob", JCustosPolicies.RESOURCE_TENANT_KEY, TenantId.of("globex")),
+        captured.get().resourceAttributes(),
+        "the evaluator used to hand every policy an empty map");
+  }
+
+  @Test
+  @DisplayName("SB16: a reference with a contradicting tenant yields no resolved attributes")
+  void contradictingReferenceYieldsNoAttributes() {
+    registerDocuments();
+    var captured = capturing("p");
+
+    new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+        Optional.of(new JCustosSubject("alice", "alice", Set.of(), Set.of())),
+        new ResourceRef("document", "42", TenantId.of("acme")), Map.of()), "p");
+
+    assertTrue(captured.get().resourceAttributes().isEmpty());
+  }
+
+  @Test
+  @DisplayName("SB16: sameTenant over @RequiresPolicy denies the claimed tenant and audits the policy name")
+  void sameTenantThroughTheEvaluatorDeniesClaimedTenant() {
+    registerDocuments();
+    registry.register(JCustosPolicies.sameTenant("docs.same-tenant"));
+    JCustosSubject alice = new JCustosSubject("alice", "alice", Set.of(), Set.of());
+
+    AuthorizationDecision claimed = new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+            Optional.of(alice), new ResourceRef("document", "42", TenantId.of("acme")),
+            Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "acme")),
+        annotationFor("docs.same-tenant"));
+
+    assertInstanceOf(AuthorizationDecision.Forbidden.class, claimed);
+    PolicyEvaluated audit = auditSink.singlePolicyEvent();
+    assertEquals("docs.same-tenant", audit.policyName());
+    assertEquals("Denied", audit.decision());
+
+    AuthorizationDecision stored = new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+            Optional.of(new JCustosSubject("bob", "bob", Set.of(), Set.of())),
+            new ResourceRef("document", "42", TenantId.of("globex")),
+            Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "globex")),
+        annotationFor("docs.same-tenant"));
+    assertInstanceOf(AuthorizationDecision.Granted.class, stored);
+  }
+
+  @Test
+  @DisplayName("SB16: sameTenant without a reference decides on the resolved stored tenant")
+  void sameTenantWithoutReferenceUsesResolvedAttributes() {
+    registerDocuments();
+    Policy storedOnly = JCustosPolicies.sameTenant("docs.same-tenant",
+        JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+        JCustosPolicies.TenantEvidence.STORED_REQUIRED);
+    // the wrapper drops the reference and keeps only what the evaluator resolved
+    registry.register(Policy.named("docs.resolved-tenant")
+        .allowIf(ctx -> storedOnly.evaluate(new PolicyContext(ctx.accessContext(),
+            ctx.policyName(), ctx.resourceAttributes())) instanceof PolicyDecision.Allowed)
+        .deny("tenant mismatch")
+        .build());
+
+    AuthorizationDecision acme = new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+            Optional.of(new JCustosSubject("alice", "alice", Set.of(), Set.of())),
+            new ResourceRef("document", "42", TenantId.of("globex")),
+            Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "acme",
+                JCustosPolicies.RESOURCE_TENANT_KEY, "acme")),
+        "docs.resolved-tenant");
+    assertInstanceOf(AuthorizationDecision.Forbidden.class, acme,
+        "the access attribute claims acme; the resolved stored tenant is globex");
+
+    AuthorizationDecision globex = new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+            Optional.of(new JCustosSubject("bob", "bob", Set.of(), Set.of())),
+            new ResourceRef("document", "42", TenantId.of("globex")),
+            Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "globex")),
+        "docs.resolved-tenant");
+    assertInstanceOf(AuthorizationDecision.Granted.class, globex);
+  }
+
+  @Test
+  @DisplayName("SB16: an anonymous request does not resolve the resource")
+  void anonymousRequestDoesNotResolveTheResource() {
+    TenantDocuments documents = registerDocuments();
+    capturing("p");
+
+    AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+        Optional.empty(), new ResourceRef("document", "42", TenantId.of("globex")), Map.of()), "p");
+
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, decision);
+    assertTrue(documents.lookups.isEmpty());
   }
 
   @Test

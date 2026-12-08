@@ -16,11 +16,15 @@
  */
 package eu.jsentinel.jcustos.policy.spi;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 
 import java.util.Map;
 import java.util.Optional;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * Lookup of {@link ResourceResolver}s by resource type and one-shot
@@ -62,11 +66,66 @@ public interface ResourceResolverRegistry {
    * Resolves the given reference and returns the resolver's attribute
    * map. Returns empty when no resolver is registered for the
    * resource type, or when the resolver itself returns empty for the
-   * id. Never throws on unknown types or ids — policies treat the
+   * reference. Never throws on unknown types or ids — policies treat the
    * absence of attributes as a graceful deny.
+   *
+   * <p>SB16 (CWE-639): implementations resolve through
+   * {@link ResourceResolver#resolve(ResourceRef)}, so the resolver sees the
+   * tenant of the reference, and return empty when the resolver declares a
+   * stored tenant ({@link ResourceResolver#tenantOf(Object)}) that differs
+   * from {@link ResourceRef#tenant()}: such a reference does not denote the
+   * resource.
    *
    * @param ref non-{@code null} reference
    * @return attribute map, or empty
    */
   Optional<Map<String, Object>> resolveAttributes(ResourceRef ref);
+
+  /**
+   * Asks the resolver of the reference's type for the tenant the referenced
+   * resource is stored under (SB16, CWE-639, CWE-863).
+   *
+   * <p>The default works on every registry that answers {@link #find(String)}:
+   * it resolves through {@link ResourceResolver#resolve(ResourceRef)} and
+   * reads {@link ResourceResolver#tenantOf(Object)}. A resolver that throws
+   * or answers {@code null} counts as {@link StoredTenant.NotFound}, so a
+   * tenant check denies rather than falls back to the claimed tenant.
+   *
+   * @param ref non-{@code null} reference
+   * @return {@link StoredTenant.Stored} with the stored tenant,
+   * {@link StoredTenant.NotFound} when the resolver does not know the
+   * reference, {@link StoredTenant.NotDeclared} when the resolver does not
+   * declare tenants, {@link StoredTenant.NoResolver} when no resolver is
+   * registered for the type
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default StoredTenant resolveTenant(ResourceRef ref) {
+    requireNonNull(ref, "ref must not be null");
+    Optional<ResourceResolver<?>> resolver = find(ref.resourceType());
+    if (resolver == null || resolver.isEmpty()) {
+      return StoredTenant.noResolver();
+    }
+    return storedTenantOf(resolver.get(), ref);
+  }
+
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  private static StoredTenant storedTenantOf(ResourceResolver resolver, ResourceRef ref) {
+    try {
+      Optional<Object> resource = resolver.resolve(ref);
+      if (resource == null || resource.isEmpty()) {
+        return StoredTenant.notFound();
+      }
+      Optional<TenantId> tenant = resolver.tenantOf(resource.get());
+      return tenant == null || tenant.isEmpty()
+          ? StoredTenant.notDeclared()
+          : StoredTenant.stored(tenant.get());
+    } catch (RuntimeException failure) {
+      // SB16: an unanswerable tenant question must deny, never fall back to the claim (cf. ER32)
+      HasLogger.staticLogger().warn("ResourceResolver for type '{}' failed to resolve the stored "
+          + "tenant of resource '{}'; treating it as not found", ref.resourceType(),
+          ref.resourceId(), failure);
+      return StoredTenant.notFound();
+    }
+  }
 }

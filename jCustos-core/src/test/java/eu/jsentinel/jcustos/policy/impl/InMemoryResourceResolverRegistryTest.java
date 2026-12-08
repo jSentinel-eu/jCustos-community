@@ -16,15 +16,22 @@
  */
 package eu.jsentinel.jcustos.policy.impl;
 
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
+import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
+import eu.jsentinel.jcustos.policy.spi.StoredTenant;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -123,6 +130,101 @@ class InMemoryResourceResolverRegistryTest {
     assertTrue(attributes.isEmpty());
   }
 
+  // ── SB16: tenant of the reference vs. stored tenant ─────────────
+
+  @Test
+  @DisplayName("SB16: the resolver receives the full reference, tenant included")
+  void resolverReceivesFullReference() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    TenantDocuments documents = new TenantDocuments(true);
+    registry.register(documents);
+
+    ResourceRef ref = new ResourceRef("document", "42", TenantId.of("acme"));
+    registry.resolveAttributes(ref);
+
+    assertEquals(List.of(ref), documents.lookups,
+        "the tenant of the reference used to be dropped - resolve(String) saw only the id");
+  }
+
+  @Test
+  @DisplayName("SB16: a reference whose tenant contradicts the stored tenant resolves to nothing")
+  void contradictingTenantDoesNotResolve() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    registry.register(new TenantDocuments(true));
+
+    assertTrue(registry.resolveAttributes(
+        new ResourceRef("document", "42", TenantId.of("acme"))).isEmpty());
+    assertEquals("bob", registry.resolveAttributes(
+        new ResourceRef("document", "42", TenantId.of("globex"))).orElseThrow().get("ownerId"));
+  }
+
+  @Test
+  @DisplayName("SB16: without tenantOf the claimed tenant is not checked (unchanged behaviour)")
+  void undeclaredTenantStillResolves() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    registry.register(new TenantDocuments(false));
+
+    assertEquals("bob", registry.resolveAttributes(
+        new ResourceRef("document", "42", TenantId.of("acme"))).orElseThrow().get("ownerId"));
+  }
+
+  @Test
+  @DisplayName("SB16: resolveTenant tells stored, not found, not declared and no resolver apart")
+  void resolveTenantOutcomes() {
+    InMemoryResourceResolverRegistry declaring = new InMemoryResourceResolverRegistry();
+    declaring.register(new TenantDocuments(true));
+    InMemoryResourceResolverRegistry silent = new InMemoryResourceResolverRegistry();
+    silent.register(new TenantDocuments(false));
+
+    StoredTenant stored = declaring.resolveTenant(
+        new ResourceRef("document", "42", TenantId.of("acme")));
+    assertEquals(TenantId.of("globex"), assertInstanceOf(StoredTenant.Stored.class, stored).tenant(),
+        "the stored tenant is reported even when the reference claims another one");
+    assertInstanceOf(StoredTenant.NotFound.class,
+        declaring.resolveTenant(new ResourceRef("document", "99", TenantId.of("acme"))));
+    assertInstanceOf(StoredTenant.NotDeclared.class,
+        silent.resolveTenant(new ResourceRef("document", "42", TenantId.of("acme"))));
+    assertInstanceOf(StoredTenant.NoResolver.class,
+        declaring.resolveTenant(new ResourceRef("invoice", "42", TenantId.of("acme"))));
+    assertThrows(NullPointerException.class, () -> declaring.resolveTenant(null));
+  }
+
+  @Test
+  @DisplayName("SB16: a resolver that throws while the tenant is asked for counts as not found")
+  void throwingResolverIsNotFound() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    registry.register(new ThrowingResolver());
+
+    assertInstanceOf(StoredTenant.NotFound.class,
+        registry.resolveTenant(new ResourceRef("broken", "1", TenantId.of("acme"))));
+  }
+
+  @Test
+  @DisplayName("SB16: a foreign registry inherits a working resolveTenant through find(..)")
+  void foreignRegistryInheritsResolveTenant() {
+    InMemoryResourceResolverRegistry delegate = new InMemoryResourceResolverRegistry();
+    delegate.register(new TenantDocuments(true));
+    ResourceResolverRegistry foreign = new ResourceResolverRegistry() {
+      @Override
+      public void register(ResourceResolver<?> resolver) {
+        delegate.register(resolver);
+      }
+
+      @Override
+      public Optional<ResourceResolver<?>> find(String resourceType) {
+        return delegate.find(resourceType);
+      }
+
+      @Override
+      public Optional<Map<String, Object>> resolveAttributes(ResourceRef ref) {
+        return delegate.resolveAttributes(ref);
+      }
+    };
+
+    assertEquals(TenantId.of("globex"), assertInstanceOf(StoredTenant.Stored.class,
+        foreign.resolveTenant(new ResourceRef("document", "42", TenantId.of("globex")))).tenant());
+  }
+
   // ── Fixtures ──────────────────────────────────────────────────
 
   private record Document(String ownerId) {
@@ -149,6 +251,54 @@ class InMemoryResourceResolverRegistryTest {
     public Map<String, Object> attributes(Document resource) {
       return Map.of("ownerId", resource.ownerId());
     }
+  }
+
+  private record TenantDocument(TenantId tenant, String ownerId) {
+  }
+
+  /** Document 42 is stored under globex (owner bob), document 7 under acme (owner alice). */
+  private static final class TenantDocuments implements ResourceResolver<TenantDocument> {
+    private final Map<String, TenantDocument> store = new HashMap<>();
+    private final boolean declaresTenant;
+    private final List<ResourceRef> lookups = new ArrayList<>();
+
+    TenantDocuments(boolean declaresTenant) {
+      this.declaresTenant = declaresTenant;
+      store.put("42", new TenantDocument(TenantId.of("globex"), "bob"));
+      store.put("7", new TenantDocument(TenantId.of("acme"), "alice"));
+    }
+
+    @Override
+    public String resourceType() {
+      return "document";
+    }
+
+    @Override
+    public Optional<TenantDocument> resolve(String id) {
+      return Optional.ofNullable(store.get(id));
+    }
+
+    @Override
+    public Optional<TenantDocument> resolve(ResourceRef ref) {
+      lookups.add(ref);
+      return resolve(ref.resourceId());
+    }
+
+    @Override
+    public Optional<TenantId> tenantOf(TenantDocument resource) {
+      return declaresTenant ? Optional.of(resource.tenant()) : Optional.empty();
+    }
+
+    @Override
+    public Map<String, Object> attributes(TenantDocument resource) {
+      return Map.of("ownerId", resource.ownerId());
+    }
+  }
+
+  private static final class ThrowingResolver implements ResourceResolver<Object> {
+    @Override public String resourceType() { return "broken"; }
+    @Override public Optional<Object> resolve(String id) { throw new IllegalStateException("store down"); }
+    @Override public Map<String, Object> attributes(Object resource) { return Map.of(); }
   }
 
   private static final class BlankTypeResolver implements ResourceResolver<Object> {

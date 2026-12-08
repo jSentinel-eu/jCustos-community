@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.authorization.api;
 
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresAllPermissions;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresAnyPermission;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
@@ -33,12 +34,16 @@ import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
+import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.impl.InMemoryPolicyRegistry;
+import eu.jsentinel.jcustos.policy.impl.InMemoryResourceResolverRegistry;
+import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -325,6 +330,56 @@ class JCustosEnforcerTest {
     assertEquals("document", captured[0].resourceType());
     assertEquals("doc-42", captured[0].resourceName());
     assertEquals("read", captured[0].operation());
+  }
+
+  // ── SB16 (CWE-639): requirePolicy about a concrete resource ──────
+
+  /** Tenant of each test user; document 42 is stored under globex, owner bob. */
+  private static final Map<String, TenantId> USER_TENANTS =
+      Map.of("alice", TenantId.of("acme"), "bob", TenantId.of("globex"));
+
+  private void wireTenantPolicy() {
+    JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<TestUser>() {
+      @Override public SubjectId resolve(TestUser u) { return new SubjectId(u.name); }
+      @Override public TenantId tenantFor(TestUser u) { return USER_TENANTS.get(u.name); }
+    });
+    InMemoryResourceResolverRegistry resources = new InMemoryResourceResolverRegistry();
+    resources.register(new ResourceResolver<String[]>() {
+      @Override public String resourceType() { return "document"; }
+      @Override public Optional<String[]> resolve(String id) {
+        return "42".equals(id) ? Optional.of(new String[]{"globex", "bob"}) : Optional.empty();
+      }
+      @Override public Optional<TenantId> tenantOf(String[] doc) { return Optional.of(TenantId.of(doc[0])); }
+      @Override public Map<String, Object> attributes(String[] doc) { return Map.of("ownerId", doc[1]); }
+    });
+    JCustosServiceResolver.setResourceResolverRegistry(resources);
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    registry.register(JCustosPolicies.allOf("docs.tenant-and-owner",
+        JCustosPolicies.sameTenant("docs.same-tenant"),
+        JCustosPolicies.ownerOrAdmin("document", "ownerId")));
+    JCustosServiceResolver.setPolicyRegistry(registry);
+  }
+
+  @Test
+  @DisplayName("SB16: requirePolicy with a ResourceRef checks the stored tenant, not the claimed one")
+  void requirePolicyWithResourceChecksStoredTenant() {
+    wireTenantPolicy();
+
+    bind(new TestUser("alice", Set.of("ROLE_ADMIN"), Set.of()));
+    assertThrows(AccessDeniedException.class, () -> JCustosEnforcer.requirePolicy(
+            "docs.tenant-and-owner", "document", "42", "read",
+            new ResourceRef("document", "42", TenantId.of("acme"))),
+        "the acme administrator claims acme for the globex document");
+
+    bind(new TestUser("bob", Set.of(), Set.of()));
+    assertDoesNotThrow(() -> JCustosEnforcer.requirePolicy(
+        "docs.tenant-and-owner", "document", "42", "read",
+        new ResourceRef("document", "42", TenantId.of("globex"))));
+    assertThrows(AccessDeniedException.class, () -> JCustosEnforcer.requirePolicy(
+            "docs.tenant-and-owner", "document", "42", "read"),
+        "without a resource the tenant policy denies");
+    assertThrows(NullPointerException.class, () -> JCustosEnforcer.requirePolicy(
+        "docs.tenant-and-owner", "document", "42", "read", null));
   }
 
   // ── JS-SEC-157 (CWE-306, CWE-684): requirePolicy requires a subject ──

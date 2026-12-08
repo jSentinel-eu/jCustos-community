@@ -1150,7 +1150,7 @@ path it is the interface passed to `SecuredProxy.wrap(..)`, in the wrapper the
 
 | Type | Module / package | Purpose |
 |---|---|---|
-| `TenantId`, `ResourceRef`, `ResourceAccessContext` | `jCustos-core/.../authorization/api/tenant` + `…/policy/resource` | Phase 1. Adapter-neutral tenant scope (`TenantId.DEFAULT` for single-tenant) + tenant-aware resource references. Every Phase-2 store key and Phase-4/7 service is tenant-scoped. |
+| `TenantId`, `ResourceRef`, `ResourceAccessContext` | `jCustos-core/.../authorization/api/tenant` + `…/policy/resource` | Phase 1. Adapter-neutral tenant scope (`TenantId.DEFAULT` for single-tenant) + tenant-aware resource references. Every Phase-2 store key and Phase-4/7 service is tenant-scoped. Since 00.84.30 (SB16) the tenant of a `ResourceRef` counts as a claim: a `ResourceResolver` that implements `tenantOf(resource)` makes the stored tenant authoritative for `JCustosPolicies.sameTenant(..)` and for every resolution through the registry, which receives the full reference (`resolve(ResourceRef)`); `TenantEvidence.STORED_REQUIRED` denies whenever the stored tenant is unknown. |
 
 ## Stable vs. Experimental API
 

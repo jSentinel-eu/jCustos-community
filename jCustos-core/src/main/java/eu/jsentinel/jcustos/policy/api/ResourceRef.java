@@ -40,6 +40,23 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * {@link TenantId#DEFAULT}, so {@code new ResourceRef("document", "42")}
  * keeps working without changes.
  *
+ * <p><strong>The tenant is a claim (SB16, CWE-639).</strong> A reference is
+ * built before the resource is loaded, so its tenant usually comes from the
+ * request - a subdomain, a header, the tenant of the signed-in subject. It
+ * says which tenant the caller <em>means</em>, not which tenant the resource
+ * belongs to. Only a {@code ResourceResolver} that implements
+ * {@code tenantOf(resource)} turns it into a checked fact: the registry then
+ * refuses a reference whose tenant contradicts the stored one, and
+ * {@code JCustosPolicies.sameTenant(..)} compares against the stored tenant.
+ *
+ * <pre>
+ * // router: the tenant of the request is only what the caller asks for
+ * attributes.put(ResourceRef.ATTRIBUTE_KEY,
+ *     new ResourceRef("document", idFromPath, tenantOfRequest));
+ * // resolver: the stored tenant decides
+ * public Optional&lt;TenantId&gt; tenantOf(Document doc) { return Optional.of(doc.tenant()); }
+ * </pre>
+ *
  * @param resourceType non-blank resource type (e.g. {@code "document"})
  * @param resourceId   non-blank resource identifier (e.g. {@code "42"})
  * @param tenant       tenant scope of the resource; {@code null} is

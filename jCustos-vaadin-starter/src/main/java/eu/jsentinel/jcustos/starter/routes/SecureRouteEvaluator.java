@@ -36,6 +36,13 @@ import java.util.Set;
  * policy checks with the most-restrictive-wins precedence documented
  * on {@link SecureRoute}.
  *
+ * <p>SB16 (CWE-639): the policy is evaluated with the route's access context
+ * only - no {@code ResourceRef} and no resolved resource attributes. A
+ * {@code JCustosPolicies.sameTenant(..)} policy denies here unless the access
+ * attributes claim a resource tenant; tenant isolation of a concrete resource
+ * belongs to {@code @RequiresPolicy} with a {@code ResourceRef} or to
+ * {@code JCustosEnforcer.requirePolicy(.., ResourceRef)}.
+ *
  * @since 00.72.00
  */
 public final class SecureRouteEvaluator implements AuthorizationEvaluator<SecureRoute> {

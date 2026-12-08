@@ -38,7 +38,12 @@ import static java.util.Objects.requireNonNull;
  *       {@link ResourcePredicates},</li>
  *   <li>a policy-specific {@code resourceAttributes} map that callers
  *       can populate with pre-resolved fields without polluting the
- *       shared {@code AccessContext.attributes} map.</li>
+ *       shared {@code AccessContext.attributes} map. Since 00.84.30 (SB16)
+ *       {@code RequiresPolicyEvaluator} - and with it
+ *       {@code JCustosEnforcer.requirePolicy(.., ResourceRef)} - fills it with
+ *       the resolver's attributes of the {@link ResourceRef}, plus the stored
+ *       tenant under {@code JCustosPolicies.RESOURCE_TENANT_KEY} when the
+ *       resolver declares one.</li>
  * </ul>
  *
  * <p>Wrapping (rather than extending) keeps the existing

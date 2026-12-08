@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.policy.spi;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 
 import java.util.Map;
@@ -33,6 +34,31 @@ import java.util.Optional;
  * {@code VaadinServiceInitListener} or equivalent bootstrap hook —
  * after which {@code ResourcePredicates} can consult the registry
  * from inside a policy evaluation.
+ *
+ * <p><strong>Multi-tenant applications (SB16, CWE-639).</strong> The tenant
+ * of a {@link ResourceRef} is a claim: the router or the application builds
+ * the reference before the resource is loaded, so its tenant comes from the
+ * request (subdomain, header, tenant of the signed-in subject). A resolver
+ * that knows the tenant each resource is stored under should implement
+ * {@link #tenantOf(Object)}; that makes the stored tenant the authoritative
+ * source for {@code JCustosPolicies.sameTenant(..)} and for every resolution
+ * through the registry: a reference whose tenant contradicts the stored one
+ * no longer resolves, so {@code ResourcePredicates} deny it as well.
+ * Resolvers whose ids are only unique within a tenant additionally override
+ * {@link #resolve(ResourceRef)} and look the id up in {@code ref.tenant()}.
+ *
+ * <pre>
+ * final class DocumentResolver implements ResourceResolver&lt;Document&gt; {
+ *   public String resourceType() { return "document"; }
+ *   public Optional&lt;Document&gt; resolve(String id) { return store.find(id); }
+ *   public Optional&lt;TenantId&gt; tenantOf(Document doc) { return Optional.of(doc.tenant()); }
+ *   public Map&lt;String, Object&gt; attributes(Document doc) { return Map.of("ownerId", doc.ownerId()); }
+ * }
+ * </pre>
+ *
+ * <p>One policy decision may resolve the same reference several times (the
+ * {@code @RequiresPolicy} evaluator once for the resolved attributes, then
+ * each resource predicate); resolvers backed by a remote store should cache.
  *
  * @param <T> the domain type for this resolver
  */
@@ -58,6 +84,46 @@ public interface ResourceResolver<T> {
    * @return domain object, or empty
    */
   Optional<T> resolve(String id);
+
+  /**
+   * Loads the domain object a full reference points at, tenant included.
+   * The registry resolves through this method.
+   *
+   * <p>The default ignores the tenant and delegates to
+   * {@link #resolve(String)} - right for globally unique ids. Resolvers whose
+   * ids are unique only within a tenant override it and look the id up in
+   * {@link ResourceRef#tenant()}; otherwise they may load the resource of a
+   * foreign tenant that happens to share the id (SB16, CWE-639). Like
+   * {@link #resolve(String)} it should return {@code Optional.empty()} rather
+   * than throw for unknown references.
+   *
+   * @param ref non-{@code null} reference
+   * @return domain object, or empty
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default Optional<T> resolve(ResourceRef ref) {
+    return resolve(ref.resourceId());
+  }
+
+  /**
+   * The tenant the resolved resource is stored under.
+   *
+   * <p>The default returns empty: the resolver makes no statement, and the
+   * tenant of the {@link ResourceRef} stays an unverified claim. Implementing
+   * this method makes the stored tenant authoritative (SB16): the registry
+   * no longer resolves a reference whose tenant differs from the stored
+   * one, and {@code JCustosPolicies.sameTenant(..)} compares the subject's
+   * tenant with the stored tenant instead of the claimed one.
+   *
+   * @param resource non-{@code null} resolved domain object
+   * @return stored tenant, or empty when the resolver does not know it
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default Optional<TenantId> tenantOf(T resource) {
+    return Optional.empty();
+  }
 
   /**
    * Extracts the predicate-relevant attributes of a resolved resource

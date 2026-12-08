@@ -218,6 +218,193 @@ class JCustosPoliciesTest {
     assertInstanceOf(PolicyDecision.Denied.class, d);
   }
 
+  // ── sameTenant against the stored tenant (SB16) ─────────────────
+
+  /** Document 42 is stored under globex (owner bob), document 7 under acme (owner alice). */
+  private record StoredDocument(TenantId tenant, String ownerId) {
+  }
+
+  /** A real resolver over a HashMap; {@code declaresTenant} switches {@code tenantOf} on. */
+  private static final class DocumentStore implements ResourceResolver<StoredDocument> {
+    private final Map<String, StoredDocument> documents = new java.util.HashMap<>();
+    private final boolean declaresTenant;
+    private final java.util.List<ResourceRef> lookups = new java.util.ArrayList<>();
+
+    DocumentStore(boolean declaresTenant) {
+      this.declaresTenant = declaresTenant;
+      documents.put("42", new StoredDocument(TenantId.of("globex"), "bob"));
+      documents.put("7", new StoredDocument(TenantId.of("acme"), "alice"));
+    }
+
+    @Override
+    public String resourceType() {
+      return "document";
+    }
+
+    @Override
+    public Optional<StoredDocument> resolve(String id) {
+      return Optional.ofNullable(documents.get(id));
+    }
+
+    @Override
+    public Optional<StoredDocument> resolve(ResourceRef ref) {
+      lookups.add(ref);
+      return resolve(ref.resourceId());
+    }
+
+    @Override
+    public Optional<TenantId> tenantOf(StoredDocument resource) {
+      return declaresTenant ? Optional.of(resource.tenant()) : Optional.empty();
+    }
+
+    @Override
+    public Map<String, Object> attributes(StoredDocument resource) {
+      return Map.of("ownerId", resource.ownerId());
+    }
+  }
+
+  private static DocumentStore registerDocuments(boolean declaresTenant) {
+    DocumentStore store = new DocumentStore(declaresTenant);
+    eu.jsentinel.jcustos.policy.impl.InMemoryResourceResolverRegistry registry =
+        new eu.jsentinel.jcustos.policy.impl.InMemoryResourceResolverRegistry();
+    registry.register(store);
+    JCustosServiceResolver.setResourceResolverRegistry(registry);
+    return store;
+  }
+
+  private static PolicyContext ctxFor(String subjectId, Set<String> roles, ResourceRef ref) {
+    PolicyContext base = ctxWithSubject(subjectId, roles, Set.of(), Map.of());
+    return new PolicyContext(base.accessContext(), base.policyName(), ref);
+  }
+
+  @Test
+  @DisplayName("SB16: a reference that claims the subject's tenant for a foreign document is denied")
+  void sameTenantDeniesForeignDocumentClaimedAsOwn() {
+    DocumentStore store = registerDocuments(true);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    ResourceRef claimed = new ResourceRef("document", "42", TenantId.of("acme"));
+
+    assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(ctxFor("alice", Set.of(), claimed)),
+        "document 42 is stored under globex; the acme claim of the reference used to decide");
+    assertFalse(store.lookups.isEmpty(), "sameTenant must consult the resolver");
+    assertEquals(claimed, store.lookups.getFirst(), "the resolver receives the full reference");
+
+    Policy tenantAndOwner = JCustosPolicies.allOf("docs.tenant-and-owner",
+        JCustosPolicies.sameTenant("docs.same-tenant"),
+        JCustosPolicies.ownerOrAdmin("document", "ownerId"));
+    assertInstanceOf(PolicyDecision.Denied.class,
+        tenantAndOwner.evaluate(ctxFor("alice", Set.of("ROLE_ADMIN"), claimed)),
+        "the acme administrator must not reach the globex document");
+  }
+
+  @Test
+  @DisplayName("SB16: the subject of the stored tenant is admitted")
+  void sameTenantAllowsStoredTenant() {
+    registerDocuments(true);
+    bindSubjectWithTenant("bob", TenantId.of("globex"));
+
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(
+            ctxFor("bob", Set.of(), new ResourceRef("document", "42", TenantId.of("globex")))));
+  }
+
+  @Test
+  @DisplayName("SB16: a reference the resolver does not know is denied")
+  void sameTenantDeniesUnknownDocument() {
+    registerDocuments(true);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+
+    assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(
+            ctxFor("alice", Set.of(), new ResourceRef("document", "99", TenantId.of("acme")))));
+  }
+
+  @Test
+  @DisplayName("SB16: without tenantOf the claimed tenant counts under CLAIMED_ALLOWED, never under STORED_REQUIRED")
+  void sameTenantClaimedTenantOnlyWhenAllowed() {
+    registerDocuments(false);
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    PolicyContext claimed = ctxFor("alice", Set.of(),
+        new ResourceRef("document", "42", TenantId.of("acme")));
+
+    // the claimed tenant: the resolver makes no statement, so the reference's tenant is trusted
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(claimed));
+    assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("docs.same-tenant",
+            JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+            JCustosPolicies.TenantEvidence.STORED_REQUIRED).evaluate(claimed));
+  }
+
+  @Test
+  @DisplayName("SB16: STORED_REQUIRED denies when no resolver is registered")
+  void sameTenantStoredRequiredWithoutResolverDenies() {
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    PolicyContext claimed = ctxFor("alice", Set.of(),
+        new ResourceRef("document", "42", TenantId.of("acme")));
+
+    assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("docs.same-tenant",
+            JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+            JCustosPolicies.TenantEvidence.STORED_REQUIRED).evaluate(claimed));
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(claimed),
+        "CLAIMED_ALLOWED keeps the behaviour of applications without a resolver");
+  }
+
+  @Test
+  @DisplayName("SB16: with a resolver the stored tenant wins over the ResourceRef and over every attribute")
+  void sameTenantStoredTenantWinsOverResourceRef() {
+    registerDocuments(true);
+    // document 7 is stored under acme; the reference claims globex
+    PolicyDecision contradicted = JCustosPolicies.sameTenant("docs.same-tenant").evaluate(
+        ctxWithResource("carol", Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "globex",
+                JCustosPolicies.RESOURCE_TENANT_KEY, "globex"),
+            new ResourceRef("document", "7", TenantId.of("globex"))));
+    assertInstanceOf(PolicyDecision.Denied.class, contradicted);
+
+    PolicyDecision matching = JCustosPolicies.sameTenant("docs.same-tenant").evaluate(
+        ctxWithResource("alice", Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "acme",
+                JCustosPolicies.RESOURCE_TENANT_KEY, "globex"),
+            new ResourceRef("document", "7", TenantId.of("acme"))));
+    assertInstanceOf(PolicyDecision.Allowed.class, matching);
+  }
+
+  @Test
+  @DisplayName("SB16: ownerOrAdmin does not resolve the owner through a reference with the wrong tenant")
+  void ownerOrAdminDeniesContradictingTenant() {
+    registerDocuments(true);
+    Policy owner = JCustosPolicies.ownerOrAdmin("document", "ownerId");
+
+    assertInstanceOf(PolicyDecision.Denied.class, owner.evaluate(
+        ctxFor("bob", Set.of(), new ResourceRef("document", "42", TenantId.of("acme")))));
+    assertInstanceOf(PolicyDecision.Allowed.class, owner.evaluate(
+        ctxFor("bob", Set.of(), new ResourceRef("document", "42", TenantId.of("globex")))));
+  }
+
+  @Test
+  @DisplayName("SB16: without a reference STORED_REQUIRED reads resolved attributes, never access attributes")
+  void sameTenantStoredRequiredWithoutReference() {
+    Policy stored = JCustosPolicies.sameTenant("docs.same-tenant",
+        JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+        JCustosPolicies.TenantEvidence.STORED_REQUIRED);
+    PolicyContext claimedOnly = ctxWithSubject("alice", Set.of(), Set.of(),
+        Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "acme",
+            JCustosPolicies.RESOURCE_TENANT_KEY, "acme"));
+    assertInstanceOf(PolicyDecision.Denied.class, stored.evaluate(claimedOnly));
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(claimedOnly));
+
+    PolicyContext resolved = new PolicyContext(claimedOnly.accessContext(), "docs.same-tenant",
+        Map.of(JCustosPolicies.RESOURCE_TENANT_KEY, TenantId.of("globex")));
+    assertInstanceOf(PolicyDecision.Denied.class, stored.evaluate(resolved),
+        "the resolved globex tenant decides against the claimed acme");
+    assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("docs.same-tenant").evaluate(resolved),
+        "resolved attributes come before access attributes under CLAIMED_ALLOWED as well");
+  }
+
   // ── requireStepUp / requireMfa ──────────────────────────────────
 
   @Test
