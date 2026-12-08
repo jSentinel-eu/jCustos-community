@@ -148,6 +148,18 @@ import static java.util.Objects.requireNonNull;
  * as well, which revokes the subject's tokens when the account is disabled,
  * locked or marked compromised.</p>
  *
+ * <h2>Store growth (SB05, CWE-770)</h2>
+ * <p>Every rotation keeps the consumed record in the store as the replay
+ * anchor and adds its successor; the anchor stays until the refresh-token
+ * lifetime ({@code refreshTtl}, 30 days by default) has passed. The store
+ * therefore grows by one record per rotation. Both shipped stores are bounded
+ * - {@link InMemoryRefreshTokenStore} and the Eclipse-Store store drop expired
+ * records first and the oldest record after that, and warn when a rotated,
+ * unexpired record is dropped, because a replay of that token is then refused
+ * as unknown instead of being recognised. A store without such a bound or
+ * self-cleaning needs a regular call of {@link #purgeExpired()}; nothing in
+ * jCustos schedules one.</p>
+ *
  * <p>Bound to one {@link TenantId} at construction.
  */
 @ExperimentalJCustosApi
@@ -681,6 +693,10 @@ public final class TokenService implements HasLogger {
 
   /**
    * Purges every expired record. Spans all tenants.
+   *
+   * <p>Nothing in jCustos calls this method on a schedule. A store that does
+   * not bound itself or shed expired records on its own needs a regular call;
+   * see "Store growth" in the class comment (SB05).</p>
    *
    * @return number of records purged
    */

@@ -16,14 +16,24 @@
  */
 package eu.jsentinel.jcustos.authentication;
 
+import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
+import eu.jsentinel.jcustos.audit.RecordingSlf4jLogger;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.slf4j.event.Level;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -208,5 +218,195 @@ class InMemoryRefreshTokenStoreTest {
         () -> store.deleteBySubject(TenantId.DEFAULT, null));
     assertThrows(NullPointerException.class,
         () -> store.purgeExpired(null));
+  }
+
+  // ── Bounds (SB05, CWE-770) ──────────────────────────────────────
+
+  @Nested
+  @DisplayName("SB05 — the store is bounded, sheds expired records and reports lost replay anchors")
+  class Bounds {
+
+    private static RefreshTokenRecord record(String hash, Instant created, Instant expires) {
+      return new RefreshTokenRecord(hash, TenantId.DEFAULT, ALICE, created, expires,
+          Optional.empty(), Optional.empty());
+    }
+
+    /** A clock the test moves by hand. */
+    private static final class MovableClock extends Clock {
+      private Instant now;
+
+      MovableClock(Instant start) {
+        this.now = start;
+      }
+
+      void advance(Duration step) {
+        now = now.plus(step);
+      }
+
+      @Override
+      public ZoneId getZone() {
+        return ZoneOffset.UTC;
+      }
+
+      @Override
+      public Clock withZone(ZoneId zone) {
+        return this;
+      }
+
+      @Override
+      public Instant instant() {
+        return now;
+      }
+    }
+
+    private static TokenService service(RefreshTokenStore store, Clock clock, Duration refreshTtl) {
+      AtomicLong counter = new AtomicLong();
+      return new TokenService(store, new Sha256TokenHasher(), NoopJCustosAuditService.INSTANCE,
+          TenantId.DEFAULT, clock, () -> "tok-" + counter.incrementAndGet(),
+          Duration.ofMinutes(15), refreshTtl);
+    }
+
+    @Test
+    @DisplayName("one token rotated 150 000 times never holds more than the bound, and the newest still rotates")
+    void boundedUnderRotation() {
+      InMemoryRefreshTokenStore bounded = new InMemoryRefreshTokenStore(1_000);
+      MovableClock clock = new MovableClock(T0);
+      TokenService tokens = service(bounded, clock, Duration.ofDays(30));
+
+      String head = tokens.issue(ALICE).refreshToken();
+      int maxSeen = 0;
+      for (int i = 0; i < 150_000; i++) {
+        head = tokens.rotate(head).orElseThrow().refreshToken();
+        maxSeen = Math.max(maxSeen, bounded.size());
+      }
+
+      assertEquals(1_000, maxSeen, "the store fills up to its bound and no further");
+      assertTrue(tokens.rotate(head).isPresent(), "the newest token still rotates");
+      assertTrue(bounded.purgeExpired(Instant.MAX) <= 1_000);
+    }
+
+    @Test
+    @DisplayName("at the bound an expired record is evicted before a valid one")
+    void expiredRecordsGoFirst() {
+      InMemoryRefreshTokenStore bounded = new InMemoryRefreshTokenStore(3);
+      Instant later = T0.plusSeconds(600);
+      bounded.save(record("valid", T0, T0.plusSeconds(3600)));
+      bounded.save(record("expired-1", T0, T0.plusSeconds(60)));
+      bounded.save(record("expired-2", T0, T0.plusSeconds(120)));
+
+      bounded.save(record("new", later, later.plusSeconds(3600)));
+
+      assertTrue(bounded.findByHash("valid").isPresent(), "the valid record stored first stays");
+      assertTrue(bounded.findByHash("new").isPresent());
+      assertTrue(bounded.findByHash("expired-1").isEmpty());
+      assertTrue(bounded.findByHash("expired-2").isEmpty());
+      assertTrue(bounded.size() <= 3);
+    }
+
+    @Test
+    @DisplayName("without expired records the record stored first goes; an overwrite keeps its place")
+    void oldestGoesAndOverwritesKeepTheirPlace() {
+      InMemoryRefreshTokenStore bounded = new InMemoryRefreshTokenStore(3);
+      bounded.save(record("a", T0, EXPIRY));
+      bounded.save(record("b", T0, EXPIRY));
+      bounded.save(record("c", T0, EXPIRY));
+      // overwrites of "a" - neither may move it to the tail nor evict anything
+      assertTrue(bounded.markRevoked("a", T0.plusSeconds(1)));
+      assertTrue(bounded.markReplaced("a", "x", T0.plusSeconds(2)));
+      assertEquals(3, bounded.size());
+
+      bounded.save(record("d", T0.plusSeconds(3), EXPIRY));
+
+      assertTrue(bounded.findByHash("a").isEmpty(), "the record stored first is evicted");
+      assertTrue(bounded.findByHash("b").isPresent());
+      assertTrue(bounded.findByHash("c").isPresent());
+      assertTrue(bounded.findByHash("d").isPresent());
+
+      bounded.save(record("e", T0.plusSeconds(4), EXPIRY));
+      assertTrue(bounded.findByHash("b").isEmpty(), "then the next in insertion order");
+      assertEquals(3, bounded.size());
+    }
+
+    @Test
+    @DisplayName("evicting a rotated, unexpired record is counted and logged as a lost replay anchor")
+    void evictedReplayAnchorIsReported() {
+      RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+      InMemoryRefreshTokenStore bounded = new InMemoryRefreshTokenStore(2, log);
+      MovableClock clock = new MovableClock(T0);
+      TokenService tokens = service(bounded, clock, Duration.ofDays(30));
+
+      String stolen = tokens.issue(ALICE).refreshToken();
+      clock.advance(Duration.ofSeconds(1));
+      String head = tokens.rotate(stolen).orElseThrow().refreshToken(); // stolen is now an anchor
+      assertEquals(0, bounded.replayAnchorsEvicted());
+      clock.advance(Duration.ofSeconds(1));
+      tokens.rotate(head).orElseThrow(); // at the bound: the anchor of "stolen" goes
+
+      assertEquals(1, bounded.replayAnchorsEvicted());
+      assertTrue(log.messages.stream()
+              .anyMatch(m -> m.startsWith("authentication/refresh-token-replay-anchor-evicted")),
+          () -> "anchor warning expected, got " + log.messages);
+      assertTrue(log.messages.stream()
+              .anyMatch(m -> m.startsWith("authentication/refresh-token-store-capacity")),
+          () -> "capacity warning expected, got " + log.messages);
+      assertTrue(log.levels.stream().allMatch(Level.WARN::equals));
+      assertTrue(tokens.rotate(stolen).isEmpty(),
+          "the replay is refused - as unknown, because its anchor is gone");
+    }
+
+    @Test
+    @DisplayName("the warnings are throttled: first eviction, then once per 1 000")
+    void warningsAreThrottled() {
+      RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+      InMemoryRefreshTokenStore bounded = new InMemoryRefreshTokenStore(10, log);
+      MovableClock clock = new MovableClock(T0);
+      TokenService tokens = service(bounded, clock, Duration.ofDays(30));
+
+      String head = tokens.issue(ALICE).refreshToken();
+      for (int i = 0; i < 2_500; i++) {
+        head = tokens.rotate(head).orElseThrow().refreshToken();
+      }
+
+      long capacityLines = log.messages.stream()
+          .filter(m -> m.startsWith("authentication/refresh-token-store-capacity")).count();
+      long anchorLines = log.messages.stream()
+          .filter(m -> m.startsWith("authentication/refresh-token-replay-anchor-evicted")).count();
+      assertEquals(3, capacityLines, () -> "evictions 1, 1 000 and 2 000 are logged: " + log.messages.size());
+      assertEquals(3, anchorLines);
+      assertTrue(bounded.replayAnchorsEvicted() > 2_000);
+    }
+
+    @Test
+    @DisplayName("the no-argument constructor is bounded at CapacityBound.DEFAULT_MAX_ENTRIES")
+    void defaultBound() {
+      assertEquals(CapacityBound.DEFAULT_MAX_ENTRIES, new InMemoryRefreshTokenStore().maxEntries());
+      assertThrows(IllegalArgumentException.class, () -> new InMemoryRefreshTokenStore(0));
+      assertThrows(IllegalArgumentException.class, () -> new InMemoryRefreshTokenStore(-1));
+    }
+
+    @Test
+    @DisplayName("expired records disappear through continued use, without purgeExpired")
+    void expiredRecordsAreShedWithoutPurge() {
+      InMemoryRefreshTokenStore large = new InMemoryRefreshTokenStore();
+      MovableClock clock = new MovableClock(T0);
+      TokenService tokens = service(large, clock, Duration.ofHours(1));
+
+      String head = tokens.issue(ALICE).refreshToken();
+      for (int i = 0; i < 500; i++) {
+        clock.advance(Duration.ofSeconds(1));
+        head = tokens.rotate(head).orElseThrow().refreshToken();
+      }
+      assertEquals(501, large.size(), "nothing has expired yet");
+
+      clock.advance(Duration.ofHours(2)); // every record so far has expired
+      String fresh = tokens.issue(BOB).refreshToken();
+      for (int i = 0; i < 100; i++) {
+        clock.advance(Duration.ofSeconds(1));
+        fresh = tokens.rotate(fresh).orElseThrow().refreshToken();
+      }
+
+      assertEquals(101, large.size(),
+          "eight expired records go per new record, so the 501 expired ones are gone");
+    }
   }
 }

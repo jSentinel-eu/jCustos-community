@@ -19,9 +19,16 @@ package eu.jsentinel.jcustos.persistence.testkit;
 import eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 
+import java.util.Optional;
+
 class InMemoryRefreshTokenStoreContractTest implements RefreshTokenStoreContract {
   @Override
   public RefreshTokenStore newStore() {
     return new InMemoryRefreshTokenStore();
+  }
+
+  @Override
+  public Optional<RefreshTokenStore> newBoundedStore(int maxEntries) {
+    return Optional.of(new InMemoryRefreshTokenStore(maxEntries));
   }
 }

@@ -200,6 +200,15 @@ public interface RefreshTokenStore {
    * Drops every record whose {@link RefreshTokenRecord#expiresAt()}
    * is at or before {@code now}.
    *
+   * <p>Every rotation keeps the consumed record as the replay anchor of
+   * {@link TokenService#rotate} until it expires, so the refresh-token
+   * lifetime decides how long anchors stay and a store grows by one record
+   * per rotation. A store that neither bounds itself nor sheds expired records
+   * on its own needs a regular call of this method - or of
+   * {@link TokenService#purgeExpired()} - to keep its size in check (SB05,
+   * CWE-770). Both shipped stores bound themselves; the in-memory store also
+   * sheds expired records while it stores new ones.</p>
+   *
    * @param now retention boundary; non-null
    * @return number of records purged
    */

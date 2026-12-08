@@ -78,6 +78,25 @@ re-enabled. Incident steps, including revoking by hand
 `TokenService.revokeAll`, `ResetTokenStore.retireOpenTokens`), are in the
 playbook `docs/security/credentials/playbooks/account-takeover.md`.
 
+## Refresh-token store size (SB05)
+
+Every rotation keeps the consumed refresh token as the replay anchor and
+adds its successor, so the store grows by one record per refresh until the
+refresh-token lifetime (30 days by default) has passed. Since 00.84.30
+`InMemoryRefreshTokenStore` is bounded - 100 000 records by default,
+`new InMemoryRefreshTokenStore(maxEntries)` for another bound - drops
+expired records first and the oldest record after that, and sheds up to
+eight expired records whenever it stores a new one. Watch for two warnings:
+`authentication/refresh-token-store-capacity` (the bound is reached) and
+`authentication/refresh-token-replay-anchor-evicted` (a rotated, unexpired
+token was dropped; a replay of it is then refused as unknown instead of
+revoking its successors). Either raise the bound or shorten the
+refresh-token lifetime. A custom `RefreshTokenStore` without its own bound
+needs a scheduled `TokenService.purgeExpired()` - jCustos schedules none.
+The bound is global: a client that refreshes in a tight loop fills it with
+its own anchors and then pushes out other users' tokens, so put a rate
+limit on the refresh endpoint as well.
+
 ## Pitfall
 
 The `RestJCustosVersionFilter` reads the snapshot from the token

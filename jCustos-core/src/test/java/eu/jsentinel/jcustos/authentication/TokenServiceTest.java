@@ -387,13 +387,16 @@ class TokenServiceTest {
         store, hasher, new CollectingAuditService(), TenantId.DEFAULT,
         steppingClock(T0, Duration.ofSeconds(1)), source,
         Duration.ofMinutes(15), Duration.ofMinutes(1));
-    shortLived.issue(ALICE);
-
     TokenService future = new TokenService(
         store, hasher, new CollectingAuditService(), TenantId.DEFAULT,
         steppingClock(T0.plus(Duration.ofMinutes(5)), Duration.ofSeconds(1)),
         source, Duration.ofMinutes(15), Duration.ofDays(30));
+
+    // the live record first: since SB05 the in-memory store sheds expired records
+    // from the head of its insertion order whenever it stores a new one, so a
+    // record stored after the short-lived one had expired would take it along
     TokenService.TokenPair live = future.issue(BOB);
+    shortLived.issue(ALICE);
 
     assertEquals(1, future.purgeExpired());
     assertTrue(future.rotate(live.refreshToken()).isPresent());

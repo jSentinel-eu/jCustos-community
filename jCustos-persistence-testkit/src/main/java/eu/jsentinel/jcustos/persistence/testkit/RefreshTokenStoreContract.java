@@ -61,6 +61,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * cannot be walked to its end - longer than the walk's safety bound, cyclic, or
  * with a missing successor - must end in the revocation of every refresh token
  * of the subject, never leave the head of the chain alive.</p>
+ *
+ * <p>The test whose name starts with {@code SB05} rotates one token far more
+ * often than the store's bound through a real {@link TokenService}: the store
+ * must stay within its bound, keep the newest token rotatable and still
+ * recognise the replay of the token consumed last. It runs for a store that
+ * {@link #newBoundedStore(int)} can build with an explicit bound.</p>
  */
 @DisplayName("RefreshTokenStore — contract")
 public interface RefreshTokenStoreContract {
@@ -76,6 +82,20 @@ public interface RefreshTokenStoreContract {
    */
   default boolean implementsAtomicRotation() {
     return true;
+  }
+
+  /**
+   * Builds a fresh, empty store bounded at {@code maxEntries} records (SB05,
+   * CWE-770). The default returns empty, which skips the {@code SB05} test; a
+   * bounded store overrides it.
+   *
+   * @param maxEntries the bound; at least 1
+   * @return the bounded store, or empty when the store under test has no bound
+   *     that a test can set
+   * @since 00.84.30
+   */
+  default Optional<RefreshTokenStore> newBoundedStore(int maxEntries) {
+    return Optional.empty();
   }
 
   Instant T0 = Instant.parse("2026-01-01T00:00:00Z");
@@ -396,6 +416,36 @@ public interface RefreshTokenStoreContract {
     assertEquals(1, f.refusals(InternalAuditEventType.REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE));
     assertTrue(f.service.rotate(other.refreshToken()).isEmpty(),
         "every token of the subject is revoked");
+  }
+
+  @Test
+  @DisplayName("SB05: one token rotated far beyond the bound keeps the store bounded and the newest token rotatable")
+  default void sb05BoundedUnderRotation() {
+    int bound = 64;
+    Optional<RefreshTokenStore> bounded = newBoundedStore(bound);
+    assumeTrue(bounded.isPresent(), "the store under test has no bound a test can set");
+    // the wall clock: a store that judges expiry by its own clock sees live records
+    FamilyWalkFixture f = new FamilyWalkFixture(bounded.get(), Instant.now());
+
+    String head = f.service.issue(ALICE).refreshToken();
+    for (int i = 0; i < 2_000; i++) {
+      f.clock.advance();
+      head = f.service.rotate(head).orElseThrow(
+          () -> new AssertionError("a rotation of the newest token was refused")).refreshToken();
+    }
+    f.clock.advance();
+    String consumed = head;
+    String newest = f.service.rotate(consumed).orElseThrow().refreshToken();
+    assertTrue(f.isActive(newest), "the newest token is active");
+
+    f.clock.advance();
+    assertTrue(f.service.rotate(consumed).isEmpty(), "the replay of the last consumed token is refused");
+    assertEquals(1, f.refusals(InternalAuditEventType.REFRESH_TOKEN_REPLAY),
+        "the anchor of the last rotation is still held, so the replay is recognised");
+    assertFalse(f.isActive(newest), "the replay ends the chain");
+
+    int held = f.store.purgeExpired(Instant.MAX);
+    assertTrue(held <= bound, () -> "the store holds " + held + " records, more than its bound " + bound);
   }
 
   @Test

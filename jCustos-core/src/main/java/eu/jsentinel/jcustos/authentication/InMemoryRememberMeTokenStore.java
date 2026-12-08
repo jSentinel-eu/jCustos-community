@@ -23,13 +23,9 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.time.Instant;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Function;
-import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
 
@@ -62,17 +58,17 @@ import static java.util.Objects.requireNonNull;
 public final class InMemoryRememberMeTokenStore implements RememberMeTokenStore, HasLogger {
 
   /** One eviction warning for the first eviction and for every further block of this many. */
-  static final long EVICTIONS_PER_LOG_LINE = 1_000;
+  static final long EVICTIONS_PER_LOG_LINE = BoundedTokenTable.EVICTIONS_PER_LOG_LINE;
 
   private final int maxEntries;
-  private final BoundedTable<RememberMeTokenRecord> tokens =
-      new BoundedTable<>(RememberMeTokenRecord::expiresAt);
+  private final BoundedTokenTable<RememberMeTokenRecord> tokens =
+      new BoundedTokenTable<>(RememberMeTokenRecord::expiresAt);
   /**
    * hash → trail of a token consumed by a rotation (JS-SEC-128). Entries live
    * until the consumed record's expiry and go with the subject's tokens.
    */
-  private final BoundedTable<RotatedToken> rotated =
-      new BoundedTable<>(trail -> trail.record().expiresAt());
+  private final BoundedTokenTable<RotatedToken> rotated =
+      new BoundedTokenTable<>(trail -> trail.record().expiresAt());
   /** (tenant, subject) → instant before which the subject's tokens are invalid (JS-SEC-129). */
   private final ConcurrentHashMap<SubjectScope, Instant> invalidBefore = new ConcurrentHashMap<>();
 
@@ -263,7 +259,7 @@ public final class InMemoryRememberMeTokenStore implements RememberMeTokenStore,
 
   /** Caller holds {@link #mutation}. Stores a live record, making room at the bound. */
   private void putLive(RememberMeTokenRecord record, Instant now) {
-    if (tokens.makeRoomFor(record.tokenHash(), maxEntries, now)) {
+    if (tokens.makeRoomFor(record.tokenHash(), maxEntries, now, evicted -> { })) {
       logger().warn("authentication/remember-me-store-capacity: the remember-me store is at its"
           + " bound of {} live tokens; the oldest token is dropped for every new one", maxEntries);
     }
@@ -272,7 +268,7 @@ public final class InMemoryRememberMeTokenStore implements RememberMeTokenStore,
 
   /** Caller holds {@link #mutation}. Stores a trail, making room at the bound. */
   private void putTrail(String hash, RotatedToken trail, Instant now) {
-    if (rotated.makeRoomFor(hash, maxEntries, now)) {
+    if (rotated.makeRoomFor(hash, maxEntries, now, evicted -> { })) {
       logger().warn("authentication/remember-me-trail-capacity: the trail of rotated remember-me"
           + " tokens is at its bound of {} entries; the oldest trail is dropped for every"
           + " rotation, a replay of that token is then refused without being recognised",
@@ -284,102 +280,6 @@ public final class InMemoryRememberMeTokenStore implements RememberMeTokenStore,
   private static void requireNonBlank(String value, String name) {
     if (value == null || value.isBlank()) {
       throw new IllegalArgumentException(name + " must not be blank");
-    }
-  }
-
-  /**
-   * A map with lock-free reads and an insertion order for eviction. Mutated
-   * only under the store's lock.
-   *
-   * @param <V> value type
-   */
-  private static final class BoundedTable<V> {
-    private final ConcurrentHashMap<String, V> values = new ConcurrentHashMap<>();
-    /** Keys in insertion order; the head is evicted first. */
-    private final LinkedHashSet<String> order = new LinkedHashSet<>();
-    private final Function<V, Instant> expiryOf;
-    /** No entry expires before this instant; {@code null} while that is not known. */
-    private Instant noExpiryBefore;
-    private long evictions;
-
-    private BoundedTable(Function<V, Instant> expiryOf) {
-      this.expiryOf = expiryOf;
-    }
-
-    private V get(String key) {
-      return values.get(key);
-    }
-
-    private int size() {
-      return values.size();
-    }
-
-    private void put(String key, V value) {
-      Instant expiry = expiryOf.apply(value);
-      if (noExpiryBefore != null && expiry.isBefore(noExpiryBefore)) {
-        noExpiryBefore = expiry;
-      }
-      if (values.put(key, value) == null) {
-        order.add(key);
-      }
-    }
-
-    private V remove(String key) {
-      V removed = values.remove(key);
-      if (removed != null) {
-        order.remove(key);
-      }
-      return removed;
-    }
-
-    private int removeIf(Predicate<V> filter) {
-      int removed = 0;
-      Iterator<String> keys = order.iterator();
-      while (keys.hasNext()) {
-        String key = keys.next();
-        if (filter.test(values.get(key))) {
-          keys.remove();
-          values.remove(key);
-          removed++;
-        }
-      }
-      return removed;
-    }
-
-    /**
-     * Makes room for {@code incoming}: nothing happens for a known key or below
-     * the bound; otherwise expired entries go first and then, while the table
-     * is still full, the entry stored first. The scan for expired entries is
-     * skipped while the earliest expiry seen by the last scan lies ahead.
-     *
-     * @return {@code true} when a live entry was evicted and a warning is due -
-     *     for the first eviction and then once per {@link #EVICTIONS_PER_LOG_LINE}
-     */
-    private boolean makeRoomFor(String incoming, int maxEntries, Instant now) {
-      if (values.size() < maxEntries || values.containsKey(incoming)) {
-        return false;
-      }
-      if (noExpiryBefore == null || !now.isBefore(noExpiryBefore)) {
-        Instant[] earliest = {Instant.MAX};
-        removeIf(value -> {
-          Instant expiry = expiryOf.apply(value);
-          if (!now.isBefore(expiry)) {
-            return true;
-          }
-          if (expiry.isBefore(earliest[0])) {
-            earliest[0] = expiry;
-          }
-          return false;
-        });
-        noExpiryBefore = earliest[0];
-      }
-      long before = evictions;
-      while (values.size() >= maxEntries) {
-        remove(order.iterator().next());
-        evictions++;
-      }
-      return evictions > before
-          && (before == 0 || before / EVICTIONS_PER_LOG_LINE != evictions / EVICTIONS_PER_LOG_LINE);
     }
   }
 }

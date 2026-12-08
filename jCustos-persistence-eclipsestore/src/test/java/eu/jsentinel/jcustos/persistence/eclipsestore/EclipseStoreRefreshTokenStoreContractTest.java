@@ -18,6 +18,9 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 import eu.jsentinel.jcustos.persistence.testkit.RefreshTokenStoreContract;
+import org.junit.jupiter.api.AfterEach;
+
+import java.util.Optional;
 
 class EclipseStoreRefreshTokenStoreContractTest
     extends EclipseStoreContractTestBase
@@ -26,5 +29,21 @@ class EclipseStoreRefreshTokenStoreContractTest
   @Override
   public RefreshTokenStore newStore() {
     return storage.refreshTokenStore();
+  }
+
+  /** A second storage with an explicit bound, opened by {@link #newBoundedStore}. */
+  private EclipseStoreJCustosStorage boundedStorage;
+
+  @Override
+  public Optional<RefreshTokenStore> newBoundedStore(int maxEntries) {
+    boundedStorage = EclipseStoreJCustosStorage.openAt(tempDir.resolve("bounded"), maxEntries);
+    return Optional.of(boundedStorage.refreshTokenStore());
+  }
+
+  @AfterEach
+  void closeBoundedStorage() {
+    if (boundedStorage != null) {
+      boundedStorage.close();
+    }
   }
 }

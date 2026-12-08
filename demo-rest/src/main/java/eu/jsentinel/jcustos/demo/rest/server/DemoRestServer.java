@@ -243,7 +243,9 @@ public final class DemoRestServer {
         Duration.ofMinutes(1));
     // V00.70 Phase-7b — rotating refresh tokens. Uses the same
     // Sha256TokenHasher as API keys (deterministic lookup) and a
-    // dedicated InMemoryRefreshTokenStore.
+    // dedicated InMemoryRefreshTokenStore. SB05 (CWE-770): every refresh keeps the
+    // consumed token as replay anchor, so the store is bounded (100 000 records by
+    // default) and sheds expired records itself; size it for the expected clients.
     // SB08 (CWE-613, CWE-285): the gate refuses issue and rotation for an account that
     // is not ACTIVE - without it, a disabled account renews its tokens without end.
     CredentialLifecycleService statusDecisions = new CredentialLifecycleService(
