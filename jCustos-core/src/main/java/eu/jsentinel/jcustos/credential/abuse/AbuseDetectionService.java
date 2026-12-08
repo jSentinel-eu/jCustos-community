@@ -22,16 +22,44 @@
  */
 package eu.jsentinel.jcustos.credential.abuse;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 /**
  * Multi-dimensional abuse detection contract.
  *
- * <h2>Two-call flow</h2>
- * <p>Callers ask {@link #evaluate} <em>before</em> performing the
+ * <h2>Admission flow</h2>
+ * <p>Callers ask {@link #admit} <em>before</em> performing the
  * credential operation. The decision says whether the call may
- * proceed, must wait, must hit a step-up check, or must be blocked.
- * After the credential operation completes (success or failure), the
- * caller hands the outcome back through {@link #recordOutcome} so the
- * counters update.</p>
+ * proceed, must wait, must hit a step-up check, or must be blocked, and
+ * an implementation that limits exactly takes the admitted attempt into
+ * account in the same step. Every decision other than
+ * {@link AbuseDecision.Block} admits the attempt; from then on the caller
+ * reports it back exactly once:</p>
+ * <ul>
+ *   <li>{@link #complete} with the outcome once the credential operation
+ *       has produced one - success or failure. A failure of the check
+ *       itself that is no verdict on the credential is still reported as
+ *       {@link AttemptOutcome#FAILURE} where input could provoke it, so
+ *       that an exception buys no free attempts;</li>
+ *   <li>{@link #abandon} when the operation produced no outcome - the
+ *       caller refused the attempt after all (a step-up it cannot perform,
+ *       another throttle that locked it out) or the check was shed under
+ *       load.</li>
+ * </ul>
+ *
+ * <p>Since 00.84.30 (SB02, CWE-367, CWE-362): until then the contract had
+ * only {@link #evaluate} before and {@link #recordOutcome} after the
+ * operation. {@link #evaluate} only reads the counters, so every request of
+ * a concurrent burst that was evaluated before the first outcome arrived saw
+ * the same count and was let through: the number of attempts per window was
+ * bounded by the concurrency of the server, not by the configured
+ * threshold. {@link #evaluate} and {@link #recordOutcome} remain for
+ * existing callers and implementations; the defaults of the three new
+ * methods map onto them, so an implementation that only has the two old
+ * methods keeps working - without exact limits under concurrency. An
+ * implementation should override {@link #admit}, {@link #complete} and
+ * {@link #abandon} together; a caller uses either the old pair or the new
+ * methods for an attempt, never a mixture.</p>
  *
  * <h2>Cluster note</h2>
  * <p>The in-memory reference implementation
@@ -48,8 +76,15 @@ package eu.jsentinel.jcustos.credential.abuse;
 public interface AbuseDetectionService {
 
   /**
-   * Decides what reaction the caller should apply <em>before</em>
-   * running the credential operation.
+   * Looks at the counters and says what reaction an attempt would get now,
+   * without taking the attempt into account.
+   *
+   * <p>A read-only peek: it reserves nothing and counts nothing. Two
+   * concurrent attempts both see the count before either of them, so a
+   * caller that decides on this method and reports through
+   * {@link #recordOutcome} is not held to the limits under concurrency.
+   * Callers that admit attempts use {@link #admit} instead (since 00.84.30,
+   * SB02).</p>
    */
   AbuseDecision evaluate(AbuseAttemptContext context);
 
@@ -61,6 +96,76 @@ public interface AbuseDetectionService {
    * irrespective of outcome — an accepted reset request is a success
    * and must still count against the account's request budget
    * (JS-SEC-121, CWE-799).
+   *
+   * <p>The counterpart of {@link #evaluate}. An attempt admitted through
+   * {@link #admit} reports through {@link #complete} or {@link #abandon}
+   * instead; recording it here as well would count it twice.</p>
    */
   void recordOutcome(AbuseAttemptContext context, AttemptOutcome outcome);
+
+  /**
+   * Decides what reaction the caller should apply <em>before</em> running
+   * the credential operation and, unless the decision is
+   * {@link AbuseDecision.Block}, admits the attempt in the same step.
+   *
+   * <p>An admitted attempt counts against the limits from this moment until
+   * it is reported back through {@link #complete} or {@link #abandon}, so a
+   * concurrent burst cannot pass more attempts than the thresholds allow. A
+   * {@link AbuseDecision.Block} admits nothing and needs no report. Every
+   * other decision - {@link AbuseDecision.Allow}, {@link AbuseDecision.Delay}
+   * and {@link AbuseDecision.RequireAdditionalCheck} - must be reported back
+   * exactly once, also when the caller refuses the attempt on account of the
+   * decision ({@link #abandon}).</p>
+   *
+   * <p>The default returns {@link #evaluate}: it is <em>not</em> atomic and
+   * reserves nothing. It exists so that implementations written before
+   * 00.84.30 keep working; they should override it with an atomic decision.</p>
+   *
+   * @param context the attempt; non-null
+   * @return the decision; never {@code null}
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default AbuseDecision admit(AbuseAttemptContext context) {
+    return evaluate(context);
+  }
+
+  /**
+   * Reports the outcome of an attempt that {@link #admit} admitted and gives
+   * its admission back.
+   *
+   * <p>A failure counts against the failure counters; a success clears them
+   * unless the threshold for a block was reached while the operation ran - a
+   * late success does not lift a block. Volume counters counted the attempt
+   * when it was admitted and are not touched again.</p>
+   *
+   * <p>The default delegates to {@link #recordOutcome}.</p>
+   *
+   * @param context the attempt, the same instance or an equal one that was
+   *                passed to {@link #admit}; non-null
+   * @param outcome the outcome of the credential operation; non-null
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default void complete(AbuseAttemptContext context, AttemptOutcome outcome) {
+    recordOutcome(context, outcome);
+  }
+
+  /**
+   * Gives back an attempt that {@link #admit} admitted and that produced no
+   * outcome - the caller refused it after all, or the check was shed or
+   * unavailable. Nothing is counted for it, and its admission no longer holds
+   * a place.
+   *
+   * <p>The default does nothing, which is correct for an implementation whose
+   * {@link #admit} reserves nothing.</p>
+   *
+   * @param context the attempt, the same instance or an equal one that was
+   *                passed to {@link #admit}; non-null
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default void abandon(AbuseAttemptContext context) {
+    // Nothing was reserved by the default admit.
+  }
 }

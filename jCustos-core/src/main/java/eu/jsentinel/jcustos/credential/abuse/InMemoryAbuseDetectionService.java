@@ -73,6 +73,27 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code RESET_CONSUME}).</li>
  * </ul>
  *
+ * <p>Atomic admission (since 00.84.30, SB02, CWE-367, CWE-362):
+ * {@link #admit} decides and takes the attempt into account in one step per
+ * counter - one {@link ConcurrentHashMap#compute} of the counter key purges the
+ * expired entries, decides on the count and, unless that counter blocks, adds
+ * the attempt. A volume counter counts the attempt right there; a failure
+ * counter holds it as an in-flight reservation until {@link #complete} turns it
+ * into a failure or releases it on a success, or {@link #abandon} releases it
+ * without a count. Decisions are made on the failures plus the reservations in
+ * flight, so a concurrent burst passes no more attempts than the thresholds
+ * allow. A reservation that is never reported back lapses after
+ * {@link #ATTEMPT_RESERVATION_TTL}. When one counter blocks, the attempt takes
+ * no place in any counter: what this call already added to the others is taken
+ * back. A success does not clear a failure counter that reached its block
+ * threshold while the attempt was in flight. Until 00.84.30 the only way in was
+ * {@link #evaluate}, which reads the counters without counting, and
+ * {@link #recordOutcome} counted after the operation - every request of a burst
+ * evaluated before the first outcome arrived saw the same count, so a burst of
+ * 50 reset requests for one account passed some 24 to 33 instead of 6.
+ * {@link #evaluate} and {@link #recordOutcome} keep their behaviour for callers
+ * of the old flow; they see the reservations of admitted attempts as well.</p>
+ *
  * <p>One key per account (JS-SEC-123, CWE-178): the key of the
  * {@link AbuseDimension#USERNAME} dimension is the username after the
  * {@link SubjectKeyCanonicalizer} - by default NFKC, lower-case, trimmed -
@@ -196,11 +217,23 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   /** JS-SEC-030 (CWE-770): default upper bound on tracked counter keys. */
   public static final int DEFAULT_MAX_ENTRIES = 100_000;
 
+  /**
+   * How long an attempt admitted by {@link #admit} holds its place in a failure counter when
+   * neither {@link #complete} nor {@link #abandon} reports it back (SB02). Long enough for a
+   * memory-hard KDF behind a saturated limiter or a remote identity provider, short enough that a
+   * caller which loses a report does not hold the place for the length of a block - the same span
+   * as {@code InMemoryLoginAttemptPolicy.ATTEMPT_RESERVATION_TTL}.
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static final Duration ATTEMPT_RESERVATION_TTL = Duration.ofSeconds(30);
+
   private final AbuseLimitsPolicy policy;
   private final JCustosAuditService auditService;
   private final int maxEntries;
   private final SubjectKeyCanonicalizer canonicalizer;
-  private final ConcurrentHashMap<String, Deque<Instant>> counters =
+  private final ConcurrentHashMap<String, Counter> counters =
       new ConcurrentHashMap<>();
   /**
    * 3b182100 (RF11 follow-up, CWE-779): audit throttle per attempt type, dimension and kind of
@@ -257,6 +290,12 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     return counters.size();
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>A read-only peek: the count it decides on includes the attempts {@link #admit} admitted
+   * and that are still in flight, but this attempt is not added to it.</p>
+   */
   @Override
   public AbuseDecision evaluate(AbuseAttemptContext context) {
     Objects.requireNonNull(context, "context");
@@ -310,16 +349,201 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         if (outcome == AttemptOutcome.FAILURE) {
           appendEvent(composite, context.at());
         } else {
-          // R014: a success resets the window by clearing the deque IN PLACE.
-          // It must NOT remove the mapping: a concurrent appendEvent that already
-          // holds this deque reference would otherwise add to an orphaned deque
-          // and the failure would be lost — letting attempts slip past blockAt.
-          counters.computeIfPresent(composite, (k, deque) -> {
-            deque.clear();
-            return deque;
+          // R014: a success resets the window by clearing the failures IN PLACE,
+          // inside compute. It must NOT remove the mapping: the reservations of
+          // attempts in flight live in the same counter (SB02).
+          counters.computeIfPresent(composite, (k, counter) -> {
+            counter.events.clear();
+            return counter.isEmpty() ? null : counter;
           });
         }
       }
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Atomic per counter (SB02, CWE-367): for every dimension with a limit, in the order of
+   * {@link AbuseDimension#values()}, one {@link ConcurrentHashMap#compute} of the counter key
+   * purges the expired entries, decides on the failures or events plus the reservations in flight
+   * and - unless that dimension blocks - adds this attempt: as an event to a volume counter, as a
+   * reservation to a failure counter. The first dimension that blocks ends the evaluation, and what
+   * this call added to the dimensions before it is taken back, so a refused attempt counts
+   * nowhere. Decisions other than {@link AbuseDecision.Allow} are audited as {@link #evaluate}
+   * audits them.</p>
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  @Override
+  public AbuseDecision admit(AbuseAttemptContext context) {
+    Objects.requireNonNull(context, "context");
+    Instant at = context.at();
+    AbuseDecision strongest = AbuseDecision.Allow.INSTANCE;
+    int strongestRank = 0;
+    List<Admission> admitted = new ArrayList<>();
+    for (AbuseDimension dimension : AbuseDimension.values()) {
+      Optional<AbuseLimitsPolicy.Limit> maybeLimit =
+          policy.limit(context.attemptType(), dimension);
+      if (maybeLimit.isEmpty()) {
+        continue;
+      }
+      AbuseLimitsPolicy.Limit limit = maybeLimit.get();
+      Optional<String> key = keyFor(context, dimension);
+      if (key.isEmpty()) {
+        continue;
+      }
+      String composite = composite(context.attemptType(), dimension, key.get());
+      boolean volume = countsEveryAttempt(context.attemptType(), dimension);
+      enforceBound(composite);
+      AbuseDecision[] decided = new AbuseDecision[1];
+      counters.compute(composite, (k, existing) -> {
+        Counter counter = existing == null ? new Counter() : existing;
+        counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
+        decided[0] = mapToDecision(limit, counter.size(), dimension);
+        if (!(decided[0] instanceof AbuseDecision.Block)) {
+          (volume ? counter.events : counter.inFlight).addLast(at);
+        }
+        return counter.isEmpty() ? null : counter;
+      });
+      AbuseDecision dimensionDecision = decided[0];
+      if (dimensionDecision instanceof AbuseDecision.Block) {
+        // A refused attempt takes no place anywhere: give back what this call took.
+        admitted.forEach(admission -> release(admission.composite(), admission.volume(), at));
+        strongest = dimensionDecision;
+        strongestRank = rank(dimensionDecision);
+        break;
+      }
+      admitted.add(new Admission(composite, volume));
+      int rank = rank(dimensionDecision);
+      if (rank > strongestRank) {
+        strongest = dimensionDecision;
+        strongestRank = rank;
+      }
+    }
+    if (strongestRank > 0) {
+      publish(context, strongest);
+    }
+    sweepAuditIfDue(at);
+    return strongest;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>For every failure counter with a limit: the reservation of the attempt is released; a
+   * {@link AttemptOutcome#FAILURE} is counted - also when the reservation has lapsed meanwhile -
+   * and a {@link AttemptOutcome#SUCCESS} clears the failures unless they have reached the block
+   * threshold (SB02, the counterpart of SA23 for the login throttle: a block that started while
+   * the attempt was in flight stays). Volume counters counted the attempt in {@link #admit}.</p>
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  @Override
+  public void complete(AbuseAttemptContext context, AttemptOutcome outcome) {
+    Objects.requireNonNull(context, "context");
+    Objects.requireNonNull(outcome, "outcome");
+    Instant at = context.at();
+    for (AbuseDimension dimension : AbuseDimension.values()) {
+      if (countsEveryAttempt(context.attemptType(), dimension)) {
+        continue; // counted when the attempt was admitted
+      }
+      Optional<AbuseLimitsPolicy.Limit> maybeLimit =
+          policy.limit(context.attemptType(), dimension);
+      Optional<String> key = keyFor(context, dimension);
+      if (maybeLimit.isEmpty() || key.isEmpty()) {
+        continue;
+      }
+      AbuseLimitsPolicy.Limit limit = maybeLimit.get();
+      String composite = composite(context.attemptType(), dimension, key.get());
+      if (outcome == AttemptOutcome.FAILURE) {
+        enforceBound(composite);
+      }
+      counters.compute(composite, (k, existing) -> {
+        Counter counter = existing == null ? new Counter() : existing;
+        counter.inFlight.removeFirstOccurrence(at);
+        counter.purge(at.minus(limit.window()), at.minus(ATTEMPT_RESERVATION_TTL));
+        if (outcome == AttemptOutcome.FAILURE) {
+          counter.events.addLast(at);
+        } else if (limit.blockAt() <= 0 || counter.events.size() < limit.blockAt()) {
+          counter.events.clear();
+        }
+        return counter.isEmpty() ? null : counter;
+      });
+    }
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Takes the attempt out of every counter with a limit: its reservation in a failure counter
+   * and the event {@link #admit} added to a volume counter (the latest one at
+   * {@link AbuseAttemptContext#at()}).</p>
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  @Override
+  public void abandon(AbuseAttemptContext context) {
+    Objects.requireNonNull(context, "context");
+    for (AbuseDimension dimension : AbuseDimension.values()) {
+      Optional<String> key = keyFor(context, dimension);
+      if (policy.limit(context.attemptType(), dimension).isEmpty() || key.isEmpty()) {
+        continue;
+      }
+      release(composite(context.attemptType(), dimension, key.get()),
+          countsEveryAttempt(context.attemptType(), dimension), context.at());
+    }
+  }
+
+  /**
+   * Takes one admission at {@code at} out of the counter {@code composite}: the latest event at
+   * that instant of a volume counter, a reservation at that instant of a failure counter.
+   */
+  private void release(String composite, boolean volume, Instant at) {
+    counters.computeIfPresent(composite, (k, counter) -> {
+      if (volume) {
+        counter.events.removeLastOccurrence(at);
+      } else {
+        counter.inFlight.removeFirstOccurrence(at);
+      }
+      return counter.isEmpty() ? null : counter;
+    });
+  }
+
+  /** A counter {@link #admit} added the attempt to, and how. */
+  private record Admission(String composite, boolean volume) {
+  }
+
+  /**
+   * State of one counter key (SB02): the counted events of the sliding window, oldest first, and
+   * the reservations of admitted failure-counter attempts still in flight. Touched only inside a
+   * {@link ConcurrentHashMap#compute} of its key (R014), so the bin lock of the map guards it.
+   */
+  private static final class Counter {
+    private final Deque<Instant> events = new ArrayDeque<>();
+    private final Deque<Instant> inFlight = new ArrayDeque<>();
+
+    /** @return the count decisions are made on: events plus reservations in flight */
+    int size() {
+      return events.size() + inFlight.size();
+    }
+
+    boolean isEmpty() {
+      return events.isEmpty() && inFlight.isEmpty();
+    }
+
+    /**
+     * Drops the events at or before {@code eventCutoff} - R039: the window is the half-open
+     * interval (now-window, now] - and the reservations at or before {@code reservationCutoff}.
+     */
+    void purge(Instant eventCutoff, Instant reservationCutoff) {
+      while (!events.isEmpty() && !events.peekFirst().isAfter(eventCutoff)) {
+        events.pollFirst();
+      }
+      inFlight.removeIf(reservedAt -> !reservedAt.isAfter(reservationCutoff));
     }
   }
 
@@ -348,24 +572,23 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   private int currentCount(String composite, Duration window, Instant now) {
     Instant cutoff = now.minus(window);
     int[] size = {0};
-    // R014: purge expired entries and read the size INSIDE compute, so the deque
+    // R014: purge expired entries and read the size INSIDE compute, so the counter
     // is only ever touched while the ConcurrentHashMap holds the per-key bin lock
-    // — the same discipline as appendEvent and the success-reset. No deque is ever
+    // — the same discipline as appendEvent and the success-reset. No counter is ever
     // accessed through a reference that a concurrent remove could have orphaned.
-    counters.computeIfPresent(composite, (k, deque) -> {
+    counters.computeIfPresent(composite, (k, counter) -> {
       // R039: the sliding window is the half-open interval (now-window, now] —
       // an event exactly `window` old has expired. Evict timestamps at or
       // before the cutoff (was isBefore, which kept the boundary event and made
       // the effective window one tick wider than "the last <window>").
-      while (!deque.isEmpty() && !deque.peekFirst().isAfter(cutoff)) {
-        deque.pollFirst();
-      }
-      size[0] = deque.size();
+      counter.purge(cutoff, now.minus(ATTEMPT_RESERVATION_TTL));
+      // SB02: the reservations of admitted attempts in flight count as well.
+      size[0] = counter.size();
       // JS-SEC-030 (CWE-770): drop a fully-expired (now-empty) counter so the map is
       // self-reclaiming — the composite key embeds an attacker-controlled username /
       // client address. Safe: appendEvent's add is atomic inside compute, so a
-      // concurrent record on this key just recreates the deque.
-      return deque.isEmpty() ? null : deque;
+      // concurrent record on this key just recreates the counter.
+      return counter.isEmpty() ? null : counter;
     });
     return size[0];
   }
@@ -376,10 +599,10 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     // computeIfAbsent + synchronized(deque) left a window in which a concurrent
     // success-reset could remove the freshly created deque before the add landed,
     // losing the failure. Doing the add inside compute closes that window.
-    counters.compute(composite, (k, deque) -> {
-      Deque<Instant> d = (deque == null) ? new ArrayDeque<>() : deque;
-      d.addLast(at);
-      return d;
+    counters.compute(composite, (k, existing) -> {
+      Counter counter = (existing == null) ? new Counter() : existing;
+      counter.events.addLast(at);
+      return counter;
     });
   }
 
@@ -396,7 +619,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * spraying failures across ~{@code maxEntries} distinct throwaway usernames could push
    * the map to capacity and evict a victim's (or their own IP-dimension's) in-force block
    * before {@code blockAt} takes effect — turning the very map that JS-SEC-030 bounds into
-   * a brute-force-lockout bypass. Actively-blocking counters are therefore skipped; if
+   * a brute-force-lockout bypass. Actively-blocking counters - since 00.84.30 (SB02) counting
+   * the reservations of admitted attempts in flight - are therefore skipped; if
    * <em>every</em> remaining counter is an active block (pathological), a transient soft
    * overshoot is accepted rather than resetting a live lockout — blocks are time-bounded
    * and self-reclaim via {@link #currentCount}'s expiry purge.
@@ -446,8 +670,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (maybeLimit.isEmpty() || maybeLimit.get().blockAt() <= 0) {
       return false;
     }
-    Deque<Instant> deque = counters.get(composite);
-    return deque != null && deque.size() >= maybeLimit.get().blockAt();
+    Counter counter = counters.get(composite);
+    return counter != null && counter.size() >= maybeLimit.get().blockAt();
   }
 
   private static AbuseDecision mapToDecision(

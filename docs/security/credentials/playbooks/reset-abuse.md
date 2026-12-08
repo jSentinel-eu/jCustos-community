@@ -25,12 +25,24 @@ from that version on.
 - The deployment uses `PasswordResetService` from
   `jSentinel-core` (V00.71.00 selector/verifier model).
 - `AbuseDetectionService` and `AbusePatternMonitor` are wired
-  into the reset flow. Either the adapter evaluates the throttle
-  before it calls `PasswordResetService.issue`, or the service is
-  given the throttle through
-  `PasswordResetService.withAbuseDetection(...)` and evaluates it
+  into the reset flow. Either the adapter admits the request
+  through the throttle before it calls `PasswordResetService.issue`,
+  or the service is given the throttle through
+  `PasswordResetService.withAbuseDetection(...)` and admits it
   itself; in the second case the adapter must not record
   `RESET_REQUEST` outcomes a second time.
+- Since V00.84.30 (SB02, CWE-367) an attempt is admitted with
+  `admit`, which decides and counts in one step, and reported back
+  exactly once with `complete(context, outcome)` - or with
+  `abandon(context)` when it produced no outcome (for instance a
+  step-up the caller cannot perform). `evaluate` is a read-only
+  peek and reserves nothing: an adapter that still decides with
+  `evaluate` and reports with `recordOutcome` keeps working, but a
+  concurrent burst passes more requests than the limit (measured:
+  24 to 33 instead of 6 for 50 parallel requests for one account).
+  Move such adapters to `admit` / `complete` / `abandon`; a custom
+  `AbuseDetectionService` should override `admit` with an atomic
+  decision.
 
 ## Response
 
@@ -74,7 +86,10 @@ from that version on.
   token and does **not** retire the link that was delivered last —
   repeating the request cannot keep every delivered link dead.
   Refused requests are not counted, so the block ends when the
-  window has moved past the accepted ones.
+  window has moved past the accepted ones. Since V00.84.30 the
+  limit also holds for concurrent requests: `admit` counts an
+  accepted request the moment it is accepted, so a parallel burst
+  is cut off at the limit as well (SB02).
 - An accepted request still retires the older open links of the
   account (only the newest link works). An attacker can therefore
   invalidate at most as many links per hour as the per-username

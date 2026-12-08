@@ -526,7 +526,10 @@ public final class DemoHandlers {
         TenantId.DEFAULT,
         Instant.now(Clock.systemUTC()));
 
-    AbuseDecision abuseDecision = abuseDetection.evaluate(abuseContext);
+    // SB02 (CWE-367): admit decides and counts in one step; the read-only evaluate let a
+    // concurrent burst past the limit. Every decision but Block admits the attempt, and from
+    // here on every path reports it back exactly once - complete or abandon.
+    AbuseDecision abuseDecision = abuseDetection.admit(abuseContext);
     if (abuseDecision instanceof AbuseDecision.Block block) {
       RestThrottleResponses.tooManyRequests(response, block.retryAfter());
       return;
@@ -535,6 +538,7 @@ public final class DemoHandlers {
     CredentialCheckGate gate = loginAttemptPolicy.credentialCheckGate();
     LoginAttemptDecision decision = loginAttemptPolicy.beforeAttempt(attempt);
     if (decision instanceof LoginAttemptDecision.LockedOut lockout) {
+      abuseDetection.abandon(abuseContext);
       RestThrottleResponses.tooManyRequests(response, lockout.remaining());
       return;
     }
@@ -546,6 +550,7 @@ public final class DemoHandlers {
       case CredentialCheckGate.Admission.Deferred deferred -> {
         // JS-SEC-063 (CWE-770): every credential-check permit stayed busy - no verdict
         loginAttemptPolicy.abandonAttempt(attempt);
+        abuseDetection.abandon(abuseContext);
         RestThrottleResponses.tooManyRequests(response, deferred.retryAfter());
         return;
       }
@@ -558,6 +563,7 @@ public final class DemoHandlers {
       // JS-SEC-126 (CWE-703): the KDF limiter shed the verification. That is no verdict on
       // the password: give the attempt back, count nothing, audit no LoginFailed.
       loginAttemptPolicy.abandonAttempt(attempt);
+      abuseDetection.abandon(abuseContext);
       response.header(RestThrottleResponses.RETRY_AFTER,
           Long.toString(VERIFICATION_UNAVAILABLE_RETRY_AFTER_SECONDS));
       writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
@@ -570,7 +576,7 @@ public final class DemoHandlers {
       HasLogger.staticLogger().warn("Login check failed with {}; counted as a failed attempt",
           checkFailed.getClass().getName());
       loginAttemptPolicy.recordFailure(attempt, CHECK_FAILED_REASON);
-      abuseDetection.recordOutcome(abuseContext, AttemptOutcome.FAILURE);
+      abuseDetection.complete(abuseContext, AttemptOutcome.FAILURE);
       unauthenticated(response, "invalid-credentials");
       return;
     } finally {
@@ -579,7 +585,7 @@ public final class DemoHandlers {
     if (user.isEmpty()) {
       // The shipped policies publish LoginFailed from recordFailure; no second event here.
       loginAttemptPolicy.recordFailure(attempt);
-      abuseDetection.recordOutcome(abuseContext, AttemptOutcome.FAILURE);
+      abuseDetection.complete(abuseContext, AttemptOutcome.FAILURE);
       unauthenticated(response, "invalid-credentials");
       return;
     }
@@ -587,11 +593,12 @@ public final class DemoHandlers {
     // checked; a correct password neither lifts that lockout nor passes it.
     if (loginAttemptPolicy.confirmSuccess(attempt)
         instanceof LoginAttemptDecision.LockedOut lockout) {
+      abuseDetection.abandon(abuseContext);
       auditLoginFailed(username, clientAddress, "Locked out while the attempt was in flight");
       RestThrottleResponses.tooManyRequests(response, lockout.remaining());
       return;
     }
-    abuseDetection.recordOutcome(abuseContext, AttemptOutcome.SUCCESS);
+    abuseDetection.complete(abuseContext, AttemptOutcome.SUCCESS);
     DemoUser u = user.get();
     JCustosVersion snapshot = securityVersionStore.current(
         new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(u.username())));

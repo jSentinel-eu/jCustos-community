@@ -104,13 +104,18 @@ import java.util.Optional;
  *
  * <h2>Throttle</h2>
  * <p>{@link #withAbuseDetection(AbuseDetectionService)} gives the service a
- * throttle seam. With it, every request is evaluated as
+ * throttle seam. With it, every request is admitted as
  * {@link AbuseAttemptType#RESET_REQUEST} <em>before</em> anything is
  * touched; a request the throttle refuses issues no token and — the point
  * of JS-SEC-121 — retires no sibling, so a flood of requests cannot keep
- * invalidating the link the owner just received. Without the seam every
- * request is accepted and the adapter is expected to throttle before it
- * calls the service.</p>
+ * invalidating the link the owner just received. Since 00.84.30 (SB02,
+ * CWE-367) the request is admitted through
+ * {@link AbuseDetectionService#admit}, which decides and counts in one step;
+ * until then it was evaluated with the read-only
+ * {@link AbuseDetectionService#evaluate} and counted only once the link was
+ * issued, so a concurrent burst passed several times the per-account limit.
+ * Without the seam every request is accepted and the adapter is expected to
+ * throttle before it calls the service.</p>
  *
  * <h2>Consume</h2>
  * <p>{@link #consume(String, SecretValue)} parses the wire token,
@@ -232,7 +237,7 @@ public final class PasswordResetService implements HasLogger {
    * Returns a copy of this service that asks {@code abuseDetection} before it
    * accepts a reset request (JS-SEC-121, CWE-799).
    *
-   * <p>The request is evaluated as {@link AbuseAttemptType#RESET_REQUEST}
+   * <p>The request is admitted as {@link AbuseAttemptType#RESET_REQUEST}
    * with the username, the client address handed to
    * {@link #issue(String, Duration, String)} and {@link TenantId#DEFAULT}.
    * {@link AbuseDecision.Block} and
@@ -241,9 +246,15 @@ public final class PasswordResetService implements HasLogger {
    * additional check itself, so it fails closed; an adapter that offers a
    * step-up evaluates the throttle itself and uses a service without this
    * seam. {@link AbuseDecision.Delay} lets the request pass; the pause is the
-   * adapter's to apply. The service records the outcome of every request it
-   * let pass, so the adapter must not record {@code RESET_REQUEST} a second
-   * time.</p>
+   * adapter's to apply. The service reports every request it admitted back to
+   * the throttle - through {@link AbuseDetectionService#complete}, or
+   * {@link AbuseDetectionService#abandon} for one it refuses on a step-up
+   * decision - so the adapter must not record {@code RESET_REQUEST} a second
+   * time. Since 00.84.30 (SB02, CWE-367) the request is admitted through
+   * {@link AbuseDetectionService#admit}, which an implementation such as
+   * {@code InMemoryAbuseDetectionService} makes atomic, so a concurrent burst
+   * passes no more requests than the limit; an exception between the admission
+   * and the outcome is reported as a failure.</p>
    *
    * @param abuseDetection the throttle; non-null
    * @return a new service; this instance is unchanged
@@ -355,17 +366,44 @@ public final class PasswordResetService implements HasLogger {
         : new AbuseAttemptContext(AbuseAttemptType.RESET_REQUEST,
             Optional.of(username), Optional.ofNullable(clientAddress),
             TenantId.DEFAULT, now);
-    if (attempt != null) {
-      AbuseDecision decision = abuseDetection.evaluate(attempt);
-      if (decision instanceof AbuseDecision.Block
-          || decision instanceof AbuseDecision.RequireAdditionalCheck) {
-        return ResetTokenCreationResult.Blocked.INSTANCE;
-      }
+    if (attempt == null) {
+      return issueAdmitted(username, ttl, now);
     }
+    // SB02 (CWE-367, CWE-362): admit decides and counts in one step - the
+    // read-only evaluate let every request of a concurrent burst see the same
+    // count. Every admitted request is reported back exactly once below.
+    AbuseDecision decision = abuseDetection.admit(attempt);
+    if (decision instanceof AbuseDecision.Block) {
+      return ResetTokenCreationResult.Blocked.INSTANCE;
+    }
+    if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
+      // The service cannot run a step-up: refused, and the admission given back.
+      abandonAttempt(attempt);
+      return ResetTokenCreationResult.Blocked.INSTANCE;
+    }
+    // XR09-6 (CWE-755): an exception between admission and outcome counts as a
+    // failure - given back instead, input that makes the issue throw would buy
+    // free requests.
+    AttemptOutcome outcome = AttemptOutcome.FAILURE;
+    try {
+      ResetTokenCreationResult result = issueAdmitted(username, ttl, now);
+      if (result instanceof ResetTokenCreationResult.Created) {
+        outcome = AttemptOutcome.SUCCESS;
+      }
+      return result;
+    } finally {
+      completeAttempt(attempt, outcome);
+    }
+  }
 
+  /**
+   * Issues the token for a request the throttle admitted (or for a service
+   * without a throttle): everything of {@link #issue(String, Duration, String)}
+   * after the admission.
+   */
+  private ResetTokenCreationResult issueAdmitted(String username, Duration ttl, Instant now) {
     Optional<CredentialRecord> credential = credentialStore.findByUsername(username);
     if (credential.isEmpty()) {
-      recordOutcome(attempt, AttemptOutcome.FAILURE);
       return ResetTokenCreationResult.UnknownUser.INSTANCE;
     }
     // JS-SEC-123 (CWE-178): from here on the account is named the way its
@@ -378,7 +416,6 @@ public final class PasswordResetService implements HasLogger {
     // the secret. Only DISABLED stays blocked; re-enabling is an administrative
     // decision, not something a password-reset link may perform.
     if (status == CredentialStatus.DISABLED) {
-      recordOutcome(attempt, AttemptOutcome.FAILURE);
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
 
@@ -412,7 +449,6 @@ public final class PasswordResetService implements HasLogger {
     if (current == CredentialStatus.COMPROMISED) {
       enterResetPending(account);
     }
-    recordOutcome(attempt, AttemptOutcome.SUCCESS);
     return new ResetTokenCreationResult.Created(token);
   }
 
@@ -670,16 +706,27 @@ public final class PasswordResetService implements HasLogger {
     return open;
   }
 
-  private void recordOutcome(AbuseAttemptContext attempt, AttemptOutcome outcome) {
-    if (attempt == null) {
-      return;
-    }
+  /**
+   * Reports the outcome of an admitted request to the throttle (SB02); gives
+   * the admission back with it.
+   */
+  private void completeAttempt(AbuseAttemptContext attempt, AttemptOutcome outcome) {
     try {
-      abuseDetection.recordOutcome(attempt, outcome);
+      abuseDetection.complete(attempt, outcome);
     } catch (RuntimeException failure) {
       // The request itself is decided; a counter that could not be updated
       // must not turn an issued link into an error.
       logger().warn("credential/reset-throttle-record-failed: {}", failure.toString());
+    }
+  }
+
+  /** Gives an admitted request that was refused after all back to the throttle (SB02). */
+  private void abandonAttempt(AbuseAttemptContext attempt) {
+    try {
+      abuseDetection.abandon(attempt);
+    } catch (RuntimeException failure) {
+      // The request is refused either way.
+      logger().warn("credential/reset-throttle-abandon-failed: {}", failure.toString());
     }
   }
 
