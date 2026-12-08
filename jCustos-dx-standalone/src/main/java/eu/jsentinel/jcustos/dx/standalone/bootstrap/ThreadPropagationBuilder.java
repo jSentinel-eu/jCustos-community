@@ -49,6 +49,12 @@ public final class ThreadPropagationBuilder {
    * tasks run with the submitter's subject bound on the worker
    * thread and the binding is cleared on return.
    *
+   * <p>Requires a thread-confined {@code SubjectStore}, such as the
+   * default {@code ThreadLocalSubjectStore}. Do not combine it with a
+   * custom store that all threads share: the bootstrap reports that as
+   * {@code standalone/thread-propagation-with-shared-store} (since
+   * 00.84.30, SB59).
+   *
    * @return this builder
    */
   public ThreadPropagationBuilder inheritOnSubmit() {

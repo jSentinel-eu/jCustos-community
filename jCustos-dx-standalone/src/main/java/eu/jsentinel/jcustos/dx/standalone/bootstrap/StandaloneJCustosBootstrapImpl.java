@@ -19,6 +19,7 @@ import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
 
 import java.util.ArrayList;
@@ -34,6 +35,13 @@ import java.util.function.Consumer;
 final class StandaloneJCustosBootstrapImpl
     extends AbstractJCustosBootstrap<StandaloneJCustosBootstrap>
     implements StandaloneJCustosBootstrap {
+
+  /**
+   * SB59 (00.84.30): {@code inheritOnSubmit()} combined with a store that is not
+   * thread-confined ({@link SubjectStore#threadConfined()}).
+   */
+  static final String THREAD_PROPAGATION_WITH_SHARED_STORE =
+      "standalone/thread-propagation-with-shared-store";
 
   private SubjectStore subjectStore;
   private ThreadPropagationStrategy threadPropagation;
@@ -135,6 +143,7 @@ final class StandaloneJCustosBootstrapImpl
           ThreadPropagationStrategy.class,
           "bootstrap-thread-propagation=" + threadPropagation.mode(),
           false));
+      reportPropagationIntoSharedStore(effectiveSubjectStore, warnings);
     }
     // V00.74 (A2.3): publish interactive-login configuration.
     if (interactiveLogin != null) {
@@ -151,5 +160,32 @@ final class StandaloneJCustosBootstrapImpl
     }
 
     return new JCustosRuntime(services, warnings, mode);
+  }
+
+  /**
+   * SB59 (00.84.30, CWE-362, CWE-613): inheriting the submitter's subject rebinds
+   * and restores the store entry on the worker thread. On a store that all threads
+   * share that entry is the process-wide login state, so the wrapper would undo a
+   * logout or swap in another user's identity. The wrapper now leaves such a store
+   * alone; this finding makes the ineffective configuration visible at boot.
+   */
+  private void reportPropagationIntoSharedStore(
+      SubjectStore effectiveSubjectStore, List<JCustosBootstrapWarning> warnings) {
+    if (threadPropagation.mode() != ThreadPropagationMode.INHERIT_ON_SUBMIT
+        || effectiveSubjectStore.threadConfined()) {
+      return;
+    }
+    Severity severity = switch (state.mode()) {
+      case STRICT, PRODUCTION -> Severity.ERROR;
+      default -> Severity.WARNING;
+    };
+    warnings.add(new JCustosBootstrapWarning(severity, THREAD_PROPAGATION_WITH_SHARED_STORE,
+        "threadPropagation(t -> t.inheritOnSubmit()) is configured, but the subject store "
+            + effectiveSubjectStore.getClass().getName()
+            + " is not thread-confined (SubjectStore#threadConfined() is false). Rebinding "
+            + "the subject on a worker thread would change the login state of every thread, "
+            + "so StandaloneThreadPropagationContext.wrap(...) does not propagate into it.",
+        "Use the default ThreadLocalSubjectStore with inheritOnSubmit(), or drop "
+            + "inheritOnSubmit() when the store is shared by all threads."));
   }
 }

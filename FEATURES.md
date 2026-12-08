@@ -103,7 +103,7 @@ Befunde dieses Releases stehen bei ihrem Baustein):
 | `AccessEvaluator<A>` | core | siehe § Evaluatoren | Annotation-basierte Vaadin-Access-Entscheidung |
 | `AuthorizationEvaluator<A>` | core | siehe § Evaluatoren | Adapter-neutrale Authorization-Entscheidung |
 | `ActionAuthorizationService<U>` | core | `StaticActionAuthorizationService` (seit **V00.84**, JS-SEC-083: optionaler dritter Konstruktorparameter `SubjectIdResolver<U>`; `ActionDenied.subjectId` kommt aus dem expliziten oder registrierten Resolver, nie aus Identity-Hash oder `toString()`) | Methoden-/Action-Level-Berechtigungen |
-| `SubjectStore` | core | siehe § Subject-Stores | Storage für das aktuelle Subject |
+| `SubjectStore` | core | siehe § Subject-Stores | Storage für das aktuelle Subject. Seit **V00.84.30** (SB59) meldet `threadConfined()` (Default `false`), ob jeder Thread einen eigenen, für andere Threads unsichtbaren Eintrag hat; ein eigener threadgebundener Store überschreibt die Methode mit `true` |
 | `LoginListener<U>` | vaadin | — | Vaadin-Login-Lifecycle-Hooks |
 
 ### Audit
@@ -605,7 +605,8 @@ und `LoggingAuditSink` decken alle 31 Varianten ab.
 
 | Klasse | Zweck |
 |---|---|
-| `ThreadLocalSubjectStore` | `SubjectStore`-Default — per-Thread-Bindings, **nicht** inherited |
+| `ThreadLocalSubjectStore` | `SubjectStore`-Default — per-Thread-Bindings, **nicht** inherited; `threadConfined()` liefert `true` |
+| `StandaloneThreadPropagationContext.wrap(executor)` | dx-standalone: übergibt mit `.threadPropagation(t -> t.inheritOnSubmit())` das Subjekt des Einreichers an den Worker-Thread und stellt danach dessen vorherigen Eintrag wieder her. Seit **V00.84.30** (SB59, CWE-362, CWE-613) nur in einen threadgebundenen Store (`SubjectStore#threadConfined()`); einen Store, den alle Threads teilen, lässt der Wrapper unverändert (einmalige Warnung je Prozess) — zuvor hob das Zurückschreiben eine Abmeldung auf und ersetzte die Identität des nächsten Benutzers. Der Bootstrap meldet die Kombination als `standalone/thread-propagation-with-shared-store` (ERROR in STRICT/PRODUCTION, sonst WARNING) |
 | `StandaloneLoginFlow<T, U>` | Login-Treiber: konsultiert `LoginAttemptPolicy` → `AuthenticationService` → bindet Subject → emittiert `LoginSucceeded`; `LoginFailed` publiziert seit **V00.84** die Policy in `recordFailure` (Grund `REASON_NO_SUBJECT` bzw. `REASON_CREDENTIALS_REJECTED`), der Flow selbst nur für einen Login, den die Policy nach der Prüfung verweigert (JS-SEC-123). Eine vom KDF-Limiter abgewiesene Prüfung gibt den Versuch zurück, zählt keinen Fehlschlag und reicht `CredentialVerificationUnavailableException` an den Aufrufer weiter (JS-SEC-126). Seit **V00.84** betritt der Flow nach `beforeAttempt` das `CredentialCheckGate` der Policy; ein zurückgestellter Login wirft `CredentialCheckDeferredException` mit `retryAfter()` (JS-SEC-063) |
 | `SecuredProxy.wrap(Interface, impl)` | JDK Dynamic Proxy — enforce per Methode oder Klasse via `JCustosEnforcer.enforce(method, declaringClass)`; Einschränkungen auf Super-Interfaces werden vererbt, und unter `setDenyByDefault(true)` wird eine Methode ohne Einschränkung abgelehnt, sofern sie oder ihr Interface nicht `@PublicRoute` trägt (seit V00.84, JS-SEC-081); eine geerbte Methode wird seit V00.84 so geprüft, wie sie auf der übergebenen Klasse läuft (`JCustosAnnotationScanner.scan(Method, Class)`, JS-SEC-114) |
 | `SecuredProxy.requireAllowed(Class, methodName)` | Single-shot Enforcement für Lambdas/Callbacks |

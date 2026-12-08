@@ -28,7 +28,13 @@ package eu.jsentinel.jcustos.dx.standalone.bootstrap;
  *       {@code Executor} via
  *       {@code StandaloneThreadPropagationContext.wrap(...)},
  *       submitted tasks run with the submitter's subject bound on
- *       the worker thread and the binding is cleared on return.</li>
+ *       the worker thread and the binding is cleared on return.
+ *       Requires a thread-confined {@code SubjectStore}
+ *       ({@code SubjectStore#threadConfined()}), such as the default
+ *       {@code ThreadLocalSubjectStore}. A store that all threads share
+ *       is left untouched by the wrapper, and the bootstrap reports the
+ *       combination as {@code standalone/thread-propagation-with-shared-store}
+ *       (since 00.84.30, SB59).</li>
  * </ul>
  *
  * @since 00.74.00
@@ -38,6 +44,10 @@ public enum ThreadPropagationMode {
   /** Default — per-thread subject, no inheritance. */
   NONE,
 
-  /** Wrap submitted Runnables to inherit the submitter's subject. */
+  /**
+   * Wrap submitted Runnables to inherit the submitter's subject. Only
+   * effective with a thread-confined {@code SubjectStore}; see the
+   * type documentation.
+   */
   INHERIT_ON_SUBMIT
 }

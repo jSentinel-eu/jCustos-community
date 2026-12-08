@@ -25,6 +25,25 @@ import java.util.function.Consumer;
 public interface StandaloneJCustosBootstrap
     extends CommonJCustosBootstrap<StandaloneJCustosBootstrap> {
 
+  /**
+   * Replaces the default {@code ThreadLocalSubjectStore} with
+   * {@code store} and wires it through {@code SubjectStores}.
+   *
+   * <p>A store that all threads share (one entry per process) suits an
+   * application with exactly one user per process. It must not be
+   * combined with {@code .threadPropagation(t -> t.inheritOnSubmit())}:
+   * since 00.84.30 (SB59) the bootstrap reports that combination as
+   * {@code standalone/thread-propagation-with-shared-store} (ERROR in
+   * {@code STRICT} and {@code PRODUCTION}, WARNING otherwise), and
+   * {@link StandaloneThreadPropagationContext#wrap(java.util.concurrent.Executor)}
+   * does not propagate into such a store. Background workers are served by
+   * the default store together with {@code wrap(...)}. A custom store that
+   * keeps one entry per thread must override
+   * {@link SubjectStore#threadConfined()} to return {@code true}.
+   *
+   * @param store non-null subject store
+   * @return this builder
+   */
   StandaloneJCustosBootstrap subjectStore(SubjectStore store);
 
   /**
@@ -43,6 +62,10 @@ public interface StandaloneJCustosBootstrap
    * {@link StandaloneThreadPropagationContext#wrap(java.util.concurrent.Executor)}
    * so submitted tasks inherit the submitter's subject on the
    * worker thread (when {@code INHERIT_ON_SUBMIT} is selected).
+   *
+   * <p>Inheritance needs a thread-confined {@link SubjectStore}
+   * ({@link SubjectStore#threadConfined()}), such as the default
+   * {@code ThreadLocalSubjectStore}; see {@link #subjectStore(SubjectStore)}.
    *
    * @param consumer non-null consumer that configures the
    *                 {@link ThreadPropagationBuilder}

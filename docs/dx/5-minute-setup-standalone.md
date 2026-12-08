@@ -61,8 +61,32 @@ var runtime = StandaloneSecurity.bootstrap()
 System.out.println(runtime.log());
 ```
 
-The default `SubjectStore` is `ThreadLocalSubjectStore` — set a custom
-one with `.subjectStore(...)` if you have background workers.
+The default `SubjectStore` is `ThreadLocalSubjectStore`: every thread has
+its own entry. Background workers are served by this default store
+together with thread propagation:
+
+```java
+StandaloneSecurity.bootstrap()
+    .threadPropagation(t -> t.inheritOnSubmit())
+    .install();
+
+Executor workers = StandaloneThreadPropagationContext.wrap(executor);
+workers.execute(() -> { /* runs with the submitter's subject bound */ });
+```
+
+A custom store set with `.subjectStore(...)` that all threads share (one
+entry per process) is meant only for applications with exactly one user
+per process, and it must not be combined with `inheritOnSubmit()`.
+Rebinding the subject on a worker would change the login state of every
+thread: a logout made while the task ran would be undone, and a user who
+logged in meanwhile would temporarily carry the earlier user's identity.
+Since 00.84.30 (SB59) the wrapper therefore propagates only into a
+thread-confined store (`SubjectStore#threadConfined()` returns `true`)
+and runs tasks unchanged otherwise. The bootstrap reports the
+combination as `standalone/thread-propagation-with-shared-store`
+(ERROR in `STRICT` and `PRODUCTION`, so `STRICT` refuses to start;
+WARNING otherwise). A custom store that keeps one entry per thread must
+override `threadConfined()` to return `true`.
 
 ## Login outcomes (00.84.00)
 

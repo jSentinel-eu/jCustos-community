@@ -141,10 +141,14 @@ class StandaloneJCustosBootstrapTest {
   @Test
   void threadPropagation_inheritOnSubmit_bindsSubjectOnWorker() throws Exception {
     StandaloneThreadPropagationContext.reset();
+    // SB59: propagation needs a thread-confined store. With the shared
+    // InMemorySubjectStore the worker saw the subject without any
+    // propagation, so the test proved nothing; the ThreadLocalSubjectStore
+    // makes the worker's view depend on the wrapper.
     StandaloneSecurity.bootstrap()
         .authentication(FakeAuthenticationService.forType(String.class))
         .authorization(new FakeAuthorizationService<String>())
-        .subjectStore(new InMemorySubjectStore())
+        .subjectStore(new ThreadLocalSubjectStore())
         .threadPropagation(t -> t.inheritOnSubmit())
         .install();
 

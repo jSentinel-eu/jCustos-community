@@ -64,4 +64,37 @@ public interface SubjectStore {
   default <T> boolean hasSubject(Class<T> subjectType) {
     return currentSubject(subjectType).isPresent();
   }
+
+  /**
+   * Returns whether this store is confined to the calling thread.
+   *
+   * <p>{@code true} means that every thread has its own entry, invisible to
+   * other threads: writing on one thread never changes what another thread
+   * reads. {@code ThreadLocalSubjectStore} is such a store. A store that all
+   * threads share (one entry per process, per session or per instance) must
+   * answer {@code false}.
+   *
+   * <p>Callers that bind a subject on a worker thread for the duration of a
+   * task and restore the previous entry afterwards rely on this answer. On a
+   * shared store such a rebinding would replace the identity seen by every
+   * other thread and could restore a subject that has since logged out
+   * (SB59, CWE-362, CWE-613), so they must leave a shared store untouched.
+   * {@code StandaloneThreadPropagationContext.wrap(...)} propagates only into
+   * a thread-confined store, and the standalone bootstrap reports
+   * {@code inheritOnSubmit()} combined with a shared store as
+   * {@code standalone/thread-propagation-with-shared-store}.
+   *
+   * <p>The default answer is {@code false}, the safe assumption for an
+   * implementation that does not state its scope. A custom store that keeps
+   * one entry per thread must override this method and return {@code true},
+   * otherwise thread propagation is not applied to it.
+   *
+   * @return {@code true} if each thread has its own entry that no other
+   *         thread can see; {@code false} otherwise
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default boolean threadConfined() {
+    return false;
+  }
 }

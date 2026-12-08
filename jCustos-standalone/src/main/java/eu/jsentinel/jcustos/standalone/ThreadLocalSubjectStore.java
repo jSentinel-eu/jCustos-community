@@ -31,7 +31,11 @@ import java.util.Optional;
  * subject (or a {@code Runnable} wrapper that re-binds it) when handing
  * work off to executors, JavaFX {@code Task}s, etc. The store does not
  * inherit across threads — by design, so a fork of a JVM process never
- * silently leaks a security context.
+ * silently leaks a security context. With the dx bootstrap,
+ * {@code .threadPropagation(t -> t.inheritOnSubmit())} together with
+ * {@code StandaloneThreadPropagationContext.wrap(executor)} does this
+ * rebinding for you; it relies on this store being thread-confined
+ * ({@link #threadConfined()}).
  */
 public final class ThreadLocalSubjectStore implements SubjectStore {
 
@@ -59,6 +63,20 @@ public final class ThreadLocalSubjectStore implements SubjectStore {
     if (map.isEmpty()) {
       store.remove();
     }
+  }
+
+  /**
+   * Returns {@code true}: every thread has its own map, invisible to other
+   * threads. This is the precondition for
+   * {@code StandaloneThreadPropagationContext.wrap(...)} to bind the
+   * submitter's subject on a worker thread (SB59).
+   *
+   * @return {@code true}
+   * @since 00.84.30
+   */
+  @Override
+  public boolean threadConfined() {
+    return true;
   }
 
   /**

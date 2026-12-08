@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.dx.standalone.bootstrap;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
@@ -24,6 +25,7 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -38,11 +40,19 @@ import java.util.concurrent.atomic.AtomicReference;
  * is a pass-through (matches the V00.70 default: per-thread,
  * not-inherited).
  *
+ * <p>Propagation requires a thread-confined {@link SubjectStore}
+ * ({@link SubjectStore#threadConfined()}), such as the default
+ * {@code ThreadLocalSubjectStore}. Since 00.84.30 (SB59) the wrapper
+ * leaves a shared store untouched; see {@link #wrap(Executor)}.
+ *
  * @since 00.74.00
  */
 public final class StandaloneThreadPropagationContext {
 
   private static final AtomicReference<ThreadPropagationStrategy> STRATEGY = new AtomicReference<>();
+
+  /** SB59: the shared-store warning is logged once per process (until {@link #reset()}). */
+  private static final AtomicBoolean SHARED_STORE_WARNED = new AtomicBoolean();
 
   private StandaloneThreadPropagationContext() {
     throw new AssertionError("no instances");
@@ -77,9 +87,10 @@ public final class StandaloneThreadPropagationContext {
     return Optional.ofNullable(STRATEGY.get());
   }
 
-  /** Test helper: clears the holder. */
+  /** Test helper: clears the holder (and the once-per-process shared-store warning). */
   public static void reset() {
     STRATEGY.set(null);
+    SHARED_STORE_WARNED.set(false);
   }
 
   /**
@@ -87,6 +98,21 @@ public final class StandaloneThreadPropagationContext {
    * submitter's subject when the configured strategy is
    * {@link ThreadPropagationMode#INHERIT_ON_SUBMIT}; otherwise the
    * wrapper is a pass-through.
+   *
+   * <p><strong>Contract:</strong> propagation needs a thread-confined
+   * {@link SubjectStore} ({@link SubjectStore#threadConfined()} returns
+   * {@code true}), such as the default {@code ThreadLocalSubjectStore}.
+   * Only then is the entry the wrapper binds on the worker thread, and the
+   * one it restores afterwards, the worker's own. On a store that all
+   * threads share, binding the submitter's subject would replace the
+   * identity every other thread sees, and restoring the previous entry
+   * would undo a logout that happened while the task ran (SB59, CWE-362,
+   * CWE-613). Since 00.84.30 the wrapper therefore checks the active store
+   * on the worker thread: if it is not thread-confined, the task runs
+   * unchanged, without writing to the store, and a warning is logged once
+   * per process. A shared store is visible on the worker anyway. The
+   * standalone bootstrap reports the combination as
+   * {@code standalone/thread-propagation-with-shared-store}.
    *
    * @param delegate underlying executor; non-null
    * @return wrapped executor
@@ -126,6 +152,16 @@ public final class StandaloneThreadPropagationContext {
           return;
         }
         SubjectStore store = SubjectStores.subjectStore();
+        // SB59 (V00.84.30): rebinding and restoring is only correct when the entry
+        // belongs to this worker thread. On a shared store, "prior" is the process-wide
+        // login state: restoring it undid a logout made while the task ran, and binding
+        // "captured" replaced the identity of whoever had logged in since. Leave a
+        // shared store alone — it is visible on this thread anyway.
+        if (!store.threadConfined()) {
+          warnSharedStoreOnce(store);
+          command.run();
+          return;
+        }
         Object prior = store.currentSubject(subjectType).orElse(null);
         bind(store, captured, subjectType);
         try {
@@ -138,6 +174,16 @@ public final class StandaloneThreadPropagationContext {
           }
         }
       });
+    }
+
+    private static void warnSharedStoreOnce(SubjectStore store) {
+      if (SHARED_STORE_WARNED.compareAndSet(false, true)) {
+        HasLogger.staticLogger().warn(
+            "Thread propagation (inheritOnSubmit) is configured, but the active SubjectStore {} "
+                + "is not thread-confined; tasks run without rebinding the subject. Use the "
+                + "default ThreadLocalSubjectStore, or drop inheritOnSubmit() for a shared store.",
+            store.getClass().getName());
+      }
     }
 
     /** Bridges the {@code Class<?>} key to the store's {@code <T>} setter. */

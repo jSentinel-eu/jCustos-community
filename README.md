@@ -924,7 +924,15 @@ on the main thread is invisible to a background `Executor`. Propagating
 the subject to worker threads is the application's responsibility:
 capture the user before submitting work, then call
 `SubjectStores.subjectStore().setCurrentSubject(user, User.class)` on
-the worker thread (or use a `Runnable` wrapper that does that).
+the worker thread (or use a `Runnable` wrapper that does that). With
+`jCustos-dx-standalone`, `.threadPropagation(t -> t.inheritOnSubmit())`
+and `StandaloneThreadPropagationContext.wrap(executor)` provide that
+wrapper. It needs a thread-confined store
+(`SubjectStore#threadConfined()`); since 00.84.30 (SB59, CWE-362,
+CWE-613) it leaves a store that all threads share untouched, and the
+bootstrap reports that combination as
+`standalone/thread-propagation-with-shared-store` (ERROR in `STRICT`
+and `PRODUCTION`, WARNING otherwise).
 
 ## Decision Model
 
