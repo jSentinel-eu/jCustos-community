@@ -35,8 +35,12 @@ import java.util.Set;
  * @param deviceAuthorizationEndpoint the device-authorization endpoint, if configured
  * @param redirectUri                the RP redirect URI, for the auth-code flow
  * @param scopes                     the requested scopes
- * @param pkceRequired               whether PKCE is required (default true)
- * @param refreshTokenRotation       whether to rotate refresh tokens (default true)
+ * @param pkceRequired               has no effect - no shipped flow reads it;
+ *                                   {@code HttpAuthorizationCodeFlow} always sends an S256 PKCE
+ *                                   challenge (deprecated for removal since 00.84.30, SB41)
+ * @param refreshTokenRotation       has no effect - no shipped client reads it; rotation with
+ *                                   reuse detection is {@code RefreshTokenRotator}'s job
+ *                                   (deprecated for removal since 00.84.30, SB41)
  * @param stateTtl                   the authorization-state TTL
  * @param expectedIssuer             the issuer identifier of the authorisation server this client
  *                                   talks to (RFC 9207); when present, the authorisation-code flow
@@ -121,6 +125,37 @@ public record OAuth2ClientConfig(
     return new OAuth2ClientConfig(clientAuth, authorizationEndpoint, tokenEndpoint, revocationEndpoint,
         introspectionEndpoint, deviceAuthorizationEndpoint, redirectUri, scopes, pkceRequired,
         refreshTokenRotation, stateTtl, Optional.of(issuer), issuerParameterRequired);
+  }
+
+  /**
+   * Has no effect: no shipped jCustos flow reads this flag. {@code HttpAuthorizationCodeFlow}
+   * sends an S256 PKCE challenge on every authorisation request, whatever the value, so
+   * {@code false} does not switch PKCE off and {@code true} enforces nothing beyond that
+   * (SB41). Until 00.84.30 it was documented as a protection switch.
+   *
+   * @return the recorded value
+   * @deprecated has no effect; PKCE (S256) is always used. Will be removed together with the
+   *     constructor parameter in a later version.
+   */
+  @Deprecated(since = "00.84.30", forRemoval = true)
+  @Override
+  public boolean pkceRequired() {
+    return pkceRequired;
+  }
+
+  /**
+   * Has no effect: no shipped jCustos client reads this flag (SB41). Refresh-token rotation with
+   * reuse detection is done by {@code RefreshTokenRotator} in {@code jCustos-oauth2}, which the
+   * application calls itself.
+   *
+   * @return the recorded value
+   * @deprecated has no effect; use {@code RefreshTokenRotator}. Will be removed together with
+   *     the constructor parameter in a later version.
+   */
+  @Deprecated(since = "00.84.30", forRemoval = true)
+  @Override
+  public boolean refreshTokenRotation() {
+    return refreshTokenRotation;
   }
 
   /** @return the OAuth2 {@code client_id} from {@link #clientAuth()}. */

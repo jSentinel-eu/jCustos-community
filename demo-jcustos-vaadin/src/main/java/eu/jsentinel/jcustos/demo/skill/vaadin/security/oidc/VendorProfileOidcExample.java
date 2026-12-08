@@ -40,6 +40,12 @@ import java.util.function.Consumer;
  * <p>This class is a compile-checked example of the public vendor-profile API — it does
  * not auto-run (a live login needs a real IdP). The demo's default login stays
  * username/password; call {@link #configure} from your own init when you have a provider.
+ *
+ * <p>SB41: {@code .oidc(...)} records and validates this configuration only. No jCustos module
+ * builds discovery, the flow or the ID-token validation from it, and the profile's mappers are
+ * applied only by a callback that takes them from the {@link VendorProfile} itself (see the
+ * {@code jcustos-vaadin-oidc} skill). {@code install()} reports
+ * {@code dx/oidc-recorded-not-wired}, an ERROR in STRICT.
  */
 public final class VendorProfileOidcExample {
 

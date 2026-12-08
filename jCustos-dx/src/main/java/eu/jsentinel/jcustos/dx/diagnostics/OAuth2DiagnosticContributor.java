@@ -8,6 +8,10 @@ package eu.jsentinel.jcustos.dx.diagnostics;
  * and an introspection endpoint with caching switched off (a per-request
  * round-trip = DoS amplification). Registered via {@code META-INF/services}
  * (jCustos-dx carries no AutoService processor).
+ *
+ * <p>SB41: the snapshot holds the recorded values. No shipped jCustos module builds a flow from
+ * {@code .oauth2(...)}, so a report without these findings says nothing about the flow the
+ * application builds itself; the bootstrap reports {@code dx/oauth2-recorded-not-wired}.
  */
 public final class OAuth2DiagnosticContributor implements DiagnosticContributor {
 
@@ -26,7 +30,8 @@ public final class OAuth2DiagnosticContributor implements DiagnosticContributor 
       if (snapshot.publicClient() && !snapshot.pkceRequired()) {
         builder.addWarning(new ServiceWarning(
             "oauth2/pkce-required-but-disabled",
-            "A public OAuth2 client (no client secret) disabled PKCE.",
+            "A public OAuth2 client (no client secret) disabled PKCE (recorded value; applies "
+                + "only to a flow built from this configuration).",
             "Call .oauth2(o -> o.pkceRequired(true)) — public clients must use PKCE (S256)."));
       }
       if (snapshot.introspectionConfigured() && snapshot.introspectionCacheDisabled()) {

@@ -11,7 +11,10 @@ import java.net.URI;
  * Registers the OIDC federated-login configuration into the fluent bootstrap via the
  * {@code contributeOidc} channel. Discovered/runtime clients (discovery, flow,
  * id-token validator, claims mapper) live in {@link OidcClients}; this only records
- * the declarative slots the DX layer validates at install.
+ * the declarative slots the DX layer validates at install. No jCustos module reads them, so
+ * {@code install()} reports {@code dx/oidc-recorded-not-wired}: a WARNING, and an ERROR that
+ * stops the boot in STRICT. In a STRICT application leave this extension unregistered; the
+ * login runs through {@link OidcClients} either way.
  */
 public final class OidcBootstrapExtension implements BootstrapExtension {
 

@@ -10,6 +10,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -131,8 +132,86 @@ class OAuth2BootstrapTest {
             .scope("openid", "profile"))
         .applyOauth2();
     assertFalse(warnings.stream().anyMatch(w -> w.severity() == Severity.ERROR));
-    assertTrue(bootstrap.services.stream().anyMatch(s -> "bootstrap-oauth2".equals(s.source())),
-        "a complete RP config registers a bootstrap-oauth2 marker service");
+    // SB41: no shipped module consumes OAuth2State, so it must not read as a wired service
+    assertTrue(has(warnings, NOT_WIRED, Severity.WARNING), warnings.toString());
+    assertTrue(bootstrap.services.isEmpty(), "OAuth2State must not read as a registered service");
+  }
+
+  private static final String NOT_WIRED = "dx/oauth2-recorded-not-wired";
+
+  @Test
+  @DisplayName("SB41: recorded-not-wired is an ERROR in STRICT and a WARNING in every other mode")
+  void recordedNotWiredSeverityFollowsTheMode() {
+    for (JCustosBootstrapMode mode : JCustosBootstrapMode.values()) {
+      List<JCustosBootstrapWarning> warnings = new TestBootstrap().mode(mode)
+          .oauth2(o -> o.clientId("rp").tokenEndpoint(URI.create("https://idp.example/token")))
+          .applyOauth2();
+      Severity expected = mode == JCustosBootstrapMode.STRICT ? Severity.ERROR : Severity.WARNING;
+      assertTrue(has(warnings, NOT_WIRED, expected), mode + ": " + warnings);
+    }
+  }
+
+  @Test
+  @DisplayName("SB41: a block that only sets a flag or a TTL is validated, not skipped")
+  void flagOnlyBlocksAreValidated() {
+    assertTrue(has(new TestBootstrap().oauth2(o -> o.pkceRequired(false)).applyOauth2(),
+        "oauth2/missing-client-id", Severity.ERROR));
+    assertTrue(has(new TestBootstrap().oauth2(o -> o.refreshTokenRotation(false)).applyOauth2(),
+        "oauth2/missing-client-id", Severity.ERROR));
+    assertTrue(has(new TestBootstrap().oauth2(o -> o.introspectionCacheTtl(Duration.ZERO))
+        .applyOauth2(), "oauth2/missing-client-id", Severity.ERROR));
+    assertTrue(has(new TestBootstrap().oauth2(o -> o.scope("openid")).applyOauth2(),
+        NOT_WIRED, Severity.WARNING));
+  }
+
+  @Test
+  @DisplayName("SB41: every plain-http endpoint is oauth2/endpoint-not-https, in STRICT and in DEVELOPMENT")
+  void plainHttpEndpointsAreErrors() {
+    assertFalse(EndpointSecurity.devModeEnabled(), "the test must run without the dev flag");
+    URI token = URI.create("https://idp.example/token");
+    URI plain = URI.create("http://idp.example/x?client_secret=s3cr3t");
+    List<java.util.function.UnaryOperator<OAuth2Bootstrap>> cases = List.of(
+        o -> o.tokenEndpoint(plain),
+        o -> o.tokenEndpoint(token).authorizationEndpoint(plain),
+        o -> o.tokenEndpoint(token).revocationEndpoint(plain),
+        o -> o.tokenEndpoint(token).introspectionEndpoint(plain),
+        o -> o.tokenEndpoint(token).deviceAuthorizationEndpoint(plain),
+        o -> o.tokenEndpoint(URI.create("http://localhost:8180/token")));
+    for (JCustosBootstrapMode mode : List.of(JCustosBootstrapMode.STRICT,
+        JCustosBootstrapMode.DEVELOPMENT)) {
+      for (int i = 0; i < cases.size(); i++) {
+        var config = cases.get(i);
+        List<JCustosBootstrapWarning> warnings = new TestBootstrap().mode(mode)
+            .oauth2(o -> config.apply(o.clientId("rp"))).applyOauth2();
+        assertTrue(has(warnings, "oauth2/endpoint-not-https", Severity.ERROR),
+            mode + " case " + i + ": " + warnings);
+        assertFalse(warnings.stream().anyMatch(w -> w.message().contains("s3cr3t")),
+            "only scheme and host may be named");
+      }
+    }
+    List<JCustosBootstrapWarning> all = new TestBootstrap()
+        .oauth2(o -> o.clientId("rp").tokenEndpoint(plain).authorizationEndpoint(plain))
+        .applyOauth2();
+    assertTrue(all.stream().filter(w -> w.code().equals("oauth2/endpoint-not-https")).count() == 2,
+        "every refused endpoint is named: " + all);
+  }
+
+  @Test
+  @DisplayName("SB41: a loopback http endpoint with -Djcustos.dev=true is INFO in DEVELOPMENT, ERROR in PRODUCTION")
+  void loopbackEndpointWithDevFlag() {
+    System.setProperty(EndpointSecurity.DEV_MODE_PROPERTY, "true");
+    try {
+      List<JCustosBootstrapWarning> dev = new TestBootstrap().mode(JCustosBootstrapMode.DEVELOPMENT)
+          .oauth2(o -> o.clientId("rp").tokenEndpoint(URI.create("http://127.0.0.1:8180/token")))
+          .applyOauth2();
+      assertTrue(has(dev, "oauth2/endpoint-not-https", Severity.INFO), dev.toString());
+      List<JCustosBootstrapWarning> prod = new TestBootstrap().mode(JCustosBootstrapMode.PRODUCTION)
+          .oauth2(o -> o.clientId("rp").tokenEndpoint(URI.create("http://127.0.0.1:8180/token")))
+          .applyOauth2();
+      assertTrue(has(prod, "oauth2/endpoint-not-https", Severity.ERROR), prod.toString());
+    } finally {
+      System.clearProperty(EndpointSecurity.DEV_MODE_PROPERTY);
+    }
   }
 
   @Test
@@ -148,5 +227,8 @@ class OAuth2BootstrapTest {
         .applyOauth2();
     assertTrue(has(warnings, "oauth2/public-client-without-pkce", Severity.ERROR),
         "STRICT must hard-fail a public client that opted out of PKCE");
+    // SB41: the gate judges the recorded flag only and says so
+    assertTrue(warnings.stream().filter(w -> w.code().equals("oauth2/public-client-without-pkce"))
+        .allMatch(w -> w.message().contains("recorded value")), warnings.toString());
   }
 }

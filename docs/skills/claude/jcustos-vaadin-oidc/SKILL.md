@@ -51,10 +51,16 @@ It is a **layer-4** skill in the same additive family as `-persistence` (layer-2
 
 The framework provides the **primitives**; this skill provides the **orchestration
 code** (the callback route + login route + the small wiring class). The DX
-`.oidc(...)` builder only **records + validates** config (issuer, clientId, scopes
+`.oidc(...)` builder only **records + validates** config (issuer https, clientId, scopes
 must include `openid`, redirect URI https/loopback) — it does **not** create routes or
-run flows. That is by design (library-centric, no bootstrap side effects); the skill
-fills the gap.
+run flows, and no jCustos module reads what it recorded: the nonce flag, `max_age`,
+`acr_values`, the `.vendor(...)` mappers and the post-logout redirect URI take no effect.
+Since 00.84.30 `install()` says so with `dx/oidc-recorded-not-wired` — a WARNING, an
+**ERROR in STRICT, so a STRICT app does not boot** with `.oidc(...)` — and no longer lists
+`bootstrap-oidc` in `JCustosRuntime.services()` (SB41). Everything that takes effect lives in
+the generated `OidcClients` (flow, validator, the vendor profile's mappers) and the callback
+view. For a STRICT app, do not register `OidcBootstrapExtension` (leave
+`wantsOidc()` false); the login works the same without it.
 
 ## Relationship to `jcustos-vaadin` (what changes)
 
@@ -62,7 +68,7 @@ fills the gap.
 |---|---|
 | `MyAuthenticationService` (checks local `UserDirectory`) | not used for login; OIDC is the auth source. Keep it only if you also want local fallback. |
 | `MyLoginView` (username/password form) | replaced by `OidcLoginView` (redirect to IdP) — or keep both and add a "Login with &lt;IdP&gt;" button |
-| roles via `MyAuthorizationService` / local roles | roles come from the IdP claims via the **vendor profile** (`.vendor(...)`); `MyAuthorizationService` can stay as a fallback / for local-only permissions |
+| roles via `MyAuthorizationService` / local roles | roles come from the IdP claims via the **vendor profile**'s mappers, applied in `OidcClients` (`.vendor(...)` on the bootstrap only records it); `MyAuthorizationService` can stay as a fallback / for local-only permissions |
 | `VaadinSessionSubjectStore` | unchanged — the OIDC callback binds into the same store |
 | audit / sessions / `@VisibleFor` / `SecuredUi` views | unchanged |
 
@@ -234,9 +240,10 @@ uses `ClientSecretBasic`. Never ship a secret to a public client.
 ### Vendor claim differences
 Roles live in different claims per IdP (Keycloak `realm_access.roles`, Entra
 `wids`/`roles`/`groups`, Auth0 namespaced, Okta `groups`, Google `hd`/`email_verified`,
-GitHub via UserInfo only). The `.vendor(...)` profile handles this — don't hand-roll a
-mapper unless the user has custom claims, in which case add `.rolesMapper(...)` *after*
-`.vendor(...)` (it wins).
+GitHub via UserInfo only). The vendor profile handles this — `OidcClients` takes its
+mappers (`vp.rolesMapper()`, …) — so don't hand-roll a mapper unless the user has custom
+claims, in which case replace the profile's mapper in `OidcClients`. A `.rolesMapper(...)`
+on the `.oidc(...)` bootstrap is recorded only and changes nothing (SB41).
 
 ### State store is session-scoped
 `VaadinSessionStateStore` is per-Vaadin-session and single-use; a login started in one
@@ -255,8 +262,8 @@ orchestration.
 - **DPoP / mTLS / PAR / JAR / JWE-encrypted ID tokens / back-channel + front-channel
   logout** — the V00.79 deep-hardening surface; a layer-5 `jcustos-vaadin-oidc-hardening`
   skill is the right home.
-- **Runtime multi-IdP switching** — one IdP per build here. For a chooser, register one
-  `.oidc(...)` per IdP and one callback route and redirect URI each, every flow with
+- **Runtime multi-IdP switching** — one IdP per build here. For a chooser, build one
+  `OidcClients` per IdP and one callback route and redirect URI each, every flow with
   `withExpectedIssuer(...)` of its own issuer (a shared redirect URI lets one IdP's response
   be replayed against another — mix-up, RFC 9207).
 - **Refresh-token rotation / silent renew** — the ID token establishes the session;

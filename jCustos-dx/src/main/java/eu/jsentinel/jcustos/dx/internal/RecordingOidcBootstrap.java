@@ -138,6 +138,7 @@ public final class RecordingOidcBootstrap implements OidcBootstrap {
   @Override
   public OidcBootstrap vendor(eu.jsentinel.jcustos.oidc.api.VendorProfile profile) {
     java.util.Objects.requireNonNull(profile, "profile");
+    state.markTouched();
     profile.rolesMapper().ifPresent(state::rolesMapper);
     profile.permissionsMapper().ifPresent(state::permissionsMapper);
     profile.tenantMapper().ifPresent(state::tenantMapper);

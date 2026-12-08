@@ -22,9 +22,10 @@ import eu.jsentinel.jcustos.oidc.api.VendorProfile;
 import java.util.Optional;
 
 /**
- * The Keycloak vendor profile (V00.79): wires the {@link KeycloakRolesMapper} so a
- * consumer can write {@code .oidc(o -> o.vendor(KeycloakProfile.INSTANCE))} and get
- * Keycloak realm + client roles out of the box. Keycloak follows the OIDC spec for
+ * The Keycloak vendor profile (V00.79): supplies the {@link KeycloakRolesMapper}, so the
+ * callback that maps the validated ID token gets Keycloak realm + client roles from
+ * {@code KeycloakProfile.INSTANCE.rolesMapper()}. {@code .oidc(o -> o.vendor(...))} on the
+ * bootstrap only records the profile (SB41). Keycloak follows the OIDC spec for
  * the rest (subject, tenant), so only the roles mapper is overridden.
  *
  * @see <a href="https://www.keycloak.org/docs/latest/server_admin/#_role_scope_mappings">Keycloak roles</a>

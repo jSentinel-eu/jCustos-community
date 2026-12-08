@@ -11,12 +11,17 @@ import java.util.Set;
 
 /**
  * Mutable accumulator for the V00.77 {@code .oauth2(...)} sub-builder. Holds the
- * recorded Relying-Party configuration; consumed + validated by
+ * recorded Relying-Party configuration; validated by
  * {@code AbstractJCustosBootstrap.applyOAuth2Configuration(...)}. PKCE and
  * refresh-rotation default to {@code true} (the secure defaults).
+ *
+ * <p>SB41: no shipped jCustos module reads this state. The bootstrap validates it and reports
+ * {@code dx/oauth2-recorded-not-wired}; it is not listed in {@code JCustosRuntime.services()}.
  */
 public final class OAuth2State {
 
+  /** Set by every setter; see {@link #hasAnySelection()}. */
+  private boolean touched;
   private String clientId;
   private ClientAuthentication clientAuthentication;
   private URI authorizationEndpoint;
@@ -38,6 +43,7 @@ public final class OAuth2State {
   }
 
   public void clientId(String value) {
+    touched = true;
     this.clientId = value;
   }
 
@@ -46,6 +52,7 @@ public final class OAuth2State {
   }
 
   public void clientAuthentication(ClientAuthentication value) {
+    touched = true;
     this.clientAuthentication = value;
   }
 
@@ -54,6 +61,7 @@ public final class OAuth2State {
   }
 
   public void authorizationEndpoint(URI value) {
+    touched = true;
     this.authorizationEndpoint = value;
   }
 
@@ -62,6 +70,7 @@ public final class OAuth2State {
   }
 
   public void tokenEndpoint(URI value) {
+    touched = true;
     this.tokenEndpoint = value;
   }
 
@@ -70,6 +79,7 @@ public final class OAuth2State {
   }
 
   public void revocationEndpoint(URI value) {
+    touched = true;
     this.revocationEndpoint = value;
   }
 
@@ -78,6 +88,7 @@ public final class OAuth2State {
   }
 
   public void introspectionEndpoint(URI value) {
+    touched = true;
     this.introspectionEndpoint = value;
   }
 
@@ -86,6 +97,7 @@ public final class OAuth2State {
   }
 
   public void deviceAuthorizationEndpoint(URI value) {
+    touched = true;
     this.deviceAuthorizationEndpoint = value;
   }
 
@@ -94,6 +106,7 @@ public final class OAuth2State {
   }
 
   public void redirectUri(URI value) {
+    touched = true;
     this.redirectUri = value;
   }
 
@@ -102,6 +115,7 @@ public final class OAuth2State {
   }
 
   public void addScopes(String... values) {
+    touched = true;
     if (values != null) {
       for (String v : values) {
         if (v != null && !v.isBlank()) {
@@ -116,6 +130,7 @@ public final class OAuth2State {
   }
 
   public void pkceRequired(boolean value) {
+    touched = true;
     this.pkceRequired = value;
   }
 
@@ -124,6 +139,7 @@ public final class OAuth2State {
   }
 
   public void refreshTokenRotation(boolean value) {
+    touched = true;
     this.refreshTokenRotation = value;
   }
 
@@ -132,6 +148,7 @@ public final class OAuth2State {
   }
 
   public void stateStore(StateStore value) {
+    touched = true;
     this.stateStore = value;
   }
 
@@ -140,6 +157,7 @@ public final class OAuth2State {
   }
 
   public void stateTtl(Duration value) {
+    touched = true;
     this.stateTtl = value;
   }
 
@@ -148,6 +166,7 @@ public final class OAuth2State {
   }
 
   public void refreshTokenFamilyStore(RefreshTokenFamilyStore value) {
+    touched = true;
     this.refreshTokenFamilyStore = value;
   }
 
@@ -156,13 +175,19 @@ public final class OAuth2State {
   }
 
   public void introspectionCacheTtl(Duration value) {
+    touched = true;
     this.introspectionCacheTtl = value;
   }
 
-  /** @return true once any endpoint / client-id was recorded (an empty {@code .oauth2(o->{})} is silent). */
+  /**
+   * Whether any setter of the sub-builder was called. Until 00.84.30 only a few fields
+   * counted, so a block that set only a flag (for example {@code pkceRequired(false)}) was
+   * skipped without a finding (SB41). An empty
+   * {@code .oauth2(o->{})} stays silent.
+   *
+   * @return {@code true} once any setter was called
+   */
   public boolean hasAnySelection() {
-    return clientId != null || tokenEndpoint != null || authorizationEndpoint != null
-        || deviceAuthorizationEndpoint != null || introspectionEndpoint != null
-        || revocationEndpoint != null || redirectUri != null;
+    return touched;
   }
 }

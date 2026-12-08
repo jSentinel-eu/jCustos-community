@@ -79,12 +79,14 @@ public interface CommonJCustosBootstrap<B extends CommonJCustosBootstrap<B>> {
   B jwt(Consumer<JwtBootstrap> config);
 
   /**
-   * V00.77: declarative OAuth2 Relying-Party sub-builder. Adapter-symmetric —
-   * each adapter installs the recorded RP configuration in its {@code install()}
-   * pass (Vaadin: redirect/callback route; REST: callback handler; Standalone:
-   * device grant). The DX layer only records + STRICT-validates; the HTTP clients
-   * are assembled in the {@code jCustos-oauth2-*} modules, so this facade stays
-   * JOSE-free.
+   * V00.77: declarative OAuth2 Relying-Party sub-builder, inherited by all three facades.
+   * It records and validates only: no adapter installs a route, callback handler or device
+   * grant from it, and no {@code jCustos-oauth2-*} module builds a client or a flow from it.
+   * {@code install()} therefore reports {@code dx/oauth2-recorded-not-wired} - a WARNING, an
+   * ERROR in STRICT, so STRICT refuses to boot - and lists nothing in
+   * {@code JCustosRuntime.services()} (SB41, since 00.84.30; until then the state appeared there
+   * as source {@code bootstrap-oauth2}). Build the flow yourself from {@code OAuth2ClientConfig}
+   * and {@code HttpAuthorizationCodeFlow}, or drop the call. The facade stays JOSE-free.
    *
    * @param config non-null lambda recording into an {@link OAuth2Bootstrap}
    * @return this builder
@@ -94,9 +96,15 @@ public interface CommonJCustosBootstrap<B extends CommonJCustosBootstrap<B>> {
 
   /**
    * V00.78: declarative OIDC Relying-Party sub-builder (identity layer over the
-   * V00.77 OAuth2 flows). Adapter-symmetric. The DX layer only records +
-   * STRICT-validates; the HTTP clients are assembled in the
-   * {@code jCustos-identity-oidc(-*)} modules, so this facade stays JOSE-free.
+   * V00.77 OAuth2 flows), inherited by all three facades. It records and validates only: no
+   * adapter and no {@code jCustos-identity-oidc(-*)} module builds a client or a login flow from
+   * it, so the nonce flag, {@code max_age}, {@code acr_values}, the mappers of
+   * {@code .vendor(...)} and the post-logout redirect URI take no effect. {@code install()}
+   * reports {@code dx/oidc-recorded-not-wired} - a WARNING, an ERROR in STRICT - and lists
+   * nothing in {@code JCustosRuntime.services()} (SB41, since 00.84.30; until then the state
+   * appeared there as source {@code bootstrap-oidc}). Build the callback from
+   * {@code AbstractOAuth2CallbackView}, {@code HttpAuthorizationCodeFlow} and
+   * {@code DefaultIdTokenValidator}, or drop the call. The facade stays JOSE-free.
    *
    * @param config non-null lambda recording into an {@link OidcBootstrap}
    * @return this builder

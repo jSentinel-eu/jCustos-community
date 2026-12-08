@@ -26,10 +26,11 @@ import java.util.Optional;
  * {@code realm_access.roles}, Entra uses {@code wids}/{@code roles}/{@code groups},
  * Auth0 uses a namespaced custom claim. A {@code VendorProfile} packages the
  * matching {@link ClaimsToRolesMapper} / {@link ClaimsToPermissionsMapper} /
- * {@link ClaimsToTenantMapper} / {@link ClaimsToSubjectMapper} so a consumer wires
- * one object — {@code .oidc(o -> o.vendor(KeycloakProfile.INSTANCE))} — instead of
- * each mapper individually. Each override is optional; an empty {@link Optional}
- * means "keep the spec-clean default". The concrete profiles live in the opt-in
+ * {@link ClaimsToTenantMapper} / {@link ClaimsToSubjectMapper} so a consumer takes the
+ * mappers from one object instead of choosing each individually. The callback that turns the
+ * validated ID token into a subject applies them; {@code .oidc(o -> o.vendor(...))} on the
+ * bootstrap only records the profile and applies nothing (SB41). Each override is optional;
+ * an empty {@link Optional} means "keep the spec-clean default". The concrete profiles live in the opt-in
  * {@code jCustos-identity-vendor-*} modules.
  *
  * @since 00.79.00

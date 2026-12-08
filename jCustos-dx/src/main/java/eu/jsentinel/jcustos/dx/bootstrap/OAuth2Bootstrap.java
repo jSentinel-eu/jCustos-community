@@ -10,15 +10,19 @@ import java.time.Duration;
 /**
  * V00.77 declarative OAuth2 Relying-Party sub-builder, exposed via
  * {@code .oauth2(...)} on {@link CommonJCustosBootstrap}; all three adapter
- * facades inherit it (adapter symmetry — Vaadin uses the redirect/callback flow,
- * REST the callback handler, Standalone the device grant). The DX layer only
- * records + validates the configuration (Konzept §11); the actual HTTP clients
- * are assembled in the {@code jCustos-oauth2-*} adapter modules, so this layer
- * stays free of any JOSE / HTTP-client compile dependency.
+ * facades inherit it. The DX layer records and validates the configuration (Konzept §11)
+ * and nothing more: no adapter and no {@code jCustos-oauth2-*} module builds a client, a
+ * callback route or a device grant from it, so none of the values below - PKCE, refresh
+ * rotation, the state store included - reaches a flow. {@code install()} reports
+ * {@code dx/oauth2-recorded-not-wired}, a WARNING and an ERROR in STRICT (SB41, since
+ * 00.84.30). Pass the values to the {@code OAuth2ClientConfig} and the flow you build yourself.
+ * This layer stays free of any JOSE / HTTP-client compile dependency.
  *
  * <p>STRICT mode raises for {@code oauth2/missing-client-id},
- * {@code oauth2/missing-token-endpoint} and {@code oauth2/redirect-uri-not-https};
- * an empty {@link #scope(String...)} is an INFO finding only.
+ * {@code oauth2/missing-token-endpoint}, {@code oauth2/endpoint-not-https} (any of the five
+ * endpoints, since 00.84.30), {@code oauth2/redirect-uri-not-https} and
+ * {@code dx/oauth2-recorded-not-wired}; an empty {@link #scope(String...)} is an INFO finding
+ * only.
  *
  * @since 00.77.00
  */
@@ -51,10 +55,14 @@ public interface OAuth2Bootstrap {
   /** The requested scopes (empty → INFO {@code oauth2/scope-empty}). */
   OAuth2Bootstrap scope(String... scopes);
 
-  /** Whether PKCE is required (default true; S256 only). */
+  /**
+   * Whether PKCE is required (default true). Recorded only: STRICT and PRODUCTION report a
+   * public client with {@code false} as {@code oauth2/public-client-without-pkce}, but no flow
+   * reads the flag (SB41).
+   */
   OAuth2Bootstrap pkceRequired(boolean required);
 
-  /** Whether refresh tokens rotate with reuse-detection (default true). */
+  /** Whether refresh tokens rotate with reuse-detection (default true). Recorded only (SB41). */
   OAuth2Bootstrap refreshTokenRotation(boolean rotate);
 
   /** The state / PKCE-verifier store (adapter default when omitted). */

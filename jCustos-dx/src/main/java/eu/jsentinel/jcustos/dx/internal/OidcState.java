@@ -16,12 +16,19 @@ import java.util.Set;
 
 /**
  * Mutable accumulator for the V00.78 {@code .oidc(...)} sub-builder. Holds the
- * recorded OIDC Relying-Party configuration; consumed + validated by
+ * recorded OIDC Relying-Party configuration; validated by
  * {@code AbstractJCustosBootstrap.applyOidcConfiguration(...)}. {@code nonce} is
  * required by default (the secure default).
+ *
+ * <p>SB41: no shipped jCustos module reads this state - not the nonce flag, {@code max_age},
+ * {@code acr_values}, the mappers of a vendor profile nor the post-logout redirect URI. The
+ * bootstrap validates it and reports {@code dx/oidc-recorded-not-wired}; it is not listed in
+ * {@code JCustosRuntime.services()}.
  */
 public final class OidcState {
 
+  /** Set by every setter; see {@link #hasAnySelection()}. */
+  private boolean touched;
   private String issuer;
   private String clientId;
   private ClientAuthentication clientAuthentication;
@@ -46,6 +53,7 @@ public final class OidcState {
   }
 
   public void issuer(String value) {
+    touched = true;
     this.issuer = value;
   }
 
@@ -54,6 +62,7 @@ public final class OidcState {
   }
 
   public void clientId(String value) {
+    touched = true;
     this.clientId = value;
   }
 
@@ -62,6 +71,7 @@ public final class OidcState {
   }
 
   public void clientAuthentication(ClientAuthentication value) {
+    touched = true;
     this.clientAuthentication = value;
   }
 
@@ -70,6 +80,7 @@ public final class OidcState {
   }
 
   public void redirectUri(URI value) {
+    touched = true;
     this.redirectUri = value;
   }
 
@@ -78,6 +89,7 @@ public final class OidcState {
   }
 
   public void addScopes(String... values) {
+    touched = true;
     if (values != null) {
       for (String v : values) {
         if (v != null && !v.isBlank()) {
@@ -92,6 +104,7 @@ public final class OidcState {
   }
 
   public void requireNonce(boolean value) {
+    touched = true;
     this.requireNonce = value;
   }
 
@@ -100,6 +113,7 @@ public final class OidcState {
   }
 
   public void maxAge(Duration value) {
+    touched = true;
     this.maxAge = value;
   }
 
@@ -108,6 +122,7 @@ public final class OidcState {
   }
 
   public void addAcrValues(String... values) {
+    touched = true;
     if (values != null) {
       for (String v : values) {
         if (v != null && !v.isBlank()) {
@@ -122,6 +137,7 @@ public final class OidcState {
   }
 
   public void userInfoEnabled(boolean value) {
+    touched = true;
     this.userInfoEnabled = value;
   }
 
@@ -130,6 +146,7 @@ public final class OidcState {
   }
 
   public void logoutEnabled(boolean value) {
+    touched = true;
     this.logoutEnabled = value;
   }
 
@@ -138,6 +155,7 @@ public final class OidcState {
   }
 
   public void postLogoutRedirectUri(URI value) {
+    touched = true;
     this.postLogoutRedirectUri = value;
   }
 
@@ -146,6 +164,7 @@ public final class OidcState {
   }
 
   public void claimsMapper(ClaimsToSubjectMapper value) {
+    touched = true;
     this.claimsMapper = value;
   }
 
@@ -154,6 +173,7 @@ public final class OidcState {
   }
 
   public void rolesMapper(ClaimsToRolesMapper value) {
+    touched = true;
     this.rolesMapper = value;
   }
 
@@ -162,6 +182,7 @@ public final class OidcState {
   }
 
   public void permissionsMapper(ClaimsToPermissionsMapper value) {
+    touched = true;
     this.permissionsMapper = value;
   }
 
@@ -170,6 +191,7 @@ public final class OidcState {
   }
 
   public void tenantMapper(ClaimsToTenantMapper value) {
+    touched = true;
     this.tenantMapper = value;
   }
 
@@ -178,6 +200,7 @@ public final class OidcState {
   }
 
   public void discoveryClient(OidcDiscoveryClient value) {
+    touched = true;
     this.discoveryClient = value;
   }
 
@@ -186,6 +209,7 @@ public final class OidcState {
   }
 
   public void idTokenValidator(IdTokenValidator value) {
+    touched = true;
     this.idTokenValidator = value;
   }
 
@@ -194,12 +218,27 @@ public final class OidcState {
   }
 
   public void userInfoClient(UserInfoClient value) {
+    touched = true;
     this.userInfoClient = value;
   }
 
-  /** @return true once any OIDC field was recorded (an empty {@code .oidc(o->{})} is silent). */
+  /**
+   * Records that the builder was used without setting a field, as {@code .vendor(...)} does
+   * for a profile that supplies no mapper (SB41).
+   */
+  public void markTouched() {
+    touched = true;
+  }
+
+  /**
+   * Whether any setter of the sub-builder, or {@code .vendor(...)}, was called. Until 00.84.30
+   * only a few fields counted, so a block that set only a flag (for example
+   * {@code requireNonce(false)}) was skipped without a finding (SB41). An empty
+   * {@code .oidc(o->{})} stays silent.
+   *
+   * @return {@code true} once any setter was called
+   */
   public boolean hasAnySelection() {
-    return issuer != null || clientId != null || redirectUri != null
-        || !scopes.isEmpty() || logoutEnabled || userInfoEnabled;
+    return touched;
   }
 }

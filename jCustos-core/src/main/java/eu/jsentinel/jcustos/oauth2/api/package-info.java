@@ -16,9 +16,10 @@
  */
 /**
  * V00.77 OAuth2 Relying-Party SPI contracts + value types (JOSE- and HTTP-free).
- * The {@code jCustos-oauth2} module provides the JDK-HttpClient implementations;
- * the {@code .oauth2(...)} bootstrap sub-builder produces an
- * {@link eu.jsentinel.jcustos.oauth2.api.OAuth2ClientConfig}.
+ * The {@code jCustos-oauth2} module provides the JDK-HttpClient implementations; the
+ * application builds the {@link eu.jsentinel.jcustos.oauth2.api.OAuth2ClientConfig} for them.
+ * The {@code .oauth2(...)} bootstrap sub-builder records and validates a configuration but
+ * produces no {@code OAuth2ClientConfig} (SB41).
  *
  * @since 00.77.00
  */

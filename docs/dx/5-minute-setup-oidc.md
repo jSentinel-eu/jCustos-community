@@ -8,22 +8,54 @@ no Jakarta Security.
 > REST and standalone adapters follow the same shape via `RestSecurity.bootstrap()`
 > / `StandaloneSecurity.bootstrap()`.
 
-## 1. Minimal OIDC login (≈5 lines)
+## 1. Minimal OIDC login
+
+> **What `.oidc(...)` does today (SB41, 00.84.30).** The `.oidc(...)` and `.oauth2(...)`
+> sub-builders **record and validate** a relying-party configuration, nothing more. No adapter
+> creates a login or callback route from it, and no jCustos module builds a discovery client,
+> a flow or an ID-token validator from it. The nonce flag, `max_age`, `acr_values`, the
+> mappers of `.vendor(...)` and the post-logout redirect URI therefore take no effect.
+> `install()` says so: it reports `dx/oidc-recorded-not-wired` (and
+> `dx/oauth2-recorded-not-wired`) as a WARNING, and as an ERROR in STRICT, so **STRICT refuses
+> to boot** with either sub-builder. Neither appears in `JCustosRuntime.services()` any more
+> (until 00.84.30 they were listed as `bootstrap-oidc` / `bootstrap-oauth2`).
+
+The login itself is application code: a callback view, a login route and a small wiring
+class that builds the flow (see the `jcustos-vaadin-oidc` skill). The building blocks:
+
+| Concern | Type | Module |
+|---|---|---|
+| Discovery | `HttpOidcDiscoveryClient` | `jCustos-identity-oidc` |
+| Authorization code + PKCE (S256, always on) | `HttpAuthorizationCodeFlow` | `jCustos-oauth2` |
+| ID-token validation (signature, `iss`, `aud`, `exp`, `nonce`) | `DefaultIdTokenValidator` | `jCustos-identity-oidc` |
+| Callback, session-id rotation, RFC 9207 `iss` check | `AbstractOAuth2CallbackView` | `jCustos-oauth2-vaadin` |
+| RP-initiated logout | `AbstractOidcLogoutView` | `jCustos-identity-oidc-vaadin` |
+
+Your wiring class generates the nonce and passes it in `StartRequestParams`;
+`HttpAuthorizationCodeFlow` sends a `nonce` only when the caller supplies one, and `acr_values`
+or `max_age` only as additional parameters the caller adds. Bind the ID token to that nonce
+(`IdTokenExpectations`) and check `acr` / `auth_time` in your callback. The audience (`aud`)
+check is set on the validator you build, not by the bootstrap.
+
+You may keep `.oidc(...)` as a validated record of the configuration in DEVELOPMENT or
+PRODUCTION. It checks the following and reports each violation as an ERROR:
 
 ```java
 JCustosRuntime runtime = VaadinSecurity.bootstrap()
     .mode(JCustosBootstrapMode.PRODUCTION)
     .oidc(o -> o
-        .issuer("https://idp.example.com/realms/app")
+        .issuer("https://idp.example.com/realms/app")   // https, else oidc/issuer-not-https
         .clientId("my-rp")
+        .scope("openid", "profile")                       // "openid" is mandatory
         .clientAuthentication(new ClientSecretBasic("my-rp", SecretValue.ofString(secret)))
         .redirectUri(URI.create("https://app.example.com/oauth2/callback")))
     .install();
+// runtime.warnings() contains dx/oidc-recorded-not-wired (WARNING)
 ```
 
-Discovery (`.well-known/openid-configuration`), JWKS rotation, ID-token validation
-(signature, `iss`, `aud`, `exp`, `nonce`, `at_hash`), and the authorization-code +
-PKCE flow are wired for you.
+`.oauth2(...)` checks the client id, the token endpoint, every configured endpoint
+(`oauth2/endpoint-not-https`; plain `http` only to a loopback host with `-Djcustos.dev=true`,
+and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
 
 ### Callback and logout views (00.84.00)
 
@@ -65,14 +97,18 @@ PKCE flow are wired for you.
 ## 2. Vendor profiles (one line per IdP)
 
 A `VendorProfile` bundles the IdP-specific claim mappers (roles, groups, tenant)
-so you don't wire each by hand. Add the vendor module and call `.vendor(...)`:
+so you don't write each by hand. Add the vendor module and hand the profile's mappers to the
+code that turns the validated ID-token claims into a subject:
 
 ```java
-.oidc(o -> o
-    .issuer("https://login.microsoftonline.com/<tenant>/v2.0")
-    .clientId("…")
-    .vendor(EntraProfile.INSTANCE))      // wids/roles/groups → roles, tid → tenant
+VendorProfile entra = EntraProfile.INSTANCE;          // wids/roles/groups → roles, tid → tenant
+ClaimsToRolesMapper roles = entra.rolesMapper().orElseThrow();
+ClaimsToTenantMapper tenant = entra.tenantMapper().orElseThrow();
+Set<RoleName> granted = roles.mapRoles(validatedIdToken, Optional.empty());
 ```
+
+`.oidc(o -> o.vendor(EntraProfile.INSTANCE))` only **records** the profile (SB41): no shipped
+flow applies its mappers, and the bootstrap reports `dx/oidc-recorded-not-wired`.
 
 | IdP | Module | Profile |
 |---|---|---|
@@ -83,8 +119,7 @@ so you don't wire each by hand. Add the vendor module and call `.vendor(...)`:
 | Google | `jCustos-identity-vendor-google` | `GoogleProfile.INSTANCE` |
 | GitHub | `jCustos-identity-vendor-github` | `GitHubProfile.INSTANCE` |
 
-An explicit `.rolesMapper(...)` after `.vendor(...)` still wins. Vendor mappers
-trust **signed** ID-token claims only (never an unverified UserInfo `sub`).
+Vendor mappers trust **signed** ID-token claims only (never an unverified UserInfo `sub`).
 
 ## 3. Hardening (V00.79)
 
@@ -164,4 +199,7 @@ TLS 1.3 throughout. Full matrix: [`fips-profile.md`](../security/credentials/sta
 `JCustosBootstrapMode.STRICT` turns missing critical wiring into a startup
 exception instead of a warning (e.g. `jwt/jwe-without-decryption-key`,
 `oauth2/mtls-keystore-empty`, `oauth2/par-without-endpoint`). Run STRICT in CI to
-catch misconfiguration before production.
+catch misconfiguration before production. A STRICT bootstrap must not call `.oidc(...)` or
+`.oauth2(...)`: both end in `dx/oidc-recorded-not-wired` / `dx/oauth2-recorded-not-wired`
+(SB41), because a STRICT boot must not certify a configuration no flow reads. PRODUCTION
+reports ERROR findings in `JCustosRuntime.warnings()` and the log but does not refuse to boot.

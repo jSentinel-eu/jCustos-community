@@ -499,12 +499,48 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   /**
+   * SB41: code of the finding for a {@code .oauth2(...)} block. No shipped jCustos module reads
+   * the recorded configuration, so it is reported instead of being listed as a service.
+   */
+  static final String OAUTH2_RECORDED_NOT_WIRED = "dx/oauth2-recorded-not-wired";
+
+  /**
+   * SB41: code of the finding for a {@code .oidc(...)} block; see
+   * {@link #OAUTH2_RECORDED_NOT_WIRED}.
+   */
+  static final String OIDC_RECORDED_NOT_WIRED = "dx/oidc-recorded-not-wired";
+
+  /** SB41: code of the finding for an OAuth2 endpoint that is not {@code https}. */
+  static final String OAUTH2_ENDPOINT_NOT_HTTPS = "oauth2/endpoint-not-https";
+
+  /** SB41: code of the finding for an OIDC issuer that is not an {@code https} URL. */
+  static final String OIDC_ISSUER_NOT_HTTPS = "oidc/issuer-not-https";
+
+  /**
+   * SB41: appended to the messages of the gates that judge a recorded flag - the flag reaches no
+   * flow that jCustos builds.
+   */
+  private static final String RECORDED_VALUE_ONLY =
+      " (recorded value; applies only to a flow built from this configuration)";
+
+  /**
    * V00.77 — validate the {@link OAuth2State} recorded by {@code .oauth2(...)}
-   * and emit the Konzept §11.3 codes. The DX layer does not construct the HTTP
-   * clients (that is adapter-side in {@code jCustos-oauth2-*}); it only
-   * enforces that a usable RP configuration was supplied. STRICT raises on
-   * {@code oauth2/missing-client-id}, {@code oauth2/missing-token-endpoint} and
+   * and emit the Konzept §11.3 codes. It records and validates only: no adapter and no
+   * {@code jCustos-oauth2-*} module builds a client or a flow from this state (SB41).
+   *
+   * <p>STRICT raises on {@code oauth2/missing-client-id}, {@code oauth2/missing-token-endpoint},
+   * {@code oauth2/endpoint-not-https} (since 00.84.30: token, authorisation, revocation,
+   * introspection and device-authorisation endpoint, by the rule of
+   * {@link EndpointSecurity#requireHttps(java.net.URI, String)}) and
    * {@code oauth2/redirect-uri-not-https}; an empty scope is INFO only.
+   *
+   * <p>Since 00.84.30 every non-empty block ends in {@code dx/oauth2-recorded-not-wired} - a
+   * WARNING, an ERROR in STRICT - and the state is no longer listed in
+   * {@link JCustosRuntime#services()} as source {@code bootstrap-oauth2} (SB41, the sibling of
+   * JS-SEC-055 for {@code .rateLimit(...)}).
+   *
+   * @param services the running service registry; this pass adds nothing to it since 00.84.30
+   * @param warnings the running warning list to append to
    */
   protected final void applyOAuth2Configuration(
       List<RegisteredJCustosService> services,
@@ -517,7 +553,19 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       // empty .oauth2(o -> {}) — silent on purpose
       return;
     }
+    validateOAuth2(oauth2, warnings);
+    // SB41 (CWE-684): the recorded configuration reaches no flow. Say so - also after a failed
+    // validation - instead of listing OAuth2State as a registered service.
+    warnings.add(new JCustosBootstrapWarning(recordedNotWiredSeverity(), OAUTH2_RECORDED_NOT_WIRED,
+        ".oauth2(...) was recorded and validated but is NOT consumed by any shipped jCustos "
+            + "module — no authorization-code, refresh or device flow, no PKCE or "
+            + "refresh-rotation setting and no state store is wired from it.",
+        "Pass the values to the flow you build yourself (OAuth2ClientConfig, "
+            + "HttpAuthorizationCodeFlow; see the jcustos-vaadin-oidc skill), or drop the "
+            + ".oauth2(...) call."));
+  }
 
+  private void validateOAuth2(OAuth2State oauth2, List<JCustosBootstrapWarning> warnings) {
     if (oauth2.clientId() == null || oauth2.clientId().isBlank()) {
       warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oauth2/missing-client-id",
           ".oauth2(...) was configured without a .clientId(...).",
@@ -528,6 +576,22 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oauth2/missing-token-endpoint",
           ".oauth2(...) has no .tokenEndpoint(...).",
           "Add .tokenEndpoint(URI.create(\"https://idp.example/token\"))."));
+      return;
+    }
+    // SB41: until 00.84.30 only the redirect URI was checked, so a plain-http token endpoint
+    // passed STRICT. Every endpoint is reported, then the first ERROR ends the validation.
+    boolean endpointRefused = false;
+    endpointRefused |= reportEndpointNotHttps(oauth2.tokenEndpoint(),
+        OAUTH2_ENDPOINT_NOT_HTTPS, ".tokenEndpoint", warnings);
+    endpointRefused |= reportEndpointNotHttps(oauth2.authorizationEndpoint(),
+        OAUTH2_ENDPOINT_NOT_HTTPS, ".authorizationEndpoint", warnings);
+    endpointRefused |= reportEndpointNotHttps(oauth2.revocationEndpoint(),
+        OAUTH2_ENDPOINT_NOT_HTTPS, ".revocationEndpoint", warnings);
+    endpointRefused |= reportEndpointNotHttps(oauth2.introspectionEndpoint(),
+        OAUTH2_ENDPOINT_NOT_HTTPS, ".introspectionEndpoint", warnings);
+    endpointRefused |= reportEndpointNotHttps(oauth2.deviceAuthorizationEndpoint(),
+        OAUTH2_ENDPOINT_NOT_HTTPS, ".deviceAuthorizationEndpoint", warnings);
+    if (endpointRefused) {
       return;
     }
     if (oauth2.redirectUri() != null && !isHttpsOrLoopback(oauth2.redirectUri())) {
@@ -542,7 +606,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           "Add .scope(\"openid\", \"profile\") if the IdP expects scopes."));
     }
 
-    // Publish a non-secret snapshot for OAuth2DiagnosticContributor (Konzept §13.3).
+    // Publish a non-secret snapshot for OAuth2DiagnosticContributor (Konzept §13.3). Like the
+    // gate below it judges the recorded values only (SB41).
     boolean publicClient = oauth2.clientAuthentication() == null
         || oauth2.clientAuthentication()
             instanceof eu.jsentinel.jcustos.oauth2.api.ClientAuthentication.NoneAuthentication;
@@ -554,23 +619,79 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             oauth2.introspectionEndpoint() != null, introspectionCacheDisabled));
 
     // JS-SEC-056 (CWE-1188): a public client with PKCE disabled is exposed to authorization-code
-    // interception (RFC 7636). Every other security misconfig in this method is an ERROR that STRICT
-    // turns into a boot failure; PKCE-off was only surfaced via the separately-called
-    // JCustosDiagnostics.inspect(), so STRICT could boot green on a deliberate opt-out of a secure
-    // default. Gate it the same mode-dependent way (ERROR in STRICT/PRODUCTION, INFO in local dev).
+    // interception (RFC 7636). The opt-out is an ERROR in STRICT and PRODUCTION and INFO in local
+    // development; only STRICT refuses to boot on it, PRODUCTION reports it in
+    // JCustosRuntime.warnings() and the log. SB41: the gate judges the recorded flag - no shipped
+    // flow reads it (HttpAuthorizationCodeFlow always sends an S256 challenge).
     if (publicClient && !oauth2.pkceRequired()) {
       Severity sev = switch (state.mode()) {
         case STRICT, PRODUCTION -> Severity.ERROR;
         default -> Severity.INFO;
       };
       warnings.add(new JCustosBootstrapWarning(sev, "oauth2/public-client-without-pkce",
-          "OAuth2 public client (no client authentication) has PKCE disabled.",
+          "OAuth2 public client (no client authentication) has PKCE disabled"
+              + RECORDED_VALUE_ONLY + ".",
           "Enable PKCE with .pkceRequired(true) — a public client without PKCE is exposed to "
               + "authorization-code interception (RFC 7636)."));
     }
+  }
 
-    services.add(new RegisteredJCustosService(
-        OAuth2State.class, OAuth2State.class, "bootstrap-oauth2", false));
+  /**
+   * SB41: the severity of {@code dx/oauth2-recorded-not-wired} and
+   * {@code dx/oidc-recorded-not-wired} - the same rule as JS-SEC-055: ERROR in STRICT, so STRICT
+   * refuses to boot on an inert sub-builder, WARNING otherwise.
+   */
+  private Severity recordedNotWiredSeverity() {
+    return switch (state.mode()) {
+      case STRICT -> Severity.ERROR;
+      default -> Severity.WARNING;
+    };
+  }
+
+  /**
+   * SB41: reports an endpoint of a recorded RP configuration that the jCustos HTTP clients
+   * refuse, or accept only for local development, by the rule of
+   * {@link EndpointSecurity#requireHttps(java.net.URI, String)} - the rule the JWKS URI of
+   * {@code .jwt(...)} follows as well. A refused endpoint is an ERROR in every mode; plain
+   * {@code http} to a loopback host with {@code -Djcustos.dev=true} is an ERROR in STRICT and
+   * PRODUCTION and INFO otherwise. Only scheme and host are named: the path or the query of a
+   * misconfigured URI may carry a credential.
+   *
+   * @param endpoint the endpoint, or {@code null} when it was not configured
+   * @param code     the finding code
+   * @param setter   the builder method that recorded it, for the message
+   * @param warnings the running warning list to append to
+   * @return whether an ERROR was reported
+   */
+  private boolean reportEndpointNotHttps(java.net.URI endpoint, String code, String setter,
+      List<JCustosBootstrapWarning> warnings) {
+    if (endpoint == null) {
+      return false;
+    }
+    String refusal = null;
+    try {
+      EndpointSecurity.requireHttps(endpoint, code);
+    } catch (IllegalArgumentException refused) {
+      refusal = refused.getMessage();
+    }
+    boolean acceptedOnlyForDevelopment =
+        refusal == null && !EndpointSecurity.isHttpsEndpoint(endpoint);
+    if (refusal == null && !acceptedOnlyForDevelopment) {
+      return false;
+    }
+    Severity severity = switch (state.mode()) {
+      case STRICT, PRODUCTION -> Severity.ERROR;
+      default -> acceptedOnlyForDevelopment ? Severity.INFO : Severity.ERROR;
+    };
+    warnings.add(new JCustosBootstrapWarning(severity, code,
+        refusal != null
+            ? setter + "(...) is refused: " + refusal
+            : setter + "(...) is plain http to a loopback host (" + endpoint.getHost()
+                + "), accepted only with -D" + EndpointSecurity.DEV_MODE_PROPERTY + "=true.",
+        "Use an https endpoint. Plain http is accepted only to a loopback host "
+            + "and only with -D" + EndpointSecurity.DEV_MODE_PROPERTY + "=true, never in "
+            + "production."));
+    return severity == Severity.ERROR;
   }
 
   /**
@@ -591,12 +712,23 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
 
   /**
    * V00.78 — validate the {@link OidcState} recorded by {@code .oidc(...)} and emit
-   * the Konzept §11.4 codes. The DX layer does not construct the OIDC clients (that
-   * is adapter-side in {@code jCustos-identity-oidc-*}); it only enforces that a
-   * usable RP configuration was supplied. STRICT raises for {@code oidc/missing-issuer},
-   * {@code oidc/missing-client-id}, {@code oidc/scope-without-openid},
-   * {@code oidc/redirect-uri-not-https} and
+   * the Konzept §11.4 codes. It records and validates only: no adapter and no
+   * {@code jCustos-identity-oidc-*} module builds a client or a flow from this state, so neither
+   * the nonce flag, {@code max_age}, {@code acr_values}, a vendor profile's mappers nor the
+   * post-logout redirect URI take effect (SB41).
+   *
+   * <p>STRICT raises for {@code oidc/missing-issuer}, {@code oidc/missing-client-id},
+   * {@code oidc/issuer-not-https} (since 00.84.30, by the rule of
+   * {@link EndpointSecurity#requireHttps(java.net.URI, String)}),
+   * {@code oidc/scope-without-openid}, {@code oidc/redirect-uri-not-https} and
    * {@code oidc/logout-without-post-logout-redirect-uri}.
+   *
+   * <p>Since 00.84.30 every non-empty block ends in {@code dx/oidc-recorded-not-wired} - a
+   * WARNING, an ERROR in STRICT - and the state is no longer listed in
+   * {@link JCustosRuntime#services()} as source {@code bootstrap-oidc} (SB41).
+   *
+   * @param services the running service registry; this pass adds nothing to it since 00.84.30
+   * @param warnings the running warning list to append to
    */
   protected final void applyOidcConfiguration(
       List<RegisteredJCustosService> services,
@@ -609,7 +741,18 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       // empty .oidc(o -> {}) — silent on purpose
       return;
     }
+    validateOidc(oidc, warnings);
+    // SB41 (CWE-684): see applyOAuth2Configuration.
+    warnings.add(new JCustosBootstrapWarning(recordedNotWiredSeverity(), OIDC_RECORDED_NOT_WIRED,
+        ".oidc(...) was recorded and validated but is NOT consumed by any shipped jCustos "
+            + "module — no login flow, nonce, acr_values/max_age, vendor mapping or logout "
+            + "allow-list is wired.",
+        "Pass the values to the flow you build yourself (AbstractOAuth2CallbackView, "
+            + "HttpAuthorizationCodeFlow, DefaultIdTokenValidator; see the jcustos-vaadin-oidc "
+            + "skill), or drop the .oidc(...) call."));
+  }
 
+  private void validateOidc(OidcState oidc, List<JCustosBootstrapWarning> warnings) {
     if (oidc.issuer() == null || oidc.issuer().isBlank()) {
       warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oidc/missing-issuer",
           ".oidc(...) was configured without an .issuer(...).",
@@ -620,6 +763,20 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oidc/missing-client-id",
           ".oidc(...) has no .clientId(...).",
           "Add .clientId(\"my-app\")."));
+      return;
+    }
+    // SB41: OpenID Connect Discovery 1.0 requires an https issuer; until 00.84.30 a plain-http
+    // issuer passed STRICT.
+    java.net.URI issuer;
+    try {
+      issuer = new java.net.URI(oidc.issuer());
+    } catch (java.net.URISyntaxException invalid) {
+      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, OIDC_ISSUER_NOT_HTTPS,
+          ".issuer(...) is not a valid URI: " + invalid.getReason(),
+          "Use the https issuer URL the provider publishes in its discovery document."));
+      return;
+    }
+    if (reportEndpointNotHttps(issuer, OIDC_ISSUER_NOT_HTTPS, ".issuer", warnings)) {
       return;
     }
     if (!oidc.scopes().contains("openid")) {
@@ -642,28 +799,28 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       return;
     }
 
-    // Publish a non-secret snapshot for OidcDiagnosticContributor.
+    // Publish a non-secret snapshot for OidcDiagnosticContributor. Like the gate below it judges
+    // the recorded values only (SB41).
     eu.jsentinel.jcustos.dx.diagnostics.OidcDiagnosticState.publish(
         new eu.jsentinel.jcustos.dx.diagnostics.OidcDiagnosticState.Snapshot(
             oidc.requireNonce(), oidc.userInfoEnabled(), oidc.logoutEnabled(),
             !oidc.acrValues().isEmpty()));
 
     // JS-SEC-056 (CWE-1188): disabling the OIDC nonce removes the code-flow replay / login-CSRF
-    // defence. Like the PKCE gate above, STRICT/PRODUCTION must hard-fail this deliberate opt-out of
-    // a secure default rather than only surfacing it via JCustosDiagnostics.inspect().
+    // defence. Like the PKCE gate above it is an ERROR in STRICT and PRODUCTION; only STRICT
+    // refuses to boot, PRODUCTION reports it. SB41: the gate judges the recorded flag - no
+    // shipped flow reads it, and HttpAuthorizationCodeFlow sends a nonce only when the caller
+    // passes one.
     if (!oidc.requireNonce()) {
       Severity sev = switch (state.mode()) {
         case STRICT, PRODUCTION -> Severity.ERROR;
         default -> Severity.INFO;
       };
       warnings.add(new JCustosBootstrapWarning(sev, "oidc/nonce-disabled",
-          "OIDC nonce is disabled (.requireNonce(false)).",
+          "OIDC nonce is disabled (.requireNonce(false))" + RECORDED_VALUE_ONLY + ".",
           "Keep the nonce enabled — it binds the id_token to this login and defends the code flow "
               + "against id_token replay / login-CSRF."));
     }
-
-    services.add(new RegisteredJCustosService(
-        OidcState.class, OidcState.class, "bootstrap-oidc", false));
   }
 
   /** Registration source of a service the bootstrap found through {@code META-INF/services}. */
