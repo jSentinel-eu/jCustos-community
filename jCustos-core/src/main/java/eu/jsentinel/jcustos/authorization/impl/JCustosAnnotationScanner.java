@@ -27,6 +27,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -60,6 +62,22 @@ import java.util.concurrent.ConcurrentHashMap;
  * (since 00.84.00). An element may carry one restriction only, however it is
  * written; a second one raises {@link IllegalStateException}.
  * <p>
+ * <strong>Several supertypes (SB12, CWE-863).</strong> A class or interface without a
+ * restriction of its own considers its superclass and every interface it names directly,
+ * each resolved by the same rules. A restriction written on the type itself still wins
+ * and ends the search (the most derived restriction wins). Of the inherited ones, a
+ * restriction declared on a supertype of another candidate's declaring type is
+ * overridden by that candidate and drops out; the same interface reached along several
+ * paths counts once. If the restrictions that remain are not all equal
+ * ({@link Annotation#equals}), the type is ambiguous and the scan raises
+ * {@link IllegalStateException}, naming the restrictions and the types that declare them.
+ * Until 00.84.30 the superclass, then the interfaces in declaration order were walked and
+ * the first restriction found won, so {@code interface DocumentService extends
+ * DocumentReader, DocumentAdmin} took {@code @RequiresRole("USER")} from
+ * {@code DocumentReader} for every method, including {@code DocumentAdmin#purge}, and
+ * reordering the {@code extends} list changed the authorisation. A type that inherits
+ * two different restrictions has to declare its own.
+ * <p>
  * <strong>Methods (JS-SEC-070, JS-SEC-114).</strong> The restriction of a method is
  * looked up in this order, and the first hit wins:
  * <ol>
@@ -69,7 +87,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>the restriction of the class the method is invoked on, as
  *       {@link #scan(Class)} resolves it;</li>
  *   <li>the restriction written on a declaration the method overrides or
- *       implements, in a superclass or an interface, the nearest one first.</li>
+ *       implements, in a superclass or an interface, the nearest one first.
+ *       Declarations on sibling branches - the superclass and an interface, or two
+ *       interfaces - that carry different restrictions are ambiguous and raise
+ *       {@link IllegalStateException} (SB12).</li>
  * </ol>
  * "The class the method is invoked on" is the declaring class for
  * {@link #scan(Method)}. That is wrong for a method a handler class merely
@@ -239,18 +260,13 @@ public final class JCustosAnnotationScanner {
   }
 
   private Optional<AnnotationAccessEvaluatorPair<Annotation>> doScan(AnnotatedElement element) {
+    if (element instanceof Class<?> clazz) {
+      return classRestriction(clazz, new HashMap<>()).map(Inherited::pair);
+    }
     Optional<AnnotationAccessEvaluatorPair<Annotation>> declared = scanDeclared(element);
     if (declared.isPresent()) {
       return declared;
     }
-    // JS-SEC-040 (CWE-863): a routed subclass of a security-annotated superclass must inherit
-    // the restriction (most-derived wins) — otherwise the subclass scans as unprotected and,
-    // under allow-by-omission, falls through to unguarded dispatch. `@Inherited` (added to the
-    // shipped restriction annotations) already surfaces via getAnnotations() above, but it does
-    // NOT cover consumer-defined restriction annotations; walking the superclass chain here
-    // generalizes inheritance to any @JCustosAnnotation-meta-annotated annotation. Methods do
-    // not inherit annotations, so only Class elements are walked up the superclass chain.
-    //
     // JS-SEC-070 (CWE-862): a method without a restriction of its own takes the restriction
     // declared on (or inherited by) its class. The REST filter, the start-up discovery check and
     // the OpenAPI metadata all treat a class-level restriction as applying to every method, so
@@ -260,26 +276,107 @@ public final class JCustosAnnotationScanner {
     if (element instanceof Method method) {
       return afterOwnRestriction(method, method.getDeclaringClass());
     }
-    if (element instanceof Class<?> clazz) {
-      Class<?> superClass = clazz.getSuperclass();
-      if (superClass != null && superClass != Object.class) {
-        Optional<AnnotationAccessEvaluatorPair<Annotation>> inherited = doScan(superClass);
-        if (inherited.isPresent()) {
-          return inherited;
-        }
-      }
+    return Optional.empty();
+  }
+
+  /**
+   * The restriction of {@code clazz} together with the type that declares it: its own, or
+   * the one it inherits unambiguously from its supertypes.
+   *
+   * @param memo results of this walk per type; a type reached along several paths of a
+   *             diamond is resolved once
+   */
+  private Optional<Inherited> classRestriction(Class<?> clazz, Map<Class<?>, Optional<Inherited>> memo) {
+    Optional<Inherited> known = memo.get(clazz);
+    if (known != null) {
+      return known;
+    }
+    Optional<Inherited> result;
+    Optional<AnnotationAccessEvaluatorPair<Annotation>> declared = scanDeclared(clazz);
+    if (declared.isPresent()) {
+      result = Optional.of(new Inherited(declared.get(), clazz));
+    } else {
+      // JS-SEC-040 (CWE-863): a routed subclass of a security-annotated superclass must inherit
+      // the restriction (most-derived wins) — otherwise the subclass scans as unprotected and,
+      // under allow-by-omission, falls through to unguarded dispatch. `@Inherited` (added to the
+      // shipped restriction annotations) does NOT cover consumer-defined restriction
+      // annotations, and scanDeclared() reads declared annotations only; walking the supertypes
+      // here generalises inheritance to any @JCustosAnnotation-meta-annotated annotation.
+      //
       // JS-SEC-081 (CWE-862): SecuredProxy guards interface types, and a sub-interface that
       // redeclares or adds methods used to shed the restriction declared on its super-interface
-      // (the superclass of an interface is null, so the walk above never saw it). Interfaces are
-      // walked after the superclass chain, in declaration order; the first restriction wins.
+      // (the superclass of an interface is null, so a superclass walk never saw it).
+      //
+      // SB12 (CWE-863): every direct supertype is consulted, not the first one that answers.
+      // The superclass and the interfaces in declaration order used to be walked and the first
+      // restriction found won, so a weaker restriction of one supertype silently replaced a
+      // stronger one of another, and reordering an `extends` list changed the authorisation.
+      List<Inherited> candidates = new ArrayList<>();
+      Class<?> superClass = clazz.getSuperclass();
+      if (superClass != null && superClass != Object.class) {
+        classRestriction(superClass, memo).ifPresent(candidates::add);
+      }
       for (Class<?> implemented : clazz.getInterfaces()) {
-        Optional<AnnotationAccessEvaluatorPair<Annotation>> fromInterface = doScan(implemented);
-        if (fromInterface.isPresent()) {
-          return fromInterface;
+        classRestriction(implemented, memo).ifPresent(candidates::add);
+      }
+      result = unambiguous(candidates, clazz.getName(),
+          "Annotate " + clazz.getSimpleName() + " itself.");
+    }
+    memo.put(clazz, result);
+    return result;
+  }
+
+  /**
+   * SB12 (CWE-863): the one restriction the candidates of several supertypes agree on.
+   * <p>
+   * A candidate declared on a supertype of another candidate's declaring type is overridden
+   * by that candidate - the more derived declaration wins, as along a single chain - and
+   * drops out; a declaring type reached along several paths counts once. The remaining
+   * candidates must carry equal restrictions ({@link Annotation#equals} compares the type
+   * and every attribute value); otherwise nothing tells which one the author meant, and
+   * the only safe answer is to refuse.
+   *
+   * @param candidates the restrictions found on the sibling branches, in walk order
+   * @param target     what is being scanned, for the message
+   * @param remedy     what the author has to do, for the message
+   * @return the agreed restriction, or empty when there is no candidate
+   * @throws IllegalStateException if two remaining candidates differ
+   */
+  private static Optional<Inherited> unambiguous(List<Inherited> candidates, String target,
+      String remedy) {
+    List<Inherited> remaining = new ArrayList<>();
+    for (Inherited candidate : candidates) {
+      boolean overridden = false;
+      for (Inherited other : candidates) {
+        if (other.origin() != candidate.origin()
+            && candidate.origin().isAssignableFrom(other.origin())) {
+          overridden = true;
+          break;
         }
       }
+      if (!overridden && remaining.stream().noneMatch(seen -> seen.origin() == candidate.origin())) {
+        remaining.add(candidate);
+      }
     }
-    return Optional.empty();
+    if (remaining.isEmpty()) {
+      return Optional.empty();
+    }
+    Inherited first = remaining.getFirst();
+    for (Inherited other : remaining) {
+      if (!other.pair().annotation().equals(first.pair().annotation())) {
+        StringJoiner sources = new StringJoiner(" and ");
+        for (Inherited each : remaining) {
+          sources.add(each.pair().annotation() + " from " + each.origin().getName());
+        }
+        throw new IllegalStateException("Ambiguous inherited restriction on " + target + ": "
+            + sources + ". " + remedy);
+      }
+    }
+    return Optional.of(first);
+  }
+
+  /** A restriction and the type whose own declaration carries it (SB12). */
+  private record Inherited(AnnotationAccessEvaluatorPair<Annotation> pair, Class<?> origin) {
   }
 
   /** {@link #scan(Method, Class)} for a method that is already the one that runs. */
@@ -320,9 +417,13 @@ public final class JCustosAnnotationScanner {
    * Looks for a restriction on the declarations {@code method} overrides or implements
    * when it runs on {@code handlerClass}. The walk starts at {@code handlerClass}, not at
    * the class that declares the method: a method inherited from a base class may implement
-   * an interface only the handler class names. The order is the one {@link #doScan} uses
-   * for classes - the type itself, the superclass chain, then the interfaces - and the
-   * first declaration that carries a restriction wins.
+   * an interface only the handler class names. A declaration that carries a restriction
+   * ends the walk along its branch, so the nearest declaration wins over the ones it
+   * overrides (decision SA14 is unaffected). The branches of one type - its superclass and
+   * the interfaces it names - are all followed, and their results must agree as
+   * {@link #unambiguous} demands (SB12): two interfaces that declare {@code purge()} with
+   * {@code @RequiresRole("USER")} and {@code @RequiresRole("ADMIN")} used to yield whichever
+   * came first in the {@code implements} list.
    */
   private Optional<AnnotationAccessEvaluatorPair<Annotation>> scanOverridden(
       Method method, Class<?> handlerClass) {
@@ -332,10 +433,11 @@ public final class JCustosAnnotationScanner {
     List<Class<?>[]> signatures = new ArrayList<>();
     signatures.add(method.getParameterTypes());
     addBridgeSignatures(method.getDeclaringClass(), method.getName(), signatures);
-    return scanOverriddenIn(handlerClass, method.getName(), signatures, new HashSet<>());
+    return scanOverriddenIn(handlerClass, method.getName(), signatures, new HashSet<>())
+        .map(Inherited::pair);
   }
 
-  private Optional<AnnotationAccessEvaluatorPair<Annotation>> scanOverriddenIn(
+  private Optional<Inherited> scanOverriddenIn(
       Class<?> type, String name, List<Class<?>[]> signatures, Set<Class<?>> visited) {
     if (type == null || type == Object.class || !visited.add(type)) {
       return Optional.empty();
@@ -348,7 +450,7 @@ public final class JCustosAnnotationScanner {
       }
       Optional<AnnotationAccessEvaluatorPair<Annotation>> restriction = scanDeclared(declared);
       if (restriction.isPresent()) {
-        return restriction;
+        return Optional.of(new Inherited(restriction.get(), type));
       }
       declaresIt = true;
     }
@@ -357,19 +459,15 @@ public final class JCustosAnnotationScanner {
       known = new ArrayList<>(signatures);
       addBridgeSignatures(type, name, known);
     }
-    Optional<AnnotationAccessEvaluatorPair<Annotation>> fromSuperclass =
-        scanOverriddenIn(type.getSuperclass(), name, known, visited);
-    if (fromSuperclass.isPresent()) {
-      return fromSuperclass;
-    }
+    // SB12 (CWE-863): every branch of this type is followed; the first one that answered
+    // used to win, whatever the other branches declared.
+    List<Inherited> candidates = new ArrayList<>();
+    scanOverriddenIn(type.getSuperclass(), name, known, visited).ifPresent(candidates::add);
     for (Class<?> implemented : type.getInterfaces()) {
-      Optional<AnnotationAccessEvaluatorPair<Annotation>> fromInterface =
-          scanOverriddenIn(implemented, name, known, visited);
-      if (fromInterface.isPresent()) {
-        return fromInterface;
-      }
+      scanOverriddenIn(implemented, name, known, visited).ifPresent(candidates::add);
     }
-    return Optional.empty();
+    return unambiguous(candidates, type.getName() + "#" + name,
+        "Annotate the method that runs, or the class it runs on, itself.");
   }
 
   /**
@@ -431,9 +529,10 @@ public final class JCustosAnnotationScanner {
 
   private Optional<AnnotationAccessEvaluatorPair<Annotation>> scanDeclared(AnnotatedElement element) {
     // Only the element's OWN restriction annotations — getDeclaredAnnotations() excludes
-    // @Inherited annotations surfaced from a superclass, so the explicit superclass walk in
-    // doScan() stays the single, authoritative inheritance mechanism (most-derived wins) and a
-    // subclass that overrides its base's restriction is never counted as "more than one".
+    // @Inherited annotations surfaced from a superclass, so the explicit supertype walk in
+    // classRestriction() stays the single, authoritative inheritance mechanism (most-derived
+    // wins) and a subclass that overrides its base's restriction is never counted as "more
+    // than one".
     List<Annotation> list = new ArrayList<>();
     for (Annotation declared : element.getDeclaredAnnotations()) {
       if (isRestriction(declared)) {

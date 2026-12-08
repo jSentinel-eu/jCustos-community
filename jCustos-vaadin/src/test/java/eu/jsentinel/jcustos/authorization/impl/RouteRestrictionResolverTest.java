@@ -153,7 +153,46 @@ class RouteRestrictionResolverTest {
         "a route class is open as soon as one of its paths is");
   }
 
+  @Test
+  @DisplayName("SB12: a view inheriting USER from its base view and ADMIN from an interface fails instead of opening for USER")
+  void ambiguousInheritedRestriction_fails() {
+    IllegalStateException failure = assertThrows(IllegalStateException.class,
+        () -> resolver.resolve(AdminPanel.class, List.of()));
+    assertTrue(failure.getMessage().contains(BaseView.class.getName()), failure.getMessage());
+    assertTrue(failure.getMessage().contains(AdminArea.class.getName()), failure.getMessage());
+    assertThrows(IllegalStateException.class,
+        () -> resolver.isOpenByOmission(AdminPanel.class, List.of()),
+        "deny-by-default must not classify the view as open or as protected by USER");
+  }
+
+  @Test
+  @DisplayName("SB12: a view that declares its own restriction over the conflicting supertypes resolves to it")
+  void ownRestrictionOverConflictingSupertypes() {
+    List<Restriction> restrictions = resolver.resolve(AnnotatedAdminPanel.class, List.of());
+
+    assertEquals(1, restrictions.size());
+    assertSame(AnnotatedAdminPanel.class, restrictions.get(0).source());
+    assertEquals("ADMIN", ((RequiresRole) restrictions.get(0).annotation()).value()[0]);
+  }
+
   // ── Fixtures ───────────────────────────────────────────────────
+
+  @Tag("div")
+  @RequiresRole("USER")
+  static class BaseView extends Component {
+  }
+
+  @RequiresRole("ADMIN")
+  interface AdminArea {
+  }
+
+  /** SB12: USER from the superclass, ADMIN from the interface; the superclass used to win. */
+  static class AdminPanel extends BaseView implements AdminArea {
+  }
+
+  @RequiresRole("ADMIN")
+  static class AnnotatedAdminPanel extends BaseView implements AdminArea {
+  }
 
   @Tag("div")
   static class PlainView extends Component {

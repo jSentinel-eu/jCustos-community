@@ -969,6 +969,28 @@ annotation is used (one level deep, in every adapter and in the
 the restrictions of every router layout in a route's chain;
 `@PublicRoute` on a view does not lift the restriction of its layout.
 
+A type without a restriction of its own inherits the restriction of its
+superclass and of the interfaces it implements or extends. Since 00.84.30
+(SB12) the scanner consults every direct supertype rather than the first
+one that answers: if they contribute different restrictions, the scan
+fails with an `IllegalStateException` naming both sources, and the request,
+navigation or proxy call is refused instead of running under the weaker
+rule. Equal restrictions, the same interface reached along several paths,
+and a supertype restriction that a more derived supertype overrides are no
+conflict. The same applies to a method that overrides declarations with
+different restrictions in sibling supertypes. The remedy is to annotate the
+type (or the method) itself:
+
+```java
+@RequiresRole("USER")  interface DocumentReader { void read(); }
+@RequiresRole("ADMIN") interface DocumentAdmin  { void purge(); }
+
+interface DocumentService extends DocumentReader, DocumentAdmin {}   // ambiguous: fails
+
+@RequiresRole("ADMIN")
+interface AdminDocumentService extends DocumentReader, DocumentAdmin {} // explicit: ADMIN
+```
+
 ## Method Security — runtime vs. compile-time
 
 For non-navigation enforcement (CLI services, REST handlers, plain-Java

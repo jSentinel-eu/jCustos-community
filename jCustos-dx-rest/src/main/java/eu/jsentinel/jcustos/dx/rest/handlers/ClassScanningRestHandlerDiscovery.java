@@ -2,6 +2,7 @@ package eu.jsentinel.jcustos.dx.rest.handlers;
 
 import static java.util.Objects.requireNonNull;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 
@@ -50,7 +51,7 @@ import java.util.stream.Stream;
  *
  * @since 00.82.00
  */
-public final class ClassScanningRestHandlerDiscovery implements RestHandlerDiscovery {
+public final class ClassScanningRestHandlerDiscovery implements RestHandlerDiscovery, HasLogger {
 
   private final List<Class<?>> handlerClasses;
 
@@ -90,13 +91,17 @@ public final class ClassScanningRestHandlerDiscovery implements RestHandlerDisco
     return !handlerClasses.isEmpty();
   }
 
-  private static boolean isOpenByOmission(Method method, Class<?> handlerClass) {
+  private boolean isOpenByOmission(Method method, Class<?> handlerClass) {
     try {
       return RestAuthorizationFilter.isOpenByOmission(method, handlerClass);
-    } catch (RuntimeException tooManyAnnotations) {
-      // More than one security annotation is a configuration error the scanner
-      // reports elsewhere. Counting it as protected keeps this check from
-      // claiming the handler is unguarded, which it demonstrably is not.
+    } catch (RuntimeException misconfigured) {
+      // More than one security annotation, or different restrictions inherited from
+      // several supertypes (SB12), is a configuration error: the filter refuses every
+      // request to the handler with the same exception, so it is not unguarded. Counting
+      // it as protected keeps this check from claiming otherwise; the warning makes the
+      // error visible at start-up rather than at the first request.
+      logger().warn("REST handler {}#{} cannot be classified and will fail every request: {}",
+          handlerClass.getName(), method.getName(), misconfigured.getMessage());
       return false;
     }
   }

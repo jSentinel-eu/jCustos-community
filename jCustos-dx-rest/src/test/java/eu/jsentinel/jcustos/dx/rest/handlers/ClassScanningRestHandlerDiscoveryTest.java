@@ -117,6 +117,14 @@ class ClassScanningRestHandlerDiscoveryTest {
     assertFalse(reportedAtStartUp.isEmpty(), "the fixtures contain unprotected handlers");
   }
 
+  @Test
+  @DisplayName("SB12: a handler class with different inherited restrictions is not reported as unprotected and does not abort the discovery")
+  void ambiguousInheritedRestriction_isNotReportedAsUnprotected() {
+    assertEquals(List.of(PlainHandlers.class.getName() + "#deleteAll"),
+        unprotected(AmbiguousHandlers.class, PlainHandlers.class),
+        "the ambiguous handler fails every request; the other handlers are still checked");
+  }
+
   /** Sends an anonymous request through the real filter and reads the reason of the refusal. */
   private static boolean deniedByDefault(Method method, Class<?> handlerClass) {
     RecordingAuditSink audit = new RecordingAuditSink();
@@ -196,6 +204,27 @@ class ClassScanningRestHandlerDiscoveryTest {
   public static final class OpenedOps extends BaseOps {
     @Override
     @PublicRoute
+    public void purge(RestRequest request, RestResponse response) {
+    }
+  }
+
+  @RequiresRole("USER")
+  public interface ReaderApi {
+    void read(RestRequest request, RestResponse response);
+  }
+
+  @RequiresRole("ADMIN")
+  public interface AdminApi {
+    void purge(RestRequest request, RestResponse response);
+  }
+
+  /** SB12: USER from one interface, ADMIN from the other. */
+  public static final class AmbiguousHandlers implements ReaderApi, AdminApi {
+    @Override
+    public void read(RestRequest request, RestResponse response) {
+    }
+
+    @Override
     public void purge(RestRequest request, RestResponse response) {
     }
   }

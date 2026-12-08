@@ -353,6 +353,25 @@ class SecuredTest {
     assertEquals("plain", secured.unannotated(), "allow-by-omission keeps the previous behaviour");
   }
 
+  // ── SB12: restrictions inherited from several super-interfaces ─
+
+  @Test
+  @DisplayName("SB12: a USER calling purge() through an interface that inherits USER and ADMIN never reaches the delegate")
+  void ambiguousInheritedRestriction_neverReachesTheDelegate() {
+    bindSubject("alice", Set.of(new RoleName("USER")), Set.of());
+    CountingDocuments delegate = new CountingDocuments();
+    DocumentService secured = SecuredProxy.wrap(DocumentService.class, delegate);
+
+    for (boolean denyByDefault : new boolean[]{false, true}) {
+      JCustosServiceResolver.setDenyByDefault(denyByDefault);
+      IllegalStateException failure = assertThrows(IllegalStateException.class, secured::purge);
+      assertTrue(failure.getMessage().contains(DocumentReader.class.getName()), failure.getMessage());
+      assertTrue(failure.getMessage().contains(DocumentAdmin.class.getName()), failure.getMessage());
+      assertThrows(IllegalStateException.class, secured::read);
+    }
+    assertEquals(0, delegate.calls.get(), "the delegate must never run");
+  }
+
   // ── Helpers ────────────────────────────────────────────────────
 
   private static void bindSubject(String id, Set<RoleName> roles, Set<PermissionName> perms) {
@@ -362,6 +381,28 @@ class SecuredTest {
   }
 
   // ── Fixtures ──────────────────────────────────────────────────
+
+  @RequiresRole("USER")
+  public interface DocumentReader {
+    void read();
+  }
+
+  @RequiresRole("ADMIN")
+  public interface DocumentAdmin {
+    void purge();
+  }
+
+  /** SB12: inherits USER and ADMIN; the first one used to win for every method. */
+  public interface DocumentService extends DocumentReader, DocumentAdmin {
+  }
+
+  public static class CountingDocuments implements DocumentService {
+    final AtomicInteger calls = new AtomicInteger();
+
+    @Override public void read() { calls.incrementAndGet(); }
+
+    @Override public void purge() { calls.incrementAndGet(); }
+  }
 
   public interface Service {
     @RequiresPermission("test:list")

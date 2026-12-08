@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.starter.routes;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.impl.RouteRestrictionResolver;
 import eu.jsentinel.jcustos.authorization.impl.RouteRestrictionResolver.Restriction;
 import eu.jsentinel.jcustos.dx.vaadin.routes.SecureRouteDiscovery;
@@ -52,7 +53,7 @@ import java.util.stream.Stream;
  *
  * @since 00.73.00
  */
-public final class VaadinRouterSecureRouteDiscovery implements SecureRouteDiscovery {
+public final class VaadinRouterSecureRouteDiscovery implements SecureRouteDiscovery, HasLogger {
 
   private final RouteRestrictionResolver resolver = new RouteRestrictionResolver();
 
@@ -203,6 +204,11 @@ public final class VaadinRouterSecureRouteDiscovery implements SecureRouteDiscov
       }
       return false;
     } catch (RuntimeException multipleAnnotations) {
+      // SB12: also a route that inherits different restrictions from several supertypes.
+      // Every navigation to it fails with the same exception, so it is not open; the
+      // warning makes the configuration error visible at start-up.
+      logger().warn("Route {} cannot be classified and will fail every navigation: {}",
+          target.getName(), multipleAnnotations.getMessage());
       return false;
     }
   }
