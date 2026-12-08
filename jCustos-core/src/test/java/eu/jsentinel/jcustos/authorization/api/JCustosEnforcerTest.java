@@ -491,6 +491,37 @@ class JCustosEnforcerTest {
     assertThrows(AccessDeniedException.class, () -> JCustosEnforcer.enforce(m, UnannotatedOverride.class));
   }
 
+  // ── SB15: a generic contract implemented by a method inherited from a base class ──
+
+  interface Sink<T> {
+    @RequiresRole("ADMIN")
+    void accept(T value);
+  }
+
+  /** Implements accept(String) without knowing {@link Sink}. */
+  static class PlainSink {
+    public void accept(String value) {}
+  }
+
+  /** javac puts the bridge accept(Object) here. */
+  static class SinkHandlers extends PlainSink implements Sink<String> {
+  }
+
+  @Test
+  @DisplayName("SB15: an inherited method implementing a generic contract is enforced with the contract's restriction")
+  void inheritedGenericImplementationKeepsTheContractRestriction() throws Exception {
+    Method m = SinkHandlers.class.getMethod("accept", String.class);
+    assertEquals(PlainSink.class, m.getDeclaringClass(), "the premise of the finding");
+
+    bind(new TestUser("bob", Set.of("USER"), Set.of()));
+    assertThrows(AccessDeniedException.class,
+        () -> JCustosEnforcer.enforce(m, SinkHandlers.class, "accept"),
+        "a USER caller used to be let through");
+
+    bind(new TestUser("alice", Set.of("ADMIN"), Set.of()));
+    assertDoesNotThrow(() -> JCustosEnforcer.enforce(m, SinkHandlers.class, "accept"));
+  }
+
   @Test
   @DisplayName("JS-SEC-114: an element that is not a method of the class keeps the element-then-class lookup")
   void unrelatedElementKeepsTheFallback() throws Exception {

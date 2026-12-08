@@ -345,6 +345,60 @@ class JCustosAnnotationScannerTest {
     assertEquals("ADMIN", roleOf(scanner.scan(TextSink.class.getMethod("accept", String.class))));
   }
 
+  // ── SB15 (CWE-862): generic contract implemented by an inherited method ──────
+
+  @Test
+  @DisplayName("SB15: an inherited method that implements a generic interface of the handler class takes its restriction")
+  void inheritedImplementation_ofAGenericInterface_isMatchedThroughTheHandlerClassBridge()
+      throws NoSuchMethodException {
+    Method inherited = SinkHandlers.class.getMethod("accept", String.class);
+    assertEquals(PlainSink.class, inherited.getDeclaringClass(),
+        "the premise: accept(String) is declared by PlainSink, which knows nothing of Sink");
+    assertTrue(java.util.Arrays.stream(SinkHandlers.class.getDeclaredMethods())
+            .anyMatch(m -> m.isBridge() && m.getName().equals("accept")),
+        "the premise: javac puts the bridge accept(Object) into SinkHandlers");
+
+    assertEquals("ADMIN", roleOf(scanner.scan(inherited, SinkHandlers.class)),
+        "SinkHandlers extends PlainSink implements Sink<String> - accept(String) implements Sink#accept(T)");
+  }
+
+  @Test
+  @DisplayName("SB15: a subclass of the handler class still reaches the generic restriction")
+  void inheritedImplementation_ofAGenericInterface_reachesSubclasses() throws NoSuchMethodException {
+    assertEquals("ADMIN", roleOf(scanner.scan(Leaf.class.getMethod("accept", String.class), Leaf.class)));
+    assertEquals("ADMIN",
+        roleOf(scanner.scan(PlainSink.class.getMethod("accept", String.class), Leaf.class)),
+        "the base Method handed in with the leaf class");
+  }
+
+  @Test
+  @DisplayName("SB15: the base class that does not name the generic interface stays unrestricted")
+  void plainBaseClass_ofTheGenericCase_staysUnrestricted() throws NoSuchMethodException {
+    Method plain = PlainSink.class.getMethod("accept", String.class);
+    assertTrue(scanner.scan(plain).isEmpty(), "PlainSink knows nothing of the Sink interface");
+    assertTrue(scanner.scan(plain, PlainSink.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SB15: @PublicRoute on the inherited implementation still lifts the generic restriction")
+  void publicRoute_onTheInheritedGenericImplementation_isTheOptOut() throws NoSuchMethodException {
+    assertTrue(scanner.scan(OpenSinkHandlers.class.getMethod("accept", String.class),
+            OpenSinkHandlers.class).isEmpty(),
+        "the method that runs says @PublicRoute - the explicit opt-out wins");
+  }
+
+  @Test
+  @DisplayName("SB15: an inherited overload sharing the bridge of another overload is over-restricted (fails closed)")
+  void inheritedOverload_sharingTheBridge_isOverRestricted() throws NoSuchMethodException {
+    // Documented over-reach: IntegerSinkHandlers implements Sink<Integer> with accept(Integer);
+    // the bridge accept(Object) accepts String as well, so the inherited accept(String) - which
+    // implements nothing - takes the restriction of Sink#accept(T). Stricter, never weaker.
+    assertEquals("ADMIN", roleOf(scanner.scan(IntegerSinkHandlers.class.getMethod("accept", Integer.class),
+        IntegerSinkHandlers.class)), "the real implementation");
+    assertEquals("ADMIN", roleOf(scanner.scan(IntegerSinkHandlers.class.getMethod("accept", String.class),
+        IntegerSinkHandlers.class)), "the inherited overload, over-restricted");
+  }
+
   @Test
   @DisplayName("JS-SEC-114: the class restriction still comes before an overridden declaration (pre-00.84 results unchanged)")
   void classRestrictionComesBeforeTheOverriddenDeclaration() throws NoSuchMethodException {
@@ -705,6 +759,36 @@ class JCustosAnnotationScannerTest {
   public static class TextSink implements Sink<String> {
     @Override
     public void accept(String value) {
+    }
+  }
+
+  // SB15: the generic contract meets an implementation inherited from a base class.
+
+  /** Implements accept(String) without knowing {@link Sink}. */
+  public static class PlainSink {
+    public void accept(String value) {
+    }
+  }
+
+  /** javac puts the bridge accept(Object) here; accept(String) stays PlainSink's. */
+  public static class SinkHandlers extends PlainSink implements Sink<String> {
+  }
+
+  public static class Leaf extends SinkHandlers {
+  }
+
+  public static class OpenPlainSink {
+    @PublicRoute
+    public void accept(String value) {
+    }
+  }
+
+  public static class OpenSinkHandlers extends OpenPlainSink implements Sink<String> {
+  }
+
+  public static class IntegerSinkHandlers extends PlainSink implements Sink<Integer> {
+    @Override
+    public void accept(Integer value) {
     }
   }
 

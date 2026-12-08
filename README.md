@@ -748,7 +748,11 @@ The filter:
 1. Resolves the subject from the request.
 2. Scans the handler method/class for a security annotation — the
    restriction on the method, otherwise the one on the handler class,
-   otherwise one on a declaration the method overrides.
+   otherwise one on a declaration the method overrides or implements —
+   including a generic interface method the handler class implements with a
+   method it inherits from a base class that does not know the interface
+   (`class UserHandlers extends GenericHandlers implements CrudApi<String>`;
+   recognised since 00.84.30, SB15).
 3. Builds an `AccessContext` with `resourceType="rest-endpoint"`.
 4. Runs the matching `AuthorizationEvaluator`.
 5. Maps the decision through the configured decision mapper: `Granted`

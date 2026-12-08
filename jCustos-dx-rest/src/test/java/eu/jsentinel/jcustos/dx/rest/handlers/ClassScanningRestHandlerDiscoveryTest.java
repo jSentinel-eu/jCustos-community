@@ -125,6 +125,13 @@ class ClassScanningRestHandlerDiscoveryTest {
         "the ambiguous handler fails every request; the other handlers are still checked");
   }
 
+  @Test
+  @DisplayName("SB15: an inherited method implementing a generic contract of the handler class is not reported as open")
+  void inheritedGenericImplementation_isNotReported() {
+    assertEquals(List.of(SinkHandlers.class.getName() + "#status"), unprotected(SinkHandlers.class),
+        "accept(RestRequest, ...) implements Sink#accept(T) (ADMIN); only the sibling status is open");
+  }
+
   /** Sends an anonymous request through the real filter and reads the reason of the refusal. */
   private static boolean deniedByDefault(Method method, Class<?> handlerClass) {
     RecordingAuditSink audit = new RecordingAuditSink();
@@ -227,5 +234,24 @@ class ClassScanningRestHandlerDiscoveryTest {
     @Override
     public void purge(RestRequest request, RestResponse response) {
     }
+  }
+
+  /** SB15: the generic contract carries the restriction. */
+  public interface Sink<T> {
+    @RequiresRole("ADMIN")
+    void accept(T request, RestResponse response);
+  }
+
+  /** SB15: implements accept(RestRequest, ...) without knowing {@link Sink}. */
+  public static class PlainSink {
+    public void accept(RestRequest request, RestResponse response) {
+    }
+
+    public void status(RestRequest request, RestResponse response) {
+    }
+  }
+
+  /** SB15: javac puts the bridge accept(Object, RestResponse) here. */
+  public static final class SinkHandlers extends PlainSink implements Sink<RestRequest> {
   }
 }

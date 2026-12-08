@@ -440,6 +440,19 @@ public final class JCustosAnnotationScanner {
    * {@link #unambiguous} demands (SB12): two interfaces that declare {@code purge()} with
    * {@code @RequiresRole("USER")} and {@code @RequiresRole("ADMIN")} used to yield whichever
    * came first in the {@code implements} list.
+   * <p>
+   * A generic declaration is reached through the bridge methods javac generates, and the
+   * bridges are collected in every type of the walk (SB15): javac puts a bridge into the
+   * class that names the generic type, not into the class that declares the method. In
+   * {@code SinkHandlers extends PlainSink implements Sink<String>} the bridge
+   * {@code accept(Object)} lies in {@code SinkHandlers} while {@code accept(String)} is
+   * inherited from {@code PlainSink}; the restriction on {@code Sink#accept(T)} applies. A
+   * bridge is taken up only when its parameter types accept a signature already known, so
+   * the extension stays narrow. Its one known over-reach fails closed: a class that inherits
+   * {@code accept(String)} and implements {@code Sink<Integer>} with its own
+   * {@code accept(Integer)} shares the bridge {@code accept(Object)} between both overloads,
+   * and the inherited {@code accept(String)} takes the restriction of {@code Sink#accept(T)}
+   * as well.
    */
   private Optional<AnnotationAccessEvaluatorPair<Annotation>> scanOverridden(
       Method method, Class<?> handlerClass) {
@@ -458,7 +471,6 @@ public final class JCustosAnnotationScanner {
     if (type == null || type == Object.class || !visited.add(type)) {
       return Optional.empty();
     }
-    boolean declaresIt = false;
     for (Class<?>[] signature : signatures) {
       Method declared = declaredWithSignature(type, name, signature);
       if (declared == null || !isOverridable(declared)) {
@@ -468,13 +480,14 @@ public final class JCustosAnnotationScanner {
       if (restriction.isPresent()) {
         return Optional.of(new Inherited(restriction.get(), type));
       }
-      declaresIt = true;
     }
-    List<Class<?>[]> known = signatures;
-    if (declaresIt) {
-      known = new ArrayList<>(signatures);
-      addBridgeSignatures(type, name, known);
-    }
+    // SB15 (CWE-862): the bridges of every type on the walk are collected, not only those of a
+    // type that declares the method itself. javac puts the bridge into the class that names
+    // the generic type: for `SinkHandlers extends PlainSink implements Sink<String>`,
+    // accept(Object) lives in SinkHandlers while accept(String) is declared by PlainSink, so
+    // the restriction on Sink#accept(T) used to stay out of reach.
+    List<Class<?>[]> known = new ArrayList<>(signatures);
+    addBridgeSignatures(type, name, known);
     // SB12 (CWE-863): every branch of this type is followed; the first one that answered
     // used to win, whatever the other branches declared.
     List<Inherited> candidates = new ArrayList<>();
@@ -489,8 +502,9 @@ public final class JCustosAnnotationScanner {
   /**
    * A method that implements a generic declaration has other parameter types than the
    * declaration it overrides ({@code handle(String)} against {@code handle(T)}, erased to
-   * {@code handle(Object)}). The compiler records the link as a bridge method in the same
-   * class; its parameter types are the signature to look for further up.
+   * {@code handle(Object)}). The compiler records the link as a bridge method in the class
+   * that names the generic type - the declaring class itself, or a subclass that inherits
+   * the method (SB15); its parameter types are the signature to look for further up.
    */
   private static void addBridgeSignatures(Class<?> type, String name, List<Class<?>[]> signatures) {
     for (Method candidate : type.getDeclaredMethods()) {
