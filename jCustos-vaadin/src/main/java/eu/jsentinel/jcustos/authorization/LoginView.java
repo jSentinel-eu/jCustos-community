@@ -112,11 +112,15 @@ import java.time.LocalDateTime;
  * {@link LoginSessionRotation#afterLogin(LoginSessionRotation.RotationHook)}: the HTTP
  * session id is <em>always</em> rotated (session-fixation mitigation, secure by default —
  * JS-SEC-003 / CWE-384), the configured {@link SessionPolicy} observes the login with the id
- * that lives on (JS-SEC-060), the rotation is audited, {@link #onSessionRotated(String, String)}
- * is called and the security-version snapshot is recorded. Failures of the policy, the hook,
- * the audit or a missing SPI are logged and do not block the login. A session id that cannot
- * be rotated does (exit review XR09-2, CWE-384): when the session has an HTTP session id and
- * that id did not change, the login is undone - subject, snapshot and token credential
+ * that lives on (JS-SEC-060), every other UI of the session is closed and removed and the
+ * push connections are disconnected (SB65 - a WebSocket opened under a planted pre-login id
+ * stays bound to the session object), the rotation is audited,
+ * {@link #onSessionRotated(String, String)} is called and the security-version snapshot is
+ * recorded. Other tabs of the same session therefore reload after a login. Failures of the
+ * policy, the hook, the audit or a missing SPI are logged and do not block the login. A
+ * session id that cannot be rotated does (exit review XR09-2, CWE-384): when the session has
+ * an HTTP session id and that id did not change, or a UI that existed before the login could
+ * not be removed, the login is undone - subject, snapshot and token credential
  * cleared, {@code SessionInvalidated} audited with the reason
  * {@link LoginSessionRotation#REASON_ROTATION_FAILED}, the session closed and the HTTP session
  * invalidated - and {@link #reactOnFailedLogin()} is called. Until then the view warned and

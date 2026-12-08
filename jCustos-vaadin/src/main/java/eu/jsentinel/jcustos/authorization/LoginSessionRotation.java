@@ -35,14 +35,17 @@ import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionDecision;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
+import com.vaadin.flow.component.UI;
 import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinService;
 import com.vaadin.flow.server.VaadinServletRequest;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.WrappedSession;
+import com.vaadin.flow.server.communication.PushConnection;
 import jakarta.servlet.http.HttpServletRequest;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,13 +68,32 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       the servlet session object - and with it the {@link VaadinSession}, the bound subject
  *       and every other attribute - stays in place, only the id changes. Non-servlet
  *       transports fall back to {@link VaadinService#reinitializeSession(VaadinRequest)}.</li>
+ *   <li>Every other UI of the session is closed and removed from it, after its push
+ *       connection was disconnected, and the push connection of the current UI is
+ *       disconnected as well (SB65, CWE-384). {@code changeSessionId()} keeps the session
+ *       object, and a WebSocket push connection is bound to that object, not to the cookie:
+ *       Atmosphere keeps the {@code HttpSession} of the handshake and resolves every later
+ *       frame against it. A UI and a push connection opened with a planted pre-login session
+ *       id would otherwise keep a working channel into the now authenticated session after
+ *       the rotation. A removed UI answers each later client message with Vaadin's
+ *       UI-not-found message; the browser of the current UI re-establishes its push
+ *       connection with the new cookie by itself. No UI that existed before the login has a
+ *       claim on the authenticated session - other tabs of the same browser session reload
+ *       too. Before that, the old id is recorded as retired in the session, and the current
+ *       UI gets a push connection that refuses a transport opened under it: a request that
+ *       resolved the session under the old id before the rotation and waits for the session
+ *       lock this login holds is refused by {@link RetiredSessionIdGuard} instead of creating
+ *       a UI or attaching a push connection in the authenticated session.</li>
  *   <li>{@link SessionPolicy#onLogin(SessionContext)} observes the login with the id that
  *       lives on (JS-SEC-060) - as its {@link SessionRef reference}, so the
  *       {@code SessionCreated} event a policy emits never carries the session cookie
  *       (JS-SEC-117).</li>
  *   <li>A {@code SessionInvalidated} audit event is emitted for the reference of the
  *       <em>old</em> id, with the reason of an {@link SessionDecision.Invalidate Invalidate}
- *       decision or {@value #DEFAULT_REASON}.</li>
+ *       decision or {@value #DEFAULT_REASON}. When the previous step removed other UIs, a
+ *       second {@code SessionInvalidated} event for the same reference carries the reason
+ *       {@value #REASON_PRE_LOGIN_UIS_DETACHED}, so a fixation attempt shows in the audit;
+ *       the number of removed UIs is in {@link Outcome#detachedUis()} and in the log.</li>
  *   <li>The hook is told the old and the new id - the live ids, so it can match live
  *       sessions - and records keyed by the session id can follow (a {@code SessionStore}
  *       record, a {@code SubjectSessionRegistry} entry). Store them under
@@ -87,10 +109,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * when the policy failed. A failure is logged with its exception class only, never with its
  * message, which may carry a session id (JS-SEC-117).
  *
- * <p>The method never throws. Its {@link Outcome} says whether the id really changed, so the
- * caller decides what a failed rotation means. Both callers of this release fail closed: when
- * the session had an id and that id did not change, {@code LoginView} and the OAuth2 callback
- * undo the login and end the session with the reason {@value #REASON_ROTATION_FAILED}.
+ * <p>The method never throws. Its {@link Outcome} says whether the rotation succeeded, so the
+ * caller decides what a failed rotation means. A rotation succeeded when the id really changed
+ * <em>and</em> every other UI of the session was removed; a UI that could not be closed or
+ * removed counts as a failed rotation (SB65), a push connection that could not be
+ * disconnected does not, because a removed UI accepts no further client message. Both
+ * callers of this release fail closed: when the session had an id and the rotation did not
+ * succeed, {@code LoginView} and the OAuth2 callback undo the login and end the session with
+ * the reason {@value #REASON_ROTATION_FAILED}.
  *
  * @since 00.84.00
  */
@@ -108,6 +134,16 @@ public final class LoginSessionRotation {
    * @since 00.84.00
    */
   public static final String REASON_ROTATION_FAILED = "RotationAfterLoginFailed";
+
+  /**
+   * Audit reason of the additional {@code SessionInvalidated} event emitted when the rotation
+   * after a login closed and removed UIs that existed in the session before the login (SB65,
+   * CWE-384). Expected when the user had other tabs open in the same session; frequent
+   * occurrences can point at session fixation attempts.
+   *
+   * @since 00.84.30
+   */
+  public static final String REASON_PRE_LOGIN_UIS_DETACHED = "PreLoginUisDetached";
 
   /**
    * JS-SEC-027: warns once (not per login) when a JCustosVersionStore is
@@ -145,15 +181,35 @@ public final class LoginSessionRotation {
    *
    * @param sessionBound      {@code false} when no {@link VaadinSession} is bound to the
    *                          thread - nothing was done
-   * @param rotated           {@code true} when the HTTP session id changed
+   * @param rotated           {@code true} when the HTTP session id changed and every other
+   *                          UI of the session was removed (SB65); {@code false} when the id
+   *                          did not change or a UI that existed before the login could not
+   *                          be removed
    * @param previousSessionId the id before the call; {@code null} without a session
    * @param currentSessionId  the id after the call; equals {@code previousSessionId} when
-   *                          the rotation did not happen
+   *                          the id did not change
+   * @param detachedUis       the number of UIs other than the current one that were closed
+   *                          and removed from the session after the id changed (SB65, since
+   *                          00.84.30); {@code 0} when the id did not change
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
   public record Outcome(boolean sessionBound, boolean rotated,
-                        String previousSessionId, String currentSessionId) {
+                        String previousSessionId, String currentSessionId,
+                        int detachedUis) {
+
+    /**
+     * The shape of 00.84.00: an outcome without removed UIs.
+     *
+     * @param sessionBound      see {@link #sessionBound()}
+     * @param rotated           see {@link #rotated()}
+     * @param previousSessionId see {@link #previousSessionId()}
+     * @param currentSessionId  see {@link #currentSessionId()}
+     */
+    public Outcome(boolean sessionBound, boolean rotated,
+                   String previousSessionId, String currentSessionId) {
+      this(sessionBound, rotated, previousSessionId, currentSessionId, 0);
+    }
   }
 
   /**
@@ -187,15 +243,134 @@ public final class LoginSessionRotation {
     // review a SessionPolicy that could not be resolved left the id unchanged - and before
     // the policy runs, so SessionCreated names the surviving id.
     String previousSessionId = currentSessionId();
-    boolean rotated = rotateSessionId(previousSessionId);
-    String currentSessionId = rotated ? currentSessionId() : previousSessionId;
+    boolean idChanged = rotateSessionId(previousSessionId);
+    String currentSessionId = idChanged ? currentSessionId() : previousSessionId;
+    // SB65 (CWE-384): the session object survived the rotation, and with it every UI and push
+    // connection opened under the old id. Only the UI of this login may live on.
+    Detachment detachment = idChanged
+        ? detachPreLoginUis(VaadinSession.getCurrent(), UI.getCurrent(), previousSessionId)
+        : Detachment.NONE;
     String reason = notifyPolicy();
-    if (rotated) {
+    if (idChanged) {
       // XR09-2: audited and reported even when the policy failed
       auditRotation(previousSessionId, reason);
+      if (detachment.detached() > 0) {
+        auditRotation(previousSessionId, REASON_PRE_LOGIN_UIS_DETACHED);
+      }
       notifySessionRotated(hook, previousSessionId, currentSessionId);
     }
-    return new Outcome(true, rotated, previousSessionId, currentSessionId);
+    return new Outcome(true, idChanged && detachment.complete(), previousSessionId,
+        currentSessionId, detachment.detached());
+  }
+
+  /**
+   * What {@link #detachPreLoginUis(VaadinSession, UI)} achieved.
+   *
+   * @param detached the number of other UIs closed and removed
+   * @param complete {@code false} when at least one other UI could not be removed, or the
+   *                 retired id could not be recorded or the push connection of the current
+   *                 UI not be guarded
+   */
+  private record Detachment(int detached, boolean complete) {
+    private static final Detachment NONE = new Detachment(0, true);
+  }
+
+  /**
+   * SB65 (CWE-384, CWE-613): records the retired id, closes and removes every UI of the session
+   * other than {@code current}, each after its push connection was disconnected, disconnects
+   * the push connection of {@code current} and gives it a connection that refuses a transport
+   * opened under the retired id. A WebSocket push connection resolves every frame against the
+   * {@code HttpSession} object of its handshake, which {@code changeSessionId()} keeps, so a UI
+   * or socket opened under a planted pre-login id would otherwise act in the authenticated
+   * session. The recorded id lets {@link RetiredSessionIdGuard} refuse the requests that
+   * resolved the session under that id before the rotation and wait for the lock this login
+   * holds. Runs in the request thread of the login, which holds the session lock already; the
+   * lock is taken again (reentrant) for callers that do not.
+   *
+   * <p>A failed {@code disconnect()} is logged and tolerated - a removed UI accepts no further
+   * client message, and removing it disables its push. A UI that cannot be closed or removed,
+   * a retired id that cannot be recorded and a push connection of {@code current} that cannot
+   * be guarded make the detachment incomplete, which the caller reports as a failed rotation.
+   * Failures are logged with the exception class only (XR09-3, CWE-532).
+   */
+  private static Detachment detachPreLoginUis(VaadinSession session, UI current,
+                                              String retiredSessionId) {
+    if (session == null) {
+      return Detachment.NONE;
+    }
+    int detached = 0;
+    boolean complete = true;
+    session.lock();
+    try {
+      // first, so that nothing below can be overtaken by a request waiting for this lock
+      RetiredSessionIdGuard.retire(session, retiredSessionId, VaadinRequest.getCurrent());
+      for (UI each : List.copyOf(session.getUIs())) {
+        if (each == current) {
+          continue;
+        }
+        disconnectPush(each);
+        if (closeAndRemove(session, each)) {
+          detached++;
+        } else {
+          complete = false;
+        }
+      }
+      if (current != null) {
+        // its socket, too, was opened under the old id and holds the handshake session object;
+        // the browser reconnects with the rotated cookie - and a handshake made under the old
+        // id, waiting for this lock, must not take its place
+        disconnectPush(current);
+        RetiredSessionIdGuard.guardPush(current);
+      }
+    } catch (RuntimeException detachFailure) {
+      HasLogger.staticLogger().warn("Closing the pre-login UIs of the session after the login "
+          + "failed: {}", detachFailure.getClass().getName());
+      complete = false;
+    } finally {
+      session.unlock();
+    }
+    if (detached > 0) {
+      HasLogger.staticLogger().info("Login closed {} UI(s) that existed in the session before "
+          + "the login (other tabs, or a planted session).", detached);
+    }
+    return new Detachment(detached, complete);
+  }
+
+  private static void disconnectPush(UI ui) {
+    try {
+      PushConnection push = ui.getInternals().getPushConnection();
+      if (push != null && push.isConnected()) {
+        push.disconnect();
+      }
+    } catch (RuntimeException disconnectFailure) {
+      // tolerated: removing the UI disables its push, and a removed UI is not found again
+      HasLogger.staticLogger().warn("Disconnecting a push connection after the login failed: {}",
+          disconnectFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * @return {@code true} when {@code ui} was closed and is no longer part of {@code session};
+   *     a UI whose {@code close()} fails is still removed, but reported as not detached
+   */
+  private static boolean closeAndRemove(VaadinSession session, UI ui) {
+    AtomicBoolean closed = new AtomicBoolean(false);
+    try {
+      // VaadinSession.removeUI wants the removed UI as the current one
+      ui.accessSynchronously(() -> {
+        try {
+          ui.close();
+          closed.set(true);
+        } finally {
+          // removed even when close() failed, so no client message reaches it any more
+          session.removeUI(ui);
+        }
+      });
+    } catch (RuntimeException closeFailure) {
+      HasLogger.staticLogger().warn("A UI that existed before the login could not be closed: {}",
+          closeFailure.getClass().getName());
+    }
+    return closed.get() && session.getUIById(ui.getUIId()) != ui;
   }
 
   /**

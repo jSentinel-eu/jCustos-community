@@ -230,6 +230,49 @@ final class RequestPipeline implements AutoCloseable {
   }
 
   /**
+   * SB65: as {@link #uidl(UI, String)}, but the request runs on its own thread and the call
+   * returns at once. The test thread gives up the session lock first; {@link Pending#await()}
+   * takes it back.
+   */
+  Pending uidlAsync(UI tab, String rpcJson) {
+    reacquireLock();
+    String body = "{\"csrfToken\":\"" + tab.getCsrfToken() + "\",\"rpc\":[" + rpcJson + "],\"syncId\":"
+        + tab.getInternals().getServerSyncId() + ",\"clientId\":"
+        + (tab.getInternals().getLastProcessedClientToServerId() + 1) + "}";
+    BodyRequest raw = new BodyRequest(httpSession, "POST", body);
+    raw.setParameter("v-r", "uidl");
+    raw.setParameter("v-uiId", String.valueOf(tab.getUIId()));
+    return sendAsync(raw);
+  }
+
+  /** As {@link #fire(UI, Component, String)}, on its own thread; see {@link #uidlAsync}. */
+  Pending fireAsync(UI tab, Component component, String eventName) {
+    int node = component.getElement().getNode().getId();
+    return uidlAsync(tab, "{\"type\":\"event\",\"node\":" + node + ",\"event\":\"" + eventName
+        + "\",\"data\":{}}");
+  }
+
+  /**
+   * SB65: the request the Vaadin client sends to create a UI - {@code GET ?v-r=init&location=}
+   * - with the session cookie the browser holds <em>now</em>: the stand-in request remembers
+   * the id it was created with as its requested session id, as a servlet container does.
+   */
+  Pending initAsync(String location) {
+    // no lock needed to build the request - and another request may hold it right now
+    BodyRequest raw = new BodyRequest(httpSession, "GET", "");
+    raw.setParameter("v-r", "init");
+    raw.setParameter("location", location);
+    return sendAsync(raw);
+  }
+
+  /** As {@link #initAsync(String)}, waiting for the answer; the test thread holds the lock again. */
+  Exchange init(String location) {
+    Exchange exchange = initAsync(location).await();
+    reacquireLock();
+    return exchange;
+  }
+
+  /**
    * Fetches a dynamic resource - a {@code DownloadHandler} or {@code StreamResource} URL as a
    * component renders it, e.g. {@code Anchor.getHref()} - through the real pipeline, the way
    * the browser does when the user follows a download link: a {@code GET} for the path,
@@ -315,6 +358,74 @@ final class RequestPipeline implements AutoCloseable {
     }
     return new Exchange(rawResponse.body(), failure.get(), rawResponse.getStatus(),
         rawResponse.errorMessage);
+  }
+
+  private Pending sendAsync(BodyRequest raw) {
+    VaadinServletRequest request = new VaadinServletRequest(raw, service);
+    CapturingResponse rawResponse = new CapturingResponse();
+    VaadinServletResponse response = new VaadinServletResponse(rawResponse, service);
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    releaseLock();
+    Thread thread = new Thread(() -> {
+      try {
+        service.handleRequest(request, response);
+      } catch (ServiceException | RuntimeException | Error t) {
+        failure.set(t);
+      } finally {
+        CurrentInstance.clearAll();
+      }
+    }, "pipeline-request-async");
+    thread.start();
+    return new Pending(thread, rawResponse, failure);
+  }
+
+  /** A request running on its own thread (SB65: requests that overlap a login). */
+  final class Pending {
+    private final Thread thread;
+    private final CapturingResponse response;
+    private final AtomicReference<Throwable> failure;
+
+    private Pending(Thread thread, CapturingResponse response, AtomicReference<Throwable> failure) {
+      this.thread = thread;
+      this.response = response;
+      this.failure = failure;
+    }
+
+    /** Whether the request thread is queued for the session lock another thread holds. */
+    boolean waitsForSessionLock() {
+      return ((ReentrantLock) session.getLockInstance()).hasQueuedThread(thread);
+    }
+
+    /** Waits until the request thread is queued for the session lock, at most 10 s. */
+    void awaitQueuedForSessionLock() {
+      long deadline = System.nanoTime() + 10_000_000_000L;
+      while (!waitsForSessionLock()) {
+        if (!thread.isAlive() || System.nanoTime() > deadline) {
+          throw new IllegalStateException("the request never queued for the session lock (alive: "
+              + thread.isAlive() + ", state: " + thread.getState() + ", failure: " + failure.get()
+              + ", status: " + response.getStatus() + ", body: " + response.body() + ")", failure.get());
+        }
+        Thread.onSpinWait();
+      }
+    }
+
+    /**
+     * Joins the request thread. The test thread does not take the session lock back here,
+     * because another pending request may still need it; the next pipeline call does.
+     */
+    Exchange await() {
+      try {
+        thread.join(30_000);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
+      if (thread.isAlive()) {
+        thread.interrupt();
+        throw new IllegalStateException("the request thread did not finish - is the session lock still held?");
+      }
+      return new Exchange(response.body(), failure.get(), response.getStatus(), response.errorMessage);
+    }
   }
 
   private static void runOnRequestThread(Runnable request) {

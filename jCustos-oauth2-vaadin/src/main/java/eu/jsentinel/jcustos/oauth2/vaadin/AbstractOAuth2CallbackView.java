@@ -67,13 +67,15 @@ import java.util.Map;
  * <p><strong>Session fixation (JS-SEC-146, CWE-384).</strong> After a successful
  * {@link #onTokens(CallbackResult)} the view runs
  * {@link LoginSessionRotation#afterLogin(LoginSessionRotation.RotationHook)}, the same
- * sequence {@code LoginView} runs: the HTTP session id is rotated, the {@code SessionPolicy}
- * observes the login, the rotation is audited, {@link #onSessionRotated(String, String)} is
- * called and the security-version snapshot is recorded. Until 00.84.00 the callback bound
+ * sequence {@code LoginView} runs: the HTTP session id is rotated, every other UI of the
+ * session is closed and removed and the push connections are disconnected (SB65), the
+ * {@code SessionPolicy} observes the login, the rotation is audited,
+ * {@link #onSessionRotated(String, String)} is called and the security-version snapshot is
+ * recorded. Until 00.84.00 the callback bound
  * the tokens into the session the browser had arrived with and kept its id, so an attacker
  * who had planted that id in the victim's browser was logged in as the victim. The rotation
- * is not optional and the view <em>fails closed</em>: when the id cannot be rotated, the
- * login is undone - subject, snapshot and token credential cleared, {@code SessionInvalidated}
+ * is not optional and the view <em>fails closed</em>: when the id cannot be rotated or a UI
+ * that existed before the login cannot be removed, the login is undone - subject, snapshot and token credential cleared, {@code SessionInvalidated}
  * audited with the reason {@value #REASON_ROTATION_FAILED}, the session closed and the HTTP
  * session invalidated - and the view forwards to {@link #errorTarget()}.
  *

@@ -135,6 +135,18 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   next request. Session attributes of the application go with it (SB63). A
   `VaadinLogoutService` built with `closeVaadinSessionOnLogout = false` closes the other UIs of
   the session; a custom `VaadinLogoutGateway` has to implement `closeOtherUis(String)` for that.
+- **A login keeps only its own tab.** Since 00.84.30 the login (`LoginView` and the OAuth2
+  callback) closes and removes every other UI of the session after rotating the session id,
+  and disconnects the push connections; the logging-in tab reconnects its push with the new
+  cookie. A WebSocket opened under a planted pre-login id would otherwise stay bound to the
+  session object that `changeSessionId()` keeps (SB65, CWE-384). Other tabs open in the same
+  session reload after a login. A UI that cannot be closed fails the login closed
+  (`RotationAfterLoginFailed`); the audit records `SessionInvalidated(PreLoginUisDetached)`
+  whenever UIs were removed. Requests that resolved the session under the old id before the
+  rotation and waited for the login are refused as well: `RetiredSessionIdGuard`, registered
+  by `jCustos-vaadin` through `META-INF/services`, answers a `v-r=init` with the retired id
+  with `403`, and no push connection attaches under it. A tab that was reloading during the
+  login therefore fails once and works on the next reload.
 - **Session cookie.** Give the application its own cookie name in `web.xml`
   (`<cookie-config><name>MYAPP_SESSION</name><http-only>true</http-only><secure>true</secure>`),
   never the shared `JSESSIONID`.

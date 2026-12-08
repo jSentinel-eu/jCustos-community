@@ -28,6 +28,7 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SessionCreated;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -187,6 +188,39 @@ class OAuth2CallbackSessionRotationTest {
 
     assertEquals(fixatedId, CallbackView.rotatedFrom, "the hook sees the retired id");
     assertEquals(currentId, CallbackView.rotatedTo, "the hook sees the surviving id");
+  }
+
+  @Test
+  @DisplayName("SB65: a UI opened before the callback - another tab or a planted session - is closed and removed")
+  void successfulCallback_removesTheUisOpenedBeforeTheLogin() {
+    String fixatedId = session.getSession().getId();
+    UI callbackUi = UI.getCurrent();
+    // the attacker's UI in the planted session, opened the way BootstrapHandler opens a tab
+    MockedUI planted = new MockedUI();
+    planted.getInternals().setSession(session);
+    planted.doInit(VaadinRequest.getCurrent(), session.getNextUIid(), "ROOT-planted");
+    session.addUI(planted);
+    ((VaadinServletService) VaadinServletService.getCurrent()).fireUIInitListeners(planted);
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+
+    callbackUi.navigate("sa46/callback?code=auth-code&state=" + state);
+
+    assertNotEquals(fixatedId, session.getSession().getId(), "the id rotated");
+    assertNull(session.getUIById(planted.getUIId()),
+        "the UI opened before the login must not be found any more - no client message reaches it");
+    assertTrue(planted.isClosing(), "the UI opened before the login is closed");
+    assertEquals(callbackUi, session.getUIById(callbackUi.getUIId()), "the UI of the login lives on");
+    assertInstanceOf(LandingView.class, callbackUi.getInternals().getActiveRouterTargetsChain().get(0),
+        "the user proceeds to the success target");
+    assertEquals(List.of(LoginSessionRotation.REASON_PRE_LOGIN_UIS_DETACHED),
+        audit.events().stream()
+            .filter(SessionInvalidated.class::isInstance)
+            .map(SessionInvalidated.class::cast)
+            .filter(e -> SessionRef.of(fixatedId).equals(e.sessionId()))
+            .map(SessionInvalidated::reason)
+            .filter(LoginSessionRotation.REASON_PRE_LOGIN_UIS_DETACHED::equals)
+            .toList(),
+        "the removal is audited once for the retired id: " + audit.events());
   }
 
   @Test

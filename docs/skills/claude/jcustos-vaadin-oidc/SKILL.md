@@ -164,7 +164,10 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
 
    After `onTokens` the base view runs `LoginSessionRotation.afterLogin(...)`: the HTTP
    session id is rotated, the `SessionPolicy` observes the login, the rotation is audited and
-   the security-version snapshot taken (JS-SEC-146, CWE-384). If the id cannot be rotated the
+   the security-version snapshot taken (JS-SEC-146, CWE-384). Since 00.84.30 it also closes
+   every other UI of the session and disconnects the push connections opened under the old id,
+   and `RetiredSessionIdGuard` (registered by `jCustos-vaadin` through `META-INF/services`)
+   refuses the requests that still carry the old id (SB65). If the id cannot be rotated, or a UI opened before the login cannot be closed, the
    login is undone and the view forwards to `errorTarget()`. A callback that does not extend
    the base view must call `LoginSessionRotation.afterLogin()` itself and pass `iss` into
    `CallbackParams`.

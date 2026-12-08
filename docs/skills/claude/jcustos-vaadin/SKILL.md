@@ -558,7 +558,13 @@ again. Point denials at a view every denied visitor may see.
 ### Session inventory: references, and Revoke that ends the session
 
 The login view records the session in `onSessionRotated(...)` (after
-the id rotation) under `SessionRef.of(sessionId)`, so neither the store
+the id rotation; since 00.84.30 the rotation also closes every other UI
+of the session and disconnects the push connections opened under the
+old id, so other tabs reload after a login, and `RetiredSessionIdGuard`
+refuses UI inits and push handshakes that still carry the old id -
+SB65, CWE-384; it ships in `META-INF/services` of `jCustos-vaadin`, do
+not filter it out of the service-init listeners) under
+`SessionRef.of(sessionId)`, so neither the store
 nor the `/admin/sessions` grid ever holds the session cookie
 (JS-SEC-117); the grid renders `SessionRef.of(...)` of whatever the
 store holds. `DefaultBootstrapExtension` registers the store with

@@ -31,7 +31,10 @@ PKCE flow are wired for you.
   `iss` parameter of the response to the flow and refuses a response that names several
   issuers (RFC 9207, JS-SEC-150), and after your `onTokens(...)` it rotates the session id
   through `LoginSessionRotation.afterLogin(...)` — failing closed when the id cannot be
-  rotated (JS-SEC-146, CWE-384). A callback that does not extend the base view must call
+  rotated (JS-SEC-146, CWE-384). Since 00.84.30 that sequence also closes every other UI of
+  the session and disconnects the push connections opened under the old id, and
+  `RetiredSessionIdGuard` refuses the requests still carrying the old id (SB65). A callback
+  that does not extend the base view must call
   `LoginSessionRotation.afterLogin()` itself and pass `iss` into `CallbackParams`.
 - **Issuer binding for hand-built flows:**
   `config.withExpectedIssuer(metadata.issuer(), metadata.authorizationResponseIssParameterSupported())`
