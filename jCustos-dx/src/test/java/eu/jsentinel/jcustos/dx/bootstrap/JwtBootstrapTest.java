@@ -19,10 +19,12 @@ import org.junit.jupiter.api.Test;
 
 import java.net.URI;
 import java.util.ArrayList;
+import java.time.Duration;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -40,6 +42,13 @@ class JwtBootstrapTest {
       List<JCustosBootstrapWarning> warnings = new ArrayList<>();
       applyJwtConfiguration(services, warnings);
       return warnings;
+    }
+
+    /** SB42: writes past RecordingJwtBootstrap, as a foreign JwtBootstrap could. */
+    TestBootstrap writeStateDirectly(java.util.function.Consumer<JwtState> writer) {
+      writer.accept(state.jwtState());
+      state.markJwtConfigured();
+      return this;
     }
   }
 
@@ -280,5 +289,78 @@ class JwtBootstrapTest {
             .algorithmProfile(AlgorithmProfile.CUSTOM))
         .applyJwt();
     assertTrue(hasError(warnings, "jwt/custom-profile-needs-allow-list"));
+  }
+
+  // ── SB42: .validator(...) beside the .jwksUri(...) shape ──
+
+  @Test
+  @DisplayName("SB42: a second .jwt(...) call cannot add an expectation to an earlier .validator(...)")
+  void secondJwtCallCannotAddExpectationToValidator() {
+    TestBootstrap bootstrap = new TestBootstrap().jwt(j -> j.validator(NOOP_VALIDATOR));
+    IllegalStateException refused = assertThrows(IllegalStateException.class, () ->
+        bootstrap.jwt(j -> j.audience("api.example")));
+    assertTrue(refused.getMessage().startsWith("jwt/conflicting-validator-config"),
+        refused.getMessage());
+    assertTrue(refused.getMessage().contains(".audience(...)"), refused.getMessage());
+  }
+
+  @Test
+  @DisplayName("SB42: .validator(...) names every expectation recorded before it")
+  void validatorNamesAllRecordedExpectations() {
+    JwtState state = new JwtState();
+    RecordingJwtBootstrap b = new RecordingJwtBootstrap(state);
+    b.issuer("https://idp.example/").audience("api.example").tokenType("at+jwt")
+        .clockSkew(Duration.ofSeconds(10));
+    IllegalStateException refused = assertThrows(IllegalStateException.class, () ->
+        b.validator(NOOP_VALIDATOR));
+    for (String field : List.of(".issuer(...)", ".audience(...)", ".tokenType(...)",
+        ".clockSkew(...)")) {
+      assertTrue(refused.getMessage().contains(field), field + " missing: " + refused.getMessage());
+    }
+    assertNull(state.validator(), "the refused validator must not be recorded");
+  }
+
+  @Test
+  @DisplayName("SB42: a state with validator and audience written past the builder is an ERROR and installs nothing")
+  void stateWrittenPastBuilderIsErrorAndInstallsNothing() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+        .mode(JCustosBootstrapMode.STRICT)
+        .writeStateDirectly(state -> {
+          state.validator(NOOP_VALIDATOR);
+          state.addAudiences("api.example");
+        })
+        .applyJwt();
+    assertTrue(hasError(warnings, "jwt/expectations-ignored-with-validator"), warnings.toString());
+    JCustosBootstrapWarning finding = warnings.stream()
+        .filter(w -> w.code().equals("jwt/expectations-ignored-with-validator"))
+        .findFirst().orElseThrow();
+    assertTrue(finding.message().contains(".audience(...)"), finding.message());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(),
+        "the validator must not be installed when expectations would be dropped");
+  }
+
+  @Test
+  @DisplayName("SB42: a state with only a validator still installs it, without the new finding")
+  void validatorOnlyStateStillInstalls() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap()
+        .writeStateDirectly(state -> state.validator(NOOP_VALIDATOR))
+        .applyJwt();
+    assertTrue(warnings.isEmpty(), warnings.toString());
+    assertSame(NOOP_VALIDATOR, JCustosServiceResolver.findJwtValidator().orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SB42: the full .jwksUri(...) shape is accepted by the builder")
+  void fullJwksShapeIsAccepted() {
+    JwtState state = new JwtState();
+    new RecordingJwtBootstrap(state)
+        .jwksUri(URI.create("https://idp.example/jwks"))
+        .algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+        .issuer("https://idp.example/")
+        .audience("api.example")
+        .tokenType("at+jwt")
+        .clockSkew(Duration.ofSeconds(10));
+    assertEquals(List.of(".jwksUri(...)", ".algorithmProfile(...)", ".issuer(...)",
+        ".audience(...)", ".clockSkew(...)", ".tokenType(...)"), state.jwksShapeSelection());
   }
 }

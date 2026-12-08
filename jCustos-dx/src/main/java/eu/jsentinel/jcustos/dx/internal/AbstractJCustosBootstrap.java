@@ -360,12 +360,25 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   static final String SESSION_POLICY_WITHOUT_EVALUATE = "sessions/policy-without-evaluate";
 
   /**
+   * SB42: code of the finding for a pre-built {@code .validator(...)} recorded together with
+   * values of the {@code .jwksUri(...)} shape, which the bootstrap cannot apply to it.
+   */
+  static final String JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR =
+      "jwt/expectations-ignored-with-validator";
+
+  /**
    * V00.76 — consume the {@link eu.jsentinel.jcustos.dx.internal.JwtState}
    * accumulated by {@code .jwt(...)}. The explicit {@code .validator(...)} wins;
    * otherwise a Nimbus validator is assembled from the {@code .jwksUri(...)} path
    * via the ServiceLoader-discovered {@code JwtValidatorFactory} (keeping this DX
    * layer free of any JOSE compile dependency). Emits the §13.2 STRICT codes.
    * Called by each adapter's {@code install()}.
+   *
+   * <p>SB42 (00.84.30): a pre-built validator beside any value of the {@code .jwksUri(...)}
+   * shape (JWKS URI, algorithm selection, issuer, audience, clock skew, token type) is the
+   * ERROR {@code jwt/expectations-ignored-with-validator}, and the validator is not
+   * installed. {@link RecordingJwtBootstrap} already refuses that mix at configuration time;
+   * this covers states written past it.
    */
   protected final void applyJwtConfiguration(
       List<RegisteredJCustosService> services,
@@ -381,6 +394,22 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
 
     // Explicit validator wins.
     if (jwt.validator() != null) {
+      // SB42: second line behind RecordingJwtBootstrap. A state that holds a pre-built validator
+      // and values of the .jwksUri(...) shape (reachable through a foreign JwtBootstrap or direct
+      // writes to JwtState) would drop the expectations without a word. Refuse to install the
+      // validator instead, so STRICT stops the start and no path runs with weaker checks.
+      java.util.List<String> ignored = jwt.jwksShapeSelection();
+      if (!ignored.isEmpty()) {
+        warnings.add(new JCustosBootstrapWarning(Severity.ERROR,
+            JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR,
+            ".jwt(...) has a pre-built .validator(...) and also " + String.join(", ", ignored)
+                + "; the bootstrap cannot add these to a finished validator, so the validator "
+                + "was not installed.",
+            "Move the expectations into the pre-built validator (its ClaimExpectations / the "
+                + "JwtValidatorSpec it is built from), or drop .validator(...) and use the "
+                + ".jwksUri(...) shape."));
+        return;
+      }
       JCustosServiceResolver.setJwtValidator(jwt.validator());
       services.add(new RegisteredJCustosService(
           eu.jsentinel.jcustos.jwt.api.JwtValidator.class,

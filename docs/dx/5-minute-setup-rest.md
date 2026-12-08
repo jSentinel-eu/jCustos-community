@@ -291,6 +291,14 @@ Notes:
   (`jwt/no-algorithm-allow-list`). HMAC and `alg: none` are never accepted.
 - a fully pre-built validator is the alternative to the `.jwksUri` path:
   `.jwt(j -> j.validator(myValidator))` (the two are mutually exclusive).
+  Issuer, audience, clock skew, token type and the algorithm selection belong
+  to the `.jwksUri` path: the bootstrap cannot add them to a finished
+  validator, so since 00.84.30 calling any of them beside `.validator(...)`,
+  in either order, raises `IllegalStateException`
+  (`jwt/conflicting-validator-config`) instead of dropping them silently
+  (SB42). Build the expectations into the validator itself - its
+  `ClaimExpectations`, or the `JwtValidatorSpec` you pass to
+  `JwtValidatorFactory` - or use the `.jwksUri` path.
 - the JWKS client caches by `Cache-Control: max-age` (default 5 min), refreshes
   once on a `kid` miss (single-flight), and negative-caches endpoint failures.
   Since 00.84.00 it drops the key set after 24 hours without a successful fetch
