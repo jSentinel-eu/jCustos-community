@@ -105,6 +105,10 @@ public final class JCustosEnforcer {
    * @param methodName      method name used as the {@code operation} of
    *                        the access context
    * @throws AccessDeniedException when access is denied
+   * @throws IllegalStateException when the restriction cannot be resolved safely - more
+   *                               than one restriction on an element, a repeated
+   *                               restriction annotation (SB14) or conflicting inherited
+   *                               restrictions (SB12); the call is refused, not run
    */
   public static void enforce(AnnotatedElement methodOrElement,
                              Class<?> declaringClass,

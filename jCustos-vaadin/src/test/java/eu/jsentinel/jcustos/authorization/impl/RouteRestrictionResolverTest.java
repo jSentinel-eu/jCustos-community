@@ -16,10 +16,14 @@
  */
 package eu.jsentinel.jcustos.authorization.impl;
 
+import eu.jsentinel.jcustos.authorization.annotations.JCustosAnnotation;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresRole;
+import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
 import eu.jsentinel.jcustos.authorization.impl.RouteRestrictionResolver.Restriction;
+import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.Tag;
 import com.vaadin.flow.router.InternalServerError;
@@ -30,6 +34,9 @@ import com.vaadin.flow.server.VaadinContext;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.lang.annotation.Repeatable;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -175,7 +182,71 @@ class RouteRestrictionResolverTest {
     assertEquals("ADMIN", ((RequiresRole) restrictions.get(0).annotation()).value()[0]);
   }
 
+  @Test
+  @DisplayName("SB14: a view carrying a repeatable restriction twice fails instead of resolving to no restriction")
+  void repeatedRestrictionOnView_fails() {
+    IllegalStateException failure = assertThrows(IllegalStateException.class,
+        () -> resolver.resolve(DoubleScopedView.class, List.of()));
+    assertTrue(failure.getMessage().contains(RequiresScope.class.getName()), failure.getMessage());
+    assertThrows(IllegalStateException.class,
+        () -> resolver.isOpenByOmission(DoubleScopedView.class, List.of()),
+        "the view used to count as open by omission");
+  }
+
+  @Test
+  @DisplayName("SB14: a layout carrying a repeatable restriction twice fails as well")
+  void repeatedRestrictionOnLayout_fails() {
+    assertThrows(IllegalStateException.class,
+        () -> resolver.resolve(PlainView.class, List.of(DoubleScopedLayout.class)));
+  }
+
+  @Test
+  @DisplayName("SB14: the same restriction written once resolves as usual")
+  void singleScope_resolves() {
+    List<Restriction> restrictions = resolver.resolve(SingleScopedView.class, List.of());
+
+    assertEquals(1, restrictions.size());
+    assertInstanceOf(RequiresScope.class, restrictions.get(0).annotation());
+  }
+
   // ── Fixtures ───────────────────────────────────────────────────
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @Repeatable(RequiresScopes.class)
+  @JCustosAnnotation(StubScopeEvaluator.class)
+  @interface RequiresScope {
+    String value();
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @interface RequiresScopes {
+    RequiresScope[] value();
+  }
+
+  static class StubScopeEvaluator implements AccessEvaluator<RequiresScope> {
+    @Override
+    public AccessDecision evaluate(AccessContext context, RequiresScope annotation) {
+      return AccessDecision.granted();
+    }
+  }
+
+  @Tag("div")
+  @RequiresScope("vault:open")
+  static class SingleScopedView extends Component {
+  }
+
+  /** SB14: stored as one {@code @RequiresScopes}; used to resolve to no restriction. */
+  @Tag("div")
+  @RequiresScope("vault:open")
+  @RequiresScope("vault:audit")
+  static class DoubleScopedView extends Component {
+  }
+
+  @Tag("div")
+  @RequiresScope("vault:open")
+  @RequiresScope("vault:audit")
+  static class DoubleScopedLayout extends Component implements RouterLayout {
+  }
 
   @Tag("div")
   @RequiresRole("USER")

@@ -991,6 +991,23 @@ interface DocumentService extends DocumentReader, DocumentAdmin {}   // ambiguou
 interface AdminDocumentService extends DocumentReader, DocumentAdmin {} // explicit: ADMIN
 ```
 
+An element carries one restriction only, however it is written. A restriction
+annotation declared `@Repeatable` and written twice is stored by the compiler
+as a single container annotation; until 00.84.30 (SB14) the scanner did not
+recognise that container, so the second `@RequiresScope` meant to tighten a
+method removed its protection altogether. A container of a restriction is now
+refused like two restrictions: the scan fails with an `IllegalStateException`
+and the request, navigation or proxy call is refused, on the element itself
+and on a composed annotation type alike, and a hand-written container with a
+single element counts too. The `@Secured` processor reports the same forms as
+`processing/multiple-security-annotations`. Restriction annotations should not
+be `@Repeatable`; express several values as one array attribute:
+
+```java
+@RequiresScope("vault:open") @RequiresScope("vault:audit") String export();  // refused
+@RequiresScopes({"vault:open", "vault:audit"})              String export();  // one restriction
+```
+
 ## Method Security — runtime vs. compile-time
 
 For non-navigation enforcement (CLI services, REST handlers, plain-Java

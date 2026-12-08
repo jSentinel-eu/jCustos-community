@@ -38,6 +38,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.annotation.ElementType;
+import java.lang.annotation.Repeatable;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
@@ -372,6 +373,24 @@ class SecuredTest {
     assertEquals(0, delegate.calls.get(), "the delegate must never run");
   }
 
+  // ── SB14: a repeatable restriction written twice ─────────────
+
+  @Test
+  @DisplayName("SB14: an anonymous call of a method carrying @RequiresScope twice never reaches the delegate")
+  void repeatedRestriction_neverReachesTheDelegate() {
+    CountingVault delegate = new CountingVault();
+    ScopedVault secured = SecuredProxy.wrap(ScopedVault.class, delegate);
+
+    for (boolean denyByDefault : new boolean[]{false, true}) {
+      JCustosServiceResolver.setDenyByDefault(denyByDefault);
+      assertThrows(AccessDeniedException.class, secured::one, "one scope: evaluated and denied");
+      IllegalStateException failure = assertThrows(IllegalStateException.class, secured::two,
+          "two scopes used to scan as unrestricted and ran for every caller");
+      assertTrue(failure.getMessage().contains(RequiresScope.class.getName()), failure.getMessage());
+    }
+    assertEquals(0, delegate.calls.get(), "the delegate must never run");
+  }
+
   // ── Helpers ────────────────────────────────────────────────────
 
   private static void bindSubject(String id, Set<RoleName> roles, Set<PermissionName> perms) {
@@ -402,6 +421,45 @@ class SecuredTest {
     @Override public void read() { calls.incrementAndGet(); }
 
     @Override public void purge() { calls.incrementAndGet(); }
+  }
+
+  /** SB14: a consumer-defined, repeatable restriction; nobody holds a scope here. */
+  @Retention(RetentionPolicy.RUNTIME)
+  @Target({ElementType.METHOD, ElementType.TYPE})
+  @Repeatable(RequiresScopes.class)
+  @JCustosAnnotation(DenyAllScopes.class)
+  public @interface RequiresScope {
+    String value();
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @Target({ElementType.METHOD, ElementType.TYPE})
+  public @interface RequiresScopes {
+    RequiresScope[] value();
+  }
+
+  public static class DenyAllScopes implements AccessEvaluator<RequiresScope> {
+    @Override public AccessDecision evaluate(AccessContext context, RequiresScope annotation) {
+      return AccessDecision.deniedWithError(AccessDeniedException.class,
+          "scope " + annotation.value() + " not granted");
+    }
+  }
+
+  public interface ScopedVault {
+    @RequiresScope("vault:open")
+    String one();
+
+    @RequiresScope("vault:open")
+    @RequiresScope("vault:audit")
+    String two();
+  }
+
+  public static class CountingVault implements ScopedVault {
+    final AtomicInteger calls = new AtomicInteger();
+
+    @Override public String one() { calls.incrementAndGet(); return "one"; }
+
+    @Override public String two() { calls.incrementAndGet(); return "two"; }
   }
 
   public interface Service {

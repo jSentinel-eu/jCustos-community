@@ -43,10 +43,13 @@ import javax.annotation.processing.RoundEnvironment;
 import javax.lang.model.element.AnnotationMirror;
 import javax.lang.model.element.AnnotationValue;
 import javax.lang.model.element.Element;
+import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.ArrayType;
+import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.ElementFilter;
@@ -58,6 +61,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.Writer;
 import java.lang.annotation.Annotation;
+import java.lang.annotation.Repeatable;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -150,7 +154,14 @@ import java.util.stream.Stream;
  * annotations (one enforcer call per generated method). At most one
  * restriction annotation may appear on any single element — more than
  * one raises a {@code processing/multiple-security-annotations} compile
- * error (R031), matching the runtime scanner contract.
+ * error (R031), matching the runtime scanner contract. A restriction
+ * annotation declared {@link Repeatable @Repeatable} and written twice is
+ * stored by the compiler as one container annotation; since 00.84.30 (SB14)
+ * every element of such a container counts, so a repeated restriction - and
+ * a hand-written container, even with a single element - is a
+ * {@code processing/multiple-security-annotations} error too, on the element
+ * itself and on a composed annotation type alike. The run-time scanner
+ * refuses the same forms.
  *
  * <p>A restriction annotation on a method the wrapper does not override
  * is a {@code processing/unenforceable-security-annotation} compile
@@ -350,17 +361,34 @@ public final class SecuredAnnotationProcessor
    * scanner resolves it, and is not a second annotation.
    */
   private void verifyAtMostOneSecurityAnnotation(Element element) {
-    List<String> present = restrictionsOn(element).stream()
+    List<Binding> restrictions = restrictionsOn(element);
+    List<String> present = restrictions.stream()
         .map(Binding::display)
         .toList();
-    if (present.size() > 1) {
+    Optional<Binding> repeated = restrictions.stream()
+        .filter(binding -> binding.repeatedIn() != null)
+        .findFirst();
+    if (present.size() == 1 && repeated.isPresent()) {
+      // SB14: a container written by hand with a single element - the run-time scanner
+      // refuses every container of a restriction, so the processor does as well.
+      messager.printMessage(Diagnostic.Kind.ERROR,
+          "processing/multiple-security-annotations: " + element.getSimpleName()
+              + " carries " + present.getFirst() + "; a container of a restriction "
+              + "annotation is refused like a repeated one (matches the runtime "
+              + "one-annotation-per-element scanner contract). Write the restriction once, "
+              + "and put several values in one array attribute.",
+          element);
+    } else if (present.size() > 1) {
       messager.printMessage(Diagnostic.Kind.ERROR,
           "processing/multiple-security-annotations: " + element.getSimpleName()
               + " carries " + present.size() + " security annotations ("
               + String.join(", ", present)
               + "); at most one is allowed per element (matches the runtime "
               + "one-annotation-per-element scanner contract). Keep one, or split "
-              + "the logic across separate methods.",
+              + "the logic across separate methods"
+              + (repeated.isPresent()
+              ? "; a @Repeatable restriction takes several values in one array attribute"
+              : "") + ".",
           element);
     }
   }
@@ -712,6 +740,7 @@ public final class SecuredAnnotationProcessor
       for (AnnotationMirror meta : annotationType.getAnnotationMirrors()) {
         if (meta.getAnnotationType().asElement() instanceof TypeElement metaType
             && !isRestrictionType(metaType)
+            && repeatedRestrictionType(metaType).isEmpty()
             && composesRestriction(metaType, new LinkedHashSet<>())) {
           resolvable = false;
           messager.printMessage(Diagnostic.Kind.ERROR,
@@ -735,7 +764,8 @@ public final class SecuredAnnotationProcessor
 
   /**
    * Whether an annotation of {@code annotationType} brings a restriction with it at
-   * any depth. {@code visited} breaks the cycles annotation types may form.
+   * any depth - a container of a restriction (SB14) included. {@code visited} breaks
+   * the cycles annotation types may form.
    */
   private boolean composesRestriction(TypeElement annotationType, Set<TypeElement> visited) {
     if (!visited.add(annotationType)) {
@@ -743,11 +773,75 @@ public final class SecuredAnnotationProcessor
     }
     for (AnnotationMirror meta : annotationType.getAnnotationMirrors()) {
       if (meta.getAnnotationType().asElement() instanceof TypeElement metaType
-          && (isRestrictionType(metaType) || composesRestriction(metaType, visited))) {
+          && (isRestrictionType(metaType) || composesRestriction(metaType, visited)
+          || containedRepeatable(metaType)
+          .filter(contained -> isRestrictionType(contained)
+              || composesRestriction(contained, visited))
+          .isPresent())) {
         return true;
       }
     }
     return false;
+  }
+
+  /**
+   * SB14 (CWE-862): the restriction type {@code annotationType} is the container of, if
+   * it is one - the run-time scanner's criteria: {@code value()} returns {@code T[]}, and
+   * {@code T} is {@link Repeatable @Repeatable} with {@code annotationType} as its
+   * container, and {@code T} is a restriction or composes one.
+   */
+  private Optional<TypeElement> repeatedRestrictionType(TypeElement annotationType) {
+    return containedRepeatable(annotationType)
+        .filter(contained -> isRestrictionType(contained)
+            || composesRestriction(contained, new LinkedHashSet<>()));
+  }
+
+  /** The repeatable annotation type {@code annotationType} is the container of, if any. */
+  private Optional<TypeElement> containedRepeatable(TypeElement annotationType) {
+    for (ExecutableElement member : ElementFilter.methodsIn(annotationType.getEnclosedElements())) {
+      if (!member.getSimpleName().contentEquals("value")
+          || !(member.getReturnType() instanceof ArrayType array)
+          || !(array.getComponentType() instanceof DeclaredType component)
+          || !(component.asElement() instanceof TypeElement contained)
+          || contained.getKind() != ElementKind.ANNOTATION_TYPE) {
+        continue;
+      }
+      for (AnnotationMirror meta : contained.getAnnotationMirrors()) {
+        if (meta.getAnnotationType().asElement() instanceof TypeElement metaType
+            && metaType.getQualifiedName().contentEquals(Repeatable.class.getCanonicalName())
+            && annotationValue(meta, "value") instanceof TypeMirror container
+            && typeUtils.isSameType(typeUtils.erasure(container),
+            typeUtils.erasure(annotationType.asType()))) {
+          return Optional.of(contained);
+        }
+      }
+    }
+    return Optional.empty();
+  }
+
+  /** The explicitly written value of the member {@code name} of {@code mirror}, or {@code null}. */
+  private static Object annotationValue(AnnotationMirror mirror, String name) {
+    for (Map.Entry<? extends ExecutableElement, ? extends AnnotationValue> entry
+        : mirror.getElementValues().entrySet()) {
+      if (entry.getKey().getSimpleName().contentEquals(name)) {
+        return entry.getValue().getValue();
+      }
+    }
+    return null;
+  }
+
+  /** The annotations held by the container {@code mirror} in its {@code value()}. */
+  private static List<AnnotationMirror> containedMirrors(AnnotationMirror mirror) {
+    List<AnnotationMirror> contained = new ArrayList<>();
+    if (annotationValue(mirror, "value") instanceof List<?> values) {
+      for (Object value : values) {
+        if (value instanceof AnnotationValue element
+            && element.getValue() instanceof AnnotationMirror annotation) {
+          contained.add(annotation);
+        }
+      }
+    }
+    return contained;
   }
 
   /**
@@ -806,13 +900,18 @@ public final class SecuredAnnotationProcessor
    * @param composedOf     for a composed annotation the restriction annotation on
    *                       its type, otherwise {@code null}; a composed restriction
    *                       is never lowered natively
+   * @param repeatedIn     the container annotation type the binding was found in - a
+   *                       {@code @Repeatable} annotation written more than once, or a
+   *                       container written by hand (SB14) - otherwise {@code null}
    */
-  private record Binding(TypeElement annotationType, boolean evaluatorBound, TypeElement composedOf) {
+  private record Binding(TypeElement annotationType, boolean evaluatorBound, TypeElement composedOf,
+                         TypeElement repeatedIn) {
 
     String display() {
-      return composedOf == null
+      String shown = composedOf == null
           ? "@" + annotationType.getSimpleName()
           : "@" + annotationType.getSimpleName() + " (composed of @" + composedOf.getSimpleName() + ")";
+      return repeatedIn == null ? shown : shown + " [in container @" + repeatedIn.getSimpleName() + "]";
     }
   }
 
@@ -822,20 +921,67 @@ public final class SecuredAnnotationProcessor
       if (!(mirror.getAnnotationType().asElement() instanceof TypeElement annotationType)) {
         continue;
       }
-      jCustosAnnotationOf(annotationType).ifPresent(binding ->
-          bindings.add(new Binding(annotationType, bindsEvaluator(binding), null)));
-      // JS-SEC-154 (CWE-862): the run-time scanner resolves a composed annotation such as
-      // `@RequiresRole("ADMIN") @interface AdminOnly` one level deep. The processor did not:
-      // on a class with a native class-level restriction it lowered the class restriction for
-      // such a method, and the wrapper granted what SecuredProxy denied.
-      for (AnnotationMirror meta : annotationType.getAnnotationMirrors()) {
-        if (meta.getAnnotationType().asElement() instanceof TypeElement metaType) {
-          jCustosAnnotationOf(metaType).ifPresent(binding ->
-              bindings.add(new Binding(annotationType, bindsEvaluator(binding), metaType)));
+      // SB14 (CWE-862): a @Repeatable restriction written twice reaches the processor as one
+      // container annotation, which is no restriction itself. Every annotation it holds
+      // counts as written on the element, so two of them are two restrictions.
+      Optional<TypeElement> repeated = repeatedRestrictionType(annotationType);
+      if (repeated.isPresent()) {
+        List<AnnotationMirror> held = containedMirrors(mirror);
+        for (AnnotationMirror contained : held) {
+          if (contained.getAnnotationType().asElement() instanceof TypeElement containedType) {
+            addBindings(containedType, annotationType, bindings);
+          }
         }
+        if (held.isEmpty()) {
+          // An empty container is refused at run time as well; count it so it is reported.
+          bindings.add(new Binding(repeated.get(), true, null, annotationType));
+        }
+        continue;
       }
+      addBindings(annotationType, null, bindings);
     }
     return bindings;
+  }
+
+  /**
+   * The bindings an annotation of {@code annotationType} written on an element brings:
+   * its own restriction, and those of a composed annotation one level deep.
+   *
+   * @param repeatedIn the container the annotation was found in, or {@code null}
+   */
+  private void addBindings(TypeElement annotationType, TypeElement repeatedIn, List<Binding> bindings) {
+    jCustosAnnotationOf(annotationType).ifPresent(binding ->
+        bindings.add(new Binding(annotationType, bindsEvaluator(binding), null, repeatedIn)));
+    // JS-SEC-154 (CWE-862): the run-time scanner resolves a composed annotation such as
+    // `@RequiresRole("ADMIN") @interface AdminOnly` one level deep. The processor did not:
+    // on a class with a native class-level restriction it lowered the class restriction for
+    // such a method, and the wrapper granted what SecuredProxy denied.
+    for (AnnotationMirror meta : annotationType.getAnnotationMirrors()) {
+      if (!(meta.getAnnotationType().asElement() instanceof TypeElement metaType)) {
+        continue;
+      }
+      Optional<TypeElement> repeatedMeta = repeatedRestrictionType(metaType);
+      if (repeatedMeta.isPresent()) {
+        // SB14: the composed type carries the restriction repeatedly, as a container.
+        List<AnnotationMirror> held = containedMirrors(meta);
+        if (held.isEmpty()) {
+          bindings.add(new Binding(annotationType, true, repeatedMeta.get(), metaType));
+        }
+        for (AnnotationMirror contained : held) {
+          if (contained.getAnnotationType().asElement() instanceof TypeElement containedType) {
+            // A contained annotation that composes a restriction itself counts as one: the
+            // run-time scanner refuses the container either way.
+            boolean evaluatorBound = jCustosAnnotationOf(containedType)
+                .map(this::bindsEvaluator)
+                .orElse(true);
+            bindings.add(new Binding(annotationType, evaluatorBound, containedType, metaType));
+          }
+        }
+        continue;
+      }
+      jCustosAnnotationOf(metaType).ifPresent(binding -> bindings.add(
+          new Binding(annotationType, bindsEvaluator(binding), metaType, repeatedIn)));
+    }
   }
 
   /** The {@code @JCustosAnnotation} on {@code annotationType}, if it carries one. */

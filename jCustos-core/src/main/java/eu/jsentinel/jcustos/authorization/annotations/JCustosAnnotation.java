@@ -65,6 +65,15 @@ import java.lang.annotation.*;
  *     public class AdminView extends Div {
  * }
  * </pre>
+ * <p>
+ * A restriction annotation should not be {@link Repeatable @Repeatable}; several values
+ * belong in one array attribute, as {@code VisibleTo} above could take
+ * {@code UserRoleDescription[]}. An element carries one restriction only, and a
+ * repeatable restriction written twice is stored by the compiler as a container
+ * annotation, which the scanner refuses with {@link IllegalStateException} - as it
+ * refuses a hand-written container of a restriction - and the {@code @Secured}
+ * processor reports as {@code processing/multiple-security-annotations} (SB14, since
+ * 00.84.30).
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.ANNOTATION_TYPE)

@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
 
 import java.lang.annotation.Annotation;
+import java.lang.annotation.Repeatable;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -61,6 +62,17 @@ import java.util.concurrent.ConcurrentHashMap;
  * treating the element as unrestricted would open what its author meant to close
  * (since 00.84.00). An element may carry one restriction only, however it is
  * written; a second one raises {@link IllegalStateException}.
+ * <p>
+ * <strong>Repeated restrictions (SB14, CWE-862).</strong> A restriction annotation type
+ * declared {@link Repeatable @Repeatable} and written twice on one element is stored by
+ * the compiler as a single <em>container</em> annotation, and the container type carries
+ * no {@link JCustosAnnotation}. The scanner used to see neither restriction, so adding a
+ * second {@code @RequiresScope} to tighten a method removed its protection altogether.
+ * A container of a restriction - or of an annotation that composes one - now raises
+ * {@link IllegalStateException}, whether the compiler wrote it for a repeated annotation
+ * or the author wrote it by hand with a single element, on the element itself and on a
+ * composed annotation type alike. Restriction annotations should not be
+ * {@code @Repeatable}; several values belong in one array attribute (since 00.84.30).
  * <p>
  * <strong>Several supertypes (SB12, CWE-863).</strong> A class or interface without a
  * restriction of its own considers its superclass and every interface it names directly,
@@ -126,7 +138,8 @@ public final class JCustosAnnotationScanner {
    *
    * @param navigationTarget the class to scan
    * @return the pair, or empty if no restriction annotation is present
-   * @throws IllegalStateException if more than one restriction annotation is found
+   * @throws IllegalStateException if more than one restriction annotation is found, or
+   *                               a repeatable restriction is repeated (SB14)
    */
   public Optional<AnnotationAccessEvaluatorPair<Annotation>> scan(Class<?> navigationTarget) {
     return scan((AnnotatedElement) navigationTarget);
@@ -141,7 +154,8 @@ public final class JCustosAnnotationScanner {
    *
    * @param method the method to scan
    * @return the pair, or empty if no restriction annotation is present
-   * @throws IllegalStateException if more than one restriction annotation is found
+   * @throws IllegalStateException if more than one restriction annotation is found, or
+   *                               a repeatable restriction is repeated (SB14)
    */
   public Optional<AnnotationAccessEvaluatorPair<Annotation>> scan(Method method) {
     return scan((AnnotatedElement) method);
@@ -166,7 +180,8 @@ public final class JCustosAnnotationScanner {
    * @throws IllegalArgumentException if {@code handlerClass} is not a subtype of the
    *                                  class that declares {@code method}
    * @throws IllegalStateException    if more than one restriction annotation is found on
-   *                                  one element
+   *                                  one element, or a repeatable restriction is repeated
+   *                                  on one (SB14)
    * @since 00.84.00
    */
   public Optional<AnnotationAccessEvaluatorPair<Annotation>> scan(Method method, Class<?> handlerClass) {
@@ -253,7 +268,8 @@ public final class JCustosAnnotationScanner {
    *
    * @param element the annotated element to scan
    * @return the pair, or empty if no restriction annotation is present
-   * @throws IllegalStateException if more than one restriction annotation is found
+   * @throws IllegalStateException if more than one restriction annotation is found, or
+   *                               a repeatable restriction is repeated (SB14)
    */
   public Optional<AnnotationAccessEvaluatorPair<Annotation>> scan(AnnotatedElement element) {
     return cache.computeIfAbsent(element, this::doScan);
@@ -535,6 +551,14 @@ public final class JCustosAnnotationScanner {
     // than one".
     List<Annotation> list = new ArrayList<>();
     for (Annotation declared : element.getDeclaredAnnotations()) {
+      // SB14 (CWE-862): a repeatable restriction written twice reaches us as its container,
+      // which is no restriction itself - the element used to scan as unrestricted.
+      Optional<Class<? extends Annotation>> repeated = repeatedRestrictionType(declared.annotationType());
+      if (repeated.isPresent()) {
+        throw new IllegalStateException("@" + repeated.get().getName() + " is repeated on "
+            + element + " (container @" + declared.annotationType().getName() + "); "
+            + ONE_RESTRICTION_ONLY);
+      }
       if (isRestriction(declared)) {
         list.add(declared);
       }
@@ -548,7 +572,16 @@ public final class JCustosAnnotationScanner {
       for (Annotation meta : declared.annotationType().getDeclaredAnnotations()) {
         if (isRestriction(meta)) {
           list.add(meta);
-        } else if (composesRestriction(meta.annotationType(), new HashSet<>())) {
+          continue;
+        }
+        Optional<Class<? extends Annotation>> repeatedMeta = repeatedRestrictionType(meta.annotationType());
+        if (repeatedMeta.isPresent()) {
+          // SB14: the composed type carries the restriction repeatedly, as a container.
+          throw new IllegalStateException("@" + declared.annotationType().getName() + " on "
+              + element + " carries @" + repeatedMeta.get().getName() + " repeatedly (container @"
+              + meta.annotationType().getName() + "); " + ONE_RESTRICTION_ONLY);
+        }
+        if (composesRestriction(meta.annotationType(), new HashSet<>())) {
           // A restriction two or more levels away is not resolved. Answering "no
           // restriction" would open the element; failing closed is the only safe answer.
           throw new IllegalStateException("@" + declared.annotationType().getName()
@@ -575,6 +608,61 @@ public final class JCustosAnnotationScanner {
     };
   }
 
+  /** The remedy every SB14 message ends with. */
+  private static final String ONE_RESTRICTION_ONLY = "an element may carry one restriction"
+      + " only, however it is written. Combine the values in one annotation (e.g. an array"
+      + " attribute).";
+
+  /**
+   * SB14: per annotation type, the repeatable annotation type it is the container of - the
+   * structural part of {@link #repeatedRestrictionType}, which depends on nothing but the
+   * type. A {@link ClassValue} keeps the cache from pinning the class loader of an
+   * application annotation.
+   */
+  private static final ClassValue<Optional<Class<? extends Annotation>>> CONTAINED =
+      new ClassValue<>() {
+        @Override
+        protected Optional<Class<? extends Annotation>> computeValue(Class<?> type) {
+          return containedRepeatable(type);
+        }
+      };
+
+  /**
+   * SB14 (CWE-862): the restriction type {@code type} is the container of, if it is one.
+   * {@code type} is a container of {@code T} when its {@code value()} returns {@code T[]}
+   * and {@code T} is {@link Repeatable @Repeatable} with {@code type} as its container -
+   * the form the compiler stores for an annotation written more than once. Only a container
+   * of a restriction, or of an annotation that composes one, is reported.
+   */
+  private static Optional<Class<? extends Annotation>> repeatedRestrictionType(
+      Class<? extends Annotation> type) {
+    return CONTAINED.get(type)
+        .filter(contained -> isRestrictionType(contained)
+            || composesRestriction(contained, new HashSet<>()));
+  }
+
+  /** The structural container check behind {@link #CONTAINED}. */
+  private static Optional<Class<? extends Annotation>> containedRepeatable(Class<?> type) {
+    if (!type.isAnnotation()) {
+      return Optional.empty();
+    }
+    Class<?> returnType;
+    try {
+      returnType = type.getDeclaredMethod("value").getReturnType();
+    } catch (NoSuchMethodException noValue) {
+      return Optional.empty();
+    }
+    Class<?> component = returnType.getComponentType();
+    if (component == null || !component.isAnnotation()) {
+      return Optional.empty();
+    }
+    Repeatable repeatable = component.getAnnotation(Repeatable.class);
+    if (repeatable == null || repeatable.value() != type) {
+      return Optional.empty();
+    }
+    return Optional.of(component.asSubclass(Annotation.class));
+  }
+
   private static boolean isRestriction(Annotation annotation) {
     return isRestrictionType(annotation.annotationType());
   }
@@ -593,9 +681,9 @@ public final class JCustosAnnotationScanner {
 
   /**
    * Whether an annotation of {@code type} brings a restriction with it at any depth: a
-   * restriction annotation on {@code type}, or an annotation on {@code type} that composes
-   * one in turn. {@code visited} breaks the cycles annotation types may form
-   * ({@code @Documented} is documented).
+   * restriction annotation on {@code type}, an annotation on {@code type} that composes
+   * one in turn, or a container of either (SB14). {@code visited} breaks the cycles
+   * annotation types may form ({@code @Documented} is documented).
    */
   private static boolean composesRestriction(Class<? extends Annotation> type,
       Set<Class<?>> visited) {
@@ -604,6 +692,11 @@ public final class JCustosAnnotationScanner {
     }
     for (Annotation meta : type.getDeclaredAnnotations()) {
       if (isRestriction(meta) || composesRestriction(meta.annotationType(), visited)) {
+        return true;
+      }
+      Optional<Class<? extends Annotation>> contained = CONTAINED.get(meta.annotationType());
+      if (contained.isPresent() && (isRestrictionType(contained.get())
+          || composesRestriction(contained.get(), visited))) {
         return true;
       }
     }
