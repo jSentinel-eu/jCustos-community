@@ -43,6 +43,32 @@
  * suites — a larger piece of work than the per-type promotions of V00.83
  * and deliberately not bundled with them.
  *
+ * <p><strong>Field length (SB54, since 00.84.30).</strong> The event id,
+ * event type, tenant and subject an event contributes to its signed envelope
+ * are bounded by {@link eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits}
+ * ({@value eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits#DEFAULT_MAX_FIELD_LENGTH}
+ * UTF-16 code units unless the pipeline is configured otherwise): the
+ * publish pipeline rejects a longer field before it reserves a sequence, with
+ * reason {@code field-too-long}, and the event is not delivered. A subject
+ * taken from untrusted input — a login name that was typed in, a federated
+ * identifier made of issuer and {@code sub} — must therefore be bounded as
+ * the <em>last</em> step before it enters an event, with
+ * {@link eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits#boundOrHash(String, int)}:
+ * a value within the bound stays as it is, a longer one becomes a
+ * fixed-length SHA-256 key.
+ *
+ * <p>Normalising alone does not bound a name.
+ * {@code SubjectKeyCanonicalizer.defaults()} hashes only an <em>input</em>
+ * longer than 256 code units; a shorter input is NFKC-normalised, and NFKC
+ * can expand one character to eighteen — 256 times U+FDFA comes out 4 608
+ * code units long. An attacker who types such a name would see exactly their
+ * own {@code LoginFailed} event rejected. Canonicalise first, then bound:
+ *
+ * <pre>{@code
+ * String key = SubjectKeyCanonicalizer.defaults().canonicalize(typedName);
+ * SubjectId subject = SubjectId.of(EnvelopeFieldLimits.boundOrHash(key));
+ * }</pre>
+ *
  * @since 00.75.00
  */
 package eu.jsentinel.jcustos.events.api;

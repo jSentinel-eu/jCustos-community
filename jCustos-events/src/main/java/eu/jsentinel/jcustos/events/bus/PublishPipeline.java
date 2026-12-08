@@ -28,6 +28,7 @@ package eu.jsentinel.jcustos.events.bus;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.CorrelationId;
+import eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
 import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.EventSequence;
@@ -74,6 +75,23 @@ import java.util.function.Supplier;
  * the same {@link JCustosEventSequenceStore}, because their locks would not
  * see each other.
  *
+ * <p><strong>Field length (SB54, since 00.84.30).</strong> Every textual
+ * field of the envelope is checked against a length bound
+ * ({@link EnvelopeFieldLimits#DEFAULT_MAX_FIELD_LENGTH} unless configured)
+ * before the sequence is reserved: the event id, event type, tenant, subject
+ * and occurrence time the event supplies, and the signing key id, signature
+ * algorithm id, payload content type, payload hash algorithm and payload hash
+ * the wiring supplies. The producer id is checked once at construction, and
+ * the bound must hold the fields the pipeline generates itself (random UUIDs
+ * and timestamps, at most 37 code units).
+ * The bound is the one the
+ * {@link eu.jsentinel.jcustos.events.wire.EnvelopeWireCodec} applies on
+ * encode and decode: an envelope this pipeline signs can be decoded by every
+ * consumer with the same bound, and an over-long field is rejected with
+ * {@link SelfObservabilityEvents#REASON_FIELD_TOO_LONG} instead of becoming
+ * an envelope no consumer accepts — a hole that a strict consumer never gets
+ * past. Producer and consumers must be configured with the same bound.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
@@ -92,6 +110,15 @@ public final class PublishPipeline {
   private final JCustosEventProducerPolicy producerPolicy;
   private final Duration ttl;
   private final Supplier<Instant> clock;
+  private final int maxFieldLength;
+
+  /**
+   * Longest value, in UTF-16 code units, of a field this pipeline generates
+   * itself: the envelope and correlation ids are random UUIDs (36), issuedAt
+   * and expiresAt are {@link Instant#toString()} values (at most 37, for
+   * {@link Instant#MAX}). The field bound may not be smaller (SB54).
+   */
+  static final int GENERATED_FIELD_MAX_LENGTH = 37;
   // SB53 (CWE-362): bounded table of striped locks, indexed by the tenant's
   // hash — never an unbounded map per tenant. Two tenants on one stripe merely
   // serialise against each other; correctness only needs one tenant to map to
@@ -106,13 +133,42 @@ public final class PublishPipeline {
    *     configured, ER27), so keep it within the consumers' maximum
    * @throws IllegalArgumentException if {@code ttl} is negative (since
    *     00.84.00 — such an envelope would end its acceptance window before it
-   *     begins)
+   *     begins), or if the producer id is longer than
+   *     {@link EnvelopeFieldLimits#DEFAULT_MAX_FIELD_LENGTH} (since 00.84.30)
    */
   public PublishPipeline(JCustosEventSigningKeyProvider signingKeyProvider,
       JCustosEventCanonicalizer canonicalizer, PayloadCodec codec,
       PayloadHashAlgorithm hashAlgorithm, EventProducerId producerId,
       JCustosEventSequenceStore sequenceStore, JCustosEventReplayStore replayStore,
       JCustosEventProducerPolicy producerPolicy, Duration ttl, Supplier<Instant> clock) {
+    this(signingKeyProvider, canonicalizer, codec, hashAlgorithm, producerId, sequenceStore,
+        replayStore, producerPolicy, ttl, clock, EnvelopeFieldLimits.DEFAULT_MAX_FIELD_LENGTH);
+  }
+
+  /**
+   * Creates a pipeline with an explicit field-length bound (SB54). Raise it
+   * only for installations whose identifiers — typically subject ids — are
+   * legitimately longer than the default, and configure every consumer's
+   * {@link eu.jsentinel.jcustos.events.wire.EnvelopeWireCodec} with the same
+   * value ({@code new EnvelopeWireCodec(maxFieldLength)}); otherwise the
+   * consumers refuse what this pipeline signs.
+   *
+   * @param maxFieldLength the upper bound, in UTF-16 code units, for the event
+   *     textual fields of every envelope; at least
+   *     37, the length of the timestamps
+   *     and random ids the pipeline generates
+   * @throws IllegalArgumentException if {@code ttl} is negative, if
+   *     {@code maxFieldLength} is less than
+   *     37, or if the producer id is longer
+   *     than {@code maxFieldLength}
+   * @since 00.84.30
+   */
+  public PublishPipeline(JCustosEventSigningKeyProvider signingKeyProvider,
+      JCustosEventCanonicalizer canonicalizer, PayloadCodec codec,
+      PayloadHashAlgorithm hashAlgorithm, EventProducerId producerId,
+      JCustosEventSequenceStore sequenceStore, JCustosEventReplayStore replayStore,
+      JCustosEventProducerPolicy producerPolicy, Duration ttl, Supplier<Instant> clock,
+      int maxFieldLength) {
     Objects.requireNonNull(ttl, "ttl");
     if (ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must not be negative, was " + ttl);
@@ -127,6 +183,29 @@ public final class PublishPipeline {
     this.producerPolicy = Objects.requireNonNull(producerPolicy, "producerPolicy");
     this.ttl = Objects.requireNonNull(ttl, "ttl");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.maxFieldLength = EnvelopeFieldLimits.requireValidBound(maxFieldLength);
+    // SB54: the envelope id, correlation id and timestamps are generated in
+    // seal(), after the reservation - the bound must hold them by construction.
+    if (maxFieldLength < GENERATED_FIELD_MAX_LENGTH) {
+      throw new IllegalArgumentException("maxFieldLength must be >= "
+          + GENERATED_FIELD_MAX_LENGTH + " to hold the generated ids and timestamps, was "
+          + maxFieldLength);
+    }
+    // SB54: the producer id is the same for every envelope - an over-long one
+    // is a wiring error, not a per-event rejection.
+    if (!EnvelopeFieldLimits.fits(producerId.value(), maxFieldLength)) {
+      throw new IllegalArgumentException("producerId is too long: "
+          + producerId.value().length() + " characters, at most " + maxFieldLength
+          + " are accepted");
+    }
+  }
+
+  /**
+   * @return the upper bound, in UTF-16 code units, for the textual fields of
+   *     the envelopes this pipeline signs (SB54)
+   */
+  int maxFieldLength() {
+    return maxFieldLength;
   }
 
   /**
@@ -141,9 +220,13 @@ public final class PublishPipeline {
    * @param event the event to wrap
    * @return the signed envelope
    * @throws EventPublishException if the producer may not publish this type,
-   *     or if the event's id, type, tenant or subject is not well-formed
-   *     UTF-16 (JS-SEC-111) — {@link EventPublishException#reason()} tells
-   *     the two apart
+   *     if the event's id, type, tenant or subject is not well-formed
+   *     UTF-16 (JS-SEC-111), or if a textual envelope field — one of those
+   *     four, the occurrence time, or the key id, signature algorithm,
+   *     payload content type or payload hash the wiring supplies — is longer
+   *     than the field bound (SB54, since 00.84.30);
+   *     {@link EventPublishException#reason()} tells the three apart, and no
+   *     sequence is reserved in any of these cases
    */
   public SignedJCustosEventEnvelope toEnvelope(JCustosEvent event) {
     PreparedEvent prepared = prepare(event);
@@ -180,6 +263,19 @@ public final class PublishPipeline {
     requireWellFormed("tenantId", tenantId.value());
     requireWellFormed("subjectId", event.subjectId().value());
 
+    // SB54 (CWE-754, CWE-1284): the same four fields must fit the bound every
+    // consumer's EnvelopeWireCodec applies. An envelope with a longer field
+    // would be numbered and signed here and refused on decode there - a hole
+    // in the sequence that a strict consumer never gets past.
+    requireWithinBound("eventId", event.eventId().value());
+    requireWithinBound("eventType", event.eventType().value());
+    requireWithinBound("tenantId", tenantId.value());
+    requireWithinBound("subjectId", event.subjectId().value());
+    if (event.occurredAt() != null) {
+      // a missing occurrence time is left to the envelope builder, as before
+      requireWithinBound("occurredAt", event.occurredAt().toString());
+    }
+
     // JS-SEC-108 (CWE-754): everything that can fail without a sequence runs
     // BEFORE the reservation — canonicalisation, payload encoding, hashing and
     // the key access. A sequence that was reserved and then lost to an
@@ -194,6 +290,14 @@ public final class PublishPipeline {
     // rotation between the builder stage and the sign stage can never yield an
     // envelope stamped keyId=OLD but signed with NEW private material.
     SigningKeySnapshot signingKey = signingKeyProvider.signingSnapshot();
+    // SB54: the wiring contributes text fields as well - key id, algorithm and
+    // payload descriptors. A key provider, signature algorithm or payload codec
+    // with an over-long id must not produce envelopes no consumer can decode.
+    requireWithinBound("keyId", signingKey.keyId().value());
+    requireWithinBound("signatureAlgorithm", signingKey.algorithm().id().value());
+    requireWithinBound("payloadContentType", codec.contentType().value());
+    requireWithinBound("payloadHashAlgorithm", hashAlgorithm.value());
+    requireWithinBound("canonicalPayloadHash", canonicalPayloadHash);
     return new PreparedEvent(event, tenantId, canonicalPayload, canonicalPayloadHash,
         signingKey);
   }
@@ -327,6 +431,16 @@ public final class PublishPipeline {
       throw new EventPublishException("Event field '" + field
           + "' is not well-formed UTF-16 (unpaired surrogate) and cannot be signed",
           SelfObservabilityEvents.REASON_MALFORMED_TEXT);
+    }
+  }
+
+  // SB54: the message names the field and the lengths only, never the value -
+  // it is caller-supplied and may come from untrusted input.
+  private void requireWithinBound(String field, String value) {
+    if (!EnvelopeFieldLimits.fits(value, maxFieldLength)) {
+      throw new EventPublishException("Event field '" + field + "' is too long: "
+          + value.length() + " characters, at most " + maxFieldLength + " are accepted",
+          SelfObservabilityEvents.REASON_FIELD_TOO_LONG);
     }
   }
 

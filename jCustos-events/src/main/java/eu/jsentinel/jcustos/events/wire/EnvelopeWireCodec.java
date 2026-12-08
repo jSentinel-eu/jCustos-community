@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.CausationId;
 import eu.jsentinel.jcustos.events.api.CorrelationId;
+import eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits;
 import eu.jsentinel.jcustos.events.api.EventEnvelopeId;
 import eu.jsentinel.jcustos.events.api.EventId;
 import eu.jsentinel.jcustos.events.api.EventProducerId;
@@ -92,40 +93,58 @@ public final class EnvelopeWireCodec {
 
   /**
    * Default upper bound, in UTF-16 code units, for every textual envelope
-   * field on decode (JS-SEC-104, CWE-770). Identifiers are UUIDs, short names
-   * or timestamps; without a bound a single field could fill the whole request
-   * body and travel on into alerts, audit entries and log lines.
+   * field on encode and decode (JS-SEC-104, CWE-770; SB54). Identifiers are
+   * UUIDs, short names or timestamps; without a bound a single field could
+   * fill the whole request body and travel on into alerts, audit entries and
+   * log lines. Same value as, and since 00.84.30 defined by,
+   * {@link EnvelopeFieldLimits#DEFAULT_MAX_FIELD_LENGTH}, which the
+   * {@code PublishPipeline} checks before it reserves a sequence.
    *
    * @since 00.84.00
    */
-  public static final int DEFAULT_MAX_FIELD_LENGTH = 256;
+  public static final int DEFAULT_MAX_FIELD_LENGTH = EnvelopeFieldLimits.DEFAULT_MAX_FIELD_LENGTH;
 
   private final int maxFieldLength;
 
-  /** Creates a codec that decodes with {@link #DEFAULT_MAX_FIELD_LENGTH}. */
+  /** Creates a codec that encodes and decodes with {@link #DEFAULT_MAX_FIELD_LENGTH}. */
   public EnvelopeWireCodec() {
     this(DEFAULT_MAX_FIELD_LENGTH);
   }
 
   /**
    * @param maxFieldLength the upper bound, in UTF-16 code units, for every
-   *     textual envelope field on decode — raise it only for installations
-   *     whose identifiers (typically subject ids) are legitimately longer
-   *     than the default; the Base64 payload and signature are not subject
-   *     to it
+   *     textual envelope field on encode and decode — raise it only for
+   *     installations whose identifiers (typically subject ids) are
+   *     legitimately longer than the default, and raise it on the producing
+   *     {@code PublishPipeline} and on every consumer alike; the Base64
+   *     payload and signature are not subject to it
    * @since 00.84.00
    */
   public EnvelopeWireCodec(int maxFieldLength) {
-    if (maxFieldLength < 1) {
-      throw new IllegalArgumentException(
-          "maxFieldLength must be >= 1, was " + maxFieldLength);
-    }
-    this.maxFieldLength = maxFieldLength;
+    this.maxFieldLength = EnvelopeFieldLimits.requireValidBound(maxFieldLength);
   }
 
   /**
+   * @return the upper bound, in UTF-16 code units, this codec applies to every
+   *     textual envelope field on encode and decode
+   * @since 00.84.30
+   */
+  public int maxFieldLength() {
+    return maxFieldLength;
+  }
+
+  /**
+   * Encodes an envelope into its wire form. Since 00.84.30 (SB54) the textual
+   * fields are checked against {@link #maxFieldLength()} first, so this codec
+   * never writes a wire form its own {@link #decode(String)} refuses:
+   * {@code decode(encode(e))} succeeds for every envelope {@code encode}
+   * accepts.
+   *
    * @param envelope the envelope
    * @return its JSON wire form
+   * @throws EventWireException if a textual field is longer than
+   *     {@link #maxFieldLength()} — the message names the field and the
+   *     lengths, never the value
    */
   public String encode(SignedJCustosEventEnvelope envelope) {
     Map<String, Object> f = metadataFields(envelope);
@@ -141,36 +160,47 @@ public final class EnvelopeWireCodec {
    * {@code canonicalPayloadHash} is kept). Not decodable back into an
    * envelope — it is a one-way projection.
    *
+   * <p>Applies the same field bound as {@link #encode(SignedJCustosEventEnvelope)}
+   * (since 00.84.30, SB54), so both projections accept the same envelopes.
+   *
    * @param envelope the envelope
    * @return the metadata-only JSON form
+   * @throws EventWireException if a textual field is longer than
+   *     {@link #maxFieldLength()}
    * @since 00.80.00
    */
   public String encodeMetadata(SignedJCustosEventEnvelope envelope) {
     return WireJson.writeObject(metadataFields(envelope));
   }
 
-  private static Map<String, Object> metadataFields(SignedJCustosEventEnvelope envelope) {
+  // SB54 (CWE-1284): exactly the fields decodeOrThrow reads through str() are
+  // bounded here, so encoder and decoder of one instance accept the same set.
+  private Map<String, Object> metadataFields(SignedJCustosEventEnvelope envelope) {
     Map<String, Object> f = new LinkedHashMap<>();
-    f.put(F_ENVELOPE_ID, envelope.envelopeId().value());
-    f.put(F_EVENT_ID, envelope.eventId().value());
-    f.put(F_EVENT_TYPE, envelope.eventType().value());
-    f.put(F_TENANT_ID, envelope.tenantId().value());
-    f.put(F_SUBJECT_ID, envelope.subjectId().value());
-    f.put(F_PRODUCER_ID, envelope.producerId().value());
-    f.put(F_OCCURRED_AT, envelope.occurredAt().toString());
-    f.put(F_ISSUED_AT, envelope.issuedAt().toString());
-    f.put(F_EXPIRES_AT, envelope.expiresAt().toString());
-    f.put(F_CORRELATION_ID, envelope.correlationId().value());
+    putText(f, F_ENVELOPE_ID, envelope.envelopeId().value());
+    putText(f, F_EVENT_ID, envelope.eventId().value());
+    putText(f, F_EVENT_TYPE, envelope.eventType().value());
+    putText(f, F_TENANT_ID, envelope.tenantId().value());
+    putText(f, F_SUBJECT_ID, envelope.subjectId().value());
+    putText(f, F_PRODUCER_ID, envelope.producerId().value());
+    putText(f, F_OCCURRED_AT, envelope.occurredAt().toString());
+    putText(f, F_ISSUED_AT, envelope.issuedAt().toString());
+    putText(f, F_EXPIRES_AT, envelope.expiresAt().toString());
+    putText(f, F_CORRELATION_ID, envelope.correlationId().value());
     if (envelope.causationId() != null) {
-      f.put(F_CAUSATION_ID, envelope.causationId().value());
+      putText(f, F_CAUSATION_ID, envelope.causationId().value());
     }
     f.put(F_SEQUENCE, envelope.sequence().value());
-    f.put(F_KEY_ID, envelope.keyId().value());
-    f.put(F_SIGNATURE_ALGORITHM, envelope.signatureAlgorithm().value());
-    f.put(F_PAYLOAD_CONTENT_TYPE, envelope.payloadContentType().value());
-    f.put(F_PAYLOAD_HASH_ALGORITHM, envelope.payloadHashAlgorithm().value());
-    f.put(F_CANONICAL_PAYLOAD_HASH, envelope.canonicalPayloadHash());
+    putText(f, F_KEY_ID, envelope.keyId().value());
+    putText(f, F_SIGNATURE_ALGORITHM, envelope.signatureAlgorithm().value());
+    putText(f, F_PAYLOAD_CONTENT_TYPE, envelope.payloadContentType().value());
+    putText(f, F_PAYLOAD_HASH_ALGORITHM, envelope.payloadHashAlgorithm().value());
+    putText(f, F_CANONICAL_PAYLOAD_HASH, envelope.canonicalPayloadHash());
     return f;
+  }
+
+  private void putText(Map<String, Object> f, String key, String value) {
+    f.put(key, requireWithinBound(key, value));
   }
 
   /**
@@ -227,12 +257,17 @@ public final class EnvelopeWireCodec {
   // Textual metadata field: present, a string, and within the length bound.
   // The message carries the field name and the lengths only, never the value.
   private String str(Map<String, Object> f, String key) {
-    String s = raw(f, key);
-    if (s.length() > maxFieldLength) {
-      throw new EventWireException("field '" + key + "' is too long: " + s.length()
+    return requireWithinBound(key, raw(f, key));
+  }
+
+  // One check for both directions; the message carries the field name and the
+  // lengths only, never the value.
+  private String requireWithinBound(String key, String value) {
+    if (!EnvelopeFieldLimits.fits(value, maxFieldLength)) {
+      throw new EventWireException("field '" + key + "' is too long: " + value.length()
           + " characters, at most " + maxFieldLength + " are accepted");
     }
-    return s;
+    return value;
   }
 
   // Base64 body field (payload, signature): bounded by the transport's body

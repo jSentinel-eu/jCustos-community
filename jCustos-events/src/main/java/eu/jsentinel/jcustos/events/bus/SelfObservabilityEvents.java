@@ -147,6 +147,17 @@ public final class SelfObservabilityEvents {
   public static final String REASON_MALFORMED_TEXT = "malformed-text";
 
   /**
+   * Rejection reason on the publish side: a field of the event that would
+   * enter the signed envelope exceeds the wire bound
+   * ({@link eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits}, SB54). The
+   * pipeline rejects before it reserves a sequence, so the rejection leaves
+   * no hole in the producer's stream.
+   *
+   * @since 00.84.30
+   */
+  public static final String REASON_FIELD_TOO_LONG = "field-too-long";
+
+  /**
    * The tenant under which a rejection of an <em>unauthenticated</em> envelope
    * is reported: the system tenant the bus also uses for its other events
    * about itself, never the tenant the envelope claims.

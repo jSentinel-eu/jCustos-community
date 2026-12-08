@@ -61,6 +61,51 @@ keep that guarantee:
 publishes — the sequence follows the order in which the executor runs them —
 but the store and the taps still see ascending sequences.
 
+**Field length (since 00.84.30, SB54).** The event id, event type, tenant and
+subject of an event must fit the wire bound,
+`EnvelopeFieldLimits.DEFAULT_MAX_FIELD_LENGTH` (256 UTF-16 code units). A longer
+field is rejected before a sequence is reserved — `EventPublishException` with
+`reason()` `field-too-long` (`SelfObservabilityEvents.REASON_FIELD_TOO_LONG`),
+reported as an `EnvelopeRejectedEvent` — so it leaves no hole in the stream,
+but the event itself is not delivered. Do not put untrusted names into an event
+as they were typed. Bound them as the last step with
+`EnvelopeFieldLimits.boundOrHash(value[, maxFieldLength])`: a value within the
+bound stays as it is, a longer one becomes `overlong-sha256:` followed by its
+SHA-256 (80 code units, the same for the same name), so the event is published
+and can still be correlated.
+
+Normalising alone is not enough. `SubjectKeyCanonicalizer.defaults()` hashes
+only an *input* longer than 256 code units; a shorter input is NFKC-normalised,
+and NFKC can expand one character to eighteen — `"\uFDFA".repeat(256)` comes out
+4 608 code units long. Without the final bound, an attacker who types such a
+login name would see exactly their own `LoginFailed` event rejected. Canonicalise
+first, then bound:
+
+```java
+String key = SubjectKeyCanonicalizer.defaults().canonicalize(typedName);
+SubjectId subject = SubjectId.of(EnvelopeFieldLimits.boundOrHash(key));
+```
+
+Installations with legitimately longer identifiers configure the same larger
+bound on the producer and on every consumer (and pass it to `boundOrHash`):
+
+```java
+var publish = new PublishPipeline(keys, new RecordReflectionCanonicalizer(),
+    new CanonicalJsonPayloadCodec(), PayloadHashAlgorithm.SHA_256, producer,
+    new InMemorySequenceStore(), new InMemoryReplayStore(), policy,
+    Duration.ofMinutes(5), Instant::now, 512);
+var codec = new EnvelopeWireCodec(512);   // the same bound on every consumer
+```
+
+The codec applies its bound on encode as well: `encode` and `encodeMetadata`
+throw `EventWireException` for a longer field, so `decode(encode(e))` succeeds
+for every envelope `encode` accepts. The pipeline checks the fields its wiring
+contributes in the same way — signing key id, signature algorithm id, payload
+content type, payload hash algorithm and hash — so a custom key provider,
+`SignatureAlgorithm` or `PayloadCodec` with an over-long id is rejected per
+publish instead of leaving holes; it refuses a bound below 37, the length of the
+ids and timestamps it generates itself.
+
 ## 3. Subscribe + publish
 
 ```java
@@ -177,7 +222,11 @@ live need the `ConsumePipeline` constructor that ends in
   may read (JS-SEC-102), and `EventPublishHttpHandler.builder(service,
   guard).producerBinding(...)` names the producers a caller may submit for —
   the deprecated constructors bind nobody, so every submission through them is
-  refused (JS-SEC-101).
+  refused (JS-SEC-101). Build the bridge's `EnvelopeWireCodec` with the bound
+  your producers use: since 00.84.30 (SB54) a stored envelope the codec cannot
+  encode is skipped by the live broadcast (`unencodableEnvelopeCount()`,
+  `events-rest/sse-unencodable`) and by the replay
+  (`events-rest/sse-replay-unencodable`) instead of ending the stream.
 
 ## 7. Feature flag
 

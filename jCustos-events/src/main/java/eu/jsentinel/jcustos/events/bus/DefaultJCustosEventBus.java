@@ -29,6 +29,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.events.api.EnvelopeFieldLimits;
 import eu.jsentinel.jcustos.events.api.EventMetadata;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
 import eu.jsentinel.jcustos.events.api.JCustosEventSeverity;
@@ -107,6 +108,11 @@ public final class DefaultJCustosEventBus
   // (or an equal) publisher twice yields separable registrations.
   private record EnvelopePublisherEntry(SignedEnvelopePublisher publisher) {
   }
+
+  /** Rejected id reported for an event whose tenant or id is malformed (JS-SEC-111). */
+  private static final String MALFORMED_ID = "malformed";
+  /** Rejected id reported for an event whose tenant or id exceeds the field bound (SB54). */
+  private static final String TOO_LONG_ID = "too-long";
 
   /**
    * The envelope-publisher-failure WARN is emitted on the 1st failure and
@@ -358,14 +364,29 @@ public final class DefaultJCustosEventBus
   // producer-policy denial, or (JS-SEC-111) a field that is not well-formed
   // text. In the latter case tenant and id are reported in a form that is
   // safe to carry on: the malformed value itself must not travel into
-  // listeners that sign or hash the event.
+  // listeners that sign or hash the event. SB54: the same holds for a tenant
+  // or id over the field bound - it would make the rejection event itself
+  // unsignable and unencodable for a listener that passes it on.
   private void reportPublishRejected(JCustosEvent event, String reason) {
-    boolean wellFormed = WellFormedText.isWellFormed(event.tenantId().value())
-        && WellFormedText.isWellFormed(event.eventId().value());
+    String tenant = event.tenantId().value();
+    String eventId = event.eventId().value();
+    boolean wellFormed = WellFormedText.isWellFormed(tenant)
+        && WellFormedText.isWellFormed(eventId);
+    int bound = publishPipeline.maxFieldLength();
+    boolean bounded = EnvelopeFieldLimits.fits(tenant, bound)
+        && EnvelopeFieldLimits.fits(eventId, bound);
+    boolean carryOn = wellFormed && bounded;
     EventMetadata meta = EventMetadata.create(
-        wellFormed ? event.tenantId() : TenantId.DEFAULT,
+        carryOn ? event.tenantId() : TenantId.DEFAULT,
         JCustosEvent.SYSTEM_SUBJECT, clock.get(), JCustosEventSeverity.ERROR);
-    publishObservability(new EnvelopeRejectedEvent(meta,
-        wellFormed ? event.eventId().value() : "malformed", reason));
+    String rejectedId;
+    if (!wellFormed) {
+      rejectedId = MALFORMED_ID;
+    } else if (!bounded) {
+      rejectedId = TOO_LONG_ID;
+    } else {
+      rejectedId = eventId;
+    }
+    publishObservability(new EnvelopeRejectedEvent(meta, rejectedId, reason));
   }
 }
