@@ -129,6 +129,13 @@ tokens themselves:
   `MUST_CHANGE` transition via the lifecycle service. For
   service-wide concerns, see `pepper-compromise.md` or
   `algorithm-compromise.md`.
+- `MUST_CHANGE` does not end what the account already holds. If the
+  account may already be taken over, mark it `COMPROMISED` and revoke
+  its sessions, remember-me and refresh tokens and open reset links
+  as described in `account-takeover.md`; a status change does that
+  itself only when the lifecycle service is wired with
+  `RevokingCredentialChangeListener` and the reset store (since
+  V00.84.30).
 
 ## Rollback boundary
 

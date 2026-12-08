@@ -194,6 +194,24 @@ reads the version, the mutation happens, but the bumped version is
 based on the pre-mutation read — race-free because the increment is
 atomic, but logically odd. Keep the order.
 
+### Disabling or locking an account does not bump by itself (SB20)
+
+`VersionBumper.bump(user)` covers role and directory mutations in the
+admin views. Moving an account to `COMPROMISED`, `DISABLED` or `LOCKED`
+through `CredentialLifecycleService.transition(...)` or
+`MassCredentialStatusChange.forceAllToStatus(...)` only blocks the next
+password sign-in: without a listener the user's Vaadin session keeps its
+security version and stays signed in, and remember-me or refresh tokens
+keep working. Build the services the admin code uses with
+`.withCredentialChangeListener(RevokingCredentialChangeListener.builder()
+.versionStore(versionStore).rememberMe(...).refreshTokens(...).build())`
+(the version bump ends the session through the drift check) and, when
+password reset is enabled, `.withResetTokenStore(resetTokenStore)` so that
+open reset links die with `DISABLED` and `COMPROMISED`. Without that
+wiring, call `VersionBumper.bump(user)` after the status change and revoke
+the tokens by hand - see
+`docs/security/credentials/playbooks/account-takeover.md`.
+
 ### HIBP needs network egress
 
 The HIBP checker makes a `GET https://api.pwnedpasswords.com/range/<5-hex-prefix>`

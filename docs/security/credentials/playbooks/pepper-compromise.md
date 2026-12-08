@@ -67,6 +67,15 @@ user base, idle accounts):
   whose audit event was lost. A non-zero count means the incident
   record has to be completed from the report, not from the audit
   stream.
+- `MUST_CHANGE` revokes nothing: sessions and tokens stay valid,
+  and the owner signs in to change the password. If the pepper was
+  compromised together with the password hashes and accounts may
+  already be taken over, shut them with `COMPROMISED` instead and
+  revoke their sessions, remember-me and refresh tokens and reset
+  links as described in `account-takeover.md` (since V00.84.30 the
+  helper does that with `withCredentialChangeListener(...)` and
+  `withResetTokenStore(...)`; `Report.revocationFailures()` counts
+  the accounts where it failed).
 
 ### 4. Decommission the old key (after re-encoding completes)
 

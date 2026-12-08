@@ -28,6 +28,8 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
+import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
@@ -81,6 +83,21 @@ import java.util.Optional;
  * revokes the tokens and raises the security version. A listener that throws
  * is counted in {@link Report#revocationFailures()} and logged, and the run
  * continues with the next account (as for the audit, JS-SEC-077).</p>
+ *
+ * <p><strong>Without a listener a mass status change revokes nothing</strong>
+ * (SB20, CWE-613): sessions, remember-me tokens and refresh tokens issued
+ * before the run stay valid until they expire. For incident response wire
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+ * with the {@link eu.jsentinel.jcustos.session.JCustosVersionStore} of the
+ * sessions and the token services.</p>
+ *
+ * <h2>Reset links (SB20, CWE-613, CWE-640)</h2>
+ * <p>A helper configured with {@link #withResetTokenStore(ResetTokenStore)}
+ * retires the open reset links of every credential it moved to
+ * {@link CredentialStatus#DISABLED} or {@link CredentialStatus#COMPROMISED},
+ * by the same rule as {@code CredentialLifecycleService}
+ * ({@link CredentialLifecycleService#retiresResetLinks}). A failure is logged
+ * and counted in {@link Report#revocationFailures()}; the run continues.</p>
  */
 public final class MassCredentialStatusChange implements HasLogger {
 
@@ -89,23 +106,27 @@ public final class MassCredentialStatusChange implements HasLogger {
   private final Clock clock;
   /** Called for every credential moved to DISABLED, LOCKED or COMPROMISED (SB08). */
   private final CredentialChangeListener changeListener;
+  /** Open reset links are retired here after DISABLED or COMPROMISED (SB20); may be null. */
+  private final ResetTokenStore resetTokenStore;
 
   public MassCredentialStatusChange(
       CredentialStore store,
       JCustosAuditService audit,
       Clock clock) {
-    this(store, audit, clock, CredentialChangeListener.noop());
+    this(store, audit, clock, CredentialChangeListener.noop(), null);
   }
 
   private MassCredentialStatusChange(
       CredentialStore store,
       JCustosAuditService audit,
       Clock clock,
-      CredentialChangeListener changeListener) {
+      CredentialChangeListener changeListener,
+      ResetTokenStore resetTokenStore) {
     this.store = Objects.requireNonNull(store, "store");
     this.audit = Objects.requireNonNull(audit, "audit");
     this.clock = Objects.requireNonNull(clock, "clock");
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
+    this.resetTokenStore = resetTokenStore;
   }
 
   /**
@@ -122,7 +143,23 @@ public final class MassCredentialStatusChange implements HasLogger {
   public MassCredentialStatusChange withCredentialChangeListener(
       CredentialChangeListener listener) {
     return new MassCredentialStatusChange(store, audit, clock,
-        Objects.requireNonNull(listener, "listener"));
+        Objects.requireNonNull(listener, "listener"), resetTokenStore);
+  }
+
+  /**
+   * Returns a copy of this helper that retires the open reset links of every
+   * credential it moves to {@link CredentialStatus#DISABLED} or
+   * {@link CredentialStatus#COMPROMISED} (SB20, CWE-613, CWE-640) - see the
+   * class comment.
+   *
+   * @param resetTokenStore the store the reset service issues its links into; non-null
+   * @return a new helper; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public MassCredentialStatusChange withResetTokenStore(ResetTokenStore resetTokenStore) {
+    return new MassCredentialStatusChange(store, audit, clock, changeListener,
+        Objects.requireNonNull(resetTokenStore, "resetTokenStore"));
   }
 
   /**
@@ -196,10 +233,14 @@ public final class MassCredentialStatusChange implements HasLogger {
           if (!publish(new CredentialStatusChanged(when, username, from, targetStatus, reason))) {
             auditFailures++;
           }
-          // SB08 (CWE-613): a shut account loses its tokens; a failing listener
-          // must not leave the remaining accounts untouched either.
-          if (revocationCause.isPresent()
-              && !notifyListener(u.newRecord().username(), revocationCause.get(), when)) {
+          // SB08, SB20 (CWE-613): a shut account loses its tokens and its open
+          // reset links; a failing step must not leave the remaining accounts
+          // untouched either. A credential counts once, whichever step failed.
+          String account = u.newRecord().username();
+          boolean linksRetired = retireResetLinks(account, from, targetStatus);
+          boolean notified = revocationCause.isEmpty()
+              || notifyListener(account, revocationCause.get(), when);
+          if (!linksRetired || !notified) {
             revocationFailures++;
           }
         }
@@ -213,8 +254,9 @@ public final class MassCredentialStatusChange implements HasLogger {
           + " or a reset has to replace the secret first", rotationRequired, targetStatus);
     }
     if (revocationFailures > 0) {
-      logger().warn("credential/mass-change-revocation-failed: the change listener failed for {}"
-          + " credential(s) moved to {}; their tokens and sessions may still be valid",
+      logger().warn("credential/mass-change-revocation-failed: the change listener or the reset-link"
+          + " retirement failed for {} credential(s) moved to {}; their tokens, sessions or reset"
+          + " links may still be valid",
           revocationFailures, targetStatus);
     }
     return new Report(changed, alreadyAtTarget, notFound, stale, auditFailures, rotationRequired,
@@ -230,6 +272,25 @@ public final class MassCredentialStatusChange implements HasLogger {
       logger().warn("credential/change-listener-failed: listener failed during emergency "
           + "status change of {} ({}): {}", LogFieldScrubber.scrub(username), cause,
           failure.toString());
+      return false;
+    }
+  }
+
+  /** @return {@code false} when the open reset links should have been retired and were not */
+  private boolean retireResetLinks(String username, CredentialStatus from,
+                                   CredentialStatus target) {
+    if (resetTokenStore == null) {
+      return true;
+    }
+    try {
+      if (CredentialLifecycleService.retiresResetLinks(resetTokenStore, username, from, target)) {
+        resetTokenStore.retireOpenTokens(username);
+      }
+      return true;
+    } catch (RuntimeException failure) {
+      logger().warn("credential/status-change-reset-links-not-retired: open reset links of user"
+          + " '{}' could not be retired during the emergency move to {}: {}",
+          LogFieldScrubber.scrub(username), target, failure.toString());
       return false;
     }
   }
@@ -268,9 +329,10 @@ public final class MassCredentialStatusChange implements HasLogger {
    *                         secret that was declared compromised and the target
    *                         would let it sign in (JS-SEC-161); since 00.84.00
    * @param revocationFailures changes after which the configured
-   *                         {@link CredentialChangeListener} threw; they are
-   *                         counted in {@code changed} as well (SB08); since
-   *                         00.84.30
+   *                         {@link CredentialChangeListener} threw (SB08) or
+   *                         the open reset links could not be retired (SB20);
+   *                         a credential counts once, and it is counted in
+   *                         {@code changed} as well; since 00.84.30
    */
   public record Report(int changed, int alreadyAtTarget, int notFound, int stale, int auditFailures,
                        int rotationRequired, int revocationFailures) {

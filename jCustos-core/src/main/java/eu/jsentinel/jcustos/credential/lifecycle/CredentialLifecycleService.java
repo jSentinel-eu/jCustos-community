@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
@@ -97,6 +98,34 @@ import java.util.Set;
  * raises the subject's security version and revokes its remember-me and
  * refresh tokens. Without a listener the service behaves as before 00.84.30,
  * and the caller revokes those artefacts itself.</p>
+ *
+ * <p><strong>Without a listener a status change revokes nothing</strong>
+ * (SB20, CWE-613): a session, remember-me token or refresh token issued before
+ * the account was disabled, locked or marked compromised stays valid until it
+ * expires. An application that uses this service for incident response or
+ * off-boarding wires
+ * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
+ * with the {@link eu.jsentinel.jcustos.session.JCustosVersionStore} of its
+ * sessions and its token services.</p>
+ *
+ * <h2>Reset links (SB20, CWE-613, CWE-640)</h2>
+ * <p>A service configured with {@link #withResetTokenStore(ResetTokenStore)}
+ * retires every open reset link of the account after a successful transition
+ * to {@link CredentialStatus#DISABLED} or {@link CredentialStatus#COMPROMISED}.
+ * The reset service refuses a link while the account has one of those
+ * statuses, but would accept it again after the account was re-enabled within
+ * the lifetime of the link. Links survive one case: the move from
+ * {@code RESET_PENDING} back to {@code COMPROMISED} of a credential that the
+ * reset service took out of {@code COMPROMISED}
+ * ({@link ResetTokenStore#statusBeforeReset} reports {@code COMPROMISED}). The
+ * links open at that point were requested after the compromise was recorded -
+ * they are the designed way out of it - and the reset service itself takes
+ * that transition when the last of them lapses, so retiring there could
+ * strand a link that a concurrent request has just stored. A
+ * {@code RESET_PENDING} an administrator set on a usable account retires its
+ * links like any other status. {@link CredentialStatus#LOCKED} keeps the
+ * links: a temporary lock-out does not stop the owner from resetting the
+ * password.</p>
  */
 public final class CredentialLifecycleService implements HasLogger {
 
@@ -108,23 +137,27 @@ public final class CredentialLifecycleService implements HasLogger {
   private final Clock clock;
   /** Called after a transition to DISABLED, LOCKED or COMPROMISED (SB08); no-op by default. */
   private final CredentialChangeListener changeListener;
+  /** Open reset links are retired here after DISABLED or COMPROMISED (SB20); may be null. */
+  private final ResetTokenStore resetTokenStore;
 
   public CredentialLifecycleService(
       CredentialStore store,
       JCustosAuditService auditService,
       Clock clock) {
-    this(store, auditService, clock, CredentialChangeListener.noop());
+    this(store, auditService, clock, CredentialChangeListener.noop(), null);
   }
 
   private CredentialLifecycleService(
       CredentialStore store,
       JCustosAuditService auditService,
       Clock clock,
-      CredentialChangeListener changeListener) {
+      CredentialChangeListener changeListener,
+      ResetTokenStore resetTokenStore) {
     this.store = Objects.requireNonNull(store, "store");
     this.auditService = Objects.requireNonNull(auditService, "auditService");
     this.clock = Objects.requireNonNull(clock, "clock");
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
+    this.resetTokenStore = resetTokenStore;
   }
 
   /**
@@ -146,7 +179,26 @@ public final class CredentialLifecycleService implements HasLogger {
   public CredentialLifecycleService withCredentialChangeListener(
       CredentialChangeListener listener) {
     return new CredentialLifecycleService(store, auditService, clock,
-        Objects.requireNonNull(listener, "listener"));
+        Objects.requireNonNull(listener, "listener"), resetTokenStore);
+  }
+
+  /**
+   * Returns a copy of this service that retires every open reset link of the
+   * account after a successful transition to {@link CredentialStatus#DISABLED}
+   * or {@link CredentialStatus#COMPROMISED} (SB20, CWE-613, CWE-640), so that
+   * a link requested before the account was shut cannot be redeemed after it
+   * was re-enabled. The links are retired after the status was written; a
+   * failure is logged and does not change the result. See the class comment
+   * for the one transition that keeps the links.
+   *
+   * @param resetTokenStore the store the reset service issues its links into; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public CredentialLifecycleService withResetTokenStore(ResetTokenStore resetTokenStore) {
+    return new CredentialLifecycleService(store, auditService, clock, changeListener,
+        Objects.requireNonNull(resetTokenStore, "resetTokenStore"));
   }
 
   /**
@@ -191,7 +243,9 @@ public final class CredentialLifecycleService implements HasLogger {
    *
    * <p>After a successful transition to {@code DISABLED}, {@code LOCKED} or
    * {@code COMPROMISED} the configured {@link CredentialChangeListener} is
-   * called (SB08, see the class comment).</p>
+   * called (SB08, see the class comment), and after {@code DISABLED} or
+   * {@code COMPROMISED} the open reset links of a configured
+   * {@link ResetTokenStore} are retired (SB20).</p>
    *
    * @param reason optional structural reason key (kept short; audit-only)
    * @throws InvalidStatusTransitionException if {@code expected → target}
@@ -246,7 +300,9 @@ public final class CredentialLifecycleService implements HasLogger {
       safePublish(new CredentialStatusChanged(
           when, username, expected, target, reason));
       // the stored spelling, so a listener keys on the account the store knows
-      notifyShutdown(updated.newRecord().username(), target, when);
+      String account = updated.newRecord().username();
+      retireResetLinks(account, expected, target);
+      notifyShutdown(account, target, when);
     }
     return result;
   }
@@ -267,6 +323,59 @@ public final class CredentialLifecycleService implements HasLogger {
       logger().warn("credential/change-listener-failed: listener failed after user '{}' was "
           + "moved to {}: {}", LogFieldScrubber.scrub(username), target, failure.toString());
     }
+  }
+
+  /**
+   * SB20 (CWE-613, CWE-640): a link requested before the account was shut must
+   * not be redeemable after it is re-enabled. The status is already written; a
+   * failing store is logged, not rethrown.
+   */
+  private void retireResetLinks(String username, CredentialStatus from, CredentialStatus target) {
+    if (resetTokenStore == null) {
+      return;
+    }
+    try {
+      if (!retiresResetLinks(resetTokenStore, username, from, target)) {
+        return;
+      }
+      resetTokenStore.retireOpenTokens(username);
+    } catch (RuntimeException failure) {
+      logger().warn("credential/status-change-reset-links-not-retired: open reset links of user"
+          + " '{}' could not be retired after the move to {}: {}",
+          LogFieldScrubber.scrub(username), target, failure.toString());
+    }
+  }
+
+  /**
+   * Whether a move from {@code from} to {@code target} retires the open reset
+   * links of {@code username}: {@code DISABLED} and {@code COMPROMISED} do,
+   * except the way back from {@code RESET_PENDING} to {@code COMPROMISED} of a
+   * credential the reset service took out of {@code COMPROMISED} - its links
+   * are the designed way out of the compromise (see the class comment). Shared
+   * with {@code MassCredentialStatusChange}.
+   *
+   * @param links    the store the reset service issues its links into; non-null
+   * @param username the stored spelling of the account; non-null
+   * @param from     the status before the move; non-null
+   * @param target   the status after the move; non-null
+   * @return {@code true} when the open links are to be retired
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static boolean retiresResetLinks(ResetTokenStore links, String username,
+                                          CredentialStatus from, CredentialStatus target) {
+    Objects.requireNonNull(links, "links");
+    Objects.requireNonNull(username, "username");
+    Objects.requireNonNull(from, "from");
+    Objects.requireNonNull(target, "target");
+    if (target == CredentialStatus.DISABLED) {
+      return true;
+    }
+    if (target != CredentialStatus.COMPROMISED) {
+      return false;
+    }
+    return from != CredentialStatus.RESET_PENDING
+        || links.statusBeforeReset(username).orElse(null) != CredentialStatus.COMPROMISED;
   }
 
   private void safePublish(CredentialStatusChanged event) {

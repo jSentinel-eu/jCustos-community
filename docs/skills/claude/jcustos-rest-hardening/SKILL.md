@@ -65,6 +65,19 @@ and build the `CredentialLifecycleService` that disables accounts with
 change revokes the tokens and bumps the version in one step. Without the
 gate the services do not look at the account at all.
 
+**A status change alone revokes nothing (SB20).** Moving an account to
+`COMPROMISED`, `DISABLED` or `LOCKED` through `CredentialLifecycleService`
+or `MassCredentialStatusChange` only blocks the next password sign-in;
+without the listener, sessions, remember-me and refresh tokens issued
+before stay valid until they expire. Also pass
+`.withResetTokenStore(resetTokenStore)` to both services when the project
+uses `PasswordResetService`: open reset links are then retired after
+`DISABLED` and `COMPROMISED` and cannot be redeemed once the account is
+re-enabled. Incident steps, including revoking by hand
+(`JCustosVersionStore.increment`, `StoreBackedRememberMeService.revokeAll`,
+`TokenService.revokeAll`, `ResetTokenStore.retireOpenTokens`), are in the
+playbook `docs/security/credentials/playbooks/account-takeover.md`.
+
 ## Pitfall
 
 The `RestJCustosVersionFilter` reads the snapshot from the token

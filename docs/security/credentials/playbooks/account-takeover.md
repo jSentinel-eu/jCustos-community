@@ -1,0 +1,140 @@
+# Playbook — Account Takeover and Off-boarding
+
+Status: draft — V00.84.30
+CWE: CWE-613 (Insufficient Session Expiration), CWE-284 (Improper
+Access Control), CWE-640 (Weak Password Recovery Mechanism)
+
+## Trigger
+
+One or more of:
+
+- An account was taken over: a leaked password was used, the owner
+  reports activity they did not start, audit shows sign-ins from an
+  unexpected client.
+- A member of staff leaves, possibly under irregular circumstances,
+  and still holds a session, a remember-me cookie or a refresh token.
+- A set of accounts is affected by the same incident (credential
+  stuffing, a leaked export).
+
+## Pre-conditions
+
+- The deployment shuts accounts through
+  `CredentialLifecycleService.transition(...)` (one account) or
+  `MassCredentialStatusChange.forceAllToStatus(...)` (a set of
+  accounts, with an `EmergencyPolicyOverride`).
+- It issues at least one of the framework's access artefacts:
+  sessions with a security version (`JCustosVersionStore`),
+  remember-me tokens (`StoreBackedRememberMeService`), refresh tokens
+  (`TokenService`, e.g. via `.refreshTokens(...)` in the DX
+  bootstrap), password-reset links (`PasswordResetService`).
+
+## What a status change does — and what it does not do
+
+Moving an account to `COMPROMISED`, `DISABLED` or `LOCKED` blocks the
+next **password** sign-in. It does **not**, by itself, end what the
+account already holds: sessions, remember-me tokens and refresh tokens
+issued before the change stay valid until they expire. Audit shows
+`CredentialStatusChanged` and the administration UI shows the account
+as compromised or disabled either way, so the status alone gives a
+false picture of the incident.
+
+Since V00.84.30 (SB08, SB20) both services take the revocation as part
+of the change when they are wired for it:
+
+| Wiring | Effect after `COMPROMISED`, `DISABLED`, `LOCKED` |
+|---|---|
+| `withCredentialChangeListener(RevokingCredentialChangeListener)` | security version of the subject raised (every session that captured the older version is refused by the version check), `StoreBackedRememberMeService.revokeAll`, `TokenService.revokeAll` |
+| `withResetTokenStore(resetTokenStore)` | open reset links retired after `DISABLED` and `COMPROMISED`, so that a link requested before the lock-out cannot be redeemed after the account is re-enabled; `LOCKED` keeps them |
+| `TokenService` / `StoreBackedRememberMeService` `.withSignInGate(CredentialStatusSignInGate)` | renewal of a refresh or remember-me token refused for an account whose status blocks sign-in (SB08) |
+
+`MUST_CHANGE` and `RESET_PENDING` revoke nothing: the first still lets
+the owner sign in to change the password, the second is set by an
+anonymous reset request on a `COMPROMISED` account, whose artefacts
+were already revoked when it was marked.
+
+## Response
+
+### 1. Shut the account
+
+- Takeover: `lifecycle.transition(user, current, COMPROMISED,
+  "<incident id>")`. The password counts as known to the attacker;
+  the way out is a reset or a forced change, which write a new secret.
+- Off-boarding: `lifecycle.transition(user, current, DISABLED,
+  "<ticket id>")`.
+- A set of accounts: `MassCredentialStatusChange.forceAllToStatus(
+  users, COMPROMISED, override)` with the incident id in the override.
+  `Report.revocationFailures()` counts the accounts after which the
+  listener or the reset-link retirement failed; the run continues with
+  the next account.
+
+### 2. Check the revocation
+
+With the listener wired:
+
+- The security version of the subject is one higher than before
+  (`JCustosVersionStore.current(key)`); a request with an older
+  session is answered with `401` and a `SessionStale` audit event.
+- The remember-me and refresh-token stores hold no record of the
+  subject any more.
+- Open reset links of the account have the status `EXPIRED` (with a
+  reset store wired, after `DISABLED` and `COMPROMISED`).
+- `Report.revocationFailures()` is `0`. A non-zero count names how
+  many accounts still need step 3; the log carries
+  `credential/mass-change-revocation-failed`,
+  `credential/change-listener-failed` or
+  `credential/status-change-reset-links-not-retired` with the scrubbed
+  user name.
+- `credential/change-revoked-nothing` in the log means that no
+  remember-me or refresh token was found for the subject the listener
+  derived from the user name. If the tokens are issued for a user id
+  rather than the name, configure
+  `RevokingCredentialChangeListener.Builder.subjectResolver(...)`.
+
+### 3. Without the listener: revoke by hand
+
+A deployment that has not wired the listener, or an account for which
+step 2 reported a failure, revokes explicitly through its admin path:
+
+- `JCustosVersionStore.increment(new JCustosVersionKey(tenant, subject))`
+- `StoreBackedRememberMeService.revokeAll(subject)`
+- `TokenService.revokeAll(subject)`
+- `ResetTokenStore.retireOpenTokens(username)` (the stored spelling of
+  the user name)
+
+Revoking twice is harmless; the security version then rises by two.
+
+### 4. Restore the account
+
+- `COMPROMISED`: the owner or an operator requests a new reset link;
+  consuming it writes a new secret and returns the account to
+  `ACTIVE`. A link requested **after** the account was marked
+  compromised is the designed way out and is not retired.
+- `DISABLED`: re-enable with `transition(user, DISABLED, ACTIVE, ...)`
+  or, safer, `DISABLED -> MUST_CHANGE`. Links requested before the
+  account was disabled stay dead when a reset store is wired.
+
+## Rollback boundary
+
+- The status change is reversible through the lifecycle state machine.
+- The revocation is **not**: revoked tokens and drifted sessions stay
+  invalid, the owner signs in again after the account is restored.
+
+## Operator checklist
+
+- [ ] Shut the account(s) with the incident or ticket id as reason.
+- [ ] Confirm the security version rose and no remember-me or refresh
+      record of the subject is left.
+- [ ] `Report.revocationFailures()` is `0`, or the failed accounts were
+      revoked by hand (step 3).
+- [ ] Open reset links retired (`DISABLED`, `COMPROMISED`).
+- [ ] Post-incident review with `audit-review-checklist.md`.
+
+## What the framework does not do
+
+- It does **not** call `transition` or `forceAllToStatus` itself; the
+  application's incident or administration code does.
+- It does **not** revoke anything on a status change unless the
+  services are wired as described above.
+- It does **not** end sessions that are not version-checked; an
+  adapter without the version check keeps such a session until it
+  expires or is invalidated through the session store.
