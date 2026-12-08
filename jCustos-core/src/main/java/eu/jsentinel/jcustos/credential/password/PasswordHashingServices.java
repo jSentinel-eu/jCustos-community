@@ -39,6 +39,8 @@ import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderReg
 import eu.jsentinel.jcustos.credential.password.rehash.RehashDecisionEngine;
 
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Wiring helpers for the Phase-1a {@link PasswordHashingService}.
@@ -49,6 +51,10 @@ import java.util.List;
  * {@link KdfResourceBudget#defaults() default budget}). Tests that need
  * tighter parameters or different limiter behaviour build the service
  * directly through the {@link DefaultPasswordHashingService} constructor.</p>
+ *
+ * <p>Every service built here pads each evaluated verification to a
+ * {@link VerificationCostFloor} calibrated at construction (SB18, since
+ * 00.84.30); the overload taking a floor replaces the calibration.</p>
  */
 public final class PasswordHashingServices {
 
@@ -98,6 +104,33 @@ public final class PasswordHashingServices {
       PasswordHashPolicy policy,
       KdfExecutionLimiter limiter,
       PepperService pepperService) {
+    return build(policy, limiter, pepperService, Optional.empty());
+  }
+
+  /**
+   * Builds a fully wired Phase-1a {@link PasswordHashingService} whose
+   * verification time floor is {@code costFloor} instead of the one
+   * calibrated at construction (SB18, CWE-208). Use it when the floor must
+   * cover hashes the calibration cannot see, or to skip the calibration KDFs
+   * at start-up, for example {@code VerificationCostFloor.of(Duration.ofMillis(120))}.
+   *
+   * @param costFloor the minimum duration of every evaluated verification
+   * @since 00.84.30
+   */
+  public static PasswordHashingService defaults(
+      PasswordHashPolicy policy,
+      KdfExecutionLimiter limiter,
+      PepperService pepperService,
+      VerificationCostFloor costFloor) {
+    return build(policy, limiter, pepperService,
+        Optional.of(Objects.requireNonNull(costFloor, "costFloor")));
+  }
+
+  private static PasswordHashingService build(
+      PasswordHashPolicy policy,
+      KdfExecutionLimiter limiter,
+      PepperService pepperService,
+      Optional<VerificationCostFloor> costFloor) {
     PasswordHashProviderRegistry providerRegistry =
         new PasswordHashProviderRegistry(List.of(new Pbkdf2PasswordHashProvider()));
     if (providerRegistry.resolve(
@@ -107,17 +140,18 @@ public final class PasswordHashingServices {
               + policy.preferredProviderId() + " / "
               + policy.preferredAlgorithm());
     }
+    DefaultPasswordHashValidator validator = new DefaultPasswordHashValidator(
+        new PasswordHashParameterValidatorRegistry(List.of(
+            new Pbkdf2ParameterValidator())));
+    DefaultDummyVerificationService dummyService = new DefaultDummyVerificationService(
+        providerRegistry, policy, PasswordHashCodec.DEFAULT);
+    if (costFloor.isPresent()) {
+      return new DefaultPasswordHashingService(
+          PasswordHashCodec.DEFAULT, validator, providerRegistry, pepperService, policy,
+          new RehashDecisionEngine(), limiter, dummyService, costFloor.get());
+    }
     return new DefaultPasswordHashingService(
-        PasswordHashCodec.DEFAULT,
-        new DefaultPasswordHashValidator(
-            new PasswordHashParameterValidatorRegistry(List.of(
-                new Pbkdf2ParameterValidator()))),
-        providerRegistry,
-        pepperService,
-        policy,
-        new RehashDecisionEngine(),
-        limiter,
-        new DefaultDummyVerificationService(
-            providerRegistry, policy, PasswordHashCodec.DEFAULT));
+        PasswordHashCodec.DEFAULT, validator, providerRegistry, pepperService, policy,
+        new RehashDecisionEngine(), limiter, dummyService);
   }
 }

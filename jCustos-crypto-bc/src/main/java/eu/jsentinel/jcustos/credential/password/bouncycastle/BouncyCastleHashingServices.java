@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.password.bouncycastle;
 
 import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
+import eu.jsentinel.jcustos.credential.password.VerificationCostFloor;
 import eu.jsentinel.jcustos.credential.password.bouncycastle.argon2.Argon2idDefaults;
 import eu.jsentinel.jcustos.credential.password.bouncycastle.argon2.Argon2idParameterNames;
 import eu.jsentinel.jcustos.credential.password.bouncycastle.argon2.Argon2idParameterValidator;
@@ -56,6 +57,7 @@ import eu.jsentinel.jcustos.credential.password.rehash.RehashDecisionEngine;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Wiring helpers for the Phase-1b <em>modern</em> profile.
@@ -95,6 +97,16 @@ import java.util.Objects;
  * pass a {@link SemaphoreKdfExecutionLimiter} with an explicit
  * {@link KdfResourceBudget} to
  * {@link #modern(PasswordHashPolicy, KdfExecutionLimiter)}.</p>
+ *
+ * <p><strong>Verification time floor (SB18, CWE-208, since 00.84.30).</strong>
+ * Every evaluated verification is padded to a
+ * {@link VerificationCostFloor} calibrated at construction against all four
+ * algorithms at the policy's defaults, so an account still on bcrypt, scrypt or
+ * PBKDF2, or on older Argon2id parameters, answers a wrong password no later
+ * than an unknown user does. The floor is the slowest of the four plus ten per
+ * cent, and calibration runs three verifications of each at start-up.
+ * {@link #modern(PasswordHashPolicy, KdfExecutionLimiter, PepperService,
+ * VerificationCostFloor)} sets the floor explicitly instead.</p>
  */
 public final class BouncyCastleHashingServices {
 
@@ -168,6 +180,35 @@ public final class BouncyCastleHashingServices {
    */
   public static PasswordHashingService modern(
       PasswordHashPolicy policy, KdfExecutionLimiter limiter, PepperService pepperService) {
+    return build(policy, limiter, pepperService, Optional.empty());
+  }
+
+  /**
+   * Returns the modern profile of
+   * {@link #modern(PasswordHashPolicy, KdfExecutionLimiter, PepperService)}
+   * with an explicit verification time floor instead of the calibrated one
+   * (SB18, CWE-208).
+   *
+   * <p>The calibrated floor covers every algorithm the policy accepts at its
+   * default parameters &mdash; under {@link #modernPolicy()} that includes
+   * bcrypt and scrypt, so every login waits as long as the slowest of the four.
+   * An operator whose stored hashes use fewer algorithms can size the floor to
+   * the slowest algorithm actually in stock, for example
+   * {@code VerificationCostFloor.of(Duration.ofMillis(150))}.</p>
+   *
+   * @param costFloor the minimum duration of every evaluated verification
+   * @since 00.84.30
+   */
+  public static PasswordHashingService modern(
+      PasswordHashPolicy policy, KdfExecutionLimiter limiter, PepperService pepperService,
+      VerificationCostFloor costFloor) {
+    return build(policy, limiter, pepperService,
+        Optional.of(Objects.requireNonNull(costFloor, "costFloor")));
+  }
+
+  private static PasswordHashingService build(
+      PasswordHashPolicy policy, KdfExecutionLimiter limiter, PepperService pepperService,
+      Optional<VerificationCostFloor> costFloor) {
     Objects.requireNonNull(policy, "policy");
     Objects.requireNonNull(limiter, "limiter");
     Objects.requireNonNull(pepperService, "pepperService");
@@ -183,16 +224,18 @@ public final class BouncyCastleHashingServices {
             new BcryptParameterValidator(),
             new ScryptParameterValidator(),
             new Pbkdf2ParameterValidator()));
+    DefaultDummyVerificationService dummyService = new DefaultDummyVerificationService(
+        providerRegistry, policy, PasswordHashCodec.DEFAULT);
+    if (costFloor.isPresent()) {
+      return new DefaultPasswordHashingService(
+          PasswordHashCodec.DEFAULT, new DefaultPasswordHashValidator(validatorRegistry),
+          providerRegistry, pepperService, policy, new RehashDecisionEngine(), limiter,
+          dummyService, costFloor.get());
+    }
     return new DefaultPasswordHashingService(
-        PasswordHashCodec.DEFAULT,
-        new DefaultPasswordHashValidator(validatorRegistry),
-        providerRegistry,
-        pepperService,
-        policy,
-        new RehashDecisionEngine(),
-        limiter,
-        new DefaultDummyVerificationService(
-            providerRegistry, policy, PasswordHashCodec.DEFAULT));
+        PasswordHashCodec.DEFAULT, new DefaultPasswordHashValidator(validatorRegistry),
+        providerRegistry, pepperService, policy, new RehashDecisionEngine(), limiter,
+        dummyService);
   }
 
   /**

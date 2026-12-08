@@ -313,7 +313,7 @@ class MemoryWeightedPipelineTest {
     assertEquals(List.of(dummy), limiter.estimates);
 
     // legacy algorithm (PBKDF2, no memory figure): max(own, dummy) = dummy,
-    // because the cost floor adds the preferred dummy derivation
+    // because a pepper failure under the permit runs the preferred dummy derivation
     String legacy = PasswordHashingServices.defaults(
         pbkdf2Policy(), NoLimitKdfExecutionLimiter.INSTANCE).hash(PASSWORD.clone()).encodedHash();
     limiter.estimates.clear();

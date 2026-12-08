@@ -52,6 +52,22 @@ verification. Two acceleration paths exist:
   the previous algorithm was actively broken (CWE-327) rather
   than merely deprecated.
 
+**Timing during the migration (SB18, since 00.84.30).** While old and
+new hashes coexist, `DefaultPasswordHashingService` pads every evaluated
+verification to its `VerificationCostFloor`, so an unmigrated account, an
+account on older parameters and an unknown user name answer a wrong
+password after the same time. The floor is calibrated at start-up against
+every registered provider whose algorithm the policy accepts, at the
+policy's default parameters; it does not cover stored parameters *above*
+the defaults (for example after the defaults were lowered), which are
+reported as `credential/verification-floor-exceeded`. Raise the floor with
+`VerificationCostFloor.of(Duration)` in that case. Where user enumeration
+matters, do not rely on the floor alone for a long-running migration:
+force the rehash of dormant accounts (password reset / `MUST_CHANGE`) so
+that the mixed stock disappears. Releases 00.82.00 to 00.84.20 claimed a
+cost floor (BL05) that in fact added a second KDF run to unmigrated
+accounts and made them *more* recognisable.
+
 ### 4. Validate
 
 - Audit query: count `CredentialVerificationSucceeded` events

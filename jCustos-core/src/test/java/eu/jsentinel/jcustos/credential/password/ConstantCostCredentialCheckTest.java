@@ -119,7 +119,7 @@ class ConstantCostCredentialCheckTest {
   private static PasswordHashingService pipeline(CountingProvider provider, KdfExecutionLimiter limiter) {
     PasswordHashPolicy policy = fastPolicy();
     PasswordHashProviderRegistry registry = new PasswordHashProviderRegistry(List.of(provider));
-    return new DefaultPasswordHashingService(
+    PasswordHashingService pipeline = new DefaultPasswordHashingService(
         PasswordHashCodec.DEFAULT,
         new DefaultPasswordHashValidator(new PasswordHashParameterValidatorRegistry(
             List.of(new Pbkdf2ParameterValidator()))),
@@ -129,6 +129,10 @@ class ConstantCostCredentialCheckTest {
         new RehashDecisionEngine(),
         limiter,
         new DefaultDummyVerificationService(registry, policy, PasswordHashCodec.DEFAULT));
+    // SB18: the constructor calibrates the verification time floor with a few
+    // verifications; count only the KDF runs of the calls under test.
+    provider.verifications.set(0);
+    return pipeline;
   }
 
   @Test

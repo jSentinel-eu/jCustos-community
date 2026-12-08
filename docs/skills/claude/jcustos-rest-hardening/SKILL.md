@@ -112,6 +112,23 @@ concurrent logins: 1.25 GiB above the baseline), or hand the bootstrap
 new SemaphoreKdfExecutionLimiter(new KdfResourceBudget(n, Duration.ofMillis(250))))`
 with an `n` the heap carries.
 
+## Login time floor (SB18)
+
+Since 00.84.30 every evaluated login waits for the pipeline's
+verification time floor (SB18, CWE-208): an unknown user, an account
+still on PBKDF2 and an account on Argon2id answer a wrong password after
+the same time. The floor is calibrated at start-up against every
+algorithm the policy accepts; under `modernPolicy()` that includes
+bcrypt and scrypt, so on a typical developer machine logins take
+roughly 300 ms instead of about 110 ms. If your stored hashes only use
+PBKDF2 and Argon2id, pass an explicit floor sized to the slower of the
+two as measured on your hardware, for example:
+`BouncyCastleHashingServices.modern(policy, limiter, pepper, VerificationCostFloor.of(Duration.ofMillis(150)))`.
+The wait releases the KDF permit first; on platform-thread pools allow
+for logins that hold a thread up to the floor. Where user enumeration
+matters, force the rehash of dormant accounts rather than relying on
+the floor for a long migration.
+
 ## Pitfall
 
 The `RestJCustosVersionFilter` reads the snapshot from the token

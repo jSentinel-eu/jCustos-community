@@ -37,12 +37,20 @@ public enum DummyVerificationContext {
   PEPPER_KEY_UNKNOWN,
 
   /**
-   * The stored hash used an algorithm other than the preferred one, so the
-   * verification ran a KDF of a different cost. The dummy run brings the total
-   * back up to the preferred cost, keeping a lazy migration from leaking which
-   * accounts are still on the old algorithm (CWE-208).
+   * No longer used; superseded by the verification time floor
+   * ({@code eu.jsentinel.jcustos.credential.password.VerificationCostFloor}).
+   *
+   * <p>From 00.82.00 to 00.84.20 the pipeline ran an extra dummy KDF with this
+   * context after verifying a hash on a non-preferred algorithm or provider.
+   * That added a full KDF round instead of evening the cost out, so unmigrated
+   * accounts stayed distinguishable by their response time, and hashes on
+   * older parameters of the preferred algorithm were not covered at all
+   * (SB18, CWE-208). The pipeline no longer passes this context.</p>
    *
    * @since 00.82.00
+   * @deprecated since 00.84.30, superseded by the verification time floor;
+   *             will be removed
    */
+  @Deprecated(since = "00.84.30", forRemoval = true)
   NON_PREFERRED_ALGORITHM_COST_FLOOR
 }

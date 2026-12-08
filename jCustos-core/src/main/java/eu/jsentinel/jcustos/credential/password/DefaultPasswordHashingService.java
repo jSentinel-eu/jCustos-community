@@ -98,16 +98,25 @@ import java.util.Optional;
  * such a result as a failed attempt; see
  * {@link CredentialVerificationResult#temporarilyUnavailable()}.</p>
  *
- * <p><strong>Cost floor (JS-SEC-009, closed in 00.82.00):</strong> the dummy
- * KDF runs the <em>preferred</em> algorithm, so a stored hash on a different
- * algorithm verifies at a different cost. During a lazy multi-KDF migration
- * (legacy PBKDF2 alongside a preferred Argon2id) that difference is measurable
- * from outside and separates &quot;existing but unmigrated&quot; from &quot;no
- * such user&quot; — the very distinction the dummy path exists to hide. A
- * verification against a non-preferred envelope therefore runs an additional
- * preferred-cost dummy KDF, putting every outcome on the same floor. The price
- * is one extra KDF per unmigrated account, which disappears as the migration
- * completes.</p>
+ * <p><strong>Verification time floor (SB18, JS-SEC-009, CWE-208, CWE-203,
+ * since 00.84.30):</strong> the dummy KDF runs the <em>preferred</em>
+ * algorithm under the policy's <em>default</em> parameters, so a stored hash
+ * on another algorithm, another provider or older parameters verifies at a
+ * different cost. During a lazy migration, or after the KDF parameters were
+ * raised, that difference is measurable from outside and separates
+ * &quot;existing but unmigrated&quot; from &quot;no such user&quot; &mdash;
+ * the very distinction the dummy path exists to hide. Every evaluated
+ * verification therefore returns no earlier than a
+ * {@link VerificationCostFloor} after its permit was granted; the wait takes
+ * place after the permit has been returned. By default the floor is
+ * calibrated at construction against every registered provider whose
+ * algorithm the policy accepts, under the policy's default parameters; the
+ * constructor that takes a {@link VerificationCostFloor} replaces the
+ * calibration. A shed verification is not padded. From 00.82.00 to 00.84.20
+ * a verification against a non-preferred envelope ran an additional
+ * preferred-cost dummy KDF instead; that <em>added</em> a KDF round rather
+ * than equalising the cost, made unmigrated accounts slower than every other
+ * outcome and left older parameters on the preferred algorithm uncovered.</p>
  *
  * <p><strong>Memory-weighted permits (SB21, CWE-400, CWE-770, since
  * 00.84.30):</strong> the permit is acquired through
@@ -118,8 +127,8 @@ import java.util.Optional;
  * policy's maximum. A verification weighs the larger of the stored
  * envelope's estimate and the dummy estimate &mdash; the preferred
  * algorithm under the policy's default parameters, computed once at
- * construction &mdash; because the cost floor and every failure path run
- * the dummy KDF; an envelope rejected before the permit weighs the dummy
+ * construction &mdash; because a pepper failure under the permit runs the
+ * dummy KDF; an envelope rejected before the permit weighs the dummy
  * estimate, and {@link #verifyAgainstNothing(char[])} as well. Until
  * 00.84.30 the permit was a plain count: sixteen concurrent anonymous
  * Argon2id runs of 64&nbsp;MiB each passed the default limiter and could
@@ -136,7 +145,13 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
   private final KdfExecutionLimiter limiter;
   private final DummyVerificationService dummyService;
   private final ResourceEstimate dummyEstimate;
+  private final VerificationCostFloor costFloor;
 
+  /**
+   * Wires the pipeline with a {@link VerificationCostFloor} calibrated
+   * against the registered providers and the policy (SB18). Calibration
+   * runs a few KDFs per accepted algorithm at construction.
+   */
   public DefaultPasswordHashingService(
       PasswordHashCodec codec,
       PasswordHashValidator validator,
@@ -146,6 +161,43 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       RehashDecisionEngine rehashEngine,
       KdfExecutionLimiter limiter,
       DummyVerificationService dummyService) {
+    this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
+        dummyService, null, true);
+  }
+
+  /**
+   * Wires the pipeline with an explicit {@link VerificationCostFloor}, which
+   * replaces the calibration &mdash; for operators who size the floor
+   * themselves and for tests on a controlled clock.
+   *
+   * @param costFloor the minimum duration of every evaluated verification
+   * @since 00.84.30
+   */
+  public DefaultPasswordHashingService(
+      PasswordHashCodec codec,
+      PasswordHashValidator validator,
+      PasswordHashProviderRegistry providerRegistry,
+      PepperService pepperService,
+      PasswordHashPolicy policy,
+      RehashDecisionEngine rehashEngine,
+      KdfExecutionLimiter limiter,
+      DummyVerificationService dummyService,
+      VerificationCostFloor costFloor) {
+    this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
+        dummyService, Objects.requireNonNull(costFloor, "costFloor"), false);
+  }
+
+  private DefaultPasswordHashingService(
+      PasswordHashCodec codec,
+      PasswordHashValidator validator,
+      PasswordHashProviderRegistry providerRegistry,
+      PepperService pepperService,
+      PasswordHashPolicy policy,
+      RehashDecisionEngine rehashEngine,
+      KdfExecutionLimiter limiter,
+      DummyVerificationService dummyService,
+      VerificationCostFloor costFloor,
+      boolean calibrate) {
     this.codec = Objects.requireNonNull(codec, "codec");
     this.validator = Objects.requireNonNull(validator, "validator");
     this.providerRegistry = Objects.requireNonNull(
@@ -166,6 +218,9 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
           "preferred provider does not advertise the preferred algorithm");
     }
     this.dummyEstimate = preferredEstimate(preferred);
+    this.costFloor = calibrate
+        ? VerificationCostFloor.calibrate(providerRegistry, policy, codec)
+        : costFloor;
   }
 
   @Override
@@ -196,15 +251,22 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     if (lease.isEmpty()) {
       return shed();
     }
-    try (KdfExecutionLimiter.Lease l = lease.get()) {
-      return switch (prepared) {
-        case PreparedVerification.Rejected rejected -> {
-          dummyService.runDummyKdf(password, rejected.context());
-          yield failed(rejected.event());
-        }
-        case PreparedVerification.Ready ready ->
-            verifyUnderLease(password, ready.record(), ready.provider());
-      };
+    // SB18: every evaluated outcome takes at least the floor; the wait starts
+    // only once the lease is closed, so it holds no limiter capacity.
+    long start = costFloor.start();
+    try {
+      try (KdfExecutionLimiter.Lease l = lease.get()) {
+        return switch (prepared) {
+          case PreparedVerification.Rejected rejected -> {
+            dummyService.runDummyKdf(password, rejected.context());
+            yield failed(rejected.event());
+          }
+          case PreparedVerification.Ready ready ->
+              verifyUnderLease(password, ready.record(), ready.provider());
+        };
+      }
+    } finally {
+      costFloor.awaitFloor(start);
     }
   }
 
@@ -215,9 +277,14 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     if (lease.isEmpty()) {
       return shed();
     }
-    try (KdfExecutionLimiter.Lease l = lease.get()) {
-      dummyService.runDummyKdf(password, DummyVerificationContext.UNKNOWN_USER);
-      return failed(InternalAuditEventType.VERIFICATION_DUMMY_PATH);
+    long start = costFloor.start();
+    try {
+      try (KdfExecutionLimiter.Lease l = lease.get()) {
+        dummyService.runDummyKdf(password, DummyVerificationContext.UNKNOWN_USER);
+        return failed(InternalAuditEventType.VERIFICATION_DUMMY_PATH);
+      }
+    } finally {
+      costFloor.awaitFloor(start);
     }
   }
 
@@ -253,6 +320,18 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
           LogFieldScrubber.scrub(envelope.providerId()), hintFailure.getClass().getName());
       return Optional.empty();
     }
+  }
+
+  /**
+   * The floor every evaluated verification is padded to (SB18) &mdash;
+   * calibrated at construction unless one was passed in. Not part of
+   * {@link PasswordHashingService}.
+   *
+   * @return the floor of this pipeline
+   * @since 00.84.30
+   */
+  public VerificationCostFloor verificationCostFloor() {
+    return costFloor;
   }
 
   /**
@@ -309,8 +388,8 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
           InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER);
     }
     PasswordHashProvider provider = resolvedProvider.get();
-    // The cost floor and every failure under the lease add the dummy KDF, so
-    // the permit weighs at least the dummy estimate.
+    // A pepper failure under the lease runs the dummy KDF instead of the
+    // provider's, so the permit weighs at least the dummy estimate.
     ResourceEstimate estimate = larger(
         estimateOf(provider, envelope.parameters()), dummyEstimate);
     return new PreparedVerification.Ready(record, provider, estimate);
@@ -349,20 +428,11 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       pepperReference = Optional.empty();
     }
 
+    // One KDF only, whatever the algorithm, provider or parameters of the
+    // stored hash (SB18): the difference to the dummy path's cost is evened
+    // out by the verification time floor in verify(), not by a second KDF.
     ProviderVerificationResult providerResult = provider
         .verify(password, envelope, pepperReference);
-
-    // Cost floor (CWE-208). A stored hash on a non-preferred algorithm costs a
-    // different amount to verify than the dummy KDF, which always runs the
-    // preferred one. During a lazy migration that difference is measurable from
-    // outside and separates "existing but unmigrated" from "no such user" —
-    // exactly the distinction the dummy path exists to hide. Topping the run up
-    // with a preferred-cost KDF removes it, at the price of one extra KDF for
-    // accounts that have not migrated yet.
-    if (!isPreferred(envelope)) {
-      dummyService.runDummyKdf(password,
-          DummyVerificationContext.NON_PREFERRED_ALGORITHM_COST_FLOOR);
-    }
 
     return switch (providerResult) {
       case ProviderVerificationResult.Matched ignored ->
@@ -379,15 +449,6 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       case ProviderVerificationResult.ProviderError err ->
           failed(err.internalAuditEventType());
     };
-  }
-
-  /**
-   * Whether this envelope was produced by the preferred provider and algorithm —
-   * that is, whether verifying it costs what the dummy path costs.
-   */
-  private boolean isPreferred(PasswordHashEnvelope envelope) {
-    return envelope.providerId().equals(policy.preferredProviderId())
-        && envelope.algorithm().equals(policy.preferredAlgorithm());
   }
 
   /**

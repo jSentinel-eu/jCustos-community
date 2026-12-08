@@ -355,6 +355,9 @@ class PepperedModernProfileTest {
         new RehashDecisionEngine(),
         NoLimitKdfExecutionLimiter.INSTANCE,
         dummy);
+    // SB18: the constructor calibrates the verification time floor; record only
+    // the derivations of the calls under test.
+    provider.verified.clear();
     String current = hashing.hash(PASSWORD).encodedHash();
 
     CredentialVerificationResult.Failed unknown = assertInstanceOf(

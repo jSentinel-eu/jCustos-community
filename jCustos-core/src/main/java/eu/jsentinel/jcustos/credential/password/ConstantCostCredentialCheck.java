@@ -54,10 +54,14 @@ import java.util.Optional;
  * }</pre>
  *
  * <p><strong>Approximated, not guaranteed.</strong> The helper removes the large, systematic
- * difference - one KDF run or none. It does not make the check constant-time: the directory
- * lookup, the parameters of an old stored hash compared with the dummy hash of the active
- * policy, caches, the garbage collector and the KDF limiter still vary. Keep the throttle of the
- * {@code LoginAttemptPolicy} and the bound of its credential-check gate in place.
+ * difference - one KDF run or none. Since 00.84.30 the {@link DefaultPasswordHashingService}
+ * also pads every evaluated verification to its {@link VerificationCostFloor} (SB18), so a
+ * stored hash on another algorithm, another provider or older parameters than the dummy hash
+ * of the active policy no longer stands out either. The check is still not constant-time: the
+ * directory lookup, caches, the garbage collector, the wait for a KDF permit and stored
+ * parameters above the policy's defaults (which overrun the floor) still vary. Keep the
+ * throttle of the {@code LoginAttemptPolicy} and the bound of its credential-check gate in
+ * place.
  *
  * <p>A blank stored hash is treated like a missing one, so an account without a password costs
  * the same as an unknown one. The result for a missing hash is never
