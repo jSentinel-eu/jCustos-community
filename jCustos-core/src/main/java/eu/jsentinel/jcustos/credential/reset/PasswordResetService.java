@@ -444,6 +444,18 @@ public final class PasswordResetService implements HasLogger {
    * and unknown usernames alike; no token is issued and no open link is
    * retired.</p>
    *
+   * <p>The status is read again once the new link is stored (SB20, CWE-367).
+   * Since 00.84.30 a link whose account was moved meanwhile to
+   * {@link CredentialStatus#DISABLED}, or to
+   * {@link CredentialStatus#COMPROMISED} by a change that retires reset links
+   * ({@link CredentialLifecycleService#retiresResetLinks}), is retired at once
+   * and the result is {@link ResetTokenCreationResult.Blocked}: the lifecycle
+   * service writes the status before it retires the open links and could
+   * otherwise miss the link stored in between, which would become redeemable
+   * once the account is re-enabled. A credential on the reset service's own
+   * way back from {@code RESET_PENDING} to {@code COMPROMISED} keeps its link
+   * as before.</p>
+   *
    * @param username      the credential's username; non-null
    * @param ttl           lifetime of the link; positive
    * @param clientAddress resolved client address for the per-address
@@ -523,6 +535,18 @@ public final class PasswordResetService implements HasLogger {
     // every spelling a link of its own that the next request does not retire.
     final String account = credential.get().username();
     CredentialStatus status = credential.get().status();
+    // SB20 (CWE-367): whether a RESET_PENDING credential is on the reset
+    // service's own way out of COMPROMISED - see the check after the save. A
+    // concurrent releaseLapsedReset writes COMPROMISED first and forgets the
+    // origin after it, so the origin is read between two reads of the status:
+    // a status still RESET_PENDING on the second read vouches for the origin
+    // read before it.
+    CredentialStatus originBeforeSave = null;
+    if (status == CredentialStatus.RESET_PENDING) {
+      originBeforeSave = resetStore.statusBeforeReset(account).orElse(null);
+      status = credentialStore.findByUsername(account)
+          .map(CredentialRecord::status).orElse(status);
+    }
     // JS-SEC-076 (CWE-284): a reset IS the way out of COMPROMISED — it rotates
     // the secret. Only DISABLED stays blocked; re-enabling is an administrative
     // decision, not something a password-reset link may perform.
@@ -544,6 +568,35 @@ public final class PasswordResetService implements HasLogger {
     // by a request that passed the throttle above.
     retireOpenSiblings(account, null);
     resetStore.save(record);
+
+    // The status is read again after the token is stored. JS-SEC-121: a
+    // concurrent releaseLapsedReset which just returned the credential to
+    // COMPROMISED must not strand the new link (handled below).
+    CredentialStatus current = credentialStore.findByUsername(account)
+        .map(CredentialRecord::status).orElse(status);
+    // SB20 (CWE-367, CWE-613, CWE-640): a status change that retires the open
+    // links - DISABLED, or COMPROMISED on any route but the reset service's
+    // own way back from RESET_PENDING - may have landed between the read above
+    // and the save. The lifecycle service writes the status first and retires
+    // the links after it, so its retirement can miss the link just stored, and
+    // that link would be redeemable once the account is re-enabled within its
+    // lifetime. The link is retired here and the request refused instead.
+    // A credential read as RESET_PENDING on the reset service's own way out of
+    // COMPROMISED keeps the link when a concurrent releaseLapsedReset returns
+    // it to COMPROMISED - the lifecycle service keeps the links on that move
+    // as well. That release may already have forgotten the origin, so the
+    // origin is the one read before the save.
+    boolean ownWayBack = status == CredentialStatus.RESET_PENDING
+        && current == CredentialStatus.COMPROMISED
+        && originBeforeSave == CredentialStatus.COMPROMISED;
+    if (current != status && !ownWayBack
+        && CredentialLifecycleService.retiresResetLinks(resetStore, account, status, current)) {
+      resetStore.markExpiredIfCurrent(token.selector(), ResetTokenStatus.ISSUED);
+      refused(now, account, null, current == CredentialStatus.DISABLED
+          ? PasswordResetRejected.Reason.ACCOUNT_DISABLED
+          : PasswordResetRejected.Reason.CREDENTIAL_STATE);
+      return ResetTokenCreationResult.Blocked.INSTANCE;
+    }
     publish(new PasswordResetRequested(now, account, token.selector()));
 
     // JS-SEC-121 (CWE-645, CWE-640): an unauthenticated request does not change
@@ -552,12 +605,7 @@ public final class PasswordResetService implements HasLogger {
     // login keeps working until consume replaces the password. The only
     // transition left is COMPROMISED -> RESET_PENDING (JS-SEC-076): that
     // credential is blocked either way, and RESET_PENDING tells consume that
-    // the reset was requested after the compromise was recorded. The status is
-    // read again after the token is stored, so that a concurrent
-    // releaseLapsedReset which just returned the credential to COMPROMISED
-    // cannot strand the new link.
-    CredentialStatus current = credentialStore.findByUsername(account)
-        .map(CredentialRecord::status).orElse(status);
+    // the reset was requested after the compromise was recorded.
     if (current == CredentialStatus.COMPROMISED) {
       enterResetPending(account);
     }

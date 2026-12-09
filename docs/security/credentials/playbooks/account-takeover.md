@@ -48,7 +48,7 @@ of the change when they are wired for it:
 | Wiring | Effect after `COMPROMISED`, `DISABLED`, `LOCKED` |
 |---|---|
 | `withCredentialChangeListener(RevokingCredentialChangeListener)` | security version of the subject raised (every session that captured the older version is refused by the version check), `StoreBackedRememberMeService.revokeAll`, `TokenService.revokeAll` |
-| `withResetTokenStore(resetTokenStore)` | open reset links retired after `DISABLED` and `COMPROMISED`, so that a link requested before the lock-out cannot be redeemed after the account is re-enabled; `LOCKED` keeps them |
+| `withResetTokenStore(resetTokenStore)` | open reset links retired after `DISABLED` and `COMPROMISED`, so that a link requested before the lock-out cannot be redeemed after the account is re-enabled; `LOCKED` keeps them. A link that a reset request stores while the status is being changed is retired by `PasswordResetService.issue` itself, which reads the status again after the save and refuses the request (RF05) |
 | `TokenService` / `StoreBackedRememberMeService` `.withSignInGate(CredentialStatusSignInGate)` | renewal of a refresh or remember-me token refused for an account whose status blocks sign-in (SB08); while the credential store cannot be read the renewal is refused too, but nothing is revoked or audited as an inactive account (RF04) |
 
 `MUST_CHANGE` and `RESET_PENDING` revoke nothing: the first still lets

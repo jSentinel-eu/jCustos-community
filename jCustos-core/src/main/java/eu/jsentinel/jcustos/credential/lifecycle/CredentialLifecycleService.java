@@ -126,6 +126,12 @@ import java.util.Set;
  * links like any other status. {@link CredentialStatus#LOCKED} keeps the
  * links: a temporary lock-out does not stop the owner from resetting the
  * password.</p>
+ *
+ * <p>The status is written before the links are retired, so a link that the
+ * reset service stores in between escapes this retirement. The reset service
+ * reads the status again after it stored a link and, since 00.84.30, retires
+ * that link itself when the move retires links by the rule above
+ * ({@code PasswordResetService.issue}, SB20, CWE-367).</p>
  */
 public final class CredentialLifecycleService implements HasLogger {
 
