@@ -36,6 +36,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.credential.propagation.OutboundTokenStrategy;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
@@ -127,6 +128,8 @@ public final class JCustosContext {
   private final AtomicReference<PasswordHashingService> credentialHashingServiceRef =
       new AtomicReference<>();
   private volatile PasswordHashingService defaultedCredentialHashingService;
+  private final AtomicReference<CredentialAuditPublisher> credentialAuditPublisherRef =
+      new AtomicReference<>();
   private final AtomicReference<LogoutService> logoutServiceRef =
       new AtomicReference<>();
   private final AtomicReference<PolicyRegistry> policyRegistryRef =
@@ -1004,6 +1007,36 @@ public final class JCustosContext {
     credentialHashingServiceRef.set(service);
   }
 
+  // ── CredentialAuditPublisher ───────────────────────────────────
+
+  /**
+   * Returns the registered {@link CredentialAuditPublisher}, or empty when
+   * none is registered (SB19). There is no SPI lookup and no fallback: an
+   * application that finds none publishes no credential events, which is
+   * what {@code .audit(a -> a.credentialEvents(false))} asks for.
+   *
+   * @return the registered publisher, or empty
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public Optional<CredentialAuditPublisher> findCredentialAuditPublisher() {
+    return Optional.ofNullable(credentialAuditPublisherRef.get());
+  }
+
+  /**
+   * Replaces the registered {@link CredentialAuditPublisher}. The DX
+   * bootstrap registers one over the audit service in effect at
+   * {@code install()}, whether {@code .audit(...)} built it or it was
+   * registered through {@code META-INF/services} or the resolver (SB19).
+   *
+   * @param publisher the publisher, or {@code null} to clear
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public void setCredentialAuditPublisher(CredentialAuditPublisher publisher) {
+    credentialAuditPublisherRef.set(publisher);
+  }
+
   // ── LogoutService ──────────────────────────────────────────────
 
   /**
@@ -1614,6 +1647,7 @@ public final class JCustosContext {
     passwordHasherRef.set(null);
     credentialHashingServiceRef.set(null);
     defaultedCredentialHashingService = null;
+    credentialAuditPublisherRef.set(null);
     logoutServiceRef.set(null);
     policyRegistryRef.set(null);
     resourceResolverRegistryRef.set(null);

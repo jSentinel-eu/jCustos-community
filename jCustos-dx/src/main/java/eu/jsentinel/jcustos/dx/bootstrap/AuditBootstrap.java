@@ -57,15 +57,45 @@ public interface AuditBootstrap {
   AuditBootstrap ringBuffer(int capacity);
 
   /**
-   * Records the intent to route credential events through the
-   * configured audit service. <strong>V00.73 status: no behavioural
-   * effect</strong> — {@code CredentialAuditPublisher} already routes
-   * through {@code JCustosServiceResolver.findJCustosAuditService()}
-   * unconditionally. The flag is surfaced in {@code JCustosRuntime}
-   * so the configured intent is visible; future releases (V00.75+)
-   * may make it enable per-channel filtering. JavaDoc here is the
-   * single source of truth for the no-op semantics — do not mistake
-   * this method for a runtime toggle.
+   * Switches the credential audit events {@code CredentialVerificationSucceeded},
+   * {@code CredentialVerificationFailed} and {@code CredentialRehashed} on or
+   * off. <strong>On by default</strong>: unless {@code credentialEvents(false)}
+   * is set, the bootstrap builds a {@code CredentialAuditPublisher} over the
+   * audit service in effect and registers it through
+   * {@code JCustosServiceResolver.setCredentialAuditPublisher(...)}; it is
+   * listed in {@code JCustosRuntime} as {@code CredentialAuditPublisher} /
+   * {@code bootstrap-composed}. With {@code false} nothing is registered and
+   * {@code JCustosServiceResolver.findCredentialAuditPublisher()} is empty.
+   *
+   * <p>The audit service in effect is the one this builder configures. Without
+   * {@code .audit(...)} - an audit service from {@code META-INF/services} or
+   * {@code JCustosServiceResolver.setJCustosAuditService(...)} - the bootstrap
+   * registers the publisher over that service as well, so the events are on by
+   * default there too. {@code .audit(a -> a.credentialEvents(false))} without a
+   * selection method switches them off and keeps such a registered service; only
+   * when none is registered does it compose the default ring buffer, as before.
+   * Without any audit service, a publisher an earlier bootstrap registered is
+   * cleared.</p>
+   *
+   * <p>The publisher takes the audit service as a constructor argument; it
+   * does not consult the resolver. The events need the user name and the
+   * client address, which only the login code knows: it obtains the publisher
+   * from {@code findCredentialAuditPublisher()} and passes it to
+   * {@code ConstantCostCredentialCheck.verify(storedHash, password, pipeline,
+   * publisher, username, clientAddress)}, and after a successful
+   * compare-and-swap of an outdated hash calls {@code publishRehash(...)}.
+   * System-side verification failures are logged by the pipeline itself
+   * ({@code credential/verification-system-failure}) whether this switch is on
+   * or not.</p>
+   *
+   * <p>SB19 (CWE-778, CWE-684): from 00.73.00 to 00.84.20 this method had no
+   * effect at all &mdash; nothing built the publisher, so none of the three
+   * events was written &mdash; while this documentation claimed the publisher
+   * routed them through the resolver, and {@code JCustosRuntime} listed the
+   * flag as a marker entry {@code CredentialEventsFlag}, which is gone.</p>
+   *
+   * @param enabled {@code false} to publish no credential audit events
+   * @return this builder
    */
   AuditBootstrap credentialEvents(boolean enabled);
 }

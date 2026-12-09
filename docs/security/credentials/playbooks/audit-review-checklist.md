@@ -14,12 +14,32 @@ hygiene.
 ## Audit events to review
 
 The credential pipeline produces a fixed inventory of events
-under `JSentinelAuditService`. The review covers:
+under `JCustosAuditService`. The review covers the table below.
+
+**Since when (SB19):** `CredentialVerificationSucceeded`,
+`CredentialVerificationFailed` (on the password path) and
+`CredentialRehashed` are written since **00.84.30** - before, nothing in
+jCustos constructed the `CredentialAuditPublisher`, so these rows were
+always empty. They appear when the DX bootstrap runs with an audit
+service - one built by `.audit(...)` or one registered through
+`META-INF/services` or `JCustosServiceResolver.setJCustosAuditService(...)`
+(the publisher is on unless `.credentialEvents(false)`) - and the login
+code verifies through `ConstantCostCredentialCheck.verify(...,
+publisher, username, clientAddress)`; an application with its own login
+code must switch to that overload. Expect one credential event per login
+attempt in addition to `LoginSucceeded` / `LoginFailed`; baselines are
+not comparable across the upgrade. Plausibility check first: zero
+`CredentialVerificationSucceeded` in 24 hours while `LoginSucceeded` is
+non-zero means a broken audit path, not a quiet system. System-side
+verification failures (damaged stored hash, unknown provider or pepper
+key, provider error, KDF limiter rejection) are also logged at WARN as
+`credential/verification-system-failure`, whether the events are on or
+not.
 
 | Event                              | Look for                                                |
 |------------------------------------|---------------------------------------------------------|
 | `CredentialVerificationSucceeded`  | Volume by algorithm + policy version; rehash trend.    |
-| `CredentialVerificationFailed`     | Spike by `internalAuditEventType`; unknown user vs malformed envelope vs limiter rejection. |
+| `CredentialVerificationFailed`     | Spike by `internalAuditEventType`; unknown user (`VERIFICATION_DUMMY_PATH`) vs malformed envelope (`VERIFICATION_FAILED_DECODE_ERROR`) vs limiter rejection (`VERIFICATION_REJECTED_KDF_LIMIT`). |
 | `CredentialRehashed`               | Rehash reason distribution: `ALGORITHM_DEPRECATED`, `PARAMETERS_OUTDATED`, `POLICY_VERSION_OUTDATED`, `PEPPER_KEY_ROTATED`. |
 | `CredentialStatusChanged`          | Bulk transitions; presence of an incident id in `reason` field. |
 | `PasswordResetRequested` / `PasswordResetCompleted` | Volume; per-user cardinality. |
@@ -45,7 +65,9 @@ under `JSentinelAuditService`. The review covers:
 5. **Verify rehash health.**
    Successful verifications with `rehashRequired=true` should
    produce a matching `CredentialRehashed` event soon after. A
-   widening gap indicates a CAS-update problem in the store.
+   widening gap indicates a CAS-update problem in the store - or
+   login code that does not call `publishRehash(...)` after the
+   compare-and-swap. Both sides are empty before 00.84.30 (SB19).
 6. **Verify status-change accountability.** Every
    `CredentialStatusChanged` must carry a non-empty `reason`. A
    blank reason indicates application code skipping the

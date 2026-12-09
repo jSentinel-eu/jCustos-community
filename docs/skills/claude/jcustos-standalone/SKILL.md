@@ -20,7 +20,13 @@ The directory starts empty. With the development switch
 - `user / user` — USER: doc:list only
 
 Passwords are hashed through `JCustosServiceResolver.credentialHashingService()`;
-an unknown name costs one KDF run. `Main` answers a verification shed
+an unknown name costs one KDF run. Since 00.84.30 (SB19) the directory
+verifies through `ConstantCostCredentialCheck.verify(...)` with the
+`CredentialAuditPublisher` from `JCustosServiceResolver.findCredentialAuditPublisher()`,
+so each attempt writes `CredentialVerificationSucceeded` or
+`CredentialVerificationFailed` and a replaced outdated hash writes
+`CredentialRehashed`; `.audit(a -> a.credentialEvents(false))` switches
+them off. `Main` answers a verification shed
 under load (`CredentialVerificationUnavailableException`, JS-SEC-126)
 with "try again later", and a `LockedOut` result — also returned when
 the account was locked while the password was checked (JS-SEC-123) —

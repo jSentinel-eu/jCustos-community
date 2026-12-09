@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.demo.standalone;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
@@ -113,9 +114,13 @@ public final class UserDirectory implements HasLogger {
     char[] raw = credentials.password().toCharArray();
     try {
       Stored stored = byUsername.get(credentials.username());
-      CredentialVerificationResult result = stored == null
-          ? service.verifyAgainstNothing(raw)
-          : service.verify(raw, stored.passwordHash());
+      Optional<String> storedHash = Optional.ofNullable(stored).map(Stored::passwordHash);
+      // SB19 (CWE-778): the outcome becomes a credential audit event when the
+      // bootstrap registered a publisher; one KDF run either way (CWE-208).
+      CredentialVerificationResult result = JCustosServiceResolver.findCredentialAuditPublisher()
+          .map(publisher -> ConstantCostCredentialCheck.verify(
+              storedHash, raw, service, publisher, credentials.username(), null))
+          .orElseGet(() -> ConstantCostCredentialCheck.verify(storedHash, raw, service));
       CredentialVerificationUnavailableException.throwIfUnavailable(result);
       return stored != null && result instanceof CredentialVerificationResult.Verified
           ? Optional.of(stored.user())

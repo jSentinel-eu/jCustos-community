@@ -37,6 +37,7 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitPolicy;
 import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfBudgetReport;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfResourceBudget;
 import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLimiter;
@@ -975,6 +976,20 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * and adds a {@link RegisteredJCustosService} entry plus any
    * required warnings.
    *
+   * <p>Unless {@code .credentialEvents(false)} is set, it also builds a
+   * {@link CredentialAuditPublisher} over the audit service in effect and
+   * registers it through
+   * {@link JCustosServiceResolver#setCredentialAuditPublisher(CredentialAuditPublisher)},
+   * listed as {@code CredentialAuditPublisher} / {@code bootstrap-composed}
+   * (SB19, since 00.84.30). The audit service in effect is the one
+   * {@code .audit(...)} builds, or - without {@code .audit(...)}, or with
+   * {@code .audit(...)} that only sets {@code .credentialEvents(...)} - the one
+   * already registered through {@code META-INF/services} or
+   * {@link JCustosServiceResolver#setJCustosAuditService(JCustosAuditService)}.
+   * With {@code .credentialEvents(false)}, or when no audit service is in effect,
+   * a publisher registered earlier is cleared, so it never keeps writing into an
+   * audit service an earlier bootstrap configured.</p>
+   *
    * <p>Called by each adapter's {@code install()} immediately after
    * authn/authz wiring so the audit service is in place before any
    * other dependent setup.
@@ -982,9 +997,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   protected final void applyAuditConfiguration(List<RegisteredJCustosService> services,
                                                List<JCustosBootstrapWarning> warnings) {
     if (!state.auditConfigured()) {
+      Optional<JCustosAuditService> registered = JCustosServiceResolver.findJCustosAuditService();
       // JS-SEC-080 (CWE-778): no .audit(...) and nothing registered elsewhere means the
       // application runs without an audit trail. Say so - as an error in STRICT.
-      if (JCustosServiceResolver.findJCustosAuditService().isEmpty()) {
+      if (registered.isEmpty()) {
         Severity severity = state.mode() == JCustosBootstrapMode.STRICT ? Severity.ERROR : Severity.WARNING;
         warnings.add(new JCustosBootstrapWarning(
             severity,
@@ -993,9 +1009,27 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             "Call .audit(a -> a.logging()) (or .ringBuffer(n), .storeBacked(...)) or register a "
                 + "JCustosAuditService via META-INF/services."));
       }
+      // SB19 (CWE-778): credential events are on by default for an audit service from
+      // META-INF/services or JCustosServiceResolver.setJCustosAuditService as well, not
+      // only for one built by .audit(...).
+      applyCredentialEvents(registered.orElse(null), true, services);
       return;
     }
     AuditState audit = state.auditState();
+    boolean credentialEvents = !audit.credentialEventsConfigured() || audit.credentialEventsEnabled();
+
+    // SB19: .audit(a -> a.credentialEvents(...)) without a selection method switches the
+    // credential events of the audit service already registered (META-INF/services or the
+    // resolver); it must not replace that service with a fresh in-memory ring buffer.
+    // Without a registered service it keeps composing the default, as before 00.84.30.
+    if (audit.credentialEventsConfigured() && audit.directService() == null
+        && !audit.hasCompositionInputs()) {
+      Optional<JCustosAuditService> registered = JCustosServiceResolver.findJCustosAuditService();
+      if (registered.isPresent()) {
+        applyCredentialEvents(registered.get(), credentialEvents, services);
+        return;
+      }
+    }
 
     // empty .audit(a -> {})
     if (!audit.hasAnySelection()) {
@@ -1052,14 +1086,32 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     services.add(new RegisteredJCustosService(
         JCustosAuditService.class, finalService.getClass(), source, false));
 
-    if (audit.credentialEventsConfigured()) {
-      services.add(new RegisteredJCustosService(
-          CredentialEventsFlag.class,
-          audit.credentialEventsEnabled()
-              ? CredentialEventsFlag.Enabled.class
-              : CredentialEventsFlag.Disabled.class,
-          "bootstrap-recorded", false));
+    applyCredentialEvents(finalService, credentialEvents, services);
+  }
+
+  /**
+   * SB19 (CWE-778, CWE-684): registers a {@link CredentialAuditPublisher} over
+   * {@code auditService} when {@code enabled}, listed as
+   * {@code CredentialAuditPublisher} / {@code bootstrap-composed}; otherwise, or
+   * when there is no audit service, clears a publisher registered earlier. Until
+   * 00.84.30 the flag was only listed as a marker entry and nothing built the
+   * publisher, so no {@code CredentialVerification*} / {@code CredentialRehashed}
+   * event was ever written.
+   *
+   * @param auditService the audit service in effect, or {@code null} for none
+   * @param enabled      whether the credential events are on
+   * @param services     the running service registry to append to
+   */
+  private static void applyCredentialEvents(JCustosAuditService auditService, boolean enabled,
+                                            List<RegisteredJCustosService> services) {
+    if (auditService == null || !enabled) {
+      JCustosServiceResolver.setCredentialAuditPublisher(null);
+      return;
     }
+    JCustosServiceResolver.setCredentialAuditPublisher(new CredentialAuditPublisher(auditService));
+    services.add(new RegisteredJCustosService(
+        CredentialAuditPublisher.class, CredentialAuditPublisher.class,
+        "bootstrap-composed", false));
   }
 
   private static JCustosAuditService buildComposedAuditService(AuditState audit) {
@@ -1324,19 +1376,6 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   @SuppressWarnings({"unchecked", "rawtypes"})
   private static void registerSubjectIdResolver(SubjectIdResolver<?> resolver) {
     JCustosServiceResolver.setSubjectIdResolver((SubjectIdResolver) resolver);
-  }
-
-  /**
-   * Synthetic marker types used as the {@code impl} class of the
-   * {@link RegisteredJCustosService} entry that surfaces the
-   * {@code .credentialEvents(boolean)} flag in {@link JCustosRuntime}.
-   * V00.73 reserves them; future releases may move them to a typed
-   * runtime surface.
-   */
-  static final class CredentialEventsFlag {
-    static final class Enabled { }
-    static final class Disabled { }
-    private CredentialEventsFlag() { }
   }
 
   /**

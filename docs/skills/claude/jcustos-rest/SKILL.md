@@ -128,6 +128,15 @@ Audit + sessions are in-memory (ring buffer + map). Layer 2
   check that throws counts as a failed attempt and answers 401.
   Every 401 goes through the published decision mapper and carries
   `WWW-Authenticate` (JS-SEC-086).
+- **Credential audit events (SB19, 00.84.30).** `InMemoryUserDirectory`
+  verifies through `ConstantCostCredentialCheck.verify(...)` with the
+  `CredentialAuditPublisher` from
+  `JCustosServiceResolver.findCredentialAuditPublisher()`, which the
+  bootstrap registers over the configured audit service unless
+  `.audit(a -> a.credentialEvents(false))` is set. Each attempt writes
+  `CredentialVerificationSucceeded` or `CredentialVerificationFailed`
+  (with the internal type), and a replaced outdated hash writes
+  `CredentialRehashed`; the credential playbooks count these events.
 - **Lifting a targeted lockout.** Anybody who knows a user name can
   lock that account, and a correct password does not lift a lockout in
   force. Since 00.84.30 the policy's `LoginAttemptAdministration`

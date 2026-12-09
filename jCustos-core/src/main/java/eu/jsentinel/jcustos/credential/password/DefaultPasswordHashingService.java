@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.password;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.PublicFailureType;
 import eu.jsentinel.jcustos.credential.password.dummy.DummyVerificationContext;
@@ -85,7 +86,9 @@ import java.util.Optional;
  * observable timing profile (CWE-203, CWE-208). Every public failure
  * of an evaluated credential collapses onto
  * {@link PublicFailureType#INVALID_CREDENTIALS}; the differentiated
- * {@link InternalAuditEventType} is preserved for audit sinks.</p>
+ * {@link InternalAuditEventType} is kept in the result for logs and audit
+ * sinks &mdash; see &quot;Observed and logged outcomes&quot; below for who
+ * actually receives it.</p>
  *
  * <p><strong>Load shedding is not a wrong password</strong> (JS-SEC-126,
  * CWE-703, CWE-645): when the {@link KdfExecutionLimiter} grants no
@@ -133,8 +136,35 @@ import java.util.Optional;
  * 00.84.30 the permit was a plain count: sixteen concurrent anonymous
  * Argon2id runs of 64&nbsp;MiB each passed the default limiter and could
  * exhaust a small heap.</p>
+ *
+ * <p><strong>Observed and logged outcomes (SB19, CWE-778, CWE-223, since
+ * 00.84.30):</strong> every outcome of {@code verify(...)},
+ * {@link #verifyAgainstNothing(char[])} and of a shed verification is
+ * passed exactly once to the {@link CredentialVerificationObserver} given to
+ * the constructor or to {@link #withObserver(CredentialVerificationObserver)}
+ * ({@link CredentialVerificationObserver#NONE} by default);
+ * an observer that throws is logged as {@code credential/observer-failure}
+ * and never breaks the login. Independently of the observer, every
+ * <em>system-side</em> failure is logged at WARN as
+ * {@code credential/verification-system-failure} with the internal type,
+ * provider id, algorithm, pepper key id and provider message, each through
+ * {@link LogFieldScrubber#scrub(String)} and never the password or the hash:
+ * an undecodable stored hash (not a missing or blank one), an unsupported
+ * format version or algorithm, an unknown provider or pepper key, parameters
+ * outside the policy and a provider error. A shed verification is logged
+ * with the same key, at most once per second with the number of sheds
+ * suppressed in between. A mismatch and the dummy path are not logged
+ * &mdash; their volume follows the attacker, and a log line per unknown
+ * user name would enumerate them. A provider's message is kept in
+ * {@link CredentialVerificationResult.Failed#diagnostic()}; until 00.84.30
+ * it was discarded, and no verification outcome reached any log or audit
+ * sink although this class promised the latter.</p>
  */
-public final class DefaultPasswordHashingService implements PasswordHashingService {
+public final class DefaultPasswordHashingService
+    implements PasswordHashingService, HasLogger {
+
+  /** Key of the WARN line for a system-side verification failure (SB19). */
+  static final String SYSTEM_FAILURE_LOG_KEY = "credential/verification-system-failure";
 
   private final PasswordHashCodec codec;
   private final PasswordHashValidator validator;
@@ -146,6 +176,8 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
   private final DummyVerificationService dummyService;
   private final ResourceEstimate dummyEstimate;
   private final VerificationCostFloor costFloor;
+  private final CredentialVerificationObserver observer;
+  private final ShedLogThrottle shedLogThrottle = new ShedLogThrottle();
 
   /**
    * Wires the pipeline with a {@link VerificationCostFloor} calibrated
@@ -162,8 +194,9 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       KdfExecutionLimiter limiter,
       DummyVerificationService dummyService) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
-        dummyService, null, true);
+        dummyService, null, true, CredentialVerificationObserver.NONE);
   }
+
 
   /**
    * Wires the pipeline with an explicit {@link VerificationCostFloor}, which
@@ -184,7 +217,36 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       DummyVerificationService dummyService,
       VerificationCostFloor costFloor) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
-        dummyService, Objects.requireNonNull(costFloor, "costFloor"), false);
+        dummyService, Objects.requireNonNull(costFloor, "costFloor"), false,
+        CredentialVerificationObserver.NONE);
+  }
+
+  /**
+   * Wires the pipeline with an explicit {@link VerificationCostFloor} and an
+   * {@link CredentialVerificationObserver} that receives every verification
+   * outcome (SB19).
+   *
+   * @param costFloor the minimum duration of every evaluated verification
+   * @param observer  receives every outcome; {@link CredentialVerificationObserver#NONE}
+   *                  for none
+   * <p>Experimental like {@link #withObserver(CredentialVerificationObserver)};
+   * {@link ExperimentalJCustosApi} does not target constructors.</p>
+   *
+   * @since 00.84.30
+   */
+  public DefaultPasswordHashingService(
+      PasswordHashCodec codec,
+      PasswordHashValidator validator,
+      PasswordHashProviderRegistry providerRegistry,
+      PepperService pepperService,
+      PasswordHashPolicy policy,
+      RehashDecisionEngine rehashEngine,
+      KdfExecutionLimiter limiter,
+      DummyVerificationService dummyService,
+      VerificationCostFloor costFloor,
+      CredentialVerificationObserver observer) {
+    this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
+        dummyService, Objects.requireNonNull(costFloor, "costFloor"), false, observer);
   }
 
   private DefaultPasswordHashingService(
@@ -197,7 +259,9 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       KdfExecutionLimiter limiter,
       DummyVerificationService dummyService,
       VerificationCostFloor costFloor,
-      boolean calibrate) {
+      boolean calibrate,
+      CredentialVerificationObserver observer) {
+    this.observer = Objects.requireNonNull(observer, "observer");
     this.codec = Objects.requireNonNull(codec, "codec");
     this.validator = Objects.requireNonNull(validator, "validator");
     this.providerRegistry = Objects.requireNonNull(
@@ -221,6 +285,24 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     this.costFloor = calibrate
         ? VerificationCostFloor.calibrate(providerRegistry, policy, codec)
         : costFloor;
+  }
+
+  /**
+   * The same pipeline &mdash; same providers, policy, limiter and the floor
+   * this one already calibrated &mdash; reporting every verification outcome
+   * to {@code observer} (SB19). This pipeline is left unchanged. Use it to
+   * attach an observer to a pipeline built by
+   * {@link PasswordHashingServices} without a second calibration.
+   *
+   * @param observer receives every outcome; {@link CredentialVerificationObserver#NONE}
+   *                 for none
+   * @return a pipeline that reports to {@code observer}
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public DefaultPasswordHashingService withObserver(CredentialVerificationObserver observer) {
+    return new DefaultPasswordHashingService(codec, validator, providerRegistry, pepperService,
+        policy, rehashEngine, limiter, dummyService, costFloor, false, observer);
   }
 
   @Override
@@ -249,14 +331,15 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     PreparedVerification prepared = prepare(encodedHash);
     Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(prepared.estimate());
     if (lease.isEmpty()) {
-      return shed();
+      return report(shed(), Optional.empty(), true);
     }
     // SB18: every evaluated outcome takes at least the floor; the wait starts
     // only once the lease is closed, so it holds no limiter capacity.
     long start = costFloor.start();
     try {
+      CredentialVerificationResult result;
       try (KdfExecutionLimiter.Lease l = lease.get()) {
-        return switch (prepared) {
+        result = switch (prepared) {
           case PreparedVerification.Rejected rejected -> {
             dummyService.runDummyKdf(password, rejected.context());
             yield failed(rejected.event());
@@ -265,6 +348,9 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
               verifyUnderLease(password, ready.record(), ready.provider());
         };
       }
+      // SB19: logged and observed after the lease is returned, inside the floor.
+      return report(result, prepared.envelope(),
+          encodedHash != null && !encodedHash.isBlank());
     } finally {
       costFloor.awaitFloor(start);
     }
@@ -275,14 +361,15 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
     Objects.requireNonNull(password, "password");
     Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(dummyEstimate);
     if (lease.isEmpty()) {
-      return shed();
+      return report(shed(), Optional.empty(), false);
     }
     long start = costFloor.start();
     try {
       try (KdfExecutionLimiter.Lease l = lease.get()) {
         dummyService.runDummyKdf(password, DummyVerificationContext.UNKNOWN_USER);
-        return failed(InternalAuditEventType.VERIFICATION_DUMMY_PATH);
       }
+      return report(failed(InternalAuditEventType.VERIFICATION_DUMMY_PATH),
+          Optional.empty(), false);
     } finally {
       costFloor.awaitFloor(start);
     }
@@ -378,14 +465,14 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
       validator.validate(envelope, policy);
     } catch (PasswordHashValidationException e) {
       return rejected(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR,
-          InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS);
+          InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS, envelope);
     }
 
     Optional<PasswordHashProvider> resolvedProvider = providerRegistry
         .resolve(envelope.providerId(), envelope.algorithm());
     if (resolvedProvider.isEmpty()) {
       return rejected(DummyVerificationContext.PROVIDER_MISSING,
-          InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER);
+          InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER, envelope);
     }
     PasswordHashProvider provider = resolvedProvider.get();
     // A pepper failure under the lease runs the dummy KDF instead of the
@@ -397,7 +484,82 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
 
   private PreparedVerification rejected(
       DummyVerificationContext context, InternalAuditEventType event) {
-    return new PreparedVerification.Rejected(context, event, dummyEstimate);
+    return new PreparedVerification.Rejected(context, event, dummyEstimate, Optional.empty());
+  }
+
+  private PreparedVerification rejected(
+      DummyVerificationContext context, InternalAuditEventType event,
+      PasswordHashEnvelope envelope) {
+    return new PreparedVerification.Rejected(context, event, dummyEstimate,
+        Optional.of(envelope));
+  }
+
+  /**
+   * SB19 (CWE-778, CWE-223): logs a system-side failure, passes the outcome
+   * to the observer and returns it unchanged. An observer that throws cannot
+   * break the verification.
+   *
+   * @param envelope         the decoded stored envelope, when there was one
+   * @param storedHashGiven  whether a non-blank stored hash was supplied; a
+   *                         decode error without one is the caller's missing
+   *                         account, not a damaged hash, and is not logged
+   */
+  private CredentialVerificationResult report(
+      CredentialVerificationResult result, Optional<PasswordHashEnvelope> envelope,
+      boolean storedHashGiven) {
+    logOutcome(result, envelope, storedHashGiven);
+    try {
+      observer.onOutcome(result);
+    } catch (RuntimeException observerFailure) {
+      // never let an observer break the login, but say that it failed
+      logger().warn("credential/observer-failure: observer {} failed on a verification outcome: {}",
+          LogFieldScrubber.scrub(observer.getClass().getName()),
+          observerFailure.getClass().getName());
+    }
+    return result;
+  }
+
+  private void logOutcome(
+      CredentialVerificationResult result, Optional<PasswordHashEnvelope> envelope,
+      boolean storedHashGiven) {
+    if (!(result instanceof CredentialVerificationResult.Failed failed)) {
+      return;
+    }
+    InternalAuditEventType type = failed.internalAuditEventType();
+    switch (type) {
+      case VERIFICATION_REJECTED_KDF_LIMIT -> {
+        long suppressed = shedLogThrottle.tryAcquire();
+        if (suppressed != ShedLogThrottle.SUPPRESSED) {
+          logger().warn("{}: type={} suppressedSinceLastLine={}",
+              SYSTEM_FAILURE_LOG_KEY, type, suppressed);
+        }
+      }
+      case VERIFICATION_FAILED_DECODE_ERROR -> {
+        if (storedHashGiven) {
+          logSystemFailure(failed, envelope);
+        }
+      }
+      case VERIFICATION_FAILED_UNSUPPORTED_FORMAT_VERSION,
+           VERIFICATION_FAILED_UNSUPPORTED_ALGORITHM,
+           VERIFICATION_FAILED_UNKNOWN_PROVIDER,
+           VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY,
+           VERIFICATION_FAILED_INVALID_PARAMETERS,
+           VERIFICATION_FAILED_PROVIDER_ERROR -> logSystemFailure(failed, envelope);
+      // a mismatch and the dummy path follow the attacker's volume and would
+      // enumerate user names; success is not a failure
+      default -> { }
+    }
+  }
+
+  private void logSystemFailure(
+      CredentialVerificationResult.Failed failed, Optional<PasswordHashEnvelope> envelope) {
+    logger().warn("{}: type={} providerId={} algorithm={} pepperKeyId={} message={}",
+        SYSTEM_FAILURE_LOG_KEY,
+        failed.internalAuditEventType(),
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::providerId).orElse("-")),
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::algorithm).orElse("-")),
+        LogFieldScrubber.scrub(envelope.flatMap(PasswordHashEnvelope::pepperKeyId).orElse("-")),
+        LogFieldScrubber.scrub(failed.diagnostic().orElse("-")));
   }
 
   private CredentialVerificationResult verifyUnderLease(
@@ -446,8 +608,11 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
               envelope.pepperKeyId());
       case ProviderVerificationResult.NotMatched ignored ->
           failed(InternalAuditEventType.VERIFICATION_FAILED_MISMATCH);
+      // SB19 (CWE-223): the provider's message is kept for the operator's log
       case ProviderVerificationResult.ProviderError err ->
-          failed(err.internalAuditEventType());
+          new CredentialVerificationResult.Failed(
+              PublicFailureType.INVALID_CREDENTIALS, err.internalAuditEventType(),
+              Optional.of(err.message()));
     };
   }
 
@@ -534,15 +699,25 @@ public final class DefaultPasswordHashingService implements PasswordHashingServi
 
     ResourceEstimate estimate();
 
+    /** The decoded stored envelope, if decoding got that far (for the SB19 log). */
+    Optional<PasswordHashEnvelope> envelope();
+
     /** Rejected before the KDF; under the lease only the dummy KDF runs. */
     record Rejected(
         DummyVerificationContext context, InternalAuditEventType event,
-        ResourceEstimate estimate) implements PreparedVerification { }
+        ResourceEstimate estimate, Optional<PasswordHashEnvelope> envelope)
+        implements PreparedVerification { }
 
     /** Decoded, validated and resolved; the real verification follows. */
     record Ready(
         PasswordHashRecord record, PasswordHashProvider provider,
-        ResourceEstimate estimate) implements PreparedVerification { }
+        ResourceEstimate estimate) implements PreparedVerification {
+
+      @Override
+      public Optional<PasswordHashEnvelope> envelope() {
+        return Optional.of(record.envelope());
+      }
+    }
   }
 
   /**

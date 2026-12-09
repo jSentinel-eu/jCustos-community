@@ -1116,7 +1116,7 @@ method the index lists as guarded.
 | `PasswordHasher`, `PasswordHash`, `Pbkdf2PasswordHasher` | `jCustos-core/.../authentication` | Hash + verify + `needsRehash` (drift detection). 00.84.00 (JS-SEC-072): default 600 000 iterations, stored parameters validated before derivation. |
 | `LoginAttemptPolicy` + `InMemoryLoginAttemptPolicy` + `StoreBackedLoginAttemptPolicy` | `jCustos-core/.../bruteforce` | Login throttling. `LoginAttemptDecision = Allowed \| LockedOut(Duration, int)`. Store-backed variant uses `LoginAttemptStore` (Phase 4b). 00.84.00: the resolver default is `InMemoryLoginAttemptPolicy` (five failures in fifteen minutes lock the key for fifteen minutes, doubling up to four hours), not the Noop (JS-SEC-124); an allowed `beforeAttempt` reserves the attempt and is followed by exactly one of `confirmSuccess`/`recordSuccess`, `recordFailure` or `abandonAttempt`, and `recordFailure` publishes `LoginFailed` (JS-SEC-123). Keys go through `SubjectKeyCanonicalizer`, so `alice` and `ALICE` are one account. Also 00.84.00: `LoginAttemptLimits` adds an optional per-address limit against password spraying (JS-SEC-062) and a `CredentialCheckGate` that bounds concurrent credential checks and defers, rather than counts, a login that finds every slot busy (JS-SEC-063); the store-backed policy also counts every attempt on the account key `LoginAttemptKey.forAccount(...)`, so it locks an account across addresses, and nodes sharing one store act as one throttle (JS-SEC-166, see [`cluster.md`](docs/security/deployment/cluster.md)). 00.84.30: the tables bound the size of their keys as well as their number - a user name is at most `SubjectKeyCanonicalizer.MAX_KEY_LENGTH` (256) code units whatever the canonicaliser returns, an address text at most `AddressBucket.MAX_TEXT_LENGTH` (80), longer values become their `overlong-sha256:` digest key, and `LoginAttemptKey` refuses longer components (SB06). |
 | `ClientAddressResolver` + `DefaultClientAddressResolver` + `TrustedProxyClientAddressResolver` | `jCustos-core/.../net` | 00.84.00 (JS-SEC-061, CWE-348). Decides which address keys throttling and audit lines. Default: the connection peer, no header. `trustedProxies(...)` honours `X-Forwarded-For` from configured proxies only. Adapters `VaadinClientAddress`, `RestClientAddress`; DX `.clientAddress(...)`. See `docs/security/deployment/reverse-proxy.md`. |
-| `ConstantCostCredentialCheck` | `jCustos-core/.../credential/password` | 00.84.00 (JS-SEC-064, CWE-208). `verify(storedHash, password, pipeline)` costs one KDF run with or without an account, so the response time of `checkCredentials` no longer tells which user names exist. |
+| `ConstantCostCredentialCheck` | `jCustos-core/.../credential/password` | 00.84.00 (JS-SEC-064, CWE-208). `verify(storedHash, password, pipeline)` costs one KDF run with or without an account, so the response time of `checkCredentials` no longer tells which user names exist. 00.84.30 (SB19, CWE-778): the overload `verify(storedHash, password, pipeline, publisher, username, clientAddress)` publishes the outcome as `CredentialVerificationSucceeded` / `CredentialVerificationFailed` through a `CredentialAuditPublisher`; after a successful compare-and-swap of an outdated hash the caller calls `publisher.publishRehash(username, verified, required, fresh)`. |
 | `KeyStorePepperService`, `FilePepperService` | `jCustos-core/.../credential/password/pepper` | 00.84.00 (JS-SEC-162). Pepper keys from a PKCS12 file or a loaded key store such as a PKCS#11 token, or one Base64 file per key id (for example under `/run/secrets`); both fail closed at `load()`. `BouncyCastleHashingServices.modern(PepperService)` peppers Argon2id, and the DX bootstrap composes `.pepper(...)` into `.modern()` / `.pbkdf2Defaults()`. |
 | `LocalBlocklistCompromisedPasswordChecker`, `CompositeCompromisedPasswordChecker`, `CompromisedPasswordScreen` | `jCustos-core/.../credential/compromised` | 00.84.00 (JS-SEC-164, CWE-521). A bounded blocklist file (`fromFile(path)`), a composite that asks the local list before HaveIBeenPwned, and the screen that password change and reset run after `withCompromisedPasswordCheck(checker, policy)`; a listed password is `PasswordInputViolation.COMPROMISED`. jCustos ships no list. |
 | `SessionPolicy<U>` + `TimeoutSessionPolicy` | `jCustos-core/.../session` | Idle/absolute lifetime checks. The adapters enforce the lifetime only through `evaluate(SessionMetadata)`; no adapter calls `beforeNavigation`, so a custom policy must override `evaluate` (or extend / delegate to `TimeoutSessionPolicy`). 00.84.30 (SB28, CWE-613): a custom policy that inherits `evaluate` is reported by the bootstrap as `sessions/policy-without-evaluate` (ERROR in PRODUCTION and STRICT, WARNING otherwise) and logged once per policy class by `SessionLifetimeListener`, the REST filters and `SweepingSessionStore`; `SessionPolicies.inheritsDefaultEvaluate` is the check. |
@@ -1329,8 +1329,23 @@ Headlines:
   rotation (`PepperReference`, `PEPPER_KEY_ROTATED` rehash reason),
   policy-version / format-version rejection lists, operator-driven
   `Pbkdf2ParameterCalibrator` with reproducible persisted profiles,
-  four new `AuditEvent` variants flowing through a sink-failure-tolerant
-  `CredentialAuditPublisher`.
+  four new `AuditEvent` variants and a sink-failure-tolerant
+  `CredentialAuditPublisher`. Until 00.84.20 nothing constructed the
+  publisher, so `CredentialVerificationSucceeded`,
+  `CredentialVerificationFailed` and `CredentialRehashed` were never
+  written on the password path (SB19). Since 00.84.30 the DX bootstrap
+  registers one over the audit service in effect - built by `.audit(...)`
+  or registered through `META-INF/services` or
+  `JCustosServiceResolver.setJCustosAuditService(...)`
+  (`JCustosServiceResolver.findCredentialAuditPublisher()`, switched off
+  with `.audit(a -> a.credentialEvents(false))`, which keeps a registered
+  audit service), login code passes it to
+  `ConstantCostCredentialCheck.verify(storedHash, password, pipeline,
+  publisher, username, clientAddress)` and calls `publishRehash(...)`
+  after a replaced hash, and `DefaultPasswordHashingService` logs every
+  system-side verification failure as
+  `credential/verification-system-failure` and reports every outcome to
+  an optional `CredentialVerificationObserver`.
 - **Phase 3** – Persistence-neutral `CredentialStore` with
   compare-and-swap updates, eight-state `CredentialLifecycleService`
   with deterministic transitions, atomic `PasswordChangeService` with

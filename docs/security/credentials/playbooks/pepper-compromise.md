@@ -30,7 +30,23 @@ operator-supplied HSM-backed implementation must (see
   From this point `PepperService.resolve(keyId)` no longer returns the
   old key: verifications of hashes peppered with it fall back to the
   dummy KDF, are answered like a wrong password and are audited as
-  `CredentialVerificationFailed` with the matching internal type.
+  `CredentialVerificationFailed` with the internal type
+  `VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY`; the pipeline also logs each
+  one at WARN as `credential/verification-system-failure` with the
+  pepper key id.
+- **Precondition (SB19):** that audit event exists only when the login
+  path publishes credential events - until 00.84.20 nothing in jCustos
+  did. Since 00.84.30 the DX bootstrap registers a
+  `CredentialAuditPublisher` over the audit service in effect - built by
+  `.audit(...)` or registered through `META-INF/services` or
+  `JCustosServiceResolver.setJCustosAuditService(...)` - unless
+  `.credentialEvents(false)` is set, and the login code passes it to
+  `ConstantCostCredentialCheck.verify(..., publisher, username,
+  clientAddress)`. Plausibility check: is the number of
+  `CredentialVerificationSucceeded` events of the last 24 hours greater
+  than zero? If not, the audit path is broken; follow the rotation by
+  the WARN lines instead, and fix the wiring before you read progress
+  from the audit stream.
 - Confirm `JCustosAuditService` is forwarding events to your
   long-term audit sink. Pepper-compromise response writes a
   significant audit volume; the runbook is unusable without it.

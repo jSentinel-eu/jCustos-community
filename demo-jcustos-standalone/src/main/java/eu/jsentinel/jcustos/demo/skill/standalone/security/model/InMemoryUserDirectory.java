@@ -7,10 +7,13 @@ import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
+import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.demo.skill.standalone.security.roles.AuthorizationRole;
 
 import java.time.Clock;
@@ -102,20 +105,18 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     char[] raw = credentials.password().toCharArray();
     try {
       StoredUser stored = byUsername.get(credentials.username());
-      if (stored == null) {
-        // CWE-208: an unknown name costs one KDF run, like a wrong password.
-        CredentialVerificationUnavailableException.throwIfUnavailable(
-            service.verifyAgainstNothing(raw));
-        return Optional.empty();
-      }
-      CredentialVerificationResult result = service.verify(raw, stored.passwordHash);
+      // CWE-208: an unknown name costs one KDF run, like a wrong password.
+      // SB19: the outcome is audited when the bootstrap registered a publisher.
+      CredentialVerificationResult result = verifyAndAudit(
+          Optional.ofNullable(stored).map(s -> s.passwordHash), raw, service,
+          credentials.username());
       // JS-SEC-126: "could not verify" is not "wrong" - the caller answers "try again later".
       CredentialVerificationUnavailableException.throwIfUnavailable(result);
-      if (!(result instanceof CredentialVerificationResult.Verified)) {
+      if (stored == null || !(result instanceof CredentialVerificationResult.Verified verified)) {
         return Optional.empty();
       }
-      if (service.needsRehash(stored.passwordHash) instanceof RehashDecision.Required) {
-        rehash(credentials.username(), stored, raw, service);
+      if (service.needsRehash(stored.passwordHash) instanceof RehashDecision.Required required) {
+        rehash(credentials.username(), stored, raw, service, verified, required);
       }
       return Optional.of(stored.user);
     } finally {
@@ -124,16 +125,46 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   }
 
   /**
+   * Verifies through {@link ConstantCostCredentialCheck} - one KDF run whether the
+   * account exists or not (CWE-208) - and, when the bootstrap registered a
+   * {@link CredentialAuditPublisher}, publishes the outcome as
+   * {@code CredentialVerificationSucceeded} or {@code CredentialVerificationFailed}
+   * (SB19, CWE-778). {@code .audit(a -> a.credentialEvents(false))} registers none.
+   */
+  private static CredentialVerificationResult verifyAndAudit(Optional<String> storedHash,
+                                                             char[] raw,
+                                                             PasswordHashingService service,
+                                                             String username) {
+    return JCustosServiceResolver.findCredentialAuditPublisher()
+        .map(publisher -> ConstantCostCredentialCheck.verify(
+            storedHash, raw, service, publisher, username, null))
+        .orElseGet(() -> ConstantCostCredentialCheck.verify(storedHash, raw, service));
+  }
+
+  /** SB19: a replaced hash is audited as {@code CredentialRehashed}. */
+  private static void auditRehash(String username, CredentialVerificationResult.Verified verified,
+                                  RehashDecision.Required required, PasswordHashResult fresh) {
+    JCustosServiceResolver.findCredentialAuditPublisher()
+        .ifPresent(publisher -> publisher.publishRehash(username, verified, required, fresh));
+  }
+
+  /**
    * Replaces an outdated hash after a successful login. A failure keeps the
    * old hash and the login: a provider can refuse a legacy password for the
    * new parameters (bcrypt: longer than 71 bytes or containing U+0000,
    * JS-SEC-133) — such a user has to choose a new password.
    */
-  private void rehash(String username, StoredUser stored, char[] raw, PasswordHashingService service) {
+  private void rehash(String username, StoredUser stored, char[] raw,
+                      PasswordHashingService service,
+                      CredentialVerificationResult.Verified verified,
+                      RehashDecision.Required required) {
     try {
-      String freshHash = service.hash(raw).encodedHash();
-      byUsername.computeIfPresent(username, (k, current) ->
-          current == stored ? new StoredUser(stored.user, freshHash) : current);
+      PasswordHashResult fresh = service.hash(raw);
+      StoredUser replaced = byUsername.computeIfPresent(username, (k, current) ->
+          current == stored ? new StoredUser(stored.user, fresh.encodedHash()) : current);
+      if (replaced != null && fresh.encodedHash().equals(replaced.passwordHash)) {
+        auditRehash(username, verified, required, fresh);
+      }
     } catch (RuntimeException failure) {
       logger().warn("Password hash of user id {} could not be upgraded ({}); "
           + "the user has to choose a new password", stored.user.id(), failure.getClass().getName());

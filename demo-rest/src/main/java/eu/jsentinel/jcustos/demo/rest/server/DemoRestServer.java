@@ -292,7 +292,9 @@ public final class DemoRestServer {
     // (lines above), so replacing the audit service at install() would
     // leave those references pointing at the previous instance. Demos
     // that have full control over construction order — like demo-vaadin
-    // and demo-standalone — can use .audit(...) freely.
+    // and demo-standalone — can use .audit(...) freely. The credential audit events
+    // still flow: install() registers a CredentialAuditPublisher over the
+    // META-INF/services audit service, which DemoUserStore uses (SB19).
     // Logout fans out to the token store: a session named by its reference is revoked
     // there. Registered through the bootstrap so install() knows a LogoutService exists
     // (logout/missing-service, JS-SEC-124).

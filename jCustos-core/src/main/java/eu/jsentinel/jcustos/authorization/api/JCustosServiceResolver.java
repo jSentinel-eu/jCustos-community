@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.authentication.Pbkdf2PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.credential.propagation.OutboundHeaderContext;
 import eu.jsentinel.jcustos.credential.propagation.OutboundTokenStrategy;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
@@ -491,6 +492,42 @@ public final class JCustosServiceResolver {
    */
   public static void setCredentialHashingService(PasswordHashingService service) {
     DEFAULT.setCredentialHashingService(service);
+  }
+
+  // ── CredentialAuditPublisher ───────────────────────────────────
+
+  /**
+   * Returns the registered {@link CredentialAuditPublisher}, or empty when
+   * none is registered &mdash; see
+   * {@link JCustosContext#findCredentialAuditPublisher()} (SB19). The DX
+   * bootstrap registers one over the audit service in effect (from
+   * {@code .audit(...)}, {@code META-INF/services} or the resolver) unless
+   * {@code .audit(a -> a.credentialEvents(false))} switches it off; login code
+   * passes it to {@code ConstantCostCredentialCheck.verify(...)}.
+   *
+   * @return the registered publisher, or empty
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static Optional<CredentialAuditPublisher> findCredentialAuditPublisher() {
+    return DEFAULT.findCredentialAuditPublisher();
+  }
+
+  /**
+   * Replaces the registered {@link CredentialAuditPublisher}. The DX bootstrap
+   * registers one through this over the audit service in effect at
+   * {@code install()} &mdash; built by {@code .audit(...)} or registered through
+   * {@code META-INF/services} or {@link #setJCustosAuditService(JCustosAuditService)}
+   * &mdash; and clears it when there is none. A publisher registered before
+   * {@code install()} is replaced; one an application wants of its own is
+   * registered after it.
+   *
+   * @param publisher the publisher, or {@code null} to clear
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static void setCredentialAuditPublisher(CredentialAuditPublisher publisher) {
+    DEFAULT.setCredentialAuditPublisher(publisher);
   }
 
   // ── LogoutService ──────────────────────────────────────────────

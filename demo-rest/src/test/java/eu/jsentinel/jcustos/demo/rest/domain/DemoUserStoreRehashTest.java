@@ -16,7 +16,14 @@
  */
 package eu.jsentinel.jcustos.demo.rest.domain;
 
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.CredentialRehashed;
+import eu.jsentinel.jcustos.audit.CredentialVerificationSucceeded;
+import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
+import eu.jsentinel.jcustos.audit.CompositeAuditService;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2ParameterNames;
 import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashPolicy;
@@ -25,6 +32,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -127,5 +135,39 @@ class DemoUserStoreRehashTest {
     Optional<DemoUser> result = store.authenticate("nobody", "anything");
 
     assertTrue(result.isEmpty());
+  }
+
+  @Test
+  @DisplayName("SB19: with a registered publisher a drift login writes Succeeded(rehashRequired) and CredentialRehashed")
+  void driftDetected_publishesRehash() {
+    JCustosServiceResolver.resetAll();
+    CompositeAuditService audit = new CompositeAuditService(new RingBufferAuditSink());
+    JCustosServiceResolver.setCredentialAuditPublisher(new CredentialAuditPublisher(audit));
+    try {
+      String oldHash = new DemoUserStore(PasswordHashingServices.defaults(fastPolicy(1000)),
+          DemoUserStore.InsecureSeed.DEMO_ACCOUNTS_AND_ADMINISTRATOR)
+          .storedPasswordHash("admin").orElseThrow();
+      DemoUserStore upgradeStore = new DemoUserStore(
+          PasswordHashingServices.defaults(fastPolicy(2000)),
+          DemoUserStore.InsecureSeed.DEMO_ACCOUNTS_AND_ADMINISTRATOR);
+      upgradeStore.register(new DemoUser("drift-user", "Drift User", oldHash, DemoRole.ROLE_ADMIN));
+
+      assertTrue(upgradeStore.authenticate("drift-user", "admin").isPresent());
+
+      List<eu.jsentinel.jcustos.audit.AuditEvent> events = audit.query(AuditQuery.all());
+      CredentialVerificationSucceeded succeeded = events.stream()
+          .filter(CredentialVerificationSucceeded.class::isInstance)
+          .map(CredentialVerificationSucceeded.class::cast)
+          .findFirst().orElseThrow(() -> new AssertionError(events.toString()));
+      assertEquals("drift-user", succeeded.username());
+      assertTrue(succeeded.rehashRequired(), events.toString());
+      List<CredentialRehashed> rehashed = events.stream()
+          .filter(CredentialRehashed.class::isInstance)
+          .map(CredentialRehashed.class::cast).toList();
+      assertEquals(1, rehashed.size(), events.toString());
+      assertEquals("drift-user", rehashed.getFirst().username());
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
   }
 }

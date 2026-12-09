@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.password;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.PublicFailureType;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -106,5 +107,47 @@ public final class ConstantCostCredentialCheck {
     // fail closed: there is no account whose password could have matched
     return new CredentialVerificationResult.Failed(
         PublicFailureType.INVALID_CREDENTIALS, InternalAuditEventType.VERIFICATION_DUMMY_PATH);
+  }
+
+  /**
+   * Verifies like {@link #verify(Optional, char[], PasswordHashingService)} and publishes the
+   * outcome as a credential audit event (SB19, CWE-778): {@code CredentialVerificationSucceeded}
+   * for a {@link CredentialVerificationResult.Verified} result, with {@code rehashRequired} taken
+   * from {@link PasswordHashingService#needsRehash(String)}, and
+   * {@code CredentialVerificationFailed} with the internal classification otherwise &mdash; also
+   * for a missing account ({@code VERIFICATION_DUMMY_PATH}) and for a verification the KDF limiter
+   * shed ({@code VERIFICATION_REJECTED_KDF_LIMIT}). Until 00.84.30 no code path of jCustos
+   * published these events.
+   *
+   * <p>Publishing never breaks the check: {@link CredentialAuditPublisher} logs a failing audit
+   * sink as {@code audit/sink-failure} and carries on. After the caller replaced an outdated hash
+   * with a successful compare-and-swap in its store, it calls
+   * {@link CredentialAuditPublisher#publishRehash(String, CredentialVerificationResult.Verified,
+   * RehashDecision.Required, PasswordHashResult)}, so that every {@code rehashRequired=true} is
+   * followed by a {@code CredentialRehashed}. With the DX bootstrap the publisher comes from
+   * {@code JCustosServiceResolver.findCredentialAuditPublisher()}.</p>
+   *
+   * @param storedHash    the encoded hash of the account; empty (or blank) when the account does
+   *                      not exist or has no password; non-null
+   * @param password      the candidate; caller-owned, neither modified nor zeroed; non-null
+   * @param pipeline      the hashing pipeline; non-null
+   * @param publisher     the publisher the outcome is reported to; non-null
+   * @param username      the user name the caller presented, recorded in the event; non-null
+   * @param clientAddress the client's address, recorded in the event; {@code null} when unknown
+   * @return the same result as {@link #verify(Optional, char[], PasswordHashingService)}
+   * @since 00.84.30
+   */
+  public static CredentialVerificationResult verify(Optional<String> storedHash, char[] password,
+                                                    PasswordHashingService pipeline,
+                                                    CredentialAuditPublisher publisher,
+                                                    String username, String clientAddress) {
+    Objects.requireNonNull(publisher, "publisher");
+    Objects.requireNonNull(username, "username");
+    CredentialVerificationResult result = verify(storedHash, password, pipeline);
+    RehashDecision rehashDecision = result instanceof CredentialVerificationResult.Verified
+        ? pipeline.needsRehash(storedHash.orElseThrow())
+        : RehashDecision.NotRequired.INSTANCE;
+    publisher.publish(username, clientAddress, result, rehashDecision);
+    return result;
   }
 }

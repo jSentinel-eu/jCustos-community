@@ -24,10 +24,13 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
+import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
@@ -151,18 +154,19 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
   public synchronized Optional<DemoUser> authenticate(String username, String password) {
     char[] raw = password.toCharArray();
     DemoUser user = users.get(username);
-    if (user == null) {
-      // unknown user — still run a comparable dummy KDF so the response
-      // is not distinguishable from a wrong password (CWE-203, CWE-208)
-      CredentialVerificationUnavailableException.throwIfUnavailable(
-          hashingService.verifyAgainstNothing(raw));
-      return Optional.empty();
-    }
-    CredentialVerificationResult result =
-        hashingService.verify(raw, user.passwordHash());
+    // an unknown user still runs a comparable dummy KDF so the response is not
+    // distinguishable from a wrong password (CWE-203, CWE-208); SB19 (CWE-778): the
+    // outcome becomes a credential audit event when the bootstrap registered a publisher
+    Optional<String> storedHash = Optional.ofNullable(user).map(DemoUser::passwordHash);
+    Optional<CredentialAuditPublisher> publisher =
+        JCustosServiceResolver.findCredentialAuditPublisher();
+    CredentialVerificationResult result = publisher
+        .map(p -> ConstantCostCredentialCheck.verify(
+            storedHash, raw, hashingService, p, username, null))
+        .orElseGet(() -> ConstantCostCredentialCheck.verify(storedHash, raw, hashingService));
     // JS-SEC-126 (CWE-703): a shed verification is "could not verify", not "wrong".
     CredentialVerificationUnavailableException.throwIfUnavailable(result);
-    if (!(result instanceof CredentialVerificationResult.Verified)) {
+    if (user == null || !(result instanceof CredentialVerificationResult.Verified verified)) {
       return Optional.empty();
     }
     // SB08: the account's status decides after the password, so the answer costs
@@ -172,13 +176,15 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     }
     DemoUser current = user;
     RehashDecision rehash = hashingService.needsRehash(current.passwordHash());
-    if (rehash instanceof RehashDecision.Required) {
+    if (rehash instanceof RehashDecision.Required required) {
       try {
-        String freshHash = hashingService.hash(raw).encodedHash();
+        PasswordHashResult fresh = hashingService.hash(raw);
         DemoUser upgraded = new DemoUser(
-            current.username(), current.displayName(), freshHash, current.role());
+            current.username(), current.displayName(), fresh.encodedHash(), current.role());
         users.put(upgraded.username(), upgraded);
         current = upgraded;
+        // SB19: every rehashRequired=true is followed by a CredentialRehashed
+        publisher.ifPresent(p -> p.publishRehash(username, verified, required, fresh));
       } catch (RuntimeException rehashFailure) {
         // Login already succeeded against the existing hash. A rehash can fail for a
         // password the new algorithm refuses - JS-SEC-133: bcrypt rejects a legacy password

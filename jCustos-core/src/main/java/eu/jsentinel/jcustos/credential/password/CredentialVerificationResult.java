@@ -140,17 +140,51 @@ public sealed interface CredentialVerificationResult
    * purpose: every public reaction must be derivable from
    * {@link #publicFailureType()} alone.
    *
+   * <p><strong>Diagnostic (SB19, CWE-223, since 00.84.30):</strong> when a
+   * provider could not run its KDF, {@link #diagnostic()} carries the
+   * provider's message ({@link ProviderVerificationResult.ProviderError#message()})
+   * for the operator's log; until 00.84.30 the pipeline discarded it. Like the
+   * internal classification it is meant for logs and audit sinks only and
+   * must never reach a login response, a UI message or an exception message
+   * shown to the user. {@link #toString()} therefore reports only whether a
+   * diagnostic is present.</p>
+   *
    * @param publicFailureType     classification suitable for UI/API surfaces
    * @param internalAuditEventType internal classification for audit sinks
+   * @param diagnostic            operator-facing detail of a system-side
+   *                              failure, such as a provider's message; empty
+   *                              for every other failure; non-null
    */
   record Failed(
       PublicFailureType publicFailureType,
-      InternalAuditEventType internalAuditEventType
+      InternalAuditEventType internalAuditEventType,
+      Optional<String> diagnostic
   ) implements CredentialVerificationResult {
 
     public Failed {
       Objects.requireNonNull(publicFailureType, "publicFailureType");
       Objects.requireNonNull(internalAuditEventType, "internalAuditEventType");
+      Objects.requireNonNull(diagnostic, "diagnostic");
+    }
+
+    /**
+     * A failure without diagnostic &mdash; the constructor before 00.84.30.
+     *
+     * @param publicFailureType     classification suitable for UI/API surfaces
+     * @param internalAuditEventType internal classification for audit sinks
+     */
+    public Failed(PublicFailureType publicFailureType,
+                  InternalAuditEventType internalAuditEventType) {
+      this(publicFailureType, internalAuditEventType, Optional.empty());
+    }
+
+    @Override
+    public String toString() {
+      return "Failed["
+          + "publicFailureType=" + publicFailureType
+          + ", internalAuditEventType=" + internalAuditEventType
+          + ", diagnostic=" + (diagnostic.isPresent() ? "<present>" : "<absent>")
+          + "]";
     }
   }
 }

@@ -23,10 +23,13 @@ import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
+import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
+import eu.jsentinel.jcustos.credential.password.audit.CredentialAuditPublisher;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 
 import java.time.Clock;
@@ -283,18 +286,16 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     char[] raw = credentials.password().toCharArray();
     try {
       StoredUser stored = byUsername.get(credentials.username());
-      if (stored == null) {
-        // Same derivation cost as a known name - no user enumeration by timing.
-        CredentialVerificationUnavailableException.throwIfUnavailable(
-            hashing.verifyAgainstNothing(raw));
-        return Optional.empty();
-      }
-      CredentialVerificationResult result = hashing.verify(raw, stored.passwordHash);
+      // Same derivation cost as a known name - no user enumeration by timing.
+      // SB19: the outcome is audited when the bootstrap registered a publisher.
+      CredentialVerificationResult result = verifyAndAudit(
+          Optional.ofNullable(stored).map(s -> s.passwordHash), raw, hashing,
+          credentials.username());
       CredentialVerificationUnavailableException.throwIfUnavailable(result);
-      if (!(result instanceof CredentialVerificationResult.Verified)) {
+      if (stored == null || !(result instanceof CredentialVerificationResult.Verified verified)) {
         return Optional.empty();
       }
-      rehashIfOutdated(credentials.username(), stored, raw);
+      rehashIfOutdated(credentials.username(), stored, raw, verified);
       return Optional.of(stored.user);
     } finally {
       Arrays.fill(raw, '\0');
@@ -302,17 +303,43 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   }
 
   /**
+   * Verifies through {@link ConstantCostCredentialCheck} - one KDF run whether the
+   * account exists or not (CWE-208) - and, when the bootstrap registered a
+   * {@link CredentialAuditPublisher}, publishes the outcome as
+   * {@code CredentialVerificationSucceeded} or {@code CredentialVerificationFailed}
+   * (SB19, CWE-778). {@code .audit(a -> a.credentialEvents(false))} registers none.
+   */
+  private static CredentialVerificationResult verifyAndAudit(Optional<String> storedHash,
+                                                             char[] raw,
+                                                             PasswordHashingService service,
+                                                             String username) {
+    return JCustosServiceResolver.findCredentialAuditPublisher()
+        .map(publisher -> ConstantCostCredentialCheck.verify(
+            storedHash, raw, service, publisher, username, null))
+        .orElseGet(() -> ConstantCostCredentialCheck.verify(storedHash, raw, service));
+  }
+
+  /** SB19: a replaced hash is audited as {@code CredentialRehashed}. */
+  private static void auditRehash(String username, CredentialVerificationResult.Verified verified,
+                                  RehashDecision.Required required, PasswordHashResult fresh) {
+    JCustosServiceResolver.findCredentialAuditPublisher()
+        .ifPresent(publisher -> publisher.publishRehash(username, verified, required, fresh));
+  }
+
+  /**
    * Upgrades a hash the configured policy calls outdated. The login has
    * already succeeded against the stored hash, so a failure keeps the old
    * hash and the user has to choose a new password (JS-SEC-133).
    */
-  private void rehashIfOutdated(String username, StoredUser stored, char[] raw) {
-    if (!(hashing.needsRehash(stored.passwordHash) instanceof RehashDecision.Required)) {
+  private void rehashIfOutdated(String username, StoredUser stored, char[] raw,
+                                CredentialVerificationResult.Verified verified) {
+    if (!(hashing.needsRehash(stored.passwordHash) instanceof RehashDecision.Required required)) {
       return;
     }
     try {
-      String freshHash = hashing.hash(raw).encodedHash();
-      byUsername.put(username, new StoredUser(stored.user, freshHash));
+      PasswordHashResult fresh = hashing.hash(raw);
+      byUsername.put(username, new StoredUser(stored.user, fresh.encodedHash()));
+      auditRehash(username, verified, required, fresh);
     } catch (RuntimeException rehashFailure) {
       HasLogger.staticLogger().warn("The password hash of user id {} could not be upgraded "
           + "({}); the user has to choose a new password.",

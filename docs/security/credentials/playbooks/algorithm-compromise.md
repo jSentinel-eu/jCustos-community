@@ -70,6 +70,24 @@ accounts and made them *more* recognisable.
 
 ### 4. Validate
 
+**Precondition (SB19):** the counts below exist only when the login
+path publishes credential events. Until 00.84.20 nothing in jCustos did
+(the `CredentialAuditPublisher` was never constructed), so every query
+here returned zero. Since 00.84.30 the DX bootstrap registers a
+publisher over the audit service in effect - one built by `.audit(...)`
+or one registered through `META-INF/services` or
+`JCustosServiceResolver.setJCustosAuditService(...)` - unless
+`.audit(a -> a.credentialEvents(false))` is set, and the login code must
+pass it to
+`ConstantCostCredentialCheck.verify(storedHash, password, pipeline,
+publisher, username, clientAddress)` - the reference demos and skill
+templates do. Check before you rely on the numbers:
+
+- **Plausibility check:** is the number of `CredentialVerificationSucceeded`
+  events of the last 24 hours greater than zero (while `LoginSucceeded`
+  is)? If not, the audit path is broken - the algorithm is not unused.
+  Do not decommission anything on an empty result.
+
 - Audit query: count `CredentialVerificationSucceeded` events
   carrying `algorithm = <new>` and `algorithm = <old>` over time.
 - The post-rotation acceptance criterion is "no successful

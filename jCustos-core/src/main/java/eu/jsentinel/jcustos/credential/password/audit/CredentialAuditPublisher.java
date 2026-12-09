@@ -27,7 +27,9 @@ import eu.jsentinel.jcustos.audit.CredentialRehashed;
 import eu.jsentinel.jcustos.audit.CredentialVerificationFailed;
 import eu.jsentinel.jcustos.audit.CredentialVerificationSucceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
+import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.RehashDecision;
 import eu.jsentinel.jcustos.credential.password.RehashReason;
 
@@ -45,6 +47,22 @@ import java.util.Objects;
  * defence-in-depth, not a hard precondition. Sink failures are
  * swallowed so a misconfigured audit backend cannot turn into a
  * denial-of-service against successful logins.</p>
+ *
+ * <p><strong>Where it is wired (SB19, since 00.84.30):</strong> the
+ * pipeline knows neither the user nor the client, so the publisher is driven
+ * by the login code &mdash; through
+ * {@link eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck#verify(java.util.Optional,
+ * char[], eu.jsentinel.jcustos.credential.password.PasswordHashingService,
+ * CredentialAuditPublisher, String, String)} and, after a successful
+ * compare-and-swap of an outdated hash,
+ * {@link #publishRehash(String, CredentialVerificationResult.Verified,
+ * RehashDecision.Required, PasswordHashResult)}. The DX bootstrap builds one
+ * over the audit service it configures and registers it through
+ * {@code JCustosServiceResolver.setCredentialAuditPublisher(...)}, unless
+ * {@code .audit(a -> a.credentialEvents(false))} switches it off. The
+ * publisher takes its {@link JCustosAuditService} as a constructor argument;
+ * it does not consult the resolver. Until 00.84.30 nothing constructed it,
+ * so none of its events were ever written.</p>
  */
 public final class CredentialAuditPublisher implements HasLogger {
 
@@ -112,6 +130,31 @@ public final class CredentialAuditPublisher implements HasLogger {
         toAlgorithm,
         reason,
         targetPolicyVersion));
+  }
+
+  /**
+   * Publishes a {@link CredentialRehashed} event for an outdated hash the
+   * caller has just replaced: the algorithm before is the verified one, the
+   * reason and the target policy version are the decision's, and the
+   * algorithm after is the one of the fresh hash.
+   *
+   * @param username the user whose hash was replaced; non-null
+   * @param verified the verification of the replaced hash; non-null
+   * @param decision the decision that required the rehash; non-null
+   * @param fresh    the hash that replaced it; non-null
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public void publishRehash(
+      String username,
+      CredentialVerificationResult.Verified verified,
+      RehashDecision.Required decision,
+      PasswordHashResult fresh) {
+    Objects.requireNonNull(verified, "verified");
+    Objects.requireNonNull(decision, "decision");
+    Objects.requireNonNull(fresh, "fresh");
+    publishRehash(username, verified.algorithm(), fresh.algorithm(),
+        decision.reason(), decision.targetPolicyVersion());
   }
 
   private void safePublish(eu.jsentinel.jcustos.audit.AuditEvent event) {

@@ -531,12 +531,34 @@ bootstrap configured with `.credentials(c -> c.hashing(...))`. Do not
 hand the directory `JCustosServiceResolver.passwordHashingService()`
 (the legacy PBKDF2 slot): `.hashing(...)` never reaches it, so a
 hardening layer's Argon2id would stay unused and an administrator
-created by the token setup could not log in (JS-SEC-134). An unknown
-user name runs `verifyAgainstNothing(...)`, so the response time does
-not reveal which names exist; a verification the KDF limiter shed
+created by the token setup could not log in (JS-SEC-134). The directory
+verifies through `ConstantCostCredentialCheck.verify(...)`: an unknown
+user name runs the pipeline's dummy verification, so the response time
+does not reveal which names exist; a verification the KDF limiter shed
 throws `CredentialVerificationUnavailableException`, which the
 `LoginView` answers as "try again later" without counting a failure
 (JS-SEC-126).
+
+### Credential audit events
+
+Since 00.84.30 (SB19) the directory passes the
+`CredentialAuditPublisher` from
+`JCustosServiceResolver.findCredentialAuditPublisher()` to
+`ConstantCostCredentialCheck.verify(storedHash, raw, hashing, publisher,
+username, null)`, so every login attempt writes
+`CredentialVerificationSucceeded` (algorithm, provider, policy version,
+`rehashRequired`) or `CredentialVerificationFailed` (internal type such
+as `VERIFICATION_FAILED_MISMATCH`, `VERIFICATION_DUMMY_PATH` or
+`VERIFICATION_REJECTED_KDF_LIMIT`) next to the `LoginSucceeded` /
+`LoginFailed` of the `LoginView`. After an outdated hash was replaced it
+calls `publisher.publishRehash(username, verified, required, fresh)`,
+which writes `CredentialRehashed`. The bootstrap registers the publisher
+over the configured audit service by default; `.audit(a ->
+a.ringBuffer(256).credentialEvents(false))` switches the events off, and
+the directory then verifies without publishing. Do not remove the
+publisher from a template to "save audit volume" - the credential
+playbooks (algorithm and pepper rotation, rehash health) count these
+events.
 
 ### Login throttling lives in the `LoginView`
 
