@@ -21,7 +21,9 @@
 #   preflight        shell and Python syntax of scripts/, the Maven wrapper pins
 #                    its download, SECURITY.md has its sections, the reverse-
 #                    proxy guide still shows the nginx X-Forwarded-For line
-#                    (SB27), no tracked file is covered by .gitignore.
+#                    (SB27), no tracked file is covered by .gitignore, every
+#                    Claude Code skill is written for the reactor's version
+#                    (scripts/install-skills.sh --check-versions, SB35).
 #                    Reports WARN while decisions
 #                    of the maintainer are still open in the published
 #                    documents (contact address, release key and so on)
@@ -29,6 +31,13 @@
 #                    definition each in the library sources: the https and
 #                    loopback rule, the dev flag, the JOSE segment counter and
 #                    the JSON reader (scripts/single-definitions.py)
+#   skills           informative: the jcustos-* skills installed in
+#                    ${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills} match this
+#                    checkout (scripts/install-skills.sh --check, SB35). WARN
+#                    on a difference, because the installed copies belong to
+#                    the workstation, not to the commit; the release scripts
+#                    refuse to publish while they differ. SKIPPED when none
+#                    is installed
 #   bom              jCustos-bom has the reactor's version and output timestamp
 #                    and manages exactly the publishable modules (the BOM has no
 #                    parent, so Maven itself does not tie it to the reactor)
@@ -174,13 +183,20 @@ if ! grep -q -E '^[[:space:]]*proxy_set_header X-Forwarded-For ' "$REVERSE_PROXY
   problems=$((problems + 1))
   jc_say "$REVERSE_PROXY_GUIDE: the nginx line 'proxy_set_header X-Forwarded-For ...' is missing (SB27)"
 fi
+# SB35 (CWE-1104): a skill names the jCustos release it is written for, and step 0 of every skill
+# compares that with the project. A version mark the bump of the release window missed would
+# make a current skill refuse current projects, or an old one pass as current.
+if ! scripts/install-skills.sh --check-versions >"$GATE_DIR/skill-versions.log" 2>&1; then
+  problems=$((problems + 1))
+  cat "$GATE_DIR/skill-versions.log"
+fi
 ignored_but_tracked=$(git ls-files -ci --exclude-standard | wc -l | tr -d ' ')
 if [ "$ignored_but_tracked" != 0 ]; then
   problems=$((problems + 1))
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse, wrapper checksum set, SECURITY.md complete in structure, reverse-proxy guide shows the nginx X-Forwarded-For line"
+DETAIL="scripts parse, wrapper checksum set, SECURITY.md complete in structure, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then
@@ -201,6 +217,22 @@ if [ "${PIPESTATUS[0]}" = 0 ]; then
   record definitions PASS "$(tail -1 "$GATE_DIR/definitions.log")"
 else
   record definitions FAIL "$(tail -1 "$GATE_DIR/definitions.log"); see above"
+fi
+
+# --- skills (informative) --------------------------------------------------------
+begin skills
+# SB35 (CWE-1104): copies of the skills installed before 00.84.00 kept rendering the defects
+# 00.84.00 fixed, and nothing noticed. The installed copies are workstation state, so a
+# difference is a warning here; deploy-jsentinel.sh and clean-bundle-for-central.sh refuse.
+SKILLS_DIR="$(jc_skills_dir)"
+installed_skills=$(jc_installed_skill_count)
+if [ "$installed_skills" = 0 ]; then
+  record skills SKIPPED "no jcustos-* skill installed in ${SKILLS_DIR:-(no skill directory)}"
+elif scripts/install-skills.sh --check >"$GATE_DIR/skills.log" 2>&1; then
+  record skills PASS "the $installed_skills jcustos-* skill(s) in $SKILLS_DIR match this checkout"
+else
+  grep -v '^  \[ok\]' "$GATE_DIR/skills.log"
+  record skills WARN "jcustos-* skills in $SKILLS_DIR differ from this checkout; scripts/install-skills.sh replaces them, the release scripts refuse until then"
 fi
 
 # --- bom -----------------------------------------------------------------------

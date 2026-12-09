@@ -1,6 +1,8 @@
 ---
 name: jcustos-vaadin-oidc
 description: Layer-4 follow-up to `jcustos-vaadin` — replaces the local username/password `AuthenticationService` with **OpenID Connect federated login** (SSO) against an external IdP, using the released V00.76–V00.79 identity stack. Wires the OIDC authorization-code + PKCE flow end-to-end in a Vaadin app: a "Login with <IdP>" route that starts the flow (`AuthorizationCodeFlow.startRequest`), an `@Route("oauth2/callback")` view that exchanges the code, validates the ID token (signature/iss/aud/nonce/exp via `DefaultIdTokenValidator` + `HttpJwksClient`), maps the validated claims to a `JCustosSubject` through a one-line **vendor profile** (Keycloak / Entra / Auth0 / Okta / Google / GitHub), binds it into the Vaadin session, and an RP-initiated logout route (`AbstractOidcLogoutView`). Bootstrap is additive via the layer-1 `BootstrapExtension` SPI — `VaadinSecurity.bootstrap().oidc(o -> o.issuer(...).clientId(...).vendor(...))` — so the roles/permissions/views/audit from `jcustos-vaadin` keep working; only the *authentication source* changes from local to federated. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions OIDC, OpenID Connect, SSO, single sign-on, "login with Google / Microsoft / Entra / Azure AD / Keycloak / Auth0 / Okta / GitHub", social login, federated login, identity provider, IdP, `OidcBootstrap`, `.oidc(...)`, `VaadinSecurity.bootstrap().oidc`, `IdTokenValidator`, `OidcDiscoveryClient`, vendor profile, `KeycloakProfile`, `EntraProfile`, authorization-code flow, PKCE, `/oauth2/callback`, "replace my login form with SSO", "delegate auth to Keycloak". Adds dependencies (`jCustos-identity-oidc`, `jCustos-identity-oidc-vaadin`, `jCustos-oauth2`, `jCustos-oauth2-vaadin`, `jCustos-jwt`, one `jCustos-identity-vendor-<idp>` module), ~7 templates (`OidcClients` wiring + `OidcBootstrapExtension` + `OidcLoginView` + `OidcCallbackView` + `OidcLogoutView` + nonce-store helper) and 1 append-safe META-INF/services entry. Does NOT cover DPoP / mTLS / PAR / JAR / JWE-encrypted-ID-tokens / back-channel logout — those are the layer-5 `jcustos-vaadin-oidc-hardening` skill (the V00.79 deep-hardening surface).
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos ↦ Vaadin Flow — OpenID Connect federated login (SSO)
@@ -16,6 +18,32 @@ claims via a one-line **vendor profile**. Everything else from `jcustos-vaadin`
 It is a **layer-4** skill in the same additive family as `-persistence` (layer-2) and
 `-hardening` (layer-3): it contributes to the bootstrap through the layer-1
 `BootstrapExtension` SPI and does **not** overwrite `JCustosBootstrapInitListener.java`.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## How to use this skill
 

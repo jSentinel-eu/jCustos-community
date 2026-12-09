@@ -1,6 +1,8 @@
 ---
 name: jcustos-vaadin
 description: Battle-tested integration of jCustos (V00.73+) into a Vaadin Flow application. Wires the full security stack — V00.73 fluent `VaadinSecurity.bootstrap()` + `@JCustosAutoService`-registered `AuthenticationService` / `AuthorizationService` + in-memory admin + regular user (created only behind the explicit development switch `-Djcustos.demo.insecureDemoAccounts=true`) + `LoginView` extending `eu.jsentinel.jcustos.authorization.LoginView` + `LoginListener` + AppLayout `MainLayout` shell hosting both **public** and **private** routes: a `PublicHomeView` at `/` reachable without login + a `DashboardView` at `/dashboard` (`@VisibleFor(USER)`) after login + the admin views as further children via `@Route(layout = MainLayout.class)`. Drawer uses a plain `RouterLink` for public entries and `SecuredUi.link().hideWhenDenied()` for private ones — anonymous visitors see only "Home", logged-in users see Dashboard + permission-granted admin areas. Navbar carries a dynamic Sign in / Sign out button rebuilt via `BeforeEnterObserver`. Admin views: audit (`SecurityAuditService.query` over a ring-buffer / store-backed sink, filterable by type / subject / from-to DateTimePicker) + sessions (`SessionManagementView` over an `InMemorySessionStore`) + role management (`@RequiresPermission("admin:roles")`). Includes `HomeButton` helper that conditionally renders a back-to-`/` button only when a view is standalone (`@Route(layout = UI.class)`). Use PROACTIVELY when the project shows Vaadin Flow signals (`vaadin-core`, `@Route`, `VerticalLayout`, `AppLayout`, `Composite`) AND the user mentions jCustos, integrate jCustos, jCustos einbauen, secure my Vaadin app, Vaadin Security, security-for-flow, add login + roles, wire authentication, `VaadinSecurity.bootstrap`, `@SecureRoute`, `SecuredUi`, `JCustosServiceResolver`, `JCustosSubject`, audit view, session inventory, admin roles UI. Also applies when the user asks to "bootstrap jCustos in a fresh Vaadin app", "seed admin + regular user", "add Audit + Session admin views", "give me a complete jCustos integration", or wants the full V00.73 fluent surface (`audit / sessions / policies / roles / credentials` sub-builders) rather than the legacy hand-written `META-INF/services` recipe. Provides the 5-step recipe (POM patch → typed slot extraction → source generation → bootstrap-init listener registration → verify with `mvn compile` + dev-run), 17 ready-to-render `.java.tmpl` templates with placeholder substitution, the discipline of "Authn + Authz via `@JCustosAutoService`, LoginListener + AccessEvaluator + VaadinServiceInitListener via `META-INF/services`", and the pitfall catalog (annotation processor path order, `optimizeBundle=false`, subject type leakage, audit sink failure swallowing). Does NOT cover token-based first-admin bootstrap (`BootstrapWiring` / `SetupView`), credential persistence (use `jCustos-persistence-eclipsestore`), or REST/Standalone integration (separate skills).
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos ↦ Vaadin Flow — full integration
@@ -52,6 +54,32 @@ Flow application. The end state is a working app with:
 Validated against the `demo-vaadin` reference module in this repo. The
 skill emits the same shape, parameterised on the target app's package
 + subject type names.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## How to use this skill
 
@@ -340,7 +368,8 @@ any already present):
 ```
 
 Define `<jcustos.version>` in `<properties>` if not inherited. Use
-the same version coordinate the parent ships (currently `00.73.00`).
+the release this skill is written for, `metadata.jcustos-version` in
+the frontmatter; step 0 has made sure the project uses the same one.
 
 **Add these annotation processor paths** to the
 `maven-compiler-plugin` configuration. If the plugin block doesn't

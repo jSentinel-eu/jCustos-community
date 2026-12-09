@@ -1,6 +1,8 @@
 ---
 name: jcustos-standalone
 description: Battle-tested integration of jCustos (V00.73+) into a CLI / desktop / plain-Java app — V00.73 fluent `StandaloneSecurity.bootstrap()` + `@JCustosAutoService`-registered `AuthenticationService` / `AuthorizationService` + opt-in development seed admin/admin + user/user (`-Djcustos.demo.insecure-seed-accounts=true`, `DEVELOPMENT` only) + `SecuredProxy.wrap(...)` for runtime enforcement (interface) OR `@Secured` annotation processor for compile-time enforcement (concrete class) + interactive CLI loop. Use PROACTIVELY when the user mentions standalone, CLI, desktop, plain Java, `ThreadLocalSubjectStore`, `StandaloneLoginFlow`, `SecuredProxy`, `@Secured` annotation processor, `JCustosEnforcer`, "secure my command-line app", "secure my desktop app", "annotation-driven enforcement on a regular Java class". Provides POM patch (`jCustos-standalone`, `jCustos-dx-standalone`, `jCustos-processor`), 9 templates (User, Credentials, UserDirectory, InMemoryUserDirectory, UserDirectoryProvider, AuthenticationService, AuthorizationService, SecuredService interface + impl, Main). The `SecuredService` interface carries `@RequiresPermission` annotations; `SecuredProxy.wrap(...)` produces a runtime proxy that consults the framework on every call. Does NOT cover the `@Secured` annotation processor for concrete classes (that's a 1-line opt-in: add `@Secured` to a class + wire `jCustos-processor` as `<annotationProcessorPath>` — the `Main` template shows the pattern). Does NOT cover persistence or hardening — those are the `jcustos-standalone-persistence` / `jcustos-standalone-hardening` skills.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos ↦ Standalone (CLI / Desktop / plain Java) — full integration
@@ -9,6 +11,32 @@ Drops jCustos into a plain-Java app with no servlet container and
 no UI framework. End state: a CLI that prompts for credentials,
 binds the subject to a thread-local, and runs a command loop where
 each command is gated by `SecuredProxy.wrap(...)`.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## Demo users + permissions
 

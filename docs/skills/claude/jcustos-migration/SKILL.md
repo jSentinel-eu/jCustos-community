@@ -1,6 +1,8 @@
 ---
 name: jcustos-migration
 description: Mechanical migration of a consumer project from jSentinel (com.svenruppert.jsentinel:jSentinel-*, packages com.svenruppert.jsentinel, up to V00.81.00) to jCustos (eu.jsentinel:jCustos-*, packages eu.jsentinel.jcustos, V00.81.10+). Use PROACTIVELY when a project depends on any com.svenruppert.jsentinel artifact, imports com.svenruppert.jsentinel.*, references JSentinel* types, jsentinel.* config keys, X-JSentinel-* webhook headers, or when the user mentions "migrate to jCustos", "jSentinel rebrand", "eu.jsentinel", "relocation warning" (Maven prints one when resolving the old coordinates at 00.81.10). Covers the GAV swap, the import/type/config renames, the operator-name mapping table, and the Eclipse-Store fresh-storage break. Wire formats are unchanged — signed envelopes, audit-chain exports and all protocol domain strings stay byte-identical.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos migration (jSentinel → jCustos, V00.81.10)
@@ -9,6 +11,32 @@ jSentinel was rebranded to **jCustos** in V00.81.10. Everything renamed;
 nothing else changed behaviorally. Apply the steps IN ORDER — each is a
 mechanical, whole-project search/replace. Compile after step 3; the
 compiler finds every straggler.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## 1. Maven coordinates (GAV swap)
 

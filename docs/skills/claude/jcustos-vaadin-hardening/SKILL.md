@@ -1,6 +1,8 @@
 ---
 name: jcustos-vaadin-hardening
 description: Layer-3 follow-up to `jcustos-vaadin` (and optionally `jcustos-vaadin-persistence`) — wires the V00.71 production-hardening features: modern password hashing via Argon2id (`BouncyCastleHashingServices.modern()` from `jCustos-crypto-bc`), optional HIBP password-leak check (`HaveIBeenPwnedCompromisedPasswordChecker` from `jCustos-credentials-hibp`), and Phase-4c JCustos-version drift detection (`JCustosVersionStore` + `JCustosVersionEnforcerListener`) so revoking a role mid-session forces the affected user back to the login view on the next navigation. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions Argon2id, modern crypto, bcrypt, scrypt, BouncyCastle hashing, password upgrade, compromised password, HIBP, k-anonymity, "production crypto", "swap PBKDF2 for Argon2id", drift detection, `JCustosVersion`, session invalidation on role change, "revoke session immediately", `JCustosVersionEnforcer`, `JCustosVersionEnforcerListener`, "kick user out on role revoke", "stale subject", compliance hardening, "production-ready jCustos", "V00.71 features". File-level signals: an existing `JCustosBootstrapInitListener.java` with `.credentials(c -> c.hashing(PasswordHashingServices.defaults()))` (PBKDF2 default that this skill replaces); an `AdminRolesView` that mutates roles but doesn't bump version (this skill adds the call); absence of `META-INF/services/eu.jsentinel.jcustos.session.JCustosVersionStore`. Adds 2 dependencies (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 5 new templates (`PasswordPreflight`, `PreflightPasswordPolicy`, `VersionBumper`, `HardeningBootstrapExtension`, `SubjectIdResolverImpl`), 1 replacement template (`AdminRolesView` calls `VersionBumper.bump(user)` after every role mutation). The bootstrap chain is extended via the layer-1 `BootstrapExtension` SPI — no overwrite of `JCustosBootstrapInitListener.java`. Order with `jcustos-vaadin-persistence` is irrelevant, 3 new META-INF/services entries (`JCustosVersionStore`, `SubjectIdResolver`, `PasswordPolicy`). Does NOT cover token-based first-admin bootstrap or storage persistence — those are the layer-2 `jcustos-vaadin-persistence` skill; does NOT cover API keys / refresh tokens / rate limiting (shipped as the V00.70 account-lifecycle / token / rate-limit services) or OAuth2 / OIDC federation (the released V00.76–V00.79 identity stack: `jCustos-jwt` / `-oauth2` / `-identity-oidc`, vendor profiles, DPoP, mTLS) — both out of this hashing + drift hardening skill's scope.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos hardening — layer 3
@@ -55,6 +57,32 @@ envelope.
 persistence layer's `BootstrapWiring` applies it to the setup, so
 `password` or `12345678` are refused for the most privileged account,
 not only in the role administration.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## How to use this skill
 

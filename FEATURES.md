@@ -867,6 +867,24 @@ werden via `new MemberDirectorySecured()` instanziiert — die Klasse
 wird zur Compile-Zeit vom `SecuredAnnotationProcessor` generiert.
 Beide Pfade landen im selben `JCustosEnforcer`.
 
+### Claude-Code-Skills: Installation und Drift-Prüfung (seit V00.84.30)
+
+Seit **V00.84.30** (SB35, CWE-1104) gibt es für die 13 Skills unter
+`docs/skills/claude/` einen Installationsweg. Bis dahin wurden sie
+einmalig von Hand nach `~/.claude/skills/` kopiert; Kopien vom Stand
+00.81.10 erzeugten noch im Dezember 2026 die in 00.84.00 behobenen
+Muster (Token ohne Ablauf, doppelte Routen, Seed-Konten, PBKDF2 statt
+Argon2id), und der Build blieb grün.
+
+| Baustein | Zweck |
+|---|---|
+| `scripts/install-skills.sh [<skill>...]` | Installiert die Skills des ausgecheckten Stands nach `${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}`, leert jedes Zielverzeichnis vorher und schreibt je Skill die Stempeldatei `.jcustos-skill-stamp` (jCustos-Version, Tag, Commit, SHA-256-Manifest aller Dateien) |
+| `scripts/install-skills.sh --check` | Vergleicht die installierten `jcustos-*`-Kopien mit dem ausgecheckten Stand; Exit-Code 1 bei abweichender, fehlender oder überzähliger Datei, fehlendem Stempel oder einem installierten Skill, den der Stand nicht mehr liefert |
+| `metadata.jcustos-version` in jeder `SKILL.md` | Die Version, für die der Skill geschrieben ist; Schritt 0 jedes Skills vergleicht sie mit `jcustos.version` des Zielprojekts und bricht ab, wenn das Projekt neuer ist |
+| `scripts/install-skills.sh --check-versions` / `--set-version` | Hält die Versionsangaben der Skills und der Pom-Snippets auf der Reactor-Version (ohne `-SNAPSHOT`); `--set-version` gehört zum Versionssprung jedes Release-Fensters |
+| `scripts/gate.sh` | `preflight` schlägt bei abweichenden Versionsangaben fehl; die Stufe `skills` meldet abweichende installierte Kopien als WARN |
+| `deploy-jsentinel.sh`, `clean-bundle-for-central.sh` | Verweigern ein Release, solange Versionsangaben oder installierte Kopien abweichen |
+
 ---
 
 ## 14. Test-Infrastruktur

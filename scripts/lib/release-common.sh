@@ -225,6 +225,55 @@ jc_check_no_open_decisions() {
   fi
 }
 
+# --- Claude Code skills (security analysis 2026-12-02, SB35) ---------------------
+
+# The directory Claude Code reads skills from; empty when neither
+# CLAUDE_SKILLS_DIR nor HOME is set.
+jc_skills_dir() {
+  if [ -n "${CLAUDE_SKILLS_DIR:-}" ]; then
+    printf '%s' "$CLAUDE_SKILLS_DIR"
+  elif [ -n "${HOME:-}" ]; then
+    printf '%s' "$HOME/.claude/skills"
+  fi
+}
+
+jc_installed_skill_count() {
+  local dir skills count=0
+  skills=$(jc_skills_dir)
+  if [ -n "$skills" ]; then
+    for dir in "$skills"/jcustos-*; do
+      [ -d "$dir" ] && count=$((count + 1))
+    done
+  fi
+  printf '%s' "$count"
+}
+
+# Every SKILL.md and pom snippet names the version being released.
+jc_check_skill_versions() {
+  local log
+  if log=$("$JC_REPO_ROOT/scripts/install-skills.sh" --check-versions 2>&1); then
+    jc_pass "every Claude Code skill is written for this version"
+  else
+    printf '%s\n' "$log" | sed 's/^/         /'
+    jc_fail "Claude Code skills name another version (scripts/install-skills.sh --set-version)"
+  fi
+}
+
+# The skills installed on this workstation are the ones being released. A copy
+# from an earlier state keeps rendering what the release fixed (SB35).
+jc_check_installed_skills() {
+  local log count
+  count=$(jc_installed_skill_count)
+  if [ "$count" = 0 ]; then
+    jc_pass "no jcustos-* skill installed in $(jc_skills_dir)"
+  elif log=$("$JC_REPO_ROOT/scripts/install-skills.sh" --check 2>&1); then
+    jc_pass "the $count jcustos-* skill(s) installed in $(jc_skills_dir) match this checkout"
+  else
+    printf '%s\n' "$log" | grep -v '^  \[ok\]' | sed 's/^/         /'
+    jc_fail "installed jcustos-* skills in $(jc_skills_dir) differ from this checkout; run scripts/install-skills.sh"
+  fi
+}
+
 # --- what is published --------------------------------------------------------
 
 # 0 for a file of a module's repository directory that belongs in a release:

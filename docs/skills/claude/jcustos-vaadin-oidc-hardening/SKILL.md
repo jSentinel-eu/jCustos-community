@@ -1,6 +1,8 @@
 ---
 name: jcustos-vaadin-oidc-hardening
 description: Layer-5 follow-up to `jcustos-vaadin-oidc` — adds the V00.79 deep-hardening surface to an OIDC Vaadin relying party: **JWE-encrypted ID tokens** (decrypt `JWE(JWS)` ID tokens, e.g. Entra Conditional Access, via `JweUnwrappingJwtValidator` + allow-list), **mTLS client-auth** to the token endpoint (RFC 8705, `MutualTls.sslContext` from a client KeyStore), **OIDC Back-Channel Logout 1.0** (an OP-to-RP `logout_token` endpoint that terminates the right Vaadin sessions out-of-band, via `BackChannelLogoutReceiver` + a `SessionRegistry` that captures each login's `WrappedSession`), and **DPoP** sender-constrained access tokens (RFC 9449, `DpopProofGenerator`) for outbound resource-server calls. Each feature is independently opt-in. Prerequisite: a project that already ran `jcustos-vaadin-oidc`. Use PROACTIVELY when the user mentions DPoP, sender-constrained tokens, mTLS, mutual TLS, client certificate auth, encrypted ID token, JWE, `JweUnwrappingJwtValidator`, back-channel logout, `backchannel_logout`, `logout_token`, single-logout, SLO, "log the user out when they sign out elsewhere", session termination from the IdP, `BackChannelLogoutReceiver`, `SessionRegistry`, PAR, pushed authorization request, JAR, signed request object, "FAPI", "harden my OIDC login", "production OIDC security". Adds dependencies (`jCustos-dpop` for DPoP; mTLS/JWE/back-channel reuse `jCustos-oauth2`/`jCustos-jwt`/`jCustos-identity-oidc` already on the classpath) and ~6 templates (an `OidcClients` replacement wiring JWE + mTLS, a `VaadinBackChannelSessionRegistry`, a `BackChannelLogoutHandler` request handler + its init listener, an `OidcCallbackView` replacement that registers the session, an opt-in `DpopResourceClient`). **PAR (RFC 9126) + JAR (RFC 9101) are documented, not templated** — the primitives exist but the stable `AuthorizationCodeFlow.startRequest` does not yet wire them (it owns PKCE/state), so a clean login integration needs a PAR-aware flow (framework gap, see §Framework feedback). Does NOT cover the OIDC login flow itself — that is `jcustos-vaadin-oidc`.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos ↦ Vaadin Flow — OIDC deep hardening (DPoP / mTLS / JWE / Back-Channel Logout)
@@ -16,6 +18,32 @@ needs; none is required for a working login.
 | **Back-Channel Logout** | OIDC BCL 1.0 | OP tells the RP to kill a user's sessions (single-logout) | **high** — endpoint + session registry |
 | **DPoP** | 9449 | sender-constrained access tokens for resource-server calls | medium — opt-in outbound helper |
 | **PAR / JAR** | 9126 / 9101 | push / sign the authorization request | documented only (framework gap) |
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## How to use this skill
 

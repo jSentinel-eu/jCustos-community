@@ -1,6 +1,8 @@
 ---
 name: jcustos-rest
 description: Battle-tested integration of jCustos (V00.73+) into a JDK-`HttpServer`-based REST application. Minimal stack — V00.73 fluent `RestSecurity.bootstrap()` + `@JCustosAutoService`-registered `AuthenticationService` / `AuthorizationService` + in-memory user directory (fixed-password demo accounts only behind a development switch) + in-memory `TokenStore` for Bearer tokens + 4 endpoint groups (auth, audit, sessions, users). Use PROACTIVELY when the project shows REST signals (`HttpServer`, `HttpHandler`, `com.sun.net.httpserver`, JAX-RS, `@Produces`, `@Consumes`) AND the user mentions jCustos, integrate jCustos REST, secure my REST API, `RestSecurity.bootstrap`, `RestSubjectResolver`, `RestAuthorizationFilter`, `RestRequest`, `RestResponse`, `BearerTokenExtractor`, "add auth to my REST server", "minimum viable REST auth", "/api/auth/login + token". Provides POM patch (`jCustos-rest`, `jCustos-dx-rest`, `jakarta.servlet-api`), 15 ready-to-render templates (User + Credentials + UserDirectory + TokenStore + JSON helper + Router + 4 handler groups), opt-in development seed (`-Djcustos.demo.insecure-seed-accounts=true`), Bearer-token-based session management, problem+JSON error bodies. Does NOT cover OpenAPI metadata, CORS configuration, refresh tokens, API keys, rate limiting (all available since V00.72 — see `jCustos-dx-rest.openApiMetadata(...)` / `.cors(...)` and the V00.70 token / rate-limit services), nor OAuth2 / OIDC / JWT-bearer resource-server validation (the released V00.76–V00.79 identity stack — a separate skill), and does NOT cover token-based first-admin bootstrap or persistence — those are the `jcustos-rest-persistence` skill.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos ↦ REST — full integration
@@ -25,6 +27,32 @@ REST app. End state: a running server with:
 Audit + sessions are in-memory (ring buffer + map). Layer 2
 (`jcustos-rest-persistence`) swaps in Eclipse-Store; Layer 3
 (`jcustos-rest-hardening`) adds Argon2id + drift detection.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## How to use this skill
 

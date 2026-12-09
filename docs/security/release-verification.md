@@ -241,7 +241,9 @@ check and the whole build without signing, installing or uploading anything.
 2. `scripts/clean-bundle-for-central.sh` — the bundle for Maven Central. It
    refuses to run unless the version is a release version, the working tree is
    clean, `HEAD` is the commit of the tag `v<version>` and that tag is signed
-   with the release key. It then exports the tag with `git archive` into an
+   with the release key, every Claude Code skill names the version and the
+   `jcustos-*` skills installed on the maintainer's machine match the tag
+   (`scripts/install-skills.sh --check`, SB35). It then exports the tag with `git archive` into an
    empty directory and builds it into an empty local repository with strict
    checksums, takes the artefacts from that repository only, verifies every
    signature against the release key, writes and re-reads the checksums and

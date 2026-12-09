@@ -1,6 +1,8 @@
 ---
 name: jcustos-vaadin-rest-client
 description: Hybrid skill — patches the `jcustos-vaadin` output so the Vaadin frontend delegates authentication and authorization to an existing jCustos-secured REST backend (built with the `jcustos-rest` skill). Replaces the local `UserDirectory`-backed `AuthenticationService` with an HTTP-client variant that POSTs `/api/auth/login` and stores the returned Bearer token in the Vaadin session; replaces `AuthorizationService` so role/permission lookups consult `/api/whoami`; the `AdminRolesView` proxies its CRUD to the REST endpoints. Prerequisite: a project that already ran `jcustos-vaadin`. The REST backend URL is the only required slot. Adds NO new persistence (server holds the truth), removes the local `UserDirectory*` and `InMemoryUserDirectory` from the previous output (the Vaadin app no longer keeps users locally). Does NOT cover offline mode, retry policies, refresh-token rotation — those belong on the REST side or in a separate hardening skill.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos Vaadin → REST backend — hybrid
@@ -10,6 +12,32 @@ output into a "thin Vaadin frontend" that talks to a `jcustos-rest`
 backend. The Vaadin app keeps its UI shell (`MainLayout`,
 `PublicHomeView`, `DashboardView`, admin views), but every
 authentication / role / user-management call routes through HTTP.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## Slots
 

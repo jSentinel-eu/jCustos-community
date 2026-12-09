@@ -1942,9 +1942,10 @@ the creation and activity times, and the resolver loads the user on every reques
 matches path patterns: the most specific wins, and a path with extra segments matches nothing. It
 refuses a duplicate route key at start-up, runs `RestJCustosVersionFilter` whenever a version store
 is registered, and authorises every request through `RestAuthorizationFilter`. The last
-administrator can be neither deleted nor stripped of `ADMIN`. **Consumers:** projects generated from
-the skill should re-render `Router`, `TokenStore`, `MyRestSubjectResolver`, the handlers and
-`RestServer`.
+administrator can be neither deleted nor stripped of `ADMIN`. **Consumers:** replace the installed
+skill directories first (`scripts/install-skills.sh`, added in 00.84.30; a copy installed before
+this release still renders the old files, SB35), then projects generated from the skill should
+re-render `Router`, `TokenStore`, `MyRestSubjectResolver`, the handlers and `RestServer`.
 
 ## The REST and standalone hardening demos hash with Argon2id, and the first administrator can log in and passes the preflight (SA34, JS-SEC-134, CWE-684, CWE-916)
 
@@ -1957,7 +1958,8 @@ now hash and verify through `JCustosServiceResolver.credentialHashingService()`,
 hashes on login and run one KDF for an unknown name. `BootstrapWiring` hashes the first
 administrator with the same pipeline and is built after `install()`. A new
 `BootstrapExtension.initialAdminPasswordPolicy(...)` hook lets the hardening layer apply the
-preflight on top of a 12-character minimum. **Consumers:** re-render the user directory,
+preflight on top of a 12-character minimum. **Consumers:** replace the installed skill directories
+first (`scripts/install-skills.sh`, added in 00.84.30, SB35), then re-render the user directory,
 `BootstrapWiring`, the bootstrap extensions, `PasswordPreflight` and `RestServer` / `Main`;
 `UserDirectory.passwordHasher()` is now `hashingService()`. Stored PBKDF2 hashes keep verifying and
 become Argon2id on the next login.
@@ -2058,7 +2060,8 @@ every signed-in subject, now carries `@SecureRoute()`. The skill demos and the `
 template forwarded a subject without the role to `DashboardView`, the very view that denied it; they
 now forward to `PublicHomeView`. **Consumers:** an evaluator must name a route the denied visitor
 may see — never the denied view and never a view in the same restricted layout; projects generated
-from the `jcustos-vaadin` skill re-render `RoleAccessEvaluator`.
+from the `jcustos-vaadin` skill replace the installed skill directories first
+(`scripts/install-skills.sh`, added in 00.84.30, SB35) and then re-render `RoleAccessEvaluator`.
 
 ## "Revoke" ends a session recorded under its reference at the click (addition to SA31 and SA17, JS-SEC-131, JS-SEC-117, CWE-613, CWE-522)
 

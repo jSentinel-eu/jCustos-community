@@ -1,6 +1,8 @@
 ---
 name: jcustos-standalone-persistence
 description: Layer-2 follow-up to the `jcustos-standalone` skill — swaps the in-memory stores for Eclipse-Store + replaces the plaintext admin/admin seed with the token-based first-admin bootstrap. The CLI gets a new "setup" command that prompts for the bootstrap token + admin credentials when `bootstrapRequired()` is true; the regular login command is blocked until then. User-directory persistence is **pluggable** — the default `EclipseStoreUserDirectoryPersistence` runs in its own `EmbeddedStorageManager` under `{{STORAGE_DIR}}/users`, independent of the framework storage; swap for JDBC / LDAP by implementing `UserDirectoryPersistence`. **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `Main`'s bootstrap; persistence ships a `PersistenceBootstrapExtension` picked up by `BootstrapBuilder.apply(...)`. Prerequisite: a project that already ran `jcustos-standalone`. Adds 1 dependency (`jCustos-persistence-eclipsestore`), 9 templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `PersistentUserDirectory`, `Main` delta, `StoredUser`, `UserDirectoryPersistence`, `EclipseStoreUserDirectoryPersistence`, `InMemoryUserDirectoryPersistence`).
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos Standalone persistence — layer 2
@@ -8,6 +10,32 @@ description: Layer-2 follow-up to the `jcustos-standalone` skill — swaps the i
 Same shape as `jcustos-rest-persistence` / `jcustos-vaadin-persistence`,
 but the entry point that triggers `BootstrapWiring.instance()` is
 `Main.main()` itself.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## Templates
 

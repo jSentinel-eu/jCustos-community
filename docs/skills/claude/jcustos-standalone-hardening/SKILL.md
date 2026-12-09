@@ -1,6 +1,8 @@
 ---
 name: jcustos-standalone-hardening
 description: Layer-3 follow-up to the `jcustos-standalone` skill — Argon2id hashing + optional HIBP + Phase-4c drift detection wired into the CLI's bootstrap chain. Drift detection in standalone is best-effort because the CLI's lifetime is usually one session; the bumper still runs on role mutations and the version store keeps state for the session. Prerequisite: a project that already ran `jcustos-standalone`. Adds 2 deps (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 4 new templates (`SubjectIdResolverImpl`, `VersionBumper`, `PasswordPreflight`, `Main` delta) + 2 META-INF/services.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos Standalone hardening — layer 3
@@ -15,6 +17,32 @@ first-admin bootstrap hash through
 `JCustosServiceResolver.credentialHashingService()`. `PasswordPreflight`
 applies to the first administrator through
 `HardeningBootstrapExtension.initialAdminPasswordPolicy(...)`.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## Templates
 

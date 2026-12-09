@@ -1,6 +1,8 @@
 ---
 name: jcustos-vaadin-persistence
 description: Layer-2 follow-up to the `jcustos-vaadin` skill — swaps the in-memory audit + session stores for the Eclipse-Store-backed persistence module and replaces the plaintext admin-seed in `InMemoryUserDirectory` with the V00.70 first-admin bootstrap flow (`InitialAdminBootstrapService` + `BootstrapStateService` + token-based `SetupView`). **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `JCustosBootstrapInitListener.java`; the persistence layer ships a `PersistenceBootstrapExtension` that gets picked up by `BootstrapBuilder.apply(...)` alongside any other layer's contributions. Order is therefore irrelevant — applying hardening before or after this skill gives the same result. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions persistent stores, eclipse-store, `EclipseStoreJCustosStorage`, "users survive restart", "audit log persistence", token-based first-admin bootstrap, `InitialAdminBootstrapService`, `BootstrapStateService`, `SetupView`, `BootstrapWiring`, `PERSISTENT_FILE` mode, `AdministratorAccountStore`, "remove the plaintext admin seed", or "production-ready user store". Adds 1 dependency (`jCustos-persistence-eclipsestore`), 6 new templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `SetupView`, `PersistentUserDirectory`, `PersistenceBootstrapExtension`) and 3 replacement templates (`InMemoryUserDirectory` becomes `PersistentUserDirectory`; `SessionStoreProvider` returns the storage's session store; `MyLoginView` gets a `BeforeEnterObserver` redirect to `/setup`). Plus 1 META-INF/services file (`BootstrapExtension`) — append-safe: if hardening already wrote the file, the persistence line is added; otherwise the file is created. Does NOT cover modern crypto (Argon2id via BouncyCastle), HIBP leak check, drift detection, rate limiting — those are the layer-3 `jcustos-vaadin-hardening` skill.
+metadata:
+  jcustos-version: "00.84.30"
 ---
 
 # jCustos persistence — layer 2
@@ -8,6 +10,32 @@ description: Layer-2 follow-up to the `jcustos-vaadin` skill — swaps the in-me
 Additive layer on top of `jcustos-vaadin`. Adds Eclipse-Store
 persistence + first-admin bootstrap, **without touching the
 layer-1 `JCustosBootstrapInitListener`**.
+
+## Step 0 — check the skill against the project (SB35)
+
+Do this before anything else, and stop when it fails:
+
+1. `metadata.jcustos-version` in the frontmatter of this file names the
+   jCustos release this skill is written for.
+2. Determine the jCustos version of the target project: the
+   `jcustos.version` property, else the version of its `eu.jsentinel`
+   dependencies or of `jCustos-bom`. A project that does not use jCustos
+   yet counts with the version it is about to receive. Compare the
+   numbers and ignore a `-SNAPSHOT` suffix.
+3. **The project is newer than the skill: stop.** This copy of the skill
+   is out of date and renders patterns that later releases have fixed.
+   Ask the user to replace the installed skill directories first, with
+   `scripts/install-skills.sh` from a jCustos-community checkout at the
+   project's release tag, and to confirm with
+   `scripts/install-skills.sh --check`.
+4. **The project is older than the skill: stop and ask** whether to raise
+   the project's jCustos version first; the templates may use API that
+   the older release lacks.
+5. When this file is read from an installed skill directory (not from
+   `docs/skills/claude/` of a jCustos checkout) and the directory holds
+   no `.jcustos-skill-stamp`, the copy was not installed with
+   `scripts/install-skills.sh` and nothing tells whether it has drifted.
+   Say so and recommend reinstalling before rendering.
 
 ## How it works
 

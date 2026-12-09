@@ -234,11 +234,40 @@ rewrite.
 
 To consume a skill in your own project:
 
-1. Copy the skill directory from
-   `docs/skills/claude/<skill-name>/` into Claude Code's skill
-   location: `~/.claude/skills/<skill-name>/`. Claude Code
+1. Install the skills from a checkout of this repository at the
+   release tag your project uses:
+
+   ```bash
+   git checkout v<version>
+   scripts/install-skills.sh                 # every jcustos-* skill
+   scripts/install-skills.sh jcustos-rest    # or only the named ones
+   ```
+
+   The script copies `docs/skills/claude/<skill-name>/` into Claude
+   Code's skill location, `~/.claude/skills/<skill-name>/`
+   (`CLAUDE_SKILLS_DIR` selects another one). It empties each target
+   directory first, so templates a release has removed disappear, and
+   writes a stamp file `.jcustos-skill-stamp` with the jCustos version,
+   tag, commit and the SHA-256 of every installed file. Claude Code
    auto-discovers any directory at this path containing a `SKILL.md`
    with proper frontmatter.
+
+   **Repeat this with every jCustos release you move to.** A copy is a
+   snapshot: copies taken in August 2026 (00.81.10) still rendered, in
+   December, the token store, route table and seed accounts that
+   00.84.00 had fixed, and the generated applications built green
+   (SB35). `scripts/install-skills.sh --check` compares the installed
+   copies with the checkout and exits with 1 on any changed, missing or
+   extra file or a missing stamp; `scripts/gate.sh` reports the
+   result, and the release scripts refuse to publish while a copy
+   differs. Copies made by hand before 00.84.30 carry no stamp and are
+   reported until they are reinstalled.
+
+   Every `SKILL.md` names the release it is written for
+   (`metadata.jcustos-version` in the frontmatter), and its step 0
+   compares that with the project's `jcustos.version`: when the project
+   is newer than the skill, Claude stops and asks you to reinstall
+   first.
 2. From within Claude Code, invoke the skill — either via the
    `/<skill-name>` slash command or by describing your intent
    ("integrate jCustos into my Vaadin app", "secure my REST API
