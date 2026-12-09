@@ -16,8 +16,10 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenRecord;
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenStore;
+import eu.jsentinel.jcustos.accountlifecycle.TokenRequestRefusal;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
@@ -124,5 +126,25 @@ public interface EmailVerificationTokenStoreContract {
         () -> store.markConsumed("", T0.plusSeconds(30)));
     assertThrows(NullPointerException.class,
         () -> store.markConsumed("h1", null));
+  }
+
+  @Test
+  @DisplayName("replaceForSubject keeps the new record as the subject's only token and leaves other subjects alone (SB17)")
+  default void replaceForSubjectRetiresTheSubjectsOtherTokens() {
+    EmailVerificationTokenStore store = newStore();
+    store.save(token("h1", "alice@example.org"));
+    store.save(token("h2", "alice@example.org"));
+    store.markConsumed("h2", T0.plusSeconds(30));
+    store.save(new EmailVerificationTokenRecord("h3", TenantId.DEFAULT, new SubjectId("bob"),
+        "bob@example.org", T0, EXPIRY, Optional.empty()));
+
+    Result<Integer, TokenRequestRefusal.CapacityExceeded> replaced =
+        store.replaceForSubject(token("h4", "alice@example.org"));
+    assertTrue(replaced.isSuccess());
+    assertEquals(2, replaced.getOrThrow());
+    assertTrue(store.findByHash("h1").isEmpty());
+    assertTrue(store.findByHash("h2").isEmpty());
+    assertTrue(store.findByHash("h4").isPresent());
+    assertTrue(store.findByHash("h3").isPresent(), "another subject's token stays");
   }
 }

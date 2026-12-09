@@ -17,12 +17,18 @@
 package eu.jsentinel.jcustos.accountlifecycle;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.PasswordResetCompleted;
 import eu.jsentinel.jcustos.audit.PasswordResetRequested;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenHashers;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -42,10 +48,11 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * Three-step lifecycle:
  * <ol>
- *   <li>{@link #request(SubjectId, Duration) request(subject, ttl)} —
- *       retires every earlier token of the subject (JS-SEC-074,
- *       CWE-640: only the newest link works), generates a fresh plain
- *       token, persists only its hash,
+ *   <li>{@link #request(SubjectId, Duration, String) request(subject, ttl, clientAddress)}
+ *       — asks the throttle, if one is configured, generates a fresh
+ *       plain token, persists only its hash as the subject's only token
+ *       (JS-SEC-074, CWE-640: only the newest link works; the earlier
+ *       tokens go only once the new one is stored),
  *       publishes a {@link PasswordResetRequested} audit event, and
  *       hands the plain token to the {@link JCustosNotificationSender}
  *       so the application can deliver it (mail, SMS, log).</li>
@@ -66,6 +73,31 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>Bound to one {@link TenantId} at construction. Multi-tenant
  * deployments instantiate one service per tenant.
+ *
+ * <h2>What the adapter owes (SB17)</h2>
+ * <p>A request for a link is usually unauthenticated, and every accepted
+ * request retires the link the subject holds. Without a throttle, anybody
+ * who knows a subject id can therefore keep that subject's delivered links
+ * dead and flood its mailbox (CWE-799, CWE-640), and invented subject ids
+ * fill the bounded token store (CWE-770). The service takes a resolved
+ * {@link SubjectId} and does not check that the account exists. An adapter
+ * that exposes a "forgot password" endpoint on this service must
+ * therefore</p>
+ * <ul>
+ *   <li>resolve the subject id from an existing account before it calls
+ *       {@link #request(SubjectId, Duration, String) request} and end a
+ *       request for an unknown account with the same public response,
+ *       without calling the service, and</li>
+ *   <li>configure a throttle with
+ *       {@link #withAbuseDetection(AbuseDetectionService)} and pass the
+ *       resolved client address - or throttle per subject and per client
+ *       address itself before it calls the service.</li>
+ * </ul>
+ * <p>The answer to the client is the same for an issued link and for every
+ * {@link TokenRequestRefusal} (CWE-203). For a "forgot password" flow over
+ * a credential store, prefer
+ * {@link eu.jsentinel.jcustos.credential.reset.PasswordResetService}, which
+ * resolves the account itself.</p>
  */
 @ExperimentalJCustosApi
 public final class PasswordResetService implements HasLogger {
@@ -80,6 +112,8 @@ public final class PasswordResetService implements HasLogger {
   private final TenantId tenant;
   private final Clock clock;
   private final Supplier<String> tokenSource;
+  /** Throttle asked before a token is issued (SB17); {@code null} when none is configured. */
+  private final AbuseDetectionService abuseDetection;
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -120,6 +154,17 @@ public final class PasswordResetService implements HasLogger {
                               TenantId tenant,
                               Clock clock,
                               Supplier<String> tokenSource) {
+    this(store, hasher, auditService, notificationSender, tenant, clock, tokenSource, null);
+  }
+
+  private PasswordResetService(PasswordResetTokenStore store,
+                               TokenHasher hasher,
+                               JCustosAuditService auditService,
+                               JCustosNotificationSender notificationSender,
+                               TenantId tenant,
+                               Clock clock,
+                               Supplier<String> tokenSource,
+                               AbuseDetectionService abuseDetection) {
     this.store = requireNonNull(store, "store must not be null");
     this.hasher = requireNonNull(hasher, "hasher must not be null");
     this.auditService = requireNonNull(auditService, "auditService must not be null");
@@ -128,6 +173,7 @@ public final class PasswordResetService implements HasLogger {
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
     this.tokenSource = requireNonNull(tokenSource, "tokenSource must not be null");
+    this.abuseDetection = abuseDetection;
   }
 
   /**
@@ -174,19 +220,128 @@ public final class PasswordResetService implements HasLogger {
   }
 
   /**
+   * Returns a copy of this service that asks {@code abuseDetection} before it
+   * issues a token (SB17, CWE-799).
+   *
+   * <p>Every request is admitted as {@link AbuseAttemptType#RESET_REQUEST}
+   * with the subject id as user name, the client address handed to
+   * {@link #request(SubjectId, Duration, String)} and this service's tenant,
+   * <em>before</em> the store is touched. {@link AbuseDecision.Block} and
+   * {@link AbuseDecision.RequireAdditionalCheck} refuse the request with
+   * {@link TokenRequestRefusal.Throttled}: no token is minted, the subject's
+   * open link stays valid, nothing is audited and nothing is sent. The
+   * service cannot run a step-up itself, so it fails closed.
+   * {@link AbuseDecision.Delay} lets the request pass; the pause is the
+   * adapter's to apply. The service reports every admitted request back
+   * through {@link AbuseDetectionService#complete} (or
+   * {@link AbuseDetectionService#abandon} for a step-up refusal), so the
+   * adapter must not record {@code RESET_REQUEST} a second time. With
+   * {@code InMemoryAbuseDetectionService} the per-subject counter of
+   * {@code RESET_REQUEST} counts every request, accepted ones included.</p>
+   *
+   * @param abuseDetection the throttle; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public PasswordResetService withAbuseDetection(AbuseDetectionService abuseDetection) {
+    return new PasswordResetService(store, hasher, auditService, notificationSender, tenant,
+        clock, tokenSource, requireNonNull(abuseDetection, "abuseDetection must not be null"));
+  }
+
+  /**
    * Issues a new reset token. Returns the plain token exactly once
    * (also delivered to the notification sender).
+   *
+   * <p>Equivalent to {@link #request(SubjectId, Duration, String)} without a
+   * client address, with the refusal turned into an exception: a throttle
+   * configured through {@link #withAbuseDetection(AbuseDetectionService)}
+   * still applies (per subject), and a refused request throws. Adapters that
+   * serve unauthenticated callers use the overload with the client address -
+   * see the class comment for what they owe (SB17).</p>
    *
    * @param subjectId subject the reset is for; non-null
    * @param ttl       lifetime; must be strictly positive
    * @return issued token (plain value + persisted record)
+   * @throws IllegalStateException when the request is refused; the message
+   *     starts with {@link TokenRequestRefusal#code()}, for a full store
+   *     {@code accountlifecycle/password-reset-token-store-capacity-exceeded}
    */
   public IssuedToken request(SubjectId subjectId, Duration ttl) {
+    return request(subjectId, ttl, null).getOrElse(refusal -> {
+      throw new IllegalStateException(refusal.code());
+    });
+  }
+
+  /**
+   * Issues a new reset token for a request that came from
+   * {@code clientAddress}, or says why it issued none (SB17).
+   *
+   * <p>When a throttle is configured
+   * ({@link #withAbuseDetection(AbuseDetectionService)}), it is asked before
+   * anything is touched; a refusal is
+   * {@link TokenRequestRefusal.Throttled}. The token is then stored as the
+   * subject's only token through
+   * {@link PasswordResetTokenStore#replaceForSubject}: the earlier tokens go
+   * only once the new one is stored, and a store full of other open links
+   * answers {@link TokenRequestRefusal.CapacityExceeded} instead of throwing.
+   * A refused request changes nothing: no token, no audit event, no
+   * notification, and the subject's open link stays valid.</p>
+   *
+   * <p>The service does not check that the subject exists - resolve it from
+   * an existing account first and answer the client the same way for every
+   * outcome (CWE-203).</p>
+   *
+   * @param subjectId     subject the reset is for, resolved from an existing
+   *                      account; non-null
+   * @param ttl           lifetime; must be strictly positive
+   * @param clientAddress resolved client address for the per-address
+   *                      throttle, or {@code null} when unknown
+   * @return the issued token, or why none was issued
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public Result<IssuedToken, TokenRequestRefusal> request(SubjectId subjectId, Duration ttl,
+                                                          String clientAddress) {
     requireNonNull(subjectId, "subjectId must not be null");
     requireNonNull(ttl, "ttl must not be null");
     if (ttl.isZero() || ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must be strictly positive");
     }
+    if (abuseDetection == null) {
+      return issue(subjectId, ttl);
+    }
+    // SB17 (CWE-799, CWE-640): ask the throttle before anything is touched. A
+    // refused request must neither mint a token nor retire the link the
+    // subject holds - otherwise repeating the request keeps every delivered
+    // link dead. admit decides and counts in one step (SB02).
+    AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.RESET_REQUEST,
+        Optional.of(subjectId.value()), Optional.ofNullable(clientAddress), tenant,
+        clock.instant());
+    AbuseDecision decision = abuseDetection.admit(attempt);
+    if (decision instanceof AbuseDecision.Block) {
+      return Result.failure(new TokenRequestRefusal.Throttled());
+    }
+    if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
+      // The service cannot run a step-up: refused, and the admission given back.
+      abandonAttempt(attempt);
+      return Result.failure(new TokenRequestRefusal.Throttled());
+    }
+    // An exception between admission and outcome counts as a failure.
+    AttemptOutcome outcome = AttemptOutcome.FAILURE;
+    try {
+      Result<IssuedToken, TokenRequestRefusal> result = issue(subjectId, ttl);
+      if (result.isSuccess()) {
+        outcome = AttemptOutcome.SUCCESS;
+      }
+      return result;
+    } finally {
+      completeAttempt(attempt, outcome);
+    }
+  }
+
+  /** Mints, stores, audits and announces the token of an admitted request. */
+  private Result<IssuedToken, TokenRequestRefusal> issue(SubjectId subjectId, Duration ttl) {
     String plain = tokenSource.get();
     if (plain == null || plain.isBlank()) {
       throw new IllegalStateException("tokenSource produced a blank token");
@@ -195,17 +350,41 @@ public final class PasswordResetService implements HasLogger {
     String hash = hasher.hash(plain.toCharArray());
     PasswordResetTokenRecord record = new PasswordResetTokenRecord(
         hash, tenant, subjectId, now, now.plus(ttl), Optional.empty());
-    // JS-SEC-074 (CWE-640): only the newest link may work — an older
-    // intercepted link dies the moment the subject asks again.
-    store.deleteBySubject(tenant, subjectId);
-    store.save(record);
+    // JS-SEC-074 (CWE-640): only the newest link may work - an older
+    // intercepted link dies the moment the subject asks again. SB17: it dies
+    // only once the new one is stored; a full store refuses and keeps it.
+    Result<Integer, TokenRequestRefusal.CapacityExceeded> stored = store.replaceForSubject(record);
+    if (stored.isFailure()) {
+      TokenRequestRefusal refusal = stored.fold(retired -> null, capacity -> capacity);
+      return Result.failure(refusal);
+    }
     publishRequested(now, subjectId, hash);
     notify(JCustosNotification.Kind.PASSWORD_RESET_REQUESTED,
         subjectId, now,
         java.util.Map.of(
             "tokenPlain", plain,
             "expiresAt", record.expiresAt().toString()));
-    return new IssuedToken(plain, record);
+    return Result.success(new IssuedToken(plain, record));
+  }
+
+  /** Reports the outcome of an admitted request to the throttle (SB02, SB17). */
+  private void completeAttempt(AbuseAttemptContext attempt, AttemptOutcome outcome) {
+    try {
+      abuseDetection.complete(attempt, outcome);
+    } catch (RuntimeException failure) {
+      // The request itself is decided; a counter that could not be updated
+      // must not turn an issued link into an error.
+      logger().warn("accountlifecycle/reset-throttle-record-failed: {}", failure.toString());
+    }
+  }
+
+  /** Gives an admitted request that was refused after all back to the throttle (SB02, SB17). */
+  private void abandonAttempt(AbuseAttemptContext attempt) {
+    try {
+      abuseDetection.abandon(attempt);
+    } catch (RuntimeException failure) {
+      logger().warn("accountlifecycle/reset-throttle-abandon-failed: {}", failure.toString());
+    }
   }
 
   /**
@@ -291,8 +470,10 @@ public final class PasswordResetService implements HasLogger {
    * consumed record, so siblings are gone while the single-use marker stays.
    */
   private void retireSiblings(PasswordResetTokenRecord consumed) {
-    store.deleteBySubject(tenant, consumed.subjectId());
-    store.save(consumed);
+    // SB17: one atomic step; the consumed record is already stored, so a full
+    // store cannot refuse it.
+    store.replaceForSubject(consumed).peekFailure(refusal -> logger().warn(
+        "accountlifecycle/reset-retire-siblings-refused: {}", refusal.code()));
   }
 
   /**

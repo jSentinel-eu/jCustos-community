@@ -47,7 +47,7 @@ import java.util.Objects;
  *       clears the counter.</li>
  *   <li><em>Volume counters</em> — {@code CLIENT_ADDRESS}, {@code TENANT}
  *       and {@code GLOBAL} for every attempt type, and {@code USERNAME} for
- *       {@code RESET_REQUEST}: the thresholds count every attempt in the
+ *       {@code RESET_REQUEST} and {@code VERIFICATION_REQUEST}: the thresholds count every attempt in the
  *       window regardless of its outcome, and a success resets nothing. A
  *       reset request that was accepted is a success, so only a volume
  *       counter can limit how many links are sent to one account.</li>
@@ -125,8 +125,9 @@ public final class AbuseLimitsPolicy {
    * (volume counter); for RESET_REQUEST thresholds of 3 (delay) and 6
    * (block) earlier requests per username per hour - the fourth request is
    * delayed, the seventh blocked - and 10 / 30 per client address per hour,
-   * both volume counters that count accepted requests too (JS-SEC-121); no
-   * step-up for the reset and change flows.
+   * both volume counters that count accepted requests too (JS-SEC-121); the
+   * same limits, counted apart, for VERIFICATION_REQUEST (since 00.84.30,
+   * SB17); no step-up for the reset, verification and change flows.
    */
   public static AbuseLimitsPolicy defaults() {
     Duration loginWindow = Duration.ofMinutes(15);
@@ -142,6 +143,12 @@ public final class AbuseLimitsPolicy {
             Duration.ofHours(1), 3, 0, 6,
             Duration.ofSeconds(1), Duration.ofHours(1)))
         .with(AbuseAttemptType.RESET_REQUEST, AbuseDimension.CLIENT_ADDRESS, new Limit(
+            Duration.ofHours(1), 10, 0, 30,
+            Duration.ofSeconds(1), Duration.ofHours(1)))
+        .with(AbuseAttemptType.VERIFICATION_REQUEST, AbuseDimension.USERNAME, new Limit(
+            Duration.ofHours(1), 3, 0, 6,
+            Duration.ofSeconds(1), Duration.ofHours(1)))
+        .with(AbuseAttemptType.VERIFICATION_REQUEST, AbuseDimension.CLIENT_ADDRESS, new Limit(
             Duration.ofHours(1), 10, 0, 30,
             Duration.ofSeconds(1), Duration.ofHours(1)))
         .with(AbuseAttemptType.RESET_CONSUME, AbuseDimension.CLIENT_ADDRESS, new Limit(

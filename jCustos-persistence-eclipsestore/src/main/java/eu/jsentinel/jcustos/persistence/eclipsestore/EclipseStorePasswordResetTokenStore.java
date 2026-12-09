@@ -16,14 +16,18 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.accountlifecycle.InMemoryPasswordResetTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
+import eu.jsentinel.jcustos.accountlifecycle.TokenRequestRefusal;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
@@ -39,6 +43,11 @@ import static java.util.Objects.requireNonNull;
  * {@code accountlifecycle/password-reset-token-store-capacity-exceeded}. Open tokens are never
  * pushed out by new ones: that would let a flood of requests cancel a link
  * somebody is about to use.</p>
+ *
+ * <p>SB17 (CWE-640, CWE-770): {@link #replaceForSubject} runs in one write transaction - the
+ * capacity is checked with the subject's older records counted as free, the new record is
+ * stored and only then are the older records removed. A full store refuses a subject without
+ * an open link and lets a subject with one replace it; a refusal changes nothing.</p>
  */
 final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenStore {
 
@@ -68,6 +77,47 @@ final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenSto
       }
       tokens.put(record.tokenHash(), record);
     });
+  }
+
+  @Override
+  public Result<Integer, TokenRequestRefusal.CapacityExceeded> replaceForSubject(PasswordResetTokenRecord record) {
+    requireNonNull(record, "record must not be null");
+    return storage.write(() -> {
+      StoredTable<String, PasswordResetTokenRecord> tokens = storage.tables().passwordResetTokens;
+      List<String> older = olderOf(tokens, record);
+      if (!hasRoom(tokens, record, older.size())) {
+        tokens.dropDead(storage.now()); // consumed and expired records
+        older = olderOf(tokens, record);
+        if (!hasRoom(tokens, record, older.size())) {
+          return Result.failure(new TokenRequestRefusal.CapacityExceeded(
+              CapacityBound.capacityExceededCode(InMemoryPasswordResetTokenStore.CAPACITY_NAMESPACE)));
+        }
+      }
+      tokens.put(record.tokenHash(), record);
+      for (String hash : older) {
+        tokens.remove(hash);
+      }
+      return Result.success(older.size());
+    });
+  }
+
+  /** Hashes of the records of {@code record}'s subject other than {@code record} itself. */
+  private static List<String> olderOf(StoredTable<String, PasswordResetTokenRecord> tokens,
+                                      PasswordResetTokenRecord record) {
+    List<String> older = new ArrayList<>();
+    for (PasswordResetTokenRecord stored : tokens.values()) {
+      if (stored.tenant().equals(record.tenant())
+          && stored.subjectId().equals(record.subjectId())
+          && !stored.tokenHash().equals(record.tokenHash())) {
+        older.add(stored.tokenHash());
+      }
+    }
+    return older;
+  }
+
+  private boolean hasRoom(StoredTable<String, PasswordResetTokenRecord> tokens,
+                          PasswordResetTokenRecord record, int freed) {
+    return tokens.size() - freed < storage.maxEntries() || tokens.containsKey(record.tokenHash());
   }
 
   @Override

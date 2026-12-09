@@ -16,8 +16,10 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
+import eu.jsentinel.jcustos.accountlifecycle.TokenRequestRefusal;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
@@ -138,5 +140,40 @@ public interface PasswordResetTokenStoreContract {
 
     assertEquals(1, store.purgeExpired(T0.plusSeconds(60)));
     assertTrue(store.findByHash("late").isPresent());
+  }
+
+  @Test
+  @DisplayName("replaceForSubject keeps the new record as the subject's only token and leaves other subjects alone (SB17)")
+  default void replaceForSubjectRetiresTheSubjectsOtherTokens() {
+    PasswordResetTokenStore store = newStore();
+    store.save(token("h1", ALICE));
+    store.save(token("h2", ALICE));
+    store.markConsumed("h2", T0.plusSeconds(30));
+    store.save(token("h3", BOB));
+
+    Result<Integer, TokenRequestRefusal.CapacityExceeded> replaced =
+        store.replaceForSubject(token("h4", ALICE));
+    assertTrue(replaced.isSuccess());
+    assertEquals(2, replaced.getOrThrow());
+    assertTrue(store.findByHash("h1").isEmpty());
+    assertTrue(store.findByHash("h2").isEmpty());
+    assertTrue(store.findByHash("h4").isPresent());
+    assertTrue(store.findByHash("h3").isPresent(), "another subject's token stays");
+  }
+
+  @Test
+  @DisplayName("replaceForSubject with a stored record keeps that record and drops its siblings (SB17)")
+  default void replaceForSubjectWithAStoredRecord() {
+    PasswordResetTokenStore store = newStore();
+    store.save(token("h1", ALICE));
+    store.save(token("h2", ALICE));
+    store.markConsumed("h1", T0.plusSeconds(30));
+
+    Result<Integer, TokenRequestRefusal.CapacityExceeded> replaced =
+        store.replaceForSubject(store.findByHash("h1").orElseThrow());
+    assertTrue(replaced.isSuccess());
+    assertEquals(1, replaced.getOrThrow());
+    assertTrue(store.findByHash("h1").orElseThrow().isConsumed(), "the single-use marker stays");
+    assertTrue(store.findByHash("h2").isEmpty());
   }
 }

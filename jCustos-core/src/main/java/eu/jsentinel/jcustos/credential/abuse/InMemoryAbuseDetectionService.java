@@ -251,12 +251,16 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * counted it and every such request cleared the window, so the documented
    * per-username limit only ever applied to unknown usernames.</p>
    *
+   * <p>SB17: the same holds for {@link AbuseAttemptType#VERIFICATION_REQUEST}
+   * since 00.84.30.</p>
+   *
    * @return {@code true} when every attempt is counted and a success does not
    *     reset the window; {@code false} for a failure counter that a success clears
    */
   static boolean countsEveryAttempt(AbuseAttemptType attemptType, AbuseDimension dimension) {
     return VOLUME_DIMENSIONS.contains(dimension)
-        || attemptType == AbuseAttemptType.RESET_REQUEST;
+        || attemptType == AbuseAttemptType.RESET_REQUEST
+        || attemptType == AbuseAttemptType.VERIFICATION_REQUEST;
   }
 
   /** JS-SEC-030 (CWE-770): default upper bound on tracked counter keys. */

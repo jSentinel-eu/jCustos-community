@@ -34,5 +34,15 @@ public enum AbuseAttemptType {
   LOGIN,
   PASSWORD_CHANGE,
   RESET_REQUEST,
-  RESET_CONSUME
+  RESET_CONSUME,
+  /**
+   * A request for an email-verification link
+   * ({@code accountlifecycle.EmailVerificationService}). Counted apart from
+   * {@link #RESET_REQUEST}, so a wave of verification requests does not use
+   * up the reset budget of the same account (SB17). Like
+   * {@code RESET_REQUEST}, its per-username counter counts every request.
+   *
+   * @since 00.84.30
+   */
+  VERIFICATION_REQUEST
 }

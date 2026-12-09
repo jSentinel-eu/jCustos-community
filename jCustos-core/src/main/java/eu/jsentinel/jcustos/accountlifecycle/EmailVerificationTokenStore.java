@@ -16,11 +16,14 @@
  */
 package eu.jsentinel.jcustos.accountlifecycle;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.time.Instant;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -73,6 +76,46 @@ public interface EmailVerificationTokenStore {
    * @return number of records removed
    */
   int deleteBySubject(TenantId tenant, SubjectId subjectId);
+
+  /**
+   * Stores {@code record} as the only token of its subject: the subject's other records
+   * (consumed or pending) in the record's tenant are dropped, the record itself stays (SB17,
+   * JS-SEC-074 / CWE-640: only the newest link works).
+   *
+   * <p>A refusal leaves the store as it was - above all, the link the subject already holds
+   * stays valid. Implementations make the replacement atomic: the capacity is checked with
+   * the places the subject's older records give up counted as free, the new record is stored,
+   * and only then are the older records removed. The bundled in-memory and Eclipse-Store
+   * stores do so. The default implementation is the pre-00.84.30 sequence
+   * {@link #deleteBySubject} followed by {@link #save}; it is not atomic, so a store that
+   * relies on it can lose the subject's open link when {@code save} fails or a concurrent
+   * request takes the place the deletion freed. It recognises a full store by an
+   * {@link IllegalStateException} whose message starts with
+   * {@code InMemoryEmailVerificationTokenStore.CAPACITY_NAMESPACE + "-capacity-exceeded"}.</p>
+   *
+   * @param record record to store; must not be {@code null}
+   * @return the number of older records of the subject that were removed, or
+   *     {@link TokenRequestRefusal.CapacityExceeded} when the store is full of other open
+   *     links
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default Result<Integer, TokenRequestRefusal.CapacityExceeded> replaceForSubject(
+      EmailVerificationTokenRecord record) {
+    Objects.requireNonNull(record, "record must not be null");
+    String capacityCode = CapacityBound.capacityExceededCode(InMemoryEmailVerificationTokenStore.CAPACITY_NAMESPACE);
+    int retired = deleteBySubject(record.tenant(), record.subjectId());
+    try {
+      save(record);
+    } catch (IllegalStateException failure) {
+      String message = failure.getMessage();
+      if (message != null && message.startsWith(capacityCode)) {
+        return Result.failure(new TokenRequestRefusal.CapacityExceeded(capacityCode));
+      }
+      throw failure;
+    }
+    return Result.success(retired);
+  }
 
   /**
    * Drops every record whose {@code expiresAt} is at or before

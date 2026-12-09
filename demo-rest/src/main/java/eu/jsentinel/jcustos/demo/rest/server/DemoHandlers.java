@@ -72,8 +72,10 @@ import eu.jsentinel.jcustos.rest.RestRateLimit;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 import eu.jsentinel.jcustos.rest.RestThrottleResponses;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
+import eu.jsentinel.jcustos.accountlifecycle.TokenRequestRefusal;
 import eu.jsentinel.jcustos.authentication.ApiKeyRecord;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.TokenService;
@@ -949,10 +951,16 @@ public final class DemoHandlers {
    * on {@link eu.jsentinel.jcustos.accountlifecycle.JCustosNotificationSender}
    * to deliver it out-of-band.
    * <p>
-   * Unauthenticated endpoint (anyone can request a reset for any
-   * subject id), but the underlying {@link PasswordResetService}
-   * publishes a {@code PasswordResetRequested} audit event so
-   * operators can detect enumeration / abuse.
+   * Unauthenticated endpoint. SB17 (CWE-799, CWE-640, CWE-770): only a
+   * subject id that names an existing demo account reaches the service,
+   * which is wired with a throttle ({@code RESET_REQUEST}, per subject and
+   * per client address), so repeated requests cannot keep retiring the
+   * link the owner holds or fill the token store with invented subjects.
+   * An unknown subject, a throttled request and a full store all get the
+   * same generic answer ({@code 200}, {@code subjectId} and
+   * {@code status: accepted}); only an issued link adds the demo's
+   * {@code token} / {@code expiresAt} fields. The service publishes a
+   * {@code PasswordResetRequested} audit event for every issued link.
    */
   public void requestPasswordReset(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
@@ -976,12 +984,23 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
-    PasswordResetService.IssuedToken issued = passwordResetService.request(
-        SubjectId.of(subjectId), Duration.ofMinutes(15));
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("subjectId", subjectId);
-    payload.put("token", issued.plainToken());
-    payload.put("expiresAt", issued.record().expiresAt().toString());
+    payload.put("status", "accepted");
+    // SB17 (CWE-203): an unknown account ends here with the same answer and
+    // without a store entry; a known one goes through the throttled service.
+    if (userStore.findByUsername(subjectId).isPresent()) {
+      String clientAddress = RestClientAddress.resolve(request).orElse(null);
+      Result<PasswordResetService.IssuedToken, TokenRequestRefusal> issued =
+          passwordResetService.request(SubjectId.of(subjectId), Duration.ofMinutes(15),
+              clientAddress);
+      // Demo convenience: the token is echoed so the integration tests can use
+      // it; production wiring delivers it through the notification sender only.
+      issued.peek(token -> {
+        payload.put("token", token.plainToken());
+        payload.put("expiresAt", token.record().expiresAt().toString());
+      });
+    }
     response.status(HttpStatus.OK.code());
     response.body(DemoJson.encode(payload));
   }

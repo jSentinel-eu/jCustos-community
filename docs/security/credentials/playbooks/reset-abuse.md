@@ -136,6 +136,41 @@ from that version on.
   detail field that confirms "your account is rate-limited" —
   it would be a user-enumeration channel (CWE-203).
 
+### 2a. The account-lifecycle services (since V00.84.30, SB17)
+
+- `accountlifecycle.PasswordResetService` and
+  `accountlifecycle.EmailVerificationService` take a resolved
+  `SubjectId`, do not check that the account exists and retire the
+  subject's open link on every accepted request. Before V00.84.30
+  they had no throttle seam: an adapter that exposed them without a
+  throttle of its own let anybody who knew a subject id keep that
+  subject's delivered links dead and flood its mailbox, and invented
+  subject ids filled the bounded token store, after which every
+  subject without an open link was refused with an
+  `IllegalStateException`.
+- Both services now offer `withAbuseDetection(...)` and an overload
+  `request(..., clientAddress)` that returns
+  `Result<IssuedToken, TokenRequestRefusal>`. The reset service admits
+  requests as `RESET_REQUEST`, the verification service as the new
+  `VERIFICATION_REQUEST`, which has a budget of its own (same default
+  limits: 3 / 6 per account and 10 / 30 per client address and hour).
+  A refused request (`TokenRequestRefusal.Throttled`) changes nothing:
+  no token, no audit event, no notification, and the open link stays
+  valid.
+- The token stores replace a subject's link atomically
+  (`replaceForSubject`): a store full of other open links answers
+  `TokenRequestRefusal.CapacityExceeded` for a subject without a link
+  and lets a subject with one replace it; a refusal never costs a
+  subject its link. Custom stores inherit a non-atomic default and
+  should override it.
+- What the adapter owes: resolve the subject id from an existing
+  account first (an unknown account gets the same public answer and
+  never reaches the service), configure the throttle or throttle per
+  subject and per client address itself, and answer the client the
+  same way for every outcome (CWE-203). For "forgot password" over a
+  credential store, `credential.reset.PasswordResetService` remains
+  the preferred service.
+
 ### 3. What a reset request does to the account
 
 - Nothing the owner would notice. A reset request is

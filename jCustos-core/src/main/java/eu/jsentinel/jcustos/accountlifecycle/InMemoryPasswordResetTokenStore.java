@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.accountlifecycle;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -24,6 +25,8 @@ import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +38,12 @@ import static java.util.Objects.requireNonNull;
 /**
  * In-memory {@link PasswordResetTokenStore} backed by a
  * {@link ConcurrentHashMap} keyed on the token hash.
+ *
+ * <p>Bounded (JS-SEC-074, CWE-770); at the bound consumed and expired records are purged
+ * and open links are never pushed out. Since 00.84.30 (SB17) inserts and removals run under
+ * the store's lock and {@link #replaceForSubject} is atomic: a full store refuses a subject
+ * without an open link and lets a subject with one replace it, and a refusal never costs a
+ * subject the link it holds. Lookups stay lock-free.</p>
  */
 @ExperimentalJCustosApi
 public final class InMemoryPasswordResetTokenStore implements PasswordResetTokenStore {
@@ -83,22 +92,94 @@ public final class InMemoryPasswordResetTokenStore implements PasswordResetToken
     return Optional.ofNullable(tokens.get(tokenHash));
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Inserts are serialised with {@link #replaceForSubject} and the removals, so two
+   * concurrent requests cannot both pass the capacity check (SB17).</p>
+   */
   @Override
-  public void save(PasswordResetTokenRecord record) {
+  public synchronized void save(PasswordResetTokenRecord record) {
     requireNonNull(record, "record must not be null");
-    if (tokens.size() >= maxEntries && !tokens.containsKey(record.tokenHash())) {
-      // Only scan when the scan can free something: a consumed record exists or
-      // the earliest expiry has passed. Otherwise an attacker hammering the
-      // unauthenticated request path would buy an O(n) scan per call.
-      Instant now = clock.instant();
-      if (consumedCount.get() > 0 || !now.isBefore(earliestExpiry.get())) {
-        purgeDead(now);
-      }
-      if (tokens.size() >= maxEntries) {
-        throw new IllegalStateException(
-            CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE) + ": " + maxEntries);
+    if (!hasRoomFor(record.tokenHash(), 0)) {
+      throw new IllegalStateException(
+          CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE) + ": " + maxEntries);
+    }
+    insert(record);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Atomic (SB17, CWE-640/CWE-770): under the store's lock the capacity is checked with the
+   * subject's older records counted as free, the new record is stored and only then are the
+   * older records removed. A full store therefore refuses a subject without an open link and
+   * still lets a subject with one replace it; a refusal changes nothing.</p>
+   */
+  @Override
+  public synchronized Result<Integer, TokenRequestRefusal.CapacityExceeded> replaceForSubject(
+      PasswordResetTokenRecord record) {
+    requireNonNull(record, "record must not be null");
+    List<PasswordResetTokenRecord> older = olderOf(record);
+    if (!hasRoomFor(record.tokenHash(), older.size())) {
+      return Result.failure(new TokenRequestRefusal.CapacityExceeded(
+          CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE)));
+    }
+    // The purge inside hasRoomFor may have dropped some of them already.
+    older = olderOf(record);
+    insert(record);
+    int retired = 0;
+    for (PasswordResetTokenRecord gone : older) {
+      if (tokens.remove(gone.tokenHash(), gone)) {
+        unindex(gone);
+        retired++;
+        if (gone.isConsumed()) {
+          consumedCount.decrementAndGet();
+        }
       }
     }
+    return Result.success(retired);
+  }
+
+  /** Records of {@code record}'s subject other than {@code record} itself. */
+  private List<PasswordResetTokenRecord> olderOf(PasswordResetTokenRecord record) {
+    Set<String> hashes = bySubject.get(subjectKey(record));
+    if (hashes == null) {
+      return List.of();
+    }
+    List<PasswordResetTokenRecord> older = new ArrayList<>();
+    for (String hash : hashes) {
+      if (hash.equals(record.tokenHash())) {
+        continue;
+      }
+      PasswordResetTokenRecord stored = tokens.get(hash);
+      if (stored != null) {
+        older.add(stored);
+      }
+    }
+    return older;
+  }
+
+  /**
+   * Whether a record with {@code tokenHash} fits once {@code freed} records are gone. Purges
+   * consumed and expired records first when the store is full - but only when the purge can
+   * free something: a consumed record exists or the earliest expiry has passed. Otherwise an
+   * attacker hammering the unauthenticated request path would buy an O(n) scan per call.
+   * Caller holds the lock.
+   */
+  private boolean hasRoomFor(String tokenHash, int freed) {
+    if (tokens.size() - freed < maxEntries || tokens.containsKey(tokenHash)) {
+      return true;
+    }
+    Instant now = clock.instant();
+    if (consumedCount.get() > 0 || !now.isBefore(earliestExpiry.get())) {
+      purgeDead(now);
+    }
+    return tokens.size() - freed < maxEntries;
+  }
+
+  /** Stores and indexes {@code record}. Caller holds the lock and checked the capacity. */
+  private void insert(PasswordResetTokenRecord record) {
     PasswordResetTokenRecord previous = tokens.put(record.tokenHash(), record);
     if (previous != null && !subjectKey(previous).equals(subjectKey(record))) {
       unindex(previous);
@@ -158,7 +239,7 @@ public final class InMemoryPasswordResetTokenStore implements PasswordResetToken
   }
 
   @Override
-  public int deleteBySubject(TenantId tenant, SubjectId subjectId) {
+  public synchronized int deleteBySubject(TenantId tenant, SubjectId subjectId) {
     requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
     Set<String> hashes = bySubject.remove(subjectKey(tenant, subjectId));
@@ -179,7 +260,7 @@ public final class InMemoryPasswordResetTokenStore implements PasswordResetToken
   }
 
   @Override
-  public int purgeExpired(Instant now) {
+  public synchronized int purgeExpired(Instant now) {
     requireNonNull(now, "now must not be null");
     return removeIf(record -> record.isExpired(now));
   }

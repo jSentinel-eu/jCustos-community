@@ -25,6 +25,8 @@ import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryApiKeyStore;
 import eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.TokenService;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
 import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
@@ -222,11 +224,16 @@ public final class DemoRestServer {
     // token-hash → record lookup actually matches. The SPI-resolved
     // PasswordHasher (PBKDF2 / Argon2id) is salted by design and would
     // produce a different hash every call — wrong tool for this job.
+    // SB17 (CWE-799): the request endpoint is unauthenticated, so the service
+    // asks a throttle (RESET_REQUEST per subject and per client address)
+    // before it retires the link a subject already holds.
     PasswordResetService passwordResetService = new PasswordResetService(
         new InMemoryPasswordResetTokenStore(),
         new Sha256TokenHasher(),
         JCustosServiceResolver.securityAuditService(),
-        new LoggingNotificationSender());
+        new LoggingNotificationSender())
+        .withAbuseDetection(new InMemoryAbuseDetectionService(
+            AbuseLimitsPolicy.defaults(), JCustosServiceResolver.securityAuditService()));
     // V00.70 Phase-7c per-IP login rate limiting — 200 attempts per minute.
     // Sits ahead of the per-username brute-force window so distributed
     // credential stuffing surfaces as 429 + Retry-After before the

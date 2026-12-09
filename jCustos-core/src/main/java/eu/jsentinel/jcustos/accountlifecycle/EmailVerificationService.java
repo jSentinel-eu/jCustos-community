@@ -17,12 +17,18 @@
 package eu.jsentinel.jcustos.accountlifecycle;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
 import eu.jsentinel.jcustos.audit.EmailVerified;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenHashers;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -46,10 +52,11 @@ import static java.util.Objects.requireNonNull;
  * email address on the record (a password-reset record has no such
  * field). Three-step lifecycle:
  * <ol>
- *   <li>{@link #request(SubjectId, String, Duration) request(subject, email, ttl)}
- *       — retires every earlier token of the subject (JS-SEC-074,
- *       CWE-640), generates a plain token, persists only its hash with
- *       the email it confirms, emits
+ *   <li>{@link #request(SubjectId, String, Duration, String) request(subject, email, ttl, clientAddress)}
+ *       — asks the throttle, if one is configured, generates a plain
+ *       token, persists only its hash with the email it confirms as the
+ *       subject's only token (JS-SEC-074, CWE-640; the earlier tokens go
+ *       only once the new one is stored), emits
  *       {@link EmailVerificationRequested}, hands the plain token
  *       to the {@link JCustosNotificationSender}.</li>
  *   <li>{@link #validate(String) validate(plain)} — looks the
@@ -61,6 +68,22 @@ import static java.util.Objects.requireNonNull;
  * </ol>
  *
  * <p>Bound to one {@link TenantId} at construction.
+ *
+ * <h2>What the adapter owes (SB17)</h2>
+ * <p>Every accepted request retires the link the subject holds. A "send the
+ * confirmation mail again" endpoint that anybody can call therefore lets a
+ * caller who knows a subject id keep that subject's links dead and flood
+ * the mailbox (CWE-799, CWE-640), and invented subject ids fill the bounded
+ * token store (CWE-770). The service takes a resolved {@link SubjectId} and
+ * does not check that the account exists. An adapter must therefore resolve
+ * the subject id from an existing account before it calls
+ * {@link #request(SubjectId, String, Duration, String) request} (an unknown
+ * account ends with the same public response, without calling the
+ * service) and configure a throttle with
+ * {@link #withAbuseDetection(AbuseDetectionService)} - or throttle per
+ * subject and per client address itself. The answer to the client is the
+ * same for an issued link and for every {@link TokenRequestRefusal}
+ * (CWE-203).</p>
  */
 @ExperimentalJCustosApi
 public final class EmailVerificationService implements HasLogger {
@@ -75,6 +98,8 @@ public final class EmailVerificationService implements HasLogger {
   private final TenantId tenant;
   private final Clock clock;
   private final Supplier<String> tokenSource;
+  /** Throttle asked before a token is issued (SB17); {@code null} when none is configured. */
+  private final AbuseDetectionService abuseDetection;
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -113,6 +138,17 @@ public final class EmailVerificationService implements HasLogger {
                                   TenantId tenant,
                                   Clock clock,
                                   Supplier<String> tokenSource) {
+    this(store, hasher, auditService, notificationSender, tenant, clock, tokenSource, null);
+  }
+
+  private EmailVerificationService(EmailVerificationTokenStore store,
+                                   TokenHasher hasher,
+                                   JCustosAuditService auditService,
+                                   JCustosNotificationSender notificationSender,
+                                   TenantId tenant,
+                                   Clock clock,
+                                   Supplier<String> tokenSource,
+                                   AbuseDetectionService abuseDetection) {
     this.store = requireNonNull(store, "store must not be null");
     this.hasher = requireNonNull(hasher, "hasher must not be null");
     this.auditService = requireNonNull(auditService, "auditService must not be null");
@@ -121,6 +157,7 @@ public final class EmailVerificationService implements HasLogger {
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
     this.tokenSource = requireNonNull(tokenSource, "tokenSource must not be null");
+    this.abuseDetection = abuseDetection;
   }
 
   /**
@@ -167,14 +204,84 @@ public final class EmailVerificationService implements HasLogger {
   }
 
   /**
+   * Returns a copy of this service that asks {@code abuseDetection} before it
+   * issues a token (SB17, CWE-799).
+   *
+   * <p>Every request is admitted as
+   * {@link AbuseAttemptType#VERIFICATION_REQUEST} - its own budget, so a wave
+   * of verification requests does not use up the reset budget of the same
+   * subject - with the subject id as user name, the client address handed to
+   * {@link #request(SubjectId, String, Duration, String)} and this service's
+   * tenant, <em>before</em> the store is touched. {@link AbuseDecision.Block}
+   * and {@link AbuseDecision.RequireAdditionalCheck} refuse the request with
+   * {@link TokenRequestRefusal.Throttled}: no token is minted, the subject's
+   * open link stays valid, nothing is audited and nothing is sent.
+   * {@link AbuseDecision.Delay} lets the request pass; the pause is the
+   * adapter's to apply. The service reports every admitted request back
+   * through {@link AbuseDetectionService#complete} (or
+   * {@link AbuseDetectionService#abandon}), so the adapter must not record
+   * {@code VERIFICATION_REQUEST} a second time.</p>
+   *
+   * @param abuseDetection the throttle; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public EmailVerificationService withAbuseDetection(AbuseDetectionService abuseDetection) {
+    return new EmailVerificationService(store, hasher, auditService, notificationSender, tenant,
+        clock, tokenSource, requireNonNull(abuseDetection, "abuseDetection must not be null"));
+  }
+
+  /**
    * Issues a verification token for {@code subjectId} / {@code email}.
+   *
+   * <p>Equivalent to {@link #request(SubjectId, String, Duration, String)}
+   * without a client address, with the refusal turned into an exception: a
+   * throttle configured through
+   * {@link #withAbuseDetection(AbuseDetectionService)} still applies (per
+   * subject), and a refused request throws (SB17).</p>
    *
    * @param subjectId subject whose email is being verified; non-null
    * @param email     email address being verified; non-blank
    * @param ttl       token lifetime; strictly positive
    * @return issued token (plain value + persisted record)
+   * @throws IllegalStateException when the request is refused; the message
+   *     starts with {@link TokenRequestRefusal#code()}, for a full store
+   *     {@code accountlifecycle/email-verification-token-store-capacity-exceeded}
    */
   public IssuedToken request(SubjectId subjectId, String email, Duration ttl) {
+    return request(subjectId, email, ttl, null).getOrElse(refusal -> {
+      throw new IllegalStateException(refusal.code());
+    });
+  }
+
+  /**
+   * Issues a verification token for a request that came from
+   * {@code clientAddress}, or says why it issued none (SB17).
+   *
+   * <p>When a throttle is configured
+   * ({@link #withAbuseDetection(AbuseDetectionService)}), it is asked before
+   * anything is touched; a refusal is
+   * {@link TokenRequestRefusal.Throttled}. The token is then stored as the
+   * subject's only token through
+   * {@link EmailVerificationTokenStore#replaceForSubject}: the earlier tokens
+   * go only once the new one is stored, and a store full of other open links
+   * answers {@link TokenRequestRefusal.CapacityExceeded} instead of throwing.
+   * A refused request changes nothing: no token, no audit event, no
+   * notification, and the subject's open link stays valid.</p>
+   *
+   * @param subjectId     subject whose email is being verified, resolved
+   *                      from an existing account; non-null
+   * @param email         email address being verified; non-blank
+   * @param ttl           token lifetime; strictly positive
+   * @param clientAddress resolved client address for the per-address
+   *                      throttle, or {@code null} when unknown
+   * @return the issued token, or why none was issued
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public Result<IssuedToken, TokenRequestRefusal> request(SubjectId subjectId, String email,
+                                                          Duration ttl, String clientAddress) {
     requireNonNull(subjectId, "subjectId must not be null");
     if (email == null || email.isBlank()) {
       throw new IllegalArgumentException("email must not be blank");
@@ -183,6 +290,40 @@ public final class EmailVerificationService implements HasLogger {
     if (ttl.isZero() || ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must be strictly positive");
     }
+    if (abuseDetection == null) {
+      return issue(subjectId, email, ttl);
+    }
+    // SB17 (CWE-799, CWE-640): ask the throttle before anything is touched. A
+    // refused request must neither mint a token nor retire the link the
+    // subject holds. admit decides and counts in one step (SB02).
+    AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.VERIFICATION_REQUEST,
+        Optional.of(subjectId.value()), Optional.ofNullable(clientAddress), tenant,
+        clock.instant());
+    AbuseDecision decision = abuseDetection.admit(attempt);
+    if (decision instanceof AbuseDecision.Block) {
+      return Result.failure(new TokenRequestRefusal.Throttled());
+    }
+    if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
+      // The service cannot run a step-up: refused, and the admission given back.
+      abandonAttempt(attempt);
+      return Result.failure(new TokenRequestRefusal.Throttled());
+    }
+    // An exception between admission and outcome counts as a failure.
+    AttemptOutcome outcome = AttemptOutcome.FAILURE;
+    try {
+      Result<IssuedToken, TokenRequestRefusal> result = issue(subjectId, email, ttl);
+      if (result.isSuccess()) {
+        outcome = AttemptOutcome.SUCCESS;
+      }
+      return result;
+    } finally {
+      completeAttempt(attempt, outcome);
+    }
+  }
+
+  /** Mints, stores, audits and announces the token of an admitted request. */
+  private Result<IssuedToken, TokenRequestRefusal> issue(SubjectId subjectId, String email,
+                                                         Duration ttl) {
     String plain = tokenSource.get();
     if (plain == null || plain.isBlank()) {
       throw new IllegalStateException("tokenSource produced a blank token");
@@ -191,10 +332,14 @@ public final class EmailVerificationService implements HasLogger {
     String hash = hasher.hash(plain.toCharArray());
     EmailVerificationTokenRecord record = new EmailVerificationTokenRecord(
         hash, tenant, subjectId, email, now, now.plus(ttl), Optional.empty());
-    // JS-SEC-074 (CWE-640): only the newest link may work — an older
-    // intercepted link dies the moment the subject asks again.
-    store.deleteBySubject(tenant, subjectId);
-    store.save(record);
+    // JS-SEC-074 (CWE-640): only the newest link may work - an older
+    // intercepted link dies the moment the subject asks again. SB17: it dies
+    // only once the new one is stored; a full store refuses and keeps it.
+    Result<Integer, TokenRequestRefusal.CapacityExceeded> stored = store.replaceForSubject(record);
+    if (stored.isFailure()) {
+      TokenRequestRefusal refusal = stored.fold(retired -> null, capacity -> capacity);
+      return Result.failure(refusal);
+    }
     publishRequested(now, subjectId, email, hash);
     notify(JCustosNotification.Kind.EMAIL_VERIFICATION_REQUESTED,
         subjectId, now,
@@ -202,7 +347,29 @@ public final class EmailVerificationService implements HasLogger {
             "tokenPlain", plain,
             "email", email,
             "expiresAt", record.expiresAt().toString()));
-    return new IssuedToken(plain, record);
+    return Result.success(new IssuedToken(plain, record));
+  }
+
+  /** Reports the outcome of an admitted request to the throttle (SB02, SB17). */
+  private void completeAttempt(AbuseAttemptContext attempt, AttemptOutcome outcome) {
+    try {
+      abuseDetection.complete(attempt, outcome);
+    } catch (RuntimeException failure) {
+      // The request itself is decided; a counter that could not be updated
+      // must not turn an issued link into an error.
+      logger().warn("accountlifecycle/verification-throttle-record-failed: {}",
+          failure.toString());
+    }
+  }
+
+  /** Gives an admitted request that was refused after all back to the throttle (SB02, SB17). */
+  private void abandonAttempt(AbuseAttemptContext attempt) {
+    try {
+      abuseDetection.abandon(attempt);
+    } catch (RuntimeException failure) {
+      logger().warn("accountlifecycle/verification-throttle-abandon-failed: {}",
+          failure.toString());
+    }
   }
 
   /**
@@ -279,8 +446,10 @@ public final class EmailVerificationService implements HasLogger {
    * consumed record, so siblings are gone while the single-use marker stays.
    */
   private void retireSiblings(EmailVerificationTokenRecord consumed) {
-    store.deleteBySubject(tenant, consumed.subjectId());
-    store.save(consumed);
+    // SB17: one atomic step; the consumed record is already stored, so a full
+    // store cannot refuse it.
+    store.replaceForSubject(consumed).peekFailure(refusal -> logger().warn(
+        "accountlifecycle/verification-retire-siblings-refused: {}", refusal.code()));
   }
 
   /**
