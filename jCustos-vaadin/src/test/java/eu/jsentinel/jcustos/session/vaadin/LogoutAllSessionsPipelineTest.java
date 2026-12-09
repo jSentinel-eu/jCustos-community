@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
@@ -48,6 +49,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -264,6 +268,105 @@ class LogoutAllSessionsPipelineTest {
     assertEquals(VaadinSessionState.OPEN, aliceSecond.getState());
   }
 
+  @Test
+  @DisplayName("RF01: other subjects' live sessions no longer hide a logout that ended nothing")
+  void nothingEnded_isWarnedAlthoughOtherSessionsLiveHere() {
+    JCustosServiceResolver.<String>setSubjectIdResolver(SubjectId::of);
+    VaadinSessionRevocation.useSessionStore(store);
+    TenantId acme = TenantId.of("acme");
+    SessionRecord aliceAcme = record(SessionRef.of(pipeline.httpSessionId()), "alice", acme);
+    store.save(aliceAcme);
+    // both alice sessions live on node B; node A, where the administrator bob works, has none
+    VaadinSessionRevocation.untrack(aliceFirst.getSession());
+    VaadinSessionRevocation.untrack(aliceSecond);
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(subjects, String.class);
+
+    String log = capturingStdErr(() -> runAs(bob,
+        () -> service.logout(SubjectId.of("alice"), LogoutScope.AllSessionsOfSubject)));
+
+    assertTrue(log.contains(VaadinLogoutService.ALL_SESSIONS_NOTHING_ENDED),
+        "bob's own live session must not suppress the warning: " + log);
+    assertFalse(log.contains("alice"), "the warning carries no subject id: " + log);
+    assertEquals(SessionStatus.ACTIVE, store.findById(aliceAcme.sessionId()).orElseThrow().status(),
+        "the default tenant holds no record of alice; the acme record is not touched");
+
+    // the tenant per call reaches the record, and nothing is reported as missed
+    String perTenant = capturingStdErr(() -> runAs(bob,
+        () -> service.logoutAllSessions(SubjectId.of("alice"), acme)));
+    assertEquals(SessionStatus.REVOKED, store.findById(aliceAcme.sessionId()).orElseThrow().status());
+    assertFalse(perTenant.contains(VaadinLogoutService.ALL_SESSIONS_NOTHING_ENDED), perTenant);
+    assertFalse(perTenant.contains(VaadinLogoutService.ALL_SESSIONS_STORE_REVOKED_NOTHING), perTenant);
+    assertEquals(VaadinSessionState.OPEN, bob.getSession().getState());
+  }
+
+  @Test
+  @DisplayName("RF01: sessions ended on this node, but no record in the store's tenant: warned, other nodes are not reached")
+  void storeRevokedNothing_isWarnedEvenWhenSessionsEndedHere() {
+    JCustosServiceResolver.<String>setSubjectIdResolver(SubjectId::of);
+    VaadinSessionRevocation.useSessionStore(store);
+    store.save(record(SessionRef.of(pipeline.httpSessionId()), "alice", TenantId.of("acme")));
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(subjects, String.class);
+
+    String log = capturingStdErr(() -> runAs(bob,
+        () -> service.logout(SubjectId.of("alice"), LogoutScope.AllSessionsOfSubject)));
+
+    assertNotEquals(VaadinSessionState.OPEN, aliceSecond.getState());
+    finishRequestOf(aliceFirst);
+    assertNotEquals(VaadinSessionState.OPEN, stateOf(aliceFirst));
+    assertTrue(log.contains(VaadinLogoutService.ALL_SESSIONS_STORE_REVOKED_NOTHING),
+        "an empty store lookup must be reported although sessions ended here: " + log);
+    assertFalse(log.contains(VaadinLogoutService.ALL_SESSIONS_NOTHING_ENDED), log);
+    assertFalse(log.contains("alice"), "the warning carries no subject id: " + log);
+  }
+
+  @Test
+  @DisplayName("RF01: logoutAllSessions(alice, acme) ends alice@acme, revokes her acme record and leaves alice@beta - the caller - alone")
+  void perTenant_endsOnlyTheSessionsOfThatTenant() {
+    JCustosServiceResolver.setSubjectIdResolver(new TenantQualifiedResolver());
+    VaadinSessionRevocation.useSessionStore(store);
+    TenantId acme = TenantId.of("acme");
+    subjects.setCurrentSubject("alice@acme", String.class);
+    rebind(aliceFirst, "alice@beta");
+    SessionRecord aliceAcme = record(SessionRef.of(pipeline.httpSessionId()), "alice", acme);
+    SessionRecord aliceBeta = record(SessionRef.of(aliceFirst.getHttpSession().getId()), "alice",
+        TenantId.of("beta"));
+    store.save(aliceAcme);
+    store.save(aliceBeta);
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(subjects, String.class);
+
+    runAs(aliceFirst, () -> service.logoutAllSessions(SubjectId.of("alice"), acme));
+
+    assertNotEquals(VaadinSessionState.OPEN, aliceSecond.getState(), "alice@acme is ended");
+    assertEquals(SessionStatus.REVOKED, store.findById(aliceAcme.sessionId()).orElseThrow().status());
+    assertEquals(VaadinSessionState.OPEN, aliceFirst.getSession().getState(),
+        "alice@beta is another person and keeps her session, though she issued the call");
+    assertEquals(Optional.of("alice@beta"), subjectOf(aliceFirst));
+    assertEquals(SessionStatus.ACTIVE, store.findById(aliceBeta.sessionId()).orElseThrow().status());
+    assertEquals(VaadinSessionState.OPEN, bob.getSession().getState());
+    assertEquals(Set.of(SessionRef.of(aliceAcme.sessionId().value())), audit.events().stream()
+        .filter(SessionInvalidated.class::isInstance).map(SessionInvalidated.class::cast)
+        .map(SessionInvalidated::sessionId).collect(Collectors.toSet()));
+  }
+
+  @Test
+  @DisplayName("RF01: logout(alice, AllSessionsOfSubject) without a tenant still ends alice's live sessions in every tenant")
+  void withoutTenant_liveSessionsOfEveryTenantStillEnd() {
+    JCustosServiceResolver.setSubjectIdResolver(new TenantQualifiedResolver());
+    subjects.setCurrentSubject("alice@acme", String.class);
+    rebind(aliceFirst, "alice@beta");
+    VaadinLogoutService<String> service = new VaadinLogoutService<>(subjects, String.class);
+
+    runAs(bob, () -> service.logout(SubjectId.of("alice"), LogoutScope.AllSessionsOfSubject));
+
+    assertNotEquals(VaadinSessionState.OPEN, aliceSecond.getState());
+    assertEquals(VaadinSessionState.OPEN, aliceFirst.getSession().getState(),
+        "alice@beta is busy with a request; her check waits for its lock");
+    finishRequestOf(aliceFirst);
+    assertNotEquals(VaadinSessionState.OPEN, stateOf(aliceFirst),
+        "the call without a tenant keeps its strict behaviour: alice@beta ends as well");
+    assertEquals(VaadinSessionState.OPEN, bob.getSession().getState());
+  }
+
   // ── helpers ────────────────────────────────────────────────────
 
   /**
@@ -292,6 +395,70 @@ class LogoutAllSessionsPipelineTest {
       pipeline.reacquireLock();
       VaadinSession.setCurrent(aliceSecond);
     }
+  }
+
+  /** Runs {@code action} from another session, as a click handler of that session would. */
+  private void runAs(SessionObjects caller, Runnable action) {
+    pipeline.releaseLock();
+    try {
+      actAs(caller);
+      VaadinSession session = caller.getSession();
+      session.lock();
+      try {
+        action.run();
+      } finally {
+        session.unlock();
+      }
+    } finally {
+      CurrentInstance.clearAll();
+      pipeline.reacquireLock();
+      VaadinSession.setCurrent(aliceSecond);
+    }
+  }
+
+  /**
+   * Ends the request {@code other} is busy with: the browserless set-up leaves the lock of a
+   * session it creates held by the test thread. Checks scheduled meanwhile run on the release.
+   */
+  private void finishRequestOf(SessionObjects other) {
+    VaadinSession session = other.getSession();
+    try {
+      while (session.hasLock()) {
+        session.unlock();
+      }
+    } finally {
+      CurrentInstance.clearAll();
+      VaadinSession.setCurrent(aliceSecond);
+    }
+  }
+
+  private VaadinSessionState stateOf(SessionObjects other) {
+    VaadinSession session = other.getSession();
+    session.lock();
+    try {
+      return session.getState();
+    } finally {
+      session.unlock();
+      CurrentInstance.clearAll();
+      VaadinSession.setCurrent(aliceSecond);
+    }
+  }
+
+  private void rebind(SessionObjects other, String subject) {
+    runAs(other, () -> subjects.setCurrentSubject(subject, String.class));
+  }
+
+  /** Runs {@code action} and returns what slf4j-simple wrote to {@code System.err} meanwhile. */
+  private static String capturingStdErr(Runnable action) {
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      action.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
   }
 
   private void assertNoLogoutWithoutSession() {
@@ -330,9 +497,28 @@ class LogoutAllSessionsPipelineTest {
   }
 
   private static SessionRecord record(String sessionId, String subject) {
+    return record(sessionId, subject, TenantId.DEFAULT);
+  }
+
+  private static SessionRecord record(String sessionId, String subject, TenantId tenant) {
     Instant now = Instant.now();
-    return new SessionRecord(SessionId.of(sessionId), SubjectId.of(subject), TenantId.DEFAULT,
+    return new SessionRecord(SessionId.of(sessionId), SubjectId.of(subject), tenant,
         now, now, JCustosVersion.INITIAL, SessionStatus.ACTIVE);
+  }
+
+  /** RF01: subjects written {@code id@tenant}; ids are unique only within a tenant. */
+  private static final class TenantQualifiedResolver implements SubjectIdResolver<String> {
+    @Override
+    public SubjectId resolve(String subject) {
+      int at = subject.indexOf('@');
+      return SubjectId.of(at < 0 ? subject : subject.substring(0, at));
+    }
+
+    @Override
+    public TenantId tenantFor(String subject) {
+      int at = subject.indexOf('@');
+      return at < 0 ? TenantId.DEFAULT : TenantId.of(subject.substring(at + 1));
+    }
   }
 
   /** Binds another session to the test thread, as its request thread would have it. */

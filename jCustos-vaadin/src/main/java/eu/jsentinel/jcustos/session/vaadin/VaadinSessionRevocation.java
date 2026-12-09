@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
@@ -39,6 +40,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Objects.requireNonNull;
@@ -68,8 +71,9 @@ import static java.util.Objects.requireNonNull;
  * </ul>
  *
  * <p><strong>All sessions of a subject (SB26, since 00.84.30).</strong>
- * {@link #terminateAllOf(String)} ends every live session on this node whose bound subject
- * resolves to a given subject id - the local half of {@code LogoutScope.AllSessionsOfSubject},
+ * {@link #terminateAllOf(String, TenantId)} ends every live session on this node whose bound
+ * subject resolves to a given subject id - in a given tenant, or in any - the local half of
+ * {@code LogoutScope.AllSessionsOfSubject},
  * which {@code VaadinLogoutService} combines with {@link #revoke(SessionRecord)} of the
  * subject's records for the other nodes.
  *
@@ -259,18 +263,45 @@ public final class VaadinSessionRevocation {
   }
 
   /**
-   * Ends every live session on this node whose bound subject is {@code subjectId} - the local
-   * half of {@code LogoutScope.AllSessionsOfSubject} (SB26, CWE-613).
+   * Ends every live session on this node whose bound subject is {@code subjectId}, in any
+   * tenant - the local half of {@code LogoutScope.AllSessionsOfSubject} (SB26, CWE-613). Same
+   * as {@link #terminateAllOf(String, TenantId) terminateAllOf(subjectId, null)}.
+   *
+   * @param subjectId the subject id as the registered {@link SubjectIdResolver} yields it;
+   *                  non-null and not blank
+   * @return the number of sessions on this node that were ended at once or whose check is
+   *     still waiting behind a busy request; see {@link #terminateAllOf(String, TenantId)}
+   * @throws IllegalStateException when no {@link SubjectIdResolver} can be resolved
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static int terminateAllOf(String subjectId) {
+    return terminateAllOf(subjectId, null);
+  }
+
+  /**
+   * Ends every live session on this node whose bound subject is {@code subjectId} in
+   * {@code tenant} - the local half of {@code LogoutScope.AllSessionsOfSubject} (SB26,
+   * CWE-613).
    *
    * <p>Which subject a session belongs to is decided under the lock of that session, not
    * before: a check is scheduled for every live session through {@link VaadinSession#access}
    * and runs at once when the session is idle, otherwise when its current request releases
    * the lock. A session whose bound subject resolves through the registered
-   * {@link SubjectIdResolver} to {@code subjectId} is ended like a revoked one: the subject,
-   * the security-version snapshot and a bound token credential are cleared,
-   * {@code SessionInvalidated} is audited with {@link #REASON_LOGOUT_ALL_SESSIONS} and the
-   * reference of the session id, the Vaadin session is closed and the HTTP session
-   * invalidated. Sessions of other subjects and sessions without a subject are left alone.
+   * {@link SubjectIdResolver} to {@code subjectId} - and, when {@code tenant} is given, whose
+   * {@link SubjectIdResolver#tenantFor(Object) tenant} is {@code tenant} - is ended like a
+   * revoked one: the subject, the security-version snapshot and a bound token credential are
+   * cleared, {@code SessionInvalidated} is audited with {@link #REASON_LOGOUT_ALL_SESSIONS}
+   * and the reference of the session id, the Vaadin session is closed and the HTTP session
+   * invalidated. Sessions of other subjects, of the same subject id in another tenant, and
+   * sessions without a subject are left alone.
+   *
+   * <p><strong>Tenant (RF01, since 00.84.30).</strong> Subject ids may be unique only within a
+   * tenant: {@code alice} of tenant {@code acme} and {@code alice} of tenant {@code beta} are
+   * different people. With a {@code tenant} only the sessions of that tenant end. When the
+   * resolver fails to name the tenant of a bound subject, or names none, the session is ended
+   * all the same - a logout that cannot tell must err on the side of ending the session.
+   * {@code null} compares no tenant, as before.
    *
    * <p>The session bound to the calling thread is included. When the caller holds its lock -
    * a click handler, a navigation listener - it is checked and ended right away, so nothing
@@ -282,15 +313,20 @@ public final class VaadinSessionRevocation {
    *
    * @param subjectId the subject id as the registered {@link SubjectIdResolver} yields it;
    *                  non-null and not blank
-   * @return the number of live sessions on this node a check was made or scheduled for -
-   *     not the number of sessions ended, which is decided under each session's lock
+   * @param tenant    the tenant of the subject, or {@code null} to end the subject's sessions
+   *                  in every tenant
+   * @return the number of sessions on this node that were ended at once, plus the number
+   *     whose check is still waiting behind a busy request and may end them. {@code 0} means
+   *     that no session of the subject was found on this node. Until RF01 the method returned
+   *     the number of sessions <em>checked</em>, the caller's own and other subjects'
+   *     included, which hid a logout that ended nothing (CWE-778)
    * @throws IllegalStateException when no {@link SubjectIdResolver} can be resolved: without
    *     one the subject of a session cannot be told, and a logout that cannot happen must not
    *     look like one that did
    * @since 00.84.30
    */
   @ExperimentalJCustosApi
-  public static int terminateAllOf(String subjectId) {
+  public static int terminateAllOf(String subjectId, TenantId tenant) {
     requireNonNull(subjectId, "subjectId must not be null");
     if (subjectId.isBlank()) {
       throw new IllegalArgumentException("subjectId must not be blank");
@@ -299,11 +335,10 @@ public final class VaadinSessionRevocation {
       throw new IllegalStateException("No SubjectIdResolver is registered; the sessions of a"
           + " subject cannot be identified. Register one, or revoke the session records instead.");
     }
-    int checked = 0;
+    int endedOrPending = 0;
     VaadinSession current = VaadinSession.getCurrent();
-    if (current != null && current.hasLock()) {
-      endOwnSessionIfOf(current, subjectId);
-      checked++;
+    if (current != null && current.hasLock() && endOwnSessionIfOf(current, subjectId, tenant)) {
+      endedOrPending++;
     }
     for (VaadinSession session : liveSessions()) {
       if (session == current && current.hasLock()) {
@@ -311,10 +346,16 @@ public final class VaadinSessionRevocation {
       }
       // SB26: access() runs the check under the lock of the TARGET session - the subject bound
       // to it is read there, not on the caller's thread.
-      session.access(() -> terminateLockedIfOf(session, subjectId));
-      checked++;
+      AtomicBoolean ended = new AtomicBoolean();
+      Future<Void> check = session.access(
+          () -> ended.set(terminateLockedIfOf(session, subjectId, tenant)));
+      // RF01 (CWE-778): count what was ended, and what may still be - not what was looked at.
+      // A completed check has published its outcome through the future.
+      if (!check.isDone() || ended.get()) {
+        endedOrPending++;
+      }
     }
-    return checked;
+    return endedOrPending;
   }
 
   /**
@@ -333,40 +374,76 @@ public final class VaadinSessionRevocation {
     }
   }
 
-  /** SB26: the caller's own session, with its lock held by this thread. */
-  private static void endOwnSessionIfOf(VaadinSession session, String subjectId) {
-    if (session.getState() != VaadinSessionState.OPEN || !boundSubjectIs(subjectId)) {
-      return;
+  /**
+   * SB26: the caller's own session, with its lock held by this thread.
+   *
+   * @return {@code true} when the session was ended
+   */
+  private static boolean endOwnSessionIfOf(VaadinSession session, String subjectId, TenantId tenant) {
+    if (session.getState() != VaadinSessionState.OPEN || !boundSubjectIs(subjectId, tenant)) {
+      return false;
     }
     String sessionId = SessionTermination.sessionIdOf(session);
     SessionTermination.clearIdentity(session);
     audit(subjectId, sessionId, REASON_LOGOUT_ALL_SESSIONS);
     SessionTermination.closeAndInvalidate(session);
+    return true;
   }
 
-  /** SB26: another session, run under its lock through {@link VaadinSession#access}. */
-  private static void terminateLockedIfOf(VaadinSession session, String subjectId) {
+  /**
+   * SB26: another session, run under its lock through {@link VaadinSession#access}.
+   *
+   * @return {@code true} when the session was ended
+   */
+  private static boolean terminateLockedIfOf(VaadinSession session, String subjectId, TenantId tenant) {
     if (session.getState() != VaadinSessionState.OPEN) {
-      return;
+      return false;
     }
     // The command may run on the thread of the caller's request. Bind only the target
     // session, so nothing below reads the caller's request or UI.
     CurrentInstance.clearAll();
     VaadinSession.setCurrent(session);
-    if (!boundSubjectIs(subjectId)) {
-      return;
+    if (!boundSubjectIs(subjectId, tenant)) {
+      return false;
     }
     String sessionId = SessionTermination.sessionIdOf(session);
     SessionTermination.clearIdentity(session);
     audit(subjectId, sessionId, REASON_LOGOUT_ALL_SESSIONS);
     SessionTermination.closeInvalidateAndDestroy(session);
+    return true;
   }
 
-  /** SB26: the subject bound to the current session resolves to {@code subjectId}. */
-  private static boolean boundSubjectIs(String subjectId) {
+  /**
+   * SB26: the subject bound to the current session resolves to {@code subjectId} - and, RF01,
+   * belongs to {@code tenant} when one is given.
+   */
+  private static boolean boundSubjectIs(String subjectId, TenantId tenant) {
     Optional<Object> subject = CurrentSubject.current();
     return subject.isPresent()
-        && CurrentSubject.resolvedSubjectIdOf(subject.get()).map(subjectId::equals).orElse(false);
+        && CurrentSubject.resolvedSubjectIdOf(subject.get()).map(subjectId::equals).orElse(false)
+        && (tenant == null || mayBelongTo(subject.get(), tenant));
+  }
+
+  /**
+   * RF01: whether the registered {@link SubjectIdResolver} places {@code subject} in
+   * {@code tenant}. A resolver that fails or names no tenant cannot rule it out, so the answer
+   * is {@code true}: the session is ended rather than left running.
+   */
+  private static boolean mayBelongTo(Object subject, TenantId tenant) {
+    try {
+      Optional<SubjectIdResolver<Object>> resolver = JCustosServiceResolver.findSubjectIdResolver();
+      if (resolver.isEmpty()) {
+        return true;
+      }
+      TenantId bound = resolver.get().tenantFor(subject);
+      return bound == null || tenant.equals(bound);
+    } catch (RuntimeException unknownTenant) {
+      // the class only - the message of a failing resolver may carry what it was asked about
+      HasLogger.staticLogger().warn("Logout of all sessions: the SubjectIdResolver could not name"
+          + " the tenant of a session's subject ({}); the session is ended",
+          unknownTenant.getClass().getName());
+      return true;
+    }
   }
 
   /**

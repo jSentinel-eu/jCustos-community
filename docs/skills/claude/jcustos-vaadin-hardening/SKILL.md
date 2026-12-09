@@ -270,9 +270,14 @@ as `REVOKED`. Use it after a password change or for an administrator's
 forced logout. Without resolver and store the call throws
 `IllegalStateException`, and the bootstrap reports
 `logout/all-sessions-ineffective`; a call that finds no session of the
-user logs `logout/all-sessions-nothing-ended` (check the tenant passed to
-`VaadinLogoutService.useTenant(...)`). Before 00.84.30 it ended nothing
-and still audited a `LogoutPerformed`.
+user logs `logout/all-sessions-nothing-ended`, and one that finds no
+record of the user in the session store logs
+`logout/all-sessions-store-revoked-nothing` (check the tenant). In a
+multi-tenant application call
+`VaadinLogoutService.logoutAllSessions(SubjectId.of(id), tenant)`: it
+revokes the records of that tenant and leaves the same id of another
+tenant alone. Before 00.84.30 it ended nothing and still audited a
+`LogoutPerformed`.
 
 ### HIBP needs network egress
 

@@ -117,9 +117,18 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   subject is marked `REVOKED`, so every other node refuses the session on its next request -
   also a node that never saw it. Configure both in a cluster. With neither, the call throws
   `IllegalStateException` instead of pretending, and the bootstrap reports
-  `logout/all-sessions-ineffective` (a warning in every mode). Records of a tenant other than
-  the default one are reached through `VaadinLogoutService.useTenant(...)`; a call that finds
-  no session to end logs the warning `logout/all-sessions-nothing-ended`. Until 00.84.30 the
+  `logout/all-sessions-ineffective` (a warning in every mode). In a multi-tenant application
+  call `VaadinLogoutService.logoutAllSessions(subjectId, tenant)`: it revokes the subject's
+  records of that tenant and ends on this node only the sessions the `SubjectIdResolver`
+  places in that tenant, so `alice` of another tenant keeps her session; one shared service
+  serves every tenant. `logout(subjectId, AllSessionsOfSubject)` revokes the records of the
+  tenant set once with `useTenant(...)` (the default tenant otherwise) and ends the subject
+  id's sessions on this node in every tenant. A call that finds no session of the subject to
+  end - neither on this node nor in the store nor in a registry - logs the warning
+  `logout/all-sessions-nothing-ended`; live sessions of other users, the caller's own
+  included, do not count. A call that ended sessions on this node, but found no record of the
+  subject in the store's tenant, logs `logout/all-sessions-store-revoked-nothing`: its
+  sessions on other nodes are not reached. Until 00.84.30 the
   scope ended no session and still audited a `LogoutPerformed` with `sessionId = null`; now
   each ended session is audited under its session reference: one `LogoutPerformed`, and for a
   session that was live on this node a `SessionInvalidated` (reason `Revoked` when reached

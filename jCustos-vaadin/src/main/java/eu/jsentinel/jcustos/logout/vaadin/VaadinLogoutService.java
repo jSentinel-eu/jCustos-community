@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.logout.LogoutService;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.logout.SubjectSessionRegistry;
+import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.session.SessionContext;
@@ -83,13 +84,16 @@ import java.util.function.Supplier;
  * {@code LogoutPerformed} for it. Now:
  * <ol>
  *   <li><strong>This node, at once:</strong> with a registered {@code SubjectIdResolver},
- *       {@link VaadinSessionRevocation#terminateAllOf(String)} ends every live session whose
- *       bound subject resolves to the subject id - the caller's own session included, which is
- *       redirected to the target route first, as on {@link LogoutScope#CurrentSession}.</li>
+ *       {@link VaadinSessionRevocation#terminateAllOf(String, TenantId)} ends every live session
+ *       whose bound subject resolves to the subject id - the caller's own session included,
+ *       which is redirected to the target route first, as on {@link LogoutScope#CurrentSession}.
+ *       {@link #logout(SubjectId, LogoutScope)} ends them in every tenant;
+ *       {@link #logoutAllSessions(SubjectId, TenantId)} only in the tenant given (RF01).</li>
  *   <li><strong>Every node, on its next request:</strong> with a session store registered
  *       through {@link VaadinSessionRevocation#useSessionStore} (the bootstrap does that for
  *       {@code .sessions(s -> s.storeBacked(...))}), every active record of the subject in the
- *       tenant of {@link #useTenant(TenantId)} is marked {@code REVOKED} through
+ *       tenant - the one passed to {@link #logoutAllSessions(SubjectId, TenantId)}, otherwise
+ *       the one of {@link #useTenant(TenantId)} - is marked {@code REVOKED} through
  *       {@link VaadinSessionRevocation#revoke(SessionRecord)} and a {@code LogoutPerformed} with
  *       its session reference is audited. A revoked record is kept, so also a node that never
  *       saw the session, or restarted since, refuses it. A caller whose own session is among
@@ -107,10 +111,23 @@ import java.util.function.Supplier;
  *       {@link IllegalStateException} and changes and audits nothing - a forced logout that
  *       cannot take place must not look like one that did.</li>
  *   <li><strong>Nothing found:</strong> when the call ends, revokes and schedules no session -
- *       no resolver checked one, the store holds no active record of the subject in the
- *       tenant, no registry knew one - a warning with the key
- *       {@value #ALL_SESSIONS_NOTHING_ENDED} is logged, without the subject id.</li>
+ *       no session of the subject was found on this node, the store holds no active record of
+ *       the subject in the tenant, no registry knew one - a warning with the key
+ *       {@value #ALL_SESSIONS_NOTHING_ENDED} is logged, without the subject id. Sessions of
+ *       other subjects, the caller's own included, do not count (RF01; until then any live
+ *       session on this node suppressed the warning).</li>
+ *   <li><strong>Store found nothing:</strong> when a session store is registered but holds no
+ *       active record of the subject in the tenant, while sessions were ended otherwise - for
+ *       instance on this node - a warning with the key
+ *       {@value #ALL_SESSIONS_STORE_REVOKED_NOTHING} is logged, without the subject id: the
+ *       subject's sessions on other nodes are not reached (RF01).</li>
  * </ol>
+ *
+ * <p><strong>Tenants (RF01, since 00.84.30).</strong> One instance serves every tenant through
+ * {@link #logoutAllSessions(SubjectId, TenantId)}: the tenant travels with the call, nothing is
+ * switched on the shared instance. {@link #logout(SubjectId, LogoutScope)} keeps its behaviour -
+ * records of the tenant of {@link #useTenant(TenantId)}, live sessions of the subject id in
+ * every tenant.
  *
  * <p>Audit trail of one session ended this way: {@code LogoutPerformed} for the logout (from
  * the store records or the application registry), and {@code SessionInvalidated} for the end
@@ -129,11 +146,24 @@ public final class VaadinLogoutService<U> implements LogoutService {
   /**
    * Key of the warning logged when a logout of all sessions of a subject ended, revoked and
    * scheduled no session (SB26) - for instance because the session store holds no active
-   * record of the subject under the tenant of {@link #useTenant(TenantId)}.
+   * record of the subject under the tenant of the call, and no session of the subject lives on
+   * this node. Live sessions of other subjects, the caller's own included, do not prevent it
+   * (RF01).
    *
    * @since 00.84.30
    */
   public static final String ALL_SESSIONS_NOTHING_ENDED = "logout/all-sessions-nothing-ended";
+
+  /**
+   * Key of the warning logged when a logout of all sessions of a subject found no active record
+   * of the subject in the registered session store, although it ended sessions otherwise - the
+   * subject's sessions on other nodes are not reached (RF01). Typical cause: the records are
+   * kept under another tenant than the one the call used.
+   *
+   * @since 00.84.30
+   */
+  public static final String ALL_SESSIONS_STORE_REVOKED_NOTHING =
+      "logout/all-sessions-store-revoked-nothing";
 
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
@@ -297,7 +327,10 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
   /**
    * Sets the tenant whose session records {@link LogoutScope#AllSessionsOfSubject} revokes in
-   * the registered session store; {@link TenantId#DEFAULT} until set (SB26).
+   * the registered session store; {@link TenantId#DEFAULT} until set (SB26). It is meant to be
+   * set once, when the service is built. A multi-tenant application does not switch it before
+   * each call - that is not thread-safe on a shared instance - but calls
+   * {@link #logoutAllSessions(SubjectId, TenantId)} (RF01).
    *
    * @param tenant the tenant; {@code null} becomes {@link TenantId#DEFAULT}
    * @return this service
@@ -315,7 +348,8 @@ public final class VaadinLogoutService<U> implements LogoutService {
     Objects.requireNonNull(scope, "scope");
 
     if (scope == LogoutScope.AllSessionsOfSubject) {
-      logoutAllSessions(subjectId);
+      // the live sessions of the subject id in every tenant, as before RF01 - never fewer
+      logoutAllSessions(subjectId, tenant, null);
       return;
     }
 
@@ -344,10 +378,40 @@ public final class VaadinLogoutService<U> implements LogoutService {
   }
 
   /**
+   * Logs the subject of one tenant out of all its sessions (RF01, CWE-613): as
+   * {@link #logout(SubjectId, LogoutScope) logout(subjectId, AllSessionsOfSubject)}, described
+   * in the class comment, with the tenant given per call instead of the one of
+   * {@link #useTenant(TenantId)}. The records of the subject in {@code tenant} are revoked in
+   * the registered session store, and on this node only the sessions whose bound subject the
+   * {@code SubjectIdResolver} places in {@code tenant} end - {@code alice} of another tenant,
+   * the caller included, keeps her session. When the resolver cannot name the tenant of a
+   * session's subject, that session is ended all the same.
+   *
+   * <p>The tenant travels with the call, so one shared instance serves every tenant of a
+   * multi-tenant application, from any thread.
+   *
+   * @param subjectId the subject to log out; non-null
+   * @param tenant    the subject's tenant; non-null
+   * @throws IllegalStateException as {@link #logout(SubjectId, LogoutScope)}: when nothing at
+   *     all could end a session
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public void logoutAllSessions(SubjectId subjectId, TenantId tenant) {
+    Objects.requireNonNull(subjectId, "subjectId");
+    Objects.requireNonNull(tenant, "tenant");
+    logoutAllSessions(subjectId, tenant, tenant);
+  }
+
+  /**
    * SB26 (CWE-613, CWE-778): ends every session of the subject - on this node at once, on
    * every node through the store - or fails before changing anything.
+   *
+   * @param storeTenant the tenant whose records are revoked
+   * @param liveTenant  the tenant whose live sessions on this node end; {@code null} for every
+   *                    tenant
    */
-  private void logoutAllSessions(SubjectId subjectId) {
+  private void logoutAllSessions(SubjectId subjectId, TenantId storeTenant, TenantId liveTenant) {
     boolean resolver = VaadinSessionRevocation.subjectIdResolverAvailable();
     Optional<SessionStore> store = VaadinSessionRevocation.findSessionStore();
     boolean consultCore = applicationRegistry || !listeners.isEmpty();
@@ -365,18 +429,19 @@ public final class VaadinLogoutService<U> implements LogoutService {
     List<SessionRecord> records = List.of();
     if (store.isPresent()) {
       try {
-        records = activeRecords(store.get(), subjectId);
+        records = activeRecords(store.get(), subjectId, storeTenant);
       } catch (RuntimeException lookupFailure) {
         failure = lookupFailure;
       }
     }
     // The caller's own session is part of "all sessions": it is sent to the target route, as
     // on CurrentSession - before it is closed, so the response still carries the redirect.
-    boolean callerIsSubject = callerIsSubject(subjectId, records);
+    boolean callerIsSubject = callerIsSubject(subjectId, records, liveTenant);
     if (callerIsSubject) {
       gateway.redirectTo(targetRoute.get());
     }
-    int checked = resolver ? VaadinSessionRevocation.terminateAllOf(subjectId.value()) : 0;
+    // RF01: the sessions ended (or about to be), not the ones looked at
+    int endedHere = resolver ? VaadinSessionRevocation.terminateAllOf(subjectId.value(), liveTenant) : 0;
     Set<String> auditedByCore = consultCore ? coreLogoutAll(subjectId) : Set.of();
     RuntimeException revokeFailure = revokeRecords(records, subjectId, auditedByCore);
     if (failure == null) {
@@ -387,25 +452,34 @@ public final class VaadinLogoutService<U> implements LogoutService {
       // nothing later in this request runs with the subject
       endOwnSessionIfOpen();
     }
-    if (checked == 0 && records.isEmpty() && auditedByCore.isEmpty() && failure == null) {
+    if (endedHere == 0 && records.isEmpty() && auditedByCore.isEmpty() && failure == null) {
       // SB26: a forced logout that ended nothing must not pass in silence. Without the subject
       // id - it is personal data.
       HasLogger.staticLogger().warn("{}: a logout of all sessions of a subject ended no session:"
-              + " no SubjectIdResolver checked a session on this node, the session store holds"
+              + " no session of the subject was found on this node, the session store holds"
               + " no active record of the subject in tenant {}, and no SubjectSessionRegistry"
               + " knew a session; only the {} LogoutListener(s) can have ended one. If the"
               + " subject has sessions, check that they are recorded under this tenant and"
               + " subject id, or register a SubjectIdResolver",
-          ALL_SESSIONS_NOTHING_ENDED, tenant.value(), listeners.size());
+          ALL_SESSIONS_NOTHING_ENDED, storeTenant.value(), listeners.size());
+    } else if (store.isPresent() && records.isEmpty() && failure == null) {
+      // RF01 (CWE-778): sessions on this node ended, but the store - the only way to reach the
+      // other nodes - had nothing of the subject in this tenant. Without the subject id.
+      HasLogger.staticLogger().warn("{}: a logout of all sessions of a subject found no active"
+              + " record of the subject in tenant {} of the session store; its sessions on other"
+              + " nodes, if any, are not ended. Check the tenant the records are kept under, and"
+              + " use logoutAllSessions(subjectId, tenant) for a tenant other than this one",
+          ALL_SESSIONS_STORE_REVOKED_NOTHING, storeTenant.value());
     }
     if (failure != null) {
       throw failure;
     }
   }
 
-  /** SB26: the active records of the subject in the tenant of {@link #useTenant(TenantId)}. */
-  private List<SessionRecord> activeRecords(SessionStore store, SubjectId subjectId) {
-    return store.findBySubject(tenant, subjectId).stream()
+  /** SB26: the active records of the subject in {@code storeTenant}. */
+  private static List<SessionRecord> activeRecords(SessionStore store, SubjectId subjectId,
+                                                   TenantId storeTenant) {
+    return store.findBySubject(storeTenant, subjectId).stream()
         .filter(r -> r.status().isActive())
         .toList();
   }
@@ -459,12 +533,17 @@ public final class VaadinLogoutService<U> implements LogoutService {
     }
   }
 
-  /** SB26: whether the session of the calling thread belongs to the subject logged out. */
-  private boolean callerIsSubject(SubjectId subjectId, List<SessionRecord> records) {
+  /**
+   * SB26: whether the session of the calling thread belongs to the subject logged out - RF01:
+   * in {@code liveTenant}, when one is given.
+   */
+  private boolean callerIsSubject(SubjectId subjectId, List<SessionRecord> records,
+                                  TenantId liveTenant) {
     try {
       Optional<U> current = subjectStore.currentSubject(subjectType);
       if (current.isPresent() && CurrentSubject.resolvedSubjectIdOf(current.get())
-          .map(subjectId.value()::equals).orElse(false)) {
+          .map(subjectId.value()::equals).orElse(false)
+          && (liveTenant == null || mayBelongTo(current.get(), liveTenant))) {
         return true;
       }
       String ownSession = gateway.currentSessionId();
@@ -479,6 +558,23 @@ public final class VaadinLogoutService<U> implements LogoutService {
       HasLogger.staticLogger().warn("Logout of all sessions: the caller's session could not be"
           + " matched ({}); it is not redirected", lookupFailure.getClass().getName());
       return false;
+    }
+  }
+
+  /**
+   * RF01: whether the registered {@code SubjectIdResolver} places {@code subject} in
+   * {@code tenant}; a resolver that is missing, fails or names no tenant cannot rule it out.
+   */
+  private static boolean mayBelongTo(Object subject, TenantId tenant) {
+    try {
+      Optional<SubjectIdResolver<Object>> resolver = JCustosServiceResolver.findSubjectIdResolver();
+      if (resolver.isEmpty()) {
+        return true;
+      }
+      TenantId bound = resolver.get().tenantFor(subject);
+      return bound == null || tenant.equals(bound);
+    } catch (RuntimeException unknownTenant) {
+      return true;
     }
   }
 
