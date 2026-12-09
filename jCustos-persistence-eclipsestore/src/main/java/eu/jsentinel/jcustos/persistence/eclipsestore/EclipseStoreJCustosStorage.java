@@ -35,15 +35,18 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.util.CapacityBound;
+import org.eclipse.serializer.afs.types.ADirectory;
 import org.eclipse.serializer.persistence.types.Storer;
 import org.eclipse.store.afs.nio.types.NioFileSystem;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
+import org.eclipse.store.storage.exceptions.StorageExceptionBackupFullBackupTargetNotEmpty;
 import org.eclipse.store.storage.exceptions.StorageExceptionIoWriting;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.UserPrincipal;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -51,8 +54,10 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -131,6 +136,8 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
 
   private static final String STORAGE_PERMISSIONS_CODE = "persistence/storage-permissions";
   private static final String BACKUP_PERMISSIONS_CODE = "persistence/backup-permissions";
+  private static final String BACKUP_DESCRIPTION =
+      "the backup holds the session handles, roles and token hashes of the live store";
 
   /**
    * Stable code of the log line that reports a write the storage channel refused because the
@@ -463,7 +470,9 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * Store guarantees the exported file set is consistent.
    *
    * <p>The target directory must be empty (or absent — it is created);
-   * a non-empty target fails with the underlying storage exception.
+   * a non-empty target fails with Eclipse Store's
+   * {@link StorageExceptionBackupFullBackupTargetNotEmpty} and is left as it
+   * is - its permissions and its entries are not touched.
    *
    * <p>JS-SEC-136 (CWE-276, CWE-530): the backup holds what the live store
    * holds — session handles, role assignments, login-attempt records and
@@ -471,33 +480,71 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * ({@code 0700}), an existing empty target is restricted to its owner, and
    * the exported directories and files lose every right for group and
    * others; until 00.84.00 the copy was written with the process umask and
-   * was usually readable for every local user. A target that belongs to
-   * another user is refused. On a filesystem without POSIX attributes
-   * owner-only permissions cannot be enforced (JS-SEC-016) — export into a
-   * directory whose ACL is restricted.</p>
+   * was usually readable for every local user. On a filesystem without POSIX
+   * attributes owner-only permissions cannot be enforced (JS-SEC-016) —
+   * export into a directory whose ACL is restricted.</p>
+   *
+   * <p>SB57 (CWE-367, CWE-276, CWE-530): a target that is a symbolic link, is
+   * not a directory or belongs to another user is always refused, whether it
+   * is empty or not. Up to 00.84.20 a target that held an entry was not
+   * checked at all and left to the export to refuse; an entry that vanished
+   * between the two looks let the export write the whole store into a
+   * directory another user controlled. The target is now resolved once to
+   * its real path after the check; the emptiness is judged there, the
+   * directory is restricted there, and the export writes there - the
+   * configured path is not resolved again. After the export the target is
+   * verified to be still the process user's own owner-only directory.
+   * Choose a target below a directory that only the process user can write:
+   * a directory above it that someone else can write lets that user replace
+   * the target, which is reported with a warning.</p>
    *
    * @param targetDirectory directory the backup is exported into
    * @throws IllegalStateException when the storage is already closed, or
-   *     {@code persistence/backup-permissions} when the target cannot be
-   *     restricted to its owner
+   *     {@code persistence/backup-permissions} when the target is a symbolic
+   *     link, not a directory, belongs to another user, cannot be restricted
+   *     to its owner, or is no longer owner-only after the export - the
+   *     backup must not be trusted then
+   * @throws StorageExceptionBackupFullBackupTargetNotEmpty when the target
+   *     is the process user's own directory and already holds an entry
    * @since 00.82.00
    */
   public void issueFullBackup(Path targetDirectory) {
+    issueFullBackup(targetDirectory, StorageTreeHardening::processUser, () -> { });
+  }
+
+  /**
+   * Test seam of {@link #issueFullBackup(Path)}: {@code whoAmI} names the principal the target
+   * has to belong to, and {@code afterCheck} runs between the check of the target and the
+   * export.
+   */
+  void issueFullBackup(Path targetDirectory, Function<Path, Optional<UserPrincipal>> whoAmI,
+                       Runnable afterCheck) {
     requireNonNull(targetDirectory, "targetDirectory must not be null");
     lock.readLock().lock();
     try {
       if (closed) {
         throw new IllegalStateException("storage is closed — no backup possible");
       }
-      // A target that already holds something is refused by the export itself; its
-      // permissions are none of our business and stay untouched.
-      if (!holdsEntries(targetDirectory)) {
-        StorageTreeHardening.requireOwnerOnly(targetDirectory, BACKUP_PERMISSIONS_CODE,
-            "the backup holds the session handles, roles and token hashes of the live store");
+      // SB57 (CWE-367): judge link, type and owner first, whatever the target holds, and work on
+      // the real directory the check resolved from here on. Nothing is changed yet.
+      Path checked = StorageTreeHardening.requireOwnedDirectory(targetDirectory,
+          BACKUP_PERMISSIONS_CODE, BACKUP_DESCRIPTION, whoAmI);
+      ADirectory target = NioFileSystem.New().ensureDirectory(checked);
+      if (holdsEntries(checked)) {
+        // our own directory that already holds something: refused as the export would refuse
+        // it, without asking the export - and left exactly as it is
+        throw new StorageExceptionBackupFullBackupTargetNotEmpty(target);
       }
-      manager.issueFullBackup(
-          NioFileSystem.New().ensureDirectory(targetDirectory));
-      StorageTreeHardening.restrictStorageFiles(targetDirectory, BACKUP_PERMISSIONS_CODE);
+      // empty: restrict it before anything is written, so that nobody else can add or remove
+      // entries any more between this look and the look the export takes
+      StorageTreeHardening.restrictOwnedDirectory(checked, BACKUP_PERMISSIONS_CODE,
+          BACKUP_DESCRIPTION, whoAmI);
+      afterCheck.run();
+      manager.issueFullBackup(target);
+      StorageTreeHardening.restrictStorageFiles(checked, BACKUP_PERMISSIONS_CODE);
+      StorageTreeHardening.requireStillOwnerOnly(checked, BACKUP_PERMISSIONS_CODE,
+          "the backup that was just written into it must not be trusted",
+          whoAmI);
     } finally {
       lock.readLock().unlock();
     }
@@ -510,7 +557,7 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     try (Stream<Path> entries = Files.list(directory)) {
       return entries.findAny().isPresent();
     } catch (IOException unreadable) {
-      return false; // requireOwnerOnly judges it next
+      return false; // the restriction and the export judge it next
     }
   }
 

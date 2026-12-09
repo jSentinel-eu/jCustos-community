@@ -72,6 +72,16 @@ import java.util.function.Function;
  * their own at any time - such an ancestor is reported with a warning, as only the deployment
  * can fix it.</p>
  *
+ * <h2>Backup targets (SB57, CWE-367)</h2>
+ * <p>A backup target that already holds something must be refused without being changed, yet
+ * be checked all the same: up to 00.84.20 such a target skipped every check, and an entry that
+ * vanished before the export let it write into a directory of another user. The package-private
+ * steps {@code requireOwnedDirectory} (link, type and owner, no change, real path),
+ * {@code restrictOwnedDirectory} ({@code 0700} on the checked real path) and
+ * {@code requireStillOwnerOnly} (the check after the export) let
+ * {@link EclipseStoreJCustosStorage#issueFullBackup} check first and decide on the content
+ * afterwards.</p>
+ *
  * <p>On a filesystem without POSIX attributes all of this is a no-op: owner-only permissions
  * cannot be enforced there and the directory relies on its ACLs (JS-SEC-016).</p>
  *
@@ -172,9 +182,7 @@ public final class StorageTreeHardening {
                                Function<Path, Optional<UserPrincipal>> whoAmI) {
     Optional<String> problem = restrict(dir, logPrefix, whoAmI);
     if (problem.isPresent()) {
-      throw new IllegalStateException(logPrefix + ": " + problem.get() + "; " + storeDescription
-          + ". Hand the directory to the user the process runs as and restrict it to 0700,"
-          + " or choose another directory.");
+      throw refusal(logPrefix, problem.get(), storeDescription);
     }
     Path real = realPath(dir, logPrefix, storeDescription);
     restrictStorageFiles(real, logPrefix);
@@ -294,22 +302,11 @@ public final class StorageTreeHardening {
       if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
         Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY));
       }
-      // JS-SEC-136 (CWE-59, CWE-367): judge the entry at the configured path itself. A
-      // symbolic link there would be resolved again by the storage, after this check.
       PosixFileAttributes attributes =
           Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-      if (attributes.isSymbolicLink()) {
-        return Optional.of(dir + " is a symbolic link; the storage would open whatever it points"
-            + " to when it starts, not what was checked - configure the directory it points to");
-      }
-      if (!attributes.isDirectory()) {
-        return Optional.of(dir + " is not a directory");
-      }
-      Optional<UserPrincipal> self = whoAmI.apply(dir);
-      if (self.isEmpty() || !self.get().equals(attributes.owner())) {
-        return Optional.of(dir + " belongs to '" + attributes.owner().getName()
-            + "', not to the user this process runs as, and has the permissions "
-            + PosixFilePermissions.toString(attributes.permissions()));
+      Optional<String> notOwned = ownershipProblem(dir, attributes, whoAmI);
+      if (notOwned.isPresent()) {
+        return notOwned;
       }
       EnumSet<PosixFilePermission> ownerBits = EnumSet.noneOf(PosixFilePermission.class);
       ownerBits.addAll(attributes.permissions());
@@ -331,6 +328,121 @@ public final class StorageTreeHardening {
     } catch (IOException | RuntimeException hardenFailure) {
       return Optional.of("could not restrict " + dir + " to its owner: " + hardenFailure);
     }
+  }
+
+  /**
+   * JS-SEC-136 (CWE-59, CWE-367): judges the entry at the configured path itself, read without
+   * following a link. A symbolic link there would be resolved again by the storage, after the
+   * check.
+   *
+   * @return empty when {@code dir} is a directory that belongs to the principal {@code whoAmI}
+   *     names; otherwise what is wrong with it, as a phrase for a message
+   */
+  private static Optional<String> ownershipProblem(Path dir, PosixFileAttributes attributes,
+                                                   Function<Path, Optional<UserPrincipal>> whoAmI) {
+    if (attributes.isSymbolicLink()) {
+      return Optional.of(dir + " is a symbolic link; the storage would open whatever it points"
+          + " to when it starts, not what was checked - configure the directory it points to");
+    }
+    if (!attributes.isDirectory()) {
+      return Optional.of(dir + " is not a directory");
+    }
+    Optional<UserPrincipal> self = whoAmI.apply(dir);
+    if (self.isEmpty() || !self.get().equals(attributes.owner())) {
+      return Optional.of(dir + " belongs to '" + attributes.owner().getName()
+          + "', not to the user this process runs as, and has the permissions "
+          + PosixFilePermissions.toString(attributes.permissions()));
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * SB57 (CWE-367, CWE-276, CWE-530): the checks of {@link #requireOwnerOnlyDirectory} without
+   * changing anything that exists - {@code dir} must be a directory, not a symbolic link, and
+   * belong to the principal {@code whoAmI} names; a missing one is created owner-only. Its
+   * permissions and its entries are left as they are, so that a backup target that already
+   * holds something can be refused untouched. The result is the real path, resolved once after
+   * the checks; everything that follows works on it, never on the configured path again. On a
+   * non-POSIX filesystem the path is returned as it is.
+   *
+   * @param dir              directory to check; created owner-only if missing
+   * @param logPrefix        stable code that starts the exception message and the log lines
+   * @param storeDescription short human phrase naming what the directory is to hold
+   * @param whoAmI           names the principal the directory has to belong to
+   * @return the real path of the checked directory
+   * @throws IllegalStateException when the directory is a symbolic link, not a directory,
+   *                               belongs to another user or cannot be inspected
+   */
+  static Path requireOwnedDirectory(Path dir, String logPrefix, String storeDescription,
+                                    Function<Path, Optional<UserPrincipal>> whoAmI) {
+    if (!isPosix(dir)) {
+      return dir;
+    }
+    Optional<String> problem;
+    try {
+      if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+        Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY));
+      }
+      problem = ownershipProblem(dir,
+          Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS), whoAmI);
+    } catch (IOException | RuntimeException inspectFailure) {
+      problem = Optional.of("could not inspect " + dir + ": " + inspectFailure);
+    }
+    if (problem.isPresent()) {
+      throw refusal(logPrefix, problem.get(), storeDescription);
+    }
+    return realPath(dir, logPrefix, storeDescription);
+  }
+
+  /**
+   * SB57: restricts an already checked real directory ({@link #requireOwnedDirectory}) to its
+   * owner ({@code 0700}), with the checks of {@link #requireOwnerOnly} repeated on it.
+   *
+   * @throws IllegalStateException when the directory cannot be made owner-only
+   */
+  static void restrictOwnedDirectory(Path real, String logPrefix, String storeDescription,
+                                     Function<Path, Optional<UserPrincipal>> whoAmI) {
+    Optional<String> problem = restrict(real, logPrefix, whoAmI);
+    if (problem.isPresent()) {
+      throw refusal(logPrefix, problem.get(), storeDescription);
+    }
+  }
+
+  /**
+   * SB57 (CWE-367): verifies, without changing anything, that {@code real} is still a directory
+   * of the principal {@code whoAmI} names, not a symbolic link, and without rights for group or
+   * others - the check after something was written into it. A no-op on non-POSIX filesystems.
+   *
+   * @throws IllegalStateException when the directory is no longer owner-only
+   */
+  static void requireStillOwnerOnly(Path real, String logPrefix, String storeDescription,
+                                    Function<Path, Optional<UserPrincipal>> whoAmI) {
+    if (!isPosix(real)) {
+      return;
+    }
+    Optional<String> problem;
+    try {
+      PosixFileAttributes attributes =
+          Files.readAttributes(real, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      problem = ownershipProblem(real, attributes, whoAmI);
+      if (problem.isEmpty()
+          && attributes.permissions().stream().anyMatch(GROUP_OR_OTHERS::contains)) {
+        problem = Optional.of(real + " is accessible beyond its owner ("
+            + PosixFilePermissions.toString(attributes.permissions()) + ")");
+      }
+    } catch (IOException | RuntimeException inspectFailure) {
+      problem = Optional.of("could not inspect " + real + ": " + inspectFailure);
+    }
+    if (problem.isPresent()) {
+      throw refusal(logPrefix, problem.get(), storeDescription);
+    }
+  }
+
+  private static IllegalStateException refusal(String logPrefix, String problem,
+                                               String storeDescription) {
+    return new IllegalStateException(logPrefix + ": " + problem + "; " + storeDescription
+        + ". Hand the directory to the user the process runs as and restrict it to 0700,"
+        + " or choose another directory.");
   }
 
   private static boolean isPosix(Path path) {
@@ -359,7 +471,7 @@ public final class StorageTreeHardening {
    *
    * @return the principal, or empty when it cannot be determined
    */
-  private static Optional<UserPrincipal> processUser(Path dir) {
+  static Optional<UserPrincipal> processUser(Path dir) {
     try {
       return Optional.of(dir.getFileSystem().getUserPrincipalLookupService()
           .lookupPrincipalByName(System.getProperty("user.name")));

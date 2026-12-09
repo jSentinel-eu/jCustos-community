@@ -18,11 +18,13 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
+import org.eclipse.store.storage.exceptions.StorageExceptionBackupFullBackupTargetNotEmpty;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
@@ -31,6 +33,8 @@ import java.nio.file.attribute.UserPrincipal;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -43,7 +47,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 /**
  * JS-SEC-136 (CWE-276, CWE-530, CWE-732, CWE-665, CWE-754): the security store is not left
  * readable for other local users - not in a directory that existed before, not in a backup -
- * and a storage that belongs to something else is refused instead of replaced.
+ * and a storage that belongs to something else is refused instead of replaced. SB57 (CWE-367): a
+ * backup target is checked whatever it holds, and the backup is written into the real directory
+ * that was checked.
  */
 @DisplayName("Eclipse-Store storage - JS-SEC-136: existing directories, backups, foreign roots")
 class EclipseStoreStorageExposureTest {
@@ -228,10 +234,182 @@ class EclipseStoreStorageExposureTest {
     Path resident = Files.writeString(target.resolve("resident.txt"), "x");
     Files.setPosixFilePermissions(resident, PosixFilePermissions.fromString("rw-r--r--"));
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(base.resolve("live"))) {
-      assertThrows(RuntimeException.class, () -> storage.issueFullBackup(target));
+      assertThrows(StorageExceptionBackupFullBackupTargetNotEmpty.class,
+          () -> storage.issueFullBackup(target),
+          "an own target that holds something keeps failing with the exception of the export");
     }
     assertEquals(OPEN_DIRECTORY, Files.getPosixFilePermissions(target));
     assertEquals(PosixFilePermissions.fromString("rw-r--r--"), Files.getPosixFilePermissions(resident));
+  }
+
+  // ── backup target checks (SB57, CWE-367, CWE-276, CWE-530) ──────────
+
+  private static final Set<PosixFilePermission> OPEN_FOR_EVERYONE =
+      PosixFilePermissions.fromString("rwxrwxrwx");
+  private static final String BACKUP_REFUSAL = "persistence/backup-permissions: ";
+
+  private Optional<UserPrincipal> someoneElse(Path directory) throws IOException {
+    UserPrincipal owner = Files.getOwner(directory);
+    try {
+      UserPrincipal root =
+          directory.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName("root");
+      return root.equals(owner) ? Optional.empty() : Optional.of(root);
+    } catch (IOException noSuchUser) {
+      return Optional.empty();
+    }
+  }
+
+  @Test
+  @DisplayName("SB57: a symbolic link as backup target is refused even when the directory behind it holds something")
+  void linkedNonEmptyBackupTargetIsRefused() throws IOException {
+    assumePosix();
+    Path elsewhere = Files.createDirectory(base.resolve("elsewhere"));
+    Files.setPosixFilePermissions(elsewhere, OPEN_FOR_EVERYONE);
+    Files.writeString(elsewhere.resolve("resident"), "x");
+    Path target = Files.createSymbolicLink(base.resolve("linked-target"), elsewhere);
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(base.resolve("live"))) {
+      IllegalStateException refused =
+          assertThrows(IllegalStateException.class, () -> storage.issueFullBackup(target));
+      assertTrue(refused.getMessage().startsWith(BACKUP_REFUSAL), refused.getMessage());
+      assertTrue(refused.getMessage().contains("is a symbolic link"), refused.getMessage());
+    }
+    assertEquals(OPEN_FOR_EVERYONE, Files.getPosixFilePermissions(elsewhere),
+        "the directory behind a refused link is not changed");
+    try (Stream<Path> entries = Files.list(elsewhere)) {
+      assertEquals(1, entries.count(), "nothing was written behind the link");
+    }
+  }
+
+  @Test
+  @DisplayName("SB57: a backup target of another user is refused even when it holds something, and is left as it is")
+  void foreignNonEmptyBackupTargetIsRefused() throws IOException {
+    assumePosix();
+    Path target = Files.createDirectory(base.resolve("their-backups"));
+    Files.setPosixFilePermissions(target, OPEN_FOR_EVERYONE);
+    Files.writeString(target.resolve("resident"), "x");
+    Optional<UserPrincipal> other = someoneElse(target);
+    assumeTrue(other.isPresent(), "no second principal to compare with, or the test runs as root");
+    String owner = Files.getOwner(target).getName();
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(base.resolve("live"))) {
+      // the process "is" the other principal - a real, fixed principal, not a mock
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> storage.issueFullBackup(target, directory -> other, () -> { }));
+      assertTrue(refused.getMessage().startsWith(BACKUP_REFUSAL), refused.getMessage());
+      assertTrue(refused.getMessage().contains("belongs to '" + owner + "'"), refused.getMessage());
+    }
+    assertEquals(OPEN_FOR_EVERYONE, Files.getPosixFilePermissions(target),
+        "a refused target is not changed");
+    try (Stream<Path> entries = Files.list(target)) {
+      assertEquals(1, entries.count(), "nothing was written into a refused target");
+    }
+  }
+
+  @Test
+  @DisplayName("SB57: an entry that comes and goes in the target cannot make a backup skip the check")
+  void vanishingEntryCannotSkipTheCheck() throws Exception {
+    assumePosix();
+    AtomicReference<Path> current = new AtomicReference<>();
+    AtomicReference<Path> flipping = new AtomicReference<>();
+    AtomicBoolean running = new AtomicBoolean(true);
+    // a real thread plays the other account: it keeps creating and deleting an entry
+    Thread flipper = Thread.ofPlatform().daemon().start(() -> {
+      while (running.get()) {
+        Path target = current.get();
+        flipping.set(target);
+        if (target == null || current.get() != target) {
+          flipping.set(null);
+          Thread.onSpinWait();
+          continue;
+        }
+        Path resident = target.resolve("resident");
+        try {
+          Files.createFile(resident);
+          Files.deleteIfExists(resident);
+        } catch (IOException | RuntimeException ignored) {
+          // the entry is there already: try again
+        }
+      }
+      flipping.set(null);
+    });
+    int written = 0;
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(base.resolve("live"))) {
+      storage.auditEventStore();
+      for (int attempt = 0; attempt < 200; attempt++) {
+        Path target = Files.createDirectory(base.resolve("race-" + attempt));
+        Files.setPosixFilePermissions(target, OPEN_FOR_EVERYONE);
+        current.set(target);
+        try {
+          storage.issueFullBackup(target);
+        } catch (RuntimeException refused) {
+          continue; // refused as not empty, or as not owner-only: no backup, nothing to judge
+        } finally {
+          current.set(null);
+          while (flipping.get() == target) {
+            Thread.onSpinWait(); // the flipper leaves the target alone before it is judged
+          }
+        }
+        written++;
+        assertFalse(openBeyondOwner(target), "backup " + attempt + " was written into "
+            + PosixFilePermissions.toString(Files.getPosixFilePermissions(target)));
+        for (Path entry : everythingBelow(target)) {
+          if (!entry.getFileName().toString().equals("resident")) {
+            assertFalse(openBeyondOwner(entry), entry + " is accessible beyond its owner");
+          }
+        }
+      }
+    } finally {
+      running.set(false);
+      flipper.join();
+    }
+    assertTrue(written > 0, "sanity: some of the backups went through");
+  }
+
+  @Test
+  @DisplayName("SB57: the backup is written into the real directory that was checked, not into what a link above points to later")
+  void backupGoesToTheCheckedRealDirectory() throws IOException {
+    assumePosix();
+    Path realParent = Files.createDirectory(base.resolve("real-parent"));
+    Path otherParent = Files.createDirectory(base.resolve("other-parent"));
+    Path linkParent = Files.createSymbolicLink(base.resolve("link-parent"), realParent);
+    Path target = linkParent.resolve("backup");
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(base.resolve("live"))) {
+      storage.auditEventStore();
+      storage.issueFullBackup(target, StorageTreeHardening::processUser, () -> {
+        try {
+          // the link above the target is re-pointed between the check and the export
+          Files.delete(linkParent);
+          Files.createSymbolicLink(linkParent, otherParent);
+        } catch (IOException swapFailed) {
+          throw new UncheckedIOException(swapFailed);
+        }
+      });
+    }
+    Path checked = realParent.resolve("backup");
+    assertOwnerOnlyTree(checked);
+    assertFalse(Files.exists(otherParent.resolve("backup")),
+        "nothing was written where the link points after the check");
+    try (EclipseStoreJCustosStorage restored = EclipseStoreJCustosStorage.openAt(checked)) {
+      restored.auditEventStore();
+    }
+  }
+
+  @Test
+  @DisplayName("SB57: a target that is opened up while the backup is written fails the check after the export")
+  void targetOpenedDuringTheExportFails() throws IOException {
+    assumePosix();
+    Path target = base.resolve("opened-during-export");
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(base.resolve("live"))) {
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> storage.issueFullBackup(target, StorageTreeHardening::processUser, () -> {
+            try {
+              Files.setPosixFilePermissions(target, OPEN_FOR_EVERYONE);
+            } catch (IOException chmodFailed) {
+              throw new UncheckedIOException(chmodFailed);
+            }
+          }));
+      assertTrue(refused.getMessage().startsWith(BACKUP_REFUSAL), refused.getMessage());
+      assertTrue(refused.getMessage().contains("must not be trusted"), refused.getMessage());
+    }
   }
 
   // ── foreign root ───────────────────────────────────────────────────
