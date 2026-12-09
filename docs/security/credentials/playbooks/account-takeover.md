@@ -10,7 +10,11 @@ One or more of:
 
 - An account was taken over: a leaked password was used, the owner
   reports activity they did not start, audit shows sign-ins from an
-  unexpected client.
+  unexpected client. Since V00.84.30 (SB23) also: a `PasswordChanged`
+  the owner did not make, or a series of
+  `PasswordChangeRejected` with reason `CURRENT_PASSWORD_REJECTED` for
+  one account - someone holding the session is guessing the current
+  password.
 - A member of staff leaves, possibly under irregular circumstances,
   and still holds a session, a remember-me cookie or a refresh token.
 - A set of accounts is affected by the same incident (credential

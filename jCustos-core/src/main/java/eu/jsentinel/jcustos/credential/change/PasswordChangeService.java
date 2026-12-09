@@ -23,8 +23,13 @@
 package eu.jsentinel.jcustos.credential.change;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.PasswordChangeRejected;
+import eu.jsentinel.jcustos.audit.PasswordChanged;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordPolicy;
@@ -125,10 +130,28 @@ import java.util.Optional;
  * with the spelling of the command: a change requested as {@code ALICE}
  * retires the links and revokes the tokens of the account {@code alice}.</p>
  *
+ * <h2>Audit</h2>
+ * <p>Since 00.84.30 (SB23, CWE-778, CWE-223) every call publishes exactly one
+ * audit event: {@link PasswordChanged} for a change that replaced the stored
+ * password, {@link PasswordChangeRejected} with the structural reason for every
+ * refusal - the reason the adapter must not tell the caller (CWE-203, CWE-209).
+ * Up to 00.84.20 nothing was published, so a password changed through a stolen
+ * session and a series of guesses of the current password left no trace. The
+ * events name the account with {@link CredentialRecord#username()}; for an
+ * unknown user name, the name of the command scrubbed and bounded
+ * ({@link LogFieldScrubber#scrubAndBound(String)}). No password is carried. The
+ * events go to the audit service set with
+ * {@link #withAuditService(JCustosAuditService)}, otherwise to
+ * {@link JCustosServiceResolver#securityAuditService()}, resolved per event. An
+ * audit service that throws is logged at WARN and never changes the result.
+ * Refusals are not throttled: a change needs an authenticated session, and
+ * every guess of the current password costs a KDF run.</p>
+ *
  * <h2>Optional collaborators</h2>
  * <p>{@link #withResetTokenStore(ResetTokenStore)},
- * {@link #withCredentialChangeListener(CredentialChangeListener)} and
+ * {@link #withCredentialChangeListener(CredentialChangeListener)},
  * {@link #withCompromisedPasswordCheck(CompromisedPasswordChecker, CompromisedPasswordPolicy)}
+ * and {@link #withAuditService(JCustosAuditService)}
  * return a copy of the service with the collaborator set. Without them the
  * service behaves as before 00.84.00: a reset link issued earlier stays valid
  * after the change, no session or token is revoked — the returned
@@ -149,6 +172,11 @@ public final class PasswordChangeService implements HasLogger {
   private final CredentialChangeListener changeListener;
   /** Optional: the compromised-password step for the new password; never {@code null}. */
   private final CompromisedPasswordScreen compromisedScreen;
+  /**
+   * Optional (SB23): the audit service; {@code null} resolves
+   * {@link JCustosServiceResolver#securityAuditService()} per event.
+   */
+  private final JCustosAuditService auditService;
 
   public PasswordChangeService(
       CredentialStore store,
@@ -158,7 +186,7 @@ public final class PasswordChangeService implements HasLogger {
       CredentialLifecycleService lifecycleService,
       Clock clock) {
     this(store, hashingService, inputValidator, inputPolicy, lifecycleService, clock,
-        null, CredentialChangeListener.noop(), CompromisedPasswordScreen.none());
+        null, CredentialChangeListener.noop(), CompromisedPasswordScreen.none(), null);
   }
 
   private PasswordChangeService(
@@ -170,7 +198,8 @@ public final class PasswordChangeService implements HasLogger {
       Clock clock,
       ResetTokenStore resetTokenStore,
       CredentialChangeListener changeListener,
-      CompromisedPasswordScreen compromisedScreen) {
+      CompromisedPasswordScreen compromisedScreen,
+      JCustosAuditService auditService) {
     this.store = Objects.requireNonNull(store, "store");
     this.hashingService = Objects.requireNonNull(hashingService, "hashingService");
     this.inputValidator = Objects.requireNonNull(inputValidator, "inputValidator");
@@ -180,6 +209,7 @@ public final class PasswordChangeService implements HasLogger {
     this.resetTokenStore = resetTokenStore;
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
     this.compromisedScreen = Objects.requireNonNull(compromisedScreen, "compromisedScreen");
+    this.auditService = auditService;
   }
 
   /**
@@ -197,7 +227,7 @@ public final class PasswordChangeService implements HasLogger {
     return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
         lifecycleService, clock,
         Objects.requireNonNull(resetTokenStore, "resetTokenStore"), changeListener,
-        compromisedScreen);
+        compromisedScreen, auditService);
   }
 
   /**
@@ -214,7 +244,7 @@ public final class PasswordChangeService implements HasLogger {
   public PasswordChangeService withCredentialChangeListener(CredentialChangeListener listener) {
     return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
         lifecycleService, clock, resetTokenStore,
-        Objects.requireNonNull(listener, "listener"), compromisedScreen);
+        Objects.requireNonNull(listener, "listener"), compromisedScreen, auditService);
   }
 
   /**
@@ -246,22 +276,53 @@ public final class PasswordChangeService implements HasLogger {
       CompromisedPasswordChecker checker, CompromisedPasswordPolicy policy) {
     return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
         lifecycleService, clock, resetTokenStore, changeListener,
-        new CompromisedPasswordScreen(checker, policy));
+        new CompromisedPasswordScreen(checker, policy), auditService);
   }
 
+  /**
+   * Returns a copy of this service that publishes its audit events -
+   * {@link PasswordChanged} and {@link PasswordChangeRejected} - to
+   * {@code auditService} (SB23, CWE-778). Without it the events go to
+   * {@link JCustosServiceResolver#securityAuditService()}, resolved per event,
+   * which is the no-op service when none is registered.
+   *
+   * @param auditService the audit service; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public PasswordChangeService withAuditService(JCustosAuditService auditService) {
+    return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
+        lifecycleService, clock, resetTokenStore, changeListener, compromisedScreen,
+        Objects.requireNonNull(auditService, "auditService"));
+  }
+
+  /**
+   * Changes the password of {@code command.username()}; see the class
+   * description for the steps. Every call publishes exactly one audit event,
+   * {@link PasswordChanged} or {@link PasswordChangeRejected} (SB23).
+   *
+   * @param command the change; non-null
+   * @return the outcome; adapters surface one generic response for every failure
+   */
   public PasswordChangeResult change(PasswordChangeCommand command) {
     Objects.requireNonNull(command, "command");
 
     Optional<CredentialRecord> existing = store.findByUsername(command.username());
     if (existing.isEmpty()) {
-      return PasswordChangeResult.NotFound.INSTANCE;
+      // SB23 (CWE-117): the name of the command names no account - scrubbed and bounded.
+      return rejected(LogFieldScrubber.scrubAndBound(command.username()),
+          PasswordChangeRejected.Reason.NOT_FOUND, PasswordChangeResult.NotFound.INSTANCE);
     }
     CredentialRecord record = existing.get();
+    // JS-SEC-123 (CWE-178): every event names the account as its record does.
+    final String account = record.username();
 
     CredentialLifecycleDecision lifecycle = lifecycleService.decide(record.status());
     if (lifecycle instanceof CredentialLifecycleDecision.BlockedTemporary
         || lifecycle instanceof CredentialLifecycleDecision.BlockedPermanent) {
-      return new PasswordChangeResult.Blocked(lifecycle);
+      return rejected(account, PasswordChangeRejected.Reason.BLOCKED,
+          new PasswordChangeResult.Blocked(lifecycle));
     }
     // JS-SEC-161 (CWE-620, CWE-640): COMPROMISED -> MUST_CHANGE keeps the
     // compromised secret. Verified here, it would let whoever holds the leak set
@@ -269,7 +330,8 @@ public final class PasswordChangeService implements HasLogger {
     // counted as the rotation. Checked before the verification, so the answer
     // says nothing about the password.
     if (record.secretRotationRequired()) {
-      return PasswordChangeResult.ResetRequired.INSTANCE;
+      return rejected(account, PasswordChangeRejected.Reason.RESET_REQUIRED,
+          PasswordChangeResult.ResetRequired.INSTANCE);
     }
 
     // The free checks of the new password run before the KDF (CWE-203, CWE-400):
@@ -281,16 +343,16 @@ public final class PasswordChangeService implements HasLogger {
     PasswordInputValidationResult inputCheck =
         inputValidator.validate(command.newPassword(), inputPolicy);
     if (inputCheck instanceof PasswordInputValidationResult.Rejected rejected) {
-      return new PasswordChangeResult.NewPasswordRejected(rejected.violation());
+      return newPasswordRejected(account, rejected.violation());
     }
     // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed password is refused before it
     // is hashed. "Could not check" under BLOCK is "try again later", not "listed".
     CompromisedPasswordScreen.Outcome screened = compromisedScreen.screen(command.newPassword());
     if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
-      return new PasswordChangeResult.NewPasswordRejected(PasswordInputViolation.COMPROMISED);
+      return newPasswordRejected(account, PasswordInputViolation.COMPROMISED);
     }
     if (screened == CompromisedPasswordScreen.Outcome.UNAVAILABLE) {
-      return PasswordChangeResult.VerificationUnavailable.INSTANCE;
+      return unavailable(account);
     }
 
     CredentialVerificationResult verifyResult = hashingService.verify(
@@ -300,10 +362,11 @@ public final class PasswordChangeService implements HasLogger {
     // a failed attempt and audit a rejected password for a user who typed the
     // right one - under load, that locks correct users out of the change.
     if (verifyResult.temporarilyUnavailable()) {
-      return PasswordChangeResult.VerificationUnavailable.INSTANCE;
+      return unavailable(account);
     }
     if (!(verifyResult instanceof CredentialVerificationResult.Verified)) {
-      return PasswordChangeResult.CurrentPasswordRejected.INSTANCE;
+      return rejected(account, PasswordChangeRejected.Reason.CURRENT_PASSWORD_REJECTED,
+          PasswordChangeResult.CurrentPasswordRejected.INSTANCE);
     }
     // SB22 (CWE-620): the store records every write through replaceSecretIfCurrent
     // as a new secret - it cannot tell, since a fresh salt changes every hash.
@@ -313,8 +376,7 @@ public final class PasswordChangeService implements HasLogger {
     // current password (CWE-203). The hashing service does not normalise its
     // input, so the plain UTF-8 bytes are the comparison form.
     if (sameSecret(command.currentPassword(), command.newPassword())) {
-      return new PasswordChangeResult.NewPasswordRejected(
-          PasswordInputViolation.SAME_AS_CURRENT);
+      return newPasswordRejected(account, PasswordInputViolation.SAME_AS_CURRENT);
     }
 
     PasswordHashResult newHash;
@@ -326,7 +388,7 @@ public final class PasswordChangeService implements HasLogger {
       // current password that the guess was right - a wrong guess ends above as
       // CurrentPasswordRejected - while nothing changed. "Try again later" is the answer a
       // shed verification of any password gets; nothing is written, nobody is notified.
-      return PasswordChangeResult.VerificationUnavailable.INSTANCE;
+      return unavailable(account);
     }
 
     Instant now = Instant.now(clock);
@@ -335,8 +397,12 @@ public final class PasswordChangeService implements HasLogger {
     CredentialUpdateResult update = store.replaceSecretIfCurrent(
         command.username(), record.encodedHash(), newHash.encodedHash(), now);
     if (!(update instanceof CredentialUpdateResult.Updated)) {
-      return PasswordChangeResult.Conflict.INSTANCE;
+      return rejected(account, PasswordChangeRejected.Reason.CONFLICT,
+          PasswordChangeResult.Conflict.INSTANCE);
     }
+    // SB23 (CWE-778): the password is replaced - recorded before the follow-up steps,
+    // whose failures are logged but do not undo the change.
+    publish(new PasswordChanged(now, account));
 
     // Clear MUST_CHANGE if applicable. Failure here is non-fatal:
     // the password update has already succeeded, and the next
@@ -365,7 +431,6 @@ public final class PasswordChangeService implements HasLogger {
     // JS-SEC-123 (CWE-178): both are addressed with the record's own name. The
     // reset service keys its links on it, and with the spelling of the command
     // a change requested as "ALICE" would leave the links of "alice" open.
-    final String account = record.username();
     if (resetTokenStore != null) {
       try {
         resetTokenStore.retireOpenTokens(account);
@@ -385,6 +450,46 @@ public final class PasswordChangeService implements HasLogger {
 
     return new PasswordChangeResult.Succeeded(
         SessionHandlingDecision.INVALIDATE_OTHER_SESSIONS);
+  }
+
+  /** Publishes the refusal of a new password and returns its result (SB23). */
+  private PasswordChangeResult newPasswordRejected(
+      String account, PasswordInputViolation violation) {
+    publish(new PasswordChangeRejected(Instant.now(clock), account,
+        PasswordChangeRejected.Reason.NEW_PASSWORD_REJECTED, violation));
+    return new PasswordChangeResult.NewPasswordRejected(violation);
+  }
+
+  /** Publishes a check that could not be carried out and returns its result (SB23). */
+  private PasswordChangeResult unavailable(String account) {
+    return rejected(account, PasswordChangeRejected.Reason.UNAVAILABLE,
+        PasswordChangeResult.VerificationUnavailable.INSTANCE);
+  }
+
+  /** Publishes a refusal and returns {@code result} (SB23). */
+  private PasswordChangeResult rejected(
+      String subjectId, PasswordChangeRejected.Reason reason, PasswordChangeResult result) {
+    publish(new PasswordChangeRejected(Instant.now(clock), subjectId, reason));
+    return result;
+  }
+
+  /**
+   * Publishes {@code event} to the configured audit service, or to the one
+   * {@link JCustosServiceResolver} resolves. An audit failure never changes the
+   * outcome of a change; it is logged at WARN with the event type only (SB23,
+   * CWE-778, CWE-390).
+   */
+  private void publish(AuditEvent event) {
+    try {
+      JCustosAuditService sink = auditService != null
+          ? auditService
+          : JCustosServiceResolver.securityAuditService();
+      sink.publish(event);
+    } catch (RuntimeException auditFailure) {
+      logger().warn("credential/change-audit-failed: the audit event {} of a password change"
+              + " could not be published: {}", event.getClass().getSimpleName(),
+          auditFailure.getClass().getName());
+    }
   }
 
   /**

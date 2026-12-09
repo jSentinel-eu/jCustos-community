@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.audit;
 
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
+import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.password.RehashReason;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.logout.LogoutScope;
@@ -348,6 +349,39 @@ class LoggingAuditSinkAllVariantsTest {
     assertTrue(line.contains("from=ACTIVE"));
     assertTrue(line.contains("to=MUST_CHANGE"));
     assertTrue(line.contains("reason=INC-2026-06-pepper/PEPPER_COMPROMISE"));
+  }
+
+  @Test
+  @DisplayName("SB23: PasswordChanged line carries the subject")
+  void passwordChanged() {
+    String line = log(new PasswordChanged(T0, "alice"));
+    assertTrue(line.contains("type=PasswordChanged"));
+    assertTrue(line.contains("subject=alice"));
+  }
+
+  @Test
+  @DisplayName("SB23: PasswordChangeRejected line carries subject, reason and violation")
+  void passwordChangeRejected() {
+    String line = log(new PasswordChangeRejected(T0, "alice",
+        PasswordChangeRejected.Reason.NEW_PASSWORD_REJECTED, PasswordInputViolation.TOO_SHORT));
+    assertTrue(line.contains("type=PasswordChangeRejected"));
+    assertTrue(line.contains("subject=alice"));
+    assertTrue(line.contains("reason=NEW_PASSWORD_REJECTED"));
+    assertTrue(line.contains("violation=TOO_SHORT"));
+    assertFalse(log(new PasswordChangeRejected(T0, "alice",
+        PasswordChangeRejected.Reason.CURRENT_PASSWORD_REJECTED)).contains("violation="));
+  }
+
+  @Test
+  @DisplayName("SB23: PasswordResetRejected line carries subject, selector, reason and refusals")
+  void passwordResetRejected() {
+    String line = log(new PasswordResetRejected(T0, "alice", "sel-1",
+        PasswordResetRejected.Reason.VERIFIER_MISMATCH, 3));
+    assertTrue(line.contains("type=PasswordResetRejected"));
+    assertTrue(line.contains("subject=alice"));
+    assertTrue(line.contains("selector=sel-1"));
+    assertTrue(line.contains("reason=VERIFIER_MISMATCH"));
+    assertTrue(line.contains("refusals=3"));
   }
 
   /** Drive one event through a recording SLF4J logger and return its single line. */

@@ -23,11 +23,14 @@
 package eu.jsentinel.jcustos.credential.reset;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.PasswordResetCompleted;
+import eu.jsentinel.jcustos.audit.PasswordResetRejected;
 import eu.jsentinel.jcustos.audit.PasswordResetRequested;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -61,10 +64,15 @@ import eu.jsentinel.jcustos.credential.token.TokenVerificationResult;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Password reset core service.
@@ -142,7 +150,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>Every failure variant collapses to the same generic public
  * response at the adapter boundary; the differentiated reason stays
- * inside the audit trail (CWE-209).</p>
+ * inside the audit trail (CWE-209): since 00.84.30 (SB23) every refused
+ * request and every failed consume publishes {@link PasswordResetRejected}
+ * with its reason - see "Audit" below.</p>
  *
  * <p>A new password that the input policy or the compromised-password check
  * refuses fails the consume <em>before</em> the token is claimed and before
@@ -171,6 +181,41 @@ import java.util.concurrent.ConcurrentHashMap;
  * the consume answers only {@link PasswordResetConsumeResult.Failed}. The
  * comparison with the stored password has no such counterpart; it runs only
  * inside the consume, for a verified link.</p>
+ *
+ * <h2>Audit</h2>
+ * <p>An issued link publishes {@link PasswordResetRequested}, a consumed one
+ * {@link PasswordResetCompleted}. Since 00.84.30 (SB23, CWE-778, CWE-223) a
+ * refused request - throttled, unknown user name, disabled account - and every
+ * failed consume publish {@link PasswordResetRejected} with the structural
+ * reason. Up to 00.84.20 they published nothing, so probing user names,
+ * flooding the request into the throttle and trying guessed, expired or spent
+ * links left no trace. The event names the account as its record does; a user
+ * name or selector that names nothing known is scrubbed and bounded
+ * ({@link LogFieldScrubber#scrubAndBound(String)}). Neither the verifier, the
+ * wire token nor any password is carried.</p>
+ *
+ * <p>The refusals need no authentication, so they are throttled like
+ * {@code RateLimitExceeded} (CWE-779, the technique of RF11): per reason, at
+ * most one event per account and selector and
+ * {@link RefusalAuditThrottle#INTERVAL}, carrying in
+ * {@link PasswordResetRejected#refusals()} the refusals it stands for; per
+ * reason the counts of at most {@value #MAX_TRACKED_REFUSAL_KEYS} keys are kept,
+ * beyond that they are counted in one event of the reason with empty account
+ * and selector. Counts held back within the second are published by the next
+ * refusal of the same key, by the first call of {@link #issue} or
+ * {@link #consume} a second or more after the previous sweep - at most
+ * {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} events, on the thread of
+ * that call - or by {@link #publishDueRefusalAudit()}, which belongs on a
+ * thread of its own, for instance a schedule once a minute. They live in
+ * memory: call {@link #flushRefusalAudit()} when the product shuts down, or the
+ * last second's counts are lost. Each copy made with a {@code with...} method
+ * starts with counts of its own. Events of the request's own key carry its
+ * correlation id; those of a sweep or of the aggregate carry none
+ * ({@link AuditCorrelation#withoutCorrelation}).</p>
+ *
+ * <p>An audit service that throws never changes the outcome; the failure is
+ * logged at WARN with the event type only (since 00.84.30; until then it was
+ * dropped silently).</p>
  */
 public final class PasswordResetService implements HasLogger {
 
@@ -185,6 +230,23 @@ public final class PasswordResetService implements HasLogger {
 
   /** Size of the refusal counter above which entries of lapsed links are dropped (SB22). */
   static final int SAME_SECRET_PRUNE_THRESHOLD = 1024;
+
+  /**
+   * Keys - account and selector - whose refusal counts are kept individually per
+   * reason (SB23, CWE-779); beyond that they are counted in the aggregate.
+   */
+  static final int MAX_TRACKED_REFUSAL_KEYS = 1024;
+
+  /**
+   * SB23 (CWE-779): per reason, at most one {@link PasswordResetRejected} per
+   * key and {@link RefusalAuditThrottle#INTERVAL}.
+   */
+  private final Map<PasswordResetRejected.Reason, RefusalAuditThrottle<RefusalKey>> refusalAudit =
+      newRefusalAudit();
+  /** Instant of the last sweep of {@link #refusalAudit}; {@code null} before the first. */
+  private final AtomicReference<Instant> lastRefusalSweep = new AtomicReference<>();
+  /** Reason the next sweep starts at, modulo the number of reasons (RF12 technique). */
+  private final AtomicInteger nextRefusalSweepStart = new AtomicInteger();
 
   /**
    * SB22: refusals of the stored password per link selector. An entry exists
@@ -397,6 +459,7 @@ public final class PasswordResetService implements HasLogger {
       throw new IllegalArgumentException("ttl must be positive");
     }
     Instant now = Instant.now(clock);
+    sweepRefusalAuditIfDue(now);
 
     // JS-SEC-121 (CWE-799, CWE-645): ask the throttle before anything is
     // touched. A refused request must neither mint a token nor retire the link
@@ -415,11 +478,15 @@ public final class PasswordResetService implements HasLogger {
     // count. Every admitted request is reported back exactly once below.
     AbuseDecision decision = abuseDetection.admit(attempt);
     if (decision instanceof AbuseDecision.Block) {
+      refused(now, LogFieldScrubber.scrubAndBound(username), null,
+          PasswordResetRejected.Reason.THROTTLED);
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
     if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
       // The service cannot run a step-up: refused, and the admission given back.
       abandonAttempt(attempt);
+      refused(now, LogFieldScrubber.scrubAndBound(username), null,
+          PasswordResetRejected.Reason.THROTTLED);
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
     // XR09-6 (CWE-755): an exception between admission and outcome counts as a
@@ -445,6 +512,9 @@ public final class PasswordResetService implements HasLogger {
   private ResetTokenCreationResult issueAdmitted(String username, Duration ttl, Instant now) {
     Optional<CredentialRecord> credential = credentialStore.findByUsername(username);
     if (credential.isEmpty()) {
+      // SB23 (CWE-117): the name of the request names no account - scrubbed and bounded.
+      refused(now, LogFieldScrubber.scrubAndBound(username), null,
+          PasswordResetRejected.Reason.UNKNOWN_USER);
       return ResetTokenCreationResult.UnknownUser.INSTANCE;
     }
     // JS-SEC-123 (CWE-178): from here on the account is named the way its
@@ -457,6 +527,7 @@ public final class PasswordResetService implements HasLogger {
     // the secret. Only DISABLED stays blocked; re-enabling is an administrative
     // decision, not something a password-reset link may perform.
     if (status == CredentialStatus.DISABLED) {
+      refused(now, account, null, PasswordResetRejected.Reason.ACCOUNT_DISABLED);
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
 
@@ -548,24 +619,34 @@ public final class PasswordResetService implements HasLogger {
    * {@value #MAX_SAME_SECRET_REFUSALS} times; then it is retired like an
    * expired link. A verification the KDF limiter sheds fails the consume
    * without a claim as well.</p>
+   *
+   * <p>Every failure publishes {@link PasswordResetRejected} with its reason,
+   * throttled per reason, account and selector (SB23); see the class
+   * description.</p>
    */
   public PasswordResetConsumeResult consume(
       String wireToken, SecretValue newPassword) {
     Objects.requireNonNull(newPassword, "newPassword");
+    Instant now = Instant.now(clock);
+    sweepRefusalAuditIfDue(now);
 
     Optional<SelectorVerifierToken> parsed = tokens.parse(wireToken);
     if (parsed.isEmpty()) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      // SB23: nothing of a token that does not parse is recorded - it may be anything.
+      return failed(now, null, null, PasswordResetRejected.Reason.MALFORMED_TOKEN);
     }
     SelectorVerifierToken token = parsed.get();
 
     Optional<ResetTokenRecord> stored = resetStore.findBySelector(token.selector());
     if (stored.isEmpty()) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      // SB23 (CWE-117): a selector nobody issued - scrubbed and bounded.
+      return failed(now, null, LogFieldScrubber.scrubAndBound(token.selector()),
+          PasswordResetRejected.Reason.UNKNOWN_SELECTOR);
     }
     ResetTokenRecord record = stored.get();
+    final String account = record.username();
+    final String selector = record.selector();
 
-    Instant now = Instant.now(clock);
     if (record.isExpired(now)) {
       // Lazy expiry CAS so audit timelines stay accurate; do not
       // surface anything beyond Failed to the caller.
@@ -574,41 +655,45 @@ public final class PasswordResetService implements HasLogger {
       // JS-SEC-121: the link lapsed unused. If it was the last open one of a
       // credential on the path out of COMPROMISED, the credential goes back.
       releaseIfLapsed(record.username(), now);
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.EXPIRED);
     }
     if (record.status() != ResetTokenStatus.ISSUED) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.NOT_ISSUED);
     }
 
     TokenVerificationResult verifyResult =
         tokens.verifyVerifier(token, record.digest());
     if (!(verifyResult instanceof TokenVerificationResult.Verified)) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.VERIFIER_MISMATCH);
     }
 
     PasswordInputValidationResult inputCheck =
         inputValidator.validate(newPassword, inputPolicy);
     if (inputCheck instanceof PasswordInputValidationResult.Rejected) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
     }
 
     Optional<CredentialRecord> credential =
         credentialStore.findByUsername(record.username());
     if (credential.isEmpty()) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.CREDENTIAL_MISSING);
     }
     CredentialRecord credentialRecord = credential.get();
     if (credentialRecord.status() == CredentialStatus.DISABLED
         || credentialRecord.status() == CredentialStatus.COMPROMISED) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.CREDENTIAL_STATE);
     }
 
     // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed new password is refused like
     // a structurally invalid one - before the claim, so the link stays usable,
     // and before the KDF. Asked only for a token that verified, so an
     // unauthenticated request never reaches the online service.
-    if (compromisedScreen.screen(newPassword) != CompromisedPasswordScreen.Outcome.ACCEPTED) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+    CompromisedPasswordScreen.Outcome screened = compromisedScreen.screen(newPassword);
+    if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
+      return failed(now, account, selector, PasswordResetRejected.Reason.COMPROMISED_PASSWORD);
+    }
+    if (screened != CompromisedPasswordScreen.Outcome.ACCEPTED) {
+      return failed(now, account, selector, PasswordResetRejected.Reason.UNAVAILABLE);
     }
 
     // SB22 (CWE-620): replaceSecretIfCurrent records every write as a new secret
@@ -621,11 +706,11 @@ public final class PasswordResetService implements HasLogger {
     CredentialVerificationResult sameSecret =
         hashingService.verify(newPassword, credentialRecord.encodedHash());
     if (sameSecret.temporarilyUnavailable()) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.UNAVAILABLE);
     }
     if (sameSecret instanceof CredentialVerificationResult.Verified) {
       refuseSameSecret(record, now);
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.SAME_AS_CURRENT);
     }
 
     // JS-SEC-128 (CWE-367, CWE-640): claim the token FIRST. The CAS on the
@@ -638,7 +723,7 @@ public final class PasswordResetService implements HasLogger {
     ResetTokenUpdateResult tokenUpdate = resetStore.markConsumedIfCurrent(
         token.selector(), ResetTokenStatus.ISSUED);
     if (!(tokenUpdate instanceof ResetTokenUpdateResult.Updated)) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.CLAIM_LOST);
     }
     sameSecretRefusals.remove(token.selector());
 
@@ -654,7 +739,7 @@ public final class PasswordResetService implements HasLogger {
         newHash.encodedHash(),
         now);
     if (!(credUpdate instanceof CredentialUpdateResult.Updated)) {
-      return PasswordResetConsumeResult.Failed.INSTANCE;
+      return failed(now, account, selector, PasswordResetRejected.Reason.UPDATE_CONFLICT);
     }
 
     // JS-SEC-074 (CWE-640): the reset is done; no other link issued for this
@@ -859,14 +944,163 @@ public final class PasswordResetService implements HasLogger {
     return retired;
   }
 
+  /**
+   * Publishes the counted refusals whose second is over, of every account and
+   * selector, one {@link PasswordResetRejected} per key and reason (SB23). Calls
+   * of {@link #issue} and {@link #consume} do this themselves at most once a
+   * second and for at most {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP}
+   * events; a service that may see no further call - a quiet system after a
+   * burst - needs this scheduled, for instance once a minute. It publishes every
+   * due count before it returns: call it on a thread of its own, not on the
+   * thread of a request.
+   *
+   * @return the number of events published
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public int publishDueRefusalAudit() {
+    return flushRefusalAudit(Instant.now(clock), false, 0, Integer.MAX_VALUE);
+  }
+
+  /**
+   * Publishes every counted refusal - whether its second is over or not - one
+   * {@link PasswordResetRejected} per key and reason (SB23). The counts live in
+   * memory only: call it when the product shuts down, after the last request, or
+   * the refusals counted since the last event of their key are lost with the
+   * process.
+   *
+   * @return the number of events published
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public int flushRefusalAudit() {
+    return flushRefusalAudit(Instant.now(clock), true, 0, Integer.MAX_VALUE);
+  }
+
+  /** Account and selector a refusal is counted under (SB23); empty strings for none. */
+  private record RefusalKey(String subjectId, String selector) {
+  }
+
+  private static Map<PasswordResetRejected.Reason, RefusalAuditThrottle<RefusalKey>>
+      newRefusalAudit() {
+    Map<PasswordResetRejected.Reason, RefusalAuditThrottle<RefusalKey>> throttles =
+        new EnumMap<>(PasswordResetRejected.Reason.class);
+    for (PasswordResetRejected.Reason reason : PasswordResetRejected.Reason.values()) {
+      throttles.put(reason,
+          new RefusalAuditThrottle<>(RefusalAuditThrottle.INTERVAL, MAX_TRACKED_REFUSAL_KEYS));
+    }
+    return throttles;
+  }
+
+  /** Counts a failed consume (SB23) and returns {@code Failed}. */
+  private PasswordResetConsumeResult failed(Instant now, String subjectId, String selector,
+                                            PasswordResetRejected.Reason reason) {
+    refused(now, subjectId, selector, reason);
+    return PasswordResetConsumeResult.Failed.INSTANCE;
+  }
+
+  /**
+   * SB23 (CWE-778, CWE-779): counts one refusal and publishes what the throttle
+   * of {@code reason} releases. The event of the refusal's own key belongs to
+   * this request and keeps its correlation id; an aggregate event stands for
+   * refusals of other requests and carries none.
+   */
+  private void refused(Instant now, String subjectId, String selector,
+                       PasswordResetRejected.Reason reason) {
+    RefusalKey key = new RefusalKey(subjectId == null ? "" : subjectId,
+        selector == null ? "" : selector);
+    for (RefusalAuditThrottle.Publication<RefusalKey> publication
+        : refusalAudit.get(reason).refused(key, now)) {
+      switch (publication) {
+        case RefusalAuditThrottle.Publication.OfKey<RefusalKey> ofKey ->
+            publish(rejection(now, reason, ofKey.key(), ofKey.refusals()));
+        case RefusalAuditThrottle.Publication.Aggregate<RefusalKey> aggregate ->
+            publishUncorrelated(rejection(now, reason, null, aggregate.refusals()));
+      }
+    }
+  }
+
+  /**
+   * Publishes the held-back refusals whose second is over, at most once per
+   * {@link RefusalAuditThrottle#INTERVAL} - or at once when {@code now} lies
+   * before the previous sweep - and at most
+   * {@link RefusalAuditThrottle#MAX_EVENTS_PER_SWEEP} events, each sweep
+   * starting at the next reason (the RF12 technique). One call sweeps;
+   * concurrent ones skip.
+   */
+  private void sweepRefusalAuditIfDue(Instant now) {
+    Instant last = lastRefusalSweep.get();
+    boolean due = last == null
+        || Duration.between(last, now).compareTo(RefusalAuditThrottle.INTERVAL) >= 0
+        || now.isBefore(last);
+    if (!due || !lastRefusalSweep.compareAndSet(last, now)) {
+      return;
+    }
+    int start = Math.floorMod(nextRefusalSweepStart.getAndIncrement(),
+        PasswordResetRejected.Reason.values().length);
+    flushRefusalAudit(now, false, start, RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP);
+  }
+
+  /**
+   * Publishes what the refusal throttles release - only what is due unless
+   * {@code all} - starting at reason {@code start}; stops once {@code maxEvents}
+   * events are published unless {@code all}. Every event stands for refusals of
+   * other requests and carries no correlation id.
+   *
+   * @return the number of events published
+   */
+  private int flushRefusalAudit(Instant now, boolean all, int start, int maxEvents) {
+    PasswordResetRejected.Reason[] reasons = PasswordResetRejected.Reason.values();
+    int published = 0;
+    for (int i = 0; i < reasons.length && (all || published < maxEvents); i++) {
+      PasswordResetRejected.Reason reason = reasons[(start + i) % reasons.length];
+      RefusalAuditThrottle<RefusalKey> throttle = refusalAudit.get(reason);
+      List<RefusalAuditThrottle.Publication<RefusalKey>> publications = all
+          ? throttle.flushAll(now)
+          : throttle.flushDue(now, maxEvents - published);
+      List<AuditEvent> events = new ArrayList<>(publications.size());
+      for (RefusalAuditThrottle.Publication<RefusalKey> publication : publications) {
+        RefusalKey key =
+            publication instanceof RefusalAuditThrottle.Publication.OfKey<RefusalKey> ofKey
+                ? ofKey.key() : null;
+        events.add(rejection(now, reason, key, publication.refusals()));
+      }
+      events.forEach(this::publishUncorrelated);
+      published += publications.size();
+    }
+    return published;
+  }
+
+  private static PasswordResetRejected rejection(Instant now, PasswordResetRejected.Reason reason,
+                                                 RefusalKey key, int refusals) {
+    return key == null
+        ? new PasswordResetRejected(now, "", "", reason, refusals)
+        : new PasswordResetRejected(now, key.subjectId(), key.selector(), reason, refusals);
+  }
+
+  /** Publishes an event that stands for other requests, without a correlation id (RF11). */
+  private void publishUncorrelated(AuditEvent event) {
+    AuditCorrelation.withoutCorrelation(() -> {
+      publish(event);
+      return null;
+    });
+  }
+
+  /**
+   * Publishes {@code event}. An audit failure never blocks a reset; since
+   * 00.84.30 (SB23, ER33, CWE-390) it is logged at WARN with the event type
+   * and the exception class only, instead of being dropped silently.
+   */
   private void publish(AuditEvent event) {
-    JCustosAuditService sink = auditService != null
-        ? auditService
-        : JCustosServiceResolver.securityAuditService();
     try {
+      JCustosAuditService sink = auditService != null
+          ? auditService
+          : JCustosServiceResolver.securityAuditService();
       sink.publish(event);
     } catch (RuntimeException auditFailure) {
-      // never block a reset because the audit sink failed
+      logger().warn("credential/reset-audit-failed: the audit event {} of a password reset"
+              + " could not be published: {}", event.getClass().getSimpleName(),
+          auditFailure.getClass().getName());
     }
   }
 }

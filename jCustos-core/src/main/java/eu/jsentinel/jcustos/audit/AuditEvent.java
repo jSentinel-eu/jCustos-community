@@ -41,6 +41,8 @@ public sealed interface AuditEvent
             BootstrapAdminCreated, BootstrapTokenRejected,
             PolicyEvaluated, StepUpChallenged,
             PasswordResetRequested, PasswordResetCompleted,
+            PasswordResetRejected,
+            PasswordChanged, PasswordChangeRejected,
             EmailVerificationRequested, EmailVerified,
             ApiKeyUsed, ApiKeyDenied, TokenRotated,
             RateLimitExceeded,

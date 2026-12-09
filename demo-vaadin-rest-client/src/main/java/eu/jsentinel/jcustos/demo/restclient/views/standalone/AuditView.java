@@ -201,6 +201,9 @@ public class AuditView extends Composite<VerticalLayout> {
       case StepUpChallenged e -> nullToDash(e.subjectId());
       case PasswordResetRequested e -> e.subjectId();
       case PasswordResetCompleted e -> e.subjectId();
+      case eu.jsentinel.jcustos.audit.PasswordResetRejected e -> e.subjectId();
+      case eu.jsentinel.jcustos.audit.PasswordChanged e -> e.subjectId();
+      case eu.jsentinel.jcustos.audit.PasswordChangeRejected e -> e.subjectId();
       case EmailVerificationRequested e -> e.subjectId();
       case EmailVerified e -> e.subjectId();
       case ApiKeyUsed e -> e.subjectId();
@@ -254,6 +257,12 @@ public class AuditView extends Composite<VerticalLayout> {
           + " current=" + e.currentVersion();
       case PasswordResetRequested e -> "tokenHash=" + e.tokenHash();
       case PasswordResetCompleted e -> "tokenHash=" + e.tokenHash();
+      case eu.jsentinel.jcustos.audit.PasswordResetRejected e -> "reason=" + e.reason().name()
+          + " selector=" + nullToDash(e.selector().isEmpty() ? null : e.selector())
+          + " refusals=" + e.refusals();
+      case eu.jsentinel.jcustos.audit.PasswordChanged e -> "—";
+      case eu.jsentinel.jcustos.audit.PasswordChangeRejected e -> "reason=" + e.reason().name()
+          + (e.violation() == null ? "" : " violation=" + e.violation().name());
       case EmailVerificationRequested e -> "email=" + e.email()
           + " tokenHash=" + e.tokenHash();
       case EmailVerified e -> "email=" + e.email()

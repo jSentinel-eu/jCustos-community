@@ -173,6 +173,18 @@ public final class LoggingAuditSink implements AuditSink {
         appendField(sb, "subject", e.subjectId());
         appendField(sb, "tokenHash", e.tokenHash());
       }
+      case PasswordResetRejected e -> {
+        appendField(sb, "subject", e.subjectId());
+        appendField(sb, "selector", e.selector());
+        appendField(sb, "reason", e.reason().name());
+        appendField(sb, "refusals", String.valueOf(e.refusals()));
+      }
+      case PasswordChanged e -> appendField(sb, "subject", e.subjectId());
+      case PasswordChangeRejected e -> {
+        appendField(sb, "subject", e.subjectId());
+        appendField(sb, "reason", e.reason().name());
+        appendField(sb, "violation", e.violation() == null ? null : e.violation().name());
+      }
       case EmailVerificationRequested e -> {
         appendField(sb, "subject", e.subjectId());
         appendField(sb, "email", e.email());

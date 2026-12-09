@@ -17,6 +17,16 @@ from that version on.
 - Audit shows an elevated rate of
   `PasswordResetRequested` events against a single account or a
   set of accounts.
+- Since V00.84.30 (SB23): audit shows an elevated rate of
+  `PasswordResetRejected` events - sum their `refusals` field, the
+  events are bundled per reason, account and selector to at most one
+  a second. `UNKNOWN_USER` across many names is a probe for valid
+  user names; `THROTTLED` is a flood the throttle stopped;
+  `UNKNOWN_SELECTOR`, `VERIFIER_MISMATCH`, `EXPIRED` and
+  `NOT_ISSUED` are guessed, stale or replayed links. Up to V00.84.20
+  none of these steps was published, so `PasswordResetRequested`
+  alone saw only requests for existing, enabled accounts that had
+  passed the throttle - not the attack.
 - Operations / support sees an unusual rate of "I didn't request
   this" complaints.
 
@@ -48,8 +58,12 @@ from that version on.
 
 ### 1. Confirm the signal
 
-- Query the audit sink for `PasswordResetRequested` and
-  `RateLimitExceeded` events. For the scopes `RESET_REQUEST/USERNAME`
+- Query the audit sink for `PasswordResetRequested`,
+  `PasswordResetRejected` (since V00.84.30) and
+  `RateLimitExceeded` events. A `PasswordResetRejected` with an
+  empty `subjectId` and `selector` is the aggregate of keys beyond
+  the bound of 1024 per reason - a spray across many names or
+  links. For the scopes `RESET_REQUEST/USERNAME`
   and `RESET_REQUEST/CLIENT_ADDRESS` the `limit` field names the
   reaction (since V00.84.20): the delay threshold for delays, the
   block threshold for blocks. An event whose `limit` equals the

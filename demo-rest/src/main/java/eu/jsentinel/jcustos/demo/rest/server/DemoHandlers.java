@@ -1457,6 +1457,20 @@ public final class DemoHandlers {
         map.put("subjectId", e.subjectId());
         map.put("tokenHash", e.tokenHash());
       }
+      case eu.jsentinel.jcustos.audit.PasswordResetRejected e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("selector", e.selector());
+        map.put("reason", e.reason().name());
+        map.put("refusals", e.refusals());
+      }
+      case eu.jsentinel.jcustos.audit.PasswordChanged e -> map.put("subjectId", e.subjectId());
+      case eu.jsentinel.jcustos.audit.PasswordChangeRejected e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("reason", e.reason().name());
+        if (e.violation() != null) {
+          map.put("violation", e.violation().name());
+        }
+      }
       case eu.jsentinel.jcustos.audit.EmailVerificationRequested e -> {
         map.put("subjectId", e.subjectId());
         map.put("email", e.email());

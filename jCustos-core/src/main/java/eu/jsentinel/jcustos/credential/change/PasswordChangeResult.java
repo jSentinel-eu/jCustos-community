@@ -34,7 +34,11 @@ import java.util.Objects;
  * <p>Sealed so adapters pattern-match exhaustively. Every failure
  * variant collapses to a generic public response at the adapter
  * boundary; the differentiated structural reason stays in audit
- * (CWE-203 / CWE-209).</p>
+ * (CWE-203 / CWE-209): since 00.84.30 (SB23) {@link PasswordChangeService}
+ * publishes {@link eu.jsentinel.jcustos.audit.PasswordChangeRejected} with
+ * the reason for every failure and
+ * {@link eu.jsentinel.jcustos.audit.PasswordChanged} for {@link Succeeded}.
+ * Up to 00.84.20 nothing was published.</p>
  *
  * <p>Since 00.84.00 the type has the variants {@link VerificationUnavailable}
  * and {@link ResetRequired}; an exhaustive {@code switch} over the result

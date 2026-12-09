@@ -123,6 +123,9 @@ public record AuditQuery(
       case SessionStale e -> e.subjectId();
       case PasswordResetRequested e -> e.subjectId();
       case PasswordResetCompleted e -> e.subjectId();
+      case PasswordResetRejected e -> e.subjectId();
+      case PasswordChanged e -> e.subjectId();
+      case PasswordChangeRejected e -> e.subjectId();
       case EmailVerificationRequested e -> e.subjectId();
       case EmailVerified e -> e.subjectId();
       case ApiKeyUsed e -> e.subjectId();

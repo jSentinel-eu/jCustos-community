@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.audit;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 /**
  * Single home for neutralizing attacker-influenced values before they are written into a
  * space-separated {@code key=value} log/audit line (CWE-117 log injection).
@@ -57,6 +59,37 @@ public final class LogFieldScrubber {
    */
   public static String scrub(String value) {
     return replace(value, true);
+  }
+
+  /**
+   * Length to which {@link #scrubAndBound(String)} cuts a value: 128 characters.
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_BOUNDED_LENGTH = 128;
+
+  /**
+   * {@link #scrub(String)}, then cut to at most {@link #MAX_BOUNDED_LENGTH} characters, for a
+   * value a caller supplied that names nothing the system knows - a user name no account has, the
+   * selector of a link nobody issued - and that is placed in an audit event (SB23, CWE-117,
+   * CWE-779). A pair of surrogates is never split by the cut.
+   *
+   * @param value the raw field value (may be {@code null})
+   * @return the scrubbed, bounded value; {@code null} for {@code null}
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  public static String scrubAndBound(String value) {
+    String scrubbed = scrub(value);
+    if (scrubbed == null || scrubbed.length() <= MAX_BOUNDED_LENGTH) {
+      return scrubbed;
+    }
+    int end = MAX_BOUNDED_LENGTH;
+    if (Character.isHighSurrogate(scrubbed.charAt(end - 1))) {
+      end--;
+    }
+    return scrubbed.substring(0, end);
   }
 
   /**

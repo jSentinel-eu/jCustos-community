@@ -78,6 +78,19 @@ re-enabled. Incident steps, including revoking by hand
 `TokenService.revokeAll`, `ResetTokenStore.retireOpenTokens`), are in the
 playbook `docs/security/credentials/playbooks/account-takeover.md`.
 
+**Password change and reset are audited (SB23).** Since 00.84.30
+`PasswordChangeService` publishes `PasswordChanged` or
+`PasswordChangeRejected` (with the reason) for every call, and
+`credential.reset.PasswordResetService` publishes `PasswordResetRejected`
+for every refused request and failed consume. Pass the project's audit
+service with `.withAuditService(audit)` to the change service (without it
+the events go to `JCustosServiceResolver.securityAuditService()`). The
+reset refusals are bundled to at most one event a second per reason,
+account and selector: schedule `publishDueRefusalAudit()` once a minute and
+call `flushRefusalAudit()` on shutdown, or the last held-back counts are
+lost. Keep answering every refusal with the same generic response - the
+reason belongs in the audit trail, not in the HTTP answer.
+
 ## Refresh-token store size (SB05)
 
 Every rotation keeps the consumed refresh token as the replay anchor and
