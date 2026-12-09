@@ -1,6 +1,5 @@
 package {{BASE_PACKAGE}}.security.oidc;
 
-import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.identity.oidc.DefaultClaimsToSubjectMapper;
 import eu.jsentinel.jcustos.identity.oidc.DefaultIdTokenValidator;
 import eu.jsentinel.jcustos.identity.oidc.EmptyPermissionsMapper;
@@ -41,6 +40,10 @@ import java.util.Set;
  * <p>UserInfo is opt-in and off by default — if the IdP needs UserInfo for roles, add an
  * {@code HttpUserInfoClient(metadata.userinfoEndpoint().get(), HTTP)} and pass its result
  * to {@code claimsMapper().map(idToken, userInfo)} in the callback.
+ *
+ * <p>The client authentication comes from {@code OidcClientAuth} (rendered for a confidential
+ * or a public client) and is evaluated once, here. A confidential client's secret is read at
+ * run time from a file or the environment and is never written into this source code (SB36).
  */
 public final class OidcClients {
 
@@ -52,18 +55,21 @@ public final class OidcClients {
   private static final HttpClient HTTP = HttpClient.newHttpClient();
   private static volatile OidcClients instance;
 
+  private final ClientAuthentication clientAuthentication;
   private final OidcProviderMetadata metadata;
   private final AuthorizationCodeFlow flow;
   private final IdTokenValidator idTokenValidator;
   private final ClaimsToSubjectMapper claimsMapper;
 
   private OidcClients() {
+    // SB36: read once and shared by the token client and the flow configuration.
+    this.clientAuthentication = OidcClientAuth.clientAuth();
     this.metadata = new HttpOidcDiscoveryClient(HTTP).discover(URI.create(ISSUER)).getOrThrow();
 
     HttpTokenEndpointClient tokenClient =
-        new HttpTokenEndpointClient(metadata.tokenEndpoint(), clientAuth(), HTTP);
+        new HttpTokenEndpointClient(metadata.tokenEndpoint(), clientAuthentication, HTTP);
     OAuth2ClientConfig config = new OAuth2ClientConfig(
-        clientAuth(),
+        clientAuthentication,
         Optional.of(metadata.authorizationEndpoint()),
         metadata.tokenEndpoint(),
         Optional.empty(),               // revocation
@@ -109,12 +115,12 @@ public final class OidcClients {
   }
 
   /**
-   * Confidential client. For a PUBLIC client (SPA / no secret) return
-   * {@code new ClientAuthentication.NoneAuthentication(CLIENT_ID)} instead and rely on
-   * PKCE — never embed a secret in a public client.
+   * The client authentication the token client and the flow use: {@code ClientSecretBasic}
+   * with the secret loaded at run time (confidential client) or {@code NoneAuthentication}
+   * (public client). The secret is never part of the source code.
    */
-  public static ClientAuthentication clientAuth() {
-    return new ClientAuthentication.ClientSecretBasic(CLIENT_ID, SecretValue.ofString("{{CLIENT_SECRET}}"));
+  public ClientAuthentication clientAuthentication() {
+    return clientAuthentication;
   }
 
   public OidcProviderMetadata metadata() {

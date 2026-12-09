@@ -64,6 +64,14 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- SB36: the skill-template test compiles the rendered OidcClients of the
+         jcustos-vaadin-oidc skill, which names one vendor profile (Keycloak). -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-identity-vendor-keycloak</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>com.vaadin</groupId>
       <artifactId>browserless-test-junit6</artifactId>

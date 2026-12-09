@@ -41,17 +41,34 @@ You may keep `.oidc(...)` as a validated record of the configuration in DEVELOPM
 PRODUCTION. It checks the following and reports each violation as an ERROR:
 
 ```java
+// The client secret is never a literal in the source code (SB36, CWE-798): read it at run
+// time, here from a file readable by its owner only (for example a mounted container secret).
+char[] secret = readOwnerOnlySecretFile(Path.of(System.getProperty("app.oidc.client-secret-file")));
+ClientAuthentication clientAuth;
+try {
+  clientAuth = new ClientSecretBasic("my-rp", SecretValue.ofChars(secret));   // copies the array
+} finally {
+  Arrays.fill(secret, '\0');
+}
 JCustosRuntime runtime = VaadinSecurity.bootstrap()
     .mode(JCustosBootstrapMode.PRODUCTION)
     .oidc(o -> o
         .issuer("https://idp.example.com/realms/app")   // https, else oidc/issuer-not-https
         .clientId("my-rp")
         .scope("openid", "profile")                       // "openid" is mandatory
-        .clientAuthentication(new ClientSecretBasic("my-rp", SecretValue.ofString(secret)))
+        .clientAuthentication(clientAuth)
         .redirectUri(URI.create("https://app.example.com/oauth2/callback")))
     .install();
 // runtime.warnings() contains dx/oidc-recorded-not-wired (WARNING)
 ```
+
+`readOwnerOnlySecretFile` stands for the checks the `jcustos-vaadin-oidc` skill generates in
+`OidcClientAuth`: a regular file, no symbolic link, at most 4096 bytes of UTF-8, on POSIX
+`rw-------` and owned by the process user, decoded into a `char[]`, one trailing line break
+removed, and an `IllegalStateException` that names the property but never the value when the
+file is missing or fails a check. The environment variable `OIDC_CLIENT_SECRET` is the weaker
+alternative for platforms without file secrets. Use `SecretValue.ofChars(...)`, not
+`ofString(...)`: a `String` cannot be cleared, and a string literal stays in the class file.
 
 `.oauth2(...)` checks the client id, the token endpoint, every configured endpoint
 (`oauth2/endpoint-not-https`; plain `http` only to a loopback host with `-Djcustos.dev=true`,

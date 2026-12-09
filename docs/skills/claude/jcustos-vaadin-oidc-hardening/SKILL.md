@@ -167,7 +167,8 @@ when a PAR-aware `AuthorizationCodeFlow` lands (see Framework feedback). The
 hand-assembly, if a team insists:
 
 ```java
-var par = new HttpPushedAuthorizationRequestClient(parEndpoint, clientAuth, http);
+var par = new HttpPushedAuthorizationRequestClient(
+    parEndpoint, OidcClients.get().clientAuthentication(), http);   // secret loaded at run time, never a literal
 String requestUri = par.push(authParams).getOrThrow().requestUri();   // authParams incl. code_challenge you manage
 URI redirect = HttpPushedAuthorizationRequestClient.authorizationRedirect(authzEndpoint, CLIENT_ID, requestUri);
 ```

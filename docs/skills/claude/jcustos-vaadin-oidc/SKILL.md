@@ -1,6 +1,6 @@
 ---
 name: jcustos-vaadin-oidc
-description: Layer-4 follow-up to `jcustos-vaadin` — replaces the local username/password `AuthenticationService` with **OpenID Connect federated login** (SSO) against an external IdP, using the released V00.76–V00.79 identity stack. Wires the OIDC authorization-code + PKCE flow end-to-end in a Vaadin app: a "Login with <IdP>" route that starts the flow (`AuthorizationCodeFlow.startRequest`), an `@Route("oauth2/callback")` view that exchanges the code, validates the ID token (signature/iss/aud/nonce/exp via `DefaultIdTokenValidator` + `HttpJwksClient`), maps the validated claims to a `JCustosSubject` through a one-line **vendor profile** (Keycloak / Entra / Auth0 / Okta / Google / GitHub), binds it into the Vaadin session, and an RP-initiated logout route (`AbstractOidcLogoutView`). Bootstrap is additive via the layer-1 `BootstrapExtension` SPI — `VaadinSecurity.bootstrap().oidc(o -> o.issuer(...).clientId(...).vendor(...))` — so the roles/permissions/views/audit from `jcustos-vaadin` keep working; only the *authentication source* changes from local to federated. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions OIDC, OpenID Connect, SSO, single sign-on, "login with Google / Microsoft / Entra / Azure AD / Keycloak / Auth0 / Okta / GitHub", social login, federated login, identity provider, IdP, `OidcBootstrap`, `.oidc(...)`, `VaadinSecurity.bootstrap().oidc`, `IdTokenValidator`, `OidcDiscoveryClient`, vendor profile, `KeycloakProfile`, `EntraProfile`, authorization-code flow, PKCE, `/oauth2/callback`, "replace my login form with SSO", "delegate auth to Keycloak". Adds dependencies (`jCustos-identity-oidc`, `jCustos-identity-oidc-vaadin`, `jCustos-oauth2`, `jCustos-oauth2-vaadin`, `jCustos-jwt`, one `jCustos-identity-vendor-<idp>` module), ~7 templates (`OidcClients` wiring + `OidcBootstrapExtension` + `OidcLoginView` + `OidcCallbackView` + `OidcLogoutView` + nonce-store helper) and 1 append-safe META-INF/services entry. Does NOT cover DPoP / mTLS / PAR / JAR / JWE-encrypted-ID-tokens / back-channel logout — those are the layer-5 `jcustos-vaadin-oidc-hardening` skill (the V00.79 deep-hardening surface).
+description: Layer-4 follow-up to `jcustos-vaadin` — replaces the local username/password `AuthenticationService` with **OpenID Connect federated login** (SSO) against an external IdP, using the released V00.76–V00.79 identity stack. Wires the OIDC authorization-code + PKCE flow end-to-end in a Vaadin app: a "Login with <IdP>" route that starts the flow (`AuthorizationCodeFlow.startRequest`), an `@Route("oauth2/callback")` view that exchanges the code, validates the ID token (signature/iss/aud/nonce/exp via `DefaultIdTokenValidator` + `HttpJwksClient`), maps the validated claims to a `JCustosSubject` through a one-line **vendor profile** (Keycloak / Entra / Auth0 / Okta / Google / GitHub), binds it into the Vaadin session, and an RP-initiated logout route (`AbstractOidcLogoutView`). Bootstrap is additive via the layer-1 `BootstrapExtension` SPI — `VaadinSecurity.bootstrap().oidc(o -> o.issuer(...).clientId(...).vendor(...))` — so the roles/permissions/views/audit from `jcustos-vaadin` keep working; only the *authentication source* changes from local to federated. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions OIDC, OpenID Connect, SSO, single sign-on, "login with Google / Microsoft / Entra / Azure AD / Keycloak / Auth0 / Okta / GitHub", social login, federated login, identity provider, IdP, `OidcBootstrap`, `.oidc(...)`, `VaadinSecurity.bootstrap().oidc`, `IdTokenValidator`, `OidcDiscoveryClient`, vendor profile, `KeycloakProfile`, `EntraProfile`, authorization-code flow, PKCE, `/oauth2/callback`, "replace my login form with SSO", "delegate auth to Keycloak". Adds dependencies (`jCustos-identity-oidc`, `jCustos-identity-oidc-vaadin`, `jCustos-oauth2`, `jCustos-oauth2-vaadin`, `jCustos-jwt`, one `jCustos-identity-vendor-<idp>` module), ~8 templates (`OidcClients` wiring + `OidcClientAuth` for a confidential or a public client — the client secret is loaded at run time, never asked for or rendered + `OidcBootstrapExtension` + `OidcLoginView` + `OidcCallbackView` + `OidcLogoutView` + nonce-store helper) and 1 append-safe META-INF/services entry. Does NOT cover DPoP / mTLS / PAR / JAR / JWE-encrypted-ID-tokens / back-channel logout — those are the layer-5 `jcustos-vaadin-oidc-hardening` skill (the V00.79 deep-hardening surface).
 metadata:
   jcustos-version: "00.84.30"
 ---
@@ -107,14 +107,23 @@ view. For a STRICT app, do not register `OidcBootstrapExtension` (leave
 | **IdP vendor** | keycloak / entra / auth0 / okta / google / github | ask (drives the vendor module + `*Profile.INSTANCE`) |
 | **Issuer URL** | `https://login.example.com/realms/app` | ask (no sensible default) |
 | **Client ID** | `my-vaadin-rp` | ask |
-| **Client secret** | `s3cret` (confidential) or none (public + PKCE) | ask; if "public"/"SPA" → `NoneAuthentication` + PKCE |
+| **Client type** | `confidential` (server-side Vaadin app, the normal case) or `public` (no secret, PKCE only) | `confidential`; check with the user only if the brief hints at a public client |
 | **Redirect URI** | `https://app.example.com/oauth2/callback` | `<app base URL>/oauth2/callback` (must be registered at the IdP) |
 | **Post-logout URI** | `https://app.example.com/` | app root `/` |
 | **Base package** | `com.acme.bookstore` | from existing `@Route` packages |
+| **App prefix** | `bookstore` | last segment of the base package, lower case |
 | **Scopes** | `openid profile email` | `openid profile email` |
 
 If >1 slot is missing, ask all in ONE `AskUserQuestion`. Issuer + clientId + vendor
 are mandatory — never invent them.
+
+**Never ask for the client secret and never write it into a generated file** (SB36,
+CWE-798, CWE-540). A secret in `src/main/java` ends up in the version control, in the
+constant pool of every built class file (`javap -v` prints it) and in this conversation.
+Ask only for the client type; for a confidential client tell the user where to provide the
+secret at run time (see *Providing the client secret at run time* below). If the user
+volunteers a secret anyway, do not repeat it, do not render it, and recommend rotating it at
+the IdP, since it is now in the chat history.
 
 ## Rendering templates
 
@@ -127,7 +136,8 @@ Every file in `references/` ends with `.tmpl`. Substitute then write.
 | `{{VENDOR_PROFILE}}` | `KeycloakProfile` / `EntraProfile` / `Auth0Profile` / `OktaProfile` / `GoogleProfile` / `GitHubProfile` |
 | `{{VENDOR_PROFILE_PKG}}` | `eu.jsentinel.jcustos.identity.vendor.<vendor>` |
 | `{{ISSUER}}` / `{{CLIENT_ID}}` | `https://login.example.com/realms/app` / `my-vaadin-rp` |
-| `{{CLIENT_SECRET}}` | the secret, or empty for a public client |
+| `{{CLIENT_AUTH}}` | `confidential` / `public` — selects which `OidcClientAuth.{{CLIENT_AUTH}}.java.tmpl` is rendered; there is no secret token |
+| `{{APP_PREFIX}}` | `bookstore` — prefix of the system property `{{APP_PREFIX}}.oidc.client-secret-file` |
 | `{{REDIRECT_URI}}` / `{{POST_LOGOUT_URI}}` | `https://app.example.com/oauth2/callback` / `https://app.example.com/` |
 | `{{SCOPES}}` | `"openid", "profile", "email"` (Java vararg list) |
 
@@ -135,6 +145,7 @@ Every file in `references/` ends with `.tmpl`. Substitute then write.
 |---|---|---|
 | `pom-snippet.xml.tmpl` | merge into `pom.xml` | merge |
 | `OidcClients.java.tmpl` | `…/security/oidc/OidcClients.java` (lazy singletons: discovery → metadata, flow, id-token validator, claims mapper, userinfo) | new |
+| `OidcClientAuth.confidential.java.tmpl` **or** `OidcClientAuth.public.java.tmpl` (per `{{CLIENT_AUTH}}`, render exactly one) | `…/security/oidc/OidcClientAuth.java` (package-private; confidential: `ClientSecretBasic` with the secret loaded at run time, fail-closed; public: `NoneAuthentication`) | new |
 | `OidcBootstrapExtension.java.tmpl` | `…/security/bootstrap/OidcBootstrapExtension.java` (`wantsOidc()=true` + `contributeOidc(o)`) | new |
 | `BootstrapExtension.java.tmpl` | `…/security/bootstrap/BootstrapExtension.java` — **replacement**: add `default void contributeOidc(OidcBootstrap o) {}` + `default boolean wantsOidc() { return false; }` to the SPI the `jcustos-vaadin` skill generated | replace |
 | `BootstrapBuilder.java.tmpl` | `…/security/bootstrap/BootstrapBuilder.java` — **replacement**: conditionally chain `.oidc(o -> extensions.forEach(e -> e.contributeOidc(o)))` only when `extensions.stream().anyMatch(BootstrapExtension::wantsOidc)` (calling `.oidc(noop)` would fail STRICT for a missing issuer) | replace |
@@ -170,6 +181,7 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
 
 1. **Wiring (`OidcClients`)** — built once, lazily, from the issuer:
    - `OidcProviderMetadata md = new HttpOidcDiscoveryClient(http).discover(URI.create(ISSUER)).getOrThrow();`
+   - `ClientAuthentication clientAuth = OidcClientAuth.clientAuth();` — evaluated once, before discovery, and shared; exposed as `OidcClients.get().clientAuthentication()`
    - `var tokenClient = new HttpTokenEndpointClient(md.tokenEndpoint(), clientAuth, http);`
    - `var config = new OAuth2ClientConfig(clientAuth, Optional.of(md.authorizationEndpoint()), md.tokenEndpoint(), …, Optional.of(URI.create(REDIRECT_URI)), Set.of(SCOPES), /*pkce*/true, /*rotate*/false, Duration.ofMinutes(5)).withExpectedIssuer(md.issuer(), md.authorizationResponseIssParameterSupported());`
      — binds the authorisation response to its issuer (RFC 9207, JS-SEC-150): a response that
@@ -179,7 +191,7 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
    - `var jwt = new NimbusJwtValidator(AlgorithmProfile.STRICT_MODERN.toAllowList(), new HttpJwksClient(md.jwksUri()), ClaimExpectations…(ISSUER, CLIENT_ID), Instant::now);`
    - `var idTokenValidator = new DefaultIdTokenValidator(jwt);`
    - `var claimsMapper = {{VENDOR_PROFILE}}.INSTANCE.subjectMapper().orElse(new DefaultClaimsToSubjectMapper(... vendor roles/permissions/tenant mappers ...));`
-   - `clientAuth` = `new ClientSecretBasic(CLIENT_ID, SecretValue.ofString(SECRET))` (confidential) **or** `new NoneAuthentication(CLIENT_ID)` (public; PKCE carries the proof).
+   - `OidcClientAuth.clientAuth()` = `new ClientSecretBasic(CLIENT_ID, SecretValue.ofChars(secret))` with the secret read at run time from a file or the environment, the intermediate `char[]` zeroed afterwards (confidential) **or** `new NoneAuthentication(CLIENT_ID)` (public; PKCE carries the proof). Never `SecretValue.ofString("…")` with a literal.
 2. **Login (`OidcLoginView` @Route("login"))**:
    - `String nonce = randomUrlSafe();`
    - `var req = flow.startRequest(new StartRequestParams(Set.of(), Map.of(), Optional.of(nonce), resumeTarget));`
@@ -214,6 +226,7 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
 ## Verification checklist
 
 - [ ] `mvn -q compile` is clean.
+- [ ] No generated file contains the client secret (`grep -rn` for it in `src/` finds nothing), and a confidential client finds its secret through `{{APP_PREFIX}}.oidc.client-secret-file`, `OIDC_CLIENT_SECRET_FILE` or `OIDC_CLIENT_SECRET` in the run configuration.
 - [ ] The IdP has `{{REDIRECT_URI}}` registered as an allowed redirect URI (exact match).
 - [ ] Scopes include `openid`.
 - [ ] Dev run: clicking "Login with &lt;IdP&gt;" redirects to the IdP; after auth the browser lands on `/oauth2/callback` and then `/dashboard` with the subject's display name visible.
@@ -261,9 +274,42 @@ The DX bootstrap rejects a non-https redirect URI unless it's `localhost`/`127.0
 (dev). Production must be https.
 
 ### Public vs confidential client
-A browser SPA / public client has no secret → use `NoneAuthentication(CLIENT_ID)` and
-rely on PKCE (`pkceRequired=true`, the default here). A server-side confidential client
-uses `ClientSecretBasic`. Never ship a secret to a public client.
+A browser SPA / public client has no secret → render `OidcClientAuth.public.java.tmpl`
+(`NoneAuthentication(CLIENT_ID)`) and rely on PKCE (`pkceRequired=true`, the default here).
+A server-side confidential client — the normal case for a Vaadin app — renders
+`OidcClientAuth.confidential.java.tmpl` (`ClientSecretBasic`). **In neither case does the
+secret appear in the source code**: a confidential client loads it at run time (next
+section). Never ship a secret to a public client, and never render a `ClientSecretBasic` with
+an empty secret.
+
+### Providing the client secret at run time
+The confidential `OidcClientAuth` reads the secret when `OidcClients` is first built (the
+first login), in this order, and refuses to start the login flow when none is usable:
+
+1. **Secret file (recommended):** the path in the system property
+   `{{APP_PREFIX}}.oidc.client-secret-file`, else in the environment variable
+   `OIDC_CLIENT_SECRET_FILE` — for example a Kubernetes or Docker secret mounted as a file.
+   The file must be a regular file (a symbolic link is refused), at most 4096 bytes of UTF-8,
+   and on POSIX systems `rw-------` and owned by the user the application runs as. One
+   trailing line break is removed.
+   ```bash
+   umask 077 && printf '%s' "$SECRET_FROM_THE_IDP" > /run/secrets/oidc-client-secret
+   java -D{{APP_PREFIX}}.oidc.client-secret-file=/run/secrets/oidc-client-secret -jar app.jar
+   ```
+2. **Environment variable `OIDC_CLIENT_SECRET`:** a weaker alternative for container
+   platforms without file secrets — the environment of a process is visible to more tools
+   than a file readable by its owner only.
+
+Nothing configured, an empty value, or a file that fails a check: `clientAuth()` throws an
+`IllegalStateException` that names the property and the variables but never the value. There
+is no fallback to an empty secret. Rotating the secret means replacing the file or variable
+and restarting; no rebuild.
+
+**Projects generated before 00.84.30** carry the secret as a literal in `OidcClients.java`.
+Re-render `OidcClients`, `OidcClientAuth` and `OidcBootstrapExtension`, provide the secret
+file or variable in every deployment, **rotate the secret at the IdP** (the old one is in the
+Git history and in every built archive), remove the literal from the history (for example with
+`git filter-repo`) and withdraw the old artefacts.
 
 ### Vendor claim differences
 Roles live in different claims per IdP (Keycloak `realm_access.roles`, Entra
@@ -302,10 +348,12 @@ orchestration.
 
 ## Compact procedural recipe
 1. Confirm `jcustos-vaadin` ran (bootstrap SPI + views present).
-2. Extract slots (vendor, issuer, clientId, secret/public, redirect URI). Ask if >1 missing.
+2. Extract slots (vendor, issuer, clientId, client type confidential/public, redirect URI).
+   Ask if >1 missing. Never ask for the client secret.
 3. Merge `pom-snippet.xml.tmpl` (oidc + oauth2(+vaadin) + jwt + vendor module).
-4. Render `OidcClients`, `OidcBootstrapExtension`, `OidcLoginView`,
-   `OidcCallbackView`, `OidcLogoutView`.
+4. Render `OidcClients`, one `OidcClientAuth` variant (per client type),
+   `OidcBootstrapExtension`, `OidcLoginView`, `OidcCallbackView`, `OidcLogoutView`; for a
+   confidential client tell the user where to provide the secret at run time.
 5. Append the `OidcBootstrapExtension` line to the `BootstrapExtension` services file.
 6. Replace `MyLoginView` with `OidcLoginView` (or add a button) and point the
    `MainLayout` sign-in action at `/login`; the sign-out action navigates to

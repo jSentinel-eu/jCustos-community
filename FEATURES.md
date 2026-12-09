@@ -885,6 +885,29 @@ Argon2id), und der Build blieb grün.
 | `scripts/gate.sh` | `preflight` schlägt bei abweichenden Versionsangaben fehl; die Stufe `skills` meldet abweichende installierte Kopien als WARN |
 | `deploy-jsentinel.sh`, `clean-bundle-for-central.sh` | Verweigern ein Release, solange Versionsangaben oder installierte Kopien abweichen |
 
+### OIDC-Skill: Client-Secret nur zur Laufzeit (seit V00.84.30)
+
+Seit **V00.84.30** (SB36, CWE-798, CWE-540) schreibt der Skill `jcustos-vaadin-oidc` das
+Client-Secret eines vertraulichen Clients nicht mehr als String-Literal in das generierte
+`OidcClients.java`; bis V00.84.20 erfragte der Agent das Secret und setzte es über den
+Slot `{{CLIENT_SECRET}}` in den Quelltext und damit in Versionsverwaltung und Class-Files.
+Der Slot entfällt. Der neue Slot `{{CLIENT_AUTH}}` (`confidential` | `public`) wählt eine der
+beiden Vorlagen `OidcClientAuth.confidential.java.tmpl` bzw. `OidcClientAuth.public.java.tmpl`:
+
+| Variante | Verhalten |
+|---|---|
+| `confidential` | `ClientSecretBasic` mit `SecretValue.ofChars(...)`; das Secret kommt aus der Datei, die die System-Property `{{APP_PREFIX}}.oidc.client-secret-file` oder die Umgebungsvariable `OIDC_CLIENT_SECRET_FILE` nennt (reguläre Datei, kein Symlink, höchstens 4096 Byte UTF-8, auf POSIX `rw-------` und Eigentümer = Prozessbenutzer), sonst aus `OIDC_CLIENT_SECRET`. Fehlt es oder scheitert eine Prüfung, wirft `clientAuth()` eine `IllegalStateException`, die die Namen, nie den Wert nennt; kein Rückfall auf ein leeres Secret |
+| `public` | `NoneAuthentication(CLIENT_ID)`, PKCE trägt den Nachweis; nie ein `ClientSecretBasic` mit leerem Secret |
+
+`OidcClients` wertet die Client-Authentisierung einmal aus und stellt sie als
+`OidcClients.get().clientAuthentication()` bereit; die frühere öffentliche statische Methode
+`OidcClients.clientAuth()` entfällt, und `OidcBootstrapExtension` zeichnet die
+Client-Authentisierung nicht mehr auf (sie war wirkungslos, SB41). Bereits erzeugte Projekte
+rendern die drei Dateien neu, stellen Datei oder Variable im Deployment bereit, rotieren das
+Secret beim Identity Provider und bereinigen die Git-Historie. Regressionstest:
+`OidcClientAuthSkillTemplateTest` in `jCustos-identity-oidc-vaadin` rendert und kompiliert die
+Vorlagen und durchsucht alle Skills nach Secret-Slots.
+
 ---
 
 ## 14. Test-Infrastruktur

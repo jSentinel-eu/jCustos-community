@@ -1,0 +1,22 @@
+package {{BASE_PACKAGE}}.security.oidc;
+
+import eu.jsentinel.jcustos.oauth2.api.ClientAuthentication;
+
+/**
+ * Client authentication of a PUBLIC client: no secret exists, the client identifies itself by
+ * its {@code client_id} only and PKCE carries the proof of possession (the flow in
+ * {@link OidcClients} always requires PKCE). Never configure a secret for a public client.
+ *
+ * <p>{@link OidcClients} calls {@link #clientAuth()} once and shares the result; other code
+ * reaches it through {@code OidcClients.get().clientAuthentication()}.
+ */
+final class OidcClientAuth {
+
+  private OidcClientAuth() {
+  }
+
+  /** The client authentication of this public client. */
+  static ClientAuthentication clientAuth() {
+    return new ClientAuthentication.NoneAuthentication(OidcClients.CLIENT_ID);
+  }
+}

@@ -1,0 +1,248 @@
+package {{BASE_PACKAGE}}.security.oidc;
+
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
+import eu.jsentinel.jcustos.oauth2.api.ClientAuthentication;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemException;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.Set;
+import java.util.function.UnaryOperator;
+
+/**
+ * Client authentication of a CONFIDENTIAL client ({@code client_secret_basic}).
+ *
+ * <p>The client secret is never part of the source code, the version control or the built
+ * archive (SB36, CWE-798, CWE-540). It is read at run time, in this order:
+ * <ol>
+ *   <li>the file named by the system property {@value #SECRET_FILE_PROPERTY}, else by the
+ *       environment variable {@value #SECRET_FILE_ENV} — the recommended way (a Kubernetes or
+ *       Docker secret mounted as a file). The file must be a regular file, not a symbolic
+ *       link, at most {@value #MAX_SECRET_FILE_BYTES} bytes of UTF-8, and on POSIX systems
+ *       readable by its owner only ({@code rw-------}) and owned by the user this process runs
+ *       as. One trailing line break is removed;</li>
+ *   <li>else the environment variable {@value #SECRET_ENV} — a weaker alternative for
+ *       container platforms without file secrets: the environment of a process is visible to
+ *       more tools than a file readable by its owner only.</li>
+ * </ol>
+ * Neither set, an empty value or a file that fails a check: {@link #clientAuth()} throws an
+ * {@link IllegalStateException} naming the property and the variables, never the value. There
+ * is no fallback to an empty secret.
+ *
+ * <p>{@link OidcClients} calls {@link #clientAuth()} once and shares the result; other code
+ * reaches it through {@code OidcClients.get().clientAuthentication()}.
+ *
+ * <p>Rotating the secret means replacing the file (or the variable) and restarting the
+ * application; no rebuild is needed.
+ */
+final class OidcClientAuth {
+
+  /** System property naming the file that holds the client secret. */
+  static final String SECRET_FILE_PROPERTY = "{{APP_PREFIX}}.oidc.client-secret-file";
+  /** Environment variable naming the file that holds the client secret. */
+  static final String SECRET_FILE_ENV = "OIDC_CLIENT_SECRET_FILE";
+  /** Environment variable holding the client secret itself (weaker alternative). */
+  static final String SECRET_ENV = "OIDC_CLIENT_SECRET";
+  /** Upper bound for the secret file. */
+  static final int MAX_SECRET_FILE_BYTES = 4_096;
+
+  private static final Set<PosixFilePermission> GROUP_OR_OTHERS = EnumSet.of(
+      PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_WRITE,
+      PosixFilePermission.GROUP_EXECUTE,
+      PosixFilePermission.OTHERS_READ, PosixFilePermission.OTHERS_WRITE,
+      PosixFilePermission.OTHERS_EXECUTE);
+
+  private OidcClientAuth() {
+  }
+
+  /**
+   * The client authentication, with the secret read from the system properties and the
+   * environment of this process.
+   *
+   * @throws IllegalStateException when no usable secret is configured
+   */
+  static ClientAuthentication clientAuth() {
+    return clientAuth(System::getProperty, System::getenv);
+  }
+
+  /**
+   * The client authentication, with the secret read through the given lookups.
+   *
+   * @param systemProperty looks up a system property, {@code null} when unset
+   * @param environment looks up an environment variable, {@code null} when unset
+   * @throws IllegalStateException when no usable secret is configured
+   */
+  static ClientAuthentication clientAuth(UnaryOperator<String> systemProperty,
+                                         UnaryOperator<String> environment) {
+    char[] secret = readSecret(systemProperty, environment);
+    try {
+      return new ClientAuthentication.ClientSecretBasic(OidcClients.CLIENT_ID,
+          SecretValue.ofChars(secret));
+    } finally {
+      Arrays.fill(secret, '\0');
+    }
+  }
+
+  private static char[] readSecret(UnaryOperator<String> systemProperty,
+                                   UnaryOperator<String> environment) {
+    String file = systemProperty.apply(SECRET_FILE_PROPERTY);
+    String fileSource = "system property " + SECRET_FILE_PROPERTY;
+    if (file == null || file.isBlank()) {
+      file = environment.apply(SECRET_FILE_ENV);
+      fileSource = "environment variable " + SECRET_FILE_ENV;
+    }
+    if (file != null && !file.isBlank()) {
+      return readSecretFile(file, fileSource);
+    }
+    String value = environment.apply(SECRET_ENV);
+    if (value != null && !value.isEmpty()) {
+      return value.toCharArray();
+    }
+    throw new IllegalStateException("No OIDC client secret configured for the confidential client "
+        + OidcClients.CLIENT_ID + ": set the system property " + SECRET_FILE_PROPERTY
+        + " or the environment variable " + SECRET_FILE_ENV
+        + " to a file readable by its owner only, or the environment variable " + SECRET_ENV
+        + ". The secret is never part of the source code.");
+  }
+
+  private static char[] readSecretFile(String file, String source) {
+    Path path;
+    try {
+      path = Path.of(file);
+    } catch (InvalidPathException invalid) {
+      throw refused(source, "is not a valid path");
+    }
+    ByteBuffer bytes = ByteBuffer.allocate(MAX_SECRET_FILE_BYTES + 1);
+    try {
+      BasicFileAttributes checked = checkTrusted(path, source);
+      try (SeekableByteChannel channel = Files.newByteChannel(path,
+          Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+        BasicFileAttributes opened =
+            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!opened.isRegularFile()
+            || (checked.fileKey() != null && !checked.fileKey().equals(opened.fileKey()))) {
+          throw refused(source, "names a file that was replaced while it was checked");
+        }
+        int read;
+        do {
+          read = channel.read(bytes);
+        } while (read >= 0 && bytes.hasRemaining());
+      } catch (FileSystemException linkOrRace) {
+        throw refused(source, "names a file that could not be opened without following a link");
+      }
+      if (bytes.position() > MAX_SECRET_FILE_BYTES) {
+        throw refused(source, "names a file larger than " + MAX_SECRET_FILE_BYTES + " bytes");
+      }
+      bytes.flip();
+      char[] secret = decode(bytes, source);
+      if (secret.length == 0) {
+        throw refused(source, "names an empty file");
+      }
+      return secret;
+    } catch (IOException unreadable) {
+      throw refused(source, "names a file that cannot be read ("
+          + unreadable.getClass().getSimpleName() + ")");
+    } finally {
+      Arrays.fill(bytes.array(), (byte) 0);
+    }
+  }
+
+  /** Regular file, no link; on POSIX owner-only permissions and owned by this process's user. */
+  private static BasicFileAttributes checkTrusted(Path path, String source) throws IOException {
+    if (!path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      BasicFileAttributes basic =
+          Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (!basic.isRegularFile()) {
+        throw refused(source, "does not name a regular file (a symbolic link is refused)");
+      }
+      return basic;
+    }
+    PosixFileAttributes attributes =
+        Files.readAttributes(path, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (!attributes.isRegularFile()) {
+      throw refused(source, "does not name a regular file (a symbolic link is refused)");
+    }
+    Set<PosixFilePermission> excess = EnumSet.copyOf(GROUP_OR_OTHERS);
+    excess.retainAll(attributes.permissions());
+    if (!excess.isEmpty()) {
+      throw refused(source, "names a file accessible beyond its owner (permissions "
+          + PosixFilePermissions.toString(attributes.permissions()) + "; use rw-------)");
+    }
+    if (!processUser(path).equals(attributes.owner())) {
+      throw refused(source, "names a file that does not belong to the user this process runs as");
+    }
+    return attributes;
+  }
+
+  /**
+   * The user this process runs as: looked up by {@code user.name}; where that name has no
+   * entry in the user database (a container running under an arbitrary uid), the owner of a
+   * temporary probe file is used instead.
+   */
+  private static UserPrincipal processUser(Path path) throws IOException {
+    try {
+      return path.getFileSystem().getUserPrincipalLookupService()
+          .lookupPrincipalByName(System.getProperty("user.name"));
+    } catch (IOException | RuntimeException lookupFailed) {
+      // fall through to the probe
+    }
+    Path probe = Files.createTempFile(".oidc-owner-", ".probe",
+        PosixFilePermissions.asFileAttribute(EnumSet.of(
+            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)));
+    try {
+      return Files.getOwner(probe, LinkOption.NOFOLLOW_LINKS);
+    } finally {
+      Files.deleteIfExists(probe);
+    }
+  }
+
+  /** Strict UTF-8; one trailing line break ({@code \n} or {@code \r\n}) is removed. */
+  private static char[] decode(ByteBuffer bytes, String source) {
+    CharBuffer chars = null;
+    try {
+      chars = StandardCharsets.UTF_8.newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(bytes);
+      int end = chars.limit();
+      if (end > 0 && chars.get(end - 1) == '\n') {
+        end--;
+        if (end > 0 && chars.get(end - 1) == '\r') {
+          end--;
+        }
+      }
+      char[] secret = new char[end];
+      chars.get(0, secret, 0, end);
+      return secret;
+    } catch (CharacterCodingException notUtf8) {
+      throw refused(source, "names a file that is not UTF-8 text");
+    } finally {
+      if (chars != null && chars.hasArray()) {
+        Arrays.fill(chars.array(), '\0');
+      }
+    }
+  }
+
+  /** The message names where the secret was looked for, never the secret itself. */
+  private static IllegalStateException refused(String source, String reason) {
+    return new IllegalStateException("The OIDC client secret was not loaded: the " + source
+        + " " + reason + ". The client authentication is not created without a secret.");
+  }
+}

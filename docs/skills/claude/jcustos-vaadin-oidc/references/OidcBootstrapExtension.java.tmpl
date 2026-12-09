@@ -15,6 +15,11 @@ import java.net.URI;
  * {@code install()} reports {@code dx/oidc-recorded-not-wired}: a WARNING, and an ERROR that
  * stops the boot in STRICT. In a STRICT application leave this extension unregistered; the
  * login runs through {@link OidcClients} either way.
+ *
+ * <p>The client authentication is not recorded here (SB36): the record has no effect, and the
+ * secret of a confidential client is read once, by {@link OidcClients}, when the first login
+ * needs it. Code that needs the client authentication uses
+ * {@code OidcClients.get().clientAuthentication()}.
  */
 public final class OidcBootstrapExtension implements BootstrapExtension {
 
@@ -27,7 +32,6 @@ public final class OidcBootstrapExtension implements BootstrapExtension {
   public void contributeOidc(OidcBootstrap o) {
     o.issuer(OidcClients.ISSUER)
         .clientId(OidcClients.CLIENT_ID)
-        .clientAuthentication(OidcClients.clientAuth())
         .redirectUri(URI.create(OidcClients.REDIRECT_URI))
         .scope({{SCOPES}})
         .vendor({{VENDOR_PROFILE}}.INSTANCE);
