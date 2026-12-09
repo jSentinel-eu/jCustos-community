@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.policy.spi;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
@@ -89,7 +90,11 @@ public interface ResourceResolverRegistry {
    * it resolves through {@link ResourceResolver#resolve(ResourceRef)} and
    * reads {@link ResourceResolver#tenantOf(Object)}. A resolver that throws
    * or answers {@code null} counts as {@link StoredTenant.NotFound}, so a
-   * tenant check denies rather than falls back to the claimed tenant.
+   * tenant check denies rather than falls back to the claimed tenant. The
+   * WARN line for a throwing resolver names the failure by its class only and
+   * carries the resource type and id scrubbed of line and field separators
+   * and bounded ({@link LogFieldScrubber#scrubAndBound(String)}; RF02,
+   * CWE-532, CWE-117).
    *
    * @param ref non-{@code null} reference
    * @return {@link StoredTenant.Stored} with the stored tenant,
@@ -122,9 +127,12 @@ public interface ResourceResolverRegistry {
           : StoredTenant.stored(tenant.get());
     } catch (RuntimeException failure) {
       // SB16: an unanswerable tenant question must deny, never fall back to the claim (cf. ER32)
+      // RF02 (CWE-532, CWE-117): the resolver's message may quote a JDBC URL or credentials, and
+      // the id usually comes from the request - class name only, identifiers scrubbed
       HasLogger.staticLogger().warn("ResourceResolver for type '{}' failed to resolve the stored "
-          + "tenant of resource '{}'; treating it as not found", ref.resourceType(),
-          ref.resourceId(), failure);
+              + "tenant of resource '{}' ({}); treating it as not found",
+          LogFieldScrubber.scrubAndBound(ref.resourceType()),
+          LogFieldScrubber.scrubAndBound(ref.resourceId()), failure.getClass().getName());
       return StoredTenant.notFound();
     }
   }

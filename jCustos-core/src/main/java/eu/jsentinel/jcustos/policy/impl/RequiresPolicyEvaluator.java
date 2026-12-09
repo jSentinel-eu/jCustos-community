@@ -17,8 +17,9 @@
 package eu.jsentinel.jcustos.policy.impl;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
-import eu.jsentinel.jcustos.audit.PolicyEvaluated;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.PolicyEvaluated;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
@@ -168,6 +169,12 @@ public final class RequiresPolicyEvaluator
    * {@link JCustosPolicies#RESOURCE_TENANT_KEY} when the resolver declares
    * one; empty when the reference does not resolve. A failing registry
    * yields an empty map, so tenant and attribute checks deny.
+   *
+   * <p>RF02 (CWE-532, CWE-117): the WARN line names the failure by its class
+   * only - a resolver's message may quote a JDBC URL or credentials - and
+   * carries the request-supplied resource type and id scrubbed of line and
+   * field separators and cut to {@link LogFieldScrubber#MAX_BOUNDED_LENGTH}
+   * characters ({@link LogFieldScrubber#scrubAndBound(String)}).
    */
   private static Map<String, Object> resolvedAttributes(ResourceRef ref) {
     try {
@@ -183,7 +190,9 @@ public final class RequiresPolicyEvaluator
       return resolved;
     } catch (RuntimeException failure) {
       HasLogger.staticLogger().warn("Attributes of resource '{}' of type '{}' could not be "
-          + "resolved; the policy sees none", ref.resourceId(), ref.resourceType(), failure);
+              + "resolved ({}); the policy sees none",
+          LogFieldScrubber.scrubAndBound(ref.resourceId()),
+          LogFieldScrubber.scrubAndBound(ref.resourceType()), failure.getClass().getName());
       return Map.of();
     }
   }
@@ -201,9 +210,11 @@ public final class RequiresPolicyEvaluator
           label,
           reason));
     } catch (RuntimeException auditFailure) {
-      // never block authorisation because the audit sink failed - but say so (SB11, CWE-778)
-      HasLogger.staticLogger().warn("PolicyEvaluated for policy '{}' ({}) could not be published",
-          context.policyName(), label, auditFailure);
+      // never block authorisation because the audit sink failed - but say so (SB11, CWE-778);
+      // RF02 (CWE-532, CWE-117): the sink's message may quote the event, so only its class
+      HasLogger.staticLogger().warn("PolicyEvaluated for policy '{}' ({}) could not be "
+              + "published ({})", LogFieldScrubber.scrubAndBound(context.policyName()), label,
+          auditFailure.getClass().getName());
     }
   }
 
