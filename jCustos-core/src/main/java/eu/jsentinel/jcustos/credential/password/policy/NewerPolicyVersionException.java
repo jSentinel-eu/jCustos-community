@@ -27,7 +27,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 /**
  * Thrown by {@link DefaultPasswordHashValidator} when a stored envelope
  * carries a policy version newer than the active policy's and the policy
- * asks for such envelopes to be refused
+ * refuses such envelopes, which is the default
  * ({@link PasswordHashPolicy#rejectNewerPolicyVersions()}, SB25, CWE-693,
  * CWE-703).
  *

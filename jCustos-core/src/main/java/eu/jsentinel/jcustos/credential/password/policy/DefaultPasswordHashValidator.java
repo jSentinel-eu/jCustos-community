@@ -53,15 +53,16 @@ import java.util.Objects;
  *
  * <p><strong>Envelopes of a newer policy version (SB25, CWE-693, CWE-703,
  * since 00.84.30).</strong> An envelope whose policy version is higher than
- * the active policy's is validated like any other: it verifies when its
- * algorithm is acceptable and its parameters lie within the active bounds.
- * Only a policy with {@link PasswordHashPolicy#rejectNewerPolicyVersions()}
- * refuses it, with a {@link NewerPolicyVersionException}; a single version is
- * refused through {@link PasswordHashPolicy#rejectedPolicyVersions()}. Until
- * 00.84.30 every newer envelope was refused, so rolling back a policy version
- * increment, or a node still running the previous policy during a rolling
- * deployment, rejected every account rehashed in the meantime as if its
- * password were wrong.</p>
+ * the active policy's is refused by default, as before, but now with a
+ * {@link NewerPolicyVersionException} so that the pipeline can tell it apart
+ * from a damaged hash. A policy whose
+ * {@link PasswordHashPolicy#rejectNewerPolicyVersions()} returns
+ * {@code false} validates it like any other: it verifies when its algorithm
+ * is acceptable and its parameters lie within the active bounds, and a single
+ * version is refused through {@link PasswordHashPolicy#rejectedPolicyVersions()}.
+ * Without that switch, rolling back a policy version increment, or a node
+ * still running the previous policy during a rolling deployment, rejects
+ * every account rehashed in the meantime.</p>
  */
 public final class DefaultPasswordHashValidator implements PasswordHashValidator {
 
@@ -108,9 +109,10 @@ public final class DefaultPasswordHashValidator implements PasswordHashValidator
     // verifiable so the user can log in and the pipeline can rehash to
     // the active policy's preferred provider. Whether the provider is
     // still preferred is decided by the rehash engine, not here.
-    // SB25: the policy version is a label; the algorithm and parameter checks
-    // carry the protection. A newer label alone is refused only on request,
-    // so a rollback or a rolling deployment does not lock out rehashed users.
+    // SB25: a newer label is refused by default, as before, but with its own
+    // exception. A policy that opts out leaves the protection to the
+    // algorithm and parameter checks, so a rollback or a rolling deployment
+    // does not lock out rehashed users.
     if (envelope.policyVersion() > policy.policyVersion()
         && policy.rejectNewerPolicyVersions()) {
       throw new NewerPolicyVersionException(

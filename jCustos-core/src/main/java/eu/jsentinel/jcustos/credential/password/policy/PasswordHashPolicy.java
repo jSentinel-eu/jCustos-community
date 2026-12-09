@@ -56,13 +56,14 @@ public interface PasswordHashPolicy {
    *
    * <p>An envelope with a <em>newer</em> version &mdash; written by a node
    * that already runs the next policy, or before a rollback to this one
-   * &mdash; is not rehashed and, since 00.84.30 (SB25), verifies as long as
-   * its algorithm is acceptable and its parameters lie within this policy's
-   * bounds; {@link #rejectNewerPolicyVersions()} refuses it instead. Until
-   * 00.84.30 it was always refused, as if the password were wrong, so rolling
-   * back a version increment locked out every account rehashed in the
-   * meantime. A node running an older jCustos release still refuses it:
-   * roll out a version increment in two stages in a cluster (see the
+   * &mdash; is not rehashed. By default it is refused, as before 00.84.30,
+   * but since 00.84.30 (SB25) the refusal is reported as its own internal
+   * type with a WARN line instead of looking like a wrong password. A policy
+   * that sets {@link #rejectNewerPolicyVersions()} to {@code false} verifies
+   * it as long as its algorithm is acceptable and its parameters lie within
+   * this policy's bounds. Without that, rolling back a version increment
+   * locks out every account rehashed in the meantime: where a rollback must
+   * stay possible, roll out a version increment in two stages (see the
    * algorithm-compromise playbook).</p>
    */
   int policyVersion();
@@ -168,18 +169,21 @@ public interface PasswordHashPolicy {
    * {@code VERIFICATION_FAILED_NEWER_POLICY_VERSION} and logs both versions
    * at WARN; the public outcome stays {@code INVALID_CREDENTIALS}.
    *
-   * <p>For operators who want every node to refuse hashes from a policy it
-   * does not know. Mind that a rollback of a version increment then locks
-   * out every account rehashed since. Default: {@code false} &mdash; a newer
-   * envelope verifies when its algorithm and parameters satisfy this
-   * policy. Until 00.84.30 the refusal was unconditional.</p>
+   * <p>Default: {@code true} &mdash; the behaviour of 00.84.20 and earlier,
+   * kept for custom implementations as well. Mind that a rollback of a
+   * version increment then locks out every account rehashed since.
+   * Operators who need such a rollback, or nodes that still run the previous
+   * policy during a rolling deployment, return {@code false} on the older
+   * nodes: a newer envelope then verifies when its algorithm and parameters
+   * satisfy this policy (two-stage roll-out, see the algorithm-compromise
+   * playbook). Until 00.84.30 the refusal was unconditional.</p>
    *
    * @return {@code true} to refuse envelopes of a newer policy version
    * @since 00.84.30
    */
   @ExperimentalJCustosApi
   default boolean rejectNewerPolicyVersions() {
-    return false;
+    return true;
   }
 
   /**
@@ -199,8 +203,8 @@ public interface PasswordHashPolicy {
    * Envelopes whose {@code policyVersion} appears here fail validation
    * outright; other versions remain verifiable (and are flagged for rehash
    * if they are below the active policy version). Since 00.84.30 (SB25) this
-   * set also refuses a single newer version, without
-   * {@link #rejectNewerPolicyVersions()}.
+   * set also refuses a single newer version when
+   * {@link #rejectNewerPolicyVersions()} is {@code false}.
    *
    * <p>Default: empty (no policy versions explicitly rejected).</p>
    */

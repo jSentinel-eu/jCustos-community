@@ -44,16 +44,19 @@ CWE-693 (Protection Mechanism Failure)
 login after the increment rehashes the account under the new policy
 version and parameters. A node that still runs the previous policy -
 the old half of a rolling deployment, or every node after a rollback -
-then has to verify that hash. It refuses it as `INVALID_CREDENTIALS`,
-indistinguishable from a wrong password for the user, when it runs a
-jCustos release up to 00.84.20 (which refuses every newer policy
-version), when its policy sets `rejectNewerPolicyVersions(true)`, or
-when the new algorithm or parameters lie outside its policy's bounds. In
-a cluster, and wherever a rollback must stay possible:
+then has to verify that hash. By default it refuses it as
+`INVALID_CREDENTIALS`, indistinguishable from a wrong password for the
+user: newer policy versions are rejected by default
+(`rejectNewerPolicyVersions` is `true`, as in every release up to
+00.84.20). It also refuses it when it runs a jCustos release up to
+00.84.20, or when the new algorithm or parameters lie outside its
+policy's bounds. In a cluster, and wherever a rollback must stay
+possible:
 
 1. **Stage 1 - accept.** Roll out a release on jCustos 00.84.30 or later
    whose policy still prefers the current algorithm, parameters and
-   `policyVersion`, but already accepts the new ones: add the new
+   `policyVersion`, but already accepts the new ones: set
+   `rejectNewerPolicyVersions(false)` on the policy builder, add the new
    algorithm with `addAcceptableAlgorithm` and raise the maximum
    parameters so that the new values fit. Nothing is rehashed yet.
 2. **Stage 2 - prefer.** Once every node runs stage 1, roll out the
@@ -67,9 +70,10 @@ Since 00.84.30 a refusal caused by the newer version alone is reported
 internally as `VERIFICATION_FAILED_NEWER_POLICY_VERSION`, and the WARN line
 `credential/verification-system-failure` names the envelope's and the
 active policy version, so a lock-out by a rollback can be told apart from
-a wave of wrong passwords. Do not set `rejectNewerPolicyVersions(true)`
-unless no node may ever accept a hash from a policy it does not know; a
-single version is refused with `rejectPolicyVersion(n)`.
+a wave of wrong passwords. Turning the refusal off is an explicit
+decision: leave `rejectNewerPolicyVersions` at its default `true` where no
+node may accept a hash from a policy it does not know. With `false`, a
+single version can still be refused with `rejectPolicyVersion(n)`.
 
 **Raising a parameter minimum (SB24, since 00.84.30).** The policy's
 `minimumParameters` bound newly written hashes. A stored hash below a
@@ -158,9 +162,10 @@ Rolling back the policy version *upgrade* is only conditionally
 reversible (see `rollback-boundaries.md`). Before the first rehash it is
 harmless. Afterwards the previous policy must verify the rehashed
 envelopes: that holds only if the previous release runs jCustos 00.84.30
-or later without `rejectNewerPolicyVersions(true)` and its policy accepts
-the new algorithm and parameters - which is exactly what stage 1 of the
-two-stage roll-out above provides. Otherwise every account that logged in
+or later, its policy sets `rejectNewerPolicyVersions(false)` (the default
+`true` refuses newer versions) and accepts the new algorithm and
+parameters - which is exactly what stage 1 of the two-stage roll-out
+above provides. Otherwise every account that logged in
 under the new policy fails with `INVALID_CREDENTIALS` until the new policy
 is deployed again. Until 00.84.30 this section claimed the upgrade could
 always be rolled back (SB25). You **cannot** roll back individual
@@ -170,9 +175,10 @@ envelopes once a verification has rehashed them.
 
 - [ ] Decide new algorithm + parameters.
 - [ ] In a cluster or where a rollback must stay possible: first roll
-      out a policy (on jCustos 00.84.30 or later) that accepts the new
-      algorithm and parameters but still prefers the old ones, on
-      every node (SB25).
+      out a policy (on jCustos 00.84.30 or later) with
+      `rejectNewerPolicyVersions(false)` that accepts the new algorithm
+      and parameters but still prefers the old ones, on every node
+      (SB25).
 - [ ] Increment `policyVersion`; mark old algorithm deprecated.
 - [ ] Deploy the new policy.
 - [ ] Watch for `VERIFICATION_FAILED_NEWER_POLICY_VERSION` in the

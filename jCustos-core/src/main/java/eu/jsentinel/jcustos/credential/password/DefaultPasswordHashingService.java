@@ -187,16 +187,17 @@ import java.util.Optional;
  * <p><strong>Stored hashes of a newer policy version (SB25, CWE-693, CWE-703,
  * since 00.84.30):</strong> a stored hash whose policy version is higher than
  * the active one &mdash; written by a node on the next policy, or before a
- * rollback &mdash; verifies when its algorithm and parameters satisfy the
- * active policy, and {@link #needsRehash(String)} leaves it alone. Only a
- * policy with {@link PasswordHashPolicy#rejectNewerPolicyVersions()} refuses
- * it: the dummy KDF runs as for every refusal, the public outcome stays
+ * rollback &mdash; is left alone by {@link #needsRehash(String)}. By default
+ * ({@link PasswordHashPolicy#rejectNewerPolicyVersions()}) it is refused: the
+ * dummy KDF runs as for every refusal, the public outcome stays
  * {@link PublicFailureType#INVALID_CREDENTIALS}, the internal type is
  * {@link InternalAuditEventType#VERIFICATION_FAILED_NEWER_POLICY_VERSION}, and
- * a WARN line names both versions. Until 00.84.30 every such hash was refused
- * as {@code VERIFICATION_FAILED_INVALID_PARAMETERS}, without a log line, so
- * rolling back a version increment locked out every account rehashed in the
- * meantime in a way indistinguishable from a wrong password.</p>
+ * a WARN line names both versions. A policy that sets the switch to
+ * {@code false} verifies such a hash when its algorithm and parameters
+ * satisfy the active policy, so a rollback of a version increment does not
+ * lock out the accounts rehashed in the meantime. Until 00.84.30 every such
+ * hash was refused as {@code VERIFICATION_FAILED_INVALID_PARAMETERS}, without
+ * a log line, in a way indistinguishable from a wrong password.</p>
  */
 public final class DefaultPasswordHashingService
     implements PasswordHashingService, HasLogger {

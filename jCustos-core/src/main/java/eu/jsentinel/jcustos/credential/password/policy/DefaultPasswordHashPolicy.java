@@ -236,7 +236,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     private final Set<Integer> rejectedFormatVersions = new LinkedHashSet<>();
     private final Set<Integer> rejectedPolicyVersions = new LinkedHashSet<>();
     private boolean rejectBelowMinimumOnVerify;
-    private boolean rejectNewerPolicyVersions;
+    private boolean rejectNewerPolicyVersions = true;
 
     private Builder() { }
 
@@ -301,7 +301,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
      * Marks an envelope policy version as explicitly rejected. Stored
      * envelopes whose {@code policyVersion} appears here fail
      * validation outright &mdash; an older or, since 00.84.30 (SB25)
-     * without {@link #rejectNewerPolicyVersions(boolean)}, a newer one.
+     * with {@code rejectNewerPolicyVersions(false)}, a single newer one.
      */
     public Builder rejectPolicyVersion(int policyVersion) {
       this.rejectedPolicyVersions.add(policyVersion);
@@ -325,13 +325,17 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
 
     /**
      * Whether stored envelopes whose policy version is higher than this
-     * policy's are refused on verify (SB25). Default {@code false}: such an
-     * envelope verifies when its algorithm and parameters satisfy this
-     * policy, so rolling back a version increment does not lock out the
-     * accounts rehashed in the meantime. To refuse one known version only,
-     * use {@link #rejectPolicyVersion(int)}.
+     * policy's are refused on verify (SB25). Default {@code true}, as in
+     * 00.84.20 and earlier. Set {@code false} on the nodes of the older
+     * policy when a version increment must stay reversible or is rolled out
+     * across a cluster: such an envelope then verifies when its algorithm and
+     * parameters satisfy this policy, so a rollback does not lock out the
+     * accounts rehashed in the meantime (two-stage roll-out, see the
+     * algorithm-compromise playbook). With {@code false}, one known version
+     * can still be refused through {@link #rejectPolicyVersion(int)}.
      *
-     * @param reject {@code true} to refuse every newer policy version
+     * @param reject {@code false} to verify newer policy versions within the
+     *     active bounds
      * @return this builder
      * @since 00.84.30
      */

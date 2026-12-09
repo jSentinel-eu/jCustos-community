@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -65,10 +66,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * SB25 (CWE-693, CWE-703): a stored hash written under a newer policy version
  * &mdash; after a rollback of a version increment, or on a node still running
- * the previous policy during a rolling deployment &mdash; verifies when its
- * algorithm and parameters satisfy the active policy, instead of failing as a
- * wrong password. The refusal stays available on request and is then
- * reported as its own internal type with a WARN line. Real PBKDF2 provider,
+ * the previous policy during a rolling deployment &mdash; is refused by
+ * default, as in 00.84.20, but now as its own internal type with a WARN line
+ * instead of looking like a wrong password. A policy with
+ * {@code rejectNewerPolicyVersions(false)} verifies it when its algorithm and
+ * parameters satisfy the active policy. Real PBKDF2 provider,
  * real {@link DefaultPasswordHashValidator}, real policies; the dummy service
  * is counted through a JDK proxy over the real one.
  */
@@ -152,10 +154,10 @@ class NewerPolicyVersionTest {
   }
 
   @Test
-  @DisplayName("rollback: a v2 hash verifies on a v1 node, is not rehashed, and a wrong password stays a mismatch")
+  @DisplayName("rollback with rejectNewerPolicyVersions(false): a v2 hash verifies on a v1 node, is not rehashed, and a wrong password stays a mismatch")
   void rollbackKeepsRehashedAccountsWorking() {
     String v2Hash = hashUnderV2();
-    Pipeline v1Node = pipeline(v1(b -> { }));
+    Pipeline v1Node = pipeline(v1(b -> b.rejectNewerPolicyVersions(false)));
 
     CredentialVerificationResult result = v1Node.service().verify(PASSWORD, v2Hash);
     CredentialVerificationResult.Verified verified =
@@ -173,10 +175,10 @@ class NewerPolicyVersionTest {
   }
 
   @Test
-  @DisplayName("rejectPolicyVersion(2) still refuses that version, with exactly one dummy KDF")
+  @DisplayName("with rejectNewerPolicyVersions(false), rejectPolicyVersion(2) still refuses that version, with exactly one dummy KDF")
   void explicitRejectionStays() {
     String v2Hash = hashUnderV2();
-    Pipeline v1Node = pipeline(v1(b -> b.rejectPolicyVersion(2)));
+    Pipeline v1Node = pipeline(v1(b -> b.rejectNewerPolicyVersions(false).rejectPolicyVersion(2)));
 
     CredentialVerificationResult.Failed failed = assertInstanceOf(
         CredentialVerificationResult.Failed.class, v1Node.service().verify(PASSWORD, v2Hash));
@@ -188,11 +190,11 @@ class NewerPolicyVersionTest {
   }
 
   @Test
-  @DisplayName("bounds, not the label: a v2 hash above the v1 maximum is refused for its parameters")
+  @DisplayName("with rejectNewerPolicyVersions(false) the bounds decide: a v2 hash above the v1 maximum is refused for its parameters")
   void boundsDecideNotTheVersionLabel() {
     PasswordHashPolicy raisedV2 = policy(2, 9000, 12000, b -> { });
     String v2Hash = pipeline(raisedV2).service().hash(PASSWORD).encodedHash();
-    Pipeline v1Node = pipeline(v1(b -> { }));
+    Pipeline v1Node = pipeline(v1(b -> b.rejectNewerPolicyVersions(false)));
 
     CredentialVerificationResult.Failed failed = assertInstanceOf(
         CredentialVerificationResult.Failed.class, v1Node.service().verify(PASSWORD, v2Hash));
@@ -240,9 +242,33 @@ class NewerPolicyVersionTest {
   }
 
   @Test
-  @DisplayName("the default policy does not refuse newer policy versions")
-  void defaultIsLenient() {
-    assertFalse(v1(b -> { }).rejectNewerPolicyVersions());
+  @DisplayName("the default policy is strict: a v2 hash on a default v1 node is refused as NEWER_POLICY_VERSION, one dummy KDF")
+  void defaultIsStrict() {
+    String v2Hash = hashUnderV2();
+    PasswordHashPolicy defaultV1 = v1(b -> { });
+    assertTrue(defaultV1.rejectNewerPolicyVersions());
+    Pipeline v1Node = pipeline(defaultV1);
+
+    CredentialVerificationResult.Failed failed = assertInstanceOf(
+        CredentialVerificationResult.Failed.class, v1Node.service().verify(PASSWORD, v2Hash));
+    assertEquals(PublicFailureType.INVALID_CREDENTIALS, failed.publicFailureType());
+    assertEquals(InternalAuditEventType.VERIFICATION_FAILED_NEWER_POLICY_VERSION,
+        failed.internalAuditEventType());
+    assertEquals(List.of(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR),
+        v1Node.dummyRuns());
+  }
+
+  @Test
+  @DisplayName("a custom PasswordHashPolicy without an override keeps the strict default")
+  void interfaceDefaultIsStrict() {
+    PasswordHashPolicy base = v1(b -> { });
+    PasswordHashPolicy custom = (PasswordHashPolicy) Proxy.newProxyInstance(
+        PasswordHashPolicy.class.getClassLoader(),
+        new Class<?>[] {PasswordHashPolicy.class},
+        (proxy, method, args) -> method.isDefault()
+            ? InvocationHandler.invokeDefault(proxy, method, args)
+            : method.invoke(base, args));
+    assertTrue(custom.rejectNewerPolicyVersions());
   }
 
   @Test

@@ -111,8 +111,8 @@ public enum InternalAuditEventType {
   VERIFICATION_SUCCEEDED_BELOW_MINIMUM,
   /**
    * A stored password hash was refused because its policy version is newer
-   * than the active policy's and the policy asks for such hashes to be
-   * refused ({@code PasswordHashPolicy.rejectNewerPolicyVersions()}, SB25,
+   * than the active policy's and the policy refuses such hashes, which is
+   * the default ({@code PasswordHashPolicy.rejectNewerPolicyVersions()}, SB25,
    * CWE-693, CWE-703). Typical causes are a rollback of a policy version
    * increment and a node still running the previous policy during a rolling
    * deployment. A dummy KDF runs as for every other refusal, the public

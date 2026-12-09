@@ -261,14 +261,24 @@ class DefaultPasswordHashValidatorTest {
   }
 
   @Test
-  @DisplayName("SB25: an envelope newer than the active policy version passes when it meets the bounds")
-  void newerEnvelopePolicyVersionAcceptedByDefault() {
-    assertFalse(policy.rejectNewerPolicyVersions());
-    assertNotNull(validator.validate(envelopeOfPolicyVersion(2), policy));
+  @DisplayName("Envelope newer than the active policy version is rejected")
+  void newerEnvelopePolicyVersionRejected() {
+    assertTrue(policy.rejectNewerPolicyVersions());
+    NewerPolicyVersionException e = assertThrows(NewerPolicyVersionException.class,
+        () -> validator.validate(envelopeOfPolicyVersion(2), policy));
+    assertInstanceOf(PasswordHashValidationException.class, e);
   }
 
   @Test
-  @DisplayName("SB25: rejectNewerPolicyVersions refuses a newer envelope with NewerPolicyVersionException")
+  @DisplayName("SB25: with rejectNewerPolicyVersions(false) a newer envelope passes when it meets the bounds")
+  void newerEnvelopePolicyVersionAcceptedWhenPolicyOptsOut() {
+    PasswordHashPolicy lenient = referenceBuilder().rejectNewerPolicyVersions(false).build();
+    assertFalse(lenient.rejectNewerPolicyVersions());
+    assertNotNull(validator.validate(envelopeOfPolicyVersion(2), lenient));
+  }
+
+  @Test
+  @DisplayName("SB25: rejectNewerPolicyVersions(true) refuses a newer envelope with NewerPolicyVersionException")
   void newerEnvelopePolicyVersionRejectedWhenPolicyOptsIn() {
     PasswordHashPolicy strict = referenceBuilder().rejectNewerPolicyVersions(true).build();
     NewerPolicyVersionException e = assertThrows(NewerPolicyVersionException.class,
@@ -281,9 +291,12 @@ class DefaultPasswordHashValidatorTest {
   }
 
   @Test
-  @DisplayName("SB25: rejectPolicyVersion still refuses one newer version without the switch")
+  @DisplayName("SB25: rejectPolicyVersion still refuses one newer version with rejectNewerPolicyVersions(false)")
   void explicitlyRejectedNewerVersionRefused() {
-    PasswordHashPolicy rejectsTwo = referenceBuilder().rejectPolicyVersion(2).build();
+    PasswordHashPolicy rejectsTwo = referenceBuilder()
+        .rejectNewerPolicyVersions(false)
+        .rejectPolicyVersion(2)
+        .build();
     PasswordHashValidationException e = assertThrows(PasswordHashValidationException.class,
         () -> validator.validate(envelopeOfPolicyVersion(2), rejectsTwo));
     assertFalse(e instanceof NewerPolicyVersionException);
