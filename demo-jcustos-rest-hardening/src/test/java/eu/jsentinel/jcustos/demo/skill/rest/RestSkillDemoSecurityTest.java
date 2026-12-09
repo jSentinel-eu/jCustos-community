@@ -1,10 +1,12 @@
 package eu.jsentinel.jcustos.demo.skill.rest;
 
+import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
@@ -36,9 +38,11 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.persistence.eclipsestore.JCustosStorageFactory;
 import eu.jsentinel.jcustos.persistence.eclipsestore.JCustosStoragePair;
 import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
+import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -48,6 +52,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -259,6 +264,80 @@ class RestSkillDemoSecurityTest {
   }
 
   @Test
+  @DisplayName("SB39: an idle refusal audits SessionExpired once, grants nothing and ends the session")
+  void idleRefusalIsAuditedOnceAndEndsTheSession() throws Exception {
+    String admin = http.login(ADMIN, ADMIN_PASSWORD);
+    String subjectId = String.valueOf(http.createUser(admin, "ida-idle", "Ida-pass-2026", "USER"));
+    TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofMinutes(-31)));
+    String idle;
+    try {
+      idle = http.login("ida-idle", "Ida-pass-2026");
+    } finally {
+      TokenStore.INSTANCE.useClock(Clock.systemUTC());
+    }
+    String reference = SessionRef.of(idle);
+
+    assertEquals(401, http.get("/api/whoami", idle).status());
+    assertEquals(401, http.get("/api/whoami", idle).status(), "the plain retry must stay refused");
+
+    assertEquals(1, auditEvents().stream().filter(e -> e instanceof SessionExpired x
+        && subjectId.equals(x.subjectId())
+        && SessionExpired.REASON_IDLE_TIMEOUT.equals(x.reason())).count(),
+        "exactly one SessionExpired(IdleTimeout) - the retry finds no session to expire");
+    assertTrue(auditEvents().stream().noneMatch(e -> e instanceof AccessGranted g
+        && subjectId.equals(g.subjectId())), "the idle session must be granted nothing");
+    assertTrue(TokenStore.INSTANCE.all().stream().noneMatch(s -> reference.equals(s.reference())));
+    assertTrue(SessionStoreProvider.sessionStore().findById(SessionId.of(reference)).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SB39: an accepted request records activity, so regular use keeps the session alive")
+  void acceptedRequestRecordsActivity() throws Exception {
+    TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofMinutes(-25)));
+    String token;
+    try {
+      token = http.login(USER, USER_PASSWORD);
+      TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofMinutes(-10)));
+      assertEquals(200, http.get("/api/whoami", token).status());
+    } finally {
+      TokenStore.INSTANCE.useClock(Clock.systemUTC());
+    }
+    Instant recorded = TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt();
+    // ten minutes on: 35 minutes after the login, 20 after the accepted request
+    withPolicyClockAhead(Duration.ofMinutes(10), () ->
+        assertEquals(200, http.get("/api/whoami", token).status(),
+            "the accepted request ten minutes ago must count as activity"));
+    assertTrue(TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt().isAfter(recorded),
+        "the accepted request must record activity");
+    assertEquals(200, http.get("/api/whoami", token).status());
+  }
+
+  @Test
+  @DisplayName("SB39: a request refused with 403 does not extend the session")
+  void forbiddenRequestDoesNotExtendTheSession() throws Exception {
+    TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofMinutes(-29)));
+    String token;
+    try {
+      token = http.login(USER, USER_PASSWORD);
+    } finally {
+      TokenStore.INSTANCE.useClock(Clock.systemUTC());
+    }
+    Instant loginActivity = TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt();
+
+    assertEquals(403, http.get("/api/users", token).status(), "USER may not list users");
+    assertEquals(loginActivity, TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt(),
+        "the refused request must not record activity");
+    // two minutes on, the last accepted activity (the login) is 31 minutes old
+    long expiredBefore = auditEvents().stream().filter(e -> e instanceof SessionExpired).count();
+    withPolicyClockAhead(Duration.ofMinutes(2), () ->
+        assertEquals(401, http.get("/api/whoami", token).status(),
+            "the 403 must not have kept the session alive"));
+    assertEquals(expiredBefore + 1,
+        auditEvents().stream().filter(e -> e instanceof SessionExpired).count(),
+        "the 401 must be the session-expired refusal");
+  }
+
+  @Test
   @DisplayName("JS-SEC-132: a token past its lifetime is refused")
   void expiredTokenIsRefused() throws Exception {
     TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofHours(-13)));
@@ -459,6 +538,23 @@ class RestSkillDemoSecurityTest {
   @DisplayName("JS-SEC-137: the server listens on loopback only")
   void listensOnLoopbackOnly() {
     assertTrue(server.address().getAddress().isLoopbackAddress(), server.address().toString());
+  }
+
+  /** Runs {@code check} with the session policy's clock {@code ahead} of the system clock. */
+  private static void withPolicyClockAhead(Duration ahead, ThrowingCheck check) throws Exception {
+    SessionPolicy<Object> previous = JCustosServiceResolver.sessionPolicy();
+    JCustosServiceResolver.setSessionPolicy(new TimeoutSessionPolicy<>(
+        TimeoutSessionPolicy.Config.defaults(), Clock.offset(Clock.systemUTC(), ahead), null));
+    try {
+      check.run();
+    } finally {
+      JCustosServiceResolver.setSessionPolicy(previous);
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingCheck {
+    void run() throws Exception;
   }
 
   private static List<AuditEvent> auditEvents() {

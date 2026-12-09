@@ -118,6 +118,10 @@ import java.util.Optional;
  * policy no longer rates {@code Active} (see {@link DemoSubjectResolver} and
  * {@link DemoTokenStore#revokeExpired}).
  * <p>
+ * SB39 (CWE-613): only a request the REST filter accepted records session activity
+ * ({@link DemoHttpRouter} calls {@link DemoSubjectResolver#recordActivity} from the handler);
+ * a request refused with {@code 401} or {@code 403} does not extend the session.
+ * <p>
  * SB08 (CWE-613, CWE-285): the refresh-token service checks the account on every issue and
  * rotation through a {@link CredentialStatusSignInGate} over the user store, and the
  * {@link CredentialLifecycleService} that moves account statuses revokes the subject's

@@ -151,14 +151,19 @@ Do this before anything else, and stop when it fails:
   that as `rest/session-lifetime-inert` / `rest/security-version-inert`
   (WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
   and STRICT, SB60).
-- **Record activity only for a live session (SB33, 00.84.30).**
-  `resolveSessionMetadata` returns `lastActivityAt` as it stood before
-  the request, asks the registered `SessionPolicy` about that view and
-  calls `TokenStore.touch` only on `Active`; an expired session is
-  revoked there (token and `SessionRecord`) and refused by the filter.
-  Touching first lets the refused request refresh the session, and the
-  retry with the same token is served again - the idle timeout then
-  refuses a single request and nothing more.
+- **Record activity only for an accepted request (SB33, SB39, 00.84.30).**
+  `resolveSessionMetadata` only reads: it returns `lastActivityAt` as it
+  stood before the request and asks the registered `SessionPolicy` about
+  that view; an expired session is revoked there (token and
+  `SessionRecord`) and refused by the filter, so the retry with the same
+  token is refused as well. The activity is recorded by the `Router`
+  inside the filter's handler callback, on a restricted route, before
+  the handler runs (`TokenStore.touch`, which itself leaves a session the
+  policy rates expired untouched). Recording it while the session is
+  resolved runs before the authorisation decision: the request refused
+  for idleness then refreshes the session, and a request refused with
+  `403` extends it. Applications generated before 00.84.30 take over the
+  changes in `Router`, `MyRestSubjectResolver` and `TokenStore` by hand.
 - **Login protocol.** `AuthHandler.login` runs a per-address rate
   limit, then `beforeAttempt` and exactly one of `confirmSuccess`,
   `recordFailure`, `abandonAttempt` on the registered

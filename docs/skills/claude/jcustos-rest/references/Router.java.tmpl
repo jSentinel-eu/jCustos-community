@@ -7,6 +7,8 @@ import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import {{BASE_PACKAGE}}.security.TokenStore;
+import eu.jsentinel.jcustos.rest.BearerTokenExtractor;
 import eu.jsentinel.jcustos.rest.RestAuditCorrelation;
 import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 import eu.jsentinel.jcustos.rest.RestDecisionContext;
@@ -71,6 +73,11 @@ import java.util.Set;
  *       and expired ones, audits the decision and renders every refusal
  *       through the published decision mapper (JS-SEC-086, a
  *       {@code WWW-Authenticate: Bearer} challenge on every 401).</li>
+ *   <li>Only once the filter has accepted the request on a restricted
+ *       route - the one kind of route whose session it checks - the
+ *       session's activity is recorded ({@link TokenStore#touch(String)}),
+ *       then the handler runs. A request refused with {@code 401} or
+ *       {@code 403} does not extend the session (SB39, CWE-613).</li>
  * </ol>
  *
  * <p>Handlers are {@code public static} methods with the signature
@@ -89,6 +96,8 @@ public final class Router implements HttpHandler, HasLogger {
 
   /** Exchange attribute holding the path variables of the matched route. */
   public static final String PATH_VARIABLES_ATTRIBUTE = "jcustos.pathVariables";
+
+  private static final BearerTokenExtractor BEARER = new BearerTokenExtractor();
 
   private final RestSubjectResolver resolver;
   private final List<Route> routes;
@@ -160,7 +169,13 @@ public final class Router implements HttpHandler, HasLogger {
     boolean[] invoked = {false};
     authorization.authorizeAndHandle(request, response, (req, resp) -> {
       invoked[0] = true;
-      route.invoke(exchange, resolver.resolveSubject(req).orElse(null));
+      JCustosSubject subject = resolver.resolveSubject(req).orElse(null);
+      // SB39 (CWE-613): the filter has accepted the request - record the activity now, not
+      // while the session is resolved. Only a restricted route had its session checked.
+      if (subject != null && route.checksSession()) {
+        BEARER.extract(req).ifPresent(TokenStore.INSTANCE::touch);
+      }
+      route.invoke(exchange, subject);
     }, route.method(), route.handlerClass());
     return !invoked[0];
   }
@@ -242,6 +257,15 @@ public final class Router implements HttpHandler, HasLogger {
     boolean isPublic() {
       return method.isAnnotationPresent(PublicRoute.class)
           || handlerClass.isAnnotationPresent(PublicRoute.class);
+    }
+
+    /**
+     * Whether the authorisation filter checks the session of a request
+     * to this route: a restriction annotation, no {@link PublicRoute}.
+     * Only such a request records session activity (SB39).
+     */
+    boolean checksSession() {
+      return !isPublic() && !RestAuthorizationFilter.isOpenByOmission(method, handlerClass);
     }
 
     void invoke(HttpExchange exchange, JCustosSubject subject) {

@@ -1,7 +1,10 @@
 package eu.jsentinel.jcustos.demo.skill.rest.security;
 
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -31,14 +34,29 @@ import java.util.concurrent.ConcurrentHashMap;
  * session is named everywhere else — audit, session records, the
  * admin endpoint — by {@link SessionRef#of(String)}, which cannot be
  * used as a credential (JS-SEC-117).
+ *
+ * <p>Idle and absolute lifetime are decided by the registered
+ * {@code SessionPolicy} (the library default: 30 minutes idle, 12 hours
+ * absolute), not by this store. The decision is made final in two places
+ * (SB33, SB39, CWE-613):
+ * <ul>
+ *   <li>the subject resolver revokes a session the policy no longer rates
+ *       {@code Active} on the first request it refuses, so presenting the
+ *       token again finds nothing;</li>
+ *   <li>the {@code Router} records activity ({@link #touch(String)}) only
+ *       after the authorisation filter has accepted a request on a
+ *       restricted route. A request refused with {@code 401} or
+ *       {@code 403} leaves {@code lastActivityAt} where it was.</li>
+ * </ul>
  */
 public final class TokenStore {
 
   /**
    * Hard upper bound of a token's life, matching the absolute lifetime of
-   * the library's default session policy. The policy enforces idle and
-   * absolute lifetime on every request; this bound only lets the store
-   * forget entries nobody presents any more.
+   * the library's default session policy. {@link #resolve(String)}
+   * forgets a token past it. The idle timeout is not checked here: the
+   * session policy rates every request on a restricted route, and the
+   * subject resolver revokes a session it no longer rates {@code Active}.
    */
   public static final Duration MAX_TOKEN_LIFETIME = Duration.ofHours(12);
 
@@ -88,22 +106,36 @@ public final class TokenStore {
   }
 
   /**
-   * Marks the session as active now. Call it only for a session the
-   * session policy still rates {@code Active} (SB33): touching an expired
-   * session revives it for the next request.
+   * Records that the session of {@code token} served a request now.
    *
-   * @return the session as it was <em>before</em> this call, so the idle
-   *         check sees the real gap
+   * <p>SB39 (CWE-613): call it only after the request was accepted - the
+   * {@code Router} does so inside the handler callback of the
+   * authorisation filter, never before the decision. Recording activity
+   * for a request that is then refused with {@code 401} or {@code 403}
+   * would let that request extend the session. As a second guard the
+   * store asks the registered session policy about the stored view first
+   * and leaves a session it no longer rates {@code Active} untouched
+   * (SB33): touching an expired session would revive it for the next
+   * request.
+   *
+   * @return {@code true} when the activity was recorded; {@code false}
+   *         for an unknown token or a session the policy rates expired
    */
-  public Optional<Session> touch(String token) {
-    if (token == null || token.isBlank()) return Optional.empty();
+  public boolean touch(String token) {
+    if (token == null || token.isBlank()) return false;
     Instant now = Instant.now(clock);
-    Entry[] previous = new Entry[1];
+    boolean[] recorded = {false};
     byTokenHash.computeIfPresent(hash(token), (k, current) -> {
-      previous[0] = current;
+      SessionMetadata view = new SessionMetadata(
+          String.valueOf(current.userId), current.createdAt, current.lastActivityAt);
+      if (!(JCustosServiceResolver.sessionPolicy().evaluate(view)
+          instanceof SessionPolicyDecision.Active)) {
+        return current;
+      }
+      recorded[0] = true;
       return new Entry(current.userId, current.reference, current.snapshot, current.createdAt, now);
     });
-    return previous[0] == null ? Optional.empty() : Optional.of(previous[0].view());
+    return recorded[0];
   }
 
   public void revoke(String token) {

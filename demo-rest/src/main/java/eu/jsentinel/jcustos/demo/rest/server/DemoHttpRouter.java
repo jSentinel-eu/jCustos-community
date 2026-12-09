@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.rest.RestAuditCorrelation;
 import eu.jsentinel.jcustos.rest.RestAuthenticationFilter;
 import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
+import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestHeaderLines;
 import eu.jsentinel.jcustos.rest.RestJCustosVersionFilter;
 import com.sun.net.httpserver.Headers;
@@ -55,6 +56,11 @@ import java.util.Map;
  * {@link RestAuthorizationFilter#authorizeAndHandle(eu.jsentinel.jcustos.rest.RestRequest,
  * eu.jsentinel.jcustos.rest.RestResponse, eu.jsentinel.jcustos.rest.RestHandler, Method,
  * Class)}, so a restriction on the handler class also reaches a method the class inherits.
+ * <p>
+ * SB39 (CWE-613): every handler behind the REST filters is wrapped so that it records the
+ * session's activity ({@link DemoSubjectResolver#recordActivity}) before it runs - that is,
+ * only once the filter has accepted the request. A request refused with {@code 401} or
+ * {@code 403} leaves the session's idle clock where it was.
  */
 public final class DemoHttpRouter implements HttpHandler {
 
@@ -63,6 +69,7 @@ public final class DemoHttpRouter implements HttpHandler {
 
   private final DemoHandlers handlers;
   private final DemoBootstrapHandlers bootstrapHandlers;
+  private final DemoSubjectResolver subjectResolver;
   private final RestAuthorizationFilter filter;
   private final RestAuthenticationFilter authenticationFilter;
   private final RestJCustosVersionFilter versionFilter;
@@ -95,6 +102,7 @@ public final class DemoHttpRouter implements HttpHandler {
       RestJCustosVersionFilter versionFilter) {
     this.handlers = handlers;
     this.bootstrapHandlers = bootstrapHandlers;
+    this.subjectResolver = subjectResolver;
     this.filter = new RestAuthorizationFilter(subjectResolver);
     this.authenticationFilter = new RestAuthenticationFilter(subjectResolver);
     this.versionFilter = versionFilter;
@@ -195,15 +203,15 @@ public final class DemoHttpRouter implements HttpHandler {
     }
 
     if (DemoEndpoints.ME.equals(path) && "GET".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response, handlers::me);
+      authenticationFilter.requireAuthenticated(request, response, accepted(handlers::me));
       return;
     }
     if (DemoEndpoints.OPERATIONS.equals(path) && "GET".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response, handlers::operations);
+      authenticationFilter.requireAuthenticated(request, response, accepted(handlers::operations));
       return;
     }
     if (DemoEndpoints.LOGOUT.equals(path) && "POST".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response, handlers::logout);
+      authenticationFilter.requireAuthenticated(request, response, accepted(handlers::logout));
       return;
     }
     // The "/api/documents/inspect" endpoint must be matched ahead of the
@@ -211,19 +219,19 @@ public final class DemoHttpRouter implements HttpHandler {
     // that fires.
     if (DemoEndpoints.DOCUMENTS_INSPECT.equals(path) && "GET".equals(method)) {
       filter.authorizeAndHandle(request, response,
-          handlers::inspectDocuments, inspectDocumentsMethod, HANDLER_CLASS);
+          accepted(handlers::inspectDocuments), inspectDocumentsMethod, HANDLER_CLASS);
       return;
     }
     if (DemoEndpoints.DOCUMENTS.equals(path)) {
       switch (method) {
-        case "GET" -> filter.authorizeAndHandle(request, response, handlers::listDocuments, listDocumentsMethod, HANDLER_CLASS);
-        case "POST" -> filter.authorizeAndHandle(request, response, handlers::createDocument, createDocumentMethod, HANDLER_CLASS);
+        case "GET" -> filter.authorizeAndHandle(request, response, accepted(handlers::listDocuments), listDocumentsMethod, HANDLER_CLASS);
+        case "POST" -> filter.authorizeAndHandle(request, response, accepted(handlers::createDocument), createDocumentMethod, HANDLER_CLASS);
         default -> notAllowed(response);
       }
       return;
     }
     if (path.startsWith(DemoEndpoints.DOCUMENT_BY_ID) && "DELETE".equals(method)) {
-      filter.authorizeAndHandle(request, response, handlers::deleteDocument, deleteDocumentMethod, HANDLER_CLASS);
+      filter.authorizeAndHandle(request, response, accepted(handlers::deleteDocument), deleteDocumentMethod, HANDLER_CLASS);
       return;
     }
     // V00.70 Policy-DSL — the /api/owned-documents/{id} path carries
@@ -238,30 +246,30 @@ public final class DemoHttpRouter implements HttpHandler {
               new ResourceRef(DemoOwnedDocumentResolver.RESOURCE_TYPE,
                   id, TenantId.DEFAULT));
       filter.authorizeAndHandle(request, response,
-          handlers::inspectOwnedDocument, inspectOwnedDocumentMethod, HANDLER_CLASS,
+          accepted(handlers::inspectOwnedDocument), inspectOwnedDocumentMethod, HANDLER_CLASS,
           "get", attributes);
       return;
     }
     if (DemoEndpoints.ADMIN_STATUS.equals(path) && "GET".equals(method)) {
-      filter.authorizeAndHandle(request, response, handlers::adminStatus, adminStatusMethod, HANDLER_CLASS);
+      filter.authorizeAndHandle(request, response, accepted(handlers::adminStatus), adminStatusMethod, HANDLER_CLASS);
       return;
     }
     if (DemoEndpoints.AUDIT.equals(path) && "GET".equals(method)) {
-      filter.authorizeAndHandle(request, response, handlers::auditEvents, auditEventsMethod, HANDLER_CLASS);
+      filter.authorizeAndHandle(request, response, accepted(handlers::auditEvents), auditEventsMethod, HANDLER_CLASS);
       return;
     }
     if (DemoEndpoints.ADMIN_USERS.equals(path)) {
       switch (method) {
-        case "GET" -> filter.authorizeAndHandle(request, response, handlers::listUsers, listUsersMethod, HANDLER_CLASS);
-        case "POST" -> filter.authorizeAndHandle(request, response, handlers::createUser, createUserMethod, HANDLER_CLASS);
+        case "GET" -> filter.authorizeAndHandle(request, response, accepted(handlers::listUsers), listUsersMethod, HANDLER_CLASS);
+        case "POST" -> filter.authorizeAndHandle(request, response, accepted(handlers::createUser), createUserMethod, HANDLER_CLASS);
         default -> notAllowed(response);
       }
       return;
     }
     if (path.startsWith(DemoEndpoints.ADMIN_USER_BY_NAME)) {
       switch (method) {
-        case "PUT" -> filter.authorizeAndHandle(request, response, handlers::setUserRole, setUserRoleMethod, HANDLER_CLASS);
-        case "DELETE" -> filter.authorizeAndHandle(request, response, handlers::deleteUser, deleteUserMethod, HANDLER_CLASS);
+        case "PUT" -> filter.authorizeAndHandle(request, response, accepted(handlers::setUserRole), setUserRoleMethod, HANDLER_CLASS);
+        case "DELETE" -> filter.authorizeAndHandle(request, response, accepted(handlers::deleteUser), deleteUserMethod, HANDLER_CLASS);
         default -> notAllowed(response);
       }
       return;
@@ -270,16 +278,27 @@ public final class DemoHttpRouter implements HttpHandler {
     // /revoke path before the bare /api-keys collection.
     if (DemoEndpoints.ADMIN_API_KEYS_REVOKE.equals(path) && "POST".equals(method)) {
       filter.authorizeAndHandle(request, response,
-          handlers::revokeApiKey, revokeApiKeyMethod, HANDLER_CLASS);
+          accepted(handlers::revokeApiKey), revokeApiKeyMethod, HANDLER_CLASS);
       return;
     }
     if (DemoEndpoints.ADMIN_API_KEYS.equals(path) && "POST".equals(method)) {
       filter.authorizeAndHandle(request, response,
-          handlers::createApiKey, createApiKeyMethod, HANDLER_CLASS);
+          accepted(handlers::createApiKey), createApiKeyMethod, HANDLER_CLASS);
       return;
     }
     response.status(HttpStatus.NOT_FOUND.code());
     response.body(HttpStatus.NOT_FOUND.reason());
+  }
+
+  /**
+   * The handler as the filters hand an accepted request to it: the session's activity is
+   * recorded first (SB39), then {@code handler} runs.
+   */
+  private RestHandler accepted(RestHandler handler) {
+    return (request, response) -> {
+      subjectResolver.recordActivity(request);
+      handler.handle(request, response);
+    };
   }
 
   private static void notAllowed(DemoHttpResponse response) {

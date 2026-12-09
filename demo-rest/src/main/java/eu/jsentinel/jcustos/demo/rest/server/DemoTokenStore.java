@@ -55,7 +55,9 @@ import java.util.function.Supplier;
  *   <li>{@code createdAt} — set once on {@link #issue(DemoUser)}.</li>
  *   <li>{@code lastActivityAt} — bumped on {@link #markActivity(String)}
  *       to drive {@code SessionPolicy.evaluate(SessionMetadata)} idle
- *       timeouts.</li>
+ *       timeouts. {@link DemoHttpRouter} bumps it only for a request the
+ *       REST filter has accepted (SB39), through
+ *       {@link DemoSubjectResolver#recordActivity}.</li>
  * </ul>
  *
  * <h2>Expiry (SB33, CWE-613, CWE-770)</h2>
@@ -64,10 +66,11 @@ import java.util.function.Supplier;
  * lifetime themselves; the {@code SessionPolicy} decides. Since 00.84.30 the decision is made
  * final in two places:
  * <ul>
- *   <li>{@link DemoSubjectResolver#resolveSessionMetadata} calls {@link #markActivity(String)}
- *       only for a session the policy rates {@code Active} and {@link #revoke(String)}s any
- *       other on the first refused request, so an expired token cannot be revived by
- *       presenting it again.</li>
+ *   <li>{@link DemoSubjectResolver#resolveSessionMetadata} {@link #revoke(String)}s a session
+ *       the policy no longer rates {@code Active} on the first refused request, so an expired
+ *       token cannot be revived by presenting it again. It records no activity; that happens
+ *       only after the filter has accepted a request (SB39), so neither a {@code 401} nor a
+ *       {@code 403} extends the session.</li>
  *   <li>A store built with an expiry policy
  *       ({@link #DemoTokenStore(Clock, SessionStore, Supplier)}) revokes every token that
  *       policy no longer rates {@code Active} whenever it issues a new one
@@ -241,6 +244,10 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
    * SB33 (CWE-613): the store records activity for any known token. Call this only for a
    * session the {@code SessionPolicy} still rates {@code Active}; bumping an expired session
    * revives it for the next request (see {@link DemoSubjectResolver}).
+   * <p>
+   * SB39 (CWE-613): call it only once the request was accepted - after the authorisation
+   * decision, never while the session is resolved for it. {@link DemoSubjectResolver#recordActivity}
+   * does both checks.
    */
   public Optional<Instant> markActivity(String token) {
     if (token == null || token.isBlank()) {

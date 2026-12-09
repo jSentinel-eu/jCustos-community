@@ -804,6 +804,18 @@ Sitzungsdatensätzen – auch die wegen Versionsdrift abgewiesenen Tokens, sobal
 ablaufen. Die REST-Skill-Demos und die Skill-Vorlage `MyRestSubjectResolver` folgen demselben
 Muster (`TokenStore.touch` nur bei `Active`).
 
+⚠️ **V00.84.30** (SB39, CWE-613): Nur eine angenommene Anfrage verlängert die Sitzung.
+`DemoSubjectResolver.resolveSessionMetadata` liest nur noch und vermerkt keine Aktivität mehr;
+der `DemoHttpRouter` ruft die neue Methode `DemoSubjectResolver.recordActivity(RestRequest)`
+erst im Handler auf, den der REST-Filter nach seiner Entscheidung aufruft. Eine mit `401` oder
+`403` abgewiesene Anfrage lässt `lastActivityAt` unverändert; bis V00.84.20 verlängerte auch eine
+Anfrage ohne die nötige Berechtigung die Sitzung. `recordActivity` lässt eine Sitzung, die die
+`SessionPolicy` als abgelaufen bewertet, unberührt. Die REST-Skill-Demos und die Vorlagen
+`Router`, `MyRestSubjectResolver` und `TokenStore` der Skill `jcustos-rest` folgen demselben
+Muster: Der `Router` ruft `TokenStore.touch` nach der Annahme auf einer eingeschränkten Route
+auf, `touch` liefert jetzt `boolean` statt `Optional<Session>`. Aus den Vorlagen erzeugte
+Anwendungen übernehmen die Änderung von Hand.
+
 ⚠️ **V00.84.30** (SB34, CWE-645, CWE-307): `-Djcustos.demo.rest.trusted-proxies` (IP-Literale
 oder CIDR-Bereiche, kommagetrennt) registriert beim Start
 `ClientAddressResolver.trustedProxies(...)`, sofern noch kein Resolver registriert ist; ein

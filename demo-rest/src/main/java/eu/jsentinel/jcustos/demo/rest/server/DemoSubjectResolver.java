@@ -59,16 +59,19 @@ import java.util.Set;
  * sees the actual idle gap.
  * <p>
  * SB33 (CWE-613): the resolver asks the registered {@link SessionPolicy} about that view
- * itself before it records any activity. Only a session the policy rates
- * {@link SessionPolicyDecision.Active Active} has its {@code lastActivityAt} moved to "now";
- * a session past its idle timeout or absolute lifetime is revoked on the first refused
- * request ({@link DemoTokenStore#revoke(String)} drops the token and deletes its session
- * record). The view is returned either way, so the REST filter reaches the same decision
- * and writes the {@code SessionExpired} event and the {@code 401} as before. Until 00.84.30
- * the refused request itself refreshed {@code lastActivityAt}, and the next request with the
- * same token was served again - the idle timeout only ever refused a single request. Copy
- * this order into your own resolver: record activity only for a session that is still
- * active.
+ * itself. A session past its idle timeout or absolute lifetime is revoked on the first
+ * refused request ({@link DemoTokenStore#revoke(String)} drops the token and deletes its
+ * session record). The view is returned either way, so the REST filter reaches the same
+ * decision and writes the {@code SessionExpired} event and the {@code 401} as before. Until
+ * 00.84.30 the refused request itself refreshed {@code lastActivityAt}, and the next request
+ * with the same token was served again - the idle timeout only ever refused a single request.
+ * <p>
+ * SB39 (CWE-613): {@code resolveSessionMetadata} records no activity at all. The filters ask
+ * for the metadata before they authorise the request, so activity recorded there was also
+ * recorded for a request then refused with {@code 403}. {@link DemoHttpRouter} calls
+ * {@link #recordActivity(RestRequest)} inside the handler callback, after the filter has
+ * accepted the request. Copy this order into your own resolver and router: read the session
+ * while deciding, record the activity once the request is accepted.
  * <p>
  * JS-SEC-131 (CWE-613) and JS-SEC-117 (CWE-522): {@link #resolveSessionId(RestRequest)}
  * names the session of a bearer token by its {@linkplain DemoTokenStore#sessionReference
@@ -307,24 +310,49 @@ public final class DemoSubjectResolver implements RestSubjectResolver {
     // policy needs to detect an idle timeout.
     SessionMetadata snapshot = new SessionMetadata(
         m.user().username(), m.createdAt(), m.lastActivityAt());
-    // SB33 (CWE-613): record activity only for a session the policy still rates Active.
-    // TimeoutSessionPolicy.evaluate is a pure query, so asking it here as well as in the
-    // filter audits nothing twice. An expired session is revoked now: the filter refuses
-    // this request on the same snapshot, and every later request with the token is unknown.
-    // Resolver and filter read "now" separately, so a request at the very boundary can be
-    // rated Active here and expired in the filter; its activity is then already recorded.
-    // That window is a few milliseconds wide and accepted for the demo.
-    SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
-    SessionPolicyDecision decision = policy.evaluate(snapshot);
-    if (decision instanceof SessionPolicyDecision.Active) {
-      tokens.markActivity(token.get());
-    } else {
+    // SB33 (CWE-613): an expired session is revoked now. TimeoutSessionPolicy.evaluate is a
+    // pure query, so asking it here as well as in the filter audits nothing twice; the
+    // filter refuses this request on the same snapshot, and every later request with the
+    // token is unknown. SB39: no activity is recorded here - see recordActivity.
+    SessionPolicyDecision decision = JCustosServiceResolver.sessionPolicy().evaluate(snapshot);
+    if (!(decision instanceof SessionPolicyDecision.Active)) {
       tokens.revoke(token.get());
       HasLogger.staticLogger().info("Session {} of {} revoked: {}",
           DemoTokenStore.sessionReference(token.get()), m.user().username(),
           decision.getClass().getSimpleName());
     }
     return Optional.of(snapshot);
+  }
+
+  /**
+   * Records that the bearer session of {@code request} served a request now.
+   * <p>
+   * SB39 (CWE-613): call it only after the REST filter has accepted the request - from the
+   * handler it hands the request to, as {@link DemoHttpRouter} does. Called any earlier, a
+   * request then refused with {@code 401} or {@code 403} would extend the session. As a
+   * second guard a session the registered {@link SessionPolicy} no longer rates
+   * {@link SessionPolicyDecision.Active Active} is left untouched: recording activity for it
+   * would revive it (SB33). A request without a bearer token - an API key alone, say -
+   * records nothing.
+   *
+   * @param request the accepted request
+   * @return {@code true} when activity was recorded
+   * @since 00.84.30
+   */
+  public boolean recordActivity(RestRequest request) {
+    Optional<String> token = extractToken(request);
+    Optional<DemoTokenStore.Metadata> metadata = token.flatMap(tokens::resolveMetadata);
+    if (metadata.isEmpty()) {
+      return false;
+    }
+    DemoTokenStore.Metadata m = metadata.get();
+    SessionMetadata view = new SessionMetadata(
+        m.user().username(), m.createdAt(), m.lastActivityAt());
+    if (!(JCustosServiceResolver.sessionPolicy().evaluate(view)
+        instanceof SessionPolicyDecision.Active)) {
+      return false;
+    }
+    return tokens.markActivity(token.get()).isPresent();
   }
 
   static Optional<String> extractToken(RestRequest request) {

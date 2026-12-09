@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -111,8 +112,8 @@ class DemoSessionMetadataTest {
   }
 
   @Test
-  @DisplayName("within the idle timeout resolveSessionMetadata reports the *previous* lastActivity, then bumps")
-  void resolverReportsPreviousActivityAndBumps() {
+  @DisplayName("SB39: resolveSessionMetadata only reads; recordActivity records the accepted request")
+  void resolverReadsAndRecordActivityBumps() {
     MutableClock clock = new MutableClock(T0);
     registerPolicy(clock);
     DemoTokenStore tokens = new DemoTokenStore(clock);
@@ -133,9 +134,33 @@ class DemoSessionMetadataTest {
     assertEquals(T0, snapshot.lastActivityAt(),
         "snapshot must reflect the lastActivityAt as it stood *before* this request");
 
-    // The store has bumped lastActivity to "now" so the next request observes a fresh idle gap
-    DemoTokenStore.Metadata storeAfter = tokens.resolveMetadata(token).orElseThrow();
-    assertEquals(T0.plus(Duration.ofMinutes(20)), storeAfter.lastActivityAt());
+    // SB39: resolving the session for the decision records nothing - the request may still
+    // be refused with 403
+    assertEquals(T0, tokens.resolveMetadata(token).orElseThrow().lastActivityAt(),
+        "resolveSessionMetadata must not record activity");
+
+    // The router records the activity once the filter has accepted the request
+    assertTrue(resolver.recordActivity(bearerRequest(token)));
+    assertEquals(T0.plus(Duration.ofMinutes(20)),
+        tokens.resolveMetadata(token).orElseThrow().lastActivityAt());
+  }
+
+  @Test
+  @DisplayName("SB39: recordActivity leaves an expired session alone and ignores unknown or missing tokens")
+  void recordActivityNeverRevivesAnExpiredSession() {
+    MutableClock clock = new MutableClock(T0);
+    registerPolicy(clock);
+    DemoTokenStore tokens = new DemoTokenStore(clock);
+    DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
+    String token = tokens.issue(aUser());
+
+    clock.advance(IDLE.plusMinutes(1));
+
+    assertFalse(resolver.recordActivity(bearerRequest(token)),
+        "an idle-expired session must not be refreshed");
+    assertEquals(T0, tokens.resolveMetadata(token).orElseThrow().lastActivityAt());
+    assertFalse(resolver.recordActivity(bearerRequest("unknown-token")));
+    assertFalse(resolver.recordActivity(new SimpleRestRequest("GET", "/api/me", Map.of(), Map.of())));
   }
 
   @Test
@@ -179,6 +204,8 @@ class DemoSessionMetadataTest {
       SessionMetadata snapshot = resolver.resolveSessionMetadata(bearerRequest(token)).orElseThrow();
       assertInstanceOf(SessionPolicyDecision.Active.class, policy.evaluate(snapshot),
           "activity below the idle timeout must keep the session alive at " + elapsed);
+      // the accepted request records its activity (SB39), as the router does
+      resolver.recordActivity(bearerRequest(token));
     }
     clock.advance(step);
     SessionMetadata snapshot = resolver.resolveSessionMetadata(bearerRequest(token)).orElseThrow();

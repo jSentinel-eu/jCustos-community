@@ -57,13 +57,17 @@ public final class {{SUBJECT_PREFIX}}RestSubjectResolver implements RestSubjectR
    * The session view the library's lifetime check evaluates, with
    * {@code lastActivityAt} as it stood <em>before</em> this request.
    *
-   * <p>SB33 (CWE-613): activity is recorded only for a session the
-   * registered {@code SessionPolicy} still rates {@code Active}. A session
-   * past its idle timeout or absolute lifetime is revoked here - token and
-   * session record - and the view is returned all the same, so the filter
-   * refuses this request and audits {@code SessionExpired}. Recording the
-   * activity first would let the refused request refresh the session, and
-   * the retry with the same token would be served again.
+   * <p>The method only reads; it never records activity (SB39, CWE-613).
+   * The {@code Router} records it after the authorisation filter has
+   * accepted the request, so neither a request refused for an expired
+   * session ({@code 401}) nor one refused for a missing permission
+   * ({@code 403}) extends the session.
+   *
+   * <p>SB33 (CWE-613): a session the registered {@code SessionPolicy} no
+   * longer rates {@code Active} is revoked here - token and session
+   * record - and the view is returned all the same, so the filter refuses
+   * this request and audits {@code SessionExpired} once. The retry with
+   * the same token finds no session and is refused as well.
    */
   @Override
   public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) {
@@ -76,9 +80,7 @@ public final class {{SUBJECT_PREFIX}}RestSubjectResolver implements RestSubjectR
     SessionMetadata view = new SessionMetadata(
         String.valueOf(s.userId()), s.createdAt(), s.lastActivityAt());
     SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
-    if (policy.evaluate(view) instanceof SessionPolicyDecision.Active) {
-      TokenStore.INSTANCE.touch(token.get());
-    } else {
+    if (!(policy.evaluate(view) instanceof SessionPolicyDecision.Active)) {
       TokenStore.INSTANCE.revoke(token.get());
       SessionStoreProvider.sessionStore().delete(SessionId.of(s.reference()));
     }

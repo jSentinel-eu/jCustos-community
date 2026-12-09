@@ -40,6 +40,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 
+import static com.svenruppert.dependencies.core.net.HttpStatus.FORBIDDEN;
 import static com.svenruppert.dependencies.core.net.HttpStatus.OK;
 import static com.svenruppert.dependencies.core.net.HttpStatus.UNAUTHORIZED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -51,11 +52,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * filter evaluated the policy, so the refused request moved {@code lastActivityAt} to "now"
  * and the next request with the same bearer token was served again.
  * <p>
- * The first test drives the real server over loopback with the demo's policy class on a
- * one-second idle timeout; the others drive the real {@link RestAuthenticationFilter} over
- * the real resolver and token store with a clock shared by the store and the policy.
+ * SB39 (CWE-613): only a request the filter accepted records activity. Until 00.84.30 the
+ * resolver recorded it while the filter asked for the session metadata - before the
+ * authorisation decision - so a request refused with {@code 403} extended the session too.
+ * <p>
+ * The first two tests drive the real server over loopback; the others drive the real
+ * {@link RestAuthenticationFilter} over the real resolver and token store with a clock shared
+ * by the store and the policy, recording activity in the handler as {@link DemoHttpRouter}
+ * does.
  */
-@DisplayName("Demo REST server — an idle-expired session stays expired (SB33)")
+@DisplayName("Demo REST server — an idle-expired session stays expired (SB33, SB39)")
 class DemoIdleTimeoutTest {
 
   private static final Instant T0 = Instant.parse("2026-05-10T10:00:00Z");
@@ -102,21 +108,54 @@ class DemoIdleTimeoutTest {
   }
 
   @Test
+  @DisplayName("SB39 over HTTP: a request refused with 403 records no activity; an accepted one does")
+  void forbiddenRequestDoesNotExtendTheSession() throws IOException, InterruptedException {
+    server = DemoRestServer.start(0, BootstrapConfiguration.disabled(), true);
+    CliOperationClient client = new CliOperationClient("http://localhost:" + server.port());
+    DemoSubjectResolver resolver = (DemoSubjectResolver) server.subjectResolver();
+    String token = login(client, "editor", "editor");
+    SimpleRestRequest bearer = new SimpleRestRequest(
+        "GET", "/api/me", Map.of("Authorization", "Bearer " + token), Map.of());
+    Instant atLogin = resolver.resolveSessionMetadata(bearer).orElseThrow().lastActivityAt();
+
+    assertEquals(FORBIDDEN.code(), client.call("GET", "/api/admin/status", token, null).statusCode(),
+        "the editor may not read the admin status");
+    assertEquals(atLogin, resolver.resolveSessionMetadata(bearer).orElseThrow().lastActivityAt(),
+        "the 403 must not have recorded activity");
+
+    // Half an hour after the login - and after the 403 - the session has expired.
+    JCustosServiceResolver.setSessionPolicy(new TimeoutSessionPolicy<>(
+        TimeoutSessionPolicy.Config.defaults(),
+        Clock.offset(Clock.systemUTC(), Duration.ofMinutes(31)), null));
+    assertEquals(UNAUTHORIZED.code(), client.me(token).statusCode());
+    assertEquals(UNAUTHORIZED.code(), client.me(token).statusCode(), "the retry must stay refused");
+    JCustosServiceResolver.setSessionPolicy(null);
+
+    String next = login(client, "editor", "editor");
+    SimpleRestRequest nextBearer = new SimpleRestRequest(
+        "GET", "/api/me", Map.of("Authorization", "Bearer " + next), Map.of());
+    Instant nextLogin = resolver.resolveSessionMetadata(nextBearer).orElseThrow().lastActivityAt();
+    assertEquals(OK.code(), client.call("GET", "/api/documents", next, null).statusCode());
+    assertTrue(resolver.resolveSessionMetadata(nextBearer).orElseThrow().lastActivityAt()
+        .isAfter(nextLogin), "an accepted request must record activity");
+  }
+
+  @Test
   @DisplayName("through the filter: the retry after an idle refusal is refused again")
   void retryAfterIdleRefusalIsRefused() {
     MutableClock clock = new MutableClock(T0);
     DemoSessionMetadataTest.registerPolicy(clock);
     InMemorySessionStore sessionStore = new InMemorySessionStore();
     DemoTokenStore tokens = new DemoTokenStore(clock, sessionStore);
-    RestAuthenticationFilter filter = new RestAuthenticationFilter(
-        new DemoSubjectResolver(tokens, new DemoRolePermissionMapping()));
+    DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
+    RestAuthenticationFilter filter = new RestAuthenticationFilter(resolver);
     String token = tokens.issue(DemoSessionMetadataTest.aUser());
 
-    assertEquals(OK.code(), call(filter, token));
+    assertEquals(OK.code(), call(filter, resolver, token));
     clock.advance(Duration.ofMinutes(31));
 
-    assertEquals(UNAUTHORIZED.code(), call(filter, token), "idle gap past the timeout");
-    assertEquals(UNAUTHORIZED.code(), call(filter, token), "the retry must stay refused");
+    assertEquals(UNAUTHORIZED.code(), call(filter, resolver, token), "idle gap past the timeout");
+    assertEquals(UNAUTHORIZED.code(), call(filter, resolver, token), "the retry must stay refused");
     assertTrue(tokens.resolve(token).isEmpty(), "the expired token must be revoked");
     assertTrue(sessionStore.findById(SessionId.of(DemoTokenStore.sessionReference(token))).isEmpty());
   }
@@ -127,13 +166,13 @@ class DemoIdleTimeoutTest {
     MutableClock clock = new MutableClock(T0);
     DemoSessionMetadataTest.registerPolicy(clock);
     DemoTokenStore tokens = new DemoTokenStore(clock);
-    RestAuthenticationFilter filter = new RestAuthenticationFilter(
-        new DemoSubjectResolver(tokens, new DemoRolePermissionMapping()));
+    DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
+    RestAuthenticationFilter filter = new RestAuthenticationFilter(resolver);
     String token = tokens.issue(DemoSessionMetadataTest.aUser());
 
     for (int i = 1; i <= 12; i++) {
       clock.advance(Duration.ofMinutes(25));
-      assertEquals(OK.code(), call(filter, token),
+      assertEquals(OK.code(), call(filter, resolver, token),
           "request " + i + " after " + (25 * i) + " minutes must be served");
     }
   }
@@ -144,27 +183,31 @@ class DemoIdleTimeoutTest {
     MutableClock clock = new MutableClock(T0);
     DemoSessionMetadataTest.registerPolicy(clock);
     DemoTokenStore tokens = new DemoTokenStore(clock);
-    RestAuthenticationFilter filter = new RestAuthenticationFilter(
-        new DemoSubjectResolver(tokens, new DemoRolePermissionMapping()));
+    DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
+    RestAuthenticationFilter filter = new RestAuthenticationFilter(resolver);
     String token = tokens.issue(DemoSessionMetadataTest.aUser());
 
     for (int i = 1; i <= 36; i++) {
       clock.advance(Duration.ofMinutes(20));
-      assertEquals(OK.code(), call(filter, token), "within the 12 h lifetime at step " + i);
+      assertEquals(OK.code(), call(filter, resolver, token), "within the 12 h lifetime at step " + i);
     }
     clock.advance(Duration.ofMinutes(20));
 
-    assertEquals(UNAUTHORIZED.code(), call(filter, token), "past the absolute lifetime");
-    assertEquals(UNAUTHORIZED.code(), call(filter, token));
+    assertEquals(UNAUTHORIZED.code(), call(filter, resolver, token), "past the absolute lifetime");
+    assertEquals(UNAUTHORIZED.code(), call(filter, resolver, token));
     assertTrue(tokens.resolve(token).isEmpty(), "the token past its lifetime must be revoked");
   }
 
-  private static int call(RestAuthenticationFilter filter, String token) {
+  /** One request through the filter; an accepted one records its activity, as the router does. */
+  private static int call(RestAuthenticationFilter filter, DemoSubjectResolver resolver, String token) {
     StatusResponse response = new StatusResponse();
     filter.requireAuthenticated(
         new SimpleRestRequest("GET", "/api/me", Map.of("Authorization", "Bearer " + token), Map.of()),
         response,
-        (request, r) -> r.status(OK.code()));
+        (request, r) -> {
+          resolver.recordActivity(request);
+          r.status(OK.code());
+        });
     return response.status;
   }
 
