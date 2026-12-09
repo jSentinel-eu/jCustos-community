@@ -288,10 +288,11 @@ first login), in this order, and refuses to start the login flow when none is us
 
 1. **Secret file (recommended):** the path in the system property
    `{{APP_PREFIX}}.oidc.client-secret-file`, else in the environment variable
-   `OIDC_CLIENT_SECRET_FILE` — for example a Kubernetes or Docker secret mounted as a file.
-   The file must be a regular file (a symbolic link is refused), at most 4096 bytes of UTF-8,
-   and on POSIX systems `rw-------` and owned by the user the application runs as. One
-   trailing line break is removed.
+   `OIDC_CLIENT_SECRET_FILE`. The file must be a regular file (a symbolic link is refused), at
+   most 4096 bytes of UTF-8, and on POSIX systems readable by its owner only (`rw-------` or
+   `r--------`) and owned by the user the application runs as. One trailing line break is
+   removed. For Docker and Kubernetes see *Secret files in containers* below: a Kubernetes
+   secret volume cannot be named directly.
    ```bash
    umask 077 && printf '%s' "$SECRET_FROM_THE_IDP" > /run/secrets/oidc-client-secret
    java -D{{APP_PREFIX}}.oidc.client-secret-file=/run/secrets/oidc-client-secret -jar app.jar
@@ -310,6 +311,82 @@ Re-render `OidcClients`, `OidcClientAuth` and `OidcBootstrapExtension`, provide 
 file or variable in every deployment, **rotate the secret at the IdP** (the old one is in the
 Git history and in every built archive), remove the literal from the history (for example with
 `git filter-repo`) and withdraw the old artefacts.
+
+### Secret files in containers
+**Docker Swarm.** Declare the secret in the long syntax with the `uid` the application runs as
+and `mode: 0400`; the file under `/run/secrets` then passes the checks:
+```yaml
+secrets:
+  - source: oidc_client_secret
+    target: oidc-client-secret
+    uid: "10001"
+    mode: 0400
+```
+and `OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc-client-secret`. (Plain `docker compose` without
+Swarm ignores `uid` and `mode` for file-based secrets; write the file yourself with
+`umask 077`, as above.)
+
+**Kubernetes.** Do not name a key of a mounted secret volume. Each key is a symbolic link
+(`client-secret -> ..data/client-secret`) and is refused as such; the file behind it belongs to
+root and carries `defaultMode` (0644 unless set), so in a pod that does not run as root — the
+restricted Pod Security Standard demands that — a `subPath` mount or `..data/client-secret` is
+refused for its owner as well. Copy the secret in an init container that runs as the
+application's user into an owner-only file in an in-memory `emptyDir`:
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001            # lets the init container read the secret volume
+  volumes:
+    - name: oidc-secret
+      secret:
+        secretName: oidc-client
+        defaultMode: 0440
+    - name: oidc
+      emptyDir:
+        medium: Memory        # the secret never reaches the node's disk
+    - name: tmp
+      emptyDir:
+        medium: Memory        # writable java.io.tmpdir for the owner check, see below
+  initContainers:
+    - name: copy-oidc-secret
+      image: busybox:1.36
+      command: ["sh", "-c", "umask 077 && rm -rf /oidc/secret && mkdir /oidc/secret && cp /secret/client-secret /oidc/secret/client-secret && chmod 0400 /oidc/secret/client-secret"]
+      volumeMounts:
+        - { name: oidc-secret, mountPath: /secret, readOnly: true }
+        - { name: oidc, mountPath: /oidc }
+  containers:
+    - name: app
+      securityContext:
+        readOnlyRootFilesystem: true
+      env:
+        - { name: OIDC_CLIENT_SECRET_FILE, value: /oidc/secret/client-secret }
+      volumeMounts:
+        - { name: oidc, mountPath: /oidc, readOnly: true }
+        - { name: tmp, mountPath: /tmp }
+```
+`cp` follows the symbolic link and writes a plain file owned by the application's user, mode
+0400, in a directory with mode 0700. Do not mount the secret volume into the application
+container. Rotating the secret means restarting the pod, so the init container copies the new
+value.
+
+**Precondition: the owner check must find the process user.** It looks up the name in
+`user.name` in the user database. An image without a passwd entry for the uid (usual for
+distroless and generic images run with `runAsUser: 10001`) makes the JDK report `user.name` as
+`?`; the check then creates a short-lived owner-only probe file in `java.io.tmpdir` and compares
+the secret file's owner with the probe's owner. With `readOnlyRootFilesystem: true` and no
+writable `/tmp` that probe fails, and the correctly copied file is refused as "a file that
+cannot be read". So either give the image a passwd entry for the uid, or keep `java.io.tmpdir`
+writable — the memory-backed `tmp` volume at `/tmp` above, or `-Djava.io.tmpdir=` pointing to
+another writable volume. The check is not relaxed for this case.
+
+The recipe follows from the documented layout of secret volumes and the checks above;
+`OidcClientAuthSkillTemplateTest` reproduces the layout and the probe (without a passwd entry,
+with and without a writable `java.io.tmpdir`) but has not run on a cluster and cannot make the
+secret file belong to root. The pepper key files use the same copy recipe
+(`docs/security/credentials/standards/pkcs11-hsm-pepper-key.md`, decision F25).
 
 ### Vendor claim differences
 Roles live in different claims per IdP (Keycloak `realm_access.roles`, Entra

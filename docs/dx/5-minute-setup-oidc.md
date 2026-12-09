@@ -66,9 +66,15 @@ JCustosRuntime runtime = VaadinSecurity.bootstrap()
 `OidcClientAuth`: a regular file, no symbolic link, at most 4096 bytes of UTF-8, on POSIX
 `rw-------` and owned by the process user, decoded into a `char[]`, one trailing line break
 removed, and an `IllegalStateException` that names the property but never the value when the
-file is missing or fails a check. The environment variable `OIDC_CLIENT_SECRET` is the weaker
-alternative for platforms without file secrets. Use `SecretValue.ofChars(...)`, not
-`ofString(...)`: a `String` cannot be cleared, and a string literal stays in the class file.
+file is missing or fails a check. A Docker Swarm secret with the process `uid` and `mode: 0400`
+passes these checks; a key of a Kubernetes secret volume does not (a symbolic link to a file
+owned by root), so copy it with an init container into an owner-only file in an `emptyDir`, as
+described under *Secret files in containers* in the skill's `SKILL.md`. Where the image has no
+user database entry for the uid, the owner check creates a probe file in `java.io.tmpdir`; with
+a read-only root file system keep `/tmp` writable (a memory-backed `emptyDir`), or the copy is
+refused. The environment variable `OIDC_CLIENT_SECRET` is the weaker alternative for platforms
+without file secrets. Use `SecretValue.ofChars(...)`, not `ofString(...)`: a `String` cannot be
+cleared, and a string literal stays in the class file.
 
 `.oauth2(...)` checks the client id, the token endpoint, every configured endpoint
 (`oauth2/endpoint-not-https`; plain `http` only to a loopback host with `-Djcustos.dev=true`,

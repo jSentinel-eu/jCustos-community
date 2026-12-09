@@ -911,6 +911,20 @@ beiden Vorlagen `OidcClientAuth.confidential.java.tmpl` bzw. `OidcClientAuth.pub
 | `confidential` | `ClientSecretBasic` mit `SecretValue.ofChars(...)`; das Secret kommt aus der Datei, die die System-Property `{{APP_PREFIX}}.oidc.client-secret-file` oder die Umgebungsvariable `OIDC_CLIENT_SECRET_FILE` nennt (reguläre Datei, kein Symlink, höchstens 4096 Byte UTF-8, auf POSIX `rw-------` und Eigentümer = Prozessbenutzer), sonst aus `OIDC_CLIENT_SECRET`. Fehlt es oder scheitert eine Prüfung, wirft `clientAuth()` eine `IllegalStateException`, die die Namen, nie den Wert nennt; kein Rückfall auf ein leeres Secret |
 | `public` | `NoneAuthentication(CLIENT_ID)`, PKCE trägt den Nachweis; nie ein `ClientSecretBasic` mit leerem Secret |
 
+Secret-Dateien in Containern (RF11 des Exit-Reviews V00.84.30): Ein Docker-Swarm-Secret mit der
+`uid` des Prozesses und `mode: 0400` besteht die Prüfungen. Die Dateien eines
+Kubernetes-Secret-Volumes bestehen sie nicht und lassen sich nicht direkt benennen: Jeder
+Schlüssel ist ein symbolischer Link nach `..data/`, die Datei dahinter gehört root und trägt
+`defaultMode` (ohne Angabe 0644); in einem Pod, der nicht als root läuft, scheitern auch ein
+`subPath`-Mount und `..data/<Schlüssel>`. Ein initContainer, der als Benutzer der Anwendung
+läuft, kopiert das Secret in eine Datei mit Modus 0400 in einem `emptyDir`; das Rezept steht in
+der `SKILL.md` des Skills (Abschnitt *Secret files in containers*) und entspricht dem Rezept
+für Pepper-Schlüssel (Entscheidung F25). Hat das Image keinen Eintrag in der Benutzerdatenbank
+für die uid, ermittelt die Eigentümerprüfung den Prozessbenutzer über eine Probedatei in
+`java.io.tmpdir`; bei `readOnlyRootFilesystem: true` muss `/tmp` daher beschreibbar bleiben (ein
+`emptyDir` im Arbeitsspeicher, im Rezept enthalten), sonst wird auch die Kopie abgewiesen. Die
+Prüfungen bleiben unverändert streng.
+
 `OidcClients` wertet die Client-Authentisierung einmal aus und stellt sie als
 `OidcClients.get().clientAuthentication()` bereit; die frühere öffentliche statische Methode
 `OidcClients.clientAuth()` entfällt, und `OidcBootstrapExtension` zeichnet die

@@ -33,11 +33,21 @@ import java.util.function.UnaryOperator;
  * archive (SB36, CWE-798, CWE-540). It is read at run time, in this order:
  * <ol>
  *   <li>the file named by the system property {@value #SECRET_FILE_PROPERTY}, else by the
- *       environment variable {@value #SECRET_FILE_ENV} — the recommended way (a Kubernetes or
- *       Docker secret mounted as a file). The file must be a regular file, not a symbolic
- *       link, at most {@value #MAX_SECRET_FILE_BYTES} bytes of UTF-8, and on POSIX systems
- *       readable by its owner only ({@code rw-------}) and owned by the user this process runs
- *       as. One trailing line break is removed;</li>
+ *       environment variable {@value #SECRET_FILE_ENV} — the recommended way. The file must be
+ *       a regular file, not a symbolic link, at most {@value #MAX_SECRET_FILE_BYTES} bytes of
+ *       UTF-8, and on POSIX systems readable by its owner only ({@code rw-------} or
+ *       {@code r--------}) and owned by the user this process runs as. One trailing line break
+ *       is removed. A Docker Swarm secret declared with the process {@code uid} and
+ *       {@code mode: 0400} passes these checks. The files of a Kubernetes secret volume do not:
+ *       each key is a symbolic link into {@code ..data/}, and the file behind it belongs to
+ *       root (mode {@code 0644} unless {@code defaultMode} says otherwise). The key path is
+ *       refused as a link, and in a pod that does not run as root a {@code subPath} mount or
+ *       {@code ..data/<key>} is refused for its owner. Copy the secret with an init container
+ *       that runs as the application's user into an owner-only file in an {@code emptyDir} and
+ *       name that copy (recipe in the skill's {@code SKILL.md}). The owner check needs the
+ *       process user: where the image has no user database entry for the uid, it creates a
+ *       probe file in {@code java.io.tmpdir}, so that directory must then be writable (with
+ *       {@code readOnlyRootFilesystem} mount a writable {@code emptyDir} at {@code /tmp});</li>
  *   <li>else the environment variable {@value #SECRET_ENV} — a weaker alternative for
  *       container platforms without file secrets: the environment of a process is visible to
  *       more tools than a file readable by its owner only.</li>
@@ -193,8 +203,11 @@ final class OidcClientAuth {
 
   /**
    * The user this process runs as: looked up by {@code user.name}; where that name has no
-   * entry in the user database (a container running under an arbitrary uid), the owner of a
-   * temporary probe file is used instead.
+   * entry in the user database (a container running under an arbitrary uid, for which the JDK
+   * reports {@code user.name} as {@code ?}), the owner of a temporary probe file is used
+   * instead. The probe needs a writable {@code java.io.tmpdir}; on a read-only root file system
+   * without a writable {@code /tmp} it fails with an {@link IOException}, and the secret file
+   * is refused — never accepted unchecked.
    */
   private static UserPrincipal processUser(Path path) throws IOException {
     try {

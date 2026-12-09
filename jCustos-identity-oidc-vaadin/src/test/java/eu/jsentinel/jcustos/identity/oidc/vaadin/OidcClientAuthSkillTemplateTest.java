@@ -32,6 +32,7 @@ import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -48,6 +49,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -69,6 +71,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * with its discovery. The confidential variant reads the secret at run time from an owner-only
  * file or the environment and fails closed; the public variant yields
  * {@code NoneAuthentication}. A repository check keeps secret slots out of every skill.
+ * RF11: the directory layout of a Kubernetes secret volume (each key a symbolic link into
+ * {@code ..data/}) is reproduced; naming a key is refused, the documented init-container copy
+ * is accepted, and no document recommends mounting the volume directly any more. The owner
+ * check of a process whose uid has no user database entry ({@code user.name} is {@code ?}) is
+ * run in a fresh JVM: it accepts the copy with a writable {@code java.io.tmpdir} and refuses it
+ * without one, which is the precondition the recipe documents. Apart from the documentation
+ * check these RF11 cases characterise unchanged behaviour; they pass before and after RF11.
  * No mocking framework: real files, a real compiler, real jCustos types.
  */
 @DisplayName("SB36 — the OIDC skill loads the client secret at run time and never renders it into source")
@@ -82,6 +91,7 @@ class OidcClientAuthSkillTemplateTest {
   private static final String SECRET_FILE_PROPERTY = APP_PREFIX + ".oidc.client-secret-file";
   private static final String SYNTHETIC_SECRET = "synthetic-test-secret-0001";
   private static final int MAX_SECRET_FILE_BYTES = 4_096;
+  private static final String KUBERNETES_KEY = "client-secret";
 
   private static final UnaryOperator<String> UNSET = name -> null;
 
@@ -229,6 +239,67 @@ class OidcClientAuthSkillTemplateTest {
     }
 
     @Test
+    @DisplayName("RF11 — the key of a Kubernetes secret volume (a link into ..data/) is refused, even with mode 0600")
+    void kubernetesSecretVolume_keyLink_refused(@TempDir Path dir) throws IOException {
+      assumePosix();
+      Path mount = kubernetesSecretVolume(dir.resolve("secret"), "rw-------");
+      assertTrue(Files.isSymbolicLink(mount.resolve(KUBERNETES_KEY)));
+      refusal(loader, property(mount.resolve(KUBERNETES_KEY)), UNSET);
+    }
+
+    @Test
+    @DisplayName("RF11 — ..data/client-secret of a Kubernetes secret volume with the default mode 0644 is refused")
+    void kubernetesSecretVolume_dataPathDefaultMode_refused(@TempDir Path dir) throws IOException {
+      assumePosix();
+      Path mount = kubernetesSecretVolume(dir.resolve("secret"), "rw-r--r--");
+      IllegalStateException refused =
+          refusal(loader, property(mount.resolve("..data").resolve(KUBERNETES_KEY)), UNSET);
+      assertTrue(refused.getMessage().contains("rw-r--r--"), refused.getMessage());
+    }
+
+    @Test
+    @DisplayName("RF11 — the documented recipe: an init-container copy into an owner-only directory of an emptyDir is read")
+    void kubernetesRecipe_copiedSecret_accepted(@TempDir Path dir) throws Exception {
+      assumePosix();
+      // secret volume with defaultMode 0440, readable through fsGroup
+      Path mount = kubernetesSecretVolume(dir.resolve("secret"), "r--r-----");
+      Path copy = initContainerCopy(mount, dir.resolve("oidc"));
+      assertFalse(Files.isSymbolicLink(copy), "cp follows the link and writes a plain file");
+
+      assertSecret(clientAuth(loader, UNSET, env("OIDC_CLIENT_SECRET_FILE", copy.toString())));
+    }
+
+    @Test
+    @DisplayName("RF11 — without a user database entry for the uid, the copy is read when java.io.tmpdir is writable")
+    void noPasswdEntry_writableTmpdir_accepted(@TempDir Path dir) throws Exception {
+      assumePosix();
+      Path copy = recipeCopy(dir);
+      Path tmp = Files.createDirectory(dir.resolve("tmp"),
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+
+      String result = clientAuthInFreshJvm(out, copy, tmp);
+      assertEquals("accepted " + SYNTHETIC_SECRET.length(), result);
+    }
+
+    @Test
+    @DisplayName("RF11 — without a user database entry for the uid and a read-only java.io.tmpdir, the copy is refused (documented precondition)")
+    void noPasswdEntry_readOnlyTmpdir_refused(@TempDir Path dir) throws Exception {
+      assumePosix();
+      Path copy = recipeCopy(dir);
+      Path tmp = Files.createDirectory(dir.resolve("tmp"),
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("r-x------")));
+      Assumptions.assumeFalse(Files.isWritable(tmp), "a read-only directory (not running as root)");
+      try {
+        String result = clientAuthInFreshJvm(out, copy, tmp);
+        assertTrue(result.startsWith("refused "), result);
+        assertTrue(result.contains("cannot be read"), result);
+        assertFalse(result.contains(SYNTHETIC_SECRET), result);
+      } finally {
+        Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rwx------"));
+      }
+    }
+
+    @Test
     @DisplayName("no class file and no rendered source contains the secret")
     void classFiles_doNotContainTheSecret(@TempDir Path dir) throws Exception {
       assumePosix();
@@ -345,9 +416,175 @@ class OidcClientAuthSkillTemplateTest {
       assertTrue(oidcSkill.contains("Never ask for the client secret and never write it into a "
           + "generated file"), "the OIDC skill instructs the agent explicitly");
     }
+    @Test
+    @DisplayName("RF11 — no document recommends naming a Kubernetes secret volume; the copy recipe is documented")
+    void kubernetesSecretVolume_notRecommended() throws IOException {
+      Path skills = skillsRoot();
+      Path repository = skills.getParent().getParent().getParent();
+      Path skill = skills.resolve(SKILL);
+      List<Path> documents = List.of(
+          skill.resolve("references").resolve("OidcClientAuth.confidential.java.tmpl"),
+          skill.resolve("SKILL.md"),
+          repository.resolve("FEATURES.md"),
+          repository.resolve("docs").resolve("dx").resolve("5-minute-setup-oidc.md"));
+      Pattern recommendsVolume = Pattern.compile(
+          "(?i)kubernetes or docker secret|kubernetes[^.;]*secret mounted as a file");
+      List<String> offences = new ArrayList<>();
+      for (Path document : documents) {
+        String text = Files.readString(document)
+            .replaceAll("(?m)^\\s*\\*\\s?", "")
+            .replaceAll("\\s+", " ");
+        Matcher recommends = recommendsVolume.matcher(text);
+        if (recommends.find()) {
+          offences.add(repository.relativize(document) + ": " + recommends.group());
+        }
+        if (!text.contains("emptyDir")) {
+          offences.add(repository.relativize(document) + ": no emptyDir copy recipe");
+        }
+      }
+      for (Path document : documents) {
+        if (!Files.readString(document).contains("java.io.tmpdir")) {
+          offences.add(repository.relativize(document)
+              + ": no writable java.io.tmpdir precondition for the owner check");
+        }
+      }
+      assertEquals(List.of(), offences);
+      String skillText = Files.readString(skill.resolve("SKILL.md"));
+      assertTrue(skillText.contains("{ name: tmp, mountPath: /tmp }"),
+          "the recipe keeps /tmp writable for the owner probe");
+      assertTrue(skillText.contains("readOnlyRootFilesystem: true"),
+          "the recipe shows the hardened case the precondition is about");
+      assertTrue(skillText.contains("### Secret files in containers"), "the recipe section");
+      assertTrue(skillText.contains("initContainers:"), "the init container");
+      assertTrue(skillText.contains("cp /secret/client-secret /oidc/secret/client-secret"),
+          "the copy follows the link");
+      assertTrue(skillText.contains("chmod 0400 /oidc/secret/client-secret"), "owner-only copy");
+      assertTrue(skillText.contains("value: /oidc/secret/client-secret"),
+          "the application names the copy, not the volume");
+    }
   }
 
   // ── helpers ────────────────────────────────────────────────────
+
+  /**
+   * The layout Kubernetes writes for a secret volume: the key file in a timestamped directory,
+   * {@code ..data} a symbolic link to that directory, the key a symbolic link into
+   * {@code ..data/}. The file behind the links carries {@code mode} (the {@code defaultMode}).
+   */
+  private static Path kubernetesSecretVolume(Path mount, String mode) throws IOException {
+    Files.createDirectories(mount);
+    Path timestamped = Files.createDirectory(mount.resolve("..2026_12_09_10_00_00.000000001"));
+    Path file = timestamped.resolve(KUBERNETES_KEY);
+    Files.writeString(file, SYNTHETIC_SECRET, StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(file, PosixFilePermissions.fromString(mode));
+    Files.createSymbolicLink(mount.resolve("..data"), timestamped.getFileName());
+    Files.createSymbolicLink(mount.resolve(KUBERNETES_KEY),
+        Path.of("..data").resolve(KUBERNETES_KEY));
+    return mount;
+  }
+
+  /**
+   * The documented init-container copy: {@code umask 077 && mkdir /oidc/secret &&
+   * cp /secret/client-secret /oidc/secret/client-secret && chmod 0400 ...} into an
+   * {@code emptyDir} that, as Kubernetes creates it, everybody may write.
+   */
+  private static Path initContainerCopy(Path mount, Path emptyDir) throws IOException {
+    Files.createDirectory(emptyDir);
+    Files.setPosixFilePermissions(emptyDir, PosixFilePermissions.fromString("rwxrwxrwx"));
+    Path secretDir = Files.createDirectory(emptyDir.resolve("secret"),
+        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+    Path copy = Files.copy(mount.resolve(KUBERNETES_KEY), secretDir.resolve(KUBERNETES_KEY));
+    Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("r--------"));
+    return copy;
+  }
+
+  /** A secret volume with {@code defaultMode: 0440} and the init-container copy of its key. */
+  private static Path recipeCopy(Path dir) throws IOException {
+    return initContainerCopy(kubernetesSecretVolume(dir.resolve("secret"), "r--r-----"),
+        dir.resolve("oidc"));
+  }
+
+  /**
+   * Runs the generated {@code OidcClientAuth.clientAuth()} in a fresh JVM whose
+   * {@code user.name} is {@code ?} — what the JDK reports for a uid without a user database
+   * entry — and whose {@code java.io.tmpdir} is {@code tmpdir}, so the owner check has to use its
+   * probe file. Returns the launcher's single line: {@code accepted <length>} or
+   * {@code refused <message>}.
+   */
+  private static String clientAuthInFreshJvm(Path out, Path secretFile, Path tmpdir)
+      throws IOException, InterruptedException {
+    String classPath = out.resolve("classes") + File.pathSeparator
+        + System.getProperty("java.class.path");
+    Path launcherClasses = compileLauncher(out, classPath);
+    Path java = Path.of(System.getProperty("java.home"), "bin", "java");
+    ProcessBuilder builder = new ProcessBuilder(java.toString(),
+        "-Duser.name=?",
+        "-Djava.io.tmpdir=" + tmpdir,
+        "-D" + SECRET_FILE_PROPERTY + "=" + secretFile,
+        "-cp", launcherClasses + File.pathSeparator + classPath,
+        BASE_PACKAGE + ".security.oidc.Rf11Launcher");
+    builder.environment().keySet().removeIf(name -> name.startsWith("OIDC_CLIENT_SECRET"));
+    Path stderr = out.resolve("rf11-launcher.err");
+    builder.redirectError(stderr.toFile());
+    Process process = builder.start();
+    String stdout = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the launcher JVM must finish");
+    assertEquals(0, process.exitValue(), () -> "launcher failed: " + readQuietly(stderr));
+    List<String> lines = stdout.lines().filter(line -> !line.isBlank()).toList();
+    assertEquals(1, lines.size(), () -> stdout + readQuietly(stderr));
+    return lines.getFirst();
+  }
+
+  private static Path compileLauncher(Path out, String classPath) throws IOException {
+    Path classes = out.resolve("rf11-launcher");
+    if (Files.isRegularFile(classes.resolve(BASE_PACKAGE.replace('.', '/'))
+        .resolve("security/oidc/Rf11Launcher.class"))) {
+      return classes;
+    }
+    Path source = out.resolve("rf11-src").resolve(BASE_PACKAGE.replace('.', '/'))
+        .resolve("security/oidc/Rf11Launcher.java");
+    Files.createDirectories(source.getParent());
+    Files.createDirectories(classes);
+    Files.writeString(source, """
+        package %s.security.oidc;
+
+        import eu.jsentinel.jcustos.oauth2.api.ClientAuthentication;
+
+        public final class Rf11Launcher {
+          public static void main(String[] args) {
+            try {
+              ClientAuthentication auth = OidcClientAuth.clientAuth();
+              if (auth instanceof ClientAuthentication.ClientSecretBasic basic) {
+                System.out.println("accepted " + basic.secret().length());
+              } else {
+                System.out.println("unexpected " + auth.getClass().getSimpleName());
+              }
+            } catch (IllegalStateException refused) {
+              System.out.println("refused " + refused.getMessage());
+            }
+          }
+        }
+        """.formatted(BASE_PACKAGE));
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    assertTrue(compiler != null, "a JDK with javax.tools is required");
+    DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+    try (StandardJavaFileManager files = compiler.getStandardFileManager(diagnostics, null,
+        StandardCharsets.UTF_8)) {
+      boolean compiled = compiler.getTask(null, files, diagnostics,
+          List.of("-classpath", classPath, "-d", classes.toString(), "-proc:none"), null,
+          files.getJavaFileObjectsFromPaths(List.of(source))).call();
+      assertTrue(compiled, () -> "the launcher must compile: " + diagnostics.getDiagnostics());
+    }
+    return classes;
+  }
+
+  private static String readQuietly(Path file) {
+    try {
+      return Files.exists(file) ? Files.readString(file) : "";
+    } catch (IOException unreadable) {
+      return "(stderr unreadable: " + unreadable.getClass().getSimpleName() + ")";
+    }
+  }
 
   private static Path skillsRoot() {
     for (Path dir = Path.of("").toAbsolutePath(); dir != null; dir = dir.getParent()) {
