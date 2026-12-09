@@ -5,6 +5,7 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.dx.rest.bootstrap.RestSecurity;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import eu.jsentinel.jcustos.demo.skill.rest.handlers.AuditHandler;
@@ -21,6 +22,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.services.MyAuthorizationSer
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -40,8 +42,14 @@ import java.util.Map;
  * .credentials} sub-builders, no conflict.
  *
  * <p>Binds to the loopback interface only (JS-SEC-137) — put a TLS
- * reverse proxy in front before exposing it. Deny-by-default is on:
- * every handler carries a restriction or {@code @PublicRoute}.
+ * reverse proxy in front before exposing it, and name that proxy in
+ * {@code -D}{@value #TRUSTED_PROXIES_PROPERTY} (SB37): the per-address
+ * login limit and the audit trail then use the client address the proxy
+ * forwards in {@code X-Forwarded-For}. Without the property the
+ * connection peer is the client, so behind a proxy every client has the
+ * proxy's address and shares one login bucket; the start logs a warning.
+ * Deny-by-default is on: every handler carries a restriction or
+ * {@code @PublicRoute}.
  */
 public final class RestServer implements HasLogger {
 
@@ -49,6 +57,25 @@ public final class RestServer implements HasLogger {
 
   /** Bootstrap mode of this server. */
   public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.DEVELOPMENT;
+
+  /**
+   * System property naming the reverse proxies whose {@code X-Forwarded-For}
+   * is honoured (SB37): {@value}. Comma-separated IP literals or CIDR ranges,
+   * for a proxy on the same host {@code 127.0.0.1,::1}. An entry that is
+   * neither refuses the start.
+   *
+   * @since 00.84.30
+   */
+  public static final String TRUSTED_PROXIES_PROPERTY = "jcustos.demo.trusted-proxies";
+
+  /**
+   * Start-up warning when {@link #TRUSTED_PROXIES_PROPERTY} is not set (SB37).
+   *
+   * @since 00.84.30
+   */
+  public static final String NO_TRUSTED_PROXY_WARNING = "No trusted proxy configured (-D"
+      + TRUSTED_PROXIES_PROPERTY + "): the per-address login limit and the audit trail use the "
+      + "connection peer; behind a reverse proxy all clients share one bucket.";
 
   private final HttpServer http;
   private final int port;
@@ -59,6 +86,8 @@ public final class RestServer implements HasLogger {
   }
 
   public static RestServer start(int port) throws IOException {
+    // SB37: chosen before anything is installed or bound - an invalid proxy list refuses the start
+    ClientAddressResolver clientAddress = clientAddressResolver();
     MyRestSubjectResolver resolver = new MyRestSubjectResolver();
 
     JCustosRuntime runtime = BootstrapBuilder.apply(
@@ -68,6 +97,7 @@ public final class RestServer implements HasLogger {
             .authentication(new MyAuthenticationService())
             .authorization(new MyAuthorizationService())
             .subjectResolver(resolver)
+            .clientAddress(clientAddress)
     ).install();
     HasLogger.staticLogger().info("{}", runtime.log());
     // After install(): the first administrator is hashed with the configured pipeline.
@@ -92,6 +122,32 @@ public final class RestServer implements HasLogger {
     server.createContext("/api", guarded);
     server.start();
     return new RestServer(server, server.getAddress().getPort());
+  }
+
+  /**
+   * The client-address resolver, always chosen explicitly (SB37, CWE-348,
+   * CWE-645). With {@link #TRUSTED_PROXIES_PROPERTY} set, {@code X-Forwarded-For}
+   * is honoured from exactly the peers listed there; without it the connection
+   * peer is the client and {@link #NO_TRUSTED_PROXY_WARNING} is logged.
+   *
+   * @return the resolver passed to {@code .clientAddress(...)}
+   * @throws IllegalArgumentException when an entry is neither an IP literal nor
+   *                                  a CIDR range; the server does not start
+   */
+  private static ClientAddressResolver clientAddressResolver() {
+    List<String> peers = Arrays.stream(System.getProperty(TRUSTED_PROXIES_PROPERTY, "").split(","))
+        .map(String::strip)
+        .filter(peer -> !peer.isEmpty())
+        .toList();
+    if (peers.isEmpty()) {
+      HasLogger.staticLogger().warn(NO_TRUSTED_PROXY_WARNING);
+      return ClientAddressResolver.remoteAddress();
+    }
+    // fail closed: an invalid entry throws here, never a silent fallback to remoteAddress()
+    ClientAddressResolver trusted = ClientAddressResolver.trustedProxies(peers);
+    HasLogger.staticLogger().info("Trusting X-Forwarded-For from {} (-D{})", peers,
+        TRUSTED_PROXIES_PROPERTY);
+    return trusted;
   }
 
   /** The route table. Restrictions are annotations on the handler methods. */

@@ -1,0 +1,51 @@
+package eu.jsentinel.jcustos.demo.skill.rest;
+
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+/**
+ * SB37: {@code TrustedProxyLoginTest} of this module proves that the persistence-layer
+ * {@code RestServer} registers its client-address resolver explicitly. That speaks for
+ * applications rendered from the {@code jcustos-rest-persistence} skill only if its
+ * {@code RestServer.java.tmpl}, rendered with the demo's slot values, equals the demo source
+ * byte for byte.
+ */
+@DisplayName("SB37 — the jcustos-rest-persistence RestServer template renders to the tested demo source")
+class PersistenceSkillTemplateParityTest {
+
+  private static final Path SOURCE = Path.of("src", "main", "java", "eu", "jsentinel", "jcustos",
+      "demo", "skill", "rest", "RestServer.java");
+
+  @Test
+  void restServerTemplateRendersToTheDemoSource() throws IOException {
+    String rendered = Files.readString(skillsDirectory().resolve("jcustos-rest-persistence")
+            .resolve("references").resolve("RestServer.java.tmpl"))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
+        .replace("{{SUBJECT_PREFIX}}", "My")
+        .replace("{{REST_PORT}}", "8082")
+        .replace("{{BOOTSTRAP_PROFILE}}", "DEVELOPMENT");
+    assertEquals(rendered, Files.readString(SOURCE),
+        "RestServer.java.tmpl and the demo's RestServer.java differ - regenerate the template from the demo");
+  }
+
+  /**
+   * The skill sources of the repository: the module's tests run in the module directory. Outside
+   * a checkout of the repository the test is skipped.
+   */
+  private static Path skillsDirectory() {
+    Path skills = Path.of("docs", "skills", "claude");
+    for (Path dir = Path.of("").toAbsolutePath(); dir != null; dir = dir.getParent()) {
+      if (Files.isDirectory(dir.resolve(skills))) {
+        return dir.resolve(skills);
+      }
+    }
+    return Assumptions.abort("the skill sources are not part of this source tree: " + skills);
+  }
+}

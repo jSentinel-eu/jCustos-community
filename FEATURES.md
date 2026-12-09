@@ -908,6 +908,22 @@ Secret beim Identity Provider und bereinigen die Git-Historie. Regressionstest:
 `OidcClientAuthSkillTemplateTest` in `jCustos-identity-oidc-vaadin` rendert und kompiliert die
 Vorlagen und durchsucht alle Skills nach Secret-Slots.
 
+### REST-Skill-Demos: Client-Adresse hinter einem Reverse-Proxy (seit V00.84.30)
+
+Seit **V00.84.30** (SB37, CWE-348, CWE-645) übergeben die REST-Skill-Demos (`demo-jcustos-rest`,
+`demo-jcustos-rest-persistence`, `demo-jcustos-rest-hardening`) und die `RestServer`-Vorlagen
+der Skills `jcustos-rest` und `jcustos-rest-persistence` den Client-Adress-Resolver
+ausdrücklich an `.clientAddress(...)`. `-Djcustos.demo.trusted-proxies` (IP-Literale oder
+CIDR-Bereiche, kommagetrennt) registriert `ClientAddressResolver.trustedProxies(...)`; das
+Login-Limit von `AuthHandler` (60 Versuche pro Minute und Adresse) und die Ereignisse
+`LoginFailed`/`LoginSucceeded` verwenden dann die vom Proxy weitergereichte Adresse. Ohne die
+Eigenschaft registriert der Start `ClientAddressResolver.remoteAddress()` und protokolliert eine
+Warnung; hinter einem Reverse-Proxy teilen sich sonst alle Clients einen Zähler, und ein
+anonymer Absender blockiert jede Anmeldung mit 429. Ein ungültiger Eintrag lässt den Start mit
+`IllegalArgumentException` scheitern. Aus einer älteren Skill-Vorlage erzeugte Anwendungen
+ergänzen die Zeile `.clientAddress(ClientAddressResolver.trustedProxies(...))` im eigenen
+`RestServer`.
+
 ---
 
 ## 14. Test-Infrastruktur

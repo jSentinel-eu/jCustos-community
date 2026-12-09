@@ -109,6 +109,9 @@ public final class AuthHandler {
     }
     RestRequest request = Router.restRequest(exchange);
     // JS-SEC-061: the client address comes from the registered ClientAddressResolver.
+    // SB37: RestServer registers it explicitly (-Djcustos.demo.trusted-proxies). The limit
+    // below keys on it: without the proxy named there, every client behind a reverse proxy
+    // has the proxy's address and shares one bucket of LOGIN_RATE_LIMIT attempts.
     String clientAddress = RestClientAddress.resolve(request).orElse(null);
 
     RateLimitDecision rate = loginRateLimit.tryAcquire(new RateLimitKey(TenantId.DEFAULT,

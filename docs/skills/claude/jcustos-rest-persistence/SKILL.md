@@ -138,6 +138,19 @@ Fix: the rendered `AppStoragePaths` helper reads the
 under `target/`. `mvn clean` is now the only state-reset command
 needed.
 
+## Behind a reverse proxy (SB37)
+
+The replaced `RestServer.java.tmpl` keeps the layer-1 wiring of the
+client address: `-Djcustos.demo.trusted-proxies=<proxy addresses>`
+(comma-separated IP literals or CIDR ranges) registers
+`ClientAddressResolver.trustedProxies(...)`, so the per-address login
+limit of `AuthHandler` and the audit trail use the address the proxy
+forwards in `X-Forwarded-For`. Without the property the server
+registers `ClientAddressResolver.remoteAddress()` and logs a warning:
+behind a proxy every client then shares the proxy's address and one
+login bucket. An invalid entry refuses the start. The same applies to
+the hardening layer, which keeps this `RestServer`.
+
 ## First administrator (JS-SEC-134)
 
 - `BootstrapWiring` hashes the first administrator with the user

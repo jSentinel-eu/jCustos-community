@@ -14,7 +14,9 @@ REST app. End state: a running server with:
   accounts admin/admin and user/user exist only with
   `-Djcustos.demo.insecure-seed-accounts=true`, and the server refuses
   that switch outside `DEVELOPMENT` mode
-- a server bound to the loopback interface only, deny-by-default on
+- a server bound to the loopback interface only, deny-by-default on;
+  the reverse proxy in front of it is named in
+  `-Djcustos.demo.trusted-proxies` (SB37, see "Login protocol")
 - `POST /api/auth/login` returns a Bearer token — the only response
   that ever carries one
 - `POST /api/auth/logout` revokes it
@@ -164,6 +166,27 @@ Do this before anything else, and stop when it fails:
   check that throws counts as a failed attempt and answers 401.
   Every 401 goes through the published decision mapper and carries
   `WWW-Authenticate` (JS-SEC-086).
+- **Client address behind a proxy (SB37, 00.84.30).** The login rate
+  limit (60 attempts a minute, valid ones included) and every
+  `LoginFailed` / `LoginSucceeded` key on the client address that
+  `RestClientAddress.resolve(...)` returns, so `RestServer` always
+  passes `.clientAddress(...)` explicitly: with
+  `-Djcustos.demo.trusted-proxies=127.0.0.1,::1` (comma-separated IP
+  literals or CIDR ranges) it registers
+  `ClientAddressResolver.trustedProxies(...)` and honours
+  `X-Forwarded-For` from exactly those peers; without the property it
+  registers `ClientAddressResolver.remoteAddress()` and logs a warning.
+  Behind a reverse proxy the property is mandatory: otherwise every
+  client has the proxy's address, all of them share one bucket, and an
+  anonymous sender at one request a second answers every sign-in with
+  429. An entry that is neither an IP literal nor a CIDR range makes
+  `RestServer.start` fail with `IllegalArgumentException`; there is no
+  fallback to the connection peer. Each proxy listed must append the
+  address it saw to `X-Forwarded-For` or replace the header
+  (`docs/security/deployment/reverse-proxy.md`). Applications rendered
+  from an earlier version of this skill add the
+  `.clientAddress(ClientAddressResolver.trustedProxies(...))` line to
+  their own `RestServer`.
 - **Credential audit events (SB19, 00.84.30).** `InMemoryUserDirectory`
   verifies through `ConstantCostCredentialCheck.verify(...)` with the
   `CredentialAuditPublisher` from
