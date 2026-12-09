@@ -18,6 +18,8 @@ package eu.jsentinel.jcustos.demo.app.security.services;
 
 import com.svenruppert.proxybuilder.annotations.DelegatesTo;
 import com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder;
+import eu.jsentinel.jcustos.audit.AccessGranted;
+import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -33,6 +35,7 @@ import java.lang.reflect.Method;
 import java.util.EnumSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -132,8 +135,14 @@ class DemoAuditOperationsSecuredTest {
   void purgeAllowedForAdmin() {
     bindAdmin();
     DemoAuditOperationsSecured wrapper = new DemoAuditOperationsSecured();
-    assertEquals(0, wrapper.purgeAuditOlderThanDays(30),
-        "demo no-op purge returns the current audit count (0 in a fresh JVM)");
+    // SB13 (CWE-778): the generated guard audits the granted call before the method runs,
+    // so the demo no-op purge counts exactly that AccessGranted event in a fresh JVM
+    assertEquals(1, wrapper.purgeAuditOlderThanDays(30),
+        "demo no-op purge returns the current audit count (the call's own AccessGranted)");
+    AccessGranted granted = assertInstanceOf(AccessGranted.class,
+        JCustosServiceResolver.securityAuditService().query(AuditQuery.all()).getFirst());
+    assertEquals(DemoAuditOperations.class.getName() + "#purgeAuditOlderThanDays",
+        granted.route());
   }
 
   private static void bindAdmin() {

@@ -72,7 +72,7 @@ class MemberDirectorySecuredTest {
   @DisplayName("Anonymous listMembers() throws AccessDeniedException")
   void anonymousCannotList() {
     assertThrows(AccessDeniedException.class, members::listMembers,
-        "compile-time-generated requirePermission(\"member:list\") must reject anonymous calls");
+        "the compile-time-generated guard of @RequiresPermission(\"member:list\") must reject anonymous calls");
   }
 
   // ── @RequiresAnyPermission (OR semantics) ───────────────────────
@@ -134,6 +134,6 @@ class MemberDirectorySecuredTest {
   void librarianCannotReset() {
     flow.login(new Credentials("librarian", "librarian"), "librarian");
     assertThrows(AccessDeniedException.class, members::resetAll,
-        "requireRole(\"ADMIN\") must reject any non-ADMIN subject");
+        "@RequiresRole(\"ADMIN\") must reject any non-ADMIN subject");
   }
 }

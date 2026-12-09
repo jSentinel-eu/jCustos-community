@@ -55,16 +55,18 @@ import java.util.stream.Collectors;
  *       method-security annotation at runtime, instantiates the
  *       configured evaluator and routes the resulting decision.
  *       Used by the dynamic-proxy path where the annotation set is
- *       only known at call time, and by the generated wrappers for every
- *       restriction without a native lowering - {@code @RequiresPolicy}
- *       among them (SB11).
+ *       only known at call time, and - since 00.84.30 (SB13) - by the
+ *       generated wrappers for every method, so both paths decide and audit
+ *       a call alike. Until then the wrappers lowered {@code @RequiresRole}
+ *       and the permission annotations into the explicit checks below, and
+ *       {@code @RequiresPolicy} until SB11.
  *   </li>
  *   <li><strong>Explicit</strong>: {@link #requirePermission(String)},
  *       {@link #requireAllPermissions(String...)},
  *       {@link #requireAnyPermission(String...)},
  *       {@link #requireRole(String)}, {@link #requireAnyRole(String...)} —
- *       for the annotation-processor path where the constraint is already
- *       known at compile time and can be expanded inline.</li>
+ *       for hand-written checks inside a method body. Wrappers generated
+ *       before 00.84.30 call them as well, until they are recompiled.</li>
  *   <li><strong>Hand-written policy checks</strong>:
  *       {@link #requirePolicy(String, String, String, String)},
  *       {@link #requirePolicy(String, String, String, String, ResourceRef)}
@@ -79,6 +81,32 @@ import java.util.stream.Collectors;
  * <p>All entry points read the current subject through
  * {@link SubjectStores#subjectStore()} and resolve roles / permissions
  * via {@link JCustosServiceResolver#authorizationService()}.
+ *
+ * <p>SB13 (CWE-778): method-level decisions are audited through
+ * {@link JCustosServiceResolver#securityAuditService()}, with the reason keys of
+ * {@code RestAuthorizationFilter}:
+ * <ul>
+ *   <li>{@link #enforce(AnnotatedElement, Class, String)} - and with it {@code SecuredProxy}
+ *       and every generated {@code @Secured} wrapper - publishes one {@code AccessGranted}
+ *       or {@code AccessDenied} per decision, route {@code <declaring class>#<method>}; the
+ *       deny-by-default refusal carries the reason {@code DeniedByDefault:no-annotation}.
+ *       An element without a restriction that is not refused publishes nothing.</li>
+ *   <li>The explicit {@code require*} checks publish {@code AccessDenied} before they
+ *       throw, route {@code <check>:<names>} (for example {@code requireAnyRole:ADMIN,AUDITOR})
+ *       and reason {@code Forbidden:missing-permission}, {@code Forbidden:missing-role} or
+ *       {@code Unauthenticated:no-subject}. A check that passes publishes nothing - explicit
+ *       checks often run in loops.</li>
+ *   <li>The {@code requirePolicy} checks publish {@code PolicyEvaluated} for every call
+ *       and, when they deny, {@code AccessDenied} with route {@code policy:<name>}.</li>
+ *   <li>A call refused because the decision cannot be taken - an ambiguous or repeated
+ *       restriction (SB12, SB14), an evaluator that cannot be instantiated or throws, a
+ *       subject lookup that fails, for example without a registered authentication
+ *       service - publishes {@code AccessDenied} with the reason
+ *       {@code Misconfigured:<exception class>} on every entry point; the exception
+ *       itself still reaches the caller.</li>
+ * </ul>
+ * A failing audit service never changes a decision; the failure is logged at WARN with
+ * the exception class name only.
  */
 public final class JCustosEnforcer {
 
@@ -111,11 +139,44 @@ public final class JCustosEnforcer {
    * @throws IllegalStateException when the restriction cannot be resolved safely - more
    *                               than one restriction on an element, a repeated
    *                               restriction annotation (SB14) or conflicting inherited
-   *                               restrictions (SB12); the call is refused, not run
+   *                               restrictions (SB12); the call is refused, not run, and
+   *                               the refusal is audited as
+   *                               {@code Misconfigured:<exception class>} (SB13)
    */
   public static void enforce(AnnotatedElement methodOrElement,
                              Class<?> declaringClass,
                              String methodName) {
+    String route = declaringClass.getName() + "#" + methodName;
+    MethodOutcome outcome;
+    try {
+      outcome = decide(methodOrElement, declaringClass, methodName);
+    } catch (RuntimeException refused) {
+      // SB13 (CWE-778): a restriction that cannot be resolved or evaluated refuses the call;
+      // the refusal is audited like any other, with the exception class as the only detail
+      MethodSecurityAudit.refused(MethodSecurityAudit.currentSubjectId(), route, refused);
+      throw refused;
+    }
+    switch (outcome) {
+      case MethodOutcome.Unrestricted ignored -> { /* open: nothing to decide, nothing to audit */ }
+      case MethodOutcome.DeniedByDefault ignored -> {
+        // SB13 (CWE-778): the refusal is audited like any other denial
+        MethodSecurityAudit.denied(MethodSecurityAudit.currentSubjectId(), route,
+            MethodSecurityAudit.REASON_DENIED_BY_DEFAULT);
+        throw new AccessDeniedException("Denied by default: no security annotation on "
+            + route + " and no @PublicRoute");
+      }
+      case MethodOutcome.Decided decided -> handle(decided.decision(), decided.subjectId(), route);
+    }
+  }
+
+  /**
+   * Resolves the restriction of a method call and evaluates it - everything
+   * {@link #enforce(AnnotatedElement, Class, String)} does before it acts on the result.
+   * An exception thrown here refuses the call.
+   */
+  private static MethodOutcome decide(AnnotatedElement methodOrElement,
+                                      Class<?> declaringClass,
+                                      String methodName) {
     // JS-SEC-114 (CWE-862): a method the class inherits is scanned as it runs on that class.
     // Scanning it on its declaring class let the restriction of a base class win over the
     // restriction of the class the call is served by. The fallback to the class itself stays:
@@ -137,17 +198,33 @@ public final class JCustosEnforcer {
       if (JCustosServiceResolver.isDenyByDefault()
           && !effective.isAnnotationPresent(PublicRoute.class)
           && !declaringClass.isAnnotationPresent(PublicRoute.class)) {
-        throw new AccessDeniedException("Denied by default: no security annotation on "
-            + declaringClass.getName() + "#" + methodName + " and no @PublicRoute");
+        return new MethodOutcome.DeniedByDefault();
       }
-      return;
+      return new MethodOutcome.Unrestricted();
     }
     AnnotationAccessEvaluatorPair<Annotation> pair = match.get();
-    AccessContext context = newContext(declaringClass, methodName);
+    Optional<JCustosSubject> subject = currentSubject();
+    AccessContext context = newContext(subject, declaringClass, methodName);
 
     Object evaluator = instantiate(pair.evaluatorClass());
     AuthorizationDecision decision = evaluate(evaluator, context, pair.annotation());
-    handle(decision);
+    return new MethodOutcome.Decided(decision, subject.map(JCustosSubject::subjectId).orElse(null));
+  }
+
+  /** What {@link #decide} found for a method call. */
+  private sealed interface MethodOutcome {
+
+    /** No restriction applies and deny-by-default does not refuse the call. */
+    record Unrestricted() implements MethodOutcome {
+    }
+
+    /** No restriction applies and deny-by-default refuses the call (JS-SEC-081). */
+    record DeniedByDefault() implements MethodOutcome {
+    }
+
+    /** The evaluator decided; {@code subjectId} is {@code null} without a subject. */
+    record Decided(AuthorizationDecision decision, String subjectId) implements MethodOutcome {
+    }
   }
 
   /**
@@ -172,7 +249,7 @@ public final class JCustosEnforcer {
    *                               permission is missing
    */
   public static void requirePermission(String permission) {
-    requireAllPermissions(permission);
+    checkAllPermissions("requirePermission", permission);
   }
 
   /**
@@ -183,14 +260,21 @@ public final class JCustosEnforcer {
    *                               permission is missing
    */
   public static void requireAllPermissions(String... permissions) {
+    checkAllPermissions("requireAllPermissions", permissions);
+  }
+
+  private static void checkAllPermissions(String check, String... permissions) {
     if (permissions == null || permissions.length == 0) {
       throw new IllegalArgumentException("permissions must not be empty");
     }
     Set<PermissionName> required = Arrays.stream(permissions)
         .map(PermissionName::new)
         .collect(Collectors.toUnmodifiableSet());
-    Set<PermissionName> held = currentPermissions();
-    if (!PermissionMatcher.containsAll(held, required)) {
+    String route = route(check, permissions);
+    JCustosSubject subject = requireSubject(route);
+    if (!PermissionMatcher.containsAll(subject.permissionNames(), required)) {
+      MethodSecurityAudit.denied(subject.subjectId(), route,
+          MethodSecurityAudit.REASON_MISSING_PERMISSION);
       throw new AccessDeniedException("Missing required permission(s): "
           + String.join(", ", permissions));
     }
@@ -211,8 +295,11 @@ public final class JCustosEnforcer {
     Set<PermissionName> candidates = Arrays.stream(permissions)
         .map(PermissionName::new)
         .collect(Collectors.toUnmodifiableSet());
-    Set<PermissionName> held = currentPermissions();
-    if (!PermissionMatcher.containsAny(held, candidates)) {
+    String route = route("requireAnyPermission", permissions);
+    JCustosSubject subject = requireSubject(route);
+    if (!PermissionMatcher.containsAny(subject.permissionNames(), candidates)) {
+      MethodSecurityAudit.denied(subject.subjectId(), route,
+          MethodSecurityAudit.REASON_MISSING_PERMISSION);
       throw new AccessDeniedException("None of the candidate permissions held: "
           + String.join(", ", permissions));
     }
@@ -227,7 +314,7 @@ public final class JCustosEnforcer {
    *                               is missing
    */
   public static void requireRole(String role) {
-    requireAnyRole(role);
+    checkAnyRole("requireRole", role);
   }
 
   /**
@@ -239,15 +326,22 @@ public final class JCustosEnforcer {
    *                               the candidate roles is held
    */
   public static void requireAnyRole(String... roles) {
+    checkAnyRole("requireAnyRole", roles);
+  }
+
+  private static void checkAnyRole(String check, String... roles) {
     if (roles == null || roles.length == 0) {
       throw new IllegalArgumentException("roles must not be empty");
     }
     Set<RoleName> candidates = Arrays.stream(roles)
         .map(RoleName::new)
         .collect(Collectors.toUnmodifiableSet());
-    Set<RoleName> held = currentRoles();
-    if (!RoleMatcher.containsAnyImplied(held, candidates,
+    String route = route(check, roles);
+    JCustosSubject subject = requireSubject(route);
+    if (!RoleMatcher.containsAnyImplied(subject.roleNames(), candidates,
         JCustosServiceResolver.roleHierarchy())) {
+      MethodSecurityAudit.denied(subject.subjectId(), route,
+          MethodSecurityAudit.REASON_MISSING_ROLE);
       throw new AccessDeniedException("None of the candidate roles held: "
           + String.join(", ", roles));
     }
@@ -291,12 +385,7 @@ public final class JCustosEnforcer {
                                    String resourceType,
                                    String resourceName,
                                    String operation) {
-    requirePolicy(new AccessContext(
-        currentSubject(),
-        resourceType,
-        resourceName,
-        operation,
-        Map.of()), policyName);
+    requirePolicy(policyName, resourceType, resourceName, operation, Map.of());
   }
 
   /**
@@ -331,19 +420,38 @@ public final class JCustosEnforcer {
                                    String operation,
                                    ResourceRef resource) {
     Objects.requireNonNull(resource, "resource must not be null");
-    requirePolicy(new AccessContext(
-        currentSubject(),
-        resourceType,
-        resourceName,
-        operation,
-        Map.of(ResourceRef.ATTRIBUTE_KEY, resource)), policyName);
+    requirePolicy(policyName, resourceType, resourceName, operation,
+        Map.of(ResourceRef.ATTRIBUTE_KEY, resource));
   }
 
-  private static void requirePolicy(AccessContext access, String policyName) {
-    // JS-SEC-157 (CWE-306, CWE-684): the evaluator refuses a call without a subject unless the
-    // policy opted in to anonymous evaluation. SB11 (CWE-778): it also publishes the audit event
-    // this method used to skip.
-    AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(access, policyName);
+  private static void requirePolicy(String policyName,
+                                    String resourceType,
+                                    String resourceName,
+                                    String operation,
+                                    Map<String, Object> attributes) {
+    String route = "policy:" + policyName;
+    Optional<JCustosSubject> subject = Optional.empty();
+    AuthorizationDecision decision;
+    try {
+      subject = currentSubject();
+      // JS-SEC-157 (CWE-306, CWE-684): the evaluator refuses a call without a subject unless
+      // the policy opted in to anonymous evaluation. SB11 (CWE-778): it also publishes the
+      // audit event this method used to skip.
+      decision = new RequiresPolicyEvaluator().evaluate(
+          new AccessContext(subject, resourceType, resourceName, operation, attributes),
+          policyName);
+    } catch (RuntimeException refused) {
+      // SB13 (CWE-778): a subject lookup or an evaluation that fails refuses the call - audited
+      MethodSecurityAudit.refused(subject.map(JCustosSubject::subjectId).orElse(null), route,
+          refused);
+      throw refused;
+    }
+    if (!(decision instanceof AuthorizationDecision.Granted)) {
+      // SB13 (CWE-778): besides PolicyEvaluated, a denial yields the AccessDenied the REST
+      // path writes for the same decision
+      MethodSecurityAudit.decided(decision, subject.map(JCustosSubject::subjectId).orElse(null),
+          route);
+    }
     switch (decision) {
       case AuthorizationDecision.Granted ignored -> { /* fall through */ }
       case AuthorizationDecision.Unauthenticated ignored ->
@@ -385,9 +493,11 @@ public final class JCustosEnforcer {
 
   // ── Helpers ─────────────────────────────────────────────────────
 
-  private static AccessContext newContext(Class<?> declaringClass, String methodName) {
+  private static AccessContext newContext(Optional<JCustosSubject> subject,
+                                          Class<?> declaringClass,
+                                          String methodName) {
     return new AccessContext(
-        currentSubject(),
+        subject,
         "method",
         declaringClass.getSimpleName(),
         methodName,
@@ -423,16 +533,29 @@ public final class JCustosEnforcer {
         Set.copyOf(perms.permissionNames())));
   }
 
-  private static Set<PermissionName> currentPermissions() {
-    return currentSubject()
-        .map(JCustosSubject::permissionNames)
-        .orElseThrow(() -> new AccessDeniedException("No authenticated subject"));
+  /**
+   * The bound subject of an explicit check; without one the refusal is audited (SB13) and
+   * thrown. A lookup that fails - no authentication service registered, a failing subject
+   * store - is audited as {@code Misconfigured:<exception class>} and rethrown.
+   */
+  private static JCustosSubject requireSubject(String route) {
+    Optional<JCustosSubject> subject;
+    try {
+      subject = currentSubject();
+    } catch (RuntimeException refused) {
+      MethodSecurityAudit.refused(null, route, refused);
+      throw refused;
+    }
+    if (subject.isEmpty()) {
+      MethodSecurityAudit.denied(null, route, MethodSecurityAudit.REASON_NO_SUBJECT);
+      throw new AccessDeniedException("No authenticated subject");
+    }
+    return subject.get();
   }
 
-  private static Set<RoleName> currentRoles() {
-    return currentSubject()
-        .map(JCustosSubject::roleNames)
-        .orElseThrow(() -> new AccessDeniedException("No authenticated subject"));
+  /** The audit route of an explicit check: {@code <check>:<name>,<name>...}. */
+  private static String route(String check, String... names) {
+    return check + ":" + String.join(",", names);
   }
 
   @SuppressWarnings("unchecked")
@@ -469,8 +592,12 @@ public final class JCustosEnforcer {
    * (standalone has no navigation or HTTP transport), and {@code StepUpRequired}
    * preserves its {@code method} in the message so callers can distinguish a
    * step-up requirement from a plain denial.
+   *
+   * <p>SB13 (CWE-778): every decision is audited before it is acted on -
+   * {@code AccessGranted} or {@code AccessDenied} for {@code route}.
    */
-  private static void handle(AuthorizationDecision decision) {
+  private static void handle(AuthorizationDecision decision, String subjectId, String route) {
+    MethodSecurityAudit.decided(decision, subjectId, route);
     switch (decision) {
       case AuthorizationDecision.Granted ignored -> { /* fall through */ }
       case AuthorizationDecision.Unauthenticated u ->

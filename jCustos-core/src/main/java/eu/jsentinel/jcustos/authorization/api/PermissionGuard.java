@@ -27,6 +27,18 @@ import java.util.Objects;
  * Stateless permission/role checks. Use {@link #hasPermission} for UI
  * affordances (visibility, enablement) and {@link #requirePermission} as
  * the authoritative server-side guard before mutating actions.
+ *
+ * <p>SB13 (CWE-778): {@link #requirePermission} and {@link #requireRole} publish an
+ * {@code AccessDenied} audit event before they throw - route
+ * {@code PermissionGuard:<permission>} or {@code PermissionGuard:role:<role>}, reason
+ * {@code Forbidden:missing-permission} or {@code Forbidden:missing-role}. The subject id is
+ * that of a {@link JCustosSubject} passed in, otherwise - the {@code HasRoles} and
+ * {@code HasPermissions} views carry no id - that of the subject bound through
+ * {@link CurrentSubject}, otherwise none. A {@code null} subject is reported as
+ * {@code Unauthenticated:no-subject} without a subject id, even when a subject is bound:
+ * the check was asked about no subject, so the event names none. A passing check publishes
+ * nothing, and a failing audit service changes no decision. The {@code has*} queries are
+ * never audited.
  */
 public final class PermissionGuard {
 
@@ -43,6 +55,8 @@ public final class PermissionGuard {
   public static void requirePermission(HasPermissions subject, PermissionName permission) {
     Objects.requireNonNull(permission, "permission");
     if (!hasPermission(subject, permission)) {
+      auditDenial(subject, "PermissionGuard:" + permission.value(),
+          MethodSecurityAudit.REASON_MISSING_PERMISSION);
       throw new AccessDeniedException("Missing permission: " + permission.value());
     }
   }
@@ -57,7 +71,26 @@ public final class PermissionGuard {
   public static void requireRole(HasRoles subject, RoleName role) {
     Objects.requireNonNull(role, "role");
     if (!hasRole(subject, role)) {
+      auditDenial(subject, "PermissionGuard:role:" + role.value(),
+          MethodSecurityAudit.REASON_MISSING_ROLE);
       throw new AccessDeniedException("Missing role: " + role.value());
     }
+  }
+
+  /**
+   * Publishes the {@code AccessDenied} of a refused check (SB13). A {@code null} subject is
+   * {@code Unauthenticated:no-subject} without an id; otherwise {@code forbiddenReason} with
+   * the id of a {@link JCustosSubject} passed in, or else that of the bound subject (the
+   * {@code HasRoles} / {@code HasPermissions} views carry no id).
+   */
+  private static void auditDenial(Object subject, String route, String forbiddenReason) {
+    if (subject == null) {
+      MethodSecurityAudit.denied(null, route, MethodSecurityAudit.REASON_NO_SUBJECT);
+      return;
+    }
+    String subjectId = subject instanceof JCustosSubject jcustosSubject
+        ? jcustosSubject.subjectId()
+        : MethodSecurityAudit.currentSubjectId();
+    MethodSecurityAudit.denied(subjectId, route, forbiddenReason);
   }
 }

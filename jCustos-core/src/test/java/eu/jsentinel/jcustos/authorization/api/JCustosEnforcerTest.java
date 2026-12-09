@@ -635,10 +635,12 @@ class JCustosEnforcerTest {
   // the documented per-adapter mapping (see AuthorizationDecision javadoc).
 
   private static void invokeHandle(AuthorizationDecision decision) throws Throwable {
-    Method m = JCustosEnforcer.class.getDeclaredMethod("handle", AuthorizationDecision.class);
+    // SB13: handle also receives subject id and route for the audit event it publishes
+    Method m = JCustosEnforcer.class.getDeclaredMethod("handle",
+        AuthorizationDecision.class, String.class, String.class);
     m.setAccessible(true);
     try {
-      m.invoke(null, decision);
+      m.invoke(null, decision, "subject-id", "test.Route#call");
     } catch (java.lang.reflect.InvocationTargetException ite) {
       throw ite.getCause();
     }

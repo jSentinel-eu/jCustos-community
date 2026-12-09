@@ -39,7 +39,7 @@ class SecuredAnnotationProcessorTest {
   // ── positive cases ───────────────────────────────────────────────
 
   @Test
-  @DisplayName("@RequiresPermission(\"doc:delete\") generates requirePermission(\"doc:delete\") + super-call")
+  @DisplayName("SB13: @RequiresPermission(\"doc:delete\") generates enforce(Method, Class) + super-call")
   void singlePermissionGeneratesEnforcerCall() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.DocService",
@@ -56,18 +56,17 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source);
 
     assertThat(result).succeededWithoutWarnings();
-    assertThat(result)
-        .generatedSourceFile("demo.DocServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requirePermission(\"doc:delete\")");
-    assertThat(result)
-        .generatedSourceFile("demo.DocServiceSecured")
-        .contentsAsUtf8String()
-        .contains("super.delete(id)");
+    String generated = generatedFileContent(result, "demo.DocServiceSecured");
+    String body = methodBody(generated, "public void delete(");
+    assertGenericGuardOnly(body, "DocService");
+    assertBefore(body, "JCustosEnforcer.enforce(", "super.delete(id)");
+    assertContains(generated,
+        "private static final Method JCUSTOS_GUARD_METHOD_0 = "
+            + "jcustosGuardMethod(\"delete\", String.class);");
   }
 
   @Test
-  @DisplayName("@RequiresPermission with multiple values lowers to requireAllPermissions(...)")
+  @DisplayName("SB13: @RequiresPermission with multiple values generates enforce(Method, Class)")
   void multiPermissionGeneratesRequireAllPermissions() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.ReportService",
@@ -84,14 +83,12 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source);
 
     assertThat(result).succeeded();
-    assertThat(result)
-        .generatedSourceFile("demo.ReportServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requireAllPermissions(\"report:read\", \"report:export\")");
+    assertGenericGuardOnly(methodBody(generatedFileContent(result, "demo.ReportServiceSecured"),
+        "public void export("), "ReportService");
   }
 
   @Test
-  @DisplayName("@RequiresAnyPermission generates requireAnyPermission(...)")
+  @DisplayName("SB13: @RequiresAnyPermission generates enforce(Method, Class)")
   void anyPermissionGenerated() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.AnyService",
@@ -108,14 +105,12 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source);
 
     assertThat(result).succeeded();
-    assertThat(result)
-        .generatedSourceFile("demo.AnyServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requireAnyPermission(\"a\", \"b\")");
+    assertGenericGuardOnly(methodBody(generatedFileContent(result, "demo.AnyServiceSecured"),
+        "public void touch("), "AnyService");
   }
 
   @Test
-  @DisplayName("@RequiresAllPermissions generates requireAllPermissions(...)")
+  @DisplayName("SB13: @RequiresAllPermissions generates enforce(Method, Class)")
   void allPermissionsGenerated() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.AllService",
@@ -132,14 +127,12 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source);
 
     assertThat(result).succeeded();
-    assertThat(result)
-        .generatedSourceFile("demo.AllServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requireAllPermissions(\"x\", \"y\")");
+    assertGenericGuardOnly(methodBody(generatedFileContent(result, "demo.AllServiceSecured"),
+        "public void touch("), "AllService");
   }
 
   @Test
-  @DisplayName("@RequiresRole with single role lowers to requireRole(role)")
+  @DisplayName("SB13: @RequiresRole with a single role generates enforce(Method, Class)")
   void singleRoleGenerated() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.AdminService",
@@ -156,14 +149,12 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source);
 
     assertThat(result).succeeded();
-    assertThat(result)
-        .generatedSourceFile("demo.AdminServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requireRole(\"ADMIN\")");
+    assertGenericGuardOnly(methodBody(generatedFileContent(result, "demo.AdminServiceSecured"),
+        "public void cleanup("), "AdminService");
   }
 
   @Test
-  @DisplayName("@RequiresRole with multiple roles lowers to requireAnyRole(...)")
+  @DisplayName("SB13: @RequiresRole with several roles generates enforce(Method, Class)")
   void multiRoleGenerated() {
     JavaFileObject source = JavaFileObjects.forSourceLines(
         "demo.MultiRoleService",
@@ -180,10 +171,8 @@ class SecuredAnnotationProcessorTest {
     Compilation result = compile(source);
 
     assertThat(result).succeeded();
-    assertThat(result)
-        .generatedSourceFile("demo.MultiRoleServiceSecured")
-        .contentsAsUtf8String()
-        .contains("JCustosEnforcer.requireAnyRole(\"ADMIN\", \"EDITOR\")");
+    assertGenericGuardOnly(methodBody(generatedFileContent(result, "demo.MultiRoleServiceSecured"),
+        "public void edit("), "MultiRoleService");
   }
 
   /**
@@ -263,21 +252,18 @@ class SecuredAnnotationProcessorTest {
     String generated = generatedFileContent(result, "demo.MixedServiceSecured");
 
     String unguardedBody = methodBody(generated, "public String unguarded(");
-    assertContains(unguardedBody,
-        "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, MixedService.class);");
+    assertGenericGuardOnly(unguardedBody, "MixedService");
     assertContains(unguardedBody, "return super.unguarded(input);");
     assertBefore(unguardedBody, "JCustosEnforcer.enforce(", "super.unguarded(input)");
+    // since SB13 the annotated method has a guard field too, so the index is not fixed
+    String field = guardFieldOf(unguardedBody);
     assertContains(generated,
-        "private static final Method JCUSTOS_GUARD_METHOD_0 = "
+        "private static final Method " + field + " = "
             + "jcustosGuardMethod(\"unguarded\", String.class);");
     assertContains(generated, "return MixedService.class.getMethod(name, parameterTypes);");
 
-    // the native lowering of the annotated method is untouched
-    String guardedBody = methodBody(generated, "public void guarded(");
-    assertContains(guardedBody, "JCustosEnforcer.requirePermission(\"a\");");
-    if (guardedBody.contains("JCustosEnforcer.enforce(")) {
-      throw new AssertionError("native method must keep its explicit call only:\n" + generated);
-    }
+    // SB13: the annotated method takes the same generic call - no native lowering any more
+    assertGenericGuardOnly(methodBody(generated, "public void guarded("), "MixedService");
   }
 
   @Test
@@ -300,13 +286,9 @@ class SecuredAnnotationProcessorTest {
 
     assertThat(result).succeeded();
     String generated = generatedFileContent(result, "demo.ClassGuardedServiceSecured");
-    long requireRoleCalls = generated.lines()
-        .filter(l -> l.contains("JCustosEnforcer.requireRole(\"ADMIN\")"))
-        .count();
-    if (requireRoleCalls != 2) {
-      throw new AssertionError("expected 2 requireRole calls (one per method), got "
-          + requireRoleCalls + "; source:\n" + generated);
-    }
+    // SB13: one generic call per method; the run-time scanner falls back to the class
+    assertGenericGuardOnly(methodBody(generated, "public void one("), "ClassGuardedService");
+    assertGenericGuardOnly(methodBody(generated, "public void two("), "ClassGuardedService");
   }
 
   @Test
@@ -331,13 +313,11 @@ class SecuredAnnotationProcessorTest {
 
     assertThat(result).succeeded();
     String generated = generatedFileContent(result, "demo.HybridServiceSecured");
-    // elevated() picks permission, ordinary() falls back to class-level role
-    if (!generated.contains("requirePermission(\"admin:special\")")) {
-      throw new AssertionError("expected method-level requirePermission; got:\n" + generated);
-    }
-    if (!generated.contains("requireRole(\"USER\")")) {
-      throw new AssertionError("expected class-level requireRole fallback; got:\n" + generated);
-    }
+    // SB13: both take the generic call; the run-time scanner picks the method-level
+    // permission for elevated() and falls back to the class-level role for ordinary() -
+    // SecuredWrapperParityTest pins those decisions
+    assertGenericGuardOnly(methodBody(generated, "public void elevated("), "HybridService");
+    assertGenericGuardOnly(methodBody(generated, "public void ordinary("), "HybridService");
   }
 
   // ── negative cases (delegated to proxybuilder) ───────────────────
@@ -895,8 +875,8 @@ class SecuredAnnotationProcessorTest {
         "}");
     Compilation overridden = compile(base, overriding);
     assertThat(overridden).succeededWithoutWarnings();
-    assertContains(generatedFileContent(overridden, "demo.OverridingServiceSecured"),
-        "JCustosEnforcer.requireRole(\"ADMIN\");");
+    assertGenericGuardOnly(methodBody(generatedFileContent(overridden,
+        "demo.OverridingServiceSecured"), "public void maintain("), "OverridingService");
   }
 
   @Test
@@ -978,16 +958,13 @@ class SecuredAnnotationProcessorTest {
 
     assertThat(result).succeededWithoutWarnings();
     String generated = generatedFileContent(result, "demo.GuardedDerivedSecured");
-    // declared in the @Secured class: its own, declared restriction - natively
-    String own = methodBody(generated, "public void own(");
-    assertContains(own, "JCustosEnforcer.requireRole(\"USER\");");
-    if (own.contains("base:use")) {
-      throw new AssertionError("the inherited annotation must not win:\n" + generated);
-    }
+    // declared in the @Secured class: the generic call (SB13); the run-time scanner
+    // applies the class's own restriction, not the inherited one
+    assertGenericGuardOnly(methodBody(generated, "public void own("), "GuardedDerived");
     // declared in the superclass: left to the run-time scanner, which starts at
     // the declaring class
     assertContains(methodBody(generated, "public void inherited("),
-        "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, GuardedDerived.class);");
+        "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_");
   }
 
   @Test
@@ -1047,8 +1024,7 @@ class SecuredAnnotationProcessorTest {
     // call decides as for an unannotated method: no-op, or a denial under deny-by-default.
     assertContains(methodBody(generated, "public void call("),
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_");
-    assertContains(methodBody(generated, "public void adminCall("),
-        "JCustosEnforcer.requireRole(\"ADMIN\");");
+    assertGenericGuardOnly(methodBody(generated, "public void adminCall("), "GatewayService");
     assertContains(methodBody(generated, "public void plain("),
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_");
   }
@@ -1298,6 +1274,31 @@ class SecuredAnnotationProcessorTest {
   }
 
   // ── helpers ──────────────────────────────────────────────────────
+
+  /**
+   * SB13 (CWE-778): {@code body} guards its call with the generic
+   * {@code JCustosEnforcer.enforce(Method, Class)} against {@code securedClass} - the call
+   * {@code SecuredProxy} makes - and with nothing else; no explicit {@code require*} check
+   * is lowered into it.
+   */
+  private static void assertGenericGuardOnly(String body, String securedClass) {
+    assertContains(body, "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_");
+    assertContains(body, ", " + securedClass + ".class);");
+    if (body.contains("JCustosEnforcer.require")) {
+      throw new AssertionError("an explicit require* check was lowered into:\n" + body);
+    }
+  }
+
+  /** The guard field {@code body} hands to {@code JCustosEnforcer.enforce}. */
+  private static String guardFieldOf(String body) {
+    String marker = "JCustosEnforcer.enforce(";
+    int start = body.indexOf(marker);
+    if (start < 0) {
+      throw new AssertionError("no enforce call in:\n" + body);
+    }
+    start += marker.length();
+    return body.substring(start, body.indexOf(',', start));
+  }
 
   private static void assertContains(String haystack, String needle) {
     if (!haystack.contains(needle)) {

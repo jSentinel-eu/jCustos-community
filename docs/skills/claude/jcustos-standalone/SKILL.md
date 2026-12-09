@@ -32,6 +32,22 @@ with "try again later", and a `LockedOut` result — also returned when
 the account was locked while the password was checked (JS-SEC-123) —
 with the remaining wait. Deny-by-default is on.
 
+Since 00.84.30 (SB13) the method-level checks are audited: every call
+through `SecuredProxy.wrap(...)`, a generated `@Secured` wrapper or
+`JCustosEnforcer.enforce(...)` writes `AccessGranted` or `AccessDenied`
+(route `<class>#<method>` - the interface for the proxy, the `@Secured`
+class for the wrapper), a refused `JCustosEnforcer.require*` or
+`PermissionGuard.require*` writes `AccessDenied` (route `<check>:<names>`),
+so the `audit` command lists denied service calls as well. Generated
+wrappers call `enforce` for every annotation since 00.84.30, the native
+ones (`@RequiresRole`, `@RequiresPermission`, ...) included; a wrapper
+compiled with an older `jCustos-processor` still calls `require*`, audits
+refusals only and must be recompiled for the same trail as the proxy. A
+call refused by an exception instead of a decision (an ambiguous
+restriction, no registered authentication service) writes `AccessDenied`
+with the reason `Misconfigured:<exception class>`. Sinks with a volume
+limit see more events than before.
+
 ## Commands
 
 ```

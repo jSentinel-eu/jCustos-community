@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.processor;
 
 import com.google.testing.compile.JavaFileObjects;
+import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -54,6 +56,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * processor runs in {@code javac}, the policies live in an
  * {@link InMemoryPolicyRegistry}, and the audit service is a hand-written
  * collecting implementation.</p>
+ *
+ * <p>SB13 (CWE-778): besides {@code PolicyEvaluated}, both paths leave exactly one
+ * {@code AccessGranted} or {@code AccessDenied} per call.</p>
  */
 @DisplayName("SB11 — @RequiresPolicy: SecuredProxy and the generated wrapper decide and audit alike")
 class SecuredWrapperPolicyParityTest {
@@ -244,6 +249,16 @@ class SecuredWrapperPolicyParityTest {
     } else if (!expectation[3].equals(evaluated.getFirst().decision())) {
       wrong.add(where + ": audited as " + evaluated.getFirst().decision()
           + ", expected " + expectation[3]);
+    }
+    // SB13 (CWE-778): both paths run through JCustosEnforcer.enforce, so each call also
+    // leaves exactly one access-level event - AccessGranted for an allowed call,
+    // AccessDenied otherwise
+    long granted = audit.events.stream().filter(AccessGranted.class::isInstance).count();
+    long denied = audit.events.stream().filter(AccessDenied.class::isInstance).count();
+    boolean allowed = ALLOWED.equals(expectation[2]);
+    if (granted != (allowed ? 1 : 0) || denied != (allowed ? 0 : 1)) {
+      wrong.add(where + ": " + granted + " AccessGranted and " + denied
+          + " AccessDenied events, expected " + (allowed ? "1 and 0" : "0 and 1"));
     }
   }
 

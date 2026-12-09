@@ -63,7 +63,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Writer;
-import java.lang.annotation.Annotation;
 import java.lang.annotation.Repeatable;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -92,41 +91,38 @@ import java.util.stream.Stream;
  * pre-check ahead of the {@code super.<method>(...)} delegate of
  * <em>every</em> overridden method.
  *
- * <p>Four annotations are lowered natively, into a call of the explicit
- * enforcer API:
- * <ul>
- *   <li>{@link RequiresPermission} (1 value)  →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requirePermission(String)}</li>
- *   <li>{@link RequiresPermission} (n values) →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireAllPermissions(String...)}</li>
- *   <li>{@link RequiresAllPermissions} →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireAllPermissions(String...)}</li>
- *   <li>{@link RequiresAnyPermission} →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireAnyPermission(String...)}</li>
- *   <li>{@link RequiresRole} (1 value)  →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireRole(String)}</li>
- *   <li>{@link RequiresRole} (n values) →
- *       {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#requireAnyRole(String...)}</li>
- * </ul>
- *
- * <p><strong>SB11 (CWE-863, CWE-778).</strong> {@link RequiresPolicy} is not
- * lowered natively: it takes the generic call described below. Until 00.84.30
- * it became {@code JCustosEnforcer.requirePolicy(String)}, which evaluated the
- * policy with the operation {@code "invoke"} and the policy name as resource
- * name, and published no {@code PolicyEvaluated} audit event - a policy that
- * looks at the operation decided differently from {@code SecuredProxy}. Through
- * {@code enforce(Method, Class)} the policy sees the method name as operation
- * and the {@code @Secured} class as resource name, and the decision is audited.
- * {@code SecuredProxy.wrap} names the interface as resource instead; a policy
- * that checks the resource name has to accept both names.
- *
- * <p><strong>JS-SEC-156 (CWE-862, CWE-1068).</strong> Everything the
- * native mapping does not cover is routed through the generic
+ * <p><strong>SB13 (CWE-778).</strong> Since 00.84.30 every overridden
+ * method is guarded by
  * {@link eu.jsentinel.jcustos.authorization.api.JCustosEnforcer#enforce(java.lang.reflect.Method, Class)
  * JCustosEnforcer.enforce(Method, Class)} - the very call the run-time
- * sibling {@code SecuredProxy} makes - so that both paths decide alike:
+ * sibling {@code SecuredProxy} makes -, so both paths decide and audit a
+ * call alike: one {@code AccessGranted} or {@code AccessDenied} under the
+ * route {@code <@Secured class>#<method>}. Until then a single
+ * {@link RequiresPermission}, {@link RequiresAllPermissions},
+ * {@link RequiresAnyPermission} or {@link RequiresRole} was lowered natively,
+ * into {@code JCustosEnforcer.requirePermission(..)},
+ * {@code requireAllPermissions(..)}, {@code requireAnyPermission(..)},
+ * {@code requireRole(..)} or {@code requireAnyRole(..)}. Those explicit checks
+ * audit a refusal only, under a route such as {@code requireRole:ADMIN} that
+ * names neither class nor method, so the wrapper left a different trail than
+ * the proxy for the same annotation. A wrapper generated before 00.84.30
+ * keeps its explicit calls until it is recompiled.
+ *
+ * <p><strong>SB11 (CWE-863, CWE-778).</strong> {@link RequiresPolicy} was
+ * lowered into {@code JCustosEnforcer.requirePolicy(String)} until 00.84.30,
+ * which evaluated the policy with the operation {@code "invoke"} and the
+ * policy name as resource name, and published no {@code PolicyEvaluated}
+ * audit event - a policy that looks at the operation decided differently
+ * from {@code SecuredProxy}. Through {@code enforce(Method, Class)} the policy
+ * sees the method name as operation and the {@code @Secured} class as
+ * resource name, and the decision is audited. {@code SecuredProxy.wrap} names
+ * the interface as resource instead; a policy that checks the resource name
+ * has to accept both names.
+ *
+ * <p><strong>JS-SEC-156 (CWE-862, CWE-1068).</strong> Since 00.84.00 the
+ * generic call covers what the native mapping did not:
  * <ul>
- *   <li>a restriction annotation without a native mapping:
+ *   <li>a restriction annotation that was never lowered natively:
  *       {@link eu.jsentinel.jcustos.authorization.annotations.ProtectedBy @ProtectedBy}
  *       and any consumer-defined annotation that is meta-annotated with
  *       {@link JCustosAnnotation @JCustosAnnotation};</li>
@@ -246,17 +242,6 @@ public final class SecuredAnnotationProcessor
 
   private static final ClassName ENFORCER = ClassName.get(
       "eu.jsentinel.jcustos.authorization.api", "JCustosEnforcer");
-
-  /**
-   * The restriction annotations lowered into a call of the explicit enforcer
-   * API. Every other restriction - {@link RequiresPolicy} included (SB11) -
-   * takes the generic {@code JCustosEnforcer.enforce(Method, Class)} call.
-   */
-  private static final List<Class<? extends Annotation>> NATIVELY_LOWERED_ANNOTATIONS = List.of(
-      RequiresPermission.class,
-      RequiresAllPermissions.class,
-      RequiresAnyPermission.class,
-      RequiresRole.class);
 
   // JS-SEC-156 (CWE-862): diagnostics and generated member names of the generic guard.
   private static final String DIAG_UNENFORCEABLE =
@@ -645,21 +630,23 @@ public final class SecuredAnnotationProcessor
   }
 
   /**
-   * Appends the guard of one overridden method (JS-SEC-156, CWE-862). The
-   * decision follows the run-time scanner behind
-   * {@code JCustosEnforcer.enforce}: the method's own restriction first, then
-   * the class.
+   * Appends the guard of one overridden method (JS-SEC-156, CWE-862): the
+   * generic {@code JCustosEnforcer.enforce(Method, Class)} call, the very call
+   * {@code SecuredProxy} makes. The run-time scanner behind it decides - the
+   * method's own restriction first, then the class -, and the last case, no
+   * restriction at all, is what makes deny-by-default (JS-SEC-081) apply to
+   * generated wrappers.
    *
-   * <ul>
-   *   <li>A native restriction on the method, or - for a method declared in
-   *       the {@code @Secured} class itself - a native restriction declared on
-   *       that class, is lowered into the explicit enforcer API.</li>
-   *   <li>Every other case gets the generic
-   *       {@code JCustosEnforcer.enforce(Method, Class)} call: a restriction
-   *       without native mapping, an inherited one, and no restriction at all.
-   *       The last case is what makes deny-by-default (JS-SEC-081) apply to
-   *       generated wrappers.</li>
-   * </ul>
+   * <p>SB13 (CWE-778): until 00.84.30 a single {@code @RequiresRole},
+   * {@code @RequiresPermission}, {@code @RequiresAllPermissions} or
+   * {@code @RequiresAnyPermission} on the method, or on the {@code @Secured}
+   * class itself, was lowered into {@code JCustosEnforcer.requireRole(..)} and
+   * its siblings. Those explicit checks audit a denial only, under the route
+   * {@code requireRole:ADMIN}, which names neither the class nor the method,
+   * while {@code SecuredProxy} audits {@code AccessGranted} and
+   * {@code AccessDenied} under {@code <class>#<method>}. Through
+   * {@code enforce} the wrapper decides and audits every call as the proxy
+   * does.
    *
    * @return {@code true} when a restriction known at compile time guards the
    * method; this feeds the wrapper index, which lists guarded methods only
@@ -670,47 +657,22 @@ public final class SecuredAnnotationProcessor
     // Only evaluator bindings are restrictions - for the run-time scanner as well
     // (00.84.00). A @JCustosAnnotation binding to anything else, such as core's
     // @PropagateToken, is ignored on both paths and needs no special case here.
-    List<Binding> restrictionsOnMethod = restrictionsOn(method);
-
-    if (!restrictionsOnMethod.isEmpty()) {
-      Optional<Class<? extends Annotation>> nativeType =
-          nativeTypeOf(restrictionsOnMethod.getFirst());
-      if (restrictionsOnMethod.size() == 1 && nativeType.isPresent()) {
-        emitNativeCall(body, method, nativeType.get());
-        return true;
-      }
-      emitGenericEnforce(body, method, securedType);
-      return true;
+    boolean restricted;
+    if (!restrictionsOn(method).isEmpty()) {
+      restricted = true;
+    } else {
+      // The scanner's order: the class that declares the method - unless the method
+      // opts out with @PublicRoute - then the @Secured class, then a declaration the
+      // method overrides or implements (JS-SEC-114). The generic call below enforces
+      // all of it at run time; the flag only decides whether the wrapper index lists
+      // the method as guarded (JS-SEC-159).
+      TypeElement declaringType = (TypeElement) method.getEnclosingElement();
+      boolean publicRoute = hasAnnotation(method, PublicRoute.class.getCanonicalName());
+      restricted =
+          (!publicRoute && typeCarriesRestriction(declaringType))
+              || typeCarriesRestriction(securedType)
+              || (!publicRoute && overridesRestrictedDeclaration(method, securedType));
     }
-
-    TypeElement declaringType = (TypeElement) method.getEnclosingElement();
-    if (declaringType.equals(securedType)) {
-      // Only what the @Secured class declares itself is lowered natively. An
-      // annotation inherited from a superclass, or contributed by an interface,
-      // is resolved by the run-time scanner (most-derived wins) through the
-      // generic call below, so both paths agree.
-      List<Binding> restrictionsOnType = restrictionsOn(securedType);
-      if (restrictionsOnType.size() == 1) {
-        Optional<Class<? extends Annotation>> nativeType =
-            nativeTypeOf(restrictionsOnType.getFirst());
-        if (nativeType.isPresent()) {
-          emitNativeCall(body, securedType, nativeType.get());
-          return true;
-        }
-      }
-    }
-
-    // The scanner's order: the class that declares the method - unless the method
-    // opts out with @PublicRoute - then the @Secured class, then a declaration the
-    // method overrides or implements (JS-SEC-114). The generic call below enforces
-    // all of it at run time; the flag only decides whether the wrapper index lists
-    // the method as guarded (JS-SEC-159).
-    boolean publicRoute = hasAnnotation(method, PublicRoute.class.getCanonicalName());
-    boolean restricted =
-        (!publicRoute && typeCarriesRestriction(declaringType))
-            || typeCarriesRestriction(securedType)
-            || (!publicRoute && overridesRestrictedDeclaration(method, securedType));
-
     emitGenericEnforce(body, method, securedType);
     return restricted;
   }
@@ -1293,17 +1255,6 @@ public final class SecuredAnnotationProcessor
     return true;
   }
 
-  private static Optional<Class<? extends Annotation>> nativeTypeOf(Binding binding) {
-    if (binding.composedOf() != null) {
-      // The values sit on the composed annotation's type, not on the element.
-      return Optional.empty();
-    }
-    return NATIVELY_LOWERED_ANNOTATIONS.stream()
-        .filter(candidate -> binding.annotationType().getQualifiedName()
-            .contentEquals(candidate.getCanonicalName()))
-        .findFirst();
-  }
-
   /**
    * Whether {@code type}, one of its superclasses or one of its interfaces
    * declares a restriction - the class-level walk of the run-time scanner.
@@ -1363,57 +1314,6 @@ public final class SecuredAnnotationProcessor
         collectTypeClosure(implementedType, closure);
       }
     }
-  }
-
-  /**
-   * Appends the explicit enforcer call for the native annotation
-   * {@code nativeType} on {@code element}.
-   */
-  private void emitNativeCall(CodeBlock.Builder body,
-                              Element element,
-                              Class<? extends Annotation> nativeType) {
-    Annotation annotation = element.getAnnotation(nativeType);
-    switch (annotation) {
-      case RequiresPermission rp -> {
-        if (rp.value().length == 1) {
-          body.addStatement("$T.requirePermission($S)", ENFORCER, rp.value()[0]);
-        } else {
-          emitVarargsCall(body, "requireAllPermissions", rp.value());
-        }
-      }
-      case RequiresAllPermissions rap ->
-          emitVarargsCall(body, "requireAllPermissions", rap.value());
-      case RequiresAnyPermission ranyp ->
-          emitVarargsCall(body, "requireAnyPermission", ranyp.value());
-      case RequiresRole rr -> {
-        if (rr.value().length == 1) {
-          body.addStatement("$T.requireRole($S)", ENFORCER, rr.value()[0]);
-        } else {
-          emitVarargsCall(body, "requireAnyRole", rr.value());
-        }
-      }
-      // SB11 (CWE-863, CWE-778): no case for RequiresPolicy - it is not natively lowered, so the
-      // policy sees the method as operation and the decision is audited, as on SecuredProxy.
-      default -> throw new IllegalStateException(
-          "no native lowering for @" + nativeType.getSimpleName());
-    }
-  }
-
-  private static void emitVarargsCall(CodeBlock.Builder body,
-                                      String enforcerMethod,
-                                      String[] values) {
-    StringBuilder format = new StringBuilder("$T.").append(enforcerMethod).append("(");
-    Object[] args = new Object[values.length + 1];
-    args[0] = ENFORCER;
-    for (int i = 0; i < values.length; i++) {
-      if (i > 0) {
-        format.append(", ");
-      }
-      format.append("$S");
-      args[i + 1] = values[i];
-    }
-    format.append(")");
-    body.addStatement(format.toString(), args);
   }
 
   /**

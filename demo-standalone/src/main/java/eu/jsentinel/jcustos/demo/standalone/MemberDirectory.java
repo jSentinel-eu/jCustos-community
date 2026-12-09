@@ -32,9 +32,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * for the {@code security-processor} annotation processor, which emits
  * a {@code MemberDirectorySecured} subclass at compile time. The
  * generated subclass overrides every public, non-final, non-static
- * method, calls the matching
- * {@code JCustosEnforcer.require…(…)} helper, and then forwards to
- * {@code super.<method>(…)}.
+ * method, calls {@code JCustosEnforcer.enforce(Method, Class)} - the call
+ * {@code SecuredProxy} makes - and then forwards to
+ * {@code super.<method>(…)}. Since 00.84.30 (SB13) every call therefore
+ * leaves one {@code AccessGranted} or {@code AccessDenied} audit event with
+ * the route {@code MemberDirectory#<method>}, exactly as on the proxy path.
  *
  * <p>Counterpart to {@link LibraryService} (an interface guarded via
  * {@code SecuredProxy.wrap(...)} at runtime) — together both services
@@ -48,17 +50,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * </ul>
  *
  * <p>The method-security annotation set is deliberately broad so the
- * processor exercises all four lowering paths:
+ * generated guard exercises all four annotation evaluators:
  *
  * <ul>
- *   <li>{@link RequiresPermission} (single value) →
- *       {@code JCustosEnforcer.requirePermission(name)}</li>
- *   <li>{@link RequiresAnyPermission} →
- *       {@code JCustosEnforcer.requireAnyPermission(...)}</li>
- *   <li>{@link RequiresAllPermissions} →
- *       {@code JCustosEnforcer.requireAllPermissions(...)}</li>
- *   <li>{@link RequiresRole} (single value) →
- *       {@code JCustosEnforcer.requireRole(role)}</li>
+ *   <li>{@link RequiresPermission} (single value)</li>
+ *   <li>{@link RequiresAnyPermission} (any of the listed permissions)</li>
+ *   <li>{@link RequiresAllPermissions} (all of the listed permissions)</li>
+ *   <li>{@link RequiresRole} (single value)</li>
  * </ul>
  */
 @Secured

@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.authorization.api;
 
+import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -167,14 +168,29 @@ class JCustosEnforcerPolicyAuditTest {
   }
 
   /**
-   * Exactly one event since the last call, a PolicyEvaluated with the given data. The
-   * subject id is the identity handle of the bound subject (no SubjectIdResolver here).
+   * Exactly one PolicyEvaluated since the last call, with the given data. The subject id is
+   * the identity handle of the bound subject (no SubjectIdResolver here). SB13: a decision
+   * other than {@code Allowed} is accompanied by exactly one {@code AccessDenied} with route
+   * {@code policy:<name>}; an allowed call publishes nothing else.
    */
   private PolicyEvaluated assertAudited(String policyName, String decision, boolean withSubject) {
     List<AuditEvent> events = List.copyOf(audit.events);
     audit.events.clear();
-    assertEquals(1, events.size(), "exactly one audit event expected: " + events);
-    PolicyEvaluated event = assertInstanceOfPolicyEvaluated(events.getFirst());
+    List<AccessDenied> denials = events.stream()
+        .filter(AccessDenied.class::isInstance)
+        .map(AccessDenied.class::cast)
+        .toList();
+    if ("Allowed".equals(decision)) {
+      assertEquals(1, events.size(), "exactly one audit event expected: " + events);
+    } else {
+      assertEquals(2, events.size(), "PolicyEvaluated and AccessDenied expected: " + events);
+      assertEquals(1, denials.size(), "exactly one AccessDenied expected: " + events);
+      assertEquals("policy:" + policyName, denials.getFirst().route());
+    }
+    PolicyEvaluated event = assertInstanceOfPolicyEvaluated(events.stream()
+        .filter(PolicyEvaluated.class::isInstance)
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("no PolicyEvaluated: " + events)));
     assertEquals(policyName, event.policyName());
     assertEquals(decision, event.decision());
     assertEquals(withSubject, event.subjectId() != null, "subject id: " + event.subjectId());
