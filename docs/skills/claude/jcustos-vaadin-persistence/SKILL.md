@@ -219,6 +219,29 @@ Projects generated from an earlier version: take
 `PersistentUserDirectory.java.tmpl` and `MyLoginView.java.tmpl` again,
 together with `AuthenticationService.java.tmpl` of `jcustos-vaadin`.
 
+### User ids survive a restart (RF10)
+
+`PersistentUserDirectory` issues ids like the layer-1 directory (see
+"User ids are never issued twice" in `jcustos-vaadin`) and keeps the
+highest id it has ever issued across restarts: every snapshot goes
+through the default method `UserDirectoryPersistence.save(snapshot,
+highestIssuedId)`, and the constructor reads the mark back through
+`loadHighestIssuedId()`. `EclipseStoreUserDirectoryPersistence` keeps it
+in `AppUsersRoot.highestIssuedId`, stored in the same commit as the
+users; `InMemoryUserDirectoryPersistence` keeps it beside the snapshot.
+A storage written before 00.84.30, or a persistence of your own without
+the two methods, falls back to the highest stored id - an account
+deleted with the highest id before the upgrade can then lend its id once
+more. `AdministratorAccountStoreImpl` gives the first administrator an
+id above the mark (at least 1000), also when the setup runs again after
+a restart. Projects generated from an earlier version: take
+`PersistentUserDirectory.java.tmpl`, `UserDirectoryPersistence.java.tmpl`,
+`EclipseStoreUserDirectoryPersistence.java.tmpl`,
+`InMemoryUserDirectoryPersistence.java.tmpl` and
+`AdministratorAccountStoreImpl.java.tmpl` again, together with
+`UserDirectory.java.tmpl`, `UserDirectoryError.java.tmpl` and
+`AdminRolesView.java.tmpl` of `jcustos-vaadin`.
+
 ### Audit-store substring filter
 
 The `audit:read` view in `jcustos-vaadin` does a client-side

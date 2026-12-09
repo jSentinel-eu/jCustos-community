@@ -1,6 +1,7 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
@@ -24,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
@@ -59,6 +61,14 @@ import java.util.stream.Stream;
  * holds the account <em>after</em> the key derivation, not as it was read before it (SB40,
  * CWE-367): an account deleted or a role revoked while the password was being checked takes
  * precedence over the running login and is never written back.
+ *
+ * <p>Ids are never issued twice (RF10, CWE-694): {@link #createUser} takes the next id above the
+ * highest one the directory has ever issued, under the directory's lock, and a caller-chosen id
+ * at or below that mark is refused. The mark is saved with every snapshot
+ * ({@link UserDirectoryPersistence#save(Map, long)}) and read back on start, so a restart does
+ * not lower it either; a persistence that keeps no mark falls back to the highest stored id. A
+ * session that a deletion missed therefore never resolves to the roles of an account created
+ * later.
  */
 public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
@@ -66,6 +76,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private final PasswordHashingService hashing;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
+  /** The highest id ever issued; never goes down, so no id is reused (RF10). Guarded by {@code this}. */
+  private long highestIssuedId;
 
   public PersistentUserDirectory(UserDirectoryPersistence persistence,
                                  PasswordHashingService hashing) {
@@ -75,7 +87,9 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     snapshot.forEach((username, stored) -> {
       byUsername.put(username, stored);
       byId.put(stored.user().id(), stored.user());
+      highestIssuedId = Math.max(highestIssuedId, stored.user().id());
     });
+    highestIssuedId = Math.max(highestIssuedId, persistence.loadHighestIssuedId());
     logger().info("PersistentUserDirectory loaded {} user(s)", snapshot.size());
   }
 
@@ -227,10 +241,30 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
+  public synchronized Result<User, UserDirectoryError> createUser(String username,
+                                                                 String plaintextPassword,
+                                                                 String name,
+                                                                 Set<AuthorizationRole> roles) {
+    Objects.requireNonNull(username, "username");
+    Objects.requireNonNull(plaintextPassword, "plaintextPassword");
+    Objects.requireNonNull(name, "name");
+    Objects.requireNonNull(roles, "roles");
+    if (byUsername.containsKey(username)) {
+      return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+    }
+    EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
+    roleSet.addAll(roles);
+    User created = new User(highestIssuedId + 1, name, roleSet);
+    addUser(username, plaintextPassword, created);
+    return Result.success(created);
+  }
+
+  @Override
   public synchronized void addUser(String username, String plaintextPassword, User user) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
+    requireNewIdentity(username, user);
     char[] raw = plaintextPassword.toCharArray();
     String hash;
     try {
@@ -240,17 +274,17 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     }
     byUsername.put(username, new StoredUser(user, hash));
     byId.put(user.id(), user);
+    highestIssuedId = user.id();
     save();
     audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
   }
 
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, User user) {
-    if (byUsername.containsKey(username)) {
-      throw new IllegalStateException("user already exists: " + username);
-    }
+    requireNewIdentity(username, user);
     byUsername.put(username, new StoredUser(user, passwordHash));
     byId.put(user.id(), user);
+    highestIssuedId = user.id();
     save();
   }
 
@@ -297,6 +331,11 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
+  public synchronized long highestIssuedId() {
+    return highestIssuedId;
+  }
+
+  @Override
   public PasswordHashingService hashingService() {
     return hashing;
   }
@@ -313,11 +352,27 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private void save() {
     try {
       Map<String, StoredUser> snapshot = new LinkedHashMap<>(byUsername);
-      persistence.save(snapshot);
+      persistence.save(snapshot, highestIssuedId);
     } catch (RuntimeException failure) {
       logger().error("Failed to persist user directory ({} user(s) in memory): {}",
           byUsername.size(), failure.toString(), failure);
       throw failure;
+    }
+  }
+
+  /**
+   * Refuses a user name in use and an id that is not above the highest id ever issued (RF10):
+   * an account is never replaced, and the id of a deleted account never comes back. The caller
+   * holds the lock.
+   */
+  private void requireNewIdentity(String username, User user) {
+    Objects.requireNonNull(user.id(), "user.id");
+    if (byUsername.containsKey(username)) {
+      throw new IllegalStateException("user already exists: " + username);
+    }
+    if (user.id() <= highestIssuedId) {
+      throw new IllegalStateException("user id " + user.id()
+          + " is not above the highest id ever issued (" + highestIssuedId + ")");
     }
   }
 

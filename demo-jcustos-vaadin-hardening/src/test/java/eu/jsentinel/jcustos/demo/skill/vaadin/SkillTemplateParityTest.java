@@ -46,7 +46,11 @@ class SkillTemplateParityTest {
       "jcustos-vaadin-hardening/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java",
       "jcustos-vaadin/references/AuthenticationService.java.tmpl, security/services/MyAuthenticationService.java",
       "jcustos-vaadin-persistence/references/PersistentUserDirectory.java.tmpl, security/model/PersistentUserDirectory.java",
-      "jcustos-vaadin-persistence/references/MyLoginView.java.tmpl, views/MyLoginView.java"
+      "jcustos-vaadin-persistence/references/MyLoginView.java.tmpl, views/MyLoginView.java",
+      "jcustos-vaadin/references/UserDirectory.java.tmpl, security/model/UserDirectory.java",
+      "jcustos-vaadin/references/UserDirectoryError.java.tmpl, security/model/UserDirectoryError.java",
+      "jcustos-vaadin-persistence/references/InMemoryUserDirectoryPersistence.java.tmpl, security/model/InMemoryUserDirectoryPersistence.java",
+      "jcustos-vaadin-persistence/references/AdministratorAccountStoreImpl.java.tmpl, security/bootstrap/AdministratorAccountStoreImpl.java"
   })
   void templateRendersToTheDemoSource(String template, String source) throws IOException {
     String rendered = Files.readString(skillsDirectory().resolve(template))

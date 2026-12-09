@@ -36,7 +36,9 @@ import static {{BASE_PACKAGE}}.security.permissions.AppPermission.*;
  * the record the session was given at login (SB31, CWE-613, CWE-863): a
  * revoked role is gone at the next access check, and a user who was
  * deleted keeps no role at all (fail-closed). The record in the session
- * only names the user by its id. The role administration
+ * only names the user by its id. The directory never issues an id twice
+ * (RF10, CWE-694), so a session that outlived its deleted account never
+ * resolves to the roles of an account created later. The role administration
  * ({@code AdminRolesView}) also ends the user's open sessions on every role
  * change, so a view that is already open does not keep serving the old
  * rights.

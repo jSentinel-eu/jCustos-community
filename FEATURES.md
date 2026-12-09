@@ -992,6 +992,40 @@ erzeugte Anwendungen übernehmen `InMemoryUserDirectory` bzw. `PersistentUserDir
 `MyAuthenticationService` und `MyLoginView` neu. Gespeicherte Daten und Snapshot-Format bleiben
 unverändert.
 
+### Vaadin-Skill-Demos: keine Benutzer-Id wird zweimal vergeben (seit V00.84.30)
+
+Seit **V00.84.30** (RF10, CWE-694, CWE-613, CWE-863) vergibt das Verzeichnis in den
+Vaadin-Skill-Demos (`demo-jcustos-vaadin`, `-persistence`, `-hardening`) und in den Vorlagen der
+Skills `jcustos-vaadin`, `jcustos-vaadin-persistence` und `jcustos-vaadin-hardening` keine
+Benutzer-Id doppelt. Seit SB31 liest der Autorisierungsdienst die Rollen einer Sitzung über die
+Id, die die Sitzung trägt. Bis dahin vergab `AdminRolesView` die Id eines neuen Kontos als
+„höchste Id der Liste + 1“; das Löschen des Kontos mit der höchsten Id gab diese Id wieder frei.
+Eine Sitzung, die das Löschen nicht erreichte – ihr Inventareintrag war nie gespeichert worden,
+oder das Konto wurde außerhalb der Ansicht gelöscht –, übernahm dann die Rollen des nächsten
+angelegten Kontos, etwa die eines neuen Administrators.
+
+- `UserDirectory.createUser(username, password, name, roles)` vergibt die Id unter der Sperre
+  des Verzeichnisses: eins über der höchsten je vergebenen Id, auch über der Id gelöschter
+  Konten. Ein vergebener Benutzername ergibt `Result.failure(UserDirectoryError.USERNAME_TAKEN)`;
+  das vorhandene Konto bleibt unverändert. `AdminRolesView` legt Konten nur noch darüber an.
+- `addUser` und `registerWithHashedPassword` lehnen einen vergebenen Benutzernamen und jede Id
+  ab, die nicht über `highestIssuedId()` liegt, mit `IllegalStateException`; nichts wird
+  geschrieben.
+- `PersistentUserDirectory` speichert die höchste vergebene Id mit jedem Snapshot über die neue
+  Default-Methode `UserDirectoryPersistence.save(snapshot, highestIssuedId)` und liest sie beim
+  Start über `loadHighestIssuedId()` wieder ein. `EclipseStoreUserDirectoryPersistence` legt sie
+  im Feld `AppUsersRoot.highestIssuedId` ab und speichert sie im selben Commit wie die Konten.
+  Ein vor V00.84.30 geschriebener Speicher oder eine eigene Persistenz ohne die beiden Methoden
+  fällt auf die höchste gespeicherte Id zurück.
+- `AdministratorAccountStoreImpl` vergibt dem ersten Administrator eine Id über der höchsten je
+  vergebenen (mindestens 1000), auch wenn die Einrichtung nach einem Neustart erneut läuft.
+
+Aus einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `UserDirectory`, die neue
+`UserDirectoryError`, `InMemoryUserDirectory` bzw. `PersistentUserDirectory`,
+`UserDirectoryPersistence` mit beiden Implementierungen, `AdministratorAccountStoreImpl` und
+`AdminRolesView` neu. Eine eigene `UserDirectory`-Implementierung ergänzt `createUser` und
+`highestIssuedId`.
+
 ---
 
 ## 14. Test-Infrastruktur

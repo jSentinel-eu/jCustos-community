@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.HomeButton;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.MainLayout;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectory;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.roles.AuthorizationRole;
@@ -36,6 +37,7 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionStoreProv
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * User + role admin. Restricted by
@@ -57,6 +59,13 @@ import java.util.List;
  * directory holds now. The authorisation service reads the roles from the
  * directory on every check as well, so a revoked role is gone even for a
  * session the inventory does not list.
+ *
+ * <p>New accounts get their id from the directory
+ * ({@link UserDirectory#createUser}): one above every id it has ever
+ * issued (RF10, CWE-694). A session that a deletion missed - its record
+ * was never stored, or the account was removed outside this view - names
+ * an id no other account will ever hold, so it resolves to no role at all
+ * instead of the roles of the next account created.
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
@@ -193,10 +202,15 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
       String display = displayName.getValue() == null || displayName.getValue().isBlank()
           ? u : displayName.getValue();
-      User created = new User(nextId(), display,
-          EnumSet.of(AuthorizationRole.USER, r));
       try {
-        UserDirectoryProvider.directory().addUser(u, p, created);
+        // RF10: the directory issues the id - never one a deleted account held
+        Optional<UserDirectoryError> refused = UserDirectoryProvider.directory()
+            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r))
+            .fold(created -> Optional.empty(), Optional::of);
+        if (refused.isPresent()) {
+          warn("Could not create user: the username is already taken.");
+          return;
+        }
         success("Created user " + u + ".");
         dialog.close();
         refresh();
@@ -254,13 +268,6 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
     }
     return ended;
-  }
-
-  private static Long nextId() {
-    return UserDirectoryProvider.directory().all()
-        .mapToLong(User::id)
-        .max()
-        .orElse(0L) + 1L;
   }
 
   private void refresh() {

@@ -21,6 +21,7 @@ import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.router.Route;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectory;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.roles.AuthorizationRole;
@@ -32,12 +33,16 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.views.MainLayout;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Hardening-skill replacement: same UI, but every mutation now calls
  * {@link VersionBumper#bump(Object)} so the affected user's open
  * sessions reroute to login on the next navigation, and new passwords
- * pass through {@link PasswordPreflight}.
+ * pass through {@link PasswordPreflight}. New accounts get their id from
+ * the directory ({@code UserDirectory.createUser}), never the id of a
+ * deleted account (RF10), so a session the version bump missed cannot
+ * pick up the roles of an account created later.
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
@@ -185,10 +190,15 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
       String display = displayName.getValue() == null || displayName.getValue().isBlank()
           ? u : displayName.getValue();
-      User created = new User(nextId(), display,
-          EnumSet.of(AuthorizationRole.USER, r));
       try {
-        UserDirectoryProvider.directory().addUser(u, p, created);
+        // RF10: the directory issues the id - never one a deleted account held
+        Optional<UserDirectoryError> refused = UserDirectoryProvider.directory()
+            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r))
+            .fold(created -> Optional.empty(), Optional::of);
+        if (refused.isPresent()) {
+          warn("Could not create user: the username is already taken.");
+          return;
+        }
         success("Created user " + u + ".");
         dialog.close();
         refresh();
@@ -203,13 +213,6 @@ public class AdminRolesView extends Composite<VerticalLayout> {
 
     dialog.getFooter().add(cancel, save);
     dialog.open();
-  }
-
-  private static Long nextId() {
-    return UserDirectoryProvider.directory().all()
-        .mapToLong(User::id)
-        .max()
-        .orElse(0L) + 1L;
   }
 
   private void refresh() {

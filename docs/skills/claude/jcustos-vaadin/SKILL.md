@@ -293,6 +293,7 @@ Template-to-target file mapping (apply after substitution):
 | `Subject.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/{{SUBJECT_TYPE}}.java` |
 | `Credentials.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/Credentials.java` |
 | `UserDirectory.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/UserDirectory.java` |
+| `UserDirectoryError.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/UserDirectoryError.java` |
 | `InMemoryUserDirectory.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/InMemoryUserDirectory.java` |
 | `UserDirectoryProvider.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/UserDirectoryProvider.java` |
 | `ConfiguredHashingService.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/ConfiguredHashingService.java` |
@@ -677,6 +678,32 @@ A change made outside the view (another tool, the directory API) ends no
 session; it takes effect at the next access check through the directory
 lookup. The hardening layer adds the security-version check for such
 cases.
+
+### User ids are never issued twice
+
+Since 00.84.30 (RF10, CWE-694) the directory issues user ids. The lookup
+above resolves a session through the id it holds, so a session that a
+deletion missed - its inventory record was never stored, or the account
+was removed outside the view - must not find a new account under that
+id. Until then `AdminRolesView` took "highest id in the list + 1", and
+deleting the account with the highest id released it: the next account
+created, an administrator for instance, handed its roles to the leftover
+session.
+
+- `UserDirectory.createUser(username, password, name, roles)` issues the
+  id under the directory's lock, one above the highest id the directory
+  has ever issued, also above the ids of deleted accounts. A user name in
+  use yields `UserDirectoryError.USERNAME_TAKEN`; the existing account
+  stays as it is. `AdminRolesView` creates accounts only through it.
+- `addUser` and `registerWithHashedPassword` refuse a user name in use
+  and any id not above `highestIssuedId()` with `IllegalStateException`.
+- The persistence layer keeps the mark across restarts (see
+  `jcustos-vaadin-persistence`).
+
+Projects generated from an earlier version: take `UserDirectory.java.tmpl`,
+the new `UserDirectoryError.java.tmpl`, `InMemoryUserDirectory.java.tmpl`
+and `AdminRolesView.java.tmpl` again; a directory of your own adds
+`createUser` and `highestIssuedId`.
 
 ### A login sees a deletion or revocation made while it runs
 

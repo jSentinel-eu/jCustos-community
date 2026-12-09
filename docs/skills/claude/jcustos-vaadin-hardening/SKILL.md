@@ -226,6 +226,18 @@ reads the version, the mutation happens, but the bumped version is
 based on the pre-mutation read — race-free because the increment is
 atomic, but logically odd. Keep the order.
 
+### New accounts never reuse an id (RF10)
+
+The bump reaches the sessions of the account the view changes. A
+session it misses - the account was removed through the directory API
+or another tool - still names its old id. Since 00.84.30 the Create
+dialog of `AdminRolesView.java.tmpl` takes the id from
+`UserDirectory.createUser`, never "highest id in the list + 1", so such
+a session never resolves to the roles of an account created later (see
+"User ids are never issued twice" in `jcustos-vaadin`). Projects
+generated from an earlier version: take `AdminRolesView.java.tmpl` of
+this skill again, together with the directory templates named there.
+
 ### A bump during the login is seen by the login itself (SB40)
 
 The snapshot is captured after the login has bound the user. A role

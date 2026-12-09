@@ -31,7 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * SB31: the skill templates are what consumer projects copy, so the role administration and the
  * authorisation service of the templates must be the code this demo tests. Each template,
  * rendered with the demo's slot values, must equal the demo source byte for byte. SB40 adds the
- * login path: the user directory, the authentication service and the login view.
+ * login path: the user directory, the authentication service and the login view. RF10 adds the
+ * directory contract that issues the user ids.
  */
 @DisplayName("SB31 — skill templates render to the demo source")
 class SkillTemplateParityTest {
@@ -45,7 +46,9 @@ class SkillTemplateParityTest {
       "jcustos-vaadin/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java",
       "jcustos-vaadin/references/InMemoryUserDirectory.java.tmpl, security/model/InMemoryUserDirectory.java",
       "jcustos-vaadin/references/AuthenticationService.java.tmpl, security/services/MyAuthenticationService.java",
-      "jcustos-vaadin/references/MyLoginView.java.tmpl, views/MyLoginView.java"
+      "jcustos-vaadin/references/MyLoginView.java.tmpl, views/MyLoginView.java",
+      "jcustos-vaadin/references/UserDirectory.java.tmpl, security/model/UserDirectory.java",
+      "jcustos-vaadin/references/UserDirectoryError.java.tmpl, security/model/UserDirectoryError.java"
   })
   void templateRendersToTheDemoSource(String template, String source) throws IOException {
     String rendered = Files.readString(skillsDirectory().resolve(template))
