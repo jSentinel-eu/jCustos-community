@@ -53,9 +53,20 @@ keep that guarantee:
   and can deliver out of order again.
 * **Taps hand off, they do not block.** Store append and tap fan-out run inside
   the per-tenant section; a tap that blocks delays every other publish of the
-  same tenant. The shipped taps (webhook, SIEM, OpenTelemetry, SSE,
-  `EventStreamPublisher`) queue internally. A tap must not publish on the bus
-  from `onEnvelope`.
+  same tenant — and of every tenant whose lock shares its stripe (the scope
+  locks are a bounded table of striped locks, so unrelated tenants can share
+  one). The webhook publisher, the SSE broadcaster and `EventStreamPublisher`
+  queue internally and drop rather than wait. `OpenTelemetryEventPublisher`
+  emits each record on the publish thread; it queues only when the host
+  configures its OpenTelemetry SDK with a `BatchLogRecordProcessor` — a
+  `SimpleLogRecordProcessor`, a custom processor or a synchronous exporter does
+  its work on the publish thread, inside the same section.
+  `SiemEventExporter` (enterprise) does **not** queue: it writes and, by
+  default, flushes each record synchronously on the publish thread, under one
+  write lock shared by all tenants. Give it a fast local transport — a file
+  that a log shipper forwards — or an `Appendable` that hands off without
+  blocking; a socket or syslog pipe to a slow or hanging receiver stalls every
+  thread that publishes. A tap must not publish on the bus from `onEnvelope`.
 
 `publishAsync` does not keep the call order between concurrently submitted
 publishes — the sequence follows the order in which the executor runs them —

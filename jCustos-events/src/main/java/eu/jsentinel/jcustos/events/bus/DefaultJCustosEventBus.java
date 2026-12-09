@@ -86,8 +86,12 @@ import java.util.function.Supplier;
  * (policy check, canonicalisation, hashing, key snapshot) and the dispatch to
  * typed listeners run outside it. Consequently an envelope tap that blocks
  * delays every other publish of the same tenant (and of the tenants sharing
- * its lock stripe): taps must be fast or hand off, as the shipped webhook,
- * SIEM, OpenTelemetry and SSE taps do. A tap must not publish on the bus
+ * its lock stripe): taps must be fast or hand off, as the shipped webhook and
+ * SSE taps and {@code EventStreamPublisher} do with their internal queues. The
+ * enterprise {@code SiemEventExporter} does not queue — it writes (and by
+ * default flushes) each record synchronously under one lock shared by all
+ * tenants — so it needs a fast transport or an {@code Appendable} that hands
+ * off without blocking. A tap must not publish on the bus
  * synchronously from {@code onEnvelope}. One producer id must not be served by
  * two {@link PublishPipeline} instances on the same sequence store, because
  * their locks do not see each other.
