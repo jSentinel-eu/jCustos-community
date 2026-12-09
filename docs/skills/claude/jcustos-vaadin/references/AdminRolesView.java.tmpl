@@ -1,5 +1,6 @@
 package {{BASE_PACKAGE}}.views.admin;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.button.Button;
@@ -20,12 +21,17 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.router.Route;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.SessionRecord;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import {{BASE_PACKAGE}}.views.HomeButton;
 import {{BASE_PACKAGE}}.views.MainLayout;
 import {{BASE_PACKAGE}}.security.model.UserDirectory;
 import {{BASE_PACKAGE}}.security.model.UserDirectoryProvider;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
 import {{BASE_PACKAGE}}.security.roles.AuthorizationRole;
+import {{BASE_PACKAGE}}.security.services.SessionStoreProvider;
 
 import java.util.Comparator;
 import java.util.EnumSet;
@@ -45,6 +51,12 @@ import java.util.List;
  * <p>Every mutation emits a {@code RoleAssigned} / {@code RoleRevoked} /
  * {@code UserCreated} / {@code UserDeleted} audit event — visible in
  * the {@code /audit} grid.
+ *
+ * <p>Assign, revoke and delete end every open session of the affected
+ * user (SB31, CWE-613): the user signs in again and gets the roles the
+ * directory holds now. The authorisation service reads the roles from the
+ * directory on every check as well, so a revoked role is gone even for a
+ * session the inventory does not list.
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
@@ -63,7 +75,8 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     root.add(new H1("Role administration"));
     root.add(new Paragraph(
         "Admin-only. Mutations emit RoleAssigned / RoleRevoked / UserCreated "
-            + "/ UserDeleted audit events, visible in the /audit grid."));
+            + "/ UserDeleted audit events, visible in the /audit grid. Assign, revoke and "
+            + "delete end the affected user's open sessions."));
 
     grid.setSizeFull();
     grid.setPageSize(50);
@@ -103,7 +116,7 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         return;
       }
       UserDirectoryProvider.directory().assignRole(user.id(), role);
-      success("Granted " + role.name() + " to " + user.name() + ".");
+      reportSessionsEnded("Granted " + role.name() + " to " + user.name() + ".", user);
       refresh();
     });
     assign.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_SMALL);
@@ -119,7 +132,7 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         return;
       }
       UserDirectoryProvider.directory().revokeRole(user.id(), role);
-      success("Revoked " + role.name() + " from " + user.name() + ".");
+      reportSessionsEnded("Revoked " + role.name() + " from " + user.name() + ".", user);
       refresh();
     });
     revoke.addThemeVariants(ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_SMALL);
@@ -145,7 +158,7 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
       UserDirectoryProvider.directory().deleteUser(user.id());
-      success("Deleted user " + user.name() + ".");
+      reportSessionsEnded("Deleted user " + user.name() + ".", user);
       refresh();
     });
     dialog.open();
@@ -198,6 +211,49 @@ public class AdminRolesView extends Composite<VerticalLayout> {
 
     dialog.getFooter().add(cancel, save);
     dialog.open();
+  }
+
+  /**
+   * Ends the user's open sessions after a change to the user's roles or
+   * account and reports both. When the session store fails, the change
+   * stands and the notice points the administrator to
+   * {@code /admin/sessions}.
+   */
+  private static void reportSessionsEnded(String change, {{SUBJECT_TYPE}} user) {
+    try {
+      int ended = endSessionsOf(user);
+      success(ended == 0 ? change + " The user had no open session."
+          : change + " " + ended + (ended == 1 ? " session" : " sessions")
+              + " of the user ended; the user signs in again.");
+    } catch (RuntimeException storeFailure) {
+      // the exception's message may name a store key; the type is enough here
+      HasLogger.staticLogger().warn("Role administration: the sessions of user {} could not all be"
+          + " ended ({})", user.id(), storeFailure.getClass().getName());
+      warn(change + " The user's open sessions could not all be ended - revoke them in"
+          + " /admin/sessions.");
+    }
+  }
+
+  /**
+   * SB31 (CWE-613): revokes every active session record of {@code user},
+   * found under the key the login view records ({@code SubjectId.of(id)},
+   * {@link TenantId#DEFAULT}). {@link VaadinSessionRevocation#revoke} marks
+   * the record {@code REVOKED} and ends the live session at once, so a view
+   * that is already open does not keep serving the old rights.
+   *
+   * @return the number of sessions revoked
+   */
+  private static int endSessionsOf({{SUBJECT_TYPE}} user) {
+    List<SessionRecord> records = SessionStoreProvider.sessionStore()
+        .findBySubject(TenantId.DEFAULT, SubjectId.of(user.id().toString()));
+    int ended = 0;
+    for (SessionRecord record : records) {
+      if (record.status().isActive()) {
+        VaadinSessionRevocation.revoke(record);
+        ended++;
+      }
+    }
+    return ended;
   }
 
   private static Long nextId() {

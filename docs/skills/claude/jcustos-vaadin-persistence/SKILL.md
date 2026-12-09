@@ -188,4 +188,8 @@ extend `AuditEventStore` with a substring-capable query method.
   `BootstrapStateService.reset()` (programmatic) if needed.
 - **Multi-tenant** — `AdministratorAccountStore` is single-tenant.
 - **Modern crypto / leak check** — see `jcustos-vaadin-hardening`.
-- **Drift detection** — see `jcustos-vaadin-hardening`.
+- **Drift detection** — see `jcustos-vaadin-hardening`. The layer-1
+  role administration already ends a user's sessions on every role
+  change, and the authorisation service reads the roles from the
+  persistent directory on every check (SB31); this layer keeps both
+  unchanged.

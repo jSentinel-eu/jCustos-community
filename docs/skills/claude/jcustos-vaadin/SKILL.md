@@ -409,6 +409,13 @@ security-version check on every request path and, for an
 `ObservableJCustosVersionStore`, its proactive reaction (R8). Do not add
 init listeners of your own for these parts.
 
+Without the hardening layer no `JCustosVersionStore` is registered, so
+the security-version check is not installed. A role change still
+reaches open sessions in this layer: `/admin/roles` revokes the user's
+session records and the authorisation service reads the roles from the
+directory on every check (SB31, see "Role changes end the user's
+sessions" below).
+
 ---
 
 ## Verification checklist
@@ -437,6 +444,10 @@ After rendering + writing every template:
 7. Log out, log in with the regular user — `/audit`, `/admin/sessions`,
    `/admin/roles` must reroute (per the framework's denied-decision
    mapper).
+8. Sign the regular user in from a second browser; as admin, assign or
+   revoke a role of that user in `/admin/roles`. The notification names
+   one session ended, and the second browser is back at the login view
+   with its next request.
 
 The bootstrap banner (a multi-line `JCustosRuntime.log()` log entry)
 appears on the first request handled by Vaadin — that's the signal
@@ -607,6 +618,37 @@ the session on its next request, as it does for a record marked
 so no decorating store is needed (before 00.84.00 the skill shipped a
 `SessionReferenceStore`; delete it from generated projects).
 
+### Role changes end the user's sessions
+
+Since 00.84.30 (SB31, CWE-613, CWE-863) a role change reaches the
+sessions the user already has open. Until then the session kept the
+`{{SUBJECT_TYPE}}` record of the login, the authorisation service built
+the rights from that copy, and `/admin/roles` changed only the
+directory: a demoted or deleted administrator kept every right until the
+session ended and could assign the role to himself again.
+
+- `{{SUBJECT_PREFIX}}AuthorizationService.rolesFor` / `permissionsFor`
+  look the user up with `UserDirectory.findById(subject.id())` on every
+  check and use the roles the directory holds now. A user the directory
+  no longer knows, or a record without id, has no role and no permission
+  (fail-closed). The record in the session only names the user.
+- `AdminRolesView` revokes, after Assign, Revoke and Delete, every
+  active session record of the user (`SessionStore.findBySubject(
+  TenantId.DEFAULT, SubjectId.of(id))`, the key the login view records)
+  with `VaadinSessionRevocation::revoke`: the record becomes `REVOKED`
+  and the live session ends at the click, also for a view that is
+  already open. The notification names the number of sessions ended; if
+  the store fails, the change stands and the notification points to
+  `/admin/sessions`.
+
+The user signs in again after every role change, also after a grant.
+Projects generated from an earlier version: take
+`AuthorizationService.java.tmpl` and `AdminRolesView.java.tmpl` again.
+A change made outside the view (another tool, the directory API) ends no
+session; it takes effect at the next access check through the directory
+lookup. The hardening layer adds the security-version check for such
+cases.
+
 ### `<jcustos.version>` property
 
 If the consuming project doesn't already define `<jcustos.version>`
@@ -631,6 +673,11 @@ project is the security-for-flow reactor itself, swap to
   `SessionStoreProvider` + the `.audit(...)` sub-builder when wiring
   Eclipse-Store.
 - **REST or Standalone adapters.** Separate skills.
+- **Security-version drift detection** (`JCustosVersionStore`,
+  `JCustosVersionEnforcerListener`). The role administration of this
+  skill ends the user's sessions itself (see "Role changes end the
+  user's sessions"); a version check that also reaches changes made
+  elsewhere comes with `jcustos-vaadin-hardening`.
 - **i18n of the application's own views.** Use the `vaadin-i18n` skill
   alongside. The library `LoginView` needs no subclass work for it: since
   00.84.20 its texts come from the application's `I18NProvider` under

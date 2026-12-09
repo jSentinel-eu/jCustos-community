@@ -1,0 +1,68 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.demo.skill.vaadin;
+
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+/**
+ * SB31: the skill templates are what consumer projects copy, so the role administration and the
+ * authorisation service of the templates must be the code this demo tests. Each template,
+ * rendered with the demo's slot values, must equal the demo source byte for byte.
+ */
+@DisplayName("SB31 — skill templates render to the demo source")
+class SkillTemplateParityTest {
+
+  private static final Path SOURCES = Path.of("src", "main", "java", "eu", "jsentinel", "jcustos",
+      "demo", "skill", "vaadin");
+
+  @ParameterizedTest(name = "{0} = {1}")
+  @CsvSource({
+      "jcustos-vaadin/references/AuthorizationService.java.tmpl, security/services/MyAuthorizationService.java",
+      "jcustos-vaadin-hardening/references/AdminRolesView.java.tmpl, views/admin/AdminRolesView.java"
+  })
+  void templateRendersToTheDemoSource(String template, String source) throws IOException {
+    String rendered = Files.readString(skillsDirectory().resolve(template))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.vaadin")
+        .replace("{{SUBJECT_TYPE}}", "User")
+        .replace("{{SUBJECT_PREFIX}}", "My");
+    assertEquals(rendered, Files.readString(SOURCES.resolve(source)),
+        template + " and the demo's " + source + " differ - regenerate the template from the demo");
+  }
+
+  /**
+   * The skill sources of the repository: the module's tests run in the module directory. Outside
+   * a checkout of the repository the test is skipped.
+   */
+  private static Path skillsDirectory() {
+    Path skills = Path.of("docs", "skills", "claude");
+    for (Path dir = Path.of("").toAbsolutePath(); dir != null; dir = dir.getParent()) {
+      if (Files.isDirectory(dir.resolve(skills))) {
+        return dir.resolve(skills);
+      }
+    }
+    return Assumptions.abort("the skill sources are not part of this source tree: " + skills);
+  }
+}

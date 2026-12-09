@@ -10,6 +10,7 @@ import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
+import {{BASE_PACKAGE}}.security.model.UserDirectoryProvider;
 import {{BASE_PACKAGE}}.security.roles.AuthorizationRole;
 
 import java.util.List;
@@ -30,6 +31,15 @@ import static {{BASE_PACKAGE}}.security.permissions.AppPermission.*;
  *
  * <p>Subject's effective permission set = union of every role's
  * permissions (delegated to {@link RolePermissionResolver}).
+ *
+ * <p>The roles are read from the user directory on every check, not from
+ * the record the session was given at login (SB31, CWE-613, CWE-863): a
+ * revoked role is gone at the next access check, and a user who was
+ * deleted keeps no role at all (fail-closed). The record in the session
+ * only names the user by its id. The role administration
+ * ({@code AdminRolesView}) also ends the user's open sessions on every role
+ * change, so a view that is already open does not keep serving the old
+ * rights.
  */
 @JCustosAutoService(AuthorizationService.class)
 public class {{SUBJECT_PREFIX}}AuthorizationService
@@ -48,7 +58,7 @@ public class {{SUBJECT_PREFIX}}AuthorizationService
   @Override
   public HasRoles rolesFor({{SUBJECT_TYPE}} subject) {
     Objects.requireNonNull(subject);
-    List<RoleName> roles = subject.roles().stream()
+    List<RoleName> roles = currentRoles(subject).stream()
         .map({{SUBJECT_PREFIX}}AuthorizationService::roleName)
         .toList();
     return () -> roles;
@@ -57,12 +67,26 @@ public class {{SUBJECT_PREFIX}}AuthorizationService
   @Override
   public HasPermissions permissionsFor({{SUBJECT_TYPE}} subject) {
     Objects.requireNonNull(subject);
-    Set<RoleName> roles = subject.roles().stream()
+    Set<RoleName> roles = currentRoles(subject).stream()
         .map({{SUBJECT_PREFIX}}AuthorizationService::roleName)
         .collect(Collectors.toSet());
     Set<PermissionName> permissions =
         RolePermissionResolver.permissionsForRoles(roles, ROLE_PERMISSIONS);
     return () -> List.copyOf(permissions);
+  }
+
+  /**
+   * The roles the directory holds for the subject now. A subject without an
+   * id, or one the directory no longer knows, has no role (fail-closed).
+   */
+  private static Set<AuthorizationRole> currentRoles({{SUBJECT_TYPE}} subject) {
+    Long id = subject.id();
+    if (id == null) {
+      return Set.of();
+    }
+    return UserDirectoryProvider.directory().findById(id)
+        .map({{SUBJECT_TYPE}}::roles)
+        .orElse(Set.of());
   }
 
   private static RoleName roleName(AuthorizationRole role) {

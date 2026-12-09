@@ -25,7 +25,11 @@ defaults" to "V00.71 production hardening" in three concerns:
    The layer-1 listener's `VaadinJCustosStarter.serviceInit(event, ...)`
    installs the check and the proactive reaction as soon as this layer
    registers the store — there is no init listener of its own any more
-   (JS-SEC-168).
+   (JS-SEC-168). Since 00.84.30 the layer-1 role administration already
+   ends the affected user's sessions and the authorisation service reads
+   the roles from the directory on every check (SB31); the version check
+   of this layer also reaches sessions the inventory does not list and
+   changes that bump the version outside the role administration.
 4. **PRODUCTION profile** — render the layer-1
    `JCustosBootstrapInitListener` with `{{BOOTSTRAP_PROFILE}}` =
    `productionDefaults` (JS-SEC-137). Together with the layer-1
