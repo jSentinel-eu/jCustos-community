@@ -792,17 +792,21 @@ ausstellender Administrator während der Ausstellung gelöscht oder herabgestuft
 Schlüssel eines gelöschten oder herabgestuften Kontos unbefristet gültig.
 
 ⚠️ **V00.84.30** (SB33, CWE-613, CWE-770): Der Leerlauf-Timeout wirkt dauerhaft.
-`DemoSubjectResolver.resolveSessionMetadata` liefert `lastActivityAt` wie vor der Anfrage,
-befragt selbst die registrierte `SessionPolicy` und vermerkt Aktivität nur bei `Active`; eine
-Sitzung jenseits von Leerlaufzeit oder absoluter Lebensdauer wird bei der ersten abgewiesenen
-Anfrage widerrufen (Token und `SessionRecord`), jede Wiederholung mit demselben Token erhält
-`401`. Bis V00.84.20 frischte die abgewiesene Anfrage selbst `lastActivityAt` auf, und schon
+`DemoSubjectResolver.resolveSessionMetadata` liefert `lastActivityAt` wie vor der Anfrage und
+befragt selbst die registrierte `SessionPolicy`; eine Sitzung, die sie nicht als `Active`
+bewertet (jenseits von Leerlaufzeit oder absoluter Lebensdauer), wird bei der ersten
+abgewiesenen Anfrage widerrufen (Token und `SessionRecord`), jede Wiederholung mit demselben
+Token erhält `401`. Die Methode liest dabei nur; Aktivität wird erst vermerkt, nachdem der
+REST-Filter die Anfrage angenommen hat (`DemoSubjectResolver.recordActivity`, siehe SB39).
+Bis V00.84.20 frischte die abgewiesene Anfrage selbst `lastActivityAt` auf, und schon
 der nächste Versuch wurde wieder bedient. Zusätzlich widerruft `DemoTokenStore` bei jeder
 Anmeldung alle Tokens, die die Richtlinie nicht mehr als `Active` bewertet
 (`revokeExpired(SessionPolicy)`, neuer Konstruktor mit Richtlinien-`Supplier`), samt
 Sitzungsdatensätzen – auch die wegen Versionsdrift abgewiesenen Tokens, sobald sie im Leerlauf
 ablaufen. Die REST-Skill-Demos und die Skill-Vorlage `MyRestSubjectResolver` folgen demselben
-Muster (`TokenStore.touch` nur bei `Active`).
+Muster: `resolveSessionMetadata` liest nur und widerruft eine abgelaufene Sitzung; erst der
+`Router` ruft nach der Annahme `TokenStore.touch` auf, und `touch` lässt eine Sitzung, die die
+Richtlinie nicht als `Active` bewertet, unverändert.
 
 ⚠️ **V00.84.30** (SB39, CWE-613): Nur eine angenommene Anfrage verlängert die Sitzung.
 `DemoSubjectResolver.resolveSessionMetadata` liest nur noch und vermerkt keine Aktivität mehr;
