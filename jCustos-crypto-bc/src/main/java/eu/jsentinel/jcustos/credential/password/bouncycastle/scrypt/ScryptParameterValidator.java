@@ -41,6 +41,14 @@ import java.util.Map;
  *   <li>the implied memory cost {@code 128 * r * N} bytes does not
  *       overflow a {@code long} (CWE-400 / CWE-770).</li>
  * </ul>
+ *
+ * <p>{@link #validateStored(Map, Map, Map)} (SB24, since 00.84.30) checks a
+ * stored envelope on the verify path with the same rules, except that the
+ * lower bound of each parameter is the smaller of the policy's minimum and
+ * the absolute floor in {@link ScryptDefaults} (for example
+ * {@link ScryptDefaults#ABSOLUTE_MIN_N}). A hash written under the pre-00.75.20
+ * default {@code N = 2^15} therefore verifies again under the reference policy
+ * and is reported for a rehash.</p>
  */
 public final class ScryptParameterValidator implements PasswordHashParameterValidator {
 
@@ -54,21 +62,46 @@ public final class ScryptParameterValidator implements PasswordHashParameterVali
       Map<String, String> parameters,
       Map<String, String> minimum,
       Map<String, String> maximum) {
+    check(parameters, minimum, maximum, false);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public void validateStored(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum) {
+    check(parameters, minimum, maximum, true);
+  }
+
+  private static void check(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum,
+      boolean stored) {
     int n = requireInt(parameters, ScryptParameterNames.N);
-    requireInRange(ScryptParameterNames.N, n, minimum, maximum);
+    requireInRange(ScryptParameterNames.N, n, minimum, maximum,
+        stored ? ScryptDefaults.ABSOLUTE_MIN_N : null);
     if (n < 2 || (n & (n - 1)) != 0) {
       throw new PasswordHashValidationException(
           "scrypt N must be a power of two greater than 1");
     }
 
     int r = requireInt(parameters, ScryptParameterNames.R);
-    requireInRange(ScryptParameterNames.R, r, minimum, maximum);
+    requireInRange(ScryptParameterNames.R, r, minimum, maximum,
+        stored ? ScryptDefaults.ABSOLUTE_MIN_R : null);
 
     int p = requireInt(parameters, ScryptParameterNames.P);
-    requireInRange(ScryptParameterNames.P, p, minimum, maximum);
+    requireInRange(ScryptParameterNames.P, p, minimum, maximum,
+        stored ? ScryptDefaults.ABSOLUTE_MIN_P : null);
 
     int l = requireInt(parameters, ScryptParameterNames.HASH_LENGTH);
-    requireInRange(ScryptParameterNames.HASH_LENGTH, l, minimum, maximum);
+    requireInRange(ScryptParameterNames.HASH_LENGTH, l, minimum, maximum,
+        stored ? ScryptDefaults.ABSOLUTE_MIN_HASH_LENGTH : null);
 
     // Sanity check the implied memory footprint: 128 * r * N bytes.
     long memoryEstimate = 128L * (long) r * (long) n;
@@ -90,7 +123,8 @@ public final class ScryptParameterValidator implements PasswordHashParameterVali
           "scrypt salt parameter is not valid base64");
     }
     requireInRange(ScryptParameterNames.SALT_LENGTH,
-        saltLength, minimum, maximum);
+        saltLength, minimum, maximum,
+        stored ? ScryptDefaults.ABSOLUTE_MIN_SALT_LENGTH : null);
   }
 
   private static int requireInt(Map<String, String> map, String key) {
@@ -107,14 +141,23 @@ public final class ScryptParameterValidator implements PasswordHashParameterVali
     }
   }
 
+  /**
+   * @param absoluteFloor {@code null} for the strict check; for a stored
+   *                      envelope the floor of the primitive, so the lower
+   *                      bound is the smaller of it and the policy's minimum
+   */
   private static void requireInRange(
       String key, int value,
-      Map<String, String> minimum, Map<String, String> maximum) {
+      Map<String, String> minimum, Map<String, String> maximum,
+      Integer absoluteFloor) {
     Integer min = parseBoundary(minimum.get(key), key);
     Integer max = parseBoundary(maximum.get(key), key);
     if (min == null || max == null) {
       throw new PasswordHashValidationException(
           "policy is missing bounds for scrypt parameter: " + key);
+    }
+    if (absoluteFloor != null) {
+      min = Math.min(min, absoluteFloor);
     }
     if (value < min) {
       throw new PasswordHashValidationException(

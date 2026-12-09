@@ -35,6 +35,14 @@ import java.util.Map;
  * CWE-770), parallelism and derived-key length, and verifies the
  * encoded salt is base64-decodable with a length inside the policy's
  * salt-length window.</p>
+ *
+ * <p>{@link #validateStored(Map, Map, Map)} (SB24, since 00.84.30) checks a
+ * stored envelope on the verify path with the same rules, except that the
+ * lower bound of each parameter is the smaller of the policy's minimum and
+ * the absolute floor in {@link Argon2idDefaults}; for the memory cost that
+ * floor is RFC&nbsp;9106's {@code 8 * p} KiB. A hash written with, say,
+ * {@code m = 16384} KiB therefore verifies under a policy whose minimum is
+ * 19&nbsp;MiB and is reported for a rehash.</p>
  */
 public final class Argon2idParameterValidator implements PasswordHashParameterValidator {
 
@@ -48,19 +56,48 @@ public final class Argon2idParameterValidator implements PasswordHashParameterVa
       Map<String, String> parameters,
       Map<String, String> minimum,
       Map<String, String> maximum) {
+    check(parameters, minimum, maximum, false);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public void validateStored(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum) {
+    check(parameters, minimum, maximum, true);
+  }
+
+  private static void check(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum,
+      boolean stored) {
 
     requireInRange(Argon2idParameterNames.ITERATIONS,
         requireInt(parameters, Argon2idParameterNames.ITERATIONS),
-        minimum, maximum);
+        minimum, maximum,
+        stored ? Argon2idDefaults.ABSOLUTE_MIN_ITERATIONS : null);
+    int parallelism = requireInt(parameters, Argon2idParameterNames.PARALLELISM);
+    requireInRange(Argon2idParameterNames.PARALLELISM, parallelism,
+        minimum, maximum,
+        stored ? Argon2idDefaults.ABSOLUTE_MIN_PARALLELISM : null);
+    // RFC 9106: m >= 8 * p; p is bounded above, so the product cannot overflow
     requireInRange(Argon2idParameterNames.MEMORY_KIB,
         requireInt(parameters, Argon2idParameterNames.MEMORY_KIB),
-        minimum, maximum);
-    requireInRange(Argon2idParameterNames.PARALLELISM,
-        requireInt(parameters, Argon2idParameterNames.PARALLELISM),
-        minimum, maximum);
+        minimum, maximum,
+        stored
+            ? (int) Math.min(Integer.MAX_VALUE,
+                (long) Argon2idDefaults.ABSOLUTE_MIN_MEMORY_KIB_PER_LANE * parallelism)
+            : null);
     requireInRange(Argon2idParameterNames.HASH_LENGTH,
         requireInt(parameters, Argon2idParameterNames.HASH_LENGTH),
-        minimum, maximum);
+        minimum, maximum,
+        stored ? Argon2idDefaults.ABSOLUTE_MIN_HASH_LENGTH : null);
 
     String saltBase64 = parameters.get(Argon2idParameterNames.SALT);
     if (saltBase64 == null || saltBase64.isEmpty()) {
@@ -75,7 +112,8 @@ public final class Argon2idParameterValidator implements PasswordHashParameterVa
           "argon2id salt parameter is not valid base64");
     }
     requireInRange(Argon2idParameterNames.SALT_LENGTH,
-        saltLength, minimum, maximum);
+        saltLength, minimum, maximum,
+        stored ? Argon2idDefaults.ABSOLUTE_MIN_SALT_LENGTH : null);
   }
 
   private static int requireInt(Map<String, String> map, String key) {
@@ -92,14 +130,23 @@ public final class Argon2idParameterValidator implements PasswordHashParameterVa
     }
   }
 
+  /**
+   * @param absoluteFloor {@code null} for the strict check; for a stored
+   *                      envelope the floor of the primitive, so the lower
+   *                      bound is the smaller of it and the policy's minimum
+   */
   private static void requireInRange(
       String key, int value,
-      Map<String, String> minimum, Map<String, String> maximum) {
+      Map<String, String> minimum, Map<String, String> maximum,
+      Integer absoluteFloor) {
     Integer min = parseBoundary(minimum.get(key), key);
     Integer max = parseBoundary(maximum.get(key), key);
     if (min == null || max == null) {
       throw new PasswordHashValidationException(
           "policy is missing bounds for argon2id parameter: " + key);
+    }
+    if (absoluteFloor != null) {
+      min = Math.min(min, absoluteFloor);
     }
     if (value < min) {
       throw new PasswordHashValidationException(

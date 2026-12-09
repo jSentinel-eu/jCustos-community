@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.password;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 
 /**
  * Receives every outcome of a {@link DefaultPasswordHashingService}
@@ -61,4 +62,29 @@ public interface CredentialVerificationObserver {
    * @param result the outcome the pipeline returns to its caller; non-null
    */
   void onOutcome(CredentialVerificationResult result);
+
+  /**
+   * Called for an event the pipeline raises in addition to an outcome, right
+   * after {@link #onOutcome(CredentialVerificationResult)} for the same
+   * result and under the same contract.
+   *
+   * <p>At present the only such event is
+   * {@link InternalAuditEventType#VERIFICATION_SUCCEEDED_BELOW_MINIMUM}
+   * (SB24): a {@link CredentialVerificationResult.Verified} whose stored hash
+   * falls below the policy's minimum parameters and is due for a rehash. The
+   * default ignores every event.</p>
+   *
+   * <p>Like {@link #onOutcome(CredentialVerificationResult)}, this is called
+   * for every verify call, not only for a sign-in: the password-history check
+   * verifies candidates against retained history entries through the same
+   * pipeline, and a matching history entry below the minimum raises the event
+   * too, repeatedly, because history entries are never rehashed.</p>
+   *
+   * @param type   the internal classification of the event; non-null
+   * @param result the outcome the event belongs to; non-null
+   * @since 00.84.30
+   */
+  default void onAuditEvent(InternalAuditEventType type, CredentialVerificationResult result) {
+    // ignored by default
+  }
 }

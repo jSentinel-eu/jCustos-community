@@ -195,7 +195,10 @@ public final class Argon2idPasswordHashProvider implements PasswordHashProvider 
       // R017: defence-in-depth — reject cost parameters above the hard ceilings
       // BEFORE allocating, so a tampered/corrupt envelope (e.g. m=2_000_000 KiB)
       // cannot trigger a multi-GB allocation on the verify path (CWE-400/770).
-      // The policy-driven *ParameterValidator only runs on the hash path, not here.
+      // The policy-driven Argon2idParameterValidator runs on the verify path
+      // before this provider is reached (DefaultPasswordHashingService, stored
+      // mode since SB24); this check is the second line of defence for a
+      // provider called directly or wired behind another validator.
       if (iterations > Argon2idDefaults.MAX_ITERATIONS
           || memoryKib > Argon2idDefaults.MAX_MEMORY_KIB
           || parallelism > Argon2idDefaults.MAX_PARALLELISM

@@ -40,6 +40,27 @@ CWE-693 (Protection Mechanism Failure)
   or `RehashReason.PARAMETERS_OUTDATED` accordingly.
 - Deploy the updated policy.
 
+**Raising a parameter minimum (SB24, since 00.84.30).** The policy's
+`minimumParameters` bound newly written hashes. A stored hash below a
+raised minimum still verifies, as long as it is not below the absolute
+floor of the primitive (scrypt `N >= 2^10`, Argon2id `m >= 8 * p` KiB,
+bcrypt cost `>= 4`, PBKDF2 `>= 1000` iterations, salt `>= 8` bytes,
+derived key `>= 16` bytes, unless the policy's own minimum is lower), and
+`needsRehash` answers `PARAMETERS_OUTDATED`, so the next login rehashes
+it. The pipeline reports each such verification as
+`VERIFICATION_SUCCEEDED_BELOW_MINIMUM` to its
+`CredentialVerificationObserver` (`onAuditEvent`) and in the INFO log
+line `credential/verified-below-policy-minimum`; count those to follow the
+migration. Set `rejectBelowMinimumOnVerify(true)` on the policy only if
+weak legacy hashes must no longer be accepted - the affected accounts
+then need a password reset. The policy's defaults for the preferred
+algorithm must lie inside its own bounds; `DefaultPasswordHashPolicy` and
+`DefaultPasswordHashingService` refuse anything else at construction.
+Releases 00.75.20 to 00.84.20 rejected stored hashes below the minimum as
+a wrong password, so the migration R044 promised for scrypt hashes with
+the pre-00.75.20 default `N = 2^15` and for Argon2id hashes under 19 MiB
+never happened; accounts locked out by those failures must be unlocked.
+
 ### 3. Re-encode
 
 The framework rehashes transparently on every successful

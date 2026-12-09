@@ -49,8 +49,36 @@ public final class Pbkdf2Defaults {
   /** Phase-1a default derived-key length in bytes. */
   public static final int DEFAULT_KEY_LENGTH = 32;
 
-  /** Minimum acceptable iteration count for stored hashes. */
+  /**
+   * Minimum iteration count of the reference policy. New hashes never fall
+   * below it; a stored hash below it still verifies, down to
+   * {@link #ABSOLUTE_MIN_ITERATIONS}, and is reported for a rehash (SB24).
+   */
   public static final int MIN_ITERATIONS = 210_000;
+
+  /**
+   * Absolute floor of the iteration count for a stored hash, whatever the
+   * policy's minimum (SB24). A stored envelope below the smaller of this and
+   * the policy's minimum is rejected before any KDF runs.
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_ITERATIONS = 1_000;
+
+  /**
+   * Absolute floor of the salt length in bytes for a stored hash (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_SALT_LENGTH = 8;
+
+  /**
+   * Absolute floor of the derived-key length in bytes for a stored hash
+   * (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_KEY_LENGTH = 16;
 
   /** Maximum iteration count accepted by the validator. */
   public static final int MAX_ITERATIONS = 10_000_000;

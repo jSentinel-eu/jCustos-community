@@ -46,6 +46,16 @@ public final class BcryptDefaults {
   public static final int MIN_COST = 10;
   public static final int MAX_COST = 16;
 
+  /**
+   * Absolute floor of the cost factor for a stored hash, whatever the
+   * policy's minimum (SB24): the smallest cost bcrypt defines. A stored hash
+   * between this and {@link #MIN_COST} still verifies and is reported for a
+   * rehash.
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_COST = 4;
+
   private BcryptDefaults() { }
 
   /**

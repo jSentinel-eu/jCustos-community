@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.password.policy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashFormatVersion;
 
 import java.util.Collections;
@@ -52,6 +53,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
   private final Map<String, Map<String, String>> maxByAlgorithm;
   private final Set<Integer> rejectedFormatVersions;
   private final Set<Integer> rejectedPolicyVersions;
+  private final boolean rejectBelowMinimumOnVerify;
 
   private DefaultPasswordHashPolicy(Builder b) {
     this.policyVersion = b.policyVersion;
@@ -70,6 +72,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     this.maxByAlgorithm = freeze(b.maxByAlgorithm);
     this.rejectedFormatVersions = Set.copyOf(b.rejectedFormatVersions);
     this.rejectedPolicyVersions = Set.copyOf(b.rejectedPolicyVersions);
+    this.rejectBelowMinimumOnVerify = b.rejectBelowMinimumOnVerify;
 
     if (policyVersion < 1) {
       throw new IllegalArgumentException("policyVersion must be >= 1");
@@ -90,6 +93,11 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
             "policy is missing defaults/min/max for an acceptable algorithm");
       }
     }
+    // SB24: a default below its own minimum would write hashes this policy
+    // cannot verify once the minimum is enforced; refuse it at build time.
+    PasswordHashPolicyConsistency.check(this).peekFailure(reason -> {
+      throw new IllegalArgumentException(reason);
+    });
   }
 
   private static Map<String, Map<String, String>> freeze(
@@ -172,6 +180,16 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     return rejectedPolicyVersions;
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public boolean rejectBelowMinimumOnVerify() {
+    return rejectBelowMinimumOnVerify;
+  }
+
   @Override
   public Map<String, String> maximumParameters(String algorithm) {
     Map<String, String> m = maxByAlgorithm.get(algorithm);
@@ -205,6 +223,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
         new LinkedHashMap<>();
     private final Set<Integer> rejectedFormatVersions = new LinkedHashSet<>();
     private final Set<Integer> rejectedPolicyVersions = new LinkedHashSet<>();
+    private boolean rejectBelowMinimumOnVerify;
 
     private Builder() { }
 
@@ -275,6 +294,29 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
       return this;
     }
 
+    /**
+     * Whether stored envelopes below the minimum parameters are rejected on
+     * verify instead of being verified and reported for a rehash (SB24).
+     * Default {@code false}.
+     *
+     * @param reject {@code true} to enforce the minimum on stored envelopes
+     * @return this builder
+     * @since 00.84.30
+     */
+    @ExperimentalJCustosApi
+    public Builder rejectBelowMinimumOnVerify(boolean reject) {
+      this.rejectBelowMinimumOnVerify = reject;
+      return this;
+    }
+
+    /**
+     * Builds the policy.
+     *
+     * @throws IllegalArgumentException if the policy is incomplete or, since
+     *                                  00.84.30 (SB24), if a default parameter
+     *                                  of the preferred algorithm lies outside
+     *                                  its minimum and maximum
+     */
     public DefaultPasswordHashPolicy build() {
       return new DefaultPasswordHashPolicy(this);
     }

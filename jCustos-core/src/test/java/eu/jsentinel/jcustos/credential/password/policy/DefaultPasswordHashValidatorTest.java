@@ -38,9 +38,11 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DefaultPasswordHashValidatorTest {
 
@@ -91,13 +93,62 @@ class DefaultPasswordHashValidatorTest {
   }
 
   @Test
-  @DisplayName("Iterations below the configured minimum are rejected")
-  void iterationsBelowMinimumRejected() {
+  @DisplayName("SB24: stored iterations below the policy minimum pass, but are reported below the minimum")
+  void iterationsBelowMinimumAcceptedForStoredEnvelope() {
+    Map<String, String> params = validParams();
+    params.put(Pbkdf2ParameterNames.ITERATIONS,
+        Integer.toString(Pbkdf2Defaults.MIN_ITERATIONS - 1));
+    PasswordHashEnvelope stored = envelope(params);
+    assertNotNull(validator.validate(stored, policy));
+    assertFalse(validator.meetsPolicyMinimum(stored, policy));
+    assertTrue(validator.meetsPolicyMinimum(envelope(validParams()), policy));
+  }
+
+  @Test
+  @DisplayName("SB24: stored iterations below the absolute floor are rejected")
+  void iterationsBelowAbsoluteFloorRejected() {
+    Map<String, String> params = validParams();
+    params.put(Pbkdf2ParameterNames.ITERATIONS,
+        Integer.toString(Pbkdf2Defaults.ABSOLUTE_MIN_ITERATIONS - 1));
+    assertThrows(PasswordHashValidationException.class,
+        () -> validator.validate(envelope(params), policy));
+  }
+
+  @Test
+  @DisplayName("SB24: rejectBelowMinimumOnVerify keeps the policy minimum on stored envelopes")
+  void iterationsBelowMinimumRejectedWhenPolicyOptsIn() {
+    PasswordHashPolicy strict = DefaultPasswordHashPolicy.builder()
+        .preferredAlgorithm(Pbkdf2ParameterNames.ALGORITHM)
+        .preferredProviderId(Pbkdf2ParameterNames.PROVIDER_ID)
+        .defaultParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.defaultParameters())
+        .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.minimumParameters())
+        .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.maximumParameters())
+        .rejectBelowMinimumOnVerify(true)
+        .build();
     Map<String, String> params = validParams();
     params.put(Pbkdf2ParameterNames.ITERATIONS,
         Integer.toString(Pbkdf2Defaults.MIN_ITERATIONS - 1));
     assertThrows(PasswordHashValidationException.class,
-        () -> validator.validate(envelope(params), policy));
+        () -> validator.validate(envelope(params), strict));
+  }
+
+  @Test
+  @DisplayName("SB24: the stored-mode floor is never stricter than the policy's own minimum")
+  void storedModeNeverStricterThanPolicy() {
+    Map<String, String> min = new LinkedHashMap<>(Pbkdf2Defaults.minimumParameters());
+    min.put(Pbkdf2ParameterNames.ITERATIONS, "10");
+    Map<String, String> defaults = new LinkedHashMap<>(Pbkdf2Defaults.defaultParameters());
+    PasswordHashPolicy lenient = DefaultPasswordHashPolicy.builder()
+        .preferredAlgorithm(Pbkdf2ParameterNames.ALGORITHM)
+        .preferredProviderId(Pbkdf2ParameterNames.PROVIDER_ID)
+        .defaultParameters(Pbkdf2ParameterNames.ALGORITHM, defaults)
+        .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, min)
+        .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.maximumParameters())
+        .build();
+    Map<String, String> params = validParams();
+    params.put(Pbkdf2ParameterNames.ITERATIONS, "10");
+    assertNotNull(validator.validate(envelope(params), lenient));
+    assertTrue(validator.meetsPolicyMinimum(envelope(params), lenient));
   }
 
   @Test
@@ -113,11 +164,21 @@ class DefaultPasswordHashValidatorTest {
   }
 
   @Test
-  @DisplayName("Salt length below minimum is rejected")
-  void saltBelowMinimumRejected() {
+  @DisplayName("SB24: a stored salt below the policy minimum passes and is reported below the minimum")
+  void saltBelowMinimumAcceptedForStoredEnvelope() {
     Map<String, String> params = validParams();
     params.put(Pbkdf2ParameterNames.SALT,
         saltOfLength(Pbkdf2Defaults.MIN_SALT_LENGTH - 1));
+    assertNotNull(validator.validate(envelope(params), policy));
+    assertFalse(validator.meetsPolicyMinimum(envelope(params), policy));
+  }
+
+  @Test
+  @DisplayName("SB24: a stored salt below the absolute floor is rejected")
+  void saltBelowAbsoluteFloorRejected() {
+    Map<String, String> params = validParams();
+    params.put(Pbkdf2ParameterNames.SALT,
+        saltOfLength(Pbkdf2Defaults.ABSOLUTE_MIN_SALT_LENGTH - 1));
     assertThrows(PasswordHashValidationException.class,
         () -> validator.validate(envelope(params), policy));
   }

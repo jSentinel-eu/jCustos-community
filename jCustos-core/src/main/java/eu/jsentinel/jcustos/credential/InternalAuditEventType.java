@@ -35,6 +35,15 @@ package eu.jsentinel.jcustos.credential;
  * <p>Public callers consume {@link PublicFailureType} instead; the two
  * vocabularies are deliberately separate so the audit trail can grow over
  * time without weakening enumeration resistance at the perimeter.</p>
+ *
+ * <p><strong>Append only.</strong> New constants go at the end of the
+ * declaration, never between existing ones, and existing constants are
+ * neither reordered nor removed. The constants travel inside persisted audit
+ * events (for example a {@code CredentialVerificationFailed} in an
+ * Eclipse Store audit storage), and Eclipse Store refuses to load a stored
+ * enum whose ordinals the new class would shift; an existing storage would no
+ * longer open after the upgrade. {@code InternalAuditEventTypeOrderTest} pins
+ * the order.</p>
  */
 public enum InternalAuditEventType {
   VERIFICATION_SUCCESS,
@@ -76,5 +85,28 @@ public enum InternalAuditEventType {
    *
    * @since 00.84.30
    */
-  REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE
+  REFRESH_TOKEN_FAMILY_WALK_INCOMPLETE,
+  /**
+   * A stored password hash whose parameters fall below the active policy's
+   * minimum &mdash; but not below the primitive's absolute floor &mdash; was
+   * verified successfully (SB24, CWE-703, CWE-440). The outcome itself is a
+   * success; this event is raised in addition, through
+   * {@code CredentialVerificationObserver.onAuditEvent} and the log key
+   * {@code credential/verified-below-policy-minimum}, so the operator can
+   * follow the migration. {@code needsRehash} reports the hash as
+   * {@code PARAMETERS_OUTDATED}.
+   *
+   * <p>The event belongs to the verify call, not to a sign-in: every caller
+   * of {@code PasswordHashingService.verify} raises it, including the
+   * password-history check, which verifies a candidate against retained
+   * history entries. A history entry below the minimum that matches the
+   * candidate raises the event as well, and since history entries are never
+   * rehashed it can recur for the same entry. A migration metric built on this
+   * event therefore counts verify calls, not distinct accounts still to be
+   * migrated; {@code needsRehash} on the current stored hash is the reliable
+   * per-account signal.</p>
+   *
+   * @since 00.84.30
+   */
+  VERIFICATION_SUCCEEDED_BELOW_MINIMUM
 }

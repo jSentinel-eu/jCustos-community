@@ -57,8 +57,11 @@ public final class Argon2idDefaults {
   public static final int MAX_ITERATIONS = 10;
   // R044: OWASP Password Storage Cheat Sheet minimum for Argon2id interactive
   // logins is m=19456 KiB (19 MiB) with t=2, p=1. The previous 8 MiB floor was
-  // below that. The DEFAULT_MEMORY_KIB (64 MiB) already exceeds it; below-floor
-  // stored hashes are rehashed on the next successful verify.
+  // below that. The DEFAULT_MEMORY_KIB (64 MiB) already exceeds it. The MIN_*
+  // values bound newly written hashes. Since 00.84.30 (SB24) a stored hash
+  // below them still verifies, down to the ABSOLUTE_MIN_* floors below, and is
+  // reported for a rehash on that successful verify; from 00.75.20 to 00.84.20
+  // the verify path rejected it as a wrong password instead.
   public static final int MIN_MEMORY_KIB = 19_456;    // 19 MiB (OWASP minimum)
   public static final int MAX_MEMORY_KIB = 1_048_576; //  1 GiB
   public static final int MIN_PARALLELISM = 1;
@@ -67,6 +70,45 @@ public final class Argon2idDefaults {
   public static final int MAX_HASH_LENGTH = 64;
   public static final int MIN_SALT_LENGTH = 12;
   public static final int MAX_SALT_LENGTH = 64;
+
+  /**
+   * Absolute floor of the time cost {@code t} for a stored hash, whatever
+   * the policy's minimum (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_ITERATIONS = 1;
+
+  /**
+   * Absolute floor of the memory cost in KiB per lane for a stored hash
+   * (SB24): RFC&nbsp;9106 requires {@code m >= 8 * p}, so the floor of
+   * {@code m} is this value times the envelope's parallelism.
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_MEMORY_KIB_PER_LANE = 8;
+
+  /**
+   * Absolute floor of the parallelism {@code p} for a stored hash (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_PARALLELISM = 1;
+
+  /**
+   * Absolute floor of the derived-key length in bytes for a stored hash
+   * (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_HASH_LENGTH = 16;
+
+  /**
+   * Absolute floor of the salt length in bytes for a stored hash (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_SALT_LENGTH = 8;
 
   private Argon2idDefaults() { }
 

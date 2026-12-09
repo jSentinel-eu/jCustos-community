@@ -39,6 +39,13 @@ import java.util.Map;
  * limit on the password itself is checked by the provider at hash/verify
  * time, not here, because it applies to the supplied password rather
  * than to a stored parameter.</p>
+ *
+ * <p>{@link #validateStored(Map, Map, Map)} (SB24, since 00.84.30) checks a
+ * stored envelope on the verify path with the same rules, except that the
+ * lower bound of the cost factor is the smaller of the policy's minimum and
+ * {@link BcryptDefaults#ABSOLUTE_MIN_COST}: an imported hash with cost 8
+ * verifies under the reference policy (minimum 10) and is reported for a
+ * rehash, a cost of 3 is still rejected.</p>
  */
 public final class BcryptParameterValidator implements PasswordHashParameterValidator {
 
@@ -52,9 +59,31 @@ public final class BcryptParameterValidator implements PasswordHashParameterVali
       Map<String, String> parameters,
       Map<String, String> minimum,
       Map<String, String> maximum) {
+    check(parameters, minimum, maximum, false);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public void validateStored(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum) {
+    check(parameters, minimum, maximum, true);
+  }
+
+  private static void check(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum,
+      boolean stored) {
     requireInRange(BcryptParameterNames.COST,
         requireInt(parameters, BcryptParameterNames.COST),
-        minimum, maximum);
+        minimum, maximum,
+        stored ? BcryptDefaults.ABSOLUTE_MIN_COST : null);
 
     String saltBase64 = parameters.get(BcryptParameterNames.SALT);
     if (saltBase64 == null || saltBase64.isEmpty()) {
@@ -100,14 +129,23 @@ public final class BcryptParameterValidator implements PasswordHashParameterVali
     }
   }
 
+  /**
+   * @param absoluteFloor {@code null} for the strict check; for a stored
+   *                      envelope the floor of the primitive, so the lower
+   *                      bound is the smaller of it and the policy's minimum
+   */
   private static void requireInRange(
       String key, int value,
-      Map<String, String> minimum, Map<String, String> maximum) {
+      Map<String, String> minimum, Map<String, String> maximum,
+      Integer absoluteFloor) {
     Integer min = parseBoundary(minimum.get(key), key);
     Integer max = parseBoundary(maximum.get(key), key);
     if (min == null || max == null) {
       throw new PasswordHashValidationException(
           "policy is missing bounds for bcrypt parameter: " + key);
+    }
+    if (absoluteFloor != null) {
+      min = Math.min(min, absoluteFloor);
     }
     if (value < min) {
       throw new PasswordHashValidationException(

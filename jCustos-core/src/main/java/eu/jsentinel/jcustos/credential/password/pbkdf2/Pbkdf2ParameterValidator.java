@@ -38,6 +38,14 @@ import java.util.Map;
  *
  * <p>The validator does <em>not</em> derive any key material; it only
  * decodes the salt to verify the encoded length.</p>
+ *
+ * <p>{@link #validateStored(Map, Map, Map)} (SB24, since 00.84.30) checks a
+ * stored envelope on the verify path: the upper bounds and the structure stay
+ * hard rejections, the lower bound of each parameter is the smaller of the
+ * policy's minimum and the absolute floor in {@link Pbkdf2Defaults}
+ * ({@link Pbkdf2Defaults#ABSOLUTE_MIN_ITERATIONS},
+ * {@link Pbkdf2Defaults#ABSOLUTE_MIN_KEY_LENGTH},
+ * {@link Pbkdf2Defaults#ABSOLUTE_MIN_SALT_LENGTH}).</p>
  */
 public final class Pbkdf2ParameterValidator implements PasswordHashParameterValidator {
 
@@ -51,12 +59,35 @@ public final class Pbkdf2ParameterValidator implements PasswordHashParameterVali
       Map<String, String> parameters,
       Map<String, String> minimum,
       Map<String, String> maximum) {
+    check(parameters, minimum, maximum, false);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public void validateStored(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum) {
+    check(parameters, minimum, maximum, true);
+  }
+
+  private static void check(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum,
+      boolean stored) {
 
     int iterations = requireInt(parameters, Pbkdf2ParameterNames.ITERATIONS);
-    requireInRange(Pbkdf2ParameterNames.ITERATIONS, iterations, minimum, maximum);
+    requireInRange(Pbkdf2ParameterNames.ITERATIONS, iterations, minimum, maximum,
+        stored ? Pbkdf2Defaults.ABSOLUTE_MIN_ITERATIONS : null);
 
     int keyLength = requireInt(parameters, Pbkdf2ParameterNames.KEY_LENGTH);
-    requireInRange(Pbkdf2ParameterNames.KEY_LENGTH, keyLength, minimum, maximum);
+    requireInRange(Pbkdf2ParameterNames.KEY_LENGTH, keyLength, minimum, maximum,
+        stored ? Pbkdf2Defaults.ABSOLUTE_MIN_KEY_LENGTH : null);
 
     String saltBase64 = parameters.get(Pbkdf2ParameterNames.SALT);
     if (saltBase64 == null || saltBase64.isEmpty()) {
@@ -71,7 +102,8 @@ public final class Pbkdf2ParameterValidator implements PasswordHashParameterVali
           "pbkdf2 salt parameter is not valid base64");
     }
     requireInRange(
-        Pbkdf2ParameterNames.SALT_LENGTH, saltLength, minimum, maximum);
+        Pbkdf2ParameterNames.SALT_LENGTH, saltLength, minimum, maximum,
+        stored ? Pbkdf2Defaults.ABSOLUTE_MIN_SALT_LENGTH : null);
   }
 
   private static int requireInt(Map<String, String> map, String key) {
@@ -88,14 +120,23 @@ public final class Pbkdf2ParameterValidator implements PasswordHashParameterVali
     }
   }
 
+  /**
+   * @param absoluteFloor {@code null} for the strict check; for a stored
+   *                      envelope the floor of the primitive, so the lower
+   *                      bound is the smaller of it and the policy's minimum
+   */
   private static void requireInRange(
       String key, int value,
-      Map<String, String> minimum, Map<String, String> maximum) {
+      Map<String, String> minimum, Map<String, String> maximum,
+      Integer absoluteFloor) {
     Integer min = parseBoundary(minimum.get(key), key);
     Integer max = parseBoundary(maximum.get(key), key);
     if (min == null || max == null) {
       throw new PasswordHashValidationException(
           "policy is missing bounds for pbkdf2 parameter: " + key);
+    }
+    if (absoluteFloor != null) {
+      min = Math.min(min, absoluteFloor);
     }
     if (value < min) {
       throw new PasswordHashValidationException(

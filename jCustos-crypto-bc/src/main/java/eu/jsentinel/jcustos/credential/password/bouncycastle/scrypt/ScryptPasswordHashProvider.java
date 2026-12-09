@@ -194,8 +194,11 @@ public final class ScryptPasswordHashProvider implements PasswordHashProvider {
       // R017: defence-in-depth — reject cost parameters above the hard ceilings
       // BEFORE allocating. scrypt memory is ~128 * r * N bytes, so a tampered
       // envelope with N=2^30 or an oversized r would otherwise trigger a multi-GB
-      // allocation on the verify path (CWE-400/770). The policy-driven validator
-      // only runs on the hash path, not here.
+      // allocation on the verify path (CWE-400/770). The policy-driven
+      // ScryptParameterValidator runs on the verify path before this provider
+      // is reached (DefaultPasswordHashingService, stored mode since SB24); this
+      // check is the second line of defence for a provider called directly or
+      // wired behind another validator.
       if (n > ScryptDefaults.MAX_N
           || r > ScryptDefaults.MAX_R
           || p > ScryptDefaults.MAX_P

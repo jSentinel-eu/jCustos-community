@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.password.policy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope;
 
 /**
@@ -39,4 +40,30 @@ public interface PasswordHashValidator {
   ValidatedPasswordHash validate(
       PasswordHashEnvelope envelope,
       PasswordHashPolicy policy);
+
+  /**
+   * Whether the parameters of an envelope reach the policy's minimum
+   * &mdash; the bound for newly written hashes (SB24).
+   *
+   * <p>{@link #validate(PasswordHashEnvelope, PasswordHashPolicy)} accepts a
+   * stored envelope below that minimum, down to the primitive's absolute
+   * floor, unless {@link PasswordHashPolicy#rejectBelowMinimumOnVerify()} is
+   * set. The pipeline asks this method after a successful verification to
+   * report such an envelope ({@code VERIFICATION_SUCCEEDED_BELOW_MINIMUM})
+   * and to require its rehash.</p>
+   *
+   * <p>The default answers {@code true}: a validator written before
+   * 00.84.30 enforces the minimum in {@code validate} already.</p>
+   *
+   * @param envelope an envelope that passed {@code validate}
+   * @param policy   the active policy
+   * @return {@code false} if a parameter falls below the policy's minimum
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default boolean meetsPolicyMinimum(
+      PasswordHashEnvelope envelope,
+      PasswordHashPolicy policy) {
+    return true;
+  }
 }

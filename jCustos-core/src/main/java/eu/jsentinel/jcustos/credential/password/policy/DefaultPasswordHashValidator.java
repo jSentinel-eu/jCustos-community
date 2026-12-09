@@ -36,6 +36,20 @@ import java.util.Objects;
  * type, format version, algorithm and provider acceptance), then
  * delegates to the algorithm-specific
  * {@link PasswordHashParameterValidator} for parameter bounds.</p>
+ *
+ * <p><strong>Stored envelopes below the minimum (SB24, CWE-703, CWE-440,
+ * since 00.84.30).</strong> The envelopes this class validates are stored
+ * hashes on their way to verification, so it calls
+ * {@link PasswordHashParameterValidator#validateStored(Map, Map, Map)}: upper
+ * bounds, structure and the primitive's absolute floor stay hard rejections,
+ * a cost parameter below the policy's minimum does not. Such an envelope
+ * verifies, {@link #meetsPolicyMinimum(PasswordHashEnvelope,
+ * PasswordHashPolicy)} answers {@code false}, and the pipeline reports it for
+ * a rehash. A policy with {@link PasswordHashPolicy#rejectBelowMinimumOnVerify()}
+ * keeps the strict check. Until 00.84.30 the strict check applied to every
+ * stored envelope, so the migration that R044 (00.75.20) promised for hashes
+ * below its raised floors never took place: those accounts were refused as if
+ * the password were wrong.</p>
  */
 public final class DefaultPasswordHashValidator implements PasswordHashValidator {
 
@@ -94,8 +108,43 @@ public final class DefaultPasswordHashValidator implements PasswordHashValidator
 
     Map<String, String> min = policy.minimumParameters(envelope.algorithm());
     Map<String, String> max = policy.maximumParameters(envelope.algorithm());
-    paramValidator.validate(envelope.parameters(), min, max);
+    if (policy.rejectBelowMinimumOnVerify()) {
+      paramValidator.validate(envelope.parameters(), min, max);
+    } else {
+      paramValidator.validateStored(envelope.parameters(), min, max);
+    }
 
     return new ValidatedPasswordHash(envelope, policy);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Runs the strict
+   * {@link PasswordHashParameterValidator#validate(Map, Map, Map)} of the
+   * envelope's algorithm; no KDF runs. An algorithm without a registered
+   * parameter validator or without bounds in the policy counts as below the
+   * minimum.</p>
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public boolean meetsPolicyMinimum(
+      PasswordHashEnvelope envelope,
+      PasswordHashPolicy policy) {
+    Objects.requireNonNull(envelope, "envelope");
+    Objects.requireNonNull(policy, "policy");
+    try {
+      PasswordHashParameterValidator paramValidator = registry
+          .lookup(envelope.algorithm())
+          .orElseThrow(() -> new PasswordHashValidationException(
+              "no parameter validator registered for algorithm"));
+      paramValidator.validate(envelope.parameters(),
+          policy.minimumParameters(envelope.algorithm()),
+          policy.maximumParameters(envelope.algorithm()));
+      return true;
+    } catch (PasswordHashValidationException belowMinimum) {
+      return false;
+    }
   }
 }

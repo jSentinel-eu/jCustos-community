@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.password.policy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.util.Map;
 
 /**
@@ -35,6 +37,17 @@ import java.util.Map;
  * <p>Validators must complete in O(parameters) time and must not run any
  * KDF, decode arbitrary user input or call out to providers. They are
  * the cheap gate that runs <em>before</em> the expensive hashing step.</p>
+ *
+ * <p><strong>Two modes (SB24, CWE-703, CWE-440, since 00.84.30).</strong>
+ * {@link #validate(Map, Map, Map)} is the strict check: every parameter lies
+ * inside the policy's window. {@link #validateStored(Map, Map, Map)} is the
+ * check for a <em>stored</em> envelope on the verify path: it keeps the upper
+ * bounds and the structural rules, but a cost parameter below the policy's
+ * minimum is accepted as long as it is not below the absolute floor of the
+ * primitive &mdash; the envelope then verifies and is reported for a rehash.
+ * Until 00.84.30 the verify path applied the strict check, so raising a
+ * minimum locked every account whose hash was written under the old one out
+ * with the answer &quot;wrong password&quot;.</p>
  */
 public interface PasswordHashParameterValidator {
 
@@ -57,4 +70,35 @@ public interface PasswordHashParameterValidator {
       Map<String, String> parameters,
       Map<String, String> minimum,
       Map<String, String> maximum);
+
+  /**
+   * Validates the parameter map of a <em>stored</em> envelope before it is
+   * verified (SB24).
+   *
+   * <p>Implementations keep the upper bounds (CWE-400, CWE-770), the
+   * structural rules (required parameters, integer syntax, salt encoding and
+   * the like) and an absolute floor of the primitive as hard rejections, but
+   * do not enforce the policy's minimum for cost parameters: a hash written
+   * under a weaker, older policy must still verify so that it can be
+   * rehashed. The lower bound a stored envelope must reach is the smaller of
+   * the policy's minimum and the primitive's absolute floor, so this check is
+   * never stricter than {@link #validate(Map, Map, Map)}.</p>
+   *
+   * <p>The default delegates to {@link #validate(Map, Map, Map)}, so a
+   * validator written before 00.84.30 keeps its behaviour. The validators
+   * shipped with jCustos override it.</p>
+   *
+   * @param parameters parameters as parsed from the envelope
+   * @param minimum    lower bound from the active policy
+   * @param maximum    upper bound from the active policy
+   * @throws PasswordHashValidationException on the first violation
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default void validateStored(
+      Map<String, String> parameters,
+      Map<String, String> minimum,
+      Map<String, String> maximum) {
+    validate(parameters, minimum, maximum);
+  }
 }

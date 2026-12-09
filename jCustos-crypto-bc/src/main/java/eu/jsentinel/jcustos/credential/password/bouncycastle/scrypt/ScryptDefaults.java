@@ -57,7 +57,10 @@ public final class ScryptDefaults {
 
   // R044: OWASP scrypt minimum is N=2^17 (131072) with r=8, p=1. The previous
   // 2^14 floor (and 2^15 default) were below that; both are raised to 2^17.
-  // Below-floor stored hashes are rehashed on the next successful verify.
+  // The MIN_* values bound newly written hashes. Since 00.84.30 (SB24) a stored
+  // hash below them still verifies, down to the ABSOLUTE_MIN_* floors below,
+  // and is reported for a rehash on that successful verify; from 00.75.20 to
+  // 00.84.20 the verify path rejected it as a wrong password instead.
   public static final int MIN_N = 131_072;             // 2^17 (OWASP minimum)
   public static final int MAX_N = 1_048_576;           // 2^20
   public static final int MIN_R = 4;
@@ -68,6 +71,44 @@ public final class ScryptDefaults {
   public static final int MAX_HASH_LENGTH = 64;
   public static final int MIN_SALT_LENGTH = 12;
   public static final int MAX_SALT_LENGTH = 64;
+
+  /**
+   * Absolute floor of {@code N} for a stored hash, whatever the policy's
+   * minimum (SB24). A stored envelope below the smaller of this and the
+   * policy's minimum is rejected before any KDF runs.
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_N = 1_024;      // 2^10
+
+  /**
+   * Absolute floor of {@code r} for a stored hash (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_R = 1;
+
+  /**
+   * Absolute floor of {@code p} for a stored hash (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_P = 1;
+
+  /**
+   * Absolute floor of the derived-key length in bytes for a stored hash
+   * (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_HASH_LENGTH = 16;
+
+  /**
+   * Absolute floor of the salt length in bytes for a stored hash (SB24).
+   *
+   * @since 00.84.30
+   */
+  public static final int ABSOLUTE_MIN_SALT_LENGTH = 8;
 
   private ScryptDefaults() { }
 

@@ -39,6 +39,7 @@ import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLim
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperService;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
+import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicyConsistency;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidator;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
@@ -60,8 +61,9 @@ import java.util.Optional;
  *   <li><strong>parse</strong> &mdash; decode the envelope through
  *       {@link PasswordHashCodec};</li>
  *   <li><strong>validate</strong> &mdash; gate the envelope through
- *       {@link PasswordHashValidator} (rejects out-of-bound parameters
- *       cheaply, CWE-400);</li>
+ *       {@link PasswordHashValidator} (rejects parameters above the
+ *       policy's maximum or below the primitive's absolute floor cheaply,
+ *       CWE-400; see SB24 below for the policy's minimum);</li>
  *   <li><strong>resolveProvider</strong> &mdash; look up the provider
  *       that produced the envelope (CWE-693);</li>
  *   <li><strong>acquire limiter permit</strong> &mdash; one
@@ -159,12 +161,35 @@ import java.util.Optional;
  * {@link CredentialVerificationResult.Failed#diagnostic()}; until 00.84.30
  * it was discarded, and no verification outcome reached any log or audit
  * sink although this class promised the latter.</p>
+ *
+ * <p><strong>Stored hashes below the policy minimum (SB24, CWE-703, CWE-440,
+ * since 00.84.30):</strong> the validate step checks a stored envelope against
+ * the policy's maximum, its structure and the primitive's absolute floor, but
+ * not against the policy's minimum, which bounds newly written hashes (unless
+ * {@link PasswordHashPolicy#rejectBelowMinimumOnVerify()} is set). A hash
+ * written under an older, weaker policy therefore verifies; the pipeline then
+ * raises {@link InternalAuditEventType#VERIFICATION_SUCCEEDED_BELOW_MINIMUM}
+ * through {@link CredentialVerificationObserver#onAuditEvent} and logs it at
+ * INFO as {@code credential/verified-below-policy-minimum}, and
+ * {@link #needsRehash(String)} answers
+ * {@link RehashReason#PARAMETERS_OUTDATED}. From 00.75.20 to 00.84.20 such a
+ * hash &mdash; for example scrypt with the pre-00.75.20 default
+ * {@code N = 2^15} &mdash; failed as a wrong password, and the rehash R044
+ * promised never happened. The constructors also refuse a policy whose
+ * default parameters for the preferred algorithm lie outside its own bounds
+ * ({@link PasswordHashPolicyConsistency}), since it would write hashes it
+ * cannot verify. The event is raised by every verify call, including the
+ * password-history check against retained history entries, which are never
+ * rehashed; it counts verify calls, not accounts still to be migrated.</p>
  */
 public final class DefaultPasswordHashingService
     implements PasswordHashingService, HasLogger {
 
   /** Key of the WARN line for a system-side verification failure (SB19). */
   static final String SYSTEM_FAILURE_LOG_KEY = "credential/verification-system-failure";
+
+  /** Key of the INFO line for a verified hash below the policy minimum (SB24). */
+  static final String BELOW_MINIMUM_LOG_KEY = "credential/verified-below-policy-minimum";
 
   private final PasswordHashCodec codec;
   private final PasswordHashValidator validator;
@@ -272,6 +297,11 @@ public final class DefaultPasswordHashingService
     this.limiter = Objects.requireNonNull(limiter, "limiter");
     this.dummyService = Objects.requireNonNull(dummyService, "dummyService");
 
+    // SB24: a policy that writes hashes it cannot verify is refused up front.
+    PasswordHashPolicyConsistency.check(policy).peekFailure(reason -> {
+      throw new IllegalStateException(reason);
+    });
+
     PasswordHashProvider preferred = providerRegistry.resolve(
         policy.preferredProviderId(), policy.preferredAlgorithm())
         .orElseThrow(() -> new IllegalStateException(
@@ -349,8 +379,16 @@ public final class DefaultPasswordHashingService
         };
       }
       // SB19: logged and observed after the lease is returned, inside the floor.
-      return report(result, prepared.envelope(),
+      report(result, prepared.envelope(),
           encodedHash != null && !encodedHash.isBlank());
+      // SB24: a stored hash below the policy minimum verified; make the
+      // pending migration visible. No KDF runs here.
+      if (result instanceof CredentialVerificationResult.Verified verified
+          && prepared instanceof PreparedVerification.Ready ready
+          && !meetsPolicyMinimum(ready.record().envelope())) {
+        reportBelowMinimum(verified);
+      }
+      return result;
     } finally {
       costFloor.awaitFloor(start);
     }
@@ -382,11 +420,57 @@ public final class DefaultPasswordHashingService
     }
     try {
       PasswordHashRecord record = codec.decode(encodedHash);
-      return rehashEngine.decide(
+      RehashDecision decision = rehashEngine.decide(
           record.envelope(), policy, pepperService.activeKeyId(),
           providerHint(record.envelope()));
+      // SB24: the engine compares with the defaults, which lie inside the
+      // bounds; a parameter it does not compare (a salt length, say) can still
+      // fall below the minimum and must be rehashed as well.
+      if (decision instanceof RehashDecision.NotRequired
+          && !meetsPolicyMinimum(record.envelope())) {
+        return new RehashDecision.Required(
+            RehashReason.PARAMETERS_OUTDATED, policy.policyVersion());
+      }
+      return decision;
     } catch (PasswordHashFormatException e) {
       return RehashDecision.NotRequired.INSTANCE;
+    }
+  }
+
+  /**
+   * SB24: whether the envelope reaches the policy's minimum. A validator that
+   * fails here is logged and treated as "meets", because this runs after a
+   * successful login and must not break it.
+   */
+  private boolean meetsPolicyMinimum(PasswordHashEnvelope envelope) {
+    try {
+      return validator.meetsPolicyMinimum(envelope, policy);
+    } catch (RuntimeException checkFailure) {
+      logger().warn("credential/minimum-check-failed: the policy minimum of a stored hash"
+              + " could not be checked for algorithm {}: {}",
+          LogFieldScrubber.scrub(envelope.algorithm()), checkFailure.getClass().getName());
+      return true;
+    }
+  }
+
+  /**
+   * SB24: logs a verified hash below the policy minimum at INFO and passes
+   * {@link InternalAuditEventType#VERIFICATION_SUCCEEDED_BELOW_MINIMUM} to the
+   * observer. An observer that throws cannot break the login.
+   */
+  private void reportBelowMinimum(CredentialVerificationResult.Verified verified) {
+    InternalAuditEventType type = InternalAuditEventType.VERIFICATION_SUCCEEDED_BELOW_MINIMUM;
+    logger().info("{}: type={} providerId={} algorithm={} policyVersion={}",
+        BELOW_MINIMUM_LOG_KEY, type,
+        LogFieldScrubber.scrub(verified.providerId()),
+        LogFieldScrubber.scrub(verified.algorithm()),
+        verified.policyVersion());
+    try {
+      observer.onAuditEvent(type, verified);
+    } catch (RuntimeException observerFailure) {
+      logger().warn("credential/observer-failure: observer {} failed on audit event {}: {}",
+          LogFieldScrubber.scrub(observer.getClass().getName()), type,
+          observerFailure.getClass().getName());
     }
   }
 

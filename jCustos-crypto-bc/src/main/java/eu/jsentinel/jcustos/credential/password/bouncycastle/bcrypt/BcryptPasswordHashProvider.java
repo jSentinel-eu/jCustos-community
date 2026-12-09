@@ -253,11 +253,15 @@ public final class BcryptPasswordHashProvider implements PasswordHashProvider {
       // R02: defence-in-depth — reject a cost above the hard ceiling BEFORE
       // computing. bcrypt runs 2^cost key-schedule rounds, so a tampered envelope
       // with cost=31 would monopolise a worker thread for an extreme duration
-      // (CWE-400/770). The policy-driven validator only runs on the hash path,
-      // not here. Mirrors the scrypt/argon2 R017 verify guards. The lower bound
-      // is intentionally NOT enforced: a legitimately weaker legacy hash must
-      // still verify (and then trigger a rehash) — and an out-of-range low/high
-      // cost outside bcrypt's 4..31 range is already caught by the generator.
+      // (CWE-400/770). Mirrors the scrypt/argon2 R017 verify guards. The
+      // policy-driven BcryptParameterValidator runs on the verify path before
+      // this provider is reached (DefaultPasswordHashingService); this check is
+      // the second line of defence for a provider called directly or wired
+      // behind another validator. The lower bound is not enforced here: since
+      // 00.84.30 (SB24) the validator's stored mode lets a legacy hash between
+      // BcryptDefaults.ABSOLUTE_MIN_COST and the policy minimum verify (and then
+      // be rehashed), and a cost outside bcrypt's 4..31 range is caught by the
+      // generator.
       Arrays.fill(salt, (byte) 0);
       return new ProviderVerificationResult.ProviderError(
           InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS,

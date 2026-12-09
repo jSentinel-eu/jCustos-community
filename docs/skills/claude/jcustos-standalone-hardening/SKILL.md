@@ -59,3 +59,18 @@ The wait releases the KDF permit first; on platform-thread pools allow
 for logins that hold a thread up to the floor. Where user enumeration
 matters, force the rehash of dormant accounts rather than relying on
 the floor for a long migration.
+
+## Raising KDF minimums (SB24)
+
+Since 00.84.30 a stored hash below the policy's *minimum* parameters
+verifies and is rehashed on that login (SB24, CWE-703): `minimumParameters`
+bound new hashes only, stored hashes must merely reach the primitive's
+absolute floor (scrypt `N >= 2^10`, Argon2id `m >= 8 * p`, bcrypt cost
+`>= 4`, PBKDF2 `>= 1000` iterations). Keep the rehash-on-login code of the
+template (`needsRehash` after `Verified`, then compare-and-swap): it is
+what moves an old scrypt `N = 2^15` or a 16 MiB Argon2id hash to the
+current defaults. The pipeline reports each such login as
+`VERIFICATION_SUCCEEDED_BELOW_MINIMUM` (observer `onAuditEvent`, log key
+`credential/verified-below-policy-minimum`). A policy whose defaults lie
+outside its own bounds is refused at start-up; do not lower a template
+policy's minimum below its default.

@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.password.policy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashFormatVersion;
 
 import java.util.Map;
@@ -35,6 +36,13 @@ import java.util.Set;
  * envelope shapes are accepted on verify. It also defines the
  * <em>minimum</em> and <em>maximum</em> parameter bounds that the
  * validator enforces before any KDF runs.</p>
+ *
+ * <p><strong>Defaults within the bounds (SB24, since 00.84.30).</strong>
+ * The default parameters of the preferred algorithm must lie inside its
+ * minimum and maximum; otherwise the pipeline would write hashes that it
+ * later rejects. {@link DefaultPasswordHashPolicy} and
+ * {@code DefaultPasswordHashingService} refuse such a policy at construction
+ * (see {@link PasswordHashPolicyConsistency}).</p>
  *
  * <p>The policy is intentionally adapter-neutral: it never references
  * Vaadin, HTTP, JPA or specific provider implementations.</p>
@@ -99,8 +107,16 @@ public interface PasswordHashPolicy {
   Map<String, String> defaultParameters(String algorithm);
 
   /**
-   * Lower bound for each parameter value. Validation rejects envelopes
-   * whose parameters fall below these values.
+   * Lower bound for each parameter value of <em>newly written</em> hashes.
+   *
+   * <p>Since 00.84.30 (SB24) a stored envelope below it still verifies, as
+   * long as it is not below the absolute floor of the primitive, and is
+   * reported for a rehash (audit event
+   * {@code VERIFICATION_SUCCEEDED_BELOW_MINIMUM}), unless
+   * {@link #rejectBelowMinimumOnVerify()} is set. Raising a minimum thus
+   * migrates the stored hashes on their next successful login instead of
+   * locking their accounts out. From 00.75.20 to 00.84.20 the verify path
+   * rejected such an envelope as a wrong password.</p>
    *
    * @throws PasswordHashValidationException if the algorithm is unknown
    *                                          to this policy
@@ -116,6 +132,24 @@ public interface PasswordHashPolicy {
    *                                          to this policy
    */
   Map<String, String> maximumParameters(String algorithm);
+
+  /**
+   * Whether a stored envelope whose parameters fall below
+   * {@link #minimumParameters(String)} is rejected on verify, like a wrong
+   * password, instead of being verified and reported for a rehash (SB24).
+   *
+   * <p>For operators who deliberately no longer accept weak legacy hashes;
+   * the affected accounts then need a password reset. Default:
+   * {@code false} &mdash; below-minimum envelopes verify down to the
+   * absolute floor of the primitive.</p>
+   *
+   * @return {@code true} to enforce the minimum on stored envelopes as well
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default boolean rejectBelowMinimumOnVerify() {
+    return false;
+  }
 
   /**
    * Envelope format versions the operator has explicitly rejected.

@@ -103,6 +103,11 @@ are deliberate hardening:
 - **scrypt default `N` raised 2^15 → 2^17** and the Argon2id memory / scrypt N
   **floors raised to OWASP minimums** (R044); below-floor stored hashes rehash on
   the next successful verify.
+  *Correction (00.84.30, SB24):* this promise was not kept from 00.75.20 to
+  00.84.20. The verify path rejected stored hashes below the raised floors as a
+  wrong password, so no rehash took place and the accounts were locked out.
+  Since 00.84.30 such hashes verify (down to an absolute floor per primitive)
+  and are rehashed on the next login.
 - **`LoggingAuditSink` / `LoggingNotificationSender` now emit to a named SLF4J
   logger** (`com.svenruppert.jsentinel.audit` / `.accountlifecycle`) instead of
   `java.util.logging` (R037) — route them to a dedicated appender if desired.

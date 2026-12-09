@@ -49,6 +49,17 @@ import java.util.Objects;
  * parameters or pepper key are no longer accepted — proves nothing, and the
  * check does not report "not reused" on the strength of it.</p>
  *
+ * <p><strong>Entries below the policy minimum (SB24, since 00.84.30).</strong>
+ * A retained entry written under an older, weaker hash policy verifies again
+ * as long as it lies above the primitive's absolute floor, so a reuse of such
+ * a password is recognised; until 00.84.20 the entry failed with
+ * {@code VERIFICATION_FAILED_INVALID_PARAMETERS} and made the check
+ * indeterminate. A matching entry of this kind also makes the hashing
+ * pipeline raise {@code VERIFICATION_SUCCEEDED_BELOW_MINIMUM} and log
+ * {@code credential/verified-below-policy-minimum}, although no sign-in took
+ * place; history entries are never rehashed, so this can recur for the same
+ * entry.</p>
+ *
  * <p>After a successful change adapters call
  * {@link #recordNew(String, String, Instant, PasswordHistoryPolicy)}
  * with the freshly produced envelope and the active retention
