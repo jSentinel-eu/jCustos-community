@@ -367,10 +367,11 @@ class JCustosEnforcerAuditTest {
     assertDenied(() -> PermissionGuard.requirePermission(subject, new PermissionName("doc:delete")),
         "PermissionGuard:doc:delete", MethodSecurityAudit.REASON_MISSING_PERMISSION, "guard-id");
 
-    // a roles view without an id: the subject id comes from the bound subject
+    // a roles view without an id that is not the bound subject: no id - the bound subject was
+    // not checked, so the event must not name it (RF03; PermissionGuardAuditAttributionTest)
     bind("ulla", Set.of("USER"), Set.of());
     assertDenied(() -> PermissionGuard.requireRole(() -> List.of(), new RoleName("ADMIN")),
-        "PermissionGuard:role:ADMIN", MethodSecurityAudit.REASON_MISSING_ROLE, "id-ulla");
+        "PermissionGuard:role:ADMIN", MethodSecurityAudit.REASON_MISSING_ROLE, null);
     // a null subject: no-subject and therefore no id, even though a subject is bound
     assertDenied(() -> PermissionGuard.requireRole(null, new RoleName("ADMIN")),
         "PermissionGuard:role:ADMIN", MethodSecurityAudit.REASON_NO_SUBJECT, null);

@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 
 /**
  * Audit trail of the method-level enforcement path - {@link JCustosEnforcer}, and with it
@@ -136,6 +137,48 @@ final class MethodSecurityAudit {
     } catch (RuntimeException lookupFailure) {
       HasLogger.staticLogger().debug("Method-level audit: the subject id could not be resolved ({})",
           lookupFailure.getClass().getName());
+      return null;
+    }
+  }
+
+  /**
+   * The id of the subject an explicit check was asked about, for an audit event only (exit
+   * review RF03, CWE-778). In this order: the id a {@link JCustosSubject} carries; the value of
+   * the registered {@link SubjectIdResolver} for {@code checked}, consulted only when
+   * {@code checked} is of the {@linkplain CurrentSubject#subjectType() subject type} (or that
+   * type is unknown) - the resolver maps that type, nothing else; the id of the bound subject
+   * when {@code checked} is that very object; otherwise {@code null}.
+   *
+   * <p>Never the id of a bound subject that was <em>not</em> checked: up to RF03 a check on
+   * another user - an administrator calling {@code requirePermission(otherUser, ...)} - was
+   * recorded under the administrator's id, so a rule counting denials per subject blamed the
+   * caller. A failing lookup reads as {@code null}, so that resolving the id never changes a
+   * decision.
+   *
+   * @param checked the subject passed to the check; non-null
+   * @return the subject id, or {@code null} when none can be attributed to {@code checked}
+   */
+  static String checkedSubjectId(Object checked) {
+    if (checked instanceof JCustosSubject jcustosSubject) {
+      return jcustosSubject.subjectId();
+    }
+    try {
+      boolean ofSubjectType = CurrentSubject.subjectType()
+          .map(type -> type.isInstance(checked))
+          .orElse(true);
+      if (ofSubjectType) {
+        Optional<String> resolved = CurrentSubject.resolvedSubjectIdOf(checked);
+        if (resolved.isPresent()) {
+          return resolved.get();
+        }
+      }
+      return CurrentSubject.current()
+          .filter(bound -> bound == checked)
+          .map(CurrentSubject::subjectIdOf)
+          .orElse(null);
+    } catch (RuntimeException lookupFailure) {
+      HasLogger.staticLogger().debug("Method-level audit: the id of the checked subject could not"
+          + " be resolved ({})", lookupFailure.getClass().getName());
       return null;
     }
   }

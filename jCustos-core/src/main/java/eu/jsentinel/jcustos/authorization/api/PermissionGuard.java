@@ -32,9 +32,13 @@ import java.util.Objects;
  * {@code AccessDenied} audit event before they throw - route
  * {@code PermissionGuard:<permission>} or {@code PermissionGuard:role:<role>}, reason
  * {@code Forbidden:missing-permission} or {@code Forbidden:missing-role}. The subject id is
- * that of a {@link JCustosSubject} passed in, otherwise - the {@code HasRoles} and
- * {@code HasPermissions} views carry no id - that of the subject bound through
- * {@link CurrentSubject}, otherwise none. A {@code null} subject is reported as
+ * always that of the subject <em>checked</em>, never that of the caller: the id of a
+ * {@link JCustosSubject} passed in; otherwise - the {@code HasRoles} and {@code HasPermissions}
+ * views carry no id - the value of the registered {@link SubjectIdResolver} for the subject
+ * passed in, when it is of the application's subject type; otherwise the id of the subject
+ * bound through {@link CurrentSubject}, but only when the subject passed in is that very
+ * object; otherwise none (exit review RF03, CWE-778: up to then a check on another user was
+ * recorded under the id of the bound caller). A {@code null} subject is reported as
  * {@code Unauthenticated:no-subject} without a subject id, even when a subject is bound:
  * the check was asked about no subject, so the event names none. A passing check publishes
  * nothing, and a failing audit service changes no decision. The {@code has*} queries are
@@ -80,17 +84,15 @@ public final class PermissionGuard {
   /**
    * Publishes the {@code AccessDenied} of a refused check (SB13). A {@code null} subject is
    * {@code Unauthenticated:no-subject} without an id; otherwise {@code forbiddenReason} with
-   * the id of a {@link JCustosSubject} passed in, or else that of the bound subject (the
-   * {@code HasRoles} / {@code HasPermissions} views carry no id).
+   * the id of the subject checked, as {@link MethodSecurityAudit#checkedSubjectId(Object)}
+   * attributes it (RF03) - never that of a bound caller who was not checked.
    */
   private static void auditDenial(Object subject, String route, String forbiddenReason) {
     if (subject == null) {
       MethodSecurityAudit.denied(null, route, MethodSecurityAudit.REASON_NO_SUBJECT);
       return;
     }
-    String subjectId = subject instanceof JCustosSubject jcustosSubject
-        ? jcustosSubject.subjectId()
-        : MethodSecurityAudit.currentSubjectId();
-    MethodSecurityAudit.denied(subjectId, route, forbiddenReason);
+    MethodSecurityAudit.denied(MethodSecurityAudit.checkedSubjectId(subject), route,
+        forbiddenReason);
   }
 }

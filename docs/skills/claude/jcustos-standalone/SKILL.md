@@ -66,7 +66,11 @@ through `SecuredProxy.wrap(...)`, a generated `@Secured` wrapper or
 (route `<class>#<method>` - the interface for the proxy, the `@Secured`
 class for the wrapper), a refused `JCustosEnforcer.require*` or
 `PermissionGuard.require*` writes `AccessDenied` (route `<check>:<names>`),
-so the `audit` command lists denied service calls as well. Generated
+so the `audit` command lists denied service calls as well. A
+`PermissionGuard` denial names the subject that was checked, never the
+caller (RF03): checking another user records that user's id - through the
+`SubjectIdResolver` when the object is of the subject type - and a view
+without an id that is not the bound subject records none. Generated
 wrappers call `enforce` for every annotation since 00.84.30, the native
 ones (`@RequiresRole`, `@RequiresPermission`, ...) included; a wrapper
 compiled with an older `jCustos-processor` still calls `require*`, audits
