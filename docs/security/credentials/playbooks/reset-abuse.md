@@ -189,6 +189,17 @@ from that version on.
   the link is consumed. When the last open link lapses unused it
   returns to `COMPROMISED`; adapters trigger that check with
   `PasswordResetService.releaseLapsedReset(username)`.
+- Since V00.84.30 (SB22, CWE-620) a reset cannot write the stored
+  password again: a consume whose new password verifies against the
+  stored hash fails before the link is claimed, so a `COMPROMISED`
+  credential leaves `RESET_PENDING` only with a new secret and its
+  rotation proof stays set until then. The link stays usable for
+  another password; after five such refusals it is retired like an
+  expired link (log `credential/reset-link-retired-same-secret`), and
+  the credential returns to `COMPROMISED`. Each refusal is logged as
+  `credential/reset-same-secret-refused`; repeated refusals for one
+  user mean the owner keeps typing the old password, or someone
+  holding the link is probing it.
 
 ### 4. Invalidate outstanding tokens
 

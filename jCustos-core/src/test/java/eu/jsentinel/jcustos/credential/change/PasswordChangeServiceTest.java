@@ -29,6 +29,7 @@ import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
 import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
+import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.password.limiter.NoLimitKdfExecutionLimiter;
@@ -51,9 +52,11 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PasswordChangeServiceTest {
 
@@ -267,5 +270,82 @@ class PasswordChangeServiceTest {
     String text = result.toString();
     assertEquals(false, text.contains("wrong-secret-abc"));
     assertEquals(false, text.contains("new-secret-xyz"));
+  }
+
+  // --- SB22 (CWE-620): a change that changes nothing is refused -------------------------
+
+  @Test
+  @DisplayName("SB22: MUST_CHANGE with the current password as the new one is refused; nothing is written")
+  void mustChangeWithSamePasswordIsRefused() {
+    Fixture f = new Fixture();
+    f.register("bob", "initial-password-1", CredentialStatus.MUST_CHANGE);
+    CredentialRecord before = f.store.findByUsername("bob").orElseThrow();
+
+    PasswordChangeResult result = f.service.change(new PasswordChangeCommand(
+        "bob",
+        SecretValue.ofString("initial-password-1"),
+        SecretValue.ofString("initial-password-1")));
+
+    PasswordChangeResult.NewPasswordRejected rejected = assertInstanceOf(
+        PasswordChangeResult.NewPasswordRejected.class, result);
+    assertEquals(PasswordInputViolation.SAME_AS_CURRENT, rejected.violation());
+    CredentialRecord after = f.store.findByUsername("bob").orElseThrow();
+    assertEquals(CredentialStatus.MUST_CHANGE, after.status(),
+        "the initial password must not satisfy MUST_CHANGE");
+    assertEquals(before.encodedHash(), after.encodedHash());
+    assertEquals(before.version(), after.version());
+    assertEquals(before.secretChangedAt(), after.secretChangedAt(),
+        "no rotation may be recorded");
+
+    // A real change still clears MUST_CHANGE, and only the new password works.
+    assertInstanceOf(PasswordChangeResult.Succeeded.class,
+        f.service.change(new PasswordChangeCommand(
+            "bob",
+            SecretValue.ofString("initial-password-1"),
+            SecretValue.ofString("chosen-password-22"))));
+    CredentialRecord changed = f.store.findByUsername("bob").orElseThrow();
+    assertEquals(CredentialStatus.ACTIVE, changed.status());
+    assertFalse(f.hashingService.verify("initial-password-1".toCharArray(), changed.encodedHash())
+        instanceof CredentialVerificationResult.Verified);
+    assertInstanceOf(CredentialVerificationResult.Verified.class,
+        f.hashingService.verify("chosen-password-22".toCharArray(), changed.encodedHash()));
+  }
+
+  @Test
+  @DisplayName("SB22: ACTIVE with the current password as the new one is refused; no listener, no session decision")
+  void activeWithSamePasswordIsRefused() {
+    Fixture f = new Fixture();
+    String encoded = f.register("alice", "old-password", CredentialStatus.ACTIVE);
+    List<String> notified = new ArrayList<>();
+    PasswordChangeService service = f.service.withCredentialChangeListener(
+        (username, cause, at) -> notified.add(username));
+
+    PasswordChangeResult result = service.change(new PasswordChangeCommand(
+        "alice",
+        SecretValue.ofString("old-password"),
+        SecretValue.ofString("old-password")));
+
+    PasswordChangeResult.NewPasswordRejected rejected = assertInstanceOf(
+        PasswordChangeResult.NewPasswordRejected.class, result,
+        "no Succeeded(INVALIDATE_OTHER_SESSIONS) for a change that changed nothing");
+    assertEquals(PasswordInputViolation.SAME_AS_CURRENT, rejected.violation());
+    CredentialRecord after = f.store.findByUsername("alice").orElseThrow();
+    assertEquals(encoded, after.encodedHash());
+    assertEquals(1L, after.version());
+    assertTrue(notified.isEmpty(), "nothing changed, nothing to revoke");
+  }
+
+  @Test
+  @DisplayName("SB22: a wrong current password is reported as such even when the new one is the stored one (CWE-203)")
+  void noSameAsCurrentOracleBeforeVerification() {
+    Fixture f = new Fixture();
+    f.register("alice", "old-password", CredentialStatus.ACTIVE);
+
+    PasswordChangeResult result = f.service.change(new PasswordChangeCommand(
+        "alice",
+        SecretValue.ofString("a-wrong-guess-1"),
+        SecretValue.ofString("old-password")));
+
+    assertSame(PasswordChangeResult.CurrentPasswordRejected.INSTANCE, result);
   }
 }

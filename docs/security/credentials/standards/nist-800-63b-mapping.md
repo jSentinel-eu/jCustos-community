@@ -53,7 +53,7 @@ Out of scope of V00.71 — credentials, not transport.
 | §       | Requirement                                                            | Status | Maps to                        | Notes |
 |---------|------------------------------------------------------------------------|:------:|---------------------------------|-------|
 | 6.1.2.3 | Enrolment binds the credential to the verified subject                  | ⚙️ | n/a                             | Application concern. |
-| 6.1.2.4 | Initial credential is single-use                                        | ✅ | PWH-C5                          | `MUST_CHANGE` enforced. |
+| 6.1.2.4 | Initial credential is single-use                                        | ✅ | PWH-C5                          | `MUST_CHANGE` enforced; the new secret must differ from the current one (since 00.84.30, SB22). |
 | 6.1.2.6 | Time-limited initial credential                                         | ⚙️ | PWH-C5                          | TTL is operator's. |
 | 6.1.3   | Re-authentication required for credential change                        | ✅ | PWH-C2                          | `PasswordChangeService` re-auth path. |
 | 6.1.4   | Account recovery uses out-of-band channel                               | ⚙️ | PWH-C3                          | Token issuance; delivery is operator's. |

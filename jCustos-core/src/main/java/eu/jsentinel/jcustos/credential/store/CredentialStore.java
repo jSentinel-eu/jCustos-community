@@ -100,6 +100,13 @@ public interface CredentialStore {
    * {@code when} and its compromise marker is cleared, as
    * {@link CredentialRecord#withNewSecret} does.
    *
+   * <p>The caller guarantees that {@code newEncodedHash} encodes a different
+   * secret than the witness (SB22, CWE-620). The store cannot check it: a fresh
+   * salt changes every hash, so the hash of the stored password looks new.
+   * {@code PasswordChangeService} compares the new password with the verified
+   * current one, and {@code PasswordResetService} verifies it against the
+   * stored hash, before they call this method.</p>
+   *
    * <p>The default calls {@link #updateHashIfCurrent}: the hash is replaced,
    * the change is not recorded, and a compromise marker the store keeps stays
    * set - the credential then cannot return to {@code ACTIVE} until the store

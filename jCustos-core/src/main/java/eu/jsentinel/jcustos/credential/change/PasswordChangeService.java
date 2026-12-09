@@ -41,13 +41,16 @@ import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
 import eu.jsentinel.jcustos.credential.store.CredentialUpdateResult;
 
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -76,6 +79,13 @@ import java.util.Optional;
  *       the KDF limiter - → {@code VerificationUnavailable}: "could not
  *       verify" is not "wrong" (JS-SEC-126, CWE-703). Anything else but
  *       {@code Verified} → {@code CurrentPasswordRejected}.</li>
+ *   <li>A new password equal to the verified current one →
+ *       {@code NewPasswordRejected(SAME_AS_CURRENT)}, compared in constant
+ *       time without a further KDF run: a change that changes nothing would
+ *       clear {@code MUST_CHANGE} and record a rotation that did not happen
+ *       (SB22, CWE-620). Nothing is written. The comparison runs only after
+ *       the verification, so the answer tells the caller nothing about the
+ *       current password that the caller has not just proven (CWE-203).</li>
  *   <li>Hash the new password through {@link PasswordHashingService}. A hash the
  *       KDF limiter sheds ({@link DefaultPasswordHashingService.KdfLimitExceededException})
  *       → {@code VerificationUnavailable}, the answer of a shed verification,
@@ -295,6 +305,17 @@ public final class PasswordChangeService implements HasLogger {
     if (!(verifyResult instanceof CredentialVerificationResult.Verified)) {
       return PasswordChangeResult.CurrentPasswordRejected.INSTANCE;
     }
+    // SB22 (CWE-620): the store records every write through replaceSecretIfCurrent
+    // as a new secret - it cannot tell, since a fresh salt changes every hash.
+    // Writing the verified current password again would clear MUST_CHANGE with
+    // the initial password still valid. Compared only now, after the
+    // verification: before it, the answer would be a KDF-free oracle for the
+    // current password (CWE-203). The hashing service does not normalise its
+    // input, so the plain UTF-8 bytes are the comparison form.
+    if (sameSecret(command.currentPassword(), command.newPassword())) {
+      return new PasswordChangeResult.NewPasswordRejected(
+          PasswordInputViolation.SAME_AS_CURRENT);
+    }
 
     PasswordHashResult newHash;
     try {
@@ -364,5 +385,21 @@ public final class PasswordChangeService implements HasLogger {
 
     return new PasswordChangeResult.Succeeded(
         SessionHandlingDecision.INVALIDATE_OTHER_SESSIONS);
+  }
+
+  /**
+   * Compares two passwords in constant time over their UTF-8 encoding and
+   * zeroes the copies afterwards (SB22).
+   */
+  private static boolean sameSecret(
+      SecretValue current, SecretValue proposed) {
+    byte[] currentBytes = current.asUtf8Bytes();
+    byte[] proposedBytes = proposed.asUtf8Bytes();
+    try {
+      return MessageDigest.isEqual(currentBytes, proposedBytes);
+    } finally {
+      Arrays.fill(currentBytes, (byte) 0);
+      Arrays.fill(proposedBytes, (byte) 0);
+    }
   }
 }

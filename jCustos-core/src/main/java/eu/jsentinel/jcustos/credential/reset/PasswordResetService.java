@@ -45,6 +45,7 @@ import eu.jsentinel.jcustos.credential.input.PasswordInputValidationResult;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
 import eu.jsentinel.jcustos.credential.lifecycle.InvalidStatusTransitionException;
+import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
@@ -60,8 +61,10 @@ import eu.jsentinel.jcustos.credential.token.TokenVerificationResult;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Password reset core service.
@@ -144,15 +147,53 @@ import java.util.Optional;
  * <p>A new password that the input policy or the compromised-password check
  * refuses fails the consume <em>before</em> the token is claimed and before
  * anything is hashed: the link stays usable, and the user can choose another
- * password with it. An adapter that wants to say why it refused runs the same
- * steps first - {@link PasswordInputValidator} and
- * {@link CompromisedPasswordScreen} - and the consume answers only
- * {@link PasswordResetConsumeResult.Failed}.</p>
+ * password with it.</p>
+ *
+ * <h2>The same secret is no new secret</h2>
+ * <p>Since 00.84.30 (SB22, CWE-620) a new password that verifies against the
+ * stored hash fails the consume as well, before the token is claimed and
+ * before anything is written; the link stays usable for another password. The
+ * store records every write through
+ * {@link CredentialStore#replaceSecretIfCurrent} as a new secret and cannot
+ * tell otherwise, because a fresh salt changes every hash: until 00.84.20 a
+ * reset of a credential declared {@code COMPROMISED} that wrote the leaked
+ * password again returned it to {@code ACTIVE} and cleared the rotation proof,
+ * and a reset with the initial password cleared {@code MUST_CHANGE}. The check
+ * costs one KDF run, taken only for a link whose verifier matched. A link that
+ * is refused for the same secret {@value #MAX_SAME_SECRET_REFUSALS} times is
+ * retired like an expired one, so an open link does not answer unlimited
+ * guesses of the current password. The refusals are counted in this service
+ * instance, per link: they do not survive a restart and are not shared between
+ * nodes.</p>
+ *
+ * <p>An adapter that wants to say why it refused runs the same steps first -
+ * {@link PasswordInputValidator} and {@link CompromisedPasswordScreen} - and
+ * the consume answers only {@link PasswordResetConsumeResult.Failed}. The
+ * comparison with the stored password has no such counterpart; it runs only
+ * inside the consume, for a verified link.</p>
  */
 public final class PasswordResetService implements HasLogger {
 
   /** Lifecycle reason key of the transition back out of {@code RESET_PENDING} (JS-SEC-121). */
   static final String REASON_RESET_LAPSED = "reset-lapsed";
+
+  /**
+   * Refusals of the stored password as the new one after which a link is
+   * retired (SB22, CWE-620, CWE-307).
+   */
+  static final int MAX_SAME_SECRET_REFUSALS = 5;
+
+  /** Size of the refusal counter above which entries of lapsed links are dropped (SB22). */
+  static final int SAME_SECRET_PRUNE_THRESHOLD = 1024;
+
+  /**
+   * SB22: refusals of the stored password per link selector. An entry exists
+   * only for a link whose verifier matched, so it cannot be created without a
+   * valid link; it is dropped when the link is consumed or retired, and
+   * entries of lapsed links are pruned once the map grows past
+   * {@link #SAME_SECRET_PRUNE_THRESHOLD}.
+   */
+  private final Map<String, SameSecretRefusals> sameSecretRefusals = new ConcurrentHashMap<>();
 
   private final CredentialStore credentialStore;
   private final ResetTokenStore resetStore;
@@ -499,6 +540,14 @@ public final class PasswordResetService implements HasLogger {
    * <p>The token is claimed before the password is hashed and written
    * (JS-SEC-128, CWE-367). A token whose claim succeeded stays consumed even
    * when the write that follows fails; the user then asks for a new link.</p>
+   *
+   * <p>A new password that verifies against the stored hash is refused with
+   * {@code Failed} before the claim (SB22, CWE-620): writing it would count as
+   * a rotation that did not happen. The link stays usable for another
+   * password until it has been refused for the stored password
+   * {@value #MAX_SAME_SECRET_REFUSALS} times; then it is retired like an
+   * expired link. A verification the KDF limiter sheds fails the consume
+   * without a claim as well.</p>
    */
   public PasswordResetConsumeResult consume(
       String wireToken, SecretValue newPassword) {
@@ -521,6 +570,7 @@ public final class PasswordResetService implements HasLogger {
       // Lazy expiry CAS so audit timelines stay accurate; do not
       // surface anything beyond Failed to the caller.
       resetStore.markExpiredIfCurrent(token.selector(), record.status());
+      sameSecretRefusals.remove(token.selector());
       // JS-SEC-121: the link lapsed unused. If it was the last open one of a
       // credential on the path out of COMPROMISED, the credential goes back.
       releaseIfLapsed(record.username(), now);
@@ -561,6 +611,23 @@ public final class PasswordResetService implements HasLogger {
       return PasswordResetConsumeResult.Failed.INSTANCE;
     }
 
+    // SB22 (CWE-620): replaceSecretIfCurrent records every write as a new secret
+    // and clears the compromise marker; a fresh salt hides that the password is
+    // the stored one. Writing the leaked password of a COMPROMISED credential
+    // again would return it to ACTIVE with the rotation proof erased, and the
+    // initial password would clear MUST_CHANGE. Checked before the claim, so the
+    // link stays usable for another password, and only for a verified link, so
+    // the KDF run is never spent on an unauthenticated request.
+    CredentialVerificationResult sameSecret =
+        hashingService.verify(newPassword, credentialRecord.encodedHash());
+    if (sameSecret.temporarilyUnavailable()) {
+      return PasswordResetConsumeResult.Failed.INSTANCE;
+    }
+    if (sameSecret instanceof CredentialVerificationResult.Verified) {
+      refuseSameSecret(record, now);
+      return PasswordResetConsumeResult.Failed.INSTANCE;
+    }
+
     // JS-SEC-128 (CWE-367, CWE-640): claim the token FIRST. The CAS on the
     // token status is the single-use guarantee; hashing and writing the
     // password happen only for the caller whose claim succeeded. In the order
@@ -573,6 +640,7 @@ public final class PasswordResetService implements HasLogger {
     if (!(tokenUpdate instanceof ResetTokenUpdateResult.Updated)) {
       return PasswordResetConsumeResult.Failed.INSTANCE;
     }
+    sameSecretRefusals.remove(token.selector());
 
     // From here on the token is spent. If hashing throws or the compare-and-swap
     // loses against a concurrent credential change, the reset fails and the
@@ -632,6 +700,44 @@ public final class PasswordResetService implements HasLogger {
           + "password reset of user '{}': {}", record.username(), failure.toString());
     }
     return PasswordResetConsumeResult.Succeeded.INSTANCE;
+  }
+
+  /**
+   * SB22 (CWE-620, CWE-307): counts a refusal of the stored password for the
+   * link of {@code record} and retires the link at
+   * {@link #MAX_SAME_SECRET_REFUSALS}, so that an open link is no unlimited
+   * oracle for the current password. A retired link of a credential on the path
+   * out of {@code COMPROMISED} returns it there, as a lapsed link does.
+   */
+  private void refuseSameSecret(ResetTokenRecord record, Instant now) {
+    String selector = record.selector();
+    if (sameSecretRefusals.size() > SAME_SECRET_PRUNE_THRESHOLD) {
+      sameSecretRefusals.values().removeIf(entry -> !entry.expiresAt().isAfter(now));
+    }
+    SameSecretRefusals counted = sameSecretRefusals.merge(selector,
+        new SameSecretRefusals(1, record.expiresAt()),
+        (earlier, one) -> new SameSecretRefusals(earlier.count() + 1, earlier.expiresAt()));
+    logger().warn("credential/reset-same-secret-refused: a password reset of user '{}' was"
+            + " refused because the new password is the stored one (refusal {} of {})",
+        LogFieldScrubber.scrub(record.username()), counted.count(), MAX_SAME_SECRET_REFUSALS);
+    if (counted.count() < MAX_SAME_SECRET_REFUSALS) {
+      return;
+    }
+    sameSecretRefusals.remove(selector);
+    ResetTokenUpdateResult retired =
+        resetStore.markExpiredIfCurrent(selector, ResetTokenStatus.ISSUED);
+    if (retired instanceof ResetTokenUpdateResult.Updated) {
+      logger().warn("credential/reset-link-retired-same-secret: the password reset link of"
+              + " user '{}' was retired after {} refusals of the stored password",
+          LogFieldScrubber.scrub(record.username()), MAX_SAME_SECRET_REFUSALS);
+    }
+    // JS-SEC-121: like a lapsed link - the last open link of a credential on the
+    // path out of COMPROMISED takes it back there.
+    releaseIfLapsed(record.username(), now);
+  }
+
+  /** Refusals of the stored password for one link, and when the link lapses (SB22). */
+  private record SameSecretRefusals(int count, Instant expiresAt) {
   }
 
   /**

@@ -59,7 +59,7 @@ requirements is a deployment-level concern.
 
 | ASVS req. | Summary                                                         | Status | Maps to | Notes |
 |----------:|------------------------------------------------------------------|:------:|---------|-------|
-| 2.3.1     | System-generated initial password is single-use                  | ✅ | PWH-C5 | `CredentialStatus.MUST_CHANGE` enforced. |
+| 2.3.1     | System-generated initial password is single-use                  | ✅ | PWH-C5 | `CredentialStatus.MUST_CHANGE` enforced; the new secret must differ from the current one (since 00.84.30, SB22): `PasswordChangeService` answers `NewPasswordRejected(SAME_AS_CURRENT)`, `PasswordResetService` fails the consume. |
 | 2.3.2     | Time-limited initial password                                    | ⚙️ | PWH-C5 | Window is operator-configurable. |
 | 2.3.3     | Renewal / replacement guarantees                                  | ✅ | PWH-C3 / PasswordResetService | Selector/verifier, single-use. |
 
@@ -77,7 +77,7 @@ requirements is a deployment-level concern.
 
 | ASVS req. | Summary                                                         | Status | Maps to | Notes |
 |----------:|------------------------------------------------------------------|:------:|---------|-------|
-| 2.5.1     | Initial / reset password must be changed                         | ✅ | PWH-C5 | `MUST_CHANGE`. |
+| 2.5.1     | Initial / reset password must be changed                         | ✅ | PWH-C5 | `MUST_CHANGE`; a change or reset that writes the current secret again is refused (since 00.84.30, SB22). |
 | 2.5.2     | Forgotten password mechanism is one-step                         | ✅ | PWH-C3 | `PasswordResetService`. |
 | 2.5.3     | Recovery does not reveal password                                | ✅ | PWH-C4 | Tokens are selector/verifier, never plain. |
 | 2.5.4     | Default / well-known accounts not enabled                        | ⚙️ | n/a | Operator scope. |

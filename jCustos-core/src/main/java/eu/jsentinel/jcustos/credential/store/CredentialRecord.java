@@ -167,6 +167,11 @@ public record CredentialRecord(
    * {@code COMPROMISED} the marker stays: that status declares the stored
    * secret compromised, whichever it is.
    *
+   * <p>The caller guarantees that {@code newEncodedHash} encodes a secret other
+   * than the one this record holds (SB22, CWE-620): the record cannot tell, as
+   * a fresh salt changes the hash of the same password. A rehash of the same
+   * password goes through {@link #withHash}.</p>
+   *
    * @param newEncodedHash envelope of the new secret
    * @param when           instant of the change
    * @return the changed record

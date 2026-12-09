@@ -31,8 +31,9 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * registration-form messages can specialise without ever embedding the
  * supplied password material (CWE-209 / CWE-522).</p>
  *
- * <p>Since 00.84.00 the enum has the constant {@link #COMPROMISED}; an
- * exhaustive {@code switch} over it needs a branch for it.</p>
+ * <p>Since 00.84.00 the enum has the constant {@link #COMPROMISED}, since
+ * 00.84.30 the constant {@link #SAME_AS_CURRENT}; an exhaustive
+ * {@code switch} over it needs a branch for each.</p>
  */
 public enum PasswordInputViolation {
   TOO_SHORT,
@@ -57,5 +58,18 @@ public enum PasswordInputViolation {
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  COMPROMISED
+  COMPROMISED,
+  /**
+   * The new password is the one already stored. Reported by
+   * {@code PasswordChangeService} once the current password has been verified;
+   * a change that changes nothing satisfies neither
+   * {@code CredentialStatus.MUST_CHANGE} nor the rotation proof of a secret
+   * declared compromised (SB22, CWE-620). The constant is never reported for
+   * an unverified current password, so it says nothing the caller has not
+   * already proven (CWE-203).
+   *
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  SAME_AS_CURRENT
 }

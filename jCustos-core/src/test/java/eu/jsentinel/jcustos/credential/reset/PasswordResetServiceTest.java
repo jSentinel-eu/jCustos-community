@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
+import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.password.limiter.NoLimitKdfExecutionLimiter;
@@ -58,6 +59,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -369,5 +372,107 @@ class PasswordResetServiceTest {
     org.junit.jupiter.api.Assertions.assertThrows(
         IllegalArgumentException.class,
         () -> f.service.issue("alice", Duration.ofSeconds(-1)));
+  }
+
+  // --- SB22 (CWE-620): a reset that writes the stored password again is refused --------
+
+  /** ACTIVE -> COMPROMISED through the lifecycle, then a link (COMPROMISED -> RESET_PENDING). */
+  private static String compromiseAndIssue(Fixture f, String username, String leaked) {
+    f.register(username, leaked, CredentialStatus.ACTIVE);
+    f.clock.advance(Duration.ofMinutes(1));
+    f.lifecycle.transition(username, CredentialStatus.ACTIVE, CredentialStatus.COMPROMISED, "leak");
+    assertTrue(f.credentials.findByUsername(username).orElseThrow().secretRotationRequired());
+    String wire = ((ResetTokenCreationResult.Created) f.service.issue(username, TTL))
+        .token().encode();
+    assertEquals(CredentialStatus.RESET_PENDING,
+        f.credentials.findByUsername(username).orElseThrow().status());
+    return wire;
+  }
+
+  private static String selectorOf(String wire) {
+    return wire.substring(0, wire.indexOf('.'));
+  }
+
+  @Test
+  @DisplayName("SB22: a reset of a COMPROMISED credential with the leaked password fails; the link stays usable")
+  void compromisedResetWithLeakedPasswordIsRefused() {
+    Fixture f = new Fixture();
+    String wire = compromiseAndIssue(f, "carol", "Leaked-Password-1");
+    CredentialRecord before = f.credentials.findByUsername("carol").orElseThrow();
+    f.clock.advance(Duration.ofSeconds(1));
+
+    assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
+        f.service.consume(wire, SecretValue.ofString("Leaked-Password-1")));
+
+    assertEquals(ResetTokenStatus.ISSUED,
+        f.tokens.findBySelector(selectorOf(wire)).orElseThrow().status(),
+        "the link must stay usable for another password");
+    CredentialRecord after = f.credentials.findByUsername("carol").orElseThrow();
+    assertEquals(CredentialStatus.RESET_PENDING, after.status());
+    assertNotNull(after.compromisedSince(), "the compromise must stay on record");
+    assertTrue(after.secretRotationRequired());
+    assertEquals(before.encodedHash(), after.encodedHash(), "nothing may be written");
+    assertEquals(before.version(), after.version());
+
+    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+        f.service.consume(wire, SecretValue.ofString("Rotated-Password-2")));
+    CredentialRecord rotated = f.credentials.findByUsername("carol").orElseThrow();
+    assertEquals(CredentialStatus.ACTIVE, rotated.status());
+    assertNull(rotated.compromisedSince());
+    assertFalse(rotated.secretRotationRequired());
+    assertFalse(f.hashingService.verify("Leaked-Password-1".toCharArray(), rotated.encodedHash())
+        instanceof CredentialVerificationResult.Verified, "the leaked password must be gone");
+  }
+
+  @Test
+  @DisplayName("SB22: after the refusal limit the link is retired and the credential returns to COMPROMISED")
+  void sameSecretRefusalsRetireTheLink() {
+    Fixture f = new Fixture();
+    String wire = compromiseAndIssue(f, "carol", "Leaked-Password-1");
+    f.clock.advance(Duration.ofSeconds(1));
+
+    for (int attempt = 1; attempt <= PasswordResetService.MAX_SAME_SECRET_REFUSALS + 1; attempt++) {
+      assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
+          f.service.consume(wire, SecretValue.ofString("Leaked-Password-1")));
+      if (attempt < PasswordResetService.MAX_SAME_SECRET_REFUSALS) {
+        assertEquals(ResetTokenStatus.ISSUED,
+            f.tokens.findBySelector(selectorOf(wire)).orElseThrow().status(),
+            "below the limit the link stays usable, attempt " + attempt);
+      }
+    }
+
+    assertNotEquals(ResetTokenStatus.ISSUED,
+        f.tokens.findBySelector(selectorOf(wire)).orElseThrow().status());
+    assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
+        f.service.consume(wire, SecretValue.ofString("Rotated-Password-2")),
+        "a retired link must not write any password");
+    CredentialRecord after = f.credentials.findByUsername("carol").orElseThrow();
+    assertEquals(CredentialStatus.COMPROMISED, after.status(),
+        "the last open link lapsed: back to COMPROMISED, as on expiry");
+    assertTrue(after.secretRotationRequired());
+    assertInstanceOf(CredentialVerificationResult.Verified.class,
+        f.hashingService.verify("Leaked-Password-1".toCharArray(), after.encodedHash()),
+        "no password was written");
+  }
+
+  @Test
+  @DisplayName("SB22: a reset of a MUST_CHANGE credential with the initial password fails; status stays MUST_CHANGE")
+  void mustChangeResetWithInitialPasswordIsRefused() {
+    Fixture f = new Fixture();
+    String initial = f.register("bob", "Initial-Password-1", CredentialStatus.MUST_CHANGE);
+    String wire = ((ResetTokenCreationResult.Created) f.service.issue("bob", TTL))
+        .token().encode();
+    f.clock.advance(Duration.ofSeconds(1));
+
+    assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
+        f.service.consume(wire, SecretValue.ofString("Initial-Password-1")));
+    CredentialRecord after = f.credentials.findByUsername("bob").orElseThrow();
+    assertEquals(CredentialStatus.MUST_CHANGE, after.status());
+    assertEquals(initial, after.encodedHash());
+
+    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+        f.service.consume(wire, SecretValue.ofString("Chosen-Password-2")));
+    assertEquals(CredentialStatus.ACTIVE,
+        f.credentials.findByUsername("bob").orElseThrow().status());
   }
 }
