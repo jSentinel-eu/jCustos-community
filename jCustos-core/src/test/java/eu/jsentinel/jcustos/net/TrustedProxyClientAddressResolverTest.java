@@ -133,6 +133,29 @@ class TrustedProxyClientAddressResolverTest {
     assertEquals(Optional.of(CLIENT), loopbackProxy.resolve(view));
   }
 
+  /**
+   * SB27 (CWE-348): the resolver is correct only behind proxies that append the address they saw
+   * (nginx {@code $proxy_add_x_forwarded_for}) or replace the header. A proxy that passes the
+   * client's header on unchanged (nginx without {@code proxy_set_header X-Forwarded-For}) hands
+   * the client the choice of its address, and nothing in the request tells the resolver so. The
+   * test pins both halves of that precondition, which the deployment guide and the Javadoc state.
+   */
+  @Test
+  @DisplayName("SB27: an appending proxy yields the address it saw; a pass-through proxy yields the client's choice")
+  void appendingVersusPassThroughProxy() {
+    String forged = "203.0.113.77";
+    String seenByProxy = "198.51.100.20";
+    ClientRequestView appended = ClientRequestView.of(PROXY, name ->
+        "X-Forwarded-For".equalsIgnoreCase(name) ? List.of(forged + ", " + seenByProxy) : List.of());
+    assertEquals(Optional.of(seenByProxy), loopbackProxy.resolve(appended),
+        "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for: the client's value is never reached");
+
+    ClientRequestView passedThrough = ClientRequestView.of(PROXY, name ->
+        "X-Forwarded-For".equalsIgnoreCase(name) ? List.of(forged) : List.of());
+    assertEquals(Optional.of(forged), loopbackProxy.resolve(passedThrough),
+        "no directive: the header is the client's own, and the resolver cannot tell");
+  }
+
   @Test
   @DisplayName("blank or missing peer address resolves to empty")
   void noPeer_empty() {

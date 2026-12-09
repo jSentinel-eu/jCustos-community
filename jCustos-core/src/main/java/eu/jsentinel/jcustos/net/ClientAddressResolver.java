@@ -33,6 +33,12 @@ import java.util.Optional;
  * {@link #remoteAddress()} applies, which trusts no header at all. Behind a
  * reverse proxy register {@link #trustedProxies(String...)} with the proxy
  * addresses so {@code X-Forwarded-For} is honoured from those peers only.
+ * Every proxy registered that way must append the address it saw to
+ * {@code X-Forwarded-For} or replace the header; a proxy that passes the
+ * client's header on unchanged (nginx without
+ * {@code proxy_set_header X-Forwarded-For}) lets the client choose its
+ * address, and no resolver can detect that (SB27, see
+ * {@code docs/security/deployment/reverse-proxy.md}).
  * <p>
  * Implementations must not throw and must not perform name resolution.
  *
@@ -79,7 +85,10 @@ public interface ClientAddressResolver {
   }
 
   /**
-   * Honours {@code X-Forwarded-For} appended by the given proxies.
+   * Honours {@code X-Forwarded-For} appended by the given proxies. Each of
+   * them must append the address it saw or replace the header; a proxy that
+   * passes the client's header on unchanged lets the client choose its address
+   * (see {@code docs/security/deployment/reverse-proxy.md}).
    *
    * @param trustedPeers proxy addresses or CIDR ranges, for example
    *                     {@code "127.0.0.1"}, {@code "::1"}, {@code "10.0.0.0/8"}
@@ -92,7 +101,10 @@ public interface ClientAddressResolver {
   }
 
   /**
-   * Honours {@code X-Forwarded-For} appended by the given proxies.
+   * Honours {@code X-Forwarded-For} appended by the given proxies. Each of
+   * them must append the address it saw or replace the header; a proxy that
+   * passes the client's header on unchanged lets the client choose its address
+   * (see {@code docs/security/deployment/reverse-proxy.md}).
    *
    * @param trustedPeers proxy addresses or CIDR ranges
    * @return a resolver that trusts exactly those peers

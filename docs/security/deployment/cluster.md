@@ -105,6 +105,10 @@ VaadinSecurity.bootstrap()
     .install();
 ```
 
+Every proxy in a trusted range must append the address it saw to `X-Forwarded-For` or replace the
+header; a proxy that passes the client's header on unchanged lets the client choose its address
+([reverse-proxy.md](reverse-proxy.md), Topology A).
+
 Since 00.84.00 the store-backed policy counts every attempt on the same dimensions as the in-memory
 policy (JS-SEC-166):
 

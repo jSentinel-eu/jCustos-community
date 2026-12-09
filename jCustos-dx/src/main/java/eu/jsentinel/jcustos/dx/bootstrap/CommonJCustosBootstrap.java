@@ -159,7 +159,12 @@ public interface CommonJCustosBootstrap<B extends CommonJCustosBootstrap<B>> {
    * V00.84 (JS-SEC-061, CWE-348): registers how the client address is resolved.
    * Behind a reverse proxy pass {@code ClientAddressResolver.trustedProxies(...)}
    * with the proxy addresses so {@code X-Forwarded-For} is honoured from those
-   * peers only; without this call the connection peer is the client. Wired
+   * peers only; without this call the connection peer is the client. Each
+   * proxy given there must append the address it saw to
+   * {@code X-Forwarded-For} or replace the header: a proxy that passes the
+   * client's header on unchanged (nginx without
+   * {@code proxy_set_header X-Forwarded-For}) lets the client choose its
+   * address (SB27, {@code docs/security/deployment/reverse-proxy.md}). Wired
    * through {@code JCustosServiceResolver.setClientAddressResolver(...)} by
    * {@code install()}. A login policy with an address limit makes the choice
    * mandatory: without this call or a registered resolver, {@code install()}

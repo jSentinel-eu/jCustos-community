@@ -22,7 +22,10 @@
  * keys brute-force throttling, rate limiting and audit lines:
  * {@link eu.jsentinel.jcustos.net.DefaultClientAddressResolver} takes the peer
  * address, {@link eu.jsentinel.jcustos.net.TrustedProxyClientAddressResolver}
- * honours {@code X-Forwarded-For} from configured proxies only.
+ * honours {@code X-Forwarded-For} from configured proxies only. The latter is
+ * only as reliable as those proxies: each must append the address it saw or
+ * replace the header, since a proxy that passes the client's header on
+ * unchanged lets the client choose its address (SB27).
  *
  * @since 00.84.00
  */

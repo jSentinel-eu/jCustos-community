@@ -19,8 +19,10 @@
 # Stages, in this order; all of them run even if an earlier one fails:
 #
 #   preflight        shell and Python syntax of scripts/, the Maven wrapper pins
-#                    its download, SECURITY.md has its sections, no tracked file
-#                    is covered by .gitignore. Reports WARN while decisions
+#                    its download, SECURITY.md has its sections, the reverse-
+#                    proxy guide still shows the nginx X-Forwarded-For line
+#                    (SB27), no tracked file is covered by .gitignore.
+#                    Reports WARN while decisions
 #                    of the maintainer are still open in the published
 #                    documents (contact address, release key and so on)
 #   definitions      the rules consolidated in 00.84.00 (ER31) have one
@@ -96,6 +98,7 @@ GATE_STARTED=$(date +%s)
 VERSION=$(jc_reactor version)
 LIBRARIES=$(jc_reactor libraries)
 EXCEPTIONS="$JC_REPO_ROOT/scripts/osv-exceptions.txt"
+REVERSE_PROXY_GUIDE="docs/security/deployment/reverse-proxy.md"
 SECURITY_SECTIONS="Reporting a vulnerability
 What to include
 What to expect
@@ -164,13 +167,20 @@ else
   open_decisions=0
   jc_say "SECURITY.md is missing"
 fi
+# SB27 (CWE-348): nginx passes a client's X-Forwarded-For on unchanged unless the configuration
+# sets it, and the trusted-proxy resolver then returns the address the client chose. The guide
+# must keep showing the directive, so that a rewrite of the page cannot drop it unnoticed.
+if ! grep -q -E '^[[:space:]]*proxy_set_header X-Forwarded-For ' "$REVERSE_PROXY_GUIDE" 2>/dev/null; then
+  problems=$((problems + 1))
+  jc_say "$REVERSE_PROXY_GUIDE: the nginx line 'proxy_set_header X-Forwarded-For ...' is missing (SB27)"
+fi
 ignored_but_tracked=$(git ls-files -ci --exclude-standard | wc -l | tr -d ' ')
 if [ "$ignored_but_tracked" != 0 ]; then
   problems=$((problems + 1))
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse, wrapper checksum set, SECURITY.md complete in structure"
+DETAIL="scripts parse, wrapper checksum set, SECURITY.md complete in structure, reverse-proxy guide shows the nginx X-Forwarded-For line"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then

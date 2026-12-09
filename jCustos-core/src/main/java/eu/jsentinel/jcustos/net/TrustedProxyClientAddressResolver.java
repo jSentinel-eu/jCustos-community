@@ -41,9 +41,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * address it saw. Entries that are themselves trusted proxies are skipped, so
  * a chain of trusted hops yields the first address outside the trusted set.
  * Whatever a client sent in its own {@code X-Forwarded-For} sits further left
- * and is never reached. When the peer is not trusted, or the proxy appended
- * something that is not an IP literal, the peer address is returned and a
- * warning is logged once per resolver instance.
+ * and is never reached. This holds only if every trusted proxy appends the
+ * address it saw or replaces the header; a proxy that forwards a client's
+ * header unchanged (for example nginx without
+ * {@code proxy_set_header X-Forwarded-For}) lets the client choose its
+ * address, and the resolver cannot detect that (SB27). The deployment guide
+ * {@code docs/security/deployment/reverse-proxy.md} lists the proxy
+ * configuration and the check through the proxy that finds such a set-up.
+ * When the peer is not trusted, or the proxy appended something that is not
+ * an IP literal, the peer address is returned and a warning is logged once per
+ * resolver instance.
  *
  * @since 00.84.00
  */

@@ -1,6 +1,6 @@
 # Running jCustos behind a reverse proxy
 
-Status: 00.84.00 · JS-SEC-061, JS-SEC-113 · CWE-348 (Use of Less Trusted Source)
+Status: 00.84.30 · JS-SEC-061, JS-SEC-113, SB27 · CWE-348 (Use of Less Trusted Source)
 
 Behind a reverse proxy the connection peer the application sees is the proxy,
 not the client. Everything jCustos keys on the client address — brute-force
@@ -30,7 +30,11 @@ connection peer is one of the configured trusted proxies (addresses or CIDR
 ranges, IPv4 and IPv6). It reads the header from the right, skips entries that
 are themselves trusted proxies and returns the first address outside the trusted
 set — the address the proxy appended. Whatever a client sent in its own
-`X-Forwarded-For` sits further left and is never reached. RFC 7239 `Forwarded`,
+`X-Forwarded-For` sits further left and is never reached, **provided every
+trusted proxy appends to or overwrites the header** (see Topology A). The
+resolver cannot tell a header a trusted proxy wrote from one it merely passed
+on: a trusted proxy that forwards the client's `X-Forwarded-For` unchanged lets
+the client choose its address. RFC 7239 `Forwarded`,
 `X-Real-IP`, `X-Client-IP` and similar headers are ignored regardless of the
 peer. An untrusted peer, or a proxy that appended something that is not an IP
 literal, yields the peer address and a single `WARN` per resolver instance.
@@ -62,13 +66,48 @@ JCustosServiceResolver.setClientAddressResolver(
     ClientAddressResolver.trustedProxies("10.0.0.0/8"));
 ```
 
-Caddy and nginx (`proxy_add_x_forwarded_for`) need nothing beyond what they do
-anyway: they merge the peer they saw into the existing `X-Forwarded-For` value,
-so the application receives one line whose last entry is the proxy's. If
-several proxies are chained, list all of them (or their range) — the resolver
-walks the chain from the right.
+**Precondition: every trusted proxy must append the peer it saw to
+`X-Forwarded-For` or overwrite the header.** A header that a trusted proxy
+passes on unchanged is chosen by the client: the resolver reads the rightmost
+entry, which is then the client's own value, and it has no way to detect this.
+Check each proxy before you list it in `trustedProxies(...)`:
 
-HAProxy needs one line of configuration; see the next section.
+- **Caddy** — `reverse_proxy` sets or appends the peer it saw by default (since
+  Caddy 2.5 it discards a client's own value unless that client is in Caddy's
+  `trusted_proxies`); nothing to add.
+- **nginx** — `proxy_pass` on its own passes the client's request headers on
+  unchanged; by default it redefines only `Host` and `Connection`. The variable
+  `$proxy_add_x_forwarded_for` takes effect only through an explicit
+  `proxy_set_header` line. Without one, the client chooses its address.
+
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:8080;
+      # outermost proxy: replace whatever the client sent
+      proxy_set_header X-Forwarded-For $remote_addr;
+      # inner proxy of a chain whose upstream hops are trusted:
+      # proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+  ```
+
+  `$proxy_add_x_forwarded_for` is also sufficient at the outermost proxy as far
+  as the jCustos resolver is concerned (the client's value stays on the left and
+  is never reached); `$remote_addr` is the stricter choice, because the client's
+  value then does not reach any other reader of the header either. This remark
+  applies to Topology A only: Jetty's `ForwardedRequestCustomizer` (Topology B)
+  reads the leftmost entry, so there the outermost proxy must replace the
+  header. The
+  directive must be in effect in **every** `location` block that leads to the
+  application: a `proxy_set_header` in a `location` block discards all
+  `proxy_set_header` lines inherited from the `server` level, so repeat the
+  line there.
+- **HAProxy** — needs one line of configuration; see the next section.
+- **Any other proxy** (cloud load balancer, Kubernetes ingress, CDN) — find out
+  whether it appends to or replaces `X-Forwarded-For` before you trust it; if in
+  doubt, configure it to replace the header.
+
+If several proxies are chained, list all of them (or their range) — the resolver
+walks the chain from the right — and make sure each one appends or overwrites.
 
 ### Several `X-Forwarded-For` lines (HAProxy `option forwardfor`)
 
@@ -130,12 +169,49 @@ What the integration has to check:
 
 Jetty rewrites `getRemoteAddr()` itself when `ForwardedRequestCustomizer` is
 installed on the connector. jCustos then sees the translated address through
-the default resolver and nothing needs configuring on the jCustos side.
+the default resolver and nothing needs configuring on the jCustos side — but
+the proxy needs more care than in Topology A.
+
+**Precondition: the outermost proxy must replace `X-Forwarded-For`; appending
+is not enough.** Jetty 12's customizer takes the **leftmost** entry of the
+header (`getLeftMost(...)` in `ForwardedRequestCustomizer.handleForwardedFor`),
+and of several header lines it keeps the first. Whatever a client sent therefore
+wins unless the outermost proxy discards it. `getRemoteAddr()` then returns the
+address the client chose, and the default resolver hands it on as the throttle,
+lockout, audit and `ipAllowList` address. Inner proxies of a chain may append,
+because the leftmost entry is then the one the outermost proxy wrote.
+
+- **Caddy** — replaces the header by default (it discards a client's own value
+  unless that client is in Caddy's `trusted_proxies`); nothing to add, as long
+  as `trusted_proxies` lists only proxies that replace the header themselves.
+- **nginx** — neither a bare `proxy_pass` (the client's header passes on
+  unchanged) nor `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+  (the client's value stays leftmost) is safe here. Set the header to the peer
+  in **every** `location` block that leads to the application (a
+  `proxy_set_header` in a `location` block discards those inherited from the
+  `server` level), and strip the other headers the customizer reads (see below):
+
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:8080;
+      proxy_set_header X-Forwarded-For $remote_addr;
+      # an empty value removes the header
+      proxy_set_header Forwarded          "";
+      proxy_set_header X-Proxied-Https    "";
+      proxy_set_header X-Forwarded-Server "";
+      proxy_set_header X-Forwarded-Port   "";
+  }
+  ```
+- **HAProxy** — `option forwardfor` adds a second line after the client's, and
+  Jetty keeps the first; use `http-request set-header X-Forwarded-For %[src]`
+  instead.
+- **Any other proxy** — make sure it replaces, not appends to, the header.
 
 The customizer honours more than `X-Forwarded-For`: RFC 7239 `Forwarded`,
 `X-Forwarded-Server`, `X-Forwarded-Port` and `X-Proxied-Https` are evaluated
 too, and a proxy that does not rewrite those lets the client forge them. The
-proxy **must** therefore strip them. Caddy fragment for the reverse-proxy block:
+proxy **must** therefore strip them (the nginx lines are in the fragment
+above). Caddy fragment for the reverse-proxy block:
 
 ```caddyfile
 reverse_proxy 127.0.0.1:8080 {
@@ -175,15 +251,27 @@ address the framework used. Behind the configured proxy the audit line carries
 the client's public address; a direct connection to the connector carries the
 connecting host.
 
-Repeat the check **through the proxy** with a forged header. The address the
-framework records must be the one the proxy saw, never `198.51.100.9`:
+Repeat the check **through the proxy** with a forged header. This check is a
+mandatory step of every deployment and of every change to the proxy
+configuration: it is the only way to find a proxy that passes the header on
+unchanged. The address the framework records must be the one the proxy saw,
+never `198.51.100.9`:
 
 ```
 curl -H 'X-Forwarded-For: 198.51.100.9' https://app.example/api/whoami
 ```
 
-If the forged value shows up, the proxy adds a separate header line and the
-REST adapter in use drops it — see "Several `X-Forwarded-For` lines" above.
+If the forged value shows up, there are two possible causes:
+
+1. **A trusted proxy passes the client's header on unchanged** — typically
+   nginx without a `proxy_set_header X-Forwarded-For …` line in the `location`
+   block that serves the request. Remedy: configure the proxy to append or
+   overwrite, see the precondition under Topology A. In Topology B appending is
+   not enough either: the outermost proxy must replace the header, see the
+   precondition under Topology B.
+2. **The proxy adds a separate header line and the REST adapter in use drops
+   it** — see "Several `X-Forwarded-For` lines" above.
+
 A request with two `Authorization` lines must be answered with `400`:
 
 ```

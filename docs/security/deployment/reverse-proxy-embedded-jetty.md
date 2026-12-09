@@ -114,7 +114,14 @@ reverse_proxy 127.0.0.1:8080 {
 }
 ```
 
-nginx: `proxy_set_header X-Request-ID $request_id;`.
+nginx: `proxy_set_header X-Request-ID $request_id;`. nginx passes the client's `X-Forwarded-For`
+on unchanged unless told otherwise, so put the client-address line next to it in every `location`
+block that leads to the application (precondition of Topology A in [reverse-proxy.md](reverse-proxy.md)):
+
+```nginx
+proxy_set_header X-Request-ID    $request_id;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
 
 ```java
 VaadinSecurity.bootstrap()
@@ -185,8 +192,10 @@ refuses as `rest/credentialed-cors-origin-not-accepted`.
       `SameSite=Lax`.
 - [ ] No `Server` header on the public URL (`curl -sI https://app.example/ | grep -i '^server'`
       prints nothing).
-- [ ] Trusted proxies registered; a forged `X-Forwarded-For` from outside does not appear in audit
-      lines ([reverse-proxy.md](reverse-proxy.md), "Verifying a deployment").
+- [ ] Trusted proxies registered, and each of them appends to or overwrites `X-Forwarded-For`
+      (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`); a forged `X-Forwarded-For` sent
+      through the proxy does not appear in audit lines ([reverse-proxy.md](reverse-proxy.md),
+      "Verifying a deployment").
 - [ ] The proxy sets `X-Request-ID`; audit lines end with `corr=` and the id appears in the proxy
       log.
 - [ ] Every `@ClientCallable` validates its arguments and calls only enforced services.
