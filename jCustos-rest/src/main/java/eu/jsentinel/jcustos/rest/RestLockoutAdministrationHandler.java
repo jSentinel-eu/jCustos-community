@@ -121,7 +121,19 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   static final String HEADER_CACHE_CONTROL = "Cache-Control";
   static final String HEADER_ALLOW = "Allow";
   static final String NO_STORE = "no-store";
-  static final String ALLOWED_METHODS = "GET, POST";
+  static final String METHOD_GET = "GET";
+  static final String METHOD_POST = "POST";
+  static final String ALLOWED_METHODS = METHOD_GET + ", " + METHOD_POST;
+
+  /* JSON field names of a listed lockout and of an unlock outcome. */
+  static final String FIELD_SCOPE = "scope";
+  static final String FIELD_TENANT = "tenant";
+  static final String FIELD_USER_NAME = "userName";
+  static final String FIELD_ADDRESS = "address";
+  static final String FIELD_FAILED_ATTEMPTS = "failedAttempts";
+  static final String FIELD_LOCKED_UNTIL = "lockedUntil";
+  static final String FIELD_LOCKOUT_LEVEL = "lockoutLevel";
+  static final String FIELD_KEYS_RESET = "keysReset";
 
   private final LoginAttemptAdministration administration;
   private final RestSubjectResolver subjectResolver;
@@ -155,14 +167,14 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     response.header(HEADER_CACHE_CONTROL, NO_STORE);
     String method = request.method() == null ? "" : request.method().toUpperCase(Locale.ROOT);
     Result<Map<String, String>, String> parameters = singleValued(request);
-    if (parameters.isFailure() && (method.equals("GET") || method.equals("POST"))) {
+    if (parameters.isFailure() && (method.equals(METHOD_GET) || method.equals(METHOD_POST))) {
       problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST,
           parameters.fold(ok -> "", error -> error));
       return;
     }
     switch (method) {
-      case "GET" -> list(parameters.getOrThrow(), response);
-      case "POST" -> unlock(request, parameters.getOrThrow(), response);
+      case METHOD_GET -> list(parameters.getOrThrow(), response);
+      case METHOD_POST -> unlock(request, parameters.getOrThrow(), response);
       default -> {
         response.header(HEADER_ALLOW, ALLOWED_METHODS);
         problem(response, HttpStatus.METHOD_NOT_ALLOWED, CODE_METHOD_NOT_ALLOWED,
@@ -200,13 +212,13 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
         json.append(',');
       }
       json.append('{');
-      field(json, "scope", info.scope().name()).append(',');
-      field(json, "tenant", info.tenant().value()).append(',');
-      field(json, "userName", info.userName()).append(',');
-      field(json, "address", info.address()).append(',');
-      number(json, "failedAttempts", info.failedAttempts()).append(',');
-      field(json, "lockedUntil", info.lockedUntil().toString()).append(',');
-      number(json, "lockoutLevel", info.lockoutLevel());
+      field(json, FIELD_SCOPE, info.scope().name()).append(',');
+      field(json, FIELD_TENANT, info.tenant().value()).append(',');
+      field(json, FIELD_USER_NAME, info.userName()).append(',');
+      field(json, FIELD_ADDRESS, info.address()).append(',');
+      number(json, FIELD_FAILED_ATTEMPTS, info.failedAttempts()).append(',');
+      field(json, FIELD_LOCKED_UNTIL, info.lockedUntil().toString()).append(',');
+      number(json, FIELD_LOCKOUT_LEVEL, info.lockoutLevel());
       json.append('}');
     }
     json.append(']');
@@ -235,17 +247,17 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     Result<UnlockOutcome, UnlockError> result = user != null
         ? administration.unlock(tenant, user, actor)
         : administration.unlockAddress(tenant, address, actor);
-    if (result.isFailure()) {
-      UnlockError error = result.fold(ok -> null, failure -> failure);
+    if (result instanceof Result.Failure<UnlockOutcome, UnlockError> failure) {
+      UnlockError error = failure.error();
       problem(response, statusOf(error), error.code(), error.message());
       return;
     }
     UnlockOutcome outcome = result.getOrThrow();
     StringBuilder json = new StringBuilder("{");
-    field(json, "tenant", outcome.tenant().value()).append(',');
-    field(json, "userName", outcome.userName()).append(',');
-    field(json, "address", outcome.address()).append(',');
-    number(json, "keysReset", outcome.keysReset());
+    field(json, FIELD_TENANT, outcome.tenant().value()).append(',');
+    field(json, FIELD_USER_NAME, outcome.userName()).append(',');
+    field(json, FIELD_ADDRESS, outcome.address()).append(',');
+    number(json, FIELD_KEYS_RESET, outcome.keysReset());
     json.append('}');
     json(response, HttpStatus.OK, json.toString());
   }

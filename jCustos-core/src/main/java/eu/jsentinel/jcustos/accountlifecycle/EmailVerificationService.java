@@ -336,9 +336,8 @@ public final class EmailVerificationService implements HasLogger {
     // intercepted link dies the moment the subject asks again. SB17: it dies
     // only once the new one is stored; a full store refuses and keeps it.
     Result<Integer, TokenRequestRefusal.CapacityExceeded> stored = store.replaceForSubject(record);
-    if (stored.isFailure()) {
-      TokenRequestRefusal refusal = stored.fold(retired -> null, capacity -> capacity);
-      return Result.failure(refusal);
+    if (stored instanceof Result.Failure<Integer, TokenRequestRefusal.CapacityExceeded> refused) {
+      return Result.failure(refused.error());
     }
     publishRequested(now, subjectId, email, hash);
     notify(JCustosNotification.Kind.EMAIL_VERIFICATION_REQUESTED,

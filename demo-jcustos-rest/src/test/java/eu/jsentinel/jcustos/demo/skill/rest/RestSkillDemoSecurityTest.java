@@ -44,6 +44,9 @@ import java.time.Instant;
 import java.util.EnumSet;
 import java.util.List;
 
+import static com.svenruppert.dependencies.core.net.HttpStatus.FORBIDDEN;
+import static com.svenruppert.dependencies.core.net.HttpStatus.OK;
+import static com.svenruppert.dependencies.core.net.HttpStatus.UNAUTHORIZED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -171,8 +174,8 @@ class RestSkillDemoSecurityTest {
     } finally {
       TokenStore.INSTANCE.useClock(Clock.systemUTC());
     }
-    assertEquals(401, http.get("/api/whoami", idle).status());
-    assertEquals(401, http.get("/api/whoami", idle).status(),
+    assertEquals(UNAUTHORIZED.code(), http.get("/api/whoami", idle).status());
+    assertEquals(UNAUTHORIZED.code(), http.get("/api/whoami", idle).status(),
         "the refused request must not refresh the session");
     assertTrue(TokenStore.INSTANCE.resolve(idle).isEmpty(), "the idle session must be revoked");
     assertTrue(SessionStoreProvider.sessionStore().findById(SessionId.of(SessionRef.of(idle))).isEmpty(),
@@ -193,8 +196,9 @@ class RestSkillDemoSecurityTest {
     }
     String reference = SessionRef.of(idle);
 
-    assertEquals(401, http.get("/api/whoami", idle).status());
-    assertEquals(401, http.get("/api/whoami", idle).status(), "the plain retry must stay refused");
+    assertEquals(UNAUTHORIZED.code(), http.get("/api/whoami", idle).status());
+    assertEquals(UNAUTHORIZED.code(),
+        http.get("/api/whoami", idle).status(), "the plain retry must stay refused");
 
     assertEquals(1, auditEvents().stream().filter(e -> e instanceof SessionExpired x
         && subjectId.equals(x.subjectId())
@@ -214,18 +218,18 @@ class RestSkillDemoSecurityTest {
     try {
       token = http.login(USER, USER_PASSWORD);
       TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofMinutes(-10)));
-      assertEquals(200, http.get("/api/whoami", token).status());
+      assertEquals(OK.code(), http.get("/api/whoami", token).status());
     } finally {
       TokenStore.INSTANCE.useClock(Clock.systemUTC());
     }
     Instant recorded = TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt();
     // ten minutes on: 35 minutes after the login, 20 after the accepted request
     withPolicyClockAhead(Duration.ofMinutes(10), () ->
-        assertEquals(200, http.get("/api/whoami", token).status(),
+        assertEquals(OK.code(), http.get("/api/whoami", token).status(),
             "the accepted request ten minutes ago must count as activity"));
     assertTrue(TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt().isAfter(recorded),
         "the accepted request must record activity");
-    assertEquals(200, http.get("/api/whoami", token).status());
+    assertEquals(OK.code(), http.get("/api/whoami", token).status());
   }
 
   @Test
@@ -240,13 +244,14 @@ class RestSkillDemoSecurityTest {
     }
     Instant loginActivity = TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt();
 
-    assertEquals(403, http.get("/api/users", token).status(), "USER may not list users");
+    assertEquals(FORBIDDEN.code(),
+        http.get("/api/users", token).status(), "USER may not list users");
     assertEquals(loginActivity, TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt(),
         "the refused request must not record activity");
     // two minutes on, the last accepted activity (the login) is 31 minutes old
     long expiredBefore = auditEvents().stream().filter(e -> e instanceof SessionExpired).count();
     withPolicyClockAhead(Duration.ofMinutes(2), () ->
-        assertEquals(401, http.get("/api/whoami", token).status(),
+        assertEquals(UNAUTHORIZED.code(), http.get("/api/whoami", token).status(),
             "the 403 must not have kept the session alive"));
     assertEquals(expiredBefore + 1,
         auditEvents().stream().filter(e -> e instanceof SessionExpired).count(),

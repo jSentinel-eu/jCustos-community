@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
@@ -94,7 +96,7 @@ class DemoLoginAbuseAdmissionTest {
       String json = DemoJson.encode(Map.of("username", "viewer", "password", "wrong"));
       List<Integer> statuses = burst(() -> {
         HttpRequest request = HttpRequest.newBuilder(login)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", MediaType.APPLICATION_JSON.mime())
             .POST(HttpRequest.BodyPublishers.ofString(json))
             .build();
         try {

@@ -177,32 +177,30 @@ public final class InMemoryUserDirectory implements UserDirectory {
                                          CredentialVerificationResult.Verified verified) {
     RehashDecision.Required required =
         hashing.needsRehash(stored.passwordHash) instanceof RehashDecision.Required r ? r : null;
-    PasswordHashResult fresh = required == null ? null : upgradedHash(stored, raw);
+    Optional<PasswordHashResult> fresh =
+        required == null ? Optional.empty() : upgradedHash(stored, raw);
     StoredUser current;
     synchronized (this) {
       current = byUsername.get(username);
       if (current == null || !current.passwordHash.equals(stored.passwordHash)) {
         return Optional.empty();
       }
-      if (fresh != null) {
-        byUsername.put(username, new StoredUser(current.user, fresh.encodedHash()));
-      }
+      fresh.ifPresent(hash ->
+          byUsername.put(username, new StoredUser(current.user, hash.encodedHash())));
     }
-    if (fresh != null) {
-      auditRehash(username, verified, required, fresh);
-    }
+    fresh.ifPresent(hash -> auditRehash(username, verified, required, hash));
     return Optional.of(current.user);
   }
 
-  /** Hashes the verified password with the preferred algorithm; {@code null} if that fails. */
-  private PasswordHashResult upgradedHash(StoredUser stored, char[] raw) {
+  /** Hashes the verified password with the preferred algorithm; empty if that fails (logged). */
+  private Optional<PasswordHashResult> upgradedHash(StoredUser stored, char[] raw) {
     try {
-      return hashing.hash(raw);
+      return Optional.of(hashing.hash(raw));
     } catch (RuntimeException rehashFailure) {
       HasLogger.staticLogger().warn("The password hash of user id {} could not be upgraded "
           + "({}); the user has to choose a new password.",
           stored.user.id(), rehashFailure.getClass().getSimpleName());
-      return null;
+      return Optional.empty();
     }
   }
 

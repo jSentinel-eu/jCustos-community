@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalInt;
 
 /**
  * Checks that a {@link PasswordHashPolicy} can verify the hashes it writes
@@ -75,35 +76,40 @@ public final class PasswordHashPolicyConsistency {
           + " preferred algorithm " + algorithm);
     }
     for (Map.Entry<String, String> entry : defaults.entrySet()) {
-      Integer value = parseInt(entry.getValue());
-      if (value == null) {
+      OptionalInt parsed = parseInt(entry.getValue());
+      if (parsed.isEmpty()) {
         continue;
       }
+      int value = parsed.getAsInt();
       String key = entry.getKey();
-      Integer min = parseInt(minimum.get(key));
-      if (min != null && value < min) {
+      OptionalInt min = parseInt(minimum.get(key));
+      if (min.isPresent() && value < min.getAsInt()) {
         return Result.failure("password-hash policy default " + algorithm + "." + key
-            + "=" + value + " is below its own minimum " + min
+            + "=" + value + " is below its own minimum " + min.getAsInt()
             + "; hashes written with it could not be verified");
       }
-      Integer max = parseInt(maximum.get(key));
-      if (max != null && value > max) {
+      OptionalInt max = parseInt(maximum.get(key));
+      if (max.isPresent() && value > max.getAsInt()) {
         return Result.failure("password-hash policy default " + algorithm + "." + key
-            + "=" + value + " is above its own maximum " + max
+            + "=" + value + " is above its own maximum " + max.getAsInt()
             + "; hashes written with it could not be verified");
       }
     }
     return Result.success(policy);
   }
 
-  private static Integer parseInt(String raw) {
+  /**
+   * The integer {@code raw} stands for; empty when it is absent or not an integer, since such a
+   * parameter is left to the algorithm's validator (see the class documentation).
+   */
+  private static OptionalInt parseInt(String raw) {
     if (raw == null) {
-      return null;
+      return OptionalInt.empty();
     }
     try {
-      return Integer.parseInt(raw.trim());
+      return OptionalInt.of(Integer.parseInt(raw.trim()));
     } catch (NumberFormatException notAnInteger) {
-      return null;
+      return OptionalInt.empty();
     }
   }
 }

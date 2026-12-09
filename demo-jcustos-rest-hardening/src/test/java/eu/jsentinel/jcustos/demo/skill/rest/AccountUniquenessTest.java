@@ -45,6 +45,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.svenruppert.dependencies.core.net.HttpStatus.CONFLICT;
+import static com.svenruppert.dependencies.core.net.HttpStatus.CREATED;
+import static com.svenruppert.dependencies.core.net.HttpStatus.NOT_FOUND;
+import static com.svenruppert.dependencies.core.net.HttpStatus.OK;
+import static com.svenruppert.dependencies.core.net.HttpStatus.UNAUTHORIZED;
+import static com.svenruppert.dependencies.core.net.HttpStatus.UNPROCESSABLE_CONTENT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -94,7 +100,7 @@ class AccountUniquenessTest {
     http = new DemoHttp(server.port());
     DemoHttp.Response setup = http.post("/api/setup", "{\"token\":\"" + bootstrapToken.get()
         + "\",\"username\":\"" + ADMIN + "\",\"password\":\"" + ADMIN_PASSWORD + "\"}", null);
-    assertEquals(201, setup.status(), setup.body());
+    assertEquals(CREATED.code(), setup.status(), setup.body());
     adminId = idOf(http.get("/api/whoami", http.login(ADMIN, ADMIN_PASSWORD)).body());
   }
 
@@ -118,13 +124,15 @@ class AccountUniquenessTest {
 
     DemoHttp.Response again = http.post("/api/users",
         "{\"username\":\"eve-dup\",\"password\":\"Eve-new-pass-2026\",\"role\":\"ADMIN\"}", admin);
-    assertEquals(409, again.status(), again.body());
+    assertEquals(CONFLICT.code(), again.status(), again.body());
     assertEquals("{\"error\":\"user already exists\"}", again.body());
 
-    assertEquals(200, loginStatus("eve-dup", "Eve-pass-2026"), "the old password still signs in");
-    assertEquals(401, loginStatus("eve-dup", "Eve-new-pass-2026"), "the new password was not stored");
+    assertEquals(OK.code(),
+        loginStatus("eve-dup", "Eve-pass-2026"), "the old password still signs in");
+    assertEquals(UNAUTHORIZED.code(),
+        loginStatus("eve-dup", "Eve-new-pass-2026"), "the new password was not stored");
     DemoHttp.Response whoami = http.get("/api/whoami", eveToken);
-    assertEquals(200, whoami.status());
+    assertEquals(OK.code(), whoami.status());
     assertEquals(eve, idOf(whoami.body()), "the open token still names the original account");
     String users = http.get("/api/users", admin).body();
     assertEquals(1, occurrences(users, "\"name\":\"eve-dup\""), users);
@@ -137,10 +145,10 @@ class AccountUniquenessTest {
     String admin = http.login(ADMIN, ADMIN_PASSWORD);
     DemoHttp.Response replace = http.post("/api/users",
         "{\"username\":\"" + ADMIN + "\",\"password\":\"Other-pass-2026\",\"role\":\"USER\"}", admin);
-    assertEquals(409, replace.status(), replace.body());
+    assertEquals(CONFLICT.code(), replace.status(), replace.body());
 
     assertTrue(directory.hasAnyAdministrator());
-    assertEquals(200, http.get("/api/whoami", admin).status(), "no bootstrap guard 503");
+    assertEquals(OK.code(), http.get("/api/whoami", admin).status(), "no bootstrap guard 503");
     String users = http.get("/api/users", admin).body();
     assertTrue(users.contains("{\"id\":" + adminId + ",\"name\":\"" + ADMIN
         + "\",\"roles\":[\"ADMIN\",\"USER\"]}"), users);
@@ -152,21 +160,24 @@ class AccountUniquenessTest {
     String admin = http.login(ADMIN, ADMIN_PASSWORD);
     long bob = http.createUser(admin, "bob-reset", "Bob-pass-2026", "USER");
     String bobToken = http.login("bob-reset", "Bob-pass-2026");
-    assertEquals(422, http.send("PUT", "/api/users/" + bob + "/password", admin,
+    assertEquals(UNPROCESSABLE_CONTENT.code(),
+        http.send("PUT", "/api/users/" + bob + "/password", admin,
         "{\"password\":\"password123\"}").status(), "a known-bad password is refused");
-    assertEquals(200, http.get("/api/whoami", bobToken).status(), "a refused change ends nothing");
+    assertEquals(OK.code(),
+        http.get("/api/whoami", bobToken).status(), "a refused change ends nothing");
 
     DemoHttp.Response change = http.send("PUT", "/api/users/" + bob + "/password",
         admin, "{\"password\":\"Bob-new-pass-2026\"}");
-    assertEquals(200, change.status(), change.body());
+    assertEquals(OK.code(), change.status(), change.body());
 
     // Version bump and token revocation: the token no longer resolves at all.
-    assertEquals(401, http.get("/api/whoami", bobToken).status(), "the old token is revoked");
+    assertEquals(UNAUTHORIZED.code(),
+        http.get("/api/whoami", bobToken).status(), "the old token is revoked");
     assertTrue(TokenStore.INSTANCE.resolve(bobToken).isEmpty());
-    assertEquals(401, loginStatus("bob-reset", "Bob-pass-2026"));
+    assertEquals(UNAUTHORIZED.code(), loginStatus("bob-reset", "Bob-pass-2026"));
     String fresh = http.login("bob-reset", "Bob-new-pass-2026");
     assertEquals(bob, idOf(http.get("/api/whoami", fresh).body()), "the id is kept");
-    assertEquals(404, http.send("PUT", "/api/users/999999/password", admin,
+    assertEquals(NOT_FOUND.code(), http.send("PUT", "/api/users/999999/password", admin,
         "{\"password\":\"Bob-new-pass-2026\"}").status());
   }
 

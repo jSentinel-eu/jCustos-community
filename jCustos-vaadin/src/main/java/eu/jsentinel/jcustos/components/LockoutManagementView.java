@@ -26,6 +26,8 @@ import com.vaadin.flow.component.html.H1;
 import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import com.vaadin.flow.i18n.LocaleChangeEvent;
+import com.vaadin.flow.i18n.LocaleChangeObserver;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
@@ -37,6 +39,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
 import eu.jsentinel.jcustos.bruteforce.UnlockError;
 import eu.jsentinel.jcustos.bruteforce.UnlockOutcome;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
+import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -79,6 +82,11 @@ import static java.util.Objects.requireNonNull;
  * <p>The grid snapshots the lockouts on construction, after every unlock and on
  * {@link #refresh()}; it lists at most {@link #MAX_LISTED_LOCKOUTS} of them.
  *
+ * <p><strong>Texts.</strong> Every text of the view comes from the application's
+ * {@code I18NProvider} - for example {@code vaadin-i18n/translations_de.properties} - under the
+ * {@code KEY_*} constants of this class; a key without a translation shows the English text
+ * named in the constant's documentation. The texts follow {@code UI.setLocale}.
+ *
  * @since 00.84.30
  */
 @ExperimentalJCustosApi
@@ -92,12 +100,81 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   /** Audit reason when the unlock guard refuses. */
   static final String REASON_REQUIREMENT_NOT_MET = "lockout-management:requirement-not-met";
 
+  /** Translation key of the heading; fallback "Locked Accounts". */
+  public static final String KEY_TITLE = "jcustos.lockout.title";
+  /**
+   * Translation key of the explanation below the heading; fallback the English paragraph that
+   * begins "Login lockouts in force.".
+   */
+  public static final String KEY_DESCRIPTION = "jcustos.lockout.description";
+  /** Translation key of the scope column header; fallback "Scope". */
+  public static final String KEY_COLUMN_SCOPE = "jcustos.lockout.column.scope";
+  /** Translation key of the tenant column header; fallback "Tenant". */
+  public static final String KEY_COLUMN_TENANT = "jcustos.lockout.column.tenant";
+  /** Translation key of the user column header; fallback "User". */
+  public static final String KEY_COLUMN_USER = "jcustos.lockout.column.user";
+  /** Translation key of the address column header; fallback "Address". */
+  public static final String KEY_COLUMN_ADDRESS = "jcustos.lockout.column.address";
+  /** Translation key of the failures column header; fallback "Failures". */
+  public static final String KEY_COLUMN_FAILURES = "jcustos.lockout.column.failures";
+  /** Translation key of the locked-until column header; fallback "Locked until". */
+  public static final String KEY_COLUMN_LOCKED_UNTIL = "jcustos.lockout.column.locked-until";
+  /** Translation key of the escalation-level column header; fallback "Level". */
+  public static final String KEY_COLUMN_LEVEL = "jcustos.lockout.column.level";
+  /** Translation key of the action column header; fallback "Action". */
+  public static final String KEY_COLUMN_ACTION = "jcustos.lockout.column.action";
+  /** Translation key of the caption of the Unlock button; fallback "Unlock". */
+  public static final String KEY_UNLOCK = "jcustos.lockout.unlock";
+  /**
+   * Translation key of the status after a refused unlock; fallback
+   * "Unlock refused: missing permission.".
+   */
+  public static final String KEY_STATUS_REFUSED = "jcustos.lockout.status.refused";
+  /**
+   * Translation key of the status after an unlock; parameter {@code {0}} is the number of
+   * counters reset; fallback "Unlocked; {0} counter(s) reset.".
+   */
+  public static final String KEY_STATUS_UNLOCKED = "jcustos.lockout.status.unlocked";
+  /**
+   * Translation key of the status after a failed unlock; parameter {@code {0}} is the reason;
+   * fallback "Unlock failed: {0}".
+   */
+  public static final String KEY_STATUS_FAILED = "jcustos.lockout.status.failed";
+
+  private static final String FALLBACK_TITLE = "Locked Accounts";
+  private static final String FALLBACK_DESCRIPTION =
+      "Login lockouts in force. Unlock resets the failures, the lockout and its escalation "
+          + "level of the account - from every address - or of the address. Attempts that are "
+          + "being checked at that moment keep their slot. Every unlock is audited.";
+  private static final String FALLBACK_COLUMN_SCOPE = "Scope";
+  private static final String FALLBACK_COLUMN_TENANT = "Tenant";
+  private static final String FALLBACK_COLUMN_USER = "User";
+  private static final String FALLBACK_COLUMN_ADDRESS = "Address";
+  private static final String FALLBACK_COLUMN_FAILURES = "Failures";
+  private static final String FALLBACK_COLUMN_LOCKED_UNTIL = "Locked until";
+  private static final String FALLBACK_COLUMN_LEVEL = "Level";
+  private static final String FALLBACK_COLUMN_ACTION = "Action";
+  private static final String FALLBACK_UNLOCK = "Unlock";
+  private static final String FALLBACK_STATUS_REFUSED = "Unlock refused: missing permission.";
+  private static final String FALLBACK_STATUS_UNLOCKED = "Unlocked; {0} counter(s) reset.";
+  private static final String FALLBACK_STATUS_FAILED = "Unlock failed: {0}";
+
   private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ISO_INSTANT;
 
   private final LoginAttemptAdministration administration;
   private final Requirement requirement;
   private final Grid<LockoutInfo> grid;
   private final Span status = new Span();
+  private final Title title = new Title();
+  private final Paragraph description = new Paragraph();
+  private Grid.Column<LockoutInfo> scopeColumn;
+  private Grid.Column<LockoutInfo> tenantColumn;
+  private Grid.Column<LockoutInfo> userColumn;
+  private Grid.Column<LockoutInfo> addressColumn;
+  private Grid.Column<LockoutInfo> failuresColumn;
+  private Grid.Column<LockoutInfo> lockedUntilColumn;
+  private Grid.Column<LockoutInfo> levelColumn;
+  private Grid.Column<LockoutInfo> actionColumn;
 
   /**
    * Creates a view without a view-level unlock guard. Protect the route with
@@ -126,37 +203,67 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     VerticalLayout root = getContent();
     root.addClassName("lockout-management-view");
     root.setSizeFull();
-    root.add(new H1("Locked Accounts"));
-    root.add(new Paragraph(
-        "Login lockouts in force. Unlock resets the failures, the lockout and its escalation "
-            + "level of the account - from every address - or of the address. Attempts that are "
-            + "being checked at that moment keep their slot. Every unlock is audited."));
+    root.add(title, description);
     root.add(status, grid);
+    applyTexts();
 
     refresh();
+  }
+
+  /**
+   * Sets the heading, the explanation and the column headers from the application's
+   * translations, with the English fallback where there is none. Runs at construction and
+   * whenever the heading learns of a locale - on attach and on {@code UI.setLocale}.
+   */
+  private void applyTexts() {
+    title.setText(tr(KEY_TITLE, FALLBACK_TITLE));
+    description.setText(tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION));
+    scopeColumn.setHeader(tr(KEY_COLUMN_SCOPE, FALLBACK_COLUMN_SCOPE));
+    tenantColumn.setHeader(tr(KEY_COLUMN_TENANT, FALLBACK_COLUMN_TENANT));
+    userColumn.setHeader(tr(KEY_COLUMN_USER, FALLBACK_COLUMN_USER));
+    addressColumn.setHeader(tr(KEY_COLUMN_ADDRESS, FALLBACK_COLUMN_ADDRESS));
+    failuresColumn.setHeader(tr(KEY_COLUMN_FAILURES, FALLBACK_COLUMN_FAILURES));
+    lockedUntilColumn.setHeader(tr(KEY_COLUMN_LOCKED_UNTIL, FALLBACK_COLUMN_LOCKED_UNTIL));
+    levelColumn.setHeader(tr(KEY_COLUMN_LEVEL, FALLBACK_COLUMN_LEVEL));
+    actionColumn.setHeader(tr(KEY_COLUMN_ACTION, FALLBACK_COLUMN_ACTION));
+  }
+
+  private String tr(String key, String fallback, Object... params) {
+    return VaadinTranslations.tr(this, key, fallback, params);
+  }
+
+  /**
+   * The heading. It carries the locale hook, so that the public view type does not gain
+   * {@link LocaleChangeObserver} - a subclass that implements it keeps its own.
+   */
+  private final class Title extends H1 implements LocaleChangeObserver {
+    @Override
+    public void localeChange(LocaleChangeEvent event) {
+      applyTexts();
+    }
   }
 
   private Grid<LockoutInfo> buildGrid() {
     Grid<LockoutInfo> g = new Grid<>(LockoutInfo.class, false);
     g.setSizeFull();
-    g.addColumn(info -> info.scope().name()).setHeader("Scope").setAutoWidth(true);
-    g.addColumn(info -> info.tenant().value()).setHeader("Tenant").setWidth("8em").setFlexGrow(0);
-    g.addColumn(LockoutInfo::userName).setHeader("User").setAutoWidth(true);
-    g.addColumn(LockoutInfo::address).setHeader("Address").setAutoWidth(true);
-    g.addColumn(info -> Integer.toString(info.failedAttempts()))
-        .setHeader("Failures").setWidth("7em").setFlexGrow(0);
-    g.addColumn(info -> TIMESTAMP_FORMAT.format(info.lockedUntil()))
-        .setHeader("Locked until").setAutoWidth(true);
-    g.addColumn(info -> Integer.toString(info.lockoutLevel()))
-        .setHeader("Level").setWidth("6em").setFlexGrow(0);
-    g.addComponentColumn(info -> {
-      Button unlock = new Button("Unlock", e -> {
+    scopeColumn = g.addColumn(info -> info.scope().name()).setAutoWidth(true);
+    tenantColumn = g.addColumn(info -> info.tenant().value()).setWidth("8em").setFlexGrow(0);
+    userColumn = g.addColumn(LockoutInfo::userName).setAutoWidth(true);
+    addressColumn = g.addColumn(LockoutInfo::address).setAutoWidth(true);
+    failuresColumn = g.addColumn(info -> Integer.toString(info.failedAttempts()))
+        .setWidth("7em").setFlexGrow(0);
+    lockedUntilColumn = g.addColumn(info -> TIMESTAMP_FORMAT.format(info.lockedUntil()))
+        .setAutoWidth(true);
+    levelColumn = g.addColumn(info -> Integer.toString(info.lockoutLevel()))
+        .setWidth("6em").setFlexGrow(0);
+    actionColumn = g.addComponentColumn(info -> {
+      Button unlock = new Button(tr(KEY_UNLOCK, FALLBACK_UNLOCK), e -> {
         unlockIfAllowed(info);
         refresh();
       });
       unlock.addThemeVariants(ButtonVariant.LUMO_ERROR, ButtonVariant.LUMO_SMALL);
       return unlock;
-    }).setKey("action").setHeader("Action").setWidth("9em").setFlexGrow(0);
+    }).setKey("action").setWidth("9em").setFlexGrow(0);
     return g;
   }
 
@@ -176,7 +283,7 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
           .orElse(false);
       if (!allowed) {
         auditRefusedUnlock();
-        status.setText("Unlock refused: missing permission.");
+        status.setText(tr(KEY_STATUS_REFUSED, FALLBACK_STATUS_REFUSED));
         return Optional.empty();
       }
     }
@@ -187,8 +294,9 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
         ? administration.unlockAddress(info.tenant(), info.address(), actor)
         : administration.unlock(info.tenant(), info.userName(), actor);
     status.setText(result.fold(
-        outcome -> "Unlocked; " + outcome.keysReset() + " counter(s) reset.",
-        error -> "Unlock failed: " + error.message()));
+        outcome -> tr(KEY_STATUS_UNLOCKED, FALLBACK_STATUS_UNLOCKED,
+            String.valueOf(outcome.keysReset())),
+        error -> tr(KEY_STATUS_FAILED, FALLBACK_STATUS_FAILED, error.message())));
     return Optional.of(result);
   }
 

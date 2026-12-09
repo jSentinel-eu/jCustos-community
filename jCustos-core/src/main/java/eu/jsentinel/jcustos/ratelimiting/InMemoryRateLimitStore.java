@@ -231,7 +231,7 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
       throw new IllegalArgumentException("limit must be strictly positive");
     }
     Duration applied = since.isBefore(at) ? Duration.between(since, at) : Duration.ZERO;
-    Duration widerBefore = null;
+    Optional<Duration> widerBefore = Optional.empty();
     Admission admission;
     // One critical section for count, prune and record: N concurrent callers at
     // limit-1 see each other's events instead of all passing (JS-SEC-078, CWE-367).
@@ -260,10 +260,9 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
     } finally {
       lock.unlock();
     }
-    if (widerBefore != null) {
-      // SB10: outside the lock, once per bucket
-      RateLimitWindowSharing.reportNarrowerWindow(key, applied, widerBefore);
-    }
+    // SB10: outside the lock, once per bucket
+    widerBefore.ifPresent(
+        wider -> RateLimitWindowSharing.reportNarrowerWindow(key, applied, wider));
     return admission;
   }
 
@@ -271,19 +270,19 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
    * Caller holds the lock. Keeps the widest window applied to {@code bucket} (SB10).
    *
    * @return the wider window the bucket was admitted with before, the first time a narrower
-   *         one meets it; {@code null} otherwise
+   *         one meets it; empty otherwise
    */
-  private static Duration noteWindow(Bucket bucket, Duration applied) {
+  private static Optional<Duration> noteWindow(Bucket bucket, Duration applied) {
     Duration widest = bucket.widestWindow;
     if (widest == null || applied.compareTo(widest) > 0) {
       bucket.widestWindow = applied;
-      return null;
+      return Optional.empty();
     }
     if (applied.compareTo(widest) < 0 && !bucket.narrowerWindowReported) {
       bucket.narrowerWindowReported = true;
-      return widest;
+      return Optional.of(widest);
     }
-    return null;
+    return Optional.empty();
   }
 
   /**

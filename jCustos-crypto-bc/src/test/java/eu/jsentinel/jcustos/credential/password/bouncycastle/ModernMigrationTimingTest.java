@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.password.bouncycastle;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
@@ -83,8 +84,8 @@ class ModernMigrationTimingTest {
         BouncyCastleHashingServices.modernPolicy(), NoLimitKdfExecutionLimiter.INSTANCE,
         NoOpPepperService.INSTANCE);
     String migrated = modern.hash("hunter2".toCharArray()).encodedHash();
-    System.out.println("SB18 calibrated floor of modern(): "
-        + ((DefaultPasswordHashingService) modern).verificationCostFloor().floor());
+    HasLogger.staticLogger().info("SB18 calibrated floor of modern(): {}",
+        ((DefaultPasswordHashingService) modern).verificationCostFloor().floor());
 
     long unknown = medianNanos(() -> modern.verifyAgainstNothing("wrong".toCharArray()));
     long onMigrated = medianNanos(() -> modern.verify("wrong".toCharArray(), migrated));

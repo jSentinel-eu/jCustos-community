@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.rest;
 
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
@@ -43,6 +44,9 @@ import java.time.Duration;
 import java.util.EnumSet;
 import java.util.List;
 
+import static com.svenruppert.dependencies.core.net.HttpStatus.OK;
+import static com.svenruppert.dependencies.core.net.HttpStatus.TOO_MANY_REQUESTS;
+import static com.svenruppert.dependencies.core.net.HttpStatus.UNAUTHORIZED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -127,10 +131,11 @@ class TrustedProxyLoginTest {
         JCustosServiceResolver.securityAuditService(), 3, Duration.ofMinutes(1)));
 
     for (int i = 1; i <= 3; i++) {
-      assertEquals(401, login("sb37-nobody" + i, "guess-" + i, ATTACKER).statusCode(), "attempt " + i);
+      assertEquals(UNAUTHORIZED.code(),
+          login("sb37-nobody" + i, "guess-" + i, ATTACKER).statusCode(), "attempt " + i);
     }
     HttpResponse<String> legitimate = login(USER, USER_PASSWORD, LEGITIMATE);
-    assertEquals(200, legitimate.statusCode(),
+    assertEquals(OK.code(), legitimate.statusCode(),
         "the attacker's three failures must not use up the bucket of another client: "
             + legitimate.body());
 
@@ -144,7 +149,7 @@ class TrustedProxyLoginTest {
         && USER.equals(s.username()) && LEGITIMATE.equals(s.clientAddress())));
 
     HttpResponse<String> fourth = login("sb37-nobody4", "guess-4", ATTACKER);
-    assertEquals(429, fourth.statusCode(), fourth.body());
+    assertEquals(TOO_MANY_REQUESTS.code(), fourth.statusCode(), fourth.body());
     assertTrue(auditEvents().stream().anyMatch(e -> e instanceof RateLimitExceeded r
         && ("login:ip:" + ATTACKER).equals(r.scope())));
   }
@@ -163,7 +168,7 @@ class TrustedProxyLoginTest {
     assertSame(ClientAddressResolver.remoteAddress(), JCustosServiceResolver.clientAddressResolver(),
         "the connection peer is chosen explicitly");
 
-    assertEquals(200, login(USER, USER_PASSWORD, LEGITIMATE).statusCode());
+    assertEquals(OK.code(), login(USER, USER_PASSWORD, LEGITIMATE).statusCode());
     String peer = InetAddress.getLoopbackAddress().getHostAddress();
     List<AuditEvent> events = auditEvents();
     assertTrue(events.stream().anyMatch(e -> e instanceof LoginSucceeded s
@@ -185,7 +190,7 @@ class TrustedProxyLoginTest {
     return client.send(HttpRequest.newBuilder(URI.create("http://"
                 + InetAddress.getLoopbackAddress().getHostAddress() + ":" + server.port()
                 + "/api/auth/login"))
-            .header("Content-Type", "application/json")
+            .header("Content-Type", MediaType.APPLICATION_JSON.mime())
             .header("X-Forwarded-For", forwardedFor)
             .POST(HttpRequest.BodyPublishers.ofString(
                 "{\"username\":\"" + username + "\",\"password\":\"" + password + "\"}"))
