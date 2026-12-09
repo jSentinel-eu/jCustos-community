@@ -13,6 +13,8 @@ import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.SessionPolicy;
+import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryProvider;
 
@@ -51,13 +53,36 @@ public final class MyRestSubjectResolver implements RestSubjectResolver {
         .map(this::toSubject);
   }
 
+  /**
+   * The session view the library's lifetime check evaluates, with
+   * {@code lastActivityAt} as it stood <em>before</em> this request.
+   *
+   * <p>SB33 (CWE-613): activity is recorded only for a session the
+   * registered {@code SessionPolicy} still rates {@code Active}. A session
+   * past its idle timeout or absolute lifetime is revoked here - token and
+   * session record - and the view is returned all the same, so the filter
+   * refuses this request and audits {@code SessionExpired}. Recording the
+   * activity first would let the refused request refresh the session, and
+   * the retry with the same token would be served again.
+   */
   @Override
   public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) {
-    return BEARER.extract(request)
-        .filter(token -> TokenStore.INSTANCE.resolve(token).isPresent())
-        .flatMap(TokenStore.INSTANCE::touch)
-        .map(session -> new SessionMetadata(
-            String.valueOf(session.userId()), session.createdAt(), session.lastActivityAt()));
+    Optional<String> token = BEARER.extract(request);
+    Optional<TokenStore.Session> session = token.flatMap(TokenStore.INSTANCE::resolve);
+    if (session.isEmpty()) {
+      return Optional.empty();
+    }
+    TokenStore.Session s = session.get();
+    SessionMetadata view = new SessionMetadata(
+        String.valueOf(s.userId()), s.createdAt(), s.lastActivityAt());
+    SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
+    if (policy.evaluate(view) instanceof SessionPolicyDecision.Active) {
+      TokenStore.INSTANCE.touch(token.get());
+    } else {
+      TokenStore.INSTANCE.revoke(token.get());
+      SessionStoreProvider.sessionStore().delete(SessionId.of(s.reference()));
+    }
+    return Optional.of(view);
   }
 
   @Override

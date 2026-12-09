@@ -207,6 +207,25 @@ class RestSkillDemoSecurityTest {
   }
 
   @Test
+  @DisplayName("SB33: a session refused for idleness stays refused on retry, and its record is gone")
+  void idleExpiredSessionStaysRefused() throws Exception {
+    // last activity an hour ago: past the 30-minute idle timeout, within the 12-hour lifetime
+    TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofHours(-1)));
+    String idle;
+    try {
+      idle = http.login(USER, USER_PASSWORD);
+    } finally {
+      TokenStore.INSTANCE.useClock(Clock.systemUTC());
+    }
+    assertEquals(401, http.get("/api/whoami", idle).status());
+    assertEquals(401, http.get("/api/whoami", idle).status(),
+        "the refused request must not refresh the session");
+    assertTrue(TokenStore.INSTANCE.resolve(idle).isEmpty(), "the idle session must be revoked");
+    assertTrue(SessionStoreProvider.sessionStore().findById(SessionId.of(SessionRef.of(idle))).isEmpty(),
+        "the idle session's record must be deleted");
+  }
+
+  @Test
   @DisplayName("JS-SEC-132: a token past its lifetime is refused")
   void expiredTokenIsRefused() throws Exception {
     TokenStore.INSTANCE.useClock(Clock.offset(Clock.systemUTC(), Duration.ofHours(-13)));

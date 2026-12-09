@@ -88,7 +88,9 @@ public final class TokenStore {
   }
 
   /**
-   * Marks the session as active now.
+   * Marks the session as active now. Call it only for a session the
+   * session policy still rates {@code Active} (SB33): touching an expired
+   * session revives it for the next request.
    *
    * @return the session as it was <em>before</em> this call, so the idle
    *         check sees the real gap

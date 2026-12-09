@@ -16,12 +16,19 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoRolePermissionMapping;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUser;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUserStore;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.rest.RestRequest;
+import eu.jsentinel.jcustos.session.InMemorySessionStore;
+import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.SessionPolicyDecision;
+import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -30,17 +37,26 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisplayName("DemoSubjectResolver — resolveSessionMetadata + DemoTokenStore lifetime")
 class DemoSessionMetadataTest {
 
   private static final Instant T0 = Instant.parse("2026-05-10T10:00:00Z");
+  private static final Duration IDLE = Duration.ofMinutes(30);
+  private static final Duration LIFETIME = Duration.ofHours(12);
+
+  @AfterEach
+  void clearPolicy() {
+    JCustosServiceResolver.setSessionPolicy(null);
+  }
 
   @Test
   @DisplayName("resolveMetadata returns empty for unknown / null tokens")
@@ -95,16 +111,17 @@ class DemoSessionMetadataTest {
   }
 
   @Test
-  @DisplayName("DemoSubjectResolver.resolveSessionMetadata reports the *previous* lastActivity, then bumps")
+  @DisplayName("within the idle timeout resolveSessionMetadata reports the *previous* lastActivity, then bumps")
   void resolverReportsPreviousActivityAndBumps() {
     MutableClock clock = new MutableClock(T0);
+    registerPolicy(clock);
     DemoTokenStore tokens = new DemoTokenStore(clock);
     DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
 
     DemoUser user = aUser();
     String token = tokens.issue(user);
 
-    // Some time has elapsed before the request
+    // Some time has elapsed before the request - less than the idle timeout
     clock.advance(Duration.ofMinutes(20));
 
     Optional<SessionMetadata> metadata = resolver.resolveSessionMetadata(
@@ -122,6 +139,103 @@ class DemoSessionMetadataTest {
   }
 
   @Test
+  @DisplayName("SB33: past the idle timeout the old snapshot is reported, nothing is refreshed and the token is revoked")
+  void idleExpiredSessionIsRevokedNotRefreshed() {
+    MutableClock clock = new MutableClock(T0);
+    TimeoutSessionPolicy<Object> policy = registerPolicy(clock);
+    InMemorySessionStore sessionStore = new InMemorySessionStore();
+    DemoTokenStore tokens = new DemoTokenStore(clock, sessionStore);
+    DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
+    String token = tokens.issue(aUser());
+    SessionId sessionId = SessionId.of(DemoTokenStore.sessionReference(token));
+
+    clock.advance(IDLE.plusMinutes(1));
+    SessionMetadata snapshot = resolver.resolveSessionMetadata(bearerRequest(token)).orElseThrow();
+
+    assertEquals(T0, snapshot.lastActivityAt(),
+        "the refused request must see the real idle gap");
+    assertInstanceOf(SessionPolicyDecision.IdleTimeout.class, policy.evaluate(snapshot),
+        "the filter must reach the same decision on the returned snapshot");
+    assertTrue(tokens.resolveMetadata(token).isEmpty(),
+        "the refused request must not refresh the session - it ends it");
+    assertTrue(tokens.resolve(token).isEmpty());
+    assertTrue(sessionStore.findById(sessionId).isEmpty(), "the session record must be deleted");
+    assertTrue(resolver.resolveSessionMetadata(bearerRequest(token)).isEmpty(),
+        "a retry with the same token must find no session to revive");
+  }
+
+  @Test
+  @DisplayName("SB33: regular activity keeps a session alive, but not past the absolute lifetime")
+  void absoluteLifetimeEndsAnActiveSession() {
+    MutableClock clock = new MutableClock(T0);
+    TimeoutSessionPolicy<Object> policy = registerPolicy(clock);
+    DemoTokenStore tokens = new DemoTokenStore(clock);
+    DemoSubjectResolver resolver = new DemoSubjectResolver(tokens, new DemoRolePermissionMapping());
+    String token = tokens.issue(aUser());
+
+    Duration step = Duration.ofMinutes(20);
+    for (Duration elapsed = step; elapsed.compareTo(LIFETIME) <= 0; elapsed = elapsed.plus(step)) {
+      clock.advance(step);
+      SessionMetadata snapshot = resolver.resolveSessionMetadata(bearerRequest(token)).orElseThrow();
+      assertInstanceOf(SessionPolicyDecision.Active.class, policy.evaluate(snapshot),
+          "activity below the idle timeout must keep the session alive at " + elapsed);
+    }
+    clock.advance(step);
+    SessionMetadata snapshot = resolver.resolveSessionMetadata(bearerRequest(token)).orElseThrow();
+
+    assertInstanceOf(SessionPolicyDecision.AbsoluteLifetimeExceeded.class, policy.evaluate(snapshot));
+    assertTrue(tokens.resolve(token).isEmpty(), "the session past its lifetime must be revoked");
+  }
+
+  @Test
+  @DisplayName("SB33: issuing a token sweeps the tokens the expiry policy no longer rates Active")
+  void issueSweepsExpiredTokens() {
+    MutableClock clock = new MutableClock(T0);
+    TimeoutSessionPolicy<Object> policy = policy(clock);
+    InMemorySessionStore sessionStore = new InMemorySessionStore();
+    DemoTokenStore tokens = new DemoTokenStore(clock, sessionStore, () -> policy);
+    DemoUser user = aUser();
+    List<String> stale = new ArrayList<>();
+    for (int i = 0; i < 50; i++) {
+      stale.add(tokens.issue(user));
+    }
+    String kept = tokens.issue(user);
+    assertEquals(51, sessionStore.findAll().size());
+
+    clock.advance(IDLE.minusMinutes(5));
+    tokens.markActivity(kept);
+    clock.advance(Duration.ofMinutes(6));
+    String fresh = tokens.issue(user);
+
+    stale.forEach(token -> assertTrue(tokens.resolveMetadata(token).isEmpty(),
+        "an idle-expired token must be swept"));
+    assertTrue(tokens.resolve(kept).isPresent(), "a token with recent activity must survive");
+    assertTrue(tokens.resolve(fresh).isPresent());
+    assertEquals(2, sessionStore.findAll().size(), "only the live sessions keep a record");
+    assertEquals(
+        List.of(DemoTokenStore.sessionReference(kept), DemoTokenStore.sessionReference(fresh))
+            .stream().sorted().toList(),
+        tokens.sessionsOf(SubjectId.of(user.username())).stream().sorted().toList(),
+        "the per-subject index must forget the swept sessions");
+  }
+
+  @Test
+  @DisplayName("SB33: a store without an expiry policy sweeps nothing; revokeExpired(null) revokes nothing")
+  void noExpiryPolicyNoSweep() {
+    MutableClock clock = new MutableClock(T0);
+    DemoTokenStore tokens = new DemoTokenStore(clock, new InMemorySessionStore());
+    String first = tokens.issue(aUser());
+    clock.advance(LIFETIME.plusHours(1));
+    tokens.issue(aUser());
+
+    assertTrue(tokens.resolve(first).isPresent());
+    assertEquals(0, tokens.revokeExpired(null));
+    assertEquals(1, tokens.revokeExpired(policy(clock)),
+        "the explicit sweep revokes the expired token only");
+    assertTrue(tokens.resolve(first).isEmpty());
+  }
+
+  @Test
   @DisplayName("resolveSessionMetadata returns empty when no Bearer token is supplied")
   void noTokenNoMetadata() {
     DemoTokenStore tokens = new DemoTokenStore(Clock.fixed(T0, ZoneOffset.UTC));
@@ -135,7 +249,20 @@ class DemoSessionMetadataTest {
 
   // ── Helpers ───────────────────────────────────────────────────
 
-  private static DemoUser aUser() {
+  /** The demo's policy class with its default thresholds, on the test clock. */
+  static TimeoutSessionPolicy<Object> policy(Clock clock) {
+    return new TimeoutSessionPolicy<>(
+        new TimeoutSessionPolicy.Config(IDLE, LIFETIME, true, "/login"), clock, null);
+  }
+
+  /** Registers {@link #policy(Clock)} where the resolver and the REST filters look it up. */
+  static TimeoutSessionPolicy<Object> registerPolicy(Clock clock) {
+    TimeoutSessionPolicy<Object> policy = policy(clock);
+    JCustosServiceResolver.setSessionPolicy(policy);
+    return policy;
+  }
+
+  static DemoUser aUser() {
     DemoUserStore users = new DemoUserStore(PasswordHashingServices.defaults(),
         DemoUserStore.InsecureSeed.DEMO_ACCOUNTS_AND_ADMINISTRATOR);
     return users.authenticate("admin", "admin").orElseThrow();

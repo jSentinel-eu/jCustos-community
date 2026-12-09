@@ -37,6 +37,8 @@ import eu.jsentinel.jcustos.rest.RestJCustosVersionContext;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.SessionPolicy;
+import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -54,9 +56,19 @@ import java.util.Set;
  * {@link SessionMetadata} from the token's {@link DemoTokenStore.Metadata}
  * and reports the {@code lastActivityAt} as it stood <em>before</em> the
  * current request, so the {@code SessionPolicy.evaluate(...)} idle check
- * sees the actual idle gap. After exposing the metadata the resolver
- * bumps {@code lastActivityAt} to "now" so the next request observes the
- * updated value.
+ * sees the actual idle gap.
+ * <p>
+ * SB33 (CWE-613): the resolver asks the registered {@link SessionPolicy} about that view
+ * itself before it records any activity. Only a session the policy rates
+ * {@link SessionPolicyDecision.Active Active} has its {@code lastActivityAt} moved to "now";
+ * a session past its idle timeout or absolute lifetime is revoked on the first refused
+ * request ({@link DemoTokenStore#revoke(String)} drops the token and deletes its session
+ * record). The view is returned either way, so the REST filter reaches the same decision
+ * and writes the {@code SessionExpired} event and the {@code 401} as before. Until 00.84.30
+ * the refused request itself refreshed {@code lastActivityAt}, and the next request with the
+ * same token was served again - the idle timeout only ever refused a single request. Copy
+ * this order into your own resolver: record activity only for a session that is still
+ * active.
  * <p>
  * JS-SEC-131 (CWE-613) and JS-SEC-117 (CWE-522): {@link #resolveSessionId(RestRequest)}
  * names the session of a bearer token by its {@linkplain DemoTokenStore#sessionReference
@@ -291,13 +303,27 @@ public final class DemoSubjectResolver implements RestSubjectResolver {
       return Optional.empty();
     }
     DemoTokenStore.Metadata m = metadata.get();
+    // The snapshot carries lastActivityAt as it stood before this request - the gap the
+    // policy needs to detect an idle timeout.
     SessionMetadata snapshot = new SessionMetadata(
         m.user().username(), m.createdAt(), m.lastActivityAt());
-    // Bump lastActivity so the *next* request observes the updated value.
-    // Using the snapshot above means the current request still sees the
-    // gap from the previous activity — that's the value the policy needs
-    // to detect an idle timeout.
-    tokens.markActivity(token.get());
+    // SB33 (CWE-613): record activity only for a session the policy still rates Active.
+    // TimeoutSessionPolicy.evaluate is a pure query, so asking it here as well as in the
+    // filter audits nothing twice. An expired session is revoked now: the filter refuses
+    // this request on the same snapshot, and every later request with the token is unknown.
+    // Resolver and filter read "now" separately, so a request at the very boundary can be
+    // rated Active here and expired in the filter; its activity is then already recorded.
+    // That window is a few milliseconds wide and accepted for the demo.
+    SessionPolicy<Object> policy = JCustosServiceResolver.sessionPolicy();
+    SessionPolicyDecision decision = policy.evaluate(snapshot);
+    if (decision instanceof SessionPolicyDecision.Active) {
+      tokens.markActivity(token.get());
+    } else {
+      tokens.revoke(token.get());
+      HasLogger.staticLogger().info("Session {} of {} revoked: {}",
+          DemoTokenStore.sessionReference(token.get()), m.user().username(),
+          decision.getClass().getSimpleName());
+    }
     return Optional.of(snapshot);
   }
 

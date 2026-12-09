@@ -109,6 +109,12 @@ import java.util.Optional;
  * login is recorded there under its session reference, and a record set to
  * {@code REVOKED} ends the session on its next request.
  * <p>
+ * SB33 (CWE-613, CWE-770): a session past the idle timeout or absolute lifetime of the
+ * registered {@code SessionPolicy} is revoked on its first refused request - token and
+ * session record - instead of being refreshed by it, and every login sweeps the tokens the
+ * policy no longer rates {@code Active} (see {@link DemoSubjectResolver} and
+ * {@link DemoTokenStore#revokeExpired}).
+ * <p>
  * SB08 (CWE-613, CWE-285): the refresh-token service checks the account on every issue and
  * rotation through a {@link CredentialStatusSignInGate} over the user store, and the
  * {@link CredentialLifecycleService} that moves account statuses revokes the subject's
@@ -221,8 +227,13 @@ public final class DemoRestServer {
     DemoUserStore users = new DemoUserStore(hashingService, seed);
     // JS-SEC-131: the store the REST filters consult on every request; the token store
     // records each login in it under the session reference.
+    // SB33 (CWE-613, CWE-770): on every login the token store revokes the tokens the
+    // registered session policy no longer rates Active - with their session records - so
+    // neither grows with every login; the resolver revokes an expired token on its first
+    // refused request.
     SessionStore sessionStore = new InMemorySessionStore();
-    DemoTokenStore tokens = new DemoTokenStore(Clock.systemUTC(), sessionStore);
+    DemoTokenStore tokens = new DemoTokenStore(
+        Clock.systemUTC(), sessionStore, JCustosServiceResolver::sessionPolicy);
     DemoDocumentStore documents = new DemoDocumentStore();
     DemoRolePermissionMapping mapping = new DemoRolePermissionMapping();
     // V00.70 Phase-7b API keys — the resolver checks X-Api-Key

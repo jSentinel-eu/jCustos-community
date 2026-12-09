@@ -23,6 +23,9 @@ import eu.jsentinel.jcustos.logout.SubjectSessionRegistry;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUser;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.SessionPolicy;
+import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
@@ -37,6 +40,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Supplier;
 
 /**
  * In-memory demo token store. Demo-only — not a production token mechanism.
@@ -54,8 +58,25 @@ import java.util.concurrent.ConcurrentMap;
  *       timeouts.</li>
  * </ul>
  *
- * <p>The store doesn't enforce expiry by itself — the framework's
- * {@code SessionPolicy} does. The store only serves the timestamps.
+ * <h2>Expiry (SB33, CWE-613, CWE-770)</h2>
+ *
+ * <p>{@link #resolve(String)} and {@link #resolveMetadata(String)} do not check the
+ * lifetime themselves; the {@code SessionPolicy} decides. Since 00.84.30 the decision is made
+ * final in two places:
+ * <ul>
+ *   <li>{@link DemoSubjectResolver#resolveSessionMetadata} calls {@link #markActivity(String)}
+ *       only for a session the policy rates {@code Active} and {@link #revoke(String)}s any
+ *       other on the first refused request, so an expired token cannot be revived by
+ *       presenting it again.</li>
+ *   <li>A store built with an expiry policy
+ *       ({@link #DemoTokenStore(Clock, SessionStore, Supplier)}) revokes every token that
+ *       policy no longer rates {@code Active} whenever it issues a new one
+ *       ({@link #revokeExpired(SessionPolicy)}). That also drops tokens nobody presents any
+ *       more - among them the ones the version filter refuses for drift, which never reach
+ *       the resolver and so go idle - and their session records, so neither the three
+ *       tables here nor the {@link SessionStore} grow with every login for the life of the
+ *       process.</li>
+ * </ul>
  *
  * <h2>Session references, never tokens (JS-SEC-117, CWE-522)</h2>
  *
@@ -95,6 +116,8 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
   private final SecureRandom random = new SecureRandom();
   private final Clock clock;
   private final SessionStore sessionStore;
+  /** SB33: the policy {@link #issue(DemoUser, JCustosVersion)} sweeps with, or {@code null}. */
+  private final Supplier<? extends SessionPolicy<?>> expiryPolicy;
 
   /** Default — uses {@link Clock#systemUTC()}, records no sessions. */
   public DemoTokenStore() {
@@ -112,8 +135,26 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
    *                     record nothing
    */
   public DemoTokenStore(Clock clock, SessionStore sessionStore) {
+    this(clock, sessionStore, null);
+  }
+
+  /**
+   * Store that sweeps expired tokens whenever it issues a new one (SB33, CWE-770).
+   *
+   * @param clock        clock for the lifetime metadata; non-null
+   * @param sessionStore store every issued token is recorded in, or {@code null} to
+   *                     record nothing
+   * @param expiryPolicy supplies the policy {@link #issue(DemoUser, JCustosVersion)} hands
+   *                     to {@link #revokeExpired(SessionPolicy)}, asked on every issue so a
+   *                     policy replaced at run time applies; {@code null} sweeps nothing
+   * @since 00.84.30
+   */
+  public DemoTokenStore(Clock clock,
+                        SessionStore sessionStore,
+                        Supplier<? extends SessionPolicy<?>> expiryPolicy) {
     this.clock = clock;
     this.sessionStore = sessionStore;
+    this.expiryPolicy = expiryPolicy;
   }
 
   /**
@@ -132,8 +173,14 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
    * {@link eu.jsentinel.jcustos.rest.RestJCustosVersionFilter}
    * compares against the current {@code JCustosVersionStore}
    * value to detect drift.
+   * <p>
+   * SB33 (CWE-770): a store built with an expiry policy first revokes the tokens that policy
+   * no longer rates {@code Active} ({@link #revokeExpired(SessionPolicy)}).
    */
   public String issue(DemoUser user, JCustosVersion snapshot) {
+    if (expiryPolicy != null) {
+      revokeExpired(expiryPolicy.get());
+    }
     byte[] bytes = new byte[16];
     random.nextBytes(bytes);
     String token = HexFormat.of().formatHex(bytes);
@@ -190,6 +237,10 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
    * before) so callers can build {@code SessionMetadata} that reflects
    * the activity *before* this request — the policy's idle check
    * compares the previous activity against the current time.
+   * <p>
+   * SB33 (CWE-613): the store records activity for any known token. Call this only for a
+   * session the {@code SessionPolicy} still rates {@code Active}; bumping an expired session
+   * revives it for the next request (see {@link DemoSubjectResolver}).
    */
   public Optional<Instant> markActivity(String token) {
     if (token == null || token.isBlank()) {
@@ -205,6 +256,35 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
   }
 
   /**
+   * Revokes every token whose lifetime {@code policy} no longer rates
+   * {@link SessionPolicyDecision.Active Active} and deletes its session record (SB33,
+   * CWE-613, CWE-770). The policy sees the same view the REST filters evaluate: the token's
+   * {@code createdAt} and {@code lastActivityAt}. A token whose activity is recorded while
+   * the sweep runs is left alone - only the view the policy rated is removed.
+   *
+   * @param policy the lifetime policy; {@code null} revokes nothing
+   * @return the number of tokens revoked
+   * @since 00.84.30
+   */
+  public int revokeExpired(SessionPolicy<?> policy) {
+    if (policy == null) {
+      return 0;
+    }
+    int revoked = 0;
+    for (var entry : tokens.entrySet()) {
+      Metadata m = entry.getValue();
+      SessionPolicyDecision decision = policy.evaluate(
+          new SessionMetadata(m.user().username(), m.createdAt(), m.lastActivityAt()));
+      if (!(decision instanceof SessionPolicyDecision.Active)
+          && tokens.remove(entry.getKey(), m)) {
+        forget(entry.getKey(), m);
+        revoked++;
+      }
+    }
+    return revoked;
+  }
+
+  /**
    * Revokes a token and deletes its session record.
    *
    * @param token bearer token; {@code null} is ignored
@@ -217,6 +297,11 @@ public final class DemoTokenStore implements SubjectSessionRegistry {
     if (removed == null) {
       return;
     }
+    forget(token, removed);
+  }
+
+  /** Drops the indexes and the session record of a token already removed from the table. */
+  private void forget(String token, Metadata removed) {
     String reference = sessionReference(token);
     tokensByReference.remove(reference);
     Set<String> entries = sessionsByUser.get(SubjectId.of(removed.user().username()));

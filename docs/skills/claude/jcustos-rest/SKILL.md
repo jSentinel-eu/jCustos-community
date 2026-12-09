@@ -120,6 +120,14 @@ Audit + sessions are in-memory (ring buffer + map). Layer 2
   that as `rest/session-lifetime-inert` / `rest/security-version-inert`
   (WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
   and STRICT, SB60).
+- **Record activity only for a live session (SB33, 00.84.30).**
+  `resolveSessionMetadata` returns `lastActivityAt` as it stood before
+  the request, asks the registered `SessionPolicy` about that view and
+  calls `TokenStore.touch` only on `Active`; an expired session is
+  revoked there (token and `SessionRecord`) and refused by the filter.
+  Touching first lets the refused request refresh the session, and the
+  retry with the same token is served again - the idle timeout then
+  refuses a single request and nothing more.
 - **Login protocol.** `AuthHandler.login` runs a per-address rate
   limit, then `beforeAttempt` and exactly one of `confirmSuccess`,
   `recordFailure`, `abandonAttempt` on the registered

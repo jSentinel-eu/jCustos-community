@@ -791,6 +791,19 @@ ausstellender Administrator während der Ausstellung gelöscht oder herabgestuft
 `createApiKey` den neuen Schlüssel sofort und antwortet mit `409`. Bis V00.84.20 blieben
 Schlüssel eines gelöschten oder herabgestuften Kontos unbefristet gültig.
 
+⚠️ **V00.84.30** (SB33, CWE-613, CWE-770): Der Leerlauf-Timeout wirkt dauerhaft.
+`DemoSubjectResolver.resolveSessionMetadata` liefert `lastActivityAt` wie vor der Anfrage,
+befragt selbst die registrierte `SessionPolicy` und vermerkt Aktivität nur bei `Active`; eine
+Sitzung jenseits von Leerlaufzeit oder absoluter Lebensdauer wird bei der ersten abgewiesenen
+Anfrage widerrufen (Token und `SessionRecord`), jede Wiederholung mit demselben Token erhält
+`401`. Bis V00.84.20 frischte die abgewiesene Anfrage selbst `lastActivityAt` auf, und schon
+der nächste Versuch wurde wieder bedient. Zusätzlich widerruft `DemoTokenStore` bei jeder
+Anmeldung alle Tokens, die die Richtlinie nicht mehr als `Active` bewertet
+(`revokeExpired(SessionPolicy)`, neuer Konstruktor mit Richtlinien-`Supplier`), samt
+Sitzungsdatensätzen – auch die wegen Versionsdrift abgewiesenen Tokens, sobald sie im Leerlauf
+ablaufen. Die REST-Skill-Demos und die Skill-Vorlage `MyRestSubjectResolver` folgen demselben
+Muster (`TokenStore.touch` nur bei `Active`).
+
 Plus CLI-Client (`DemoClient.main`) mit Login, Operation-Listing,
 Document-Operations.
 
