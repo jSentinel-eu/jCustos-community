@@ -54,6 +54,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
   private final Set<Integer> rejectedFormatVersions;
   private final Set<Integer> rejectedPolicyVersions;
   private final boolean rejectBelowMinimumOnVerify;
+  private final boolean rejectNewerPolicyVersions;
 
   private DefaultPasswordHashPolicy(Builder b) {
     this.policyVersion = b.policyVersion;
@@ -73,6 +74,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     this.rejectedFormatVersions = Set.copyOf(b.rejectedFormatVersions);
     this.rejectedPolicyVersions = Set.copyOf(b.rejectedPolicyVersions);
     this.rejectBelowMinimumOnVerify = b.rejectBelowMinimumOnVerify;
+    this.rejectNewerPolicyVersions = b.rejectNewerPolicyVersions;
 
     if (policyVersion < 1) {
       throw new IllegalArgumentException("policyVersion must be >= 1");
@@ -190,6 +192,16 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     return rejectBelowMinimumOnVerify;
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public boolean rejectNewerPolicyVersions() {
+    return rejectNewerPolicyVersions;
+  }
+
   @Override
   public Map<String, String> maximumParameters(String algorithm) {
     Map<String, String> m = maxByAlgorithm.get(algorithm);
@@ -224,6 +236,7 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     private final Set<Integer> rejectedFormatVersions = new LinkedHashSet<>();
     private final Set<Integer> rejectedPolicyVersions = new LinkedHashSet<>();
     private boolean rejectBelowMinimumOnVerify;
+    private boolean rejectNewerPolicyVersions;
 
     private Builder() { }
 
@@ -287,7 +300,8 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     /**
      * Marks an envelope policy version as explicitly rejected. Stored
      * envelopes whose {@code policyVersion} appears here fail
-     * validation outright.
+     * validation outright &mdash; an older or, since 00.84.30 (SB25)
+     * without {@link #rejectNewerPolicyVersions(boolean)}, a newer one.
      */
     public Builder rejectPolicyVersion(int policyVersion) {
       this.rejectedPolicyVersions.add(policyVersion);
@@ -306,6 +320,24 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     @ExperimentalJCustosApi
     public Builder rejectBelowMinimumOnVerify(boolean reject) {
       this.rejectBelowMinimumOnVerify = reject;
+      return this;
+    }
+
+    /**
+     * Whether stored envelopes whose policy version is higher than this
+     * policy's are refused on verify (SB25). Default {@code false}: such an
+     * envelope verifies when its algorithm and parameters satisfy this
+     * policy, so rolling back a version increment does not lock out the
+     * accounts rehashed in the meantime. To refuse one known version only,
+     * use {@link #rejectPolicyVersion(int)}.
+     *
+     * @param reject {@code true} to refuse every newer policy version
+     * @return this builder
+     * @since 00.84.30
+     */
+    @ExperimentalJCustosApi
+    public Builder rejectNewerPolicyVersions(boolean reject) {
+      this.rejectNewerPolicyVersions = reject;
       return this;
     }
 

@@ -18,7 +18,6 @@ what is permanently one-way.
 |-------------------------------------|--------------------------------------------------------|
 | `EmergencyPolicyOverride` registration | Stop using the override record; no state change resulted from instantiating it. |
 | `AbuseDecision.Block` throttle      | Wait for the window to expire, or restart with a tighter window.        |
-| Policy version increment            | Decrement (deploy the previous policy) — old envelopes still verify under it. |
 | Provider downgrade (pin previous version) | Re-pin the affected dependency; SBOM diff verifies the change.    |
 | `MUST_CHANGE` status flip           | Operator-issued `CredentialLifecycleService` transition back to `ACTIVE`. Rare; needs an audit-recorded justification. Never for a credential that was `COMPROMISED`: since V00.84.00 `COMPROMISED` cannot return to `ACTIVE` without a new secret (JS-SEC-076, JS-SEC-161) — the transition is refused with `SECRET_ROTATION_REQUIRED`, and the password change refuses with `ResetRequired`, so only a completed reset leads such a credential back to `ACTIVE`. |
 
@@ -31,6 +30,7 @@ no downstream operation has consumed the new state.
 |------------------------------|-------------------------------------------------------------------|
 | Pepper key rotation          | Until **any** credential has been rehashed under the new key. After the first rehash, the old key cannot re-derive the new envelope's HMAC tag. |
 | Algorithm deprecation        | Until **any** credential has been rehashed under the new algorithm. |
+| Policy version increment     | Until **any** credential has been rehashed under the new policy version. After the first rehash, a node running the previous policy rejects that credential as `INVALID_CREDENTIALS` unless all three hold: it runs jCustos 00.84.30 or later, its policy does not set `rejectNewerPolicyVersions(true)`, and its policy accepts the new algorithm and parameters (a raised iteration count above its maximum, or an algorithm it does not accept, is still refused). Since 00.84.30 (SB25) a refusal for the newer version alone is reported internally as `VERIFICATION_FAILED_NEWER_POLICY_VERSION` with a WARN line naming both versions; a refusal for the parameters remains `VERIFICATION_FAILED_INVALID_PARAMETERS`. Releases up to 00.84.20 refuse every newer envelope. The same applies to the old nodes of a rolling deployment; see the two-stage roll-out in `algorithm-compromise.md`. |
 | Token (reset / API key) bulk invalidation | Until the new token issuance has been published. Once a user has obtained a new token, the old digest cannot be restored without re-issuance. |
 | Framework downgrade from V00.84.00 | Until V00.84.00 writes the first bcrypt hash — a rehash at login, a new or changed password: its envelope carries `term=1`, which no earlier release can verify (JS-SEC-133), and until the Eclipse-Store storage is first opened and converted to the 00.84.00 layout (`persistence/storage-layout-migrated`), which no earlier release can open (JS-SEC-125). Back up the storage directory before the upgrade. |
 

@@ -51,9 +51,19 @@ public interface PasswordHashPolicy {
 
   /**
    * Monotonically increasing version of this policy. Stored in every
-   * envelope. A mismatch between the active policy version and the
-   * version embedded in an envelope is one of the triggers for a
-   * {@code POLICY_VERSION_OUTDATED} rehash.
+   * envelope. An envelope with an <em>older</em> version than the active
+   * one is reported for a {@code POLICY_VERSION_OUTDATED} rehash.
+   *
+   * <p>An envelope with a <em>newer</em> version &mdash; written by a node
+   * that already runs the next policy, or before a rollback to this one
+   * &mdash; is not rehashed and, since 00.84.30 (SB25), verifies as long as
+   * its algorithm is acceptable and its parameters lie within this policy's
+   * bounds; {@link #rejectNewerPolicyVersions()} refuses it instead. Until
+   * 00.84.30 it was always refused, as if the password were wrong, so rolling
+   * back a version increment locked out every account rehashed in the
+   * meantime. A node running an older jCustos release still refuses it:
+   * roll out a version increment in two stages in a cluster (see the
+   * algorithm-compromise playbook).</p>
    */
   int policyVersion();
 
@@ -152,6 +162,27 @@ public interface PasswordHashPolicy {
   }
 
   /**
+   * Whether a stored envelope whose policy version is higher than
+   * {@link #policyVersion()} is refused on verify, like a wrong password
+   * (SB25). The pipeline reports such a refusal internally as
+   * {@code VERIFICATION_FAILED_NEWER_POLICY_VERSION} and logs both versions
+   * at WARN; the public outcome stays {@code INVALID_CREDENTIALS}.
+   *
+   * <p>For operators who want every node to refuse hashes from a policy it
+   * does not know. Mind that a rollback of a version increment then locks
+   * out every account rehashed since. Default: {@code false} &mdash; a newer
+   * envelope verifies when its algorithm and parameters satisfy this
+   * policy. Until 00.84.30 the refusal was unconditional.</p>
+   *
+   * @return {@code true} to refuse envelopes of a newer policy version
+   * @since 00.84.30
+   */
+  @ExperimentalJCustosApi
+  default boolean rejectNewerPolicyVersions() {
+    return false;
+  }
+
+  /**
    * Envelope format versions the operator has explicitly rejected.
    * Envelopes whose {@code formatVersion} appears here fail validation
    * outright; older versions that are <em>not</em> in this set remain
@@ -166,9 +197,10 @@ public interface PasswordHashPolicy {
   /**
    * Policy versions the operator has explicitly rejected.
    * Envelopes whose {@code policyVersion} appears here fail validation
-   * outright; older versions that are not in this set remain verifiable
-   * (and are flagged for rehash if they are below the active policy
-   * version).
+   * outright; other versions remain verifiable (and are flagged for rehash
+   * if they are below the active policy version). Since 00.84.30 (SB25) this
+   * set also refuses a single newer version, without
+   * {@link #rejectNewerPolicyVersions()}.
    *
    * <p>Default: empty (no policy versions explicitly rejected).</p>
    */

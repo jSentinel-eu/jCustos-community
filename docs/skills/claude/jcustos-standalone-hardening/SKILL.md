@@ -74,3 +74,15 @@ current defaults. The pipeline reports each such login as
 `credential/verified-below-policy-minimum`). A policy whose defaults lie
 outside its own bounds is refused at start-up; do not lower a template
 policy's minimum below its default.
+
+Raising `policyVersion` with rehash-on-login is only conditionally
+reversible (SB25): once a login has rehashed an account under the new
+version, a node on the previous policy must still verify that hash. Since
+00.84.30 it does when its policy accepts the new algorithm and parameters
+and does not set `rejectNewerPolicyVersions(true)`; releases up to 00.84.20
+refuse every newer version as `INVALID_CREDENTIALS`. In a cluster, first
+roll out a policy that accepts the new parameters (raised maximum, added
+algorithm) but still prefers the old ones, and increment the version only
+once every node runs it. A refusal for the newer version alone shows up as
+`VERIFICATION_FAILED_NEWER_POLICY_VERSION` in the WARN line
+`credential/verification-system-failure`, with both version numbers.

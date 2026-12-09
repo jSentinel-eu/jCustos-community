@@ -38,6 +38,7 @@ import eu.jsentinel.jcustos.credential.password.limiter.KdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperService;
+import eu.jsentinel.jcustos.credential.password.policy.NewerPolicyVersionException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicyConsistency;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationException;
@@ -153,7 +154,8 @@ import java.util.Optional;
  * {@link LogFieldScrubber#scrub(String)} and never the password or the hash:
  * an undecodable stored hash (not a missing or blank one), an unsupported
  * format version or algorithm, an unknown provider or pepper key, parameters
- * outside the policy and a provider error. A shed verification is logged
+ * outside the policy, a refused newer policy version (SB25, with both
+ * version numbers) and a provider error. A shed verification is logged
  * with the same key, at most once per second with the number of sheds
  * suppressed in between. A mismatch and the dummy path are not logged
  * &mdash; their volume follows the attacker, and a log line per unknown
@@ -181,6 +183,20 @@ import java.util.Optional;
  * cannot verify. The event is raised by every verify call, including the
  * password-history check against retained history entries, which are never
  * rehashed; it counts verify calls, not accounts still to be migrated.</p>
+ *
+ * <p><strong>Stored hashes of a newer policy version (SB25, CWE-693, CWE-703,
+ * since 00.84.30):</strong> a stored hash whose policy version is higher than
+ * the active one &mdash; written by a node on the next policy, or before a
+ * rollback &mdash; verifies when its algorithm and parameters satisfy the
+ * active policy, and {@link #needsRehash(String)} leaves it alone. Only a
+ * policy with {@link PasswordHashPolicy#rejectNewerPolicyVersions()} refuses
+ * it: the dummy KDF runs as for every refusal, the public outcome stays
+ * {@link PublicFailureType#INVALID_CREDENTIALS}, the internal type is
+ * {@link InternalAuditEventType#VERIFICATION_FAILED_NEWER_POLICY_VERSION}, and
+ * a WARN line names both versions. Until 00.84.30 every such hash was refused
+ * as {@code VERIFICATION_FAILED_INVALID_PARAMETERS}, without a log line, so
+ * rolling back a version increment locked out every account rehashed in the
+ * meantime in a way indistinguishable from a wrong password.</p>
  */
 public final class DefaultPasswordHashingService
     implements PasswordHashingService, HasLogger {
@@ -547,6 +563,10 @@ public final class DefaultPasswordHashingService
 
     try {
       validator.validate(envelope, policy);
+    } catch (NewerPolicyVersionException e) {
+      // SB25: distinguishable from damaged parameters; same dummy path
+      return rejected(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR,
+          InternalAuditEventType.VERIFICATION_FAILED_NEWER_POLICY_VERSION, envelope);
     } catch (PasswordHashValidationException e) {
       return rejected(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR,
           InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS, envelope);
@@ -629,6 +649,7 @@ public final class DefaultPasswordHashingService
            VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY,
            VERIFICATION_FAILED_INVALID_PARAMETERS,
            VERIFICATION_FAILED_PROVIDER_ERROR -> logSystemFailure(failed, envelope);
+      case VERIFICATION_FAILED_NEWER_POLICY_VERSION -> logNewerPolicyVersion(failed, envelope);
       // a mismatch and the dummy path follow the attacker's volume and would
       // enumerate user names; success is not a failure
       default -> { }
@@ -644,6 +665,23 @@ public final class DefaultPasswordHashingService
         LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::algorithm).orElse("-")),
         LogFieldScrubber.scrub(envelope.flatMap(PasswordHashEnvelope::pepperKeyId).orElse("-")),
         LogFieldScrubber.scrub(failed.diagnostic().orElse("-")));
+  }
+
+  /**
+   * SB25: names the stored and the active policy version, so the operator can
+   * see a rollback or a rolling deployment at work instead of a wave of
+   * apparently wrong passwords. No hash, salt or user data.
+   */
+  private void logNewerPolicyVersion(
+      CredentialVerificationResult.Failed failed, Optional<PasswordHashEnvelope> envelope) {
+    logger().warn("{}: type={} envelopePolicyVersion={} activePolicyVersion={}"
+            + " providerId={} algorithm={}",
+        SYSTEM_FAILURE_LOG_KEY,
+        failed.internalAuditEventType(),
+        envelope.map(e -> Integer.toString(e.policyVersion())).orElse("-"),
+        policy.policyVersion(),
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::providerId).orElse("-")),
+        LogFieldScrubber.scrub(envelope.map(PasswordHashEnvelope::algorithm).orElse("-")));
   }
 
   private CredentialVerificationResult verifyUnderLease(

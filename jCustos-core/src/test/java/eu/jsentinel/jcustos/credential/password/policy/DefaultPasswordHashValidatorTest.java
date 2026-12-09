@@ -39,6 +39,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -237,21 +238,56 @@ class DefaultPasswordHashValidatorTest {
     assertNotNull(validator.validate(env, policy));
   }
 
-  @Test
-  @DisplayName("Envelope newer than the active policy version is rejected")
-  void newerEnvelopePolicyVersionRejected() {
-    PasswordHashEnvelope env = new PasswordHashEnvelope(
+  private PasswordHashEnvelope envelopeOfPolicyVersion(int policyVersion) {
+    return new PasswordHashEnvelope(
         PasswordHashFormatVersion.V1,
         CredentialType.PASSWORD,
         Pbkdf2ParameterNames.ALGORITHM,
         Pbkdf2ParameterNames.PROVIDER_ID,
-        2,
+        policyVersion,
         Optional.empty(),
         validParams(),
         "ZGVyaXZlZA=="
     );
-    assertThrows(PasswordHashValidationException.class,
-        () -> validator.validate(env, policy));
+  }
+
+  private static DefaultPasswordHashPolicy.Builder referenceBuilder() {
+    return DefaultPasswordHashPolicy.builder()
+        .preferredAlgorithm(Pbkdf2ParameterNames.ALGORITHM)
+        .preferredProviderId(Pbkdf2ParameterNames.PROVIDER_ID)
+        .defaultParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.defaultParameters())
+        .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.minimumParameters())
+        .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.maximumParameters());
+  }
+
+  @Test
+  @DisplayName("SB25: an envelope newer than the active policy version passes when it meets the bounds")
+  void newerEnvelopePolicyVersionAcceptedByDefault() {
+    assertFalse(policy.rejectNewerPolicyVersions());
+    assertNotNull(validator.validate(envelopeOfPolicyVersion(2), policy));
+  }
+
+  @Test
+  @DisplayName("SB25: rejectNewerPolicyVersions refuses a newer envelope with NewerPolicyVersionException")
+  void newerEnvelopePolicyVersionRejectedWhenPolicyOptsIn() {
+    PasswordHashPolicy strict = referenceBuilder().rejectNewerPolicyVersions(true).build();
+    NewerPolicyVersionException e = assertThrows(NewerPolicyVersionException.class,
+        () -> validator.validate(envelopeOfPolicyVersion(2), strict));
+    assertEquals(2, e.envelopePolicyVersion());
+    assertEquals(1, e.activePolicyVersion());
+    assertInstanceOf(PasswordHashValidationException.class, e);
+    // the same and older versions are unaffected by the switch
+    assertNotNull(validator.validate(envelopeOfPolicyVersion(1), strict));
+  }
+
+  @Test
+  @DisplayName("SB25: rejectPolicyVersion still refuses one newer version without the switch")
+  void explicitlyRejectedNewerVersionRefused() {
+    PasswordHashPolicy rejectsTwo = referenceBuilder().rejectPolicyVersion(2).build();
+    PasswordHashValidationException e = assertThrows(PasswordHashValidationException.class,
+        () -> validator.validate(envelopeOfPolicyVersion(2), rejectsTwo));
+    assertFalse(e instanceof NewerPolicyVersionException);
+    assertNotNull(validator.validate(envelopeOfPolicyVersion(3), rejectsTwo));
   }
 
   @Test

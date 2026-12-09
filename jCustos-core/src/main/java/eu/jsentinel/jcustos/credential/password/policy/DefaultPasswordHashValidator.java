@@ -50,6 +50,18 @@ import java.util.Objects;
  * stored envelope, so the migration that R044 (00.75.20) promised for hashes
  * below its raised floors never took place: those accounts were refused as if
  * the password were wrong.</p>
+ *
+ * <p><strong>Envelopes of a newer policy version (SB25, CWE-693, CWE-703,
+ * since 00.84.30).</strong> An envelope whose policy version is higher than
+ * the active policy's is validated like any other: it verifies when its
+ * algorithm is acceptable and its parameters lie within the active bounds.
+ * Only a policy with {@link PasswordHashPolicy#rejectNewerPolicyVersions()}
+ * refuses it, with a {@link NewerPolicyVersionException}; a single version is
+ * refused through {@link PasswordHashPolicy#rejectedPolicyVersions()}. Until
+ * 00.84.30 every newer envelope was refused, so rolling back a policy version
+ * increment, or a node still running the previous policy during a rolling
+ * deployment, rejected every account rehashed in the meantime as if its
+ * password were wrong.</p>
  */
 public final class DefaultPasswordHashValidator implements PasswordHashValidator {
 
@@ -96,9 +108,13 @@ public final class DefaultPasswordHashValidator implements PasswordHashValidator
     // verifiable so the user can log in and the pipeline can rehash to
     // the active policy's preferred provider. Whether the provider is
     // still preferred is decided by the rehash engine, not here.
-    if (envelope.policyVersion() > policy.policyVersion()) {
-      throw new PasswordHashValidationException(
-          "envelope policy version is newer than the active policy");
+    // SB25: the policy version is a label; the algorithm and parameter checks
+    // carry the protection. A newer label alone is refused only on request,
+    // so a rollback or a rolling deployment does not lock out rehashed users.
+    if (envelope.policyVersion() > policy.policyVersion()
+        && policy.rejectNewerPolicyVersions()) {
+      throw new NewerPolicyVersionException(
+          envelope.policyVersion(), policy.policyVersion());
     }
 
     PasswordHashParameterValidator paramValidator = registry

@@ -71,5 +71,7 @@ class FailureClassificationTest {
     assertTrue(all.contains(InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR));
     assertTrue(all.contains(InternalAuditEventType.VERIFICATION_REJECTED_KDF_LIMIT));
     assertTrue(all.contains(InternalAuditEventType.VERIFICATION_DUMMY_PATH));
+    // SB25: a refused newer policy version is no longer folded into INVALID_PARAMETERS
+    assertTrue(all.contains(InternalAuditEventType.VERIFICATION_FAILED_NEWER_POLICY_VERSION));
   }
 }

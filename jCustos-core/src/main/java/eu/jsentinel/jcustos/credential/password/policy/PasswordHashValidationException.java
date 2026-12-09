@@ -32,8 +32,14 @@ package eu.jsentinel.jcustos.credential.password.policy;
  *
  * <p>Messages remain structural and must not embed envelope payloads,
  * salts, inner-hash material or pepper key identifiers.</p>
+ *
+ * <p>Since 00.84.30 the class is {@code sealed} rather than {@code final}:
+ * its one permitted subclass, {@link NewerPolicyVersionException}, lets the
+ * pipeline tell a refused newer policy version apart from parameters outside
+ * the policy (SB25). Code that catches this type catches both.</p>
  */
-public final class PasswordHashValidationException extends RuntimeException {
+public sealed class PasswordHashValidationException extends RuntimeException
+    permits NewerPolicyVersionException {
 
   public PasswordHashValidationException(String message) {
     super(message);
