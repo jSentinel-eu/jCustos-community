@@ -1,0 +1,169 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.components;
+
+import com.vaadin.browserless.BrowserlessTest;
+import com.vaadin.flow.component.Component;
+import com.vaadin.flow.component.UI;
+import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.grid.Grid;
+import com.vaadin.flow.component.html.H1;
+import com.vaadin.flow.component.html.Paragraph;
+import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemorySessionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionRecord;
+import eu.jsentinel.jcustos.session.SessionStatus;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.IntStream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * What an administrator sees in the session inventory: the layout of the view, the text of every
+ * cell and the Revoke button of each row, driven through the rendered grid. No mocks: a real
+ * {@link InMemorySessionStore}; the revoke callback is a plain lambda that records and edits the
+ * store, as an application callback would.
+ */
+@DisplayName("SessionManagementView - rendered cells, headers and the Revoke button")
+class SessionManagementViewBrowserlessTest extends BrowserlessTest {
+
+  private static final Instant CREATED = Instant.parse("2026-01-01T08:00:00Z");
+  private static final Instant LAST_ACTIVE = Instant.parse("2026-01-01T09:30:15Z");
+  private static final JCustosVersion VERSION = new JCustosVersion(7);
+
+  private static SessionRecord record(String sid, String subject, SessionStatus status) {
+    return new SessionRecord(new SessionId(sid), new SubjectId(subject), TenantId.DEFAULT,
+        CREATED, LAST_ACTIVE, VERSION, status);
+  }
+
+  private static SessionManagementView attached(SessionManagementView view) {
+    UI.getCurrent().add(view);
+    return view;
+  }
+
+  private static VerticalLayout root(SessionManagementView view) {
+    return assertInstanceOf(VerticalLayout.class, view.getChildren().findFirst().orElseThrow());
+  }
+
+  private static int rowOf(com.vaadin.flow.component.grid.GridTester<Grid<SessionRecord>, SessionRecord> grid,
+                           String sid) {
+    return IntStream.range(0, grid.size())
+        .filter(row -> grid.getRow(row).sessionId().value().equals(sid))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("no row for " + sid));
+  }
+
+  @Test
+  @DisplayName("the view shows the heading, the explanation and the grid, full size, under its CSS class")
+  void layout() {
+    SessionManagementView view = attached(
+        new SessionManagementView(new InMemorySessionStore(), r -> { }));
+    VerticalLayout root = root(view);
+
+    assertTrue(root.hasClassName("session-management-view"));
+    assertEquals("100%", root.getWidth());
+    assertEquals("100%", root.getHeight());
+    List<Component> children = root.getChildren().toList();
+    assertEquals(3, children.size(), String.valueOf(children));
+    assertEquals("Active Sessions", assertInstanceOf(H1.class, children.get(0)).getText());
+    assertTrue(assertInstanceOf(Paragraph.class, children.get(1)).getText()
+        .startsWith("Inventory of every persisted session."));
+    assertEquals(view.grid(), children.get(2));
+    assertEquals("100%", view.grid().getWidth());
+    assertEquals("100%", view.grid().getHeight());
+  }
+
+  @Test
+  @DisplayName("every cell shows the record: tenant, subject, the session reference (never the id), status, timestamps, version")
+  void cellsShowTheRecord() {
+    InMemorySessionStore store = new InMemorySessionStore();
+    store.save(record("raw-session-id-1", "alice", SessionStatus.ACTIVE));
+    SessionManagementView view = attached(new SessionManagementView(store, r -> { }));
+    var grid = test(view.grid());
+
+    assertEquals(1, grid.size());
+    assertEquals(List.of("Tenant", "Subject", "Session id", "Status", "Created at",
+            "Last activity", "Version", "Action"),
+        IntStream.range(0, 8).mapToObj(grid::getHeaderCell).toList());
+    assertEquals(TenantId.DEFAULT.value(), grid.getCellText(0, 0));
+    assertEquals("alice", grid.getCellText(0, 1));
+    String shown = grid.getCellText(0, 2);
+    assertEquals(SessionRef.of("raw-session-id-1"), shown);
+    assertNotEquals("raw-session-id-1", shown, "the raw session id must never be shown");
+    assertEquals("ACTIVE", grid.getCellText(0, 3));
+    assertEquals("2026-01-01T08:00:00Z", grid.getCellText(0, 4));
+    assertEquals("2026-01-01T09:30:15Z", grid.getCellText(0, 5));
+    assertEquals("7", grid.getCellText(0, 6));
+  }
+
+  @Test
+  @DisplayName("Revoke: enabled and styled as a small error button on ACTIVE and EXPIRED rows, disabled on REVOKED rows")
+  void revokeButtonPerStatus() {
+    InMemorySessionStore store = new InMemorySessionStore();
+    store.save(record("sid-active", "alice", SessionStatus.ACTIVE));
+    store.save(record("sid-expired", "bob", SessionStatus.EXPIRED));
+    store.save(record("sid-revoked", "carol", SessionStatus.REVOKED));
+    SessionManagementView view = attached(new SessionManagementView(store, r -> { }));
+    var grid = test(view.grid());
+
+    Button active = (Button) grid.getCellComponent(rowOf(grid, "sid-active"), "action");
+    Button expired = (Button) grid.getCellComponent(rowOf(grid, "sid-expired"), "action");
+    Button revoked = (Button) grid.getCellComponent(rowOf(grid, "sid-revoked"), "action");
+
+    assertEquals("Revoke", active.getText());
+    assertTrue(active.isEnabled());
+    assertTrue(expired.isEnabled(), "an EXPIRED row may still stand for a live session");
+    assertFalse(revoked.isEnabled(), "a REVOKED row must not be revoked twice");
+    assertTrue(active.getThemeNames().containsAll(List.of("error", "small")),
+        String.valueOf(active.getThemeNames()));
+  }
+
+  @Test
+  @DisplayName("clicking Revoke hands exactly that record to the callback and refreshes the grid")
+  void clickRevokesAndRefreshes() {
+    InMemorySessionStore store = new InMemorySessionStore();
+    store.save(record("sid-1", "alice", SessionStatus.ACTIVE));
+    store.save(record("sid-2", "bob", SessionStatus.ACTIVE));
+    List<SessionRecord> revoked = new ArrayList<>();
+    SessionManagementView view = attached(new SessionManagementView(store, r -> {
+      revoked.add(r);
+      store.delete(r.sessionId());
+    }));
+    var grid = test(view.grid());
+
+    test((Button) grid.getCellComponent(rowOf(grid, "sid-2"), "action")).click();
+
+    assertEquals(1, revoked.size());
+    assertEquals("sid-2", revoked.getFirst().sessionId().value());
+    assertEquals(1, grid.size(), "the grid re-read the store after the click");
+    assertEquals("sid-1", grid.getRow(0).sessionId().value());
+  }
+}

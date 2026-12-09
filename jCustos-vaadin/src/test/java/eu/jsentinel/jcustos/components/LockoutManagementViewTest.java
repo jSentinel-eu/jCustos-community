@@ -35,6 +35,8 @@ import eu.jsentinel.jcustos.test.FakeAuthenticationService;
 import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
+import com.vaadin.flow.component.html.H1;
+import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -135,6 +137,8 @@ class LockoutManagementViewTest {
         SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS));
 
     assertEquals(Optional.empty(), view.unlockIfAllowed(accountRow(view, "admin")));
+    assertEquals("Unlock refused: missing permission.", view.statusText());
+    assertEquals(SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS), view.requirement());
 
     AccessDenied denied = audit.single(AccessDenied.class);
     assertEquals(LockoutManagementView.AUDIT_ROUTE, denied.route());
@@ -153,7 +157,10 @@ class LockoutManagementViewTest {
     Result<UnlockOutcome, UnlockError> result =
         view.unlockIfAllowed(accountRow(view, "admin")).orElseThrow();
 
-    assertInstanceOf(UnlockError.MissingActor.class, result.fold(ok -> null, error -> error));
+    UnlockError error = result.fold(ok -> null, e -> e);
+    assertInstanceOf(UnlockError.MissingActor.class, error);
+    assertEquals("Unlock failed: " + error.message(), view.statusText());
+    assertTrue(view.requirement().isEmpty());
     assertInstanceOf(LoginAttemptDecision.LockedOut.class,
         policy.peek(new LoginAttemptContext("admin", "192.0.2.10", null, T0)));
   }
@@ -161,7 +168,13 @@ class LockoutManagementViewTest {
   @Test
   @DisplayName("grid exposes 8 columns; constructor rejects null arguments")
   void layoutAndNulls() {
-    assertEquals(8, new LockoutManagementView(policy).grid().getColumns().size());
+    LockoutManagementView view = new LockoutManagementView(policy);
+    assertEquals(8, view.grid().getColumns().size());
+    // outside any UI the constructor already sets the English texts
+    VerticalLayout root = (VerticalLayout) view.getChildren().findFirst().orElseThrow();
+    assertEquals("Locked Accounts", ((H1) root.getComponentAt(0)).getText());
+    assertEquals("Scope", view.grid().getColumns().getFirst().getHeaderText());
+    assertEquals("Action", view.grid().getColumns().getLast().getHeaderText());
     assertThrows(NullPointerException.class, () -> new LockoutManagementView(null));
     assertThrows(NullPointerException.class, () -> new LockoutManagementView(policy, null));
   }

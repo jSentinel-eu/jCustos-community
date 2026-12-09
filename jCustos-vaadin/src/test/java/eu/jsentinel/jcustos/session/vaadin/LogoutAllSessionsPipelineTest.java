@@ -367,6 +367,41 @@ class LogoutAllSessionsPipelineTest {
     assertEquals(VaadinSessionState.OPEN, bob.getSession().getState());
   }
 
+  @Test
+  @DisplayName("RF01: terminateAllOf counts the sessions ended at once and those whose check still waits - not the ones looked at")
+  void terminateAllOf_countsEndedAndPendingSessions() {
+    JCustosServiceResolver.<String>setSubjectIdResolver(SubjectId::of);
+    AtomicInteger count = new AtomicInteger(-1);
+
+    // from bob's click handler: alice's second session is idle and ends at once, alice's
+    // first is busy with a request and its check waits; bob's own session is not alice's
+    runAs(bob, () -> count.set(VaadinSessionRevocation.terminateAllOf("alice")));
+
+    assertEquals(2, count.get());
+    assertNotEquals(VaadinSessionState.OPEN, aliceSecond.getState());
+    assertEquals(VaadinSessionState.OPEN, bob.getSession().getState());
+    finishRequestOf(aliceFirst);
+    assertNotEquals(VaadinSessionState.OPEN, stateOf(aliceFirst), "the waiting check ended it");
+  }
+
+  @Test
+  @DisplayName("RF01: terminateAllOf from the subject's own session counts it; a subject without sessions counts 0")
+  void terminateAllOf_countsTheCallersOwnSession() {
+    JCustosServiceResolver.<String>setSubjectIdResolver(SubjectId::of);
+    finishRequestOf(bob);
+    AtomicInteger nobody = new AtomicInteger(-1);
+    runAs(aliceFirst, () -> nobody.set(VaadinSessionRevocation.terminateAllOf("carol")));
+    assertEquals(0, nobody.get(), "no session of carol: nothing ended, nothing waiting");
+
+    AtomicInteger count = new AtomicInteger(-1);
+    runAs(aliceFirst, () -> count.set(VaadinSessionRevocation.terminateAllOf("alice", TenantId.DEFAULT)));
+
+    assertEquals(2, count.get(), "the caller's own session and alice's second one");
+    assertNotEquals(VaadinSessionState.OPEN, aliceSecond.getState());
+    assertEquals(VaadinSessionState.OPEN, stateOf(bob));
+    assertEquals(2, audit.events().stream().filter(SessionInvalidated.class::isInstance).count());
+  }
+
   // ── helpers ────────────────────────────────────────────────────
 
   /**
