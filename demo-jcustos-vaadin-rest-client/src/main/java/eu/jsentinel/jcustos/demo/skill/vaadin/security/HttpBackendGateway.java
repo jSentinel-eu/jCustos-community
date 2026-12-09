@@ -29,7 +29,7 @@ final class HttpBackendGateway implements BackendGateway {
   @Override
   public Optional<String> whoami() {
     HttpRequest.Builder builder = HttpRequest.newBuilder()
-        .uri(URI.create(RestBackendClient.BASE_URL + "/api/whoami"))
+        .uri(URI.create(RestBackendClient.backendBaseUri() + "/api/whoami"))
         .GET()
         .timeout(Duration.ofSeconds(10));
     if (!applyPropagatedHeader(builder)) {
@@ -50,7 +50,7 @@ final class HttpBackendGateway implements BackendGateway {
   @Override
   public void logout() {
     HttpRequest.Builder builder = HttpRequest.newBuilder()
-        .uri(URI.create(RestBackendClient.BASE_URL + "/api/auth/logout"))
+        .uri(URI.create(RestBackendClient.backendBaseUri() + "/api/auth/logout"))
         .POST(HttpRequest.BodyPublishers.noBody())
         .timeout(Duration.ofSeconds(5));
     if (!applyPropagatedHeader(builder)) {

@@ -1,7 +1,12 @@
 package {{BASE_PACKAGE}}.security;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.dependencies.core.net.HttpStatus;
+import com.svenruppert.dependencies.core.net.MediaType;
 import com.vaadin.flow.server.VaadinSession;
+import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -18,6 +23,10 @@ import java.util.regex.Pattern;
  * Thin HTTP client wrapping the {@code jcustos-rest} backend. Used
  * by {@code AuthenticationService} (login → token) and
  * {@code AuthorizationService} (whoami → roles + permissions).
+ *
+ * <p>Every user of the frontend reaches the backend from the address of the
+ * Vaadin server, so the backend's per-address login limit counts all of them
+ * together: size it for the frontend as one client.
  */
 public final class RestBackendClient {
 
@@ -34,27 +43,59 @@ public final class RestBackendClient {
   private RestBackendClient() {
   }
 
-  /** Logs in and returns the token, or empty on rejection. */
+  /**
+   * Logs in and returns the token, or empty when the backend rejected the credentials.
+   *
+   * <p>Only HTTP 401 (wrong credentials) and HTTP 400 (missing fields) are a rejection.
+   * Every answer that says nothing about the password - HTTP 429 (rate limit, lockout,
+   * busy credential-check gate), every 5xx and other unexpected status, a 200 without a
+   * token, a transport failure or timeout, an interrupt - throws
+   * {@link CredentialVerificationUnavailableException}. {@code LoginView} then gives the
+   * attempt back instead of counting it as a failure; returning empty here would let a
+   * throttled or unreachable backend lock out users who typed the right password.
+   *
+   * @throws CredentialVerificationUnavailableException when the backend gave no verdict
+   */
   public static Optional<String> login(String username, String password) {
     String body = String.format(
         "{\"username\":\"%s\",\"password\":\"%s\"}",
         escape(username), escape(password));
+    HttpResponse<String> response;
     try {
-      HttpResponse<String> response = CLIENT.send(HttpRequest.newBuilder()
+      response = CLIENT.send(HttpRequest.newBuilder()
           .uri(URI.create(BASE_URL + "/api/auth/login"))
-          .header("Content-Type", "application/json")
+          .header("Content-Type", MediaType.APPLICATION_JSON.mime())
           .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
           .timeout(Duration.ofSeconds(10))
           .build(), HttpResponse.BodyHandlers.ofString());
-      if (response.statusCode() != 200) return Optional.empty();
-      Map<String, String> parsed = parseFlat(response.body());
-      String token = parsed.get("token");
-      if (token == null) return Optional.empty();
-      VaadinSession.getCurrent().setAttribute(TOKEN_SESSION_KEY, token);
-      return Optional.of(token);
-    } catch (Exception e) {
+    } catch (IOException transportFailure) {
+      HasLogger.staticLogger().warn("Backend login could not be carried out ({})",
+          transportFailure.getClass().getName());
+      throw new CredentialVerificationUnavailableException();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new CredentialVerificationUnavailableException();
+    }
+    if (isRejection(response.statusCode())) {
       return Optional.empty();
     }
+    String token = isOk(response.statusCode()) ? parseFlat(response.body()).get("token") : null;
+    if (token == null || token.isBlank()) {
+      HasLogger.staticLogger().warn("Backend login answered {} without a verdict",
+          response.statusCode());
+      throw new CredentialVerificationUnavailableException();
+    }
+    VaadinSession.getCurrent().setAttribute(TOKEN_SESSION_KEY, token);
+    return Optional.of(token);
+  }
+
+  private static boolean isRejection(int statusCode) {
+    return statusCode == HttpStatus.UNAUTHORIZED.code()
+        || statusCode == HttpStatus.BAD_REQUEST.code();
+  }
+
+  private static boolean isOk(int statusCode) {
+    return statusCode == HttpStatus.OK.code();
   }
 
   /** Returns the whoami JSON body, or empty when the token is absent / expired. */

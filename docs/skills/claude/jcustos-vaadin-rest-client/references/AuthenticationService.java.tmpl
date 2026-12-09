@@ -18,6 +18,12 @@ import java.util.Optional;
  * <p>{@code loadSubject} returns a {@link {{SUBJECT_TYPE}}} reconstructed from
  * {@code /api/whoami}'s display name; the typed role set is filled
  * by {@code AuthorizationService} when it's queried.
+ *
+ * <p>{@code checkCredentials} returns {@code false} only for a verdict of the backend.
+ * When the backend gives none (429, 5xx, outage, timeout), {@link RestBackendClient#login}
+ * throws {@code CredentialVerificationUnavailableException}; let it pass unchanged - do not
+ * catch it and do not wrap it, because {@code LoginView} counts any other exception as a
+ * failed attempt.
  */
 @JCustosAutoService(AuthenticationService.class)
 public class {{SUBJECT_PREFIX}}AuthenticationService

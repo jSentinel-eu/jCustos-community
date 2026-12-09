@@ -60,9 +60,65 @@ seeded it. The Vaadin's own `MainLayout` drawer / `SecuredUi`
 visibility still works because the role / permission set is fetched
 from `/api/whoami` and stored on the subject in the SubjectStore.
 
+### "Could not check" is not "wrong password"
+
+`RestBackendClient.login` returns empty **only** for HTTP 401 (wrong
+credentials) and HTTP 400 (missing fields). Every other outcome is no
+verdict about the password and throws
+`CredentialVerificationUnavailableException`: HTTP 429 (the backend's
+rate limit, its lockout or its busy credential-check gate), every 5xx and
+other unexpected status, a 200 without a token, a refused connection, a
+connect or request timeout, an interrupt (the interrupt flag stays set).
+`LoginView` catches exactly that exception, gives the attempt back, counts
+nothing and writes no `LoginFailed`.
+
+Never collapse these cases into `Optional.empty()` / `false`, and never
+catch the exception in `AuthenticationService` or `MyLoginView` or wrap it
+in another exception — `LoginView` counts every other exception as a
+failed attempt. Otherwise a throttled or restarting backend locks out users
+who typed the right password (SB30, CWE-703/CWE-645). Code copied from an
+earlier version of this skill (`if (response.statusCode() != 200) return
+Optional.empty();` plus `catch (Exception e)`) has exactly that bug.
+
+Let the login view say so: override `reactOnVerificationUnavailable()`
+(and `reactOnCredentialCheckDeferred(Duration)`) in `MyLoginView`, which by
+default fall back to `reactOnFailedLogin()`:
+
+```java
+@Override
+protected void reactOnVerificationUnavailable() {
+  Notification.show("Sign-in is temporarily unavailable, please try again in a moment.");
+}
+
+@Override
+protected void reactOnCredentialCheckDeferred(Duration retryAfter) {
+  Notification.show("Too many sign-ins right now, please try again in "
+      + Math.max(1L, (retryAfter.toMillis() + 999L) / 1000L) + " seconds.");
+}
+```
+
+### One backend client for all users
+
+Every user of the frontend reaches the backend from the address of the
+Vaadin server. The backend's per-address login limit
+(`AuthHandler.LOGIN_RATE_LIMIT`, 60 per minute in `demo-jcustos-rest`)
+therefore counts **all** frontend users together; an anonymous visitor
+who sprays sign-ins with changing usernames can exhaust it for everyone.
+Since the frontend no longer counts a 429 as a wrong password, this costs
+availability for the rest of the window, not accounts. Size the backend
+limit for the frontend as one client, and put an address limit in front
+of the frontend itself (`LoginAttemptLimits.withAddressLimit(...)` on the
+frontend's login-attempt policy) if anonymous spraying is a concern.
+
 ### Test seam
 
-For Vaadin browser-tests, start an in-process `RestServer` (from
-`demo-jcustos-rest`) on a different port and inject the URL via
-the slot — that's the demo pattern in
-`demo-jcustos-vaadin-rest-client`.
+For Vaadin browser-tests, start a backend on an ephemeral loopback port
+(an in-process `RestServer` from `demo-jcustos-rest`, or a JDK
+`HttpServer` scripted per test) and point the client at it.
+`demo-jcustos-vaadin-rest-client` reads the backend address on every call
+from the system property `jcustos.demo.backend.url` (then the environment
+variable `JCUSTOS_DEMO_BACKEND_URL`, then `http://localhost:8081`) and the
+login request timeout from `jcustos.demo.backend.request-timeout`
+(ISO-8601, default `PT10S`); `BackendUnavailableLoginBrowserlessTest`
+there drives the real login view against 429, 503, a refused connection
+and a timeout.

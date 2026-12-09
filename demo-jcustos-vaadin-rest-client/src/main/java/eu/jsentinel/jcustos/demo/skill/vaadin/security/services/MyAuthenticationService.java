@@ -18,6 +18,13 @@ import java.util.Optional;
  * <p>{@code loadSubject} returns a {@link User} reconstructed from
  * {@code /api/whoami}'s display name; the typed role set is filled
  * by {@code AuthorizationService} when it's queried.
+ *
+ * <p>SB30 (CWE-703): {@code checkCredentials} returns {@code false} only for a verdict of the
+ * backend (wrong or missing credentials). When the backend gives no verdict - rate limit,
+ * outage, timeout - {@link RestBackendClient#login(String, String)} throws
+ * {@code CredentialVerificationUnavailableException}, which passes through unchanged so that
+ * {@code LoginView} counts nothing against the user. Do not catch it here and do not wrap it
+ * in another exception: any other exception counts as a failed attempt (XR09-6).
  */
 @JCustosAutoService(AuthenticationService.class)
 public class MyAuthenticationService
