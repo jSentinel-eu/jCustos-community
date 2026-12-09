@@ -26,7 +26,9 @@ import java.util.regex.Pattern;
  *
  * <p>Every user of the frontend reaches the backend from the address of the
  * Vaadin server, so the backend's per-address login limit counts all of them
- * together: size it for the frontend as one client.
+ * together: size it for the frontend as one client, or forward the browser's
+ * address in {@code X-Forwarded-For} and let the backend trust exactly this
+ * server (SKILL.md, "One backend client for all users", SB34).
  */
 public final class RestBackendClient {
 

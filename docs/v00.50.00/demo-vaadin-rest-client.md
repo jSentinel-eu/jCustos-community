@@ -47,8 +47,14 @@ Zwei Konsolen — Backend und Frontend laufen als zwei separate Prozesse.
 ### Konsole 1 — Backend (`demo-rest`)
 
 ```bash
-mvn -pl :demo-rest exec:java
+mvn -pl :demo-rest exec:java -Djcustos.demo.rest.trusted-proxies=127.0.0.1,::1
 ```
+
+Die Eigenschaft `jcustos.demo.rest.trusted-proxies` (seit 00.84.30, SB34)
+lässt das Backend die Browser-Adresse annehmen, die die Vaadin-Schicht in
+`X-Forwarded-For` mitschickt — siehe Abschnitt „Client-Adresse und
+Drosselung“. Ohne sie zählt das Backend alle Anmeldungen unter der Adresse
+der Vaadin-Schicht und protokolliert beim Start eine Warnung.
 
 Defaults:
 
@@ -124,13 +130,69 @@ den Start, weil dann niemand einen Administrator anlegen könnte.
 ```bash
 # Backend (nur lokal: feste, öffentlich bekannte Passwörter)
 mvn -pl :demo-rest exec:java -Dsecurity.bootstrap.mode=DISABLED \
-    -Djcustos.demo.insecure-seed-accounts=true
+    -Djcustos.demo.insecure-seed-accounts=true \
+    -Djcustos.demo.rest.trusted-proxies=127.0.0.1,::1
 
 # Frontend (anderes Terminal)
 mvn -pl :demo-vaadin-rest-client jetty:run
 ```
 
 Browser öffnet `/login` direkt, kein `/setup` erforderlich.
+
+## Client-Adresse und Drosselung (SB34, seit 00.84.30)
+
+Die Vaadin-Schicht ruft das Backend stellvertretend für jeden Browser auf.
+Das Backend zählt Anmeldungen je Client-Adresse: Login-Rate-Limit (200 pro
+Minute) und Missbrauchserkennung (Sperre ab 120 Versuchen pro Stunde für
+30 Minuten, erfolgreiche Anmeldungen eingeschlossen). Bis 00.84.20 kam jede
+Anmeldung unter der Adresse der Vaadin-Schicht an; ein anonymer Besucher
+sperrte mit 120 falschen Anmeldungen unter wechselnden Benutzernamen alle
+Benutzer für 30 Minuten aus, gewöhnlicher Anmeldeverkehr ab 120 Anmeldungen
+pro Stunde ebenso.
+
+Ein Backend-for-Frontend muss deshalb drei Dinge leisten:
+
+1. **Adresse weitergeben.** `RestBackedAuthenticationService` ermittelt die
+   Browser-Adresse über `VaadinClientAddress` vor dem Backend-Aufruf und
+   ruft `DemoBackendClient.login(credentials, clientAddress)` auf; `/setup`
+   verwendet `createInitialAdmin(request, clientAddress)`.
+   `HttpDemoBackendClient` setzt daraus genau einen Header
+   `X-Forwarded-For` — nur für ein IP-Literal (ohne Namensauflösung), nie
+   einen vom Browser mitgeschickten Header.
+2. **Header nur von der Vaadin-Schicht annehmen.** Das Backend vertraut
+   `X-Forwarded-For` nur von den Peers in
+   `-Djcustos.demo.rest.trusted-proxies`. Ohne die Eigenschaft gilt kein
+   Header (fail-closed). Weil `demo-rest` nur an Loopback bindet, kann mit
+   `127.0.0.1,::1` jeder lokale Prozess seine Adresse wählen; außerhalb der
+   Demo die Adresse der Vaadin-Schicht eintragen, nie ein Netz.
+3. **Selbst je Adresse drosseln.** `DemoPolicyInitListener` setzt über
+   `.bruteForce(DemoPolicyInitListener.newLoginAttemptPolicy())` eine
+   `InMemoryLoginAttemptPolicy` mit Adresszähler (30 Fehlversuche in
+   15 Minuten, Sperre von einer bis 15 Minuten) und höchstens acht
+   gleichzeitigen Prüfungen. Ein Browser, der Benutzernamen durchprobiert,
+   wird damit in der Vaadin-Schicht nur gebremst, nicht unter der
+   Sperrschwelle des Backends gehalten: Der Zähler beginnt nach jeder Sperre
+   von vorn, und die Sperren wachsen von einer auf 15 Minuten, sodass eine
+   Adresse in der ersten Stunde noch etwa 210 Fehlversuche absetzen kann.
+   Erfolgreiche Anmeldungen drosselt die Vaadin-Schicht gar nicht, die
+   Missbrauchserkennung des Backends zählt sie dennoch. Den gemeinsamen
+   Zähler beseitigt nur Schritt 2. Ohne registrierten `ClientAddressResolver` bestätigt der
+   Listener den Verbindungs-Peer (`ClientAddressResolver.remoteAddress()`);
+   hinter einem Reverse Proxy stattdessen
+   `ClientAddressResolver.trustedProxies(...)` registrieren, sonst teilen
+   sich alle Browser die Adresse des Proxys und damit einen Zähler.
+
+Lässt sich die Adresse nicht weitergeben, muss das Backend die
+Vaadin-Schicht von adressbezogenen Limits ausnehmen, und die
+Vaadin-Schicht setzt diese Limits selbst durch.
+
+**Migrationshinweis für kopierte Demos:** Die Datei
+`META-INF/services/eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy`
+entfernen (der parameterlose Konstruktor kann keinen Adresszähler tragen),
+die Policy über `.bruteForce(...)` setzen und das Backend mit
+vertrauenswürdigem Proxy starten. Eigene `DemoBackendClient`-Implementierungen
+kompilieren weiter; die neuen Methoden mit Adresse sind Default-Methoden, die
+die Adresse verwerfen.
 
 ## Was die Demo zeigt
 
@@ -162,6 +224,7 @@ Backend-seitig (gilt für `demo-rest`, nicht für den Client):
 | `security.bootstrap.token.file` | `SECURITY_BOOTSTRAP_TOKEN_FILE` | `./data/bootstrap.token` |
 | `security.bootstrap.token.ttl` | `SECURITY_BOOTSTRAP_TOKEN_TTL` | `PT24H` |
 | `jcustos.demo.insecure-seed-accounts` | — | `false` (Demo-User mit festen Passwörtern, nur lokal) |
+| `jcustos.demo.rest.trusted-proxies` | — | leer: kein `X-Forwarded-For` wird angenommen; für den gekoppelten Demo-Verbund `127.0.0.1,::1` (SB34) |
 
 ## Bekannte Limitierungen
 

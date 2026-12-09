@@ -100,15 +100,73 @@ protected void reactOnCredentialCheckDeferred(Duration retryAfter) {
 ### One backend client for all users
 
 Every user of the frontend reaches the backend from the address of the
-Vaadin server. The backend's per-address login limit
-(`AuthHandler.LOGIN_RATE_LIMIT`, 60 per minute in `demo-jcustos-rest`)
-therefore counts **all** frontend users together; an anonymous visitor
-who sprays sign-ins with changing usernames can exhaust it for everyone.
-Since the frontend no longer counts a 429 as a wrong password, this costs
-availability for the rest of the window, not accounts. Size the backend
-limit for the frontend as one client, and put an address limit in front
-of the frontend itself (`LoginAttemptLimits.withAddressLimit(...)` on the
-frontend's login-attempt policy) if anonymous spraying is a concern.
+Vaadin server. Every per-address control of the backend - its login rate
+limit (`AuthHandler.LOGIN_RATE_LIMIT`, 60 per minute in
+`demo-jcustos-rest`) and, where it runs one, the abuse detection
+(`AbuseLimitsPolicy.defaults()` blocks an address for 30 minutes after 120
+sign-ins an hour, **successful ones included**) - therefore counts **all**
+frontend users together. An anonymous visitor who sprays sign-ins with
+changing usernames exhausts it for everyone, and so does ordinary traffic
+(SB34, CWE-645). Since the frontend no longer counts a 429 as a wrong
+password, this costs availability, not accounts - but for everybody.
+
+A backend-for-frontend therefore needs all three of these:
+
+1. **Forward the client address.** Resolve the browser's address with
+   `VaadinClientAddress.current()` *before* the backend call and send it
+   as the single value of `X-Forwarded-For`, built fresh - never pass on
+   a header the browser sent, and send nothing unless the value is an IP
+   literal (parse it without a name lookup, for example with
+   `InetAddress.ofLiteral`; `HttpDemoBackendClient.forwardableAddress` in
+   `demo-vaadin-rest-client` is such a helper):
+
+   ```java
+   String clientAddress = VaadinClientAddress.current().orElse(null);
+   HttpRequest.Builder builder = HttpRequest.newBuilder()
+       .uri(URI.create(BASE_URL + "/api/auth/login"))
+       .header("Content-Type", MediaType.APPLICATION_JSON.mime());
+   forwardableAddress(clientAddress).ifPresent(address -> builder.setHeader(
+       TrustedProxyClientAddressResolver.X_FORWARDED_FOR, address));
+   ```
+
+2. **Let the backend believe it only from the frontend.** Register
+   `ClientAddressResolver.trustedProxies("<address of the Vaadin server>")`
+   on the backend (`.clientAddress(...)` in its bootstrap). Name that one
+   address, never a network: every trusted peer can choose the client
+   address. Without it the backend trusts no header, which is safe but
+   leaves the shared counter in place. `demo-rest` does this with
+   `-Djcustos.demo.rest.trusted-proxies`.
+3. **Throttle per address in the frontend as well.** Give the frontend's
+   login policy an address counter via `.bruteForce(...)` - a
+   `META-INF/services` registration of `InMemoryLoginAttemptPolicy` uses
+   the no-argument constructor, which has no address counter:
+
+   ```java
+   .bruteForce(new InMemoryLoginAttemptPolicy(
+       LoginAttemptLimits.defaults()
+           .withAddressLimit(new LoginAttemptLimits.AddressLimit(
+               30, Duration.ofMinutes(15), Duration.ofMinutes(1), Duration.ofMinutes(15)))
+           .withMaxConcurrentCredentialChecks(8),
+       Clock.systemUTC(), null))
+   ```
+
+   This counter only **slows** a sprayer down; it does not keep one
+   browser below the backend's block threshold. The count restarts after
+   every lockout and the lockouts grow from one to 15 minutes, so one
+   address still gets about 210 failures an hour through (and 30 in
+   15 minutes is already 120 an hour); successful sign-ins are not
+   throttled here at all, yet the backend's abuse detection counts them.
+   Only step 2 removes the shared counter - step 3 is a brake, not a
+   replacement.
+
+   Behind a reverse proxy, register `ClientAddressResolver.trustedProxies(...)`
+   on the frontend too; otherwise every browser has the proxy's address
+   and this counter locks all of them out together.
+
+If the address cannot be forwarded, exempt the frontend from the backend's
+address limits instead, and let the frontend enforce them on its own.
+`demo-vaadin-rest-client` shows all three steps (`HttpDemoBackendClient`,
+`DemoRestServer`, `DemoPolicyInitListener`).
 
 ### Test seam
 

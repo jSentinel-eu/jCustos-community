@@ -35,6 +35,7 @@ import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.Route;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
+import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 
 import java.util.Arrays;
 
@@ -116,10 +117,12 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
     char[] pwd = password.toCharArray();
     BootstrapResult result;
     try {
+      // SB34: the backend's bootstrap throttle and audit see the browser, not this server.
       result = BackendClientProvider.client().createInitialAdmin(new BootstrapAdminRequest(
           token, username, pwd,
           blankToNull(displayNameField.getValue()),
-          blankToNull(emailField.getValue())));
+          blankToNull(emailField.getValue())),
+          VaadinClientAddress.current().orElse(null));
     } finally {
       Arrays.fill(pwd, '\0');
       tokenField.clear();

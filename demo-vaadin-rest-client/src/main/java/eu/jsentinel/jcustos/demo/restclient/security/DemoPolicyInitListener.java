@@ -19,9 +19,14 @@ package eu.jsentinel.jcustos.demo.restclient.security;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.demo.restclient.security.resource.DemoDocumentResolver;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinJCustosBootstrap;
 import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinSecurity;
+import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.ResourcePredicates;
@@ -30,6 +35,8 @@ import eu.jsentinel.jcustos.starter.profile.VaadinJCustosStarter;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.VaadinServiceInitListener;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.util.ServiceLoader;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -46,12 +53,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * </ul>
  * No hand-written {@code META-INF/services/*} files for those SPIs.
  * <p>
- * The {@link #serviceInit(ServiceInitEvent)} body shows the V00.73 way:
+ * The bootstrap that {@link #serviceInit(ServiceInitEvent)} runs shows the V00.73 way:
  * one fluent call to {@link VaadinSecurity#bootstrap()}, the
  * {@code VaadinJCustosStarter.developmentDefaults()} profile, and a
  * {@code .policies(...)} lambda that registers the three demo policies
  * and the document resource resolver — all inline through the fluent
  * surface, no direct {@code JCustosServiceResolver} calls.
+ * <p>
+ * SB34 (CWE-645, CWE-307): every user reaches {@code demo-rest} through this one server. The
+ * browser's address therefore travels to the backend (see
+ * {@code DemoBackendClient#login(Credentials, String)}), and the login throttle is set here
+ * through {@code .bruteForce(...)} with an address counter ({@link #newLoginAttemptPolicy()}):
+ * the module no longer registers a {@code LoginAttemptPolicy} in {@code META-INF/services},
+ * because the no-argument constructor such a registration uses can carry no address counter.
+ * <p>
+ * The address counter only <em>slows</em> a browser that sprays sign-ins with changing user
+ * names; it does not keep that browser below the backend's block threshold. The counter
+ * starts afresh at every lockout, and the lockouts grow from one minute to 15, so a single
+ * address still gets about 210 failed attempts through in its first hour - and successful
+ * sign-ins are not throttled here at all, while the backend's abuse detection counts them
+ * too. What closes the shared counter is the backend trusting this server's
+ * {@code X-Forwarded-For} ({@code -Djcustos.demo.rest.trusted-proxies}): only then does
+ * {@code demo-rest} count per browser instead of per Vaadin server.
  */
 public final class DemoPolicyInitListener implements VaadinServiceInitListener, HasLogger {
 
@@ -69,13 +92,73 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
    */
   public static final String POLICY_SENSITIVE_REQUIRES_MFA = "sensitive.requires-mfa";
 
+  /**
+   * Failed sign-ins from one browser address within 15 minutes that lock the address (SB34):
+   * {@value}. This slows a sprayer, but it is no bound below the backend's block threshold
+   * (120 attempts an hour, successful ones included): the count restarts after each lockout,
+   * so one address can still send about 210 failures in an hour. Without a trusted proxy on
+   * the backend, that threshold applies to the address of this server and therefore to every
+   * user; only {@code -Djcustos.demo.rest.trusted-proxies} on the backend removes the shared
+   * counter.
+   *
+   * @since 00.84.30
+   */
+  public static final int ADDRESS_FAILURE_THRESHOLD = 30;
+
+  /**
+   * Credential checks - backend calls - that may run at once (SB34): {@value}. An attempt
+   * beyond waits briefly and is then deferred without a verdict.
+   *
+   * @since 00.84.30
+   */
+  public static final int MAX_CONCURRENT_CREDENTIAL_CHECKS = 8;
+
+  private static final Duration ADDRESS_WINDOW = Duration.ofMinutes(15);
+  private static final Duration ADDRESS_INITIAL_LOCKOUT = Duration.ofMinutes(1);
+  private static final Duration ADDRESS_MAX_LOCKOUT = Duration.ofMinutes(15);
+
   private static final AtomicBoolean DONE = new AtomicBoolean();
+
+  /**
+   * The login throttle of this demo (SB34): the default per-account thresholds plus an
+   * address counter of {@value #ADDRESS_FAILURE_THRESHOLD} failures in 15 minutes (lockout
+   * from one minute up to 15 minutes) and at most {@value #MAX_CONCURRENT_CREDENTIAL_CHECKS}
+   * concurrent credential checks. Copy this when you put a Vaadin tier in front of a backend:
+   * the account counters alone never trip when every attempt uses another user name. It slows
+   * a sprayer down but does not replace forwarding the browser's address to a backend that
+   * trusts this tier.
+   *
+   * @return a new policy; audit events go to the registered audit service
+   * @since 00.84.30
+   */
+  public static InMemoryLoginAttemptPolicy newLoginAttemptPolicy() {
+    return new InMemoryLoginAttemptPolicy(
+        LoginAttemptLimits.defaults()
+            .withAddressLimit(new LoginAttemptLimits.AddressLimit(
+                ADDRESS_FAILURE_THRESHOLD, ADDRESS_WINDOW,
+                ADDRESS_INITIAL_LOCKOUT, ADDRESS_MAX_LOCKOUT))
+            .withMaxConcurrentCredentialChecks(MAX_CONCURRENT_CREDENTIAL_CHECKS),
+        Clock.systemUTC(),
+        null);
+  }
 
   @Override
   public void serviceInit(ServiceInitEvent event) {
     if (!DONE.compareAndSet(false, true)) {
       return;
     }
+    JCustosRuntime runtime = installSecurity();
+    logger().info("{}", runtime.log());
+  }
+
+  /**
+   * The bootstrap {@link #serviceInit(ServiceInitEvent)} runs once per JVM, without the
+   * once-only guard, so a test can run it against a freshly reset registry and reset it again
+   * afterwards.
+   *
+   * @return the installed runtime
+   */
+  static JCustosRuntime installSecurity() {
     AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
         .findFirst().orElseThrow(() -> new IllegalStateException(
             "No AuthenticationService registered. "
@@ -85,10 +168,13 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
             "No AuthorizationService registered. "
                 + "Expected RestBackedAuthorizationService via @JCustosAutoService."));
 
-    JCustosRuntime runtime = VaadinSecurity.bootstrap()
+    VaadinJCustosBootstrap bootstrap = VaadinSecurity.bootstrap()
         .use(VaadinJCustosStarter.developmentDefaults())
         .authentication(authn)
         .authorization(authz)
+        // SB34: throttle per browser address here. This slows a sprayer; only the backend
+        // trusting this server's X-Forwarded-For removes the shared per-address counter.
+        .bruteForce(newLoginAttemptPolicy())
         .loginRoute("login")
         // StepUpChallengeView is registered under this route (JS-SEC-152).
         .stepUpRoute("step-up")
@@ -124,9 +210,22 @@ public final class DemoPolicyInitListener implements VaadinServiceInitListener, 
         // every method, so no @PropagateToken path runs here. The worked
         // example is demo-jcustos-vaadin-rest-client; converting this
         // client's token-threading API is separate work.
-        .propagation(p -> p.passThrough())
-        .install();
+        .propagation(p -> p.passThrough());
+    if (!clientAddressResolverRegistered()) {
+      // Browsers connect to this server directly (jetty:run listens on loopback), so the
+      // connection peer is the browser. Behind a reverse proxy, register
+      // ClientAddressResolver.trustedProxies(...) instead - otherwise every browser has the
+      // proxy's address and the address counter locks all of them out together.
+      bootstrap = bootstrap.clientAddress(ClientAddressResolver.remoteAddress());
+    }
+    return bootstrap.install();
+  }
 
-    logger().info("{}", runtime.log());
+  private static boolean clientAddressResolverRegistered() {
+    try {
+      return JCustosServiceResolver.findClientAddressResolver().isPresent();
+    } catch (IllegalStateException severalImplementations) {
+      return true;
+    }
   }
 }

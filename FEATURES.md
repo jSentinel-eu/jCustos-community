@@ -804,6 +804,13 @@ Sitzungsdatensätzen – auch die wegen Versionsdrift abgewiesenen Tokens, sobal
 ablaufen. Die REST-Skill-Demos und die Skill-Vorlage `MyRestSubjectResolver` folgen demselben
 Muster (`TokenStore.touch` nur bei `Active`).
 
+⚠️ **V00.84.30** (SB34, CWE-645, CWE-307): `-Djcustos.demo.rest.trusted-proxies` (IP-Literale
+oder CIDR-Bereiche, kommagetrennt) registriert beim Start
+`ClientAddressResolver.trustedProxies(...)`, sofern noch kein Resolver registriert ist; ein
+ungültiger Eintrag verweigert den Start. Ohne die Eigenschaft bleibt der Verbindungs-Peer die
+Client-Adresse, und der Start protokolliert eine Warnung: Alle Anmeldungen über eine vorgeschaltete
+Schicht fallen dann in einen Zähler (Missbrauchssperre ab 120 Versuchen pro Stunde).
+
 Plus CLI-Client (`DemoClient.main`) mit Login, Operation-Listing,
 Document-Operations.
 
@@ -814,6 +821,22 @@ Document-Operations.
 - Role-Admin-UI gegen Backend (`PUT /api/admin/users/{username}`)
 - Audit-View gegen Backend (`GET /api/audit`)
 - `HttpDemoBackendClient` als einzige HTTP-fähige Klasse
+
+⚠️ **V00.84.30** (SB34, CWE-645, CWE-307, CWE-778): Die Vaadin-Schicht gibt die Browser-Adresse
+an das Backend weiter. `RestBackedAuthenticationService` ermittelt sie vor dem Backend-Aufruf und
+ruft `DemoBackendClient.login(credentials, clientAddress)` auf, `/setup`
+`createInitialAdmin(request, clientAddress)` (beides neue Default-Methoden, die ohne Überschreibung
+die Adresse verwerfen); `HttpDemoBackendClient` setzt daraus genau einen `X-Forwarded-For`-Wert,
+nur für ein IP-Literal und ohne Namensauflösung. `demo-rest` nimmt den Header nur von den Peers in
+`-Djcustos.demo.rest.trusted-proxies` an (für den Demo-Verbund `127.0.0.1,::1`); ohne die
+Eigenschaft gilt kein Header, und der Start warnt. Die Vaadin-Schicht drosselt selbst je Adresse:
+`DemoPolicyInitListener` setzt über `.bruteForce(newLoginAttemptPolicy())` einen Adresszähler
+(30 Fehlversuche in 15 Minuten) und höchstens acht gleichzeitige Prüfungen; die SPI-Registrierung
+von `InMemoryLoginAttemptPolicy` ist entfernt. Dieser Adresszähler bremst einen einzelnen Browser
+nur; den gemeinsamen Zähler des Backends beseitigt erst `-Djcustos.demo.rest.trusted-proxies`.
+Bis V00.84.20 kam jede Anmeldung unter der Adresse
+der Vaadin-Schicht an: 120 Anmeldungen pro Stunde, auch erfolgreiche, sperrten alle Benutzer für
+30 Minuten aus.
 
 ### `demo-standalone` (CLI)
 

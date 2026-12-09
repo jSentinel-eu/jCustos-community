@@ -22,8 +22,10 @@ import eu.jsentinel.jcustos.bootstrap.BootstrapMode;
 import eu.jsentinel.jcustos.bootstrap.BootstrapStatus;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoJson;
+import eu.jsentinel.jcustos.net.TrustedProxyClientAddressResolver;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -32,6 +34,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -45,6 +48,8 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   private static final String AUTH_HEADER = "Authorization";
   private static final String CONTENT_TYPE = "Content-Type";
   private static final String JSON_CONTENT = "application/json";
+  /** Longest IP literal accepted for {@code X-Forwarded-For}: a full IPv6 address with an IPv4 tail. */
+  private static final int MAX_ADDRESS_LENGTH = 45;
 
   private final BackendConfig config;
   private final HttpClient http;
@@ -81,6 +86,18 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
 
   @Override
   public BootstrapResult createInitialAdmin(BootstrapAdminRequest request) {
+    return createInitialAdmin(request, null);
+  }
+
+  /**
+   * {@inheritDoc}
+   * <p>
+   * An IP literal is sent as the only value of {@code X-Forwarded-For} (SB34).
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public BootstrapResult createInitialAdmin(BootstrapAdminRequest request, String clientAddress) {
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("bootstrapToken", request.bootstrapToken());
     payload.put("username", request.username());
@@ -96,7 +113,7 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
 
     HttpResponse<String> response;
     try {
-      response = send("POST", DemoEndpoints.BOOTSTRAP_ADMIN, null, body);
+      response = send("POST", DemoEndpoints.BOOTSTRAP_ADMIN, null, body, clientAddress);
     } catch (BackendException ex) {
       if (ex.kind() == BackendException.Kind.Transport) {
         return new BootstrapResult.TransportError(ex.getMessage());
@@ -133,12 +150,27 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
 
   @Override
   public LoginResult login(Credentials credentials) {
+    return login(credentials, null);
+  }
+
+  /**
+   * {@inheritDoc}
+   * <p>
+   * An IP literal is sent as the only value of {@code X-Forwarded-For}; anything else -
+   * {@code null}, a host name, a list - sends no such header (SB34). A header the browser
+   * sent is never passed on: this class does not see browser headers at all, it builds the
+   * header from the address the Vaadin tier resolved.
+   *
+   * @since 00.84.30
+   */
+  @Override
+  public LoginResult login(Credentials credentials, String clientAddress) {
     String body = DemoJson.encode(Map.of(
         "username", credentials.username(),
         "password", credentials.password()));
     HttpResponse<String> response;
     try {
-      response = send("POST", DemoEndpoints.LOGIN, null, body);
+      response = send("POST", DemoEndpoints.LOGIN, null, body, clientAddress);
     } catch (BackendException ex) {
       if (ex.kind() == BackendException.Kind.Transport) {
         return new LoginResult.TransportError(ex.getMessage());
@@ -311,9 +343,21 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   // ── Helpers ──────────────────────────────────────────────────
 
   private HttpResponse<String> send(String method, String path, String token, String body) {
+    return send(method, path, token, body, null);
+  }
+
+  /**
+   * @param forwardedFor the browser's address the request is made for, or {@code null};
+   *                     sent as {@code X-Forwarded-For} only when it is an IP literal (SB34)
+   */
+  private HttpResponse<String> send(String method, String path, String token, String body,
+                                    String forwardedFor) {
     HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(config.baseUrl() + path))
         .timeout(config.requestTimeout());
     if (token != null) builder.header(AUTH_HEADER, "Bearer " + token);
+    // SB34: exactly one value, built here - never a header taken over from the browser.
+    forwardableAddress(forwardedFor).ifPresent(address ->
+        builder.setHeader(TrustedProxyClientAddressResolver.X_FORWARDED_FOR, address));
     HttpRequest.BodyPublisher publisher = body == null
         ? HttpRequest.BodyPublishers.noBody()
         : HttpRequest.BodyPublishers.ofString(body);
@@ -326,6 +370,36 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new BackendException(BackendException.Kind.Transport, "interrupted", e);
+    }
+  }
+
+  /**
+   * The address to send as {@code X-Forwarded-For}: the canonical text of an IPv4 or IPv6
+   * literal, parsed without any name lookup. {@code null}, blank text, host names, lists
+   * ({@code "evil, 1.2.3.4"}) and scoped IPv6 addresses yield empty - the header is left out
+   * and the backend counts the attempt against the Vaadin server's own address, as before.
+   *
+   * @param clientAddress the resolved browser address, or {@code null}
+   * @return the literal to forward, or empty
+   */
+  static Optional<String> forwardableAddress(String clientAddress) {
+    if (clientAddress == null) return Optional.empty();
+    String candidate = clientAddress.strip();
+    if (candidate.isEmpty() || candidate.length() > MAX_ADDRESS_LENGTH
+        || candidate.indexOf('%') >= 0) {
+      return Optional.empty();
+    }
+    for (int i = 0; i < candidate.length(); i++) {
+      char c = candidate.charAt(i);
+      boolean literalChar = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+          || (c >= 'A' && c <= 'F') || c == '.' || c == ':';
+      if (!literalChar) return Optional.empty();
+    }
+    try {
+      // InetAddress.ofLiteral never resolves a name: it parses or throws.
+      return Optional.of(InetAddress.ofLiteral(candidate).getHostAddress());
+    } catch (IllegalArgumentException notALiteral) {
+      return Optional.empty();
     }
   }
 

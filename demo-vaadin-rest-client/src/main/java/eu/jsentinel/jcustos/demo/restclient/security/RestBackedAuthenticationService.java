@@ -46,6 +46,15 @@ import java.time.Instant;
  * still stops at the Vaadin layer before issuing yet another HTTP call
  * against the backend; a second policy call from here would reserve and count
  * every attempt twice.
+ * <p>
+ * SB34: the backend call carries the browser's address ({@link
+ * eu.jsentinel.jcustos.demo.restclient.backend.DemoBackendClient#login(Credentials, String)}),
+ * resolved through the registered {@code ClientAddressResolver} before the call. The backend
+ * counts per browser only when it trusts this server's {@code X-Forwarded-For}
+ * ({@code -Djcustos.demo.rest.trusted-proxies}); without that, every user still shares the
+ * backend's per-address counter. The Vaadin tier's own address counter
+ * ({@link DemoPolicyInitListener#newLoginAttemptPolicy()}) only slows a single browser down -
+ * it does not keep it below the backend's block threshold.
  */
 @JCustosAutoService(AuthenticationService.class)
 public class RestBackedAuthenticationService
@@ -57,10 +66,14 @@ public class RestBackedAuthenticationService
       return false;
     }
 
-    LoginResult result = BackendClientProvider.client().login(credentials);
+    // SB34 (CWE-645, CWE-307): resolve the browser's address before the backend call and
+    // hand it on, so the backend throttles and audits per browser instead of counting every
+    // user against the Vaadin server's own address.
+    String clientAddress = currentClientAddress();
+    LoginResult result = BackendClientProvider.client().login(credentials, clientAddress);
     if (result instanceof LoginResult.Authenticated(String token, RemoteUser user)) {
       ClientJCustosContext.setActiveLogin(token, user);
-      auditLoginSucceeded(user, currentClientAddress());
+      auditLoginSucceeded(user, clientAddress);
       return true;
     }
     return false;

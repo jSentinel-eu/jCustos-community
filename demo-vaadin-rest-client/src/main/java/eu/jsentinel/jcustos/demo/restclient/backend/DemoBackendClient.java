@@ -38,9 +38,52 @@ public interface DemoBackendClient {
 
   BootstrapResult createInitialAdmin(BootstrapAdminRequest request);
 
+  /**
+   * Creates the initial administrator on behalf of the browser at {@code clientAddress}
+   * (SB34), so the backend's bootstrap throttle and audit see that browser rather than the
+   * Vaadin server. See {@link #login(Credentials, String)} for how the address travels.
+   * <p>
+   * The default ignores the address and delegates to
+   * {@link #createInitialAdmin(BootstrapAdminRequest)}, so existing implementations keep
+   * compiling.
+   *
+   * @param request       the bootstrap form
+   * @param clientAddress the browser's address as resolved by the Vaadin tier, or
+   *                      {@code null} when unknown
+   * @return the outcome
+   * @since 00.84.30
+   */
+  default BootstrapResult createInitialAdmin(BootstrapAdminRequest request,
+                                             String clientAddress) {
+    return createInitialAdmin(request);
+  }
+
   // ── Authentication ───────────────────────────────────────────
 
   LoginResult login(Credentials credentials);
+
+  /**
+   * Signs in on behalf of the browser at {@code clientAddress} (SB34, CWE-645, CWE-307).
+   * <p>
+   * The Vaadin tier calls the backend for every browser, so without this the backend sees
+   * every sign-in coming from the Vaadin server's own address: its per-address rate limit
+   * and abuse detection count all users together, and 120 sign-ins in an hour - failed or
+   * successful - lock everybody out for 30 minutes. {@link HttpDemoBackendClient} sends the
+   * address as the single value of {@code X-Forwarded-For}; the backend honours it only from
+   * a peer it trusts ({@code -Djcustos.demo.rest.trusted-proxies}).
+   * <p>
+   * The default ignores the address and delegates to {@link #login(Credentials)}, so existing
+   * implementations keep compiling.
+   *
+   * @param credentials   what the user entered
+   * @param clientAddress the browser's address as resolved by the Vaadin tier, or
+   *                      {@code null} when unknown; anything but an IP literal is not sent
+   * @return the outcome
+   * @since 00.84.30
+   */
+  default LoginResult login(Credentials credentials, String clientAddress) {
+    return login(credentials);
+  }
 
   /** @throws BackendException with {@link BackendException.Kind#Unauthenticated} if the token is invalid */
   RemoteUser currentUser(String token);

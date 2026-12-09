@@ -369,8 +369,8 @@ create an administrator. Walkthrough:
 ### `demo-vaadin-rest-client` — Vaadin UI + REST backend
 
 ```bash
-# Terminal 1 — backend (same as the REST demo above)
-mvn -pl :demo-rest exec:java
+# Terminal 1 — backend; trusts X-Forwarded-For from the Vaadin tier on this machine
+mvn -pl :demo-rest exec:java -Djcustos.demo.rest.trusted-proxies=127.0.0.1,::1
 # Prints a bootstrap token to the console.
 
 # Terminal 2 — Vaadin UI
@@ -383,6 +383,17 @@ the token from the backend console, choose a username and password,
 submit — the **Vaadin UI calls** `POST /api/bootstrap/admin` against
 the backend, no in-JVM auth. Then log in. The UI never speaks HTTP
 directly: only the encapsulated `DemoBackendClient` does.
+
+Every sign-in reaches the backend through the Vaadin tier (SB34, since
+00.84.30). The tier therefore forwards the browser's address as the single
+value of `X-Forwarded-For`, and the backend believes it only from the peers
+in `-Djcustos.demo.rest.trusted-proxies`; without the property every user
+shares the tier's address, and 120 sign-ins in an hour lock all of them
+out for 30 minutes. The tier also has its own per-address counter (30
+failures in 15 minutes), but that only slows a single browser down - it
+still gets about 210 failures an hour through, and successful sign-ins are
+not throttled there at all. Only the property above removes the shared
+counter.
 Walkthrough: [`docs/demo-vaadin-rest-client.md`](docs/v00.50.00/demo-vaadin-rest-client.md).
 
 ### `demo-standalone` — Interactive CLI

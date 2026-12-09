@@ -163,6 +163,35 @@ first argument:
 mvn -pl :demo-rest exec:java -Dexec.args="9000"
 ```
 
+### Behind another tier: trusted proxies (SB34, since 00.84.30)
+
+The login rate limit (200 a minute) and the abuse detection (block after
+120 attempts an hour, successful ones included, for 30 minutes) count per
+client address. A tier in front of the server, such as
+`demo-vaadin-rest-client`, reaches it from one address for all of its users. Without further
+configuration they share one counter, and a single anonymous visitor
+spraying 120 sign-ins locks every user out.
+
+Start the server with the addresses of that tier, and it counts and audits
+every sign-in under the browser address the tier forwards in
+`X-Forwarded-For`:
+
+```bash
+mvn -pl :demo-rest exec:java -Djcustos.demo.rest.trusted-proxies=127.0.0.1,::1
+```
+
+- The value lists IP literals or CIDR ranges, comma-separated. An invalid
+  entry refuses the start.
+- Without the property no header is trusted (fail closed), and the start
+  logs a warning that every sign-in through an upstream tier counts against
+  that tier's address.
+- A `ClientAddressResolver` registered already (`META-INF/services`,
+  `JCustosServiceResolver.setClientAddressResolver`) wins; the property is
+  then ignored with a warning.
+- The server binds to loopback only, so trusting `127.0.0.1` lets every
+  local process choose its address. Outside the demo, name the address of
+  the tier in front, never a network.
+
 ### Start the CLI in another terminal
 
 ```bash

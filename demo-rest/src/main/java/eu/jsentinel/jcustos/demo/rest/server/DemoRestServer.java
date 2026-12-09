@@ -45,6 +45,7 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitPolicy;
 
 import java.time.Duration;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
+import eu.jsentinel.jcustos.net.ClientAddressResolver;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
@@ -86,6 +87,8 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Clock;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -130,8 +133,29 @@ import java.util.Optional;
  * does the same for a status change: disabling, locking or marking an account compromised
  * revokes the keys it holds and the keys it issued, next to what
  * {@link RevokingCredentialChangeListener} revokes.
+ * <p>
+ * SB34 (CWE-645, CWE-307, CWE-778): the login rate limit and the abuse detection count per
+ * client address. A tier in front of this server - {@code demo-vaadin-rest-client} - reaches
+ * it from one address for all of its users, so unless the server trusts that tier's
+ * {@code X-Forwarded-For} they share one counter, and 120 sign-ins in an hour (successful ones
+ * included) lock all of them out for 30 minutes. Start the server with
+ * {@code -D}{@value #TRUSTED_PROXIES_PROPERTY}{@code =<address of the tier>}: it then
+ * registers {@link ClientAddressResolver#trustedProxies(java.util.Collection)} for exactly
+ * those peers, unless a {@link ClientAddressResolver} is registered already. Without the
+ * property no header is trusted (fail closed) and the start logs a warning. The server binds
+ * to loopback only, so trusting {@code 127.0.0.1} lets every local process choose its
+ * address; outside the demo, name the address of the tier, never a network.
  */
 public final class DemoRestServer {
+
+  /**
+   * System property with the peers - IP literals or CIDR ranges, comma-separated - whose
+   * {@code X-Forwarded-For} the server honours (SB34): {@value}. For the coupled demo on one
+   * machine {@code 127.0.0.1,::1}.
+   *
+   * @since 00.84.30
+   */
+  public static final String TRUSTED_PROXIES_PROPERTY = "jcustos.demo.rest.trusted-proxies";
 
   /** Demo subjects are keyed on their user name - the key the version store is bumped on. */
   private static final SubjectIdResolver<DemoUser> DEMO_SUBJECT_IDS =
@@ -217,6 +241,8 @@ public final class DemoRestServer {
           + "administrator, or - for a throw-away local instance only - set -D"
           + DemoUserStore.INSECURE_SEED_ACCOUNTS_PROPERTY + "=true.");
     }
+    // SB34: decide whose X-Forwarded-For counts before anything resolves a client address.
+    configureClientAddress(System.getProperty(TRUSTED_PROXIES_PROPERTY));
     DemoUserStore.InsecureSeed seed = !insecureSeedAccounts
         ? DemoUserStore.InsecureSeed.NONE
         : bootstrapMode
@@ -392,6 +418,59 @@ public final class DemoRestServer {
     server.start();
     return new DemoRestServer(server, server.getAddress().getPort(), resolver, sessionStore,
         accountLifecycle, apiKeyStore, versionStore);
+  }
+
+  /**
+   * SB34: registers a {@link ClientAddressResolver} that trusts the peers listed in
+   * {@code trustedProxies}, unless a resolver is registered already. Without peers nothing is
+   * registered - the connection peer stays the client address - and a warning says that every
+   * sign-in through an upstream tier then counts against that tier's address.
+   *
+   * @param trustedProxies comma-separated IP literals or CIDR ranges, or {@code null}
+   * @throws IllegalStateException when an entry is neither an IP literal nor a CIDR range
+   */
+  static void configureClientAddress(String trustedProxies) {
+    List<String> peers = trustedProxies == null
+        ? List.of()
+        : Arrays.stream(trustedProxies.split(","))
+            .map(String::strip)
+            .filter(peer -> !peer.isEmpty())
+            .toList();
+    if (clientAddressResolverRegistered()) {
+      if (!peers.isEmpty()) {
+        HasLogger.staticLogger().warn("-D{} is ignored: a ClientAddressResolver is registered "
+            + "already and decides the client address", TRUSTED_PROXIES_PROPERTY);
+      }
+      return;
+    }
+    if (peers.isEmpty()) {
+      HasLogger.staticLogger().warn("No trusted proxy (-D{}): every sign-in that reaches this "
+          + "server through an upstream tier such as demo-vaadin-rest-client counts against "
+          + "that tier's address. Its users share one login rate limit and one abuse counter, "
+          + "which blocks after 120 attempts an hour - successful ones included - for 30 "
+          + "minutes. Name the tier's address to count per browser.", TRUSTED_PROXIES_PROPERTY);
+      return;
+    }
+    ClientAddressResolver resolver;
+    try {
+      resolver = ClientAddressResolver.trustedProxies(peers);
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException("-D" + TRUSTED_PROXIES_PROPERTY
+          + " must list IP literals or CIDR ranges, comma-separated: " + invalid.getMessage(),
+          invalid);
+    }
+    JCustosServiceResolver.setClientAddressResolver(resolver);
+    HasLogger.staticLogger().info("Trusting X-Forwarded-For from {} (-D{}); requests from "
+        + "these peers are counted and audited under the address they forward",
+        peers, TRUSTED_PROXIES_PROPERTY);
+  }
+
+  private static boolean clientAddressResolverRegistered() {
+    try {
+      return JCustosServiceResolver.findClientAddressResolver().isPresent();
+    } catch (IllegalStateException severalImplementations) {
+      return true;
+    }
   }
 
   private static LoginAttemptPolicy defaultBootstrapAttemptPolicy() {
