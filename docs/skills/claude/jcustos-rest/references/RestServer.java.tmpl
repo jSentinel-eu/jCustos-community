@@ -144,6 +144,7 @@ public final class RestServer implements HasLogger {
         .add("GET", "/api/users", UsersHandler.class, "list")
         .add("POST", "/api/users", UsersHandler.class, "create")
         .add("DELETE", "/api/users/{id}", UsersHandler.class, "delete")
+        .add("PUT", "/api/users/{id}/password", UsersHandler.class, "changePassword")
         .add("POST", "/api/users/{id}/roles/{role}", UsersHandler.class, "assignRole")
         .add("DELETE", "/api/users/{id}/roles/{role}", UsersHandler.class, "revokeRole")
         .build();

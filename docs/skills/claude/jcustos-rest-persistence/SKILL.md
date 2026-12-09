@@ -76,7 +76,7 @@ the Surefire block shipped in `pom-snippet.xml.tmpl`.
 | `UserDirectoryPersistence.java.tmpl` | `security/model/` | shared (pluggable persistence SPI) |
 | `EclipseStoreUserDirectoryPersistence.java.tmpl` | `security/model/` | shared (default impl; uses the `JCustosStoragePair`'s app-side `EmbeddedStorageManager`; lifecycle owned by the pair, V00.74.20+) |
 | `InMemoryUserDirectoryPersistence.java.tmpl` | `security/model/` | shared (test seam) |
-| `PersistentUserDirectory.java.tmpl` | `security/model/` (REPLACES `InMemoryUserDirectory`) | shared (takes `UserDirectoryPersistence` + `PasswordHasher` via ctor) |
+| `PersistentUserDirectory.java.tmpl` | `security/model/` (REPLACES `InMemoryUserDirectory`) | shared (takes `UserDirectoryPersistence` + `PasswordHasher` via ctor; never replaces an account and persists the id high-water mark, SB38) |
 | `UserDirectoryProvider.java.tmpl` | OVERWRITE | shared (IODH-lazy; resolves dir via `AppStoragePaths.userDirectoryDir()`) |
 | `SessionStoreProvider.java.tmpl` | OVERWRITE | NEW (delegates to storage) |
 | `BootstrapHandler.java.tmpl` | `handlers/` | NEW |
@@ -150,6 +150,29 @@ registers `ClientAddressResolver.remoteAddress()` and logs a warning:
 behind a proxy every client then shares the proxy's address and one
 login bucket. An invalid entry refuses the start. The same applies to
 the hardening layer, which keeps this `RestServer`.
+
+## Account uniqueness across restarts (SB38)
+
+`PersistentUserDirectory` follows the layer-1 contract of
+`UserDirectory`: a user name or id in use is refused
+(`UserDirectoryError.USERNAME_TAKEN` / `ID_TAKEN`, `POST /api/users`
+answers 409), and the directory itself refuses to delete the last
+administrator or take the `ADMIN` role from them. Up to 00.84.20 a
+`POST /api/users` with the only administrator's name replaced that
+account, `hasAnyAdministrator()` turned false, the bootstrap guard
+answered 503 on every route and `/api/setup` refused the consumed
+token - the API stayed down until a restart.
+
+`createUser` takes the id from a high-water mark that never goes down.
+The directory passes it with every snapshot to
+`UserDirectoryPersistence.save(snapshot, highestIssuedId)` and reads it
+back with `loadHighestIssuedId()`; `EclipseStoreUserDirectoryPersistence`
+keeps it in `AppUsersRoot.highestIssuedId` and stores it together with
+the users in one commit. A storage written before 00.84.30 loads `0`
+for the new field, and the directory starts from the highest stored id.
+Both methods are `default` methods: a custom persistence written for an
+earlier version keeps compiling, but only remembers the mark across
+restarts once it overrides them.
 
 ## First administrator (JS-SEC-134)
 

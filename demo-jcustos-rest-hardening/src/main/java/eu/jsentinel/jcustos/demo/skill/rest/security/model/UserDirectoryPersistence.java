@@ -51,6 +51,34 @@ public interface UserDirectoryPersistence extends AutoCloseable {
   void save(Map<String, StoredUser> snapshot);
 
   /**
+   * The highest user id the directory has ever issued, as last passed to
+   * {@link #save(Map, long)}. The directory never issues an id at or below
+   * it again, also after a restart and after the account that held it was
+   * deleted (SB38). The default keeps no such value and returns {@code 0};
+   * the directory then falls back to the highest id in {@link #load()}.
+   *
+   * @since 00.84.30
+   */
+  default long loadHighestIssuedId() {
+    return 0L;
+  }
+
+  /**
+   * Persists the snapshot together with the highest id the directory has
+   * ever issued, atomically. The directory calls only this method. The
+   * default ignores the id and delegates to {@link #save(Map)}; an
+   * implementation that overrides it must also override
+   * {@link #loadHighestIssuedId()}.
+   *
+   * @param snapshot         full state to write
+   * @param highestIssuedId  the directory's id high-water mark
+   * @since 00.84.30
+   */
+  default void save(Map<String, StoredUser> snapshot, long highestIssuedId) {
+    save(snapshot);
+  }
+
+  /**
    * Releases any backend resources. Idempotent — calling more than
    * once is safe.
    */

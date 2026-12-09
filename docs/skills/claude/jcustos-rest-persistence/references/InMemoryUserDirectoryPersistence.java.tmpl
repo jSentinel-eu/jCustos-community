@@ -19,6 +19,7 @@ import java.util.Map;
 public final class InMemoryUserDirectoryPersistence implements UserDirectoryPersistence {
 
   private Map<String, StoredUser> state = new LinkedHashMap<>();
+  private long highestIssuedId;
 
   @Override
   public Map<String, StoredUser> load() {
@@ -31,7 +32,19 @@ public final class InMemoryUserDirectoryPersistence implements UserDirectoryPers
   }
 
   @Override
+  public long loadHighestIssuedId() {
+    return highestIssuedId;
+  }
+
+  @Override
+  public void save(Map<String, StoredUser> snapshot, long highestIssuedId) {
+    save(snapshot);
+    this.highestIssuedId = Math.max(this.highestIssuedId, highestIssuedId);
+  }
+
+  @Override
   public void close() {
     state.clear();
+    highestIssuedId = 0L;
   }
 }

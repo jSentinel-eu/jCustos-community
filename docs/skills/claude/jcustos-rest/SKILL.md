@@ -24,7 +24,7 @@ REST app. End state: a running server with:
 - `GET /api/audit` (`@RequiresPermission("audit:read")`)
 - `GET /api/sessions`, `DELETE /api/sessions/{ref}` (`@RequiresPermission("admin:sessions")`;
   a session is named by its `SessionRef`, `sref-…`, never by its token)
-- `GET /api/users`, `POST /api/users`, `DELETE /api/users/{id}`, `POST /api/users/{id}/roles/{role}`, `DELETE /api/users/{id}/roles/{role}` (`@RequiresPermission("admin:roles")`)
+- `GET /api/users`, `POST /api/users`, `DELETE /api/users/{id}`, `PUT /api/users/{id}/password`, `POST /api/users/{id}/roles/{role}`, `DELETE /api/users/{id}/roles/{role}` (`@RequiresPermission("admin:roles")`)
 
 Audit + sessions are in-memory (ring buffer + map). Layer 2
 (`jcustos-rest-persistence`) swaps in Eclipse-Store; Layer 3
@@ -90,6 +90,7 @@ Do this before anything else, and stop when it fails:
 | `Subject.java.tmpl` | `{{BASE_PATH}}/security/model/{{SUBJECT_TYPE}}.java` |
 | `Credentials.java.tmpl` | `{{BASE_PATH}}/security/model/Credentials.java` |
 | `UserDirectory.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectory.java` |
+| `UserDirectoryError.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectoryError.java` |
 | `InMemoryUserDirectory.java.tmpl` | `{{BASE_PATH}}/security/model/InMemoryUserDirectory.java` |
 | `UserDirectoryProvider.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectoryProvider.java` |
 | `AuthorizationRole.java.tmpl` | `{{BASE_PATH}}/security/roles/AuthorizationRole.java` |
@@ -187,6 +188,29 @@ Do this before anything else, and stop when it fails:
   from an earlier version of this skill add the
   `.clientAddress(ClientAddressResolver.trustedProxies(...))` line to
   their own `RestServer`.
+- **An account is never replaced (SB38, 00.84.30).** `UserDirectory`
+  refuses a user name or an id that is already in use and answers with
+  `Result<User, UserDirectoryError>` (`USERNAME_TAKEN`, `ID_TAKEN`,
+  `UNKNOWN_USER`, `LAST_ADMINISTRATOR`); a refused change writes and
+  audits nothing. `createUser(username, password, name, roles)` assigns
+  the id from a counter the directory advances under its own lock and
+  never lowers, so an id is not issued twice and an old token cannot
+  point at a new account. `POST /api/users` with a name in use answers
+  `409 {"error":"user already exists"}`, the existing account, its hash
+  and its tokens untouched. The directory itself refuses to delete the
+  last administrator or to take the `ADMIN` role from them, so no handler
+  can forget the rule; `UsersHandler` keeps its own check as an early
+  409. A compromised account is reset with `PUT /api/users/{id}/password`
+  (`{"password":"..."}`), which keeps the id, writes `PasswordChanged`
+  and revokes the account's tokens, or by deleting it - never by
+  creating it again. Up to 00.84.20 a second `POST /api/users` with the
+  same name replaced the account in the list while the old record kept
+  resolving its open tokens; with the only administrator's name it
+  removed the last administrator, which in the persistence layer turns
+  on the bootstrap guard (503 on every route). Applications rendered
+  from an earlier version of this skill take over `UserDirectory`,
+  `UserDirectoryError`, `InMemoryUserDirectory`, `UsersHandler` and the
+  route line in `RestServer`.
 - **Credential audit events (SB19, 00.84.30).** `InMemoryUserDirectory`
   verifies through `ConstantCostCredentialCheck.verify(...)` with the
   `CredentialAuditPublisher` from

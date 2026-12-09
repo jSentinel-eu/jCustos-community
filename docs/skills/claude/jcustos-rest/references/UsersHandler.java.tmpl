@@ -1,6 +1,7 @@
 package {{BASE_PACKAGE}}.handlers;
 
 import com.svenruppert.dependencies.core.net.HttpStatus;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import com.sun.net.httpserver.HttpExchange;
@@ -9,6 +10,7 @@ import {{BASE_PACKAGE}}.Router;
 import {{BASE_PACKAGE}}.security.TokenStore;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
 import {{BASE_PACKAGE}}.security.model.UserDirectory;
+import {{BASE_PACKAGE}}.security.model.UserDirectoryError;
 import {{BASE_PACKAGE}}.security.model.UserDirectoryProvider;
 import {{BASE_PACKAGE}}.security.roles.AuthorizationRole;
 
@@ -24,6 +26,8 @@ import java.util.Optional;
  * {@code POST /api/users}                     — create
  *     body {@code {"username":"...","password":"...","name":"...","role":"USER"}}
  * {@code DELETE /api/users/{id}}              — delete
+ * {@code PUT /api/users/{id}/password}        — replace the password
+ *     body {@code {"password":"..."}}
  * {@code POST /api/users/{id}/roles/{role}}   — assign role
  * {@code DELETE /api/users/{id}/roles/{role}} — revoke role
  *
@@ -32,8 +36,19 @@ import java.util.Optional;
  * (JS-SEC-132). The last administrator can neither be deleted nor lose
  * the {@code ADMIN} role. A change takes effect for the user's open
  * tokens on their next request: the resolver loads the user per request.
+ *
+ * <p>Creating a user never replaces an account (SB38): a user name in
+ * use answers {@code 409 {"error":"user already exists"}}, and the
+ * directory assigns the id. A compromised account is reset with
+ * {@code PUT /api/users/{id}/password}, which keeps the id and ends the
+ * account's open sessions, or by deleting it — not by creating it again.
+ * The directory enforces both rules and the last-administrator rule
+ * itself; the checks here only answer early.
  */
 public final class UsersHandler {
+
+  /** The 409 message for a refusal that names no operation of its own. */
+  private static final String KEEP_AN_ADMINISTRATOR = "the last administrator must keep the ADMIN role";
 
   private UsersHandler() {
   }
@@ -67,10 +82,34 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "unknown role")));
       return;
     }
-    Long id = nextId();
-    {{SUBJECT_TYPE}} user = new {{SUBJECT_TYPE}}(id, name, EnumSet.of(AuthorizationRole.USER, role));
-    UserDirectoryProvider.directory().addUser(username, password, user);
-    Router.respondJson(exchange, HttpStatus.CREATED.code(), Json.encode(project(user)));
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> created = UserDirectoryProvider.directory()
+        .createUser(username, password, name, EnumSet.of(AuthorizationRole.USER, role));
+    if (refused(exchange, created, KEEP_AN_ADMINISTRATOR)) {
+      return;
+    }
+    Router.respondJson(exchange, HttpStatus.CREATED.code(), Json.encode(project(created.getOrThrow())));
+  }
+
+  @RequiresPermission("admin:roles")
+  public static void changePassword(HttpExchange exchange, JCustosSubject subject) throws IOException {
+    Optional<{{SUBJECT_TYPE}}> existing = userFromPath(exchange);
+    if (existing.isEmpty()) {
+      Router.respond(exchange, HttpStatus.NOT_FOUND.code(), HttpStatus.NOT_FOUND.reason());
+      return;
+    }
+    String password = Json.parseFlat(Router.readBody(exchange)).get("password");
+    if (password == null) {
+      Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(),
+          Json.encode(Map.of("error", "password required")));
+      return;
+    }
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> changed = UserDirectoryProvider.directory()
+        .changePassword(existing.get().id(), password);
+    if (refused(exchange, changed, KEEP_AN_ADMINISTRATOR)) {
+      return;
+    }
+    TokenStore.INSTANCE.revokeAllOf(existing.get().id());
+    Router.respondJson(exchange, HttpStatus.OK.code(), "{\"ok\":true}");
   }
 
   @RequiresPermission("admin:roles")
@@ -85,7 +124,11 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "the last administrator cannot be deleted")));
       return;
     }
-    UserDirectoryProvider.directory().deleteUser(existing.get().id());
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleted = UserDirectoryProvider.directory()
+        .deleteUser(existing.get().id());
+    if (refused(exchange, deleted, "the last administrator cannot be deleted")) {
+      return;
+    }
     TokenStore.INSTANCE.revokeAllOf(existing.get().id());
     Router.respondJson(exchange, HttpStatus.OK.code(), "{\"ok\":true}");
   }
@@ -98,7 +141,11 @@ public final class UsersHandler {
       Router.respond(exchange, HttpStatus.NOT_FOUND.code(), HttpStatus.NOT_FOUND.reason());
       return;
     }
-    UserDirectoryProvider.directory().assignRole(existing.get().id(), role.get());
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> assigned = UserDirectoryProvider.directory()
+        .assignRole(existing.get().id(), role.get());
+    if (refused(exchange, assigned, KEEP_AN_ADMINISTRATOR)) {
+      return;
+    }
     Router.respondJson(exchange, HttpStatus.OK.code(), "{\"ok\":true}");
   }
 
@@ -115,7 +162,11 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "the last administrator cannot lose the ADMIN role")));
       return;
     }
-    UserDirectoryProvider.directory().revokeRole(existing.get().id(), role.get());
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> revoked = UserDirectoryProvider.directory()
+        .revokeRole(existing.get().id(), role.get());
+    if (refused(exchange, revoked, "the last administrator cannot lose the ADMIN role")) {
+      return;
+    }
     Router.respondJson(exchange, HttpStatus.OK.code(), "{\"ok\":true}");
   }
 
@@ -126,11 +177,26 @@ public final class UsersHandler {
             .count() <= 1;
   }
 
-  private static Long nextId() {
-    return UserDirectoryProvider.directory().all()
-        .mapToLong({{SUBJECT_TYPE}}::id)
-        .max()
-        .orElse(0L) + 1L;
+  /**
+   * Answers a refusal of the directory and returns {@code true}, or returns
+   * {@code false} for a success. A taken name or id and the last
+   * administrator answer 409, an account that vanished meanwhile 404.
+   */
+  private static boolean refused(HttpExchange exchange, Result<{{SUBJECT_TYPE}}, UserDirectoryError> result,
+                                 String lastAdministratorMessage) throws IOException {
+    Optional<UserDirectoryError> error = result.fold(user -> Optional.empty(), Optional::of);
+    if (error.isEmpty()) {
+      return false;
+    }
+    if (error.get() == UserDirectoryError.UNKNOWN_USER) {
+      Router.respond(exchange, HttpStatus.NOT_FOUND.code(), HttpStatus.NOT_FOUND.reason());
+      return true;
+    }
+    String message = error.get() == UserDirectoryError.LAST_ADMINISTRATOR
+        ? lastAdministratorMessage
+        : "user already exists";
+    Router.respondJson(exchange, HttpStatus.CONFLICT.code(), Json.encode(Map.of("error", message)));
+    return true;
   }
 
   private static Map<String, Object> project({{SUBJECT_TYPE}} user) {

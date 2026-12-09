@@ -1,7 +1,9 @@
 package eu.jsentinel.jcustos.demo.skill.rest.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.PasswordChanged;
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.audit.UserCreated;
@@ -24,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -60,6 +63,12 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private final Supplier<PasswordHashingService> hashing;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
+  /**
+   * The highest id ever held; persisted with every snapshot and never goes
+   * down, so ids are not reused, also across restarts (SB38). Guarded by
+   * {@code this}.
+   */
+  private long highestIssuedId;
 
   /** Hashes through the pipeline the bootstrap configured. */
   public PersistentUserDirectory(UserDirectoryPersistence persistence) {
@@ -77,10 +86,13 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     this.persistence = Objects.requireNonNull(persistence, "persistence");
     this.hashing = hashing;
     Map<String, StoredUser> snapshot = persistence.load();
-    snapshot.forEach((username, stored) -> {
-      byUsername.put(username, stored);
-      byId.put(stored.user().id(), stored.user());
-    });
+    long highest = persistence.loadHighestIssuedId();
+    for (Map.Entry<String, StoredUser> entry : snapshot.entrySet()) {
+      byUsername.put(entry.getKey(), entry.getValue());
+      byId.put(entry.getValue().user().id(), entry.getValue().user());
+      highest = Math.max(highest, entry.getValue().user().id());
+    }
+    this.highestIssuedId = highest;
     logger().info("PersistentUserDirectory loaded {} user(s)", snapshot.size());
   }
 
@@ -180,15 +192,42 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized void addUser(String username, String plaintextPassword, User user) {
+  public synchronized Result<User, UserDirectoryError> createUser(String username,
+                                                                 String plaintextPassword,
+                                                                 String name,
+                                                                 Set<AuthorizationRole> roles) {
+    Objects.requireNonNull(name, "name");
+    Objects.requireNonNull(roles, "roles");
+    EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
+    roleSet.addAll(roles);
+    return addUser(username, plaintextPassword, new User(highestIssuedId + 1, name, roleSet));
+  }
+
+  /**
+   * SB38: refuses a taken name or id before hashing; an existing account,
+   * its hash and its tokens are never replaced.
+   */
+  @Override
+  public synchronized Result<User, UserDirectoryError> addUser(String username,
+                                                              String plaintextPassword,
+                                                              User user) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
+    Objects.requireNonNull(user.id(), "user.id");
+    if (byUsername.containsKey(username)) {
+      return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+    }
+    if (byId.containsKey(user.id())) {
+      return Result.failure(UserDirectoryError.ID_TAKEN);
+    }
     String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
     byUsername.put(username, new StoredUser(user, hash));
     byId.put(user.id(), user);
+    highestIssuedId = Math.max(highestIssuedId, user.id());
     save();
     audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
+    return Result.success(user);
   }
 
   @Override
@@ -196,51 +235,88 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     if (byUsername.containsKey(username)) {
       throw new IllegalStateException("user already exists: " + username);
     }
+    if (byId.containsKey(user.id())) {
+      throw new IllegalStateException("user id already exists: " + user.id());
+    }
     byUsername.put(username, new StoredUser(user, passwordHash));
     byId.put(user.id(), user);
+    highestIssuedId = Math.max(highestIssuedId, user.id());
     save();
   }
 
   @Override
-  public synchronized void deleteUser(Long id) {
-    User removed = byId.remove(id);
-    if (removed == null) return;
-    String username = byUsername.entrySet().stream()
-        .filter(e -> e.getValue().user().equals(removed))
-        .map(Map.Entry::getKey).findFirst().orElse(null);
-    byUsername.values().removeIf(stored -> stored.user().equals(removed));
-    save();
-    if (username != null) {
-      audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
+  public synchronized Result<User, UserDirectoryError> changePassword(Long id, String plaintextPassword) {
+    Objects.requireNonNull(plaintextPassword, "plaintextPassword");
+    Optional<String> username = usernameOf(id);
+    if (username.isEmpty()) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
     }
+    User user = byId.get(id);
+    String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
+    byUsername.put(username.get(), new StoredUser(user, hash));
+    save();
+    audit(new PasswordChanged(Instant.now(Clock.systemUTC()), username.get()));
+    return Result.success(user);
   }
 
   @Override
-  public synchronized void assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<User, UserDirectoryError> deleteUser(Long id) {
+    User current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
+    Optional<String> username = usernameOf(id);
+    byId.remove(id);
+    byUsername.values().removeIf(stored -> stored.user().equals(current));
+    save();
+    username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, null)));
+    return Result.success(current);
+  }
+
+  @Override
+  public synchronized Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    User current = byId.get(id);
-    if (current == null || current.roles().contains(role)) return;
+    User current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (current.roles().contains(role)) {
+      return Result.success(current);
+    }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.add(role);
-    replace(current, new User(current.id(), current.name(), next));
+    User changed = new User(current.id(), current.name(), next);
+    replace(current, changed);
     save();
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
-  public synchronized void revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    User current = byId.get(id);
-    if (current == null || !current.roles().contains(role)) return;
+    User current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (!current.roles().contains(role)) {
+      return Result.success(current);
+    }
+    if (role == AuthorizationRole.ADMIN && isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.remove(role);
-    replace(current, new User(current.id(), current.name(), next));
+    User changed = new User(current.id(), current.name(), next);
+    replace(current, changed);
     save();
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
@@ -266,7 +342,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private void save() {
     try {
       Map<String, StoredUser> snapshot = new LinkedHashMap<>(byUsername);
-      persistence.save(snapshot);
+      persistence.save(snapshot, highestIssuedId);
     } catch (RuntimeException failure) {
       logger().error("Failed to persist user directory ({} user(s) in memory): {}",
           byUsername.size(), failure.toString(), failure);
@@ -278,6 +354,25 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     byId.put(newUser.id(), newUser);
     byUsername.replaceAll((username, stored) ->
         stored.user().equals(oldUser) ? new StoredUser(newUser, stored.passwordHash()) : stored);
+  }
+
+  /** Whether {@code user} is the only account with the {@code ADMIN} role (SB38). */
+  private boolean isLastAdministrator(User user) {
+    return user.roles().contains(AuthorizationRole.ADMIN)
+        && byUsername.values().stream()
+            .filter(stored -> stored.user().roles().contains(AuthorizationRole.ADMIN))
+            .count() <= 1;
+  }
+
+  private Optional<String> usernameOf(Long id) {
+    User user = id == null ? null : byId.get(id);
+    if (user == null) {
+      return Optional.empty();
+    }
+    return byUsername.entrySet().stream()
+        .filter(e -> e.getValue().user().equals(user))
+        .map(Map.Entry::getKey)
+        .findFirst();
   }
 
   private static EnumSet<AuthorizationRole> roleSetOf(User user) {

@@ -924,6 +924,31 @@ anonymer Absender blockiert jede Anmeldung mit 429. Ein ungültiger Eintrag läs
 ergänzen die Zeile `.clientAddress(ClientAddressResolver.trustedProxies(...))` im eigenen
 `RestServer`.
 
+### REST-Skill-Demos: kein Ersetzen eines Kontos (seit V00.84.30)
+
+Seit **V00.84.30** (SB38, CWE-694, CWE-613, CWE-754) ersetzt `POST /api/users` in den
+REST-Skill-Demos und in den Vorlagen der Skills `jcustos-rest`, `jcustos-rest-persistence` und
+`jcustos-rest-hardening` kein vorhandenes Konto mehr. Ein bereits vergebener Benutzername
+ergibt `409 {"error":"user already exists"}`; Datensatz, Hash und Token des vorhandenen Kontos
+bleiben unverändert. Bis V00.84.20 überschrieb der Aufruf das Konto in der Liste, während der
+alte Datensatz die offenen Token weiter auflöste. Mit dem Namen des einzigen Administrators
+entfernte er den letzten Administrator; in den Varianten `-persistence` und `-hardening`
+antwortete danach jede Route mit 503.
+
+`UserDirectory` gibt die Änderungen als `Result<User, UserDirectoryError>` zurück
+(`USERNAME_TAKEN`, `ID_TAKEN`, `UNKNOWN_USER`, `LAST_ADMINISTRATOR`); eine abgelehnte Änderung
+schreibt und auditiert nichts. Die neue Methode `createUser(username, password, name, roles)`
+vergibt die Id aus einem Zähler, den das Verzeichnis unter seiner Sperre fortschreibt und nie
+zurücksetzt; `PersistentUserDirectory` speichert ihn über
+`UserDirectoryPersistence.save(snapshot, highestIssuedId)` (Default-Methode) mit, sodass auch
+nach einem Neustart keine Id doppelt vergeben wird. Die Sperre für den letzten Administrator
+prüft das Verzeichnis selbst bei `deleteUser` und `revokeRole`. Ein kompromittiertes Konto wird
+über die neue Route `PUT /api/users/{id}/password` (`admin:roles`) zurückgesetzt: Sie behält die
+Id, schreibt `PasswordChanged` und widerruft die Token des Kontos; in der Hardening-Variante
+läuft das Passwort durch `PasswordPreflight`, und `VersionBumper.bump` wird aufgerufen. Aus
+einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `UserDirectory`,
+`UserDirectoryError`, das Verzeichnis, `UsersHandler` und die neue Routenzeile in `RestServer`.
+
 ---
 
 ## 14. Test-Infrastruktur

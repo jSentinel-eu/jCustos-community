@@ -1,12 +1,15 @@
 package eu.jsentinel.jcustos.demo.skill.rest;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectory;
+import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
 
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -42,8 +45,14 @@ final class BreakingUserDirectory implements UserDirectory {
   }
 
   @Override
-  public void addUser(String username, String plaintextPassword, User user) {
-    delegate.addUser(username, plaintextPassword, user);
+  public Result<User, UserDirectoryError> createUser(String username, String plaintextPassword,
+                                                     String name, Set<AuthorizationRole> roles) {
+    return delegate.createUser(username, plaintextPassword, name, roles);
+  }
+
+  @Override
+  public Result<User, UserDirectoryError> addUser(String username, String plaintextPassword, User user) {
+    return delegate.addUser(username, plaintextPassword, user);
   }
 
   @Override
@@ -52,8 +61,13 @@ final class BreakingUserDirectory implements UserDirectory {
   }
 
   @Override
-  public void deleteUser(Long id) {
-    delegate.deleteUser(id);
+  public Result<User, UserDirectoryError> changePassword(Long id, String plaintextPassword) {
+    return delegate.changePassword(id, plaintextPassword);
+  }
+
+  @Override
+  public Result<User, UserDirectoryError> deleteUser(Long id) {
+    return delegate.deleteUser(id);
   }
 
   @Override
@@ -62,13 +76,13 @@ final class BreakingUserDirectory implements UserDirectory {
   }
 
   @Override
-  public void assignRole(Long id, AuthorizationRole role) {
-    delegate.assignRole(id, role);
+  public Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
+    return delegate.assignRole(id, role);
   }
 
   @Override
-  public void revokeRole(Long id, AuthorizationRole role) {
-    delegate.revokeRole(id, role);
+  public Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
+    return delegate.revokeRole(id, role);
   }
 
   @Override

@@ -68,6 +68,7 @@ class SkillTemplateParityTest {
     java("SessionStoreProvider", "security/SessionStoreProvider", targets);
     java("InMemoryUserDirectory", "security/model/InMemoryUserDirectory", targets);
     java("UserDirectory", "security/model/UserDirectory", targets);
+    java("UserDirectoryError", "security/model/UserDirectoryError", targets);
     java("UserDirectoryProvider", "security/model/UserDirectoryProvider", targets);
     java("Credentials", "security/model/Credentials", targets);
     java("AuthenticationService", "security/services/MyAuthenticationService", targets);

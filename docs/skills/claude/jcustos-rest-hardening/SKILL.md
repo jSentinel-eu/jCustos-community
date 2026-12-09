@@ -64,7 +64,7 @@ Do this before anything else, and stop when it fails:
 | `VersionBumper.java.tmpl` | `security/services/` | shared |
 | `PasswordPreflight.java.tmpl` | `security/services/` | shared |
 | `HardeningBootstrapExtension.java.tmpl` | `security/bootstrap/` | NEW (Argon2id + securityVersion + preflight for the first admin) |
-| `UsersHandler.java.tmpl` | OVERWRITE | NEW (VersionBumper.bump after role mutations) |
+| `UsersHandler.java.tmpl` | OVERWRITE | NEW (VersionBumper.bump after every change to an existing account; PasswordPreflight on create and password change) |
 | `services-JCustosVersionStore.tmpl` | META-INF/services | shared |
 | `services-SubjectIdResolver.tmpl` | META-INF/services | shared |
 
@@ -78,6 +78,20 @@ User makes any request
   → RestJCustosVersionFilter compares snapshot vs current
     → mismatch → 401 + audit SessionStale event
 ```
+
+## Creating and resetting accounts (SB38)
+
+The hardening `UsersHandler` keeps the layer-1 rules: `POST /api/users`
+with a user name in use answers `409 {"error":"user already exists"}`
+and leaves the existing account, its hash and its tokens alone; the
+directory assigns the id and refuses to drop the last administrator.
+`create` bumps no version - the new account has a fresh id and no
+session. `PUT /api/users/{id}/password` runs the password through
+`PasswordPreflight` (422 on refusal), keeps the id, then calls
+`VersionBumper.bump(user)` and `TokenStore.INSTANCE.revokeAllOf(id)`:
+the account's open token is gone and answers 401 on its next request.
+Reset a compromised account this way or by deleting it, never by
+creating it again.
 
 ## Account shutdown and tokens (SB08)
 

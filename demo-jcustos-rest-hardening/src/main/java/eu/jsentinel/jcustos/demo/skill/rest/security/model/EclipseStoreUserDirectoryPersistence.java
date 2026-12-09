@@ -22,6 +22,12 @@ public final class EclipseStoreUserDirectoryPersistence
 
   public static final class AppUsersRoot {
     public Map<String, StoredUser> byUsername = new LinkedHashMap<>();
+    /**
+     * The highest user id ever issued (SB38). A storage written before
+     * 00.84.30 has no such field; Eclipse-Store's legacy type mapping then
+     * loads {@code 0}, and the directory falls back to the highest stored id.
+     */
+    public long highestIssuedId;
   }
 
   private final EmbeddedStorageManager manager;
@@ -55,6 +61,23 @@ public final class EclipseStoreUserDirectoryPersistence
     root.byUsername.clear();
     root.byUsername.putAll(snapshot);
     manager.store(root.byUsername);
+  }
+
+  @Override
+  public long loadHighestIssuedId() {
+    return root.highestIssuedId;
+  }
+
+  /** Stores the users and the id high-water mark in one commit (SB38). */
+  @Override
+  public void save(Map<String, StoredUser> snapshot, long highestIssuedId) {
+    if (closed.get()) {
+      throw new IllegalStateException("persistence is closed");
+    }
+    root.byUsername.clear();
+    root.byUsername.putAll(snapshot);
+    root.highestIssuedId = Math.max(root.highestIssuedId, highestIssuedId);
+    manager.storeAll(root.byUsername, root);
   }
 
   @Override

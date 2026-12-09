@@ -17,10 +17,10 @@ import java.util.Optional;
  * Bearer token on its next request with
  * {@code 401 + WWW-Authenticate: SessionStale}.
  *
- * <p>Call sites: every role-mutating operation in
- * {@code UsersHandler} — {@code assignRole}, {@code revokeRole},
- * {@code delete}. The bumper itself is a no-op when the SPI is
- * absent — so the call sites can stay unconditional.
+ * <p>Call sites: every operation in {@code UsersHandler} that changes
+ * an existing account — {@code assignRole}, {@code revokeRole},
+ * {@code delete}, {@code changePassword}. The bumper itself is a no-op
+ * when the SPI is absent — so the call sites can stay unconditional.
  */
 public final class VersionBumper implements HasLogger {
 
