@@ -563,7 +563,7 @@ No module fell more than 3 pp under its baseline. `jCustos-vaadin` first measure
 
 ## Tests
 
-The community reactor runs 6887 tests in 51 modules, 46 of them skipped; the enterprise reactor runs 861 tests in
+The community reactor runs 6907 tests in 51 modules, 46 of them skipped; the enterprise reactor runs 861 tests in
 12 modules. None fails. Counted as `<testcase>` elements of the Surefire reports.
 
 ## Upgrading
