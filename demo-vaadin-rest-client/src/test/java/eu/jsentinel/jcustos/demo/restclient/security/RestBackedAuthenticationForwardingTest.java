@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.demo.restclient.security;
 
 import com.vaadin.flow.internal.CurrentInstance;
+import com.vaadin.flow.server.VaadinRequest;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.demo.restclient.RecordingBackend;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendClientProvider;
@@ -51,6 +52,8 @@ class RestBackedAuthenticationForwardingTest {
 
   private RecordingBackend backend;
   private ClientAddressResolver previousResolver;
+  // CurrentInstance holds the bound request weakly; this field keeps it reachable.
+  private VaadinRequest browserRequest;
 
   @BeforeEach
   void start() throws IOException {
@@ -63,6 +66,7 @@ class RestBackedAuthenticationForwardingTest {
   @AfterEach
   void stop() {
     CurrentInstance.clearAll();
+    browserRequest = null;
     JCustosServiceResolver.setClientAddressResolver(previousResolver);
     BackendClientProvider.reset();
     backend.close();
@@ -72,7 +76,7 @@ class RestBackedAuthenticationForwardingTest {
   @DisplayName("checkCredentials sends the browser's address as the only X-Forwarded-For value")
   void checkCredentialsForwardsTheBrowserAddress() {
     // the browser's own X-Forwarded-For must not travel on: the resolver trusts no proxy here
-    RecordingBackend.bindBrowserRequest(BROWSER, Map.of(
+    browserRequest = RecordingBackend.bindBrowserRequest(BROWSER, Map.of(
         TrustedProxyClientAddressResolver.X_FORWARDED_FOR, List.of("198.51.100.66, 192.0.2.1")));
 
     assertFalse(new RestBackedAuthenticationService()
@@ -86,7 +90,7 @@ class RestBackedAuthenticationForwardingTest {
   void checkCredentialsUsesTheRegisteredResolver() {
     JCustosServiceResolver.setClientAddressResolver(
         ClientAddressResolver.trustedProxies(List.of("127.0.0.1")));
-    RecordingBackend.bindBrowserRequest("127.0.0.1", Map.of(
+    browserRequest = RecordingBackend.bindBrowserRequest("127.0.0.1", Map.of(
         TrustedProxyClientAddressResolver.X_FORWARDED_FOR, List.of(BROWSER)));
 
     new RestBackedAuthenticationService().checkCredentials(new Credentials("alice", "wrong"));

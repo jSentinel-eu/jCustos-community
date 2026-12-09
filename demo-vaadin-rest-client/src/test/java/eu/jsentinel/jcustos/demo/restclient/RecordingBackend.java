@@ -102,10 +102,15 @@ public final class RecordingBackend implements AutoCloseable {
    * request is a JDK dynamic proxy that answers the peer address and the given headers; every
    * other method returns {@code null}, {@code false} or zero.
    *
+   * <p>{@link CurrentInstance} holds the request only through a weak reference, so the caller
+   * must keep the returned request reachable until the code under test has run; otherwise a
+   * garbage collection in between unbinds it.
+   *
    * @param remoteAddress the connection peer
    * @param headers       header lines the browser sent
+   * @return the bound request, to be kept reachable by the caller
    */
-  public static void bindBrowserRequest(String remoteAddress, Map<String, List<String>> headers) {
+  public static VaadinRequest bindBrowserRequest(String remoteAddress, Map<String, List<String>> headers) {
     VaadinRequest request = (VaadinRequest) Proxy.newProxyInstance(
         RecordingBackend.class.getClassLoader(), new Class<?>[] {VaadinRequest.class},
         (proxy, method, args) -> switch (method.getName()) {
@@ -121,6 +126,7 @@ public final class RecordingBackend implements AutoCloseable {
           default -> defaultValue(method.getReturnType());
         });
     CurrentInstance.set(VaadinRequest.class, request);
+    return request;
   }
 
   private static Object defaultValue(Class<?> type) {

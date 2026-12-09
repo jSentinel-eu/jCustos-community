@@ -21,6 +21,7 @@ import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.internal.CurrentInstance;
+import com.vaadin.flow.server.VaadinRequest;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
 import eu.jsentinel.jcustos.demo.restclient.RecordingBackend;
@@ -54,6 +55,11 @@ class SetupViewForwardingTest {
 
   private RecordingBackend backend;
   private ClientAddressResolver previousResolver;
+  // CurrentInstance holds the current UI and request only weakly. Without these fields a
+  // garbage collection during the backend round trip clears UI.getCurrent(), and the
+  // notification the view then opens fails with "No currently active UI found".
+  private UI ui;
+  private VaadinRequest browserRequest;
 
   @BeforeEach
   void start() throws IOException {
@@ -66,6 +72,8 @@ class SetupViewForwardingTest {
   @AfterEach
   void stop() {
     CurrentInstance.clearAll();
+    ui = null;
+    browserRequest = null;
     JCustosServiceResolver.setClientAddressResolver(previousResolver);
     BackendClientProvider.reset();
     backend.close();
@@ -74,10 +82,12 @@ class SetupViewForwardingTest {
   @Test
   @DisplayName("submitting the form sends the browser's address as the only X-Forwarded-For value")
   void submitForwardsTheBrowserAddress() {
-    UI.setCurrent(new UI());
-    RecordingBackend.bindBrowserRequest(BROWSER, Map.of(
+    ui = new UI();
+    UI.setCurrent(ui);
+    browserRequest = RecordingBackend.bindBrowserRequest(BROWSER, Map.of(
         TrustedProxyClientAddressResolver.X_FORWARDED_FOR, List.of("203.0.113.66")));
     SetupView view = new SetupView();
+    ui.add(view);
 
     passwordField(view, "Bootstrap token").setValue("not-the-token");
     passwordField(view, "New password").setValue("verystrong-1");
