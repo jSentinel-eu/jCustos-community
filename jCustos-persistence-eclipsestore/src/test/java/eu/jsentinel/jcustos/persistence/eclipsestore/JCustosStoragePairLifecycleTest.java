@@ -17,9 +17,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Clock;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -90,15 +93,17 @@ class JCustosStoragePairLifecycleTest {
   void phase2Failure_pure() {
     Path frameworkDir = tempDir.resolve("fw");
     Path appDir       = tempDir.resolve("app");
-    EmbeddedStorageManager realFrameworkMgr =
+    EclipseStoreJCustosStorage.StartedStorage started =
         EclipseStoreJCustosStorage.initStorageManager(frameworkDir);
+    EmbeddedStorageManager realFrameworkMgr = started.manager();
     RuntimeException boom = new RuntimeException("phase 2 boom");
     EmbeddedStorageManager failingFrameworkMgr =
         ShutdownFailingStorageManager.wrap(realFrameworkMgr, boom);
     // Wrap the failing manager into the facade — package-private ctor
-    // gives us direct injection.
-    EclipseStoreJCustosStorage framework =
-        new EclipseStoreJCustosStorage(failingFrameworkMgr);
+    // gives us direct injection, the directory lock included.
+    EclipseStoreJCustosStorage framework = new EclipseStoreJCustosStorage(failingFrameworkMgr,
+        EclipseStoreJCustosStorage.DEFAULT_MAX_ENTRIES_PER_STORE, Clock.systemUTC(),
+        List.of(started.lock()));
     EmbeddedStorageManager app = EmbeddedStorage.start(appDir);
 
     JCustosStoragePair pair = new JCustosStoragePair(
@@ -111,6 +116,9 @@ class JCustosStoragePairLifecycleTest {
         "no Phase-1 failure expected — getSuppressed must be empty");
     // App was shut down by Phase 1.
     assertTrue(app.isShutdown(), "app must be shut down by Phase 1");
+    // SB58: the directory lock is released although the shutdown threw
+    assertFalse(started.lock().isHeld(),
+        "a failed framework shutdown must still release the directory lock");
 
     // Clean up the real framework manager.
     realFrameworkMgr.shutdown();
@@ -120,8 +128,9 @@ class JCustosStoragePairLifecycleTest {
   void bothPhasesFail_phase2SuppressedOntoPhase1() {
     Path frameworkDir = tempDir.resolve("fw");
     Path appDir       = tempDir.resolve("app");
-    EmbeddedStorageManager realFrameworkMgr =
+    EclipseStoreJCustosStorage.StartedStorage started =
         EclipseStoreJCustosStorage.initStorageManager(frameworkDir);
+    EmbeddedStorageManager realFrameworkMgr = started.manager();
     EmbeddedStorageManager realApp = EmbeddedStorage.start(appDir);
 
     RuntimeException phase1Boom = new RuntimeException("phase 1 boom");
@@ -150,6 +159,7 @@ class JCustosStoragePairLifecycleTest {
     // Clean up real underlying managers (their wrappers refused).
     realApp.shutdown();
     realFrameworkMgr.shutdown();
+    started.lock().close();
   }
 
   @Test

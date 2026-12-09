@@ -17,11 +17,42 @@ own memory turns every limit into "limit × number of nodes" and every single-us
 ## Eclipse Store is not a cluster store
 
 `jCustos-persistence-eclipsestore` opens an **embedded** storage: one `EmbeddedStorageManager` in
-one process, on a local directory that the process locks, owns and restricts to its own user, with
-reads and writes serialised by a lock inside the JVM (`EclipseStoreJCustosStorage`). A second
-process cannot open the same directory, and nothing replicates it. Use it to keep lockouts,
-sessions and tokens across a **restart of a single node**. For several nodes, every store listed
-below needs an implementation over a service that all nodes share.
+one process, on a local directory that the process owns and restricts to its own user, with reads
+and writes serialised by a lock inside the JVM (`EclipseStoreJCustosStorage`). Nothing replicates
+it. Use it to keep lockouts, sessions and tokens across a **restart of a single node**. For several
+nodes, every store listed below needs an implementation over a service that all nodes share.
+
+### One process per storage directory
+
+Since 00.84.30 every jCustos storage takes an operating-system lock on its directory before Eclipse
+Store starts: an exclusive lock on the file `.jcustos.lock` in the directory (`StorageDirectoryLock`,
+both halves of a `JCustosStorageFactory` pair, and the Enterprise event and audit-chain storages).
+A second process that opens a directory which is in use fails at start-up with
+`IllegalStateException` `persistence/storage-in-use` and opens nothing; a lock that cannot be taken
+at all fails with `persistence/storage-lock-failed`. `close()` releases the lock after the storage
+has shut down, and the operating system releases it when the process ends, however it ends, so a
+killed process leaves no stale lock behind. The file itself stays in the directory.
+
+Up to 00.84.20 there was no such lock, although this guide said so: a second process opened a
+running storage without a word, the two processes went on with diverging copies of the security
+state, and the one that wrote second could store nothing any more until it was restarted — a
+session revoked there stayed active in the other process.
+
+Operating rules that follow from it:
+
+- **No overlapping instances on one directory.** In Kubernetes use `strategy: Recreate` or a
+  StatefulSet with one replica — the default `RollingUpdate` starts the new pod while the old one
+  still holds the directory, and the new pod now fails to start instead of corrupting the state.
+  The same holds for blue/green switches and for a service manager that starts the next process
+  before the previous one has ended. A start may also wait and retry until the lock is free.
+- **Maintenance tools** that use the jCustos API on a storage directory run while the application
+  is stopped; against a running one they are refused.
+- **Local volumes only.** The lock is an advisory lock of the operating system. It is reliable on
+  local filesystems; on network filesystems (NFS, SMB) it depends on the server and the mount
+  options, so do not rely on it there.
+- A write that fails because the storage files changed underneath the process — something wrote
+  to the directory around the lock — is logged at ERROR level as `persistence/storage-diverged`;
+  restart that process on a directory only it uses.
 
 ## State the nodes must share
 

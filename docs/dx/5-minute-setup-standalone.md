@@ -204,4 +204,7 @@ StandaloneSecurity.bootstrap()
 
 The pair's two-phase `close()` shuts the app storage down first and
 the framework storage second; the framework close-attempt always
-runs so its lock file is released even if app shutdown throws.
+runs so the directory locks (`.jcustos.lock`, since 00.84.30) are
+released even if app shutdown throws. A second process on the same
+directory fails at start-up with `persistence/storage-in-use` — run
+one instance per storage directory.

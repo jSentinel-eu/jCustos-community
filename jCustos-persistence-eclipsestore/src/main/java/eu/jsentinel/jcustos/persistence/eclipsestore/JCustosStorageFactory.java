@@ -24,6 +24,7 @@ import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -119,7 +120,12 @@ public final class JCustosStorageFactory {
    * @throws IllegalStateException    {@code persistence/storage-permissions} when a storage
    *                                  directory cannot be restricted to its owner on POSIX,
    *                                  {@code persistence/foreign-root} when the framework
-   *                                  directory holds another application's storage (JS-SEC-136)
+   *                                  directory holds another application's storage (JS-SEC-136),
+   *                                  {@code persistence/storage-in-use} when another process — or
+   *                                  another storage of this JVM — holds the framework or the app
+   *                                  directory open, {@code persistence/storage-lock-failed} when
+   *                                  a directory lock cannot be taken (SB58); nothing is left
+   *                                  open then
    * @since 00.84.00
    */
   public static JCustosStoragePair openAt(Path parent, StorageLayout layout,
@@ -133,24 +139,36 @@ public final class JCustosStorageFactory {
 
     Path frameworkDir = parent.resolve(layout.frameworkSubdir());
 
-    EmbeddedStorageManager frameworkMgr = null;
-    EmbeddedStorageManager appMgr       = null;
+    EclipseStoreJCustosStorage.StartedStorage framework = null;
+    StorageDirectoryLock appLock = null;
+    EmbeddedStorageManager appMgr = null;
     try {
-      frameworkMgr = EclipseStoreJCustosStorage.initStorageManager(frameworkDir);
-      appMgr       = EmbeddedStorage.start(appDir);
+      framework = EclipseStoreJCustosStorage.initStorageManager(frameworkDir);
+      // SB58 (CWE-667, CWE-362): the app half is locked against other processes as well
+      appLock = StorageDirectoryLock.acquire(appDir);
+      appMgr  = EmbeddedStorage.start(appDir);
       StorageTreeHardening.restrictStorageFiles(appDir, "persistence/storage-permissions");
+      // The framework facade releases both locks in its close(), after the shutdown - Phase 2
+      // of JCustosStoragePair.close() always runs, after the app storage has shut down.
       return new JCustosStoragePair(
-          new EclipseStoreJCustosStorage(frameworkMgr, maxEntriesPerStore, Clock.systemUTC()),
+          new EclipseStoreJCustosStorage(framework.manager(), maxEntriesPerStore,
+              Clock.systemUTC(), List.of(framework.lock(), appLock)),
           appMgr,
           parent,
           layout,
           new AtomicBoolean(false));
     } catch (RuntimeException openFailure) {
-      // Roll back any half-opened manager. The original failure is the
-      // one consumers care about; secondary shutdown failures get
-      // swallowed by safelyShutdown so they cannot mask the primary.
+      // Roll back any half-opened manager and release the locks taken so far. The original
+      // failure is the one consumers care about; secondary shutdown failures get swallowed by
+      // safelyShutdown so they cannot mask the primary.
       safelyShutdown(appMgr);
-      safelyShutdown(frameworkMgr);
+      if (appLock != null) {
+        appLock.close();
+      }
+      if (framework != null) {
+        safelyShutdown(framework.manager());
+        framework.lock().close();
+      }
       throw openFailure;
     }
   }

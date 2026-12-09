@@ -1,9 +1,13 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.security.model;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.persistence.eclipsestore.StorageDirectoryLock;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -30,9 +34,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       serialization would.</li>
  * </ul>
  *
- * <p>Single writer per JVM (Eclipse-Store invariant). Multiple
- * instances pointing at the same directory throw on
- * {@link #EclipseStoreUserDirectoryPersistence(Path) construction}.
+ * <p>One writer per directory: the constructor takes the jCustos
+ * directory lock ({@link StorageDirectoryLock}, file {@code .jcustos.lock})
+ * before Eclipse Store starts, so a second instance — in this JVM or in
+ * another process — throws {@code persistence/storage-in-use} on
+ * {@link #EclipseStoreUserDirectoryPersistence(Path) construction}
+ * (SB58: without the lock a second process opened the directory and the
+ * two diverged). {@link #close()} releases the lock after the shutdown.
  */
 public final class EclipseStoreUserDirectoryPersistence
     implements UserDirectoryPersistence, HasLogger {
@@ -46,12 +54,25 @@ public final class EclipseStoreUserDirectoryPersistence
   }
 
   private final EmbeddedStorageManager manager;
+  private final StorageDirectoryLock directoryLock;
   private final AppUsersRoot root;
   private final AtomicBoolean closed = new AtomicBoolean(false);
 
   public EclipseStoreUserDirectoryPersistence(Path storageDirectory) {
     Objects.requireNonNull(storageDirectory, "storageDirectory");
-    this.manager = EmbeddedStorage.start(storageDirectory);
+    try {
+      Files.createDirectories(storageDirectory);
+    } catch (IOException notCreated) {
+      throw new UncheckedIOException(notCreated);
+    }
+    // SB58: one process per directory - the lock is taken before Eclipse Store starts
+    this.directoryLock = StorageDirectoryLock.acquire(storageDirectory);
+    try {
+      this.manager = EmbeddedStorage.start(storageDirectory);
+    } catch (RuntimeException | Error startFailure) {
+      directoryLock.close();
+      throw startFailure;
+    }
     Object existing = manager.root();
     if (existing instanceof AppUsersRoot loaded) {
       this.root = loaded;
@@ -87,6 +108,8 @@ public final class EclipseStoreUserDirectoryPersistence
       } catch (RuntimeException failure) {
         logger().warn("EclipseStoreUserDirectoryPersistence shutdown failed: {}",
             failure.toString());
+      } finally {
+        directoryLock.close();
       }
     }
   }

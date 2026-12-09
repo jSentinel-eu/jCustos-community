@@ -40,13 +40,6 @@ class EclipseStoreJCustosStorageTest {
     }
   }
 
-  /**
-   * Eclipse Store enforces single-JVM single-open semantics via a
-   * file lock under the storage directory. Opening the same directory
-   * twice from the same JVM must fail on the second open. The test
-   * documents that contract and protects the V00.74.20 refactor from
-   * silently weakening it.
-   */
   @Test
   void closeIsIdempotent() {
     // R033: the Javadoc promises a safe-to-call-twice close(); a second call

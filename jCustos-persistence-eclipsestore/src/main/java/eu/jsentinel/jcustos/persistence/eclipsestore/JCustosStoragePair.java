@@ -46,10 +46,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       throwable.</li>
  * </ol>
  *
- * <p>The invariant — "Phase 2 always runs" — exists so the framework
- * storage's lock file is released even when the app's shutdown logic
- * misbehaves. Without it a buggy app could leave the framework data
- * inaccessible until the JVM exits.
+ * <p>The invariant — "Phase 2 always runs" — exists so the directory
+ * locks are released even when the app's shutdown logic misbehaves.
+ * Since 00.84.30 (SB58) both directories of a pair carry an
+ * operating-system lock ({@link StorageDirectoryLock}, file
+ * {@value StorageDirectoryLock#LOCK_FILE_NAME}), and a second process that
+ * opens the same parent is refused with
+ * {@value StorageDirectoryLock#STORAGE_IN_USE_CODE}. The framework storage
+ * releases both locks in Phase 2, after its own shutdown — the app
+ * directory therefore stays locked until the pair, not only
+ * {@link #app()}, is closed. Without the invariant a buggy app could leave
+ * both directories locked until the process exits.
  *
  * <p>{@code close()} is <strong>idempotent</strong>: a second call is
  * a no-op (Konzept §6 code {@code persistence/storage-pair-double-close},

@@ -39,6 +39,7 @@ import org.eclipse.serializer.persistence.types.Storer;
 import org.eclipse.store.afs.nio.types.NioFileSystem;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
+import org.eclipse.store.storage.exceptions.StorageExceptionIoWriting;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -104,6 +105,15 @@ import static java.util.Objects.requireNonNull;
  * is refused with {@code persistence/foreign-root}; it is never replaced by
  * an empty one. On POSIX the directory has to belong to the process user and
  * is restricted to {@code 0700}, see {@link StorageTreeHardening}.</p>
+ *
+ * <h2>One process per directory (SB58)</h2>
+ * <p>Opening takes an operating-system lock on the storage directory
+ * ({@link StorageDirectoryLock}, file {@value StorageDirectoryLock#LOCK_FILE_NAME}) before
+ * Eclipse Store starts, and {@link #close()} releases it after the shutdown. A directory that
+ * another process — or another storage of this JVM — holds open is refused with
+ * {@value StorageDirectoryLock#STORAGE_IN_USE_CODE}. Until 00.84.30 a second process opened a
+ * running storage without a word, and the two processes went on with diverging copies of the
+ * security state.</p>
  */
 @ExperimentalJCustosApi
 public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogger {
@@ -122,6 +132,37 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   private static final String STORAGE_PERMISSIONS_CODE = "persistence/storage-permissions";
   private static final String BACKUP_PERMISSIONS_CODE = "persistence/backup-permissions";
 
+  /**
+   * Stable code of the log line that reports a write the storage channel refused because the
+   * files changed underneath it (SB58): most likely another process wrote to the directory.
+   */
+  static final String STORAGE_DIVERGED_CODE = "persistence/storage-diverged";
+
+  /**
+   * An Eclipse-Store manager that was started together with the lock of its directory (SB58).
+   * The lock has to outlive the manager: release it after the shutdown.
+   *
+   * @param manager the started manager
+   * @param lock    the held lock of the manager's directory
+   */
+  record StartedStorage(EmbeddedStorageManager manager, StorageDirectoryLock lock) {
+    StartedStorage {
+      requireNonNull(manager, "manager");
+      requireNonNull(lock, "lock");
+    }
+
+    /** Roll-back of an open: shuts the manager down, then releases the lock. */
+    void abandon(Throwable failure) {
+      try {
+        manager.shutdown();
+      } catch (RuntimeException secondary) {
+        failure.addSuppressed(secondary);
+      } finally {
+        lock.close();
+      }
+    }
+  }
+
   private final EmbeddedStorageManager manager;
   private final EclipseStoreJCustosRoot root;
   private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
@@ -129,6 +170,8 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   private final Set<Object> changed = Collections.newSetFromMap(new IdentityHashMap<>());
   private final int maxEntries;
   private final Clock clock;
+  /** Directory locks released by {@link #close()} after the shutdown (SB58). */
+  private final List<StorageDirectoryLock> directoryLocks;
   private boolean closed;
 
   /**
@@ -153,6 +196,19 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * @param clock      time source for what a full store considers expired
    */
   EclipseStoreJCustosStorage(EmbeddedStorageManager manager, int maxEntries, Clock clock) {
+    this(manager, maxEntries, clock, List.of());
+  }
+
+  /**
+   * @param manager        started Eclipse-Store manager
+   * @param maxEntries     bound of each request-keyed store
+   * @param clock          time source for what a full store considers expired
+   * @param directoryLocks locks this storage releases in {@link #close()} after the shutdown;
+   *                       the caller releases them itself when this constructor throws
+   */
+  EclipseStoreJCustosStorage(EmbeddedStorageManager manager, int maxEntries, Clock clock,
+                             List<StorageDirectoryLock> directoryLocks) {
+    this.directoryLocks = List.copyOf(directoryLocks);
     this.manager = manager;
     this.maxEntries = CapacityBound.requirePositiveCapacity(maxEntries);
     this.clock = requireNonNull(clock, "clock must not be null");
@@ -188,9 +244,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    *                         be created if missing
    * @return a started storage facade
    * @throws IllegalStateException {@code persistence/storage-permissions}
-   *     when the directory cannot be restricted to its owner on POSIX, or
+   *     when the directory cannot be restricted to its owner on POSIX,
    *     {@code persistence/foreign-root} when it holds another application's
-   *     storage (JS-SEC-136)
+   *     storage (JS-SEC-136), {@code persistence/storage-in-use} when another
+   *     process — or another storage of this JVM — holds the directory open,
+   *     or {@code persistence/storage-lock-failed} when its lock cannot be
+   *     taken (SB58)
    */
   public static EclipseStoreJCustosStorage openAt(Path storageDirectory) {
     return openAt(storageDirectory, DEFAULT_MAX_ENTRIES_PER_STORE);
@@ -218,16 +277,14 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
                                            Clock clock) {
     requireNonNull(storageDirectory, "storageDirectory must not be null");
     CapacityBound.requirePositiveCapacity(maxEntriesPerStore);
-    EmbeddedStorageManager manager = initStorageManager(storageDirectory);
+    StartedStorage started = initStorageManager(storageDirectory);
     try {
-      return new EclipseStoreJCustosStorage(manager, maxEntriesPerStore, clock);
+      return new EclipseStoreJCustosStorage(started.manager(), maxEntriesPerStore, clock,
+          List.of(started.lock()));
     } catch (RuntimeException adoptFailure) {
-      // release the directory lock; the failure of the adoption is what the caller needs
-      try {
-        manager.shutdown();
-      } catch (RuntimeException secondary) {
-        adoptFailure.addSuppressed(secondary);
-      }
+      // shut the manager down and release the directory lock (SB58); the failure of the
+      // adoption is what the caller needs
+      started.abandon(adoptFailure);
       throw adoptFailure;
     }
   }
@@ -239,10 +296,17 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * same init shape for the framework half of a storage pair without
    * also triggering the root-bootstrap that the constructor performs.
    *
+   * <p>SB58 (CWE-667, CWE-362): the directory is locked against other processes
+   * ({@link StorageDirectoryLock}) after the permission check and before Eclipse Store starts;
+   * the lock is returned with the manager and has to be released after its shutdown.
+   *
    * @param dir storage directory; will be created if missing
-   * @return a started {@link EmbeddedStorageManager}
+   * @return the started {@link EmbeddedStorageManager} with the lock of its directory
+   * @throws IllegalStateException {@code persistence/storage-in-use} or
+   *     {@code persistence/storage-lock-failed} when the directory cannot be locked; nothing
+   *     was started then
    */
-  static EmbeddedStorageManager initStorageManager(Path dir) {
+  static StartedStorage initStorageManager(Path dir) {
     // JS-SEC-038 (CWE-276): harden owner-only before EmbeddedStorage.start so the framework
     // store — session handles, role assignments, login-attempt records and token hashes — is
     // never group/other-readable under a default umask. Living in the shared init also covers
@@ -255,10 +319,23 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     // refused.
     Path checked = StorageTreeHardening.requireOwnerOnlyDirectory(dir, STORAGE_PERMISSIONS_CODE,
         "the framework store holds session handles, roles and token hashes");
-    EmbeddedStorageManager manager = EmbeddedStorage.start(checked);
-    // what the start has just created carries the process umask; take the open rights away
-    StorageTreeHardening.restrictStorageFiles(checked, STORAGE_PERMISSIONS_CODE);
-    return manager;
+    StorageDirectoryLock directoryLock = StorageDirectoryLock.acquire(checked);
+    EmbeddedStorageManager manager;
+    try {
+      manager = EmbeddedStorage.start(checked);
+    } catch (RuntimeException | Error startFailure) {
+      directoryLock.close();
+      throw startFailure;
+    }
+    StartedStorage started = new StartedStorage(manager, directoryLock);
+    try {
+      // what the start has just created carries the process umask; take the open rights away
+      StorageTreeHardening.restrictStorageFiles(checked, STORAGE_PERMISSIONS_CODE);
+    } catch (RuntimeException restrictFailure) {
+      started.abandon(restrictFailure);
+      throw restrictFailure;
+    }
+    return started;
   }
 
   // ── earlier layout ───────────────────────────────────────────────
@@ -346,13 +423,18 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   }
 
   /**
-   * Shuts the underlying {@link EmbeddedStorageManager} down. Safe to
-   * call more than once; subsequent calls are no-ops.
+   * Shuts the underlying {@link EmbeddedStorageManager} down and then
+   * releases the lock of the storage directory. Safe to call more than once;
+   * subsequent calls are no-ops.
    *
    * <p>R033: a {@code closed} guard (taken under the write lock, so it is
    * thread-safe and ordered against in-flight store writes) makes the second
    * and later calls genuine no-ops, matching this contract — previously a
    * second call hit an already-shut manager.
+   *
+   * <p>SB58: the directory lock is released even when the shutdown throws,
+   * so that a failed shutdown does not keep the directory blocked until the
+   * process ends; the shutdown failure still reaches the caller.
    */
   @Override
   public void close() {
@@ -362,7 +444,11 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
         return;
       }
       closed = true;
-      manager.shutdown();
+      try {
+        manager.shutdown();
+      } finally {
+        directoryLocks.forEach(StorageDirectoryLock::close);
+      }
     } finally {
       lock.writeLock().unlock();
     }
@@ -509,7 +595,14 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     changed.add(object);
   }
 
-  /** Caller holds the write lock. A failed store keeps the objects for the next attempt. */
+  /**
+   * Caller holds the write lock. A failed store keeps the objects for the next attempt.
+   *
+   * <p>SB58: a write the storage channel refuses because its files changed underneath it is
+   * reported at ERROR level with {@value #STORAGE_DIVERGED_CODE}. The directory lock keeps a
+   * second jCustos process out; what remains is a tool that wrote to the directory around the
+   * lock, and once that happened every later write of this process fails as well.
+   */
   private void storeChanged() {
     if (changed.isEmpty()) {
       return;
@@ -518,8 +611,30 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     for (Object object : changed) {
       storer.store(object);
     }
-    storer.commit();
+    try {
+      storer.commit();
+    } catch (RuntimeException commitFailure) {
+      if (causedByForeignWrite(commitFailure)) {
+        logger().error("{}: the security store could not write - its files changed underneath it."
+            + " Most likely another process wrote to the storage directory; this process holds"
+            + " state the directory does not, and its writes keep failing until it is restarted"
+            + " on a directory that only it uses: {}", STORAGE_DIVERGED_CODE,
+            commitFailure.toString());
+      }
+      throw commitFailure;
+    }
     changed.clear();
+  }
+
+  /** @return whether a write failed because the storage files changed underneath it */
+  static boolean causedByForeignWrite(Throwable failure) {
+    int depth = 0;
+    for (Throwable cause = failure; cause != null && depth < 32; cause = cause.getCause(), depth++) {
+      if (cause instanceof StorageExceptionIoWriting) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // ── public store accessors ──────────────────────────────────────

@@ -236,7 +236,8 @@ public final class StorageTreeHardening {
 
   /**
    * Takes group and other access away from what Eclipse Store keeps in {@code dir}: the
-   * channel directories, the files in them and the type dictionary (JS-SEC-136). Nothing else
+   * channel directories, the files in them and the type dictionary (JS-SEC-136), and the lock
+   * file {@value StorageDirectoryLock#LOCK_FILE_NAME} of the directory (SB58). Nothing else
    * in the directory is touched, so pointing a storage at a directory that also holds other
    * files does not change those. Best-effort — the directory above is what protects the
    * files; a file that cannot be restricted is reported with a warning. A no-op on non-POSIX
@@ -255,6 +256,11 @@ public final class StorageTreeHardening {
         for (Path dictionary : dictionaries) {
           dropGroupAndOthers(dictionary);
         }
+      }
+      // SB58: created owner-only, but a lock file of a copied tree keeps the mode it was given
+      Path lockFile = dir.resolve(StorageDirectoryLock.LOCK_FILE_NAME);
+      if (Files.isRegularFile(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+        dropGroupAndOthers(lockFile);
       }
       try (DirectoryStream<Path> channels = Files.newDirectoryStream(dir, CHANNEL_DIRECTORY_GLOB)) {
         for (Path channel : channels) {

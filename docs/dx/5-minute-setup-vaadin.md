@@ -417,4 +417,8 @@ try (JCustosStoragePair pair = JCustosStorageFactory.openAt(Path.of("data"))) {
 
 The pair's `close()` shuts the app storage down first, the framework
 storage second, and the framework close-attempt always runs (so a
-buggy app shutdown cannot leave the framework's lock file held).
+buggy app shutdown cannot leave the directory locks held). Since
+00.84.30 both directories carry an operating-system lock
+(`.jcustos.lock`): a second process on the same directory fails at
+start-up with `persistence/storage-in-use` — run one instance per
+storage directory (in Kubernetes `strategy: Recreate`).

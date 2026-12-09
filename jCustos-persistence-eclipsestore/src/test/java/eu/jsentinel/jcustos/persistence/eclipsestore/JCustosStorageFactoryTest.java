@@ -22,7 +22,6 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -151,41 +150,32 @@ class JCustosStorageFactoryTest {
   }
 
   /**
-   * Rollback path: simulate a framework-init failure by holding a
-   * first open of the framework directory, then re-opening the same
-   * parent. The second open's framework init must fail (Eclipse-Store
-   * lock-file), and the factory must NOT leave an app-store manager
-   * dangling — verified by asserting that the app sub-dir's lock can
-   * be acquired afterwards (i.e. no leftover manager owns it).
+   * Rollback path: a second open of a parent that is open already fails on the framework half
+   * with {@code persistence/storage-in-use} (SB58: the directory lock, not an Eclipse-Store lock
+   * file, which Eclipse Store does not write in its default set-up), and leaves nothing open.
+   * Proof: once the first pair is closed, the parent opens again, and both directory locks can
+   * be taken in between.
    */
   @Test
-  void frameworkInitFails_appManagerNotOpened() throws IOException {
-    Path firstParent  = tempDir.resolve("first");
-    Path secondParent = tempDir.resolve("second");
-    Files.createDirectory(firstParent);
-    Files.createDirectory(secondParent);
+  void frameworkInitFails_appManagerNotOpened() {
+    Path parent = tempDir.resolve("first");
 
-    JCustosStoragePair first = JCustosStorageFactory.openAt(firstParent);
+    JCustosStoragePair first = JCustosStorageFactory.openAt(parent);
     try {
-      // Re-opening at the SAME parent must fail on framework init
-      // (Eclipse-Store lock file on framework sub-dir).
-      RuntimeException openFailure = assertThrows(RuntimeException.class,
-          () -> JCustosStorageFactory.openAt(firstParent));
-      assertNotNull(openFailure);
-      // App sub-dir below the second parent never had a manager, so it
-      // also must not exist as a side-effect of the failed open. (Or
-      // if EmbeddedStorage created the directory before lock acquisition,
-      // it must at least not be locked any more.)
-      Path leftoverAppLock = firstParent.resolve(StorageLayout.DEFAULT.appSubdir())
-          .resolve("channel_0").resolve("lock.sf3");
-      // A non-existent lock file is the success signal — the orphan
-      // would manifest as a held lock.
-      assertNull(Files.exists(leftoverAppLock) && !Files.isWritable(leftoverAppLock)
-          ? "orphan app lock present" : null,
-          "open-failure must not leave an orphan app-storage manager");
+      IllegalStateException openFailure = assertThrows(IllegalStateException.class,
+          () -> JCustosStorageFactory.openAt(parent));
+      assertTrue(openFailure.getMessage().startsWith(StorageDirectoryLock.STORAGE_IN_USE_CODE),
+          "the second open is refused by the directory lock: " + openFailure.getMessage());
     } finally {
-      first.app().shutdown();
-      first.framework().close();
+      first.close();
     }
+    // the failed open left no manager and no lock behind
+    try (StorageDirectoryLock app = StorageDirectoryLock.acquire(
+             parent.resolve(StorageLayout.DEFAULT.appSubdir()));
+         StorageDirectoryLock framework = StorageDirectoryLock.acquire(
+             parent.resolve(StorageLayout.DEFAULT.frameworkSubdir()))) {
+      assertTrue(app.isHeld() && framework.isHeld());
+    }
+    JCustosStorageFactory.openAt(parent).close();
   }
 }

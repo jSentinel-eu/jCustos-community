@@ -160,9 +160,16 @@ fresh token.
 
 ### Concurrent storage instances
 
-Eclipse-Store allows only one writer per directory. Multiple WAR
-instances pointing at the same `{{STORAGE_DIR}}` will throw on
-`openAt(...)`. The template uses a single static instance per JVM
+One process per storage directory. Since jCustos 00.84.30 both
+halves of the storage pair take an operating-system lock
+(`.jcustos.lock`) before Eclipse Store starts; a second instance on
+the same `{{STORAGE_DIR}}` — another WAR, an overlapping rolling
+update, a maintenance tool — fails at start-up with
+`IllegalStateException` `persistence/storage-in-use` (up to 00.84.20
+it opened the running storage silently and the two processes
+diverged). Deploy with `strategy: Recreate` or a one-replica
+StatefulSet, keep the directory on a local volume, and do not delete
+the lock file. The template uses a single static instance per JVM
 — in clustered deployments swap Eclipse-Store for a network-backed
 store (custom `SessionStore` / `AuditEventStore` impl).
 
