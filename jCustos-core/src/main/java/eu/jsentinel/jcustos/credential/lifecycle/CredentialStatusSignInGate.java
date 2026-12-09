@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.credential.lifecycle;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
 import eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService;
@@ -44,9 +45,16 @@ import java.util.function.Function;
  * {@code ACTIVE}, {@code REHASH_REQUIRED}, {@code DEPRECATED_ALGORITHM}. Every
  * other decision refuses it: {@code MUST_CHANGE} and {@code RESET_PENDING},
  * because the password sign-in would not hand out a session either, and
- * {@code LOCKED}, {@code DISABLED} and {@code COMPROMISED}. The gate fails
- * closed: an unknown account, a mapping that throws or returns
- * {@code null} and a store that throws all refuse the subject.</p>
+ * {@code LOCKED}, {@code DISABLED} and {@code COMPROMISED}. An unknown account
+ * and a mapping that returns {@code null} or a blank name refuse the subject
+ * as well.</p>
+ *
+ * <p>The gate fails closed, but it does not mistake a failure for a refusal
+ * (RF04): when the mapping or the store throws, {@link #judge} reports the
+ * subject as undecidable. The token services then refuse the renewal at hand
+ * without revoking the subject's tokens or auditing an inactive account, so a
+ * short outage of a database-backed store does not sign every active user
+ * out. {@link #maySignIn} folds the undecidable case into {@code false}.</p>
  *
  * <p>The mapping from {@link SubjectId} to username defaults to
  * {@link SubjectId#value()}. An application that issues its tokens for a user
@@ -115,26 +123,43 @@ public final class CredentialStatusSignInGate implements SubjectSignInGate, HasL
         Objects.requireNonNull(subjectResolver, "subjectResolver"));
   }
 
+  /**
+   * @return {@code true} only when {@link #judge} admits the subject; a
+   *     subject that cannot be judged is refused and the failure is logged
+   */
   @Override
   public boolean maySignIn(TenantId tenant, SubjectId subject) {
-    if (subject == null) {
+    return judge(tenant, subject).fold(admitted -> admitted, failure -> {
+      logger().warn("authentication/sign-in-gate-failed: the account of subject '{}' could "
+          + "not be read; the subject is refused: {}",
+          LogFieldScrubber.scrub(subject.value()), failure);
       return false;
+    });
+  }
+
+  /**
+   * @return success {@code true} for an account whose status lets the
+   *     password sign-in proceed; success {@code false} for a {@code null}
+   *     subject, an unmapped or unknown account and any other status; a
+   *     failure when the mapping or the store threw (RF04)
+   */
+  @Override
+  public Result<Boolean, String> judge(TenantId tenant, SubjectId subject) {
+    if (subject == null) {
+      return Result.success(false);
     }
     try {
       String username = subjectResolver.apply(subject);
       if (username == null || username.isBlank()) {
-        return false;
+        return Result.success(false);
       }
       Optional<CredentialRecord> record = store.findByUsername(username);
-      return record.isPresent()
+      return Result.success(record.isPresent()
           && lifecycle.decide(record.get().status())
-              instanceof CredentialLifecycleDecision.Proceed;
+              instanceof CredentialLifecycleDecision.Proceed);
     } catch (RuntimeException failure) {
-      // SB08: fail closed - a renewal that cannot be judged is refused.
-      logger().warn("authentication/sign-in-gate-failed: the account of subject '{}' could "
-          + "not be read; the token is refused: {}",
-          LogFieldScrubber.scrub(subject.value()), failure.toString());
-      return false;
+      // SB08 fails closed; RF04: an unreadable account is not an inactive one.
+      return Result.failure(failure.toString());
     }
   }
 }

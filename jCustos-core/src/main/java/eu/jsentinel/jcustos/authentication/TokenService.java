@@ -141,6 +141,15 @@ import static java.util.Objects.requireNonNull;
  *       {@link InternalAuditEventType#REFRESH_TOKEN_ACCOUNT_INACTIVE} and
  *       answers empty.</li>
  * </ul>
+ * <p>A gate that cannot decide - its credential store is down or times out -
+ * is not taken for a refusal (RF04, {@link SubjectSignInGate#judge}):
+ * {@link #rotate} answers empty but revokes nothing and audits nothing, so the
+ * same token rotates once the store answers again, and {@link #issue} throws
+ * with the code {@value #SIGN_IN_GATE_UNAVAILABLE_CODE}. A store outage
+ * therefore costs the renewals that fall into it, not every session of every
+ * active user, and the audit trail keeps
+ * {@code REFRESH_TOKEN_ACCOUNT_INACTIVE} for accounts that really are
+ * inactive.</p>
  * <p>The gate is asked on each renewal; a status change takes effect at the
  * next one. To end the renewals at the moment of the change, wire a
  * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
@@ -183,6 +192,17 @@ public final class TokenService implements HasLogger {
    * @since 00.84.30
    */
   public static final String ACCOUNT_INACTIVE_CODE = "authentication/account-inactive";
+
+  /**
+   * Diagnostic code of the {@link IllegalStateException} that {@link #issue}
+   * throws when the {@link SubjectSignInGate} could not decide whether the
+   * subject may sign in (RF04) - its store failed, for example. The caller
+   * treats it like a failed sign-in; nothing is stored or revoked.
+   *
+   * @since 00.84.30
+   */
+  public static final String SIGN_IN_GATE_UNAVAILABLE_CODE =
+      "authentication/sign-in-gate-unavailable";
 
   private final RefreshTokenStore store;
   private final TokenHasher hasher;
@@ -344,6 +364,9 @@ public final class TokenService implements HasLogger {
    * @throws IllegalStateException with the code {@value #ACCOUNT_INACTIVE_CODE}
    *     when the configured {@link SubjectSignInGate} refuses the subject
    *     (SB08); nothing is stored
+   * @throws IllegalStateException with the code
+   *     {@value #SIGN_IN_GATE_UNAVAILABLE_CODE} when the gate could not
+   *     decide (RF04); nothing is stored
    */
   public TokenPair issue(SubjectId subjectId) {
     requireNonNull(subjectId, "subjectId must not be null");
@@ -351,9 +374,14 @@ public final class TokenService implements HasLogger {
     // follows the gate's answer leaves a mark later than this instant, and the
     // store then refuses the record (JS-SEC-129).
     Instant now = clock.instant();
-    if (!maySignIn(subjectId)) {
+    SignInGateAnswer answer = askGate(subjectId);
+    if (answer == SignInGateAnswer.REFUSED) {
       throw new IllegalStateException(ACCOUNT_INACTIVE_CODE
           + ": the subject's account does not admit a sign-in");
+    }
+    if (answer == SignInGateAnswer.UNDECIDABLE) {
+      throw new IllegalStateException(SIGN_IN_GATE_UNAVAILABLE_CODE
+          + ": the sign-in gate could not judge the subject's account");
     }
     String accessPlain = nextToken();
     String refreshPlain = nextToken();
@@ -402,7 +430,8 @@ public final class TokenService implements HasLogger {
    * refuses is not rotated: every refresh token of the subject is revoked, a
    * {@link CredentialVerificationFailed} with
    * {@link InternalAuditEventType#REFRESH_TOKEN_ACCOUNT_INACTIVE} is emitted
-   * and the result is empty.
+   * and the result is empty. A gate that cannot decide (RF04) also yields
+   * empty, but nothing is revoked or audited and the token stays usable.
    *
    * @param refreshPlain plain refresh token; null/blank yields empty
    * @return fresh pair on the successful transition
@@ -432,8 +461,14 @@ public final class TokenService implements HasLogger {
     // SB08 (CWE-613, CWE-285): the token is sound; the account behind it may not
     // be. Asked after the clock was read, so a revocation that follows a stale
     // answer still refuses the successor through the "invalid before" mark.
-    if (!maySignIn(old.subjectId())) {
+    SignInGateAnswer answer = askGate(old.subjectId());
+    if (answer == SignInGateAnswer.REFUSED) {
       onAccountInactive(old.subjectId(), now);
+      return Optional.empty();
+    }
+    if (answer == SignInGateAnswer.UNDECIDABLE) {
+      // RF04: an answer that could not be reached is no refusal - nothing is
+      // revoked, and the same token rotates once the gate answers again.
       return Optional.empty();
     }
     // JS-SEC-071 (CWE-367): claim the old token first. Nothing is persisted
@@ -612,16 +647,12 @@ public final class TokenService implements HasLogger {
     }
   }
 
-  /** SB08: asks the gate; an exception of the gate counts as a refusal. */
-  private boolean maySignIn(SubjectId subjectId) {
-    try {
-      return signInGate.maySignIn(tenant, subjectId);
-    } catch (RuntimeException gateFailure) {
-      logger().warn("authentication/sign-in-gate-failed: the sign-in gate failed for subject "
-          + "'{}'; the token is refused: {}",
-          LogFieldScrubber.scrub(subjectId.value()), gateFailure.toString());
-      return false;
-    }
+  /**
+   * SB08, RF04: asks the gate; a gate that fails is undecidable, not a
+   * refusal.
+   */
+  private SignInGateAnswer askGate(SubjectId subjectId) {
+    return SignInGateAnswer.ask(signInGate, tenant, subjectId);
   }
 
   /**

@@ -100,7 +100,9 @@ and remember-me tokens need their own wiring once the project uses
 `TokenService` or `StoreBackedRememberMeService`: give both services
 `.withSignInGate(new CredentialStatusSignInGate(credentialStore))`
 (issue, rotation and validation refuse a `DISABLED`, `LOCKED`,
-`COMPROMISED`, `MUST_CHANGE` or `RESET_PENDING` account, fail closed),
+`COMPROMISED`, `MUST_CHANGE` or `RESET_PENDING` account, fail closed;
+a credential-store outage refuses the renewal without revoking the
+subject's tokens, RF04),
 and build the `CredentialLifecycleService` that disables accounts with
 `.withCredentialChangeListener(RevokingCredentialChangeListener.builder()
 .versionStore(...).refreshTokens(...).rememberMe(...).build())`, so the

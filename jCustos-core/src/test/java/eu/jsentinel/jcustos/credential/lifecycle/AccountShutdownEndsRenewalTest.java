@@ -46,6 +46,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
@@ -59,6 +61,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -142,6 +146,160 @@ class AccountShutdownEndsRenewalTest {
   }
 
   @Nested
+  @DisplayName("RF04 — a gate that cannot decide refuses without revoking")
+  class Undecidable {
+
+    @Test
+    @DisplayName("a store outage refuses the refresh rotation; the same token rotates afterwards")
+    void refreshTokenSurvivesOutage() {
+      CredentialTestKit kit = kitWithAlice();
+      OutageSwitch outage = new OutageSwitch();
+      Renewal renewal = new Renewal(kit, kit.clock,
+          new CredentialStatusSignInGate(outage.wrap(kit.credentials), kit.lifecycle()));
+      String refresh = renewal.tokens.issue(ALICE_ID).refreshToken();
+
+      outage.failNextRead();
+      assertTrue(renewal.tokens.rotate(refresh).isEmpty(), "undecidable: no pair");
+      assertEquals(1, outage.failures(), "the store failed once");
+
+      assertTrue(renewal.tokens.rotate(refresh).isPresent(),
+          "with the store back, the same refresh token rotates");
+      assertEquals(0, refusals(kit, InternalAuditEventType.REFRESH_TOKEN_ACCOUNT_INACTIVE),
+          "an outage is no inactive account");
+    }
+
+    @Test
+    @DisplayName("a store outage refuses the cookie; the same cookie validates and rotates afterwards")
+    void rememberMeSurvivesOutage() {
+      CredentialTestKit kit = kitWithAlice();
+      OutageSwitch outage = new OutageSwitch();
+      Renewal renewal = new Renewal(kit, kit.clock,
+          new CredentialStatusSignInGate(outage.wrap(kit.credentials), kit.lifecycle()));
+      String cookie = renewal.rememberMe.issue(ALICE_ID, TTL).plainToken();
+      String other = renewal.rememberMe.issue(ALICE_ID, TTL).plainToken();
+
+      outage.failNextRead();
+      assertTrue(renewal.rememberMe.validate(cookie).isEmpty(), "undecidable: no record");
+      outage.failNextRead();
+      assertTrue(renewal.rememberMe.rotate(other).isEmpty(), "undecidable: no successor");
+      assertEquals(2, outage.failures());
+
+      assertTrue(renewal.rememberMe.validate(cookie).isPresent(),
+          "with the store back, the same cookie validates");
+      assertTrue(renewal.rememberMe.rotate(other).isPresent(),
+          "and the other cookie still rotates");
+      assertEquals(0, invalidations(kit, StoreBackedRememberMeService.REASON_ACCOUNT_INACTIVE),
+          "an outage is no inactive account");
+    }
+
+    @Test
+    @DisplayName("issue during an outage throws the unavailable code, not account-inactive")
+    void issueDuringOutage() {
+      CredentialTestKit kit = kitWithAlice();
+      OutageSwitch outage = new OutageSwitch();
+      Renewal renewal = new Renewal(kit, kit.clock,
+          new CredentialStatusSignInGate(outage.wrap(kit.credentials), kit.lifecycle()));
+
+      outage.failNextRead();
+      IllegalStateException refresh = assertThrows(IllegalStateException.class,
+          () -> renewal.tokens.issue(ALICE_ID));
+      assertTrue(refresh.getMessage().startsWith(TokenService.SIGN_IN_GATE_UNAVAILABLE_CODE),
+          refresh.getMessage());
+      outage.failNextRead();
+      IllegalStateException rememberMe = assertThrows(IllegalStateException.class,
+          () -> renewal.rememberMe.issue(ALICE_ID, TTL));
+      assertTrue(rememberMe.getMessage()
+          .startsWith(StoreBackedRememberMeService.SIGN_IN_GATE_UNAVAILABLE_CODE));
+      assertEquals(0, renewal.refreshRecordsOf(ALICE_ID), "nothing was stored");
+      assertEquals(0, renewal.rememberMeRecordsOf(ALICE_ID));
+    }
+
+    @Test
+    @DisplayName("a custom gate whose maySignIn throws is undecidable as well")
+    void throwingCustomGate() {
+      CredentialTestKit kit = kitWithAlice();
+      AtomicReference<RuntimeException> failure = new AtomicReference<>();
+      SubjectSignInGate gate = (tenant, subject) -> {
+        RuntimeException next = failure.getAndSet(null);
+        if (next != null) {
+          throw next;
+        }
+        return true;
+      };
+      Renewal renewal = new Renewal(kit, kit.clock, gate);
+      String refresh = renewal.tokens.issue(ALICE_ID).refreshToken();
+      String cookie = renewal.rememberMe.issue(ALICE_ID, TTL).plainToken();
+
+      failure.set(new IllegalStateException("directory timeout"));
+      assertTrue(renewal.tokens.rotate(refresh).isEmpty());
+      failure.set(new IllegalStateException("directory timeout"));
+      assertTrue(renewal.rememberMe.validate(cookie).isEmpty());
+
+      assertTrue(renewal.tokens.rotate(refresh).isPresent());
+      assertTrue(renewal.rememberMe.validate(cookie).isPresent());
+      assertEquals(0, refusals(kit, InternalAuditEventType.REFRESH_TOKEN_ACCOUNT_INACTIVE));
+      assertEquals(0, invalidations(kit, StoreBackedRememberMeService.REASON_ACCOUNT_INACTIVE));
+    }
+
+    @Test
+    @DisplayName("judge tells admitted, refused and undecidable apart; maySignIn stays fail closed")
+    void judgeIsThreeValued() {
+      CredentialTestKit kit = kitWithAlice();
+      OutageSwitch outage = new OutageSwitch();
+      CredentialStatusSignInGate gate = new CredentialStatusSignInGate(
+          outage.wrap(kit.credentials), kit.lifecycle());
+
+      assertEquals(Boolean.TRUE, gate.judge(TenantId.DEFAULT, ALICE_ID).getOrThrow());
+      assertEquals(Boolean.FALSE, gate.judge(TenantId.DEFAULT, BOB_ID).getOrThrow(),
+          "an unknown account is a refusal");
+      outage.failNextRead();
+      assertTrue(gate.judge(TenantId.DEFAULT, ALICE_ID).isFailure(),
+          "a store failure is undecidable");
+      outage.failNextRead();
+      assertFalse(gate.maySignIn(TenantId.DEFAULT, ALICE_ID),
+          "the boolean form folds undecidable into a refusal");
+      assertTrue(gate.withSubjectResolver(subject -> {
+        throw new IllegalStateException("resolver down");
+      }).judge(TenantId.DEFAULT, ALICE_ID).isFailure(), "a throwing resolver is undecidable");
+      assertTrue(SubjectSignInGate.allowAll().judge(TenantId.DEFAULT, ALICE_ID).getOrThrow());
+    }
+  }
+
+  /**
+   * Wraps a real {@link CredentialStore} in a JDK dynamic proxy whose
+   * {@code findByUsername} throws once per {@link #failNextRead()} - a short
+   * outage of a database-backed store. Every other call reaches the store.
+   */
+  private static final class OutageSwitch {
+    private final AtomicBoolean failNext = new AtomicBoolean();
+    private final AtomicInteger failures = new AtomicInteger();
+
+    CredentialStore wrap(CredentialStore delegate) {
+      return (CredentialStore) Proxy.newProxyInstance(
+          CredentialStore.class.getClassLoader(), new Class<?>[]{CredentialStore.class},
+          (proxy, method, args) -> {
+            if ("findByUsername".equals(method.getName()) && failNext.getAndSet(false)) {
+              failures.incrementAndGet();
+              throw new IllegalStateException("credential store timeout");
+            }
+            try {
+              return method.invoke(delegate, args);
+            } catch (InvocationTargetException invocationFailure) {
+              throw invocationFailure.getCause();
+            }
+          });
+    }
+
+    void failNextRead() {
+      failNext.set(true);
+    }
+
+    int failures() {
+      return failures.get();
+    }
+  }
+
+  @Nested
   @DisplayName("1. the sign-in gate refuses renewal")
   class Gate {
 
@@ -218,7 +376,7 @@ class AccountShutdownEndsRenewalTest {
     }
 
     @Test
-    @DisplayName("a store that throws refuses the token (fail closed)")
+    @DisplayName("a store that throws refuses the token (fail closed) but revokes nothing")
     void failingStoreRefuses() {
       CredentialTestKit kit = kitWithAlice();
       RemovableCredentialStore store = new RemovableCredentialStore(kit.credentials);
@@ -228,7 +386,8 @@ class AccountShutdownEndsRenewalTest {
       store.failReads();
 
       assertTrue(renewal.tokens.rotate(refresh).isEmpty());
-      assertEquals(0, renewal.refreshRecordsOf(ALICE_ID));
+      assertEquals(0, refusals(kit, InternalAuditEventType.REFRESH_TOKEN_ACCOUNT_INACTIVE));
+      assertEquals(1, renewal.refreshRecordsOf(ALICE_ID), "RF04: the token survives");
     }
 
     @Test

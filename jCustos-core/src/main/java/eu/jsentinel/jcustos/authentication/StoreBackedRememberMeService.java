@@ -98,8 +98,13 @@ import static java.util.Objects.requireNonNull;
  * {@value #ACCOUNT_INACTIVE_CODE} when the gate refuses the subject, and
  * {@link #validate} and {@link #rotate} answer empty, revoke every remember-me
  * token of the subject and audit a {@link SessionInvalidated} with the reason
- * {@value #REASON_ACCOUNT_INACTIVE}. To revoke the tokens at the moment of the
- * status change, wire a
+ * {@value #REASON_ACCOUNT_INACTIVE}. A gate that cannot decide - its credential
+ * store is down or times out - is not taken for a refusal (RF04,
+ * {@link SubjectSignInGate#judge}): {@link #validate} and {@link #rotate}
+ * answer empty but revoke nothing and audit nothing, so the same cookie works
+ * once the store answers again, and {@link #issue} throws with the code
+ * {@value #SIGN_IN_GATE_UNAVAILABLE_CODE}. To revoke the tokens at the moment
+ * of the status change, wire a
  * {@link eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener}
  * into {@code CredentialLifecycleService} and {@code MassCredentialStatusChange}
  * as well.</p>
@@ -160,6 +165,17 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * @since 00.84.30
    */
   public static final String ACCOUNT_INACTIVE_CODE = "authentication/account-inactive";
+
+  /**
+   * Diagnostic code of the {@link IllegalStateException} that {@link #issue}
+   * throws when the {@link SubjectSignInGate} could not decide whether the
+   * subject may sign in (RF04) - its store failed, for example. The caller
+   * treats it like a failed sign-in; nothing is stored or revoked.
+   *
+   * @since 00.84.30
+   */
+  public static final String SIGN_IN_GATE_UNAVAILABLE_CODE =
+      "authentication/sign-in-gate-unavailable";
 
   private final RememberMeTokenStore store;
   private final TokenHasher hasher;
@@ -318,6 +334,9 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * @throws IllegalStateException with the code {@value #ACCOUNT_INACTIVE_CODE}
    *     when the configured {@link SubjectSignInGate} refuses the subject
    *     (SB08); nothing is stored
+   * @throws IllegalStateException with the code
+   *     {@value #SIGN_IN_GATE_UNAVAILABLE_CODE} when the gate could not
+   *     decide (RF04); nothing is stored
    */
   public IssuedToken issue(SubjectId subjectId, Duration ttl) {
     requireNonNull(subjectId, "subjectId must not be null");
@@ -332,9 +351,14 @@ public final class StoreBackedRememberMeService implements HasLogger {
     // Clock before gate: a revocation that follows a stale answer leaves a later
     // mark, and the store refuses the record (JS-SEC-129).
     Instant now = clock.instant();
-    if (!maySignIn(subjectId)) {
+    SignInGateAnswer answer = SignInGateAnswer.ask(signInGate, tenant, subjectId);
+    if (answer == SignInGateAnswer.REFUSED) {
       throw new IllegalStateException(ACCOUNT_INACTIVE_CODE
           + ": the subject's account does not admit a sign-in");
+    }
+    if (answer == SignInGateAnswer.UNDECIDABLE) {
+      throw new IllegalStateException(SIGN_IN_GATE_UNAVAILABLE_CODE
+          + ": the sign-in gate could not judge the subject's account");
     }
     String hash = hasher.hash(plain.toCharArray());
     RememberMeTokenRecord record = new RememberMeTokenRecord(
@@ -355,6 +379,8 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * matches are removed from the store as a side effect. With a
    * {@link SubjectSignInGate}, a token whose subject the gate refuses is
    * not returned; every remember-me token of the subject is revoked (SB08).
+   * A gate that cannot decide withholds the record but revokes nothing
+   * (RF04).
    *
    * @param plainToken plain token from the carrier; null/blank
    *                   yields {@code Optional.empty()}
@@ -383,7 +409,8 @@ public final class StoreBackedRememberMeService implements HasLogger {
    *
    * <p>With a {@link SubjectSignInGate}, a token whose subject the gate refuses
    * is not rotated: every remember-me token of the subject is revoked and the
-   * result is empty (SB08).</p>
+   * result is empty (SB08). A gate that cannot decide also yields empty, but
+   * revokes nothing (RF04).</p>
    *
    * @param plainToken plain token from the carrier; null/blank yields empty
    * @return the successor, or empty when the token is unknown, expired,
@@ -446,11 +473,17 @@ public final class StoreBackedRememberMeService implements HasLogger {
   /**
    * SB08 (CWE-613, CWE-285): whether the account behind a live token still
    * admits a sign-in. A refusal revokes every remember-me token of the subject,
-   * with the mark, and is audited.
+   * with the mark, and is audited. A gate that cannot decide refuses the token
+   * at hand only (RF04).
    */
   private boolean admitted(RememberMeTokenRecord record, Instant now) {
-    if (maySignIn(record.subjectId())) {
+    SignInGateAnswer answer = SignInGateAnswer.ask(signInGate, tenant, record.subjectId());
+    if (answer == SignInGateAnswer.ADMITTED) {
       return true;
+    }
+    if (answer == SignInGateAnswer.UNDECIDABLE) {
+      // RF04: an answer that could not be reached is no refusal.
+      return false;
     }
     try {
       int revoked = store.deleteBySubject(tenant, record.subjectId(), now);
@@ -464,18 +497,6 @@ public final class StoreBackedRememberMeService implements HasLogger {
     }
     publishInvalidated(now, record.subjectId(), REASON_ACCOUNT_INACTIVE);
     return false;
-  }
-
-  /** SB08: asks the gate; an exception of the gate counts as a refusal. */
-  private boolean maySignIn(SubjectId subjectId) {
-    try {
-      return signInGate.maySignIn(tenant, subjectId);
-    } catch (RuntimeException gateFailure) {
-      logger().warn("authentication/sign-in-gate-failed: the sign-in gate failed for subject "
-          + "'{}'; the token is refused: {}",
-          LogFieldScrubber.scrub(subjectId.value()), gateFailure.toString());
-      return false;
-    }
   }
 
   /**

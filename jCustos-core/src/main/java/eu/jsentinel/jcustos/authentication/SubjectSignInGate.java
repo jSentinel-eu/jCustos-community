@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.authentication;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -41,8 +42,22 @@ import eu.jsentinel.jcustos.logout.SubjectId;
  * {@link eu.jsentinel.jcustos.credential.store.CredentialStore}.</p>
  *
  * <p>An implementation is called on every renewal, so it should be cheap, and
- * it should fail closed: when it cannot tell, it answers {@code false}. The
- * services treat an exception thrown by the gate as a refusal.</p>
+ * it should fail closed: a subject it cannot judge is never admitted.</p>
+ *
+ * <h2>Refused versus undecidable (RF04)</h2>
+ * <p>The services ask {@link #judge(TenantId, SubjectId)}, which tells a
+ * positive refusal from an answer that could not be reached. Only a refusal -
+ * an unknown account, an account whose status blocks the sign-in - revokes
+ * the subject's tokens and is audited as an inactive account. When the gate
+ * cannot decide - the store behind it is down, a lookup timed out - the
+ * services refuse the renewal at hand but revoke nothing and audit nothing,
+ * so a short outage of the account store does not sign every active user out
+ * on every device. The default {@code judge} reports an exception thrown by
+ * {@link #maySignIn} as undecidable; a gate whose {@code maySignIn} swallows
+ * its own failures and answers {@code false} overrides {@code judge} to keep
+ * the two apart, as
+ * {@link eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate}
+ * does.</p>
  *
  * @since 00.84.30
  */
@@ -56,6 +71,30 @@ public interface SubjectSignInGate {
    * @return {@code true} when the subject may be signed in without a password
    */
   boolean maySignIn(TenantId tenant, SubjectId subject);
+
+  /**
+   * Three-valued form of {@link #maySignIn}: admitted, refused, or not
+   * decidable.
+   *
+   * <p>The default asks {@link #maySignIn} and reports an exception it throws
+   * as a failure. An implementation that can tell a refusal from a failure of
+   * its own sources overrides it. It must not throw.</p>
+   *
+   * @param tenant  tenant the token belongs to; non-null
+   * @param subject subject the token was issued for; non-null
+   * @return success {@code true} when the subject may be signed in without a
+   *     password, success {@code false} when the gate refuses it, and a
+   *     failure carrying a diagnostic reason when the gate could not decide;
+   *     a caller admits the subject on success {@code true} only
+   * @since 00.84.30
+   */
+  default Result<Boolean, String> judge(TenantId tenant, SubjectId subject) {
+    try {
+      return Result.success(maySignIn(tenant, subject));
+    } catch (RuntimeException gateFailure) {
+      return Result.failure(gateFailure.toString());
+    }
+  }
 
   /**
    * @return a gate that admits every subject - the services' default, which
