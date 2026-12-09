@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.TokenService;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
@@ -113,6 +114,16 @@ import java.util.Optional;
  * {@link CredentialLifecycleService} that moves account statuses revokes the subject's
  * refresh tokens and raises its security version when it disables, locks or marks an
  * account compromised ({@link RevokingCredentialChangeListener}). Copy both halves.
+ * <p>
+ * SB32 (CWE-613, CWE-269): withdrawing an account's rights ends both ways in - bearer tokens
+ * and API keys. Deleting or demoting a user revokes the API keys held by the account and,
+ * when it loses {@code admin:roles}, the keys it minted, together with its refresh tokens and
+ * password-reset links; the subject resolver checks every key against its account and
+ * reports the key's security-version snapshot to the version filter (see
+ * {@link DemoSubjectResolver} and {@link DemoHandlers#deleteUser}). The account lifecycle
+ * does the same for a status change: disabling, locking or marking an account compromised
+ * revokes the keys it holds and the keys it issued, next to what
+ * {@link RevokingCredentialChangeListener} revokes.
  */
 public final class DemoRestServer {
 
@@ -125,15 +136,20 @@ public final class DemoRestServer {
   private final RestSubjectResolver subjectResolver;
   private final SessionStore sessionStore;
   private final CredentialLifecycleService accountLifecycle;
+  private final ApiKeyStore apiKeyStore;
+  private final JCustosVersionStore versionStore;
 
   private DemoRestServer(HttpServer httpServer, int port,
                          RestSubjectResolver subjectResolver, SessionStore sessionStore,
-                         CredentialLifecycleService accountLifecycle) {
+                         CredentialLifecycleService accountLifecycle,
+                         ApiKeyStore apiKeyStore, JCustosVersionStore versionStore) {
     this.httpServer = httpServer;
     this.port = port;
     this.subjectResolver = subjectResolver;
     this.sessionStore = sessionStore;
     this.accountLifecycle = accountLifecycle;
+    this.apiKeyStore = apiKeyStore;
+    this.versionStore = versionStore;
   }
 
   public static DemoRestServer start(int port) throws IOException {
@@ -216,8 +232,11 @@ public final class DemoRestServer {
     ApiKeyAuthenticationService apiKeyAuth = new ApiKeyAuthenticationService(
         apiKeyStore, apiKeyHasher,
         JCustosServiceResolver.securityAuditService());
+    // SB32 (CWE-613, CWE-269): the resolver checks every key against its account and
+    // reports the key's version snapshot, so deleting or demoting the account ends the key.
+    DemoApiKeyIndex apiKeyIndex = new DemoApiKeyIndex(apiKeyStore, apiKeyHasher);
     DemoSubjectResolver resolver = new DemoSubjectResolver(
-        tokens, mapping, apiKeyAuth);
+        tokens, mapping, apiKeyAuth, apiKeyIndex, users);
     DemoOperationRegistry registry = new DemoOperationRegistry();
     JCustosVersionStore versionStore = new InMemoryJCustosVersionStore();
     // PasswordResetService requires a *deterministic* hasher so the
@@ -262,12 +281,23 @@ public final class DemoRestServer {
         apiKeyHasher,
         JCustosServiceResolver.securityAuditService())
         .withSignInGate(new CredentialStatusSignInGate(users, statusDecisions));
-    // ... and a status change that shuts the account revokes what it holds at once.
+    // ... and a status change that shuts the account revokes what it holds at once. SB32:
+    // the API keys it holds and the keys it issued for other subjects go with it.
+    CredentialChangeListener revokingListener = RevokingCredentialChangeListener.builder()
+        .versionStore(versionStore)
+        .refreshTokens(tokenService)
+        .build();
+    CredentialChangeListener apiKeyListener = apiKeyIndex.revokingOnAccountShutdown();
     CredentialLifecycleService accountLifecycle = statusDecisions.withCredentialChangeListener(
-        RevokingCredentialChangeListener.builder()
-            .versionStore(versionStore)
-            .refreshTokens(tokenService)
-            .build());
+        (username, cause, at) -> {
+          // independent halves, like the steps of the shipped listener: a failure of the
+          // first must not keep the keys alive
+          try {
+            revokingListener.credentialChanged(username, cause, at);
+          } finally {
+            apiKeyListener.credentialChanged(username, cause, at);
+          }
+        });
     DemoHandlers handlers = new DemoHandlers(
         users, tokens, documents, registry, resolver, loginAttemptPolicy,
         versionStore, passwordResetService, loginRateLimit,
@@ -350,7 +380,7 @@ public final class DemoRestServer {
     server.createContext(DemoEndpoints.API_PREFIX, router);
     server.start();
     return new DemoRestServer(server, server.getAddress().getPort(), resolver, sessionStore,
-        accountLifecycle);
+        accountLifecycle, apiKeyStore, versionStore);
   }
 
   private static LoginAttemptPolicy defaultBootstrapAttemptPolicy() {
@@ -390,10 +420,29 @@ public final class DemoRestServer {
   /**
    * @return the lifecycle service that moves account statuses; a transition to
    *     {@code DISABLED}, {@code LOCKED} or {@code COMPROMISED} revokes the account's
-   *     refresh tokens (SB08). Test seam - the demo has no endpoint for it.
+   *     refresh tokens (SB08), the API keys it holds and the keys it issued (SB32). Test
+   *     seam - the demo has no endpoint for it.
    */
   public CredentialLifecycleService accountLifecycle() {
     return accountLifecycle;
+  }
+
+  /**
+   * @return the store the API keys are kept in (SB32); test seam - the demo lists no keys
+   *     over HTTP
+   * @since 00.84.30
+   */
+  public ApiKeyStore apiKeyStore() {
+    return apiKeyStore;
+  }
+
+  /**
+   * @return the security-version store the version filter checks bearer tokens and API keys
+   *     against (SB32); test seam
+   * @since 00.84.30
+   */
+  public JCustosVersionStore securityVersionStore() {
+    return versionStore;
   }
 
   /** @return the session store the REST filters consult (JS-SEC-131); test seam */

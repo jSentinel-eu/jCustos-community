@@ -148,9 +148,10 @@ class DemoApiKeyTest {
   void apiKeyWinsOverBearer() throws IOException, InterruptedException {
     String adminToken = login("admin", "admin");
 
-    // Mint a key with document:read for a synthetic subject id.
+    // Mint a key with document:read for the viewer account. Since 00.84.30 (SB32) the
+    // subject has to be an existing account.
     Map<String, Object> created = mintKey(adminToken, "precedence-key",
-        "synthetic-bot", List.of("document:read"));
+        "viewer", List.of("document:read"));
     String plainKey = (String) created.get("plainKey");
 
     // Send BOTH the bearer token (admin) AND the X-Api-Key (read-only).
@@ -163,7 +164,7 @@ class DemoApiKeyTest {
 
     assertEquals(OK.code(), response.statusCode());
     Map<String, Object> payload = DemoJson.decodeObject(response.body());
-    assertEquals("synthetic-bot", payload.get("subjectId"),
+    assertEquals("viewer", payload.get("subjectId"),
         "API-key path must be picked first; the bearer-token admin must not be returned");
     assertEquals(List.of("document:read"), payload.get("permissions"),
         "the resolved subject must carry the key's scopes, not the admin's permission set");

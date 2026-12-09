@@ -54,7 +54,9 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoDocument;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoDocumentStore;
+import eu.jsentinel.jcustos.demo.rest.domain.DemoPermission;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoRole;
+import eu.jsentinel.jcustos.demo.rest.domain.DemoRolePermissionMapping;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUser;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUserStore;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
@@ -94,6 +96,7 @@ import java.time.Duration;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -136,6 +139,12 @@ public final class DemoHandlers {
 
   /** The {@code LoginFailed} reason of a credential check that threw: {@value}. */
   static final String CHECK_FAILED_REASON = "Credential check failed";
+
+  /**
+   * Lifetime of an API key minted without {@code expiresAt}, and the longest one a caller
+   * may ask for (SB32): 90 days. A key used to live forever.
+   */
+  static final Duration API_KEY_MAX_LIFETIME = Duration.ofDays(90);
 
   private final DemoUserStore userStore;
   private final DemoTokenStore tokenStore;
@@ -714,12 +723,31 @@ public final class DemoHandlers {
   /**
    * V00.70 Phase-7b — mints a long-lived API key.
    * <p>
-   * Body: {@code {"name":"…", "subjectId":"…", "scopes":[…]}}.
+   * Body: {@code {"name":"…", "subjectId":"…", "scopes":[…], "expiresAt":"…"?}}.
    * Returns {@code {"plainKey":"…","keyHash":"…","name":"…",
-   * "subjectId":"…","scopes":[…],"createdAt":"…"}} — the plain key
+   * "subjectId":"…","scopes":[…],"createdAt":"…","expiresAt":"…"}} — the plain key
    * is shown exactly once; only its hash is persisted. Clients pass
    * the plain value via {@code X-Api-Key} on subsequent requests.
    * Requires {@code admin:roles}.
+   * <p>
+   * SB32 (CWE-613, CWE-269), since 00.84.30:
+   * <ul>
+   *   <li>{@code subjectId} has to name an existing account, otherwise {@code 400}. A key
+   *       for a free-chosen name would be revived by a later account of that name.</li>
+   *   <li>The key expires after {@link #API_KEY_MAX_LIFETIME} (90 days); an ISO-8601
+   *       {@code expiresAt} may shorten that, a later or past instant is a {@code 400}.</li>
+   *   <li>The subject's current security version and the accounts accountable for the key
+   *       - the caller, and when the caller used an API key, everyone accountable for that
+   *       key - are recorded. A later version bump answers the key with
+   *       {@code 401 SessionStale}; deleting or demoting an accountable administrator
+   *       revokes it.</li>
+   *   <li>When used, the key grants only those of its scopes the subject's role grants as
+   *       well ({@link DemoSubjectResolver}).</li>
+   *   <li>Minting is not atomic with {@link #deleteUser} and {@link #setUserRole}. After the
+   *       key is saved, the handler checks once more that the subject exists and that every
+   *       accountable account still holds {@code admin:roles}; if not, it revokes the key
+   *       at once and answers {@code 409}.</li>
+   * </ul>
    */
   @RequiresPermission("admin:roles")
   public void createApiKey(RestRequest request, RestResponse response) {
@@ -751,15 +779,47 @@ public final class DemoHandlers {
       }
       scopes.add(new PermissionName(s));
     }
+    // SB32 (CWE-269): only an existing account can hold a key.
+    if (userStore.findUser(subjectId).isEmpty()) {
+      writeError(response, HttpStatus.BAD_REQUEST);
+      return;
+    }
+    Instant now = Instant.now(Clock.systemUTC());
+    Result<Instant, String> expiry = apiKeyExpiry(body.get("expiresAt"), now);
+    if (expiry.isFailure()) {
+      HasLogger.staticLogger().info("API key for {} refused: {}", subjectId,
+          expiry.fold(ignored -> "", reason -> reason));
+      writeError(response, HttpStatus.BAD_REQUEST);
+      return;
+    }
+    Instant expiresAt = expiry.getOrThrow();
 
     String plainKey = generateApiKey();
     String keyHash = apiKeyHasher.hash(plainKey.toCharArray());
-    Instant now = Instant.now(Clock.systemUTC());
     ApiKeyRecord record = new ApiKeyRecord(
         keyHash, TenantId.DEFAULT, SubjectId.of(subjectId), name,
         Set.copyOf(scopes), now,
-        Optional.empty(), Optional.empty(), Optional.empty());
+        Optional.of(expiresAt), Optional.empty(), Optional.empty());
+    // SB32: register before the key exists in the store, so no request can see it without
+    // its version snapshot and its accountable accounts.
+    Set<String> accountable = accountableFor(request);
+    apiKeyIndex().ifPresent(index -> index.register(keyHash,
+        securityVersionStore.current(
+            new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(subjectId))),
+        accountable));
     apiKeyStore.save(record);
+    // SB32: the subject check, the version snapshot and the save above are not atomic with
+    // deleteUser / setUserRole. Those first change the account and then revoke the keys they
+    // find; this re-check runs after the save. Whichever comes second sees the other: either
+    // the revocation finds the saved key, or the re-check finds the changed account.
+    if (!accountsStillValid(subjectId, accountable)) {
+      apiKeyStore.revoke(keyHash, Instant.now(Clock.systemUTC()));
+      HasLogger.staticLogger().info(
+          "API key for {} revoked at once: its subject or issuer changed while it was minted",
+          subjectId);
+      writeError(response, HttpStatus.CONFLICT);
+      return;
+    }
 
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("plainKey", plainKey);
@@ -768,8 +828,76 @@ public final class DemoHandlers {
     payload.put("subjectId", subjectId);
     payload.put("scopes", scopes.stream().map(PermissionName::value).sorted().toList());
     payload.put("createdAt", now.toString());
+    payload.put("expiresAt", expiresAt.toString());
     response.status(HttpStatus.CREATED.code());
     response.body(DemoJson.encode(payload));
+  }
+
+  /**
+   * The expiry of a new key: {@link #API_KEY_MAX_LIFETIME} from {@code now} when the body
+   * names none, otherwise the named instant if it lies after {@code now} and no later than
+   * that (SB32).
+   *
+   * @return the expiry, or a failure naming why the requested value is not acceptable
+   */
+  private static Result<Instant, String> apiKeyExpiry(Object requested, Instant now) {
+    Instant latest = now.plus(API_KEY_MAX_LIFETIME);
+    if (requested == null) {
+      return Result.success(latest);
+    }
+    if (!(requested instanceof String text) || text.isBlank()) {
+      return Result.failure("expiresAt is not an ISO-8601 instant");
+    }
+    Instant expiresAt;
+    try {
+      expiresAt = Instant.parse(text);
+    } catch (DateTimeParseException e) {
+      return Result.failure("expiresAt is not an ISO-8601 instant");
+    }
+    if (!expiresAt.isAfter(now)) {
+      return Result.failure("expiresAt lies in the past");
+    }
+    if (expiresAt.isAfter(latest)) {
+      return Result.failure("expiresAt lies more than " + API_KEY_MAX_LIFETIME.toDays()
+          + " days ahead");
+    }
+    return Result.success(expiresAt);
+  }
+
+  /**
+   * The post-save re-check of {@link #createApiKey} (SB32): the subject still exists and
+   * every accountable account still exists and still holds {@code admin:roles}.
+   */
+  private boolean accountsStillValid(String subjectId, Set<String> accountable) {
+    if (userStore.findUser(subjectId).isEmpty()) {
+      return false;
+    }
+    PermissionName adminRoles = DemoPermission.ADMIN_ROLES.permissionName();
+    for (String account : accountable) {
+      Optional<DemoUser> user = userStore.findUser(account);
+      if (user.isEmpty() || !permissionsOf(user.get().role()).contains(adminRoles)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * The accounts accountable for a key minted by this request (SB32): the caller and, when
+   * the caller came with an API key, everyone accountable for that key - so a key minted
+   * with a key falls together with the administrator behind the first one.
+   */
+  private Set<String> accountableFor(RestRequest request) {
+    Set<String> accountable = new LinkedHashSet<>();
+    subjectResolver.resolveSubject(request)
+        .ifPresent(caller -> accountable.add(caller.subjectId()));
+    subjectResolver.activeApiKey(request).ifPresent(callerKey -> accountable.addAll(
+        apiKeyIndex().map(index -> index.accountable(callerKey.keyHash())).orElse(Set.of())));
+    return accountable;
+  }
+
+  private Optional<DemoApiKeyIndex> apiKeyIndex() {
+    return subjectResolver == null ? Optional.empty() : subjectResolver.apiKeyIndex();
   }
 
   /**
@@ -1157,6 +1285,12 @@ public final class DemoHandlers {
    * {@code {"role":"ROLE_EDITOR"}}. Returns the updated user; emits
    * {@code RoleRevoked} (old role) + {@code RoleAssigned} (new role) audit
    * events when a real change is applied.
+   * <p>
+   * A real change ends the user's rights on both ways in (SB32, CWE-613, CWE-269): it bumps
+   * the security version - bearer tokens and API keys of the user are refused with
+   * {@code 401 SessionStale} from then on - and revokes the API keys held by the user, its
+   * refresh tokens and password-reset links; when the new role lacks {@code admin:roles},
+   * also every key the user is accountable for as its issuer.
    */
   @RequiresPermission("admin:roles")
   public void setUserRole(RestRequest request, RestResponse response) {
@@ -1198,6 +1332,8 @@ public final class DemoHandlers {
     }
     if (changed) {
       bumpJCustosVersion(username);
+      revokeCredentialArtifacts(username, !permissionsOf(role).contains(
+          DemoPermission.ADMIN_ROLES.permissionName()));
     }
     Map<String, Object> payload = new LinkedHashMap<>(userToJson(updated.get()));
     payload.put("changed", changed);
@@ -1214,6 +1350,38 @@ public final class DemoHandlers {
   private void bumpJCustosVersion(String username) {
     securityVersionStore.increment(new JCustosVersionKey(
         TenantId.DEFAULT, SubjectId.of(username)));
+  }
+
+  /**
+   * Revokes the credential artefacts of {@code username} that outlive a version bump
+   * (SB32, CWE-613, CWE-269): the API keys held by the account, its refresh tokens and
+   * password-reset links, and - when {@code issuerRightsLost} - every API key the account
+   * is accountable for as its issuer. Each store is optional in the demo's wiring; a missing
+   * one is skipped.
+   *
+   * @param username         the account whose rights were withdrawn
+   * @param issuerRightsLost {@code true} when the account was deleted or lost
+   *                         {@code admin:roles}
+   */
+  private void revokeCredentialArtifacts(String username, boolean issuerRightsLost) {
+    Instant now = Instant.now(Clock.systemUTC());
+    SubjectId subject = SubjectId.of(username);
+    int keys = apiKeyStore == null ? 0 : DemoApiKeyIndex.revokeHeldBy(apiKeyStore, subject, now);
+    if (issuerRightsLost) {
+      keys += apiKeyIndex().map(index -> index.revokeAccountableTo(username, now)).orElse(0);
+    }
+    int refreshTokens = tokenService == null ? 0 : tokenService.revokeAll(subject);
+    int resetLinks = passwordResetService == null ? 0 : passwordResetService.revokeAll(subject);
+    HasLogger.staticLogger().info(
+        "Rights of {} withdrawn: {} API keys, {} refresh tokens, {} reset links revoked",
+        username, keys, refreshTokens, resetLinks);
+  }
+
+  private Set<PermissionName> permissionsOf(DemoRole role) {
+    DemoRolePermissionMapping mapping = subjectResolver == null
+        ? new DemoRolePermissionMapping()
+        : subjectResolver.mapping();
+    return mapping.permissionsFor(role.roleName());
   }
 
   private static Map<String, Object> userToJson(DemoUser user) {
@@ -1291,6 +1459,12 @@ public final class DemoHandlers {
    * Removes the user identified by {@code /api/admin/users/{username}}.
    * Returns {@code 204} on success, {@code 404} if unknown.
    * Emits {@link eu.jsentinel.jcustos.audit.UserDeleted}.
+   * <p>
+   * The deletion ends the user's access on both ways in (SB32, CWE-613, CWE-269): it bumps
+   * the security version, revokes the API keys held by the user and every key the user is
+   * accountable for as its issuer, its refresh tokens and password-reset links, and removes
+   * the documents the user owned, so that a later account of the same name inherits neither
+   * keys nor documents.
    */
   @RequiresPermission("admin:roles")
   public void deleteUser(RestRequest request, RestResponse response) {
@@ -1306,6 +1480,10 @@ public final class DemoHandlers {
       return;
     }
     bumpJCustosVersion(username);
+    revokeCredentialArtifacts(username, true);
+    if (ownedDocumentStore != null) {
+      ownedDocumentStore.removeByOwner(username);
+    }
     response.status(HttpStatus.NO_CONTENT.code());
     response.body("");
   }

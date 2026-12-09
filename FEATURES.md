@@ -772,6 +772,24 @@ nicht als Einschränkung.
 | `/api/admin/users` | GET / POST | `admin:roles` | User listen / anlegen |
 | `/api/admin/users/{username}` | PUT / DELETE | `admin:roles` | Rolle setzen / User löschen |
 | `/api/audit` | GET | `audit:read` | Audit-Events (Query-Params `type`, `subject`) |
+| `/api/admin/api-keys` | POST | `admin:roles` | API-Schlüssel ausstellen (`X-Api-Key`); ⚠️ **V00.84.30** (SB32): nur für ein bestehendes Konto, Ablauf nach höchstens 90 Tagen (`expiresAt` kürzt) |
+| `/api/admin/api-keys/revoke` | POST | `admin:roles` | API-Schlüssel widerrufen |
+
+⚠️ **V00.84.30** (SB32, CWE-613, CWE-269): Rechteentzug beendet beide Zugangswege. Löschen
+oder Herabstufen eines Benutzers erhöht seine `JCustosVersion` und widerruft die API-Schlüssel
+des Kontos, seine Refresh-Tokens und Passwort-Reset-Links; verliert das Konto `admin:roles`
+(oder wird es gelöscht), auch alle Schlüssel, die es ausgestellt hat – samt Schlüsseln, die mit
+einem dieser Schlüssel ausgestellt wurden. Der Subject-Resolver prüft jeden Schlüssel bei jeder
+Verwendung gegen das Konto (gelöscht → `401`, `ApiKeyDenied` mit Grund `SubjectRemoved`),
+gewährt nur die Schnittmenge aus Schlüssel-Scopes und Rollenrechten und liefert dem
+`RestJCustosVersionFilter` den Versionsstand bei Ausstellung – jede spätere Versionserhöhung
+beantwortet den Schlüssel mit `401 SessionStale`. Beim Löschen entfallen auch die Dokumente
+des Kontos, damit ein späteres Konto gleichen Namens nichts erbt. Ein Statuswechsel über den
+`CredentialLifecycleService` (deaktiviert, gesperrt, kompromittiert) widerruft ebenfalls die
+Schlüssel des Kontos und die von ihm ausgestellten Schlüssel. Wird das Konto oder ein
+ausstellender Administrator während der Ausstellung gelöscht oder herabgestuft, widerruft
+`createApiKey` den neuen Schlüssel sofort und antwortet mit `409`. Bis V00.84.20 blieben
+Schlüssel eines gelöschten oder herabgestuften Kontos unbefristet gültig.
 
 Plus CLI-Client (`DemoClient.main`) mit Login, Operation-Listing,
 Document-Operations.

@@ -254,6 +254,19 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     return true;
   }
 
+  /**
+   * SB32: the account behind an API key's subject id - the demo's subject ids are user
+   * names. The subject resolver asks on every use of a key, so a deleted account ends its
+   * keys and a role change narrows them at once.
+   *
+   * @param username the user name; {@code null} yields empty
+   * @return the user, or empty when no such account exists
+   * @since 00.84.30
+   */
+  public synchronized Optional<DemoUser> findUser(String username) {
+    return username == null ? Optional.empty() : Optional.ofNullable(users.get(username));
+  }
+
   public synchronized boolean hasAnyAdministrator() {
     return users.values().stream().anyMatch(u -> u.role() == DemoRole.ROLE_ADMIN);
   }

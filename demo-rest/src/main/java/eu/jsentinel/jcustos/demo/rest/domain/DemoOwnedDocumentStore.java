@@ -26,6 +26,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * doc per demo user so the {@code document.owner-or-admin} test can
  * exercise own-doc / foreign-doc / admin paths against a real
  * non-empty inventory.
+ * <p>
+ * Ownership is bound to the user name, which a new account may reuse. SB32 (CWE-269): the
+ * demo therefore removes a user's documents together with the account
+ * ({@link #removeByOwner(String)}), so a later account of the same name inherits none.
  */
 public final class DemoOwnedDocumentStore {
 
@@ -47,5 +51,19 @@ public final class DemoOwnedDocumentStore {
 
   public synchronized Optional<DemoOwnedDocument> findById(long id) {
     return Optional.ofNullable(documents.get(id));
+  }
+
+  /**
+   * Removes every document owned by {@code ownerId} - called when the owning account is
+   * deleted (SB32).
+   *
+   * @param ownerId the owner's user name
+   * @return the number of documents removed
+   * @since 00.84.30
+   */
+  public synchronized int removeByOwner(String ownerId) {
+    int before = documents.size();
+    documents.values().removeIf(doc -> doc.ownerId().equals(ownerId));
+    return before - documents.size();
   }
 }
