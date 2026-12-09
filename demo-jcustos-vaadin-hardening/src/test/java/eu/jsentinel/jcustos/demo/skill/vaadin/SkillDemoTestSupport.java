@@ -49,6 +49,23 @@ public final class SkillDemoTestSupport {
    * registered routes.
    */
   public static void runDemoBootstrap() {
+    armDemoBootstrap();
+    // the bootstrap only; the per-service part ran when the browserless service started
+    JCustosBootstrapInitListener.bootstrapOnce();
+  }
+
+  /**
+   * Resets the bootstrap guard and the resolver, so the next browserless service runs the
+   * demo's bootstrap from its own {@code serviceInit}, as the application does at start-up.
+   * The per-service parts - the security-version check above all - then work on the stores
+   * the bootstrap registered. {@link #runDemoBootstrap()} inside a test registers new stores
+   * after the service has started, so a check installed at service start would compare with a
+   * store nobody bumps. Call it before the browserless service starts ({@code @BeforeAll}) and
+   * after each test. The route diagnostics of that early bootstrap run before the harness has
+   * registered the routes and report the login route as unresolved; that is the harness, not
+   * the demo.
+   */
+  public static void armDemoBootstrap() {
     try {
       var done = JCustosBootstrapInitListener.class.getDeclaredField("DONE");
       done.setAccessible(true);
@@ -57,8 +74,6 @@ public final class SkillDemoTestSupport {
       throw new AssertionError("cannot reset the bootstrap guard: " + e);
     }
     JCustosServiceResolver.resetAll();
-    // the bootstrap only; the per-service part ran when the browserless service started
-    JCustosBootstrapInitListener.bootstrapOnce();
   }
 
   /**

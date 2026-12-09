@@ -49,6 +49,11 @@ import java.util.stream.Stream;
  * response time does not tell which names exist, and a verification the
  * KDF limiter shed is reported as "try again later", never as a wrong
  * password (JS-SEC-126).
+ *
+ * <p>A successful login returns the user, and upgrades an outdated hash, as the directory
+ * holds the account <em>after</em> the key derivation, not as it was read before it (SB40,
+ * CWE-367): an account deleted or a role revoked while the password was being checked takes
+ * precedence over the running login and is never written back.
  */
 public final class InMemoryUserDirectory implements UserDirectory {
 
@@ -111,8 +116,7 @@ public final class InMemoryUserDirectory implements UserDirectory {
       if (stored == null || !(result instanceof CredentialVerificationResult.Verified verified)) {
         return Optional.empty();
       }
-      rehashIfOutdated(credentials.username(), stored, raw, verified);
-      return Optional.of(stored.user);
+      return confirmVerified(credentials.username(), stored, raw, verified);
     } finally {
       Arrays.fill(raw, '\0');
     }
@@ -143,26 +147,62 @@ public final class InMemoryUserDirectory implements UserDirectory {
   }
 
   /**
-   * Upgrades a hash the configured policy calls outdated. The login has
-   * already succeeded against the stored hash, so a failure keeps the old
-   * hash. A legacy password the preferred algorithm cannot take - with a
-   * bcrypt policy {@code BcryptInputTooLongException} for exactly 72 bytes or
-   * {@code BcryptNulCharacterException} for U+0000 (JS-SEC-133) - ends up
-   * here as well: the user has to choose a new password.
+   * Completes a login whose password has just been verified against {@code stored}, the entry
+   * read <em>before</em> the key derivation (SB40, CWE-367, CWE-362). The derivation runs
+   * outside any lock and takes long; an administrator may have deleted the account, revoked a
+   * role or replaced the password meanwhile. The result therefore refers to the state
+   * <em>after</em> the verification:
+   * <ul>
+   *   <li>The entry is read again under the lock the mutators hold. If it is gone, or its
+   *       password hash is no longer the one that was verified - the password was changed, or
+   *       the account was deleted and created again under the same name, which yields a new
+   *       random salt - the login fails. A concurrent deletion or role revocation takes
+   *       precedence over the running login.</li>
+   *   <li>Otherwise the user is returned as the directory holds it now, with the roles it has
+   *       now, not the copy read before the derivation.</li>
+   *   <li>A hash the configured policy calls outdated (JS-SEC-133) is upgraded. The new hash is
+   *       computed outside the lock, so the expensive derivation does not block the
+   *       administration calls, and written under the lock onto the <em>current</em> entry,
+   *       so a deleted account is not restored and a revoked role does not come back.</li>
+   * </ul>
+   * The login has already succeeded against the stored hash, so an upgrade that fails keeps
+   * the old hash. A legacy password the preferred algorithm cannot take - with a bcrypt policy
+   * {@code BcryptInputTooLongException} for exactly 72 bytes or
+   * {@code BcryptNulCharacterException} for U+0000 - ends up here as well: the user has to
+   * choose a new password. Two logins of the same account that both upgrade an outdated hash
+   * at the same moment cannot be told apart from a password change: the one that finishes
+   * second fails and the user signs in again.
    */
-  private void rehashIfOutdated(String username, StoredUser stored, char[] raw,
-                                CredentialVerificationResult.Verified verified) {
-    if (!(hashing.needsRehash(stored.passwordHash) instanceof RehashDecision.Required required)) {
-      return;
+  private Optional<{{SUBJECT_TYPE}}> confirmVerified(String username, StoredUser stored, char[] raw,
+                                         CredentialVerificationResult.Verified verified) {
+    RehashDecision.Required required =
+        hashing.needsRehash(stored.passwordHash) instanceof RehashDecision.Required r ? r : null;
+    PasswordHashResult fresh = required == null ? null : upgradedHash(stored, raw);
+    StoredUser current;
+    synchronized (this) {
+      current = byUsername.get(username);
+      if (current == null || !current.passwordHash.equals(stored.passwordHash)) {
+        return Optional.empty();
+      }
+      if (fresh != null) {
+        byUsername.put(username, new StoredUser(current.user, fresh.encodedHash()));
+      }
     }
-    try {
-      PasswordHashResult fresh = hashing.hash(raw);
-      byUsername.put(username, new StoredUser(stored.user, fresh.encodedHash()));
+    if (fresh != null) {
       auditRehash(username, verified, required, fresh);
+    }
+    return Optional.of(current.user);
+  }
+
+  /** Hashes the verified password with the preferred algorithm; {@code null} if that fails. */
+  private PasswordHashResult upgradedHash(StoredUser stored, char[] raw) {
+    try {
+      return hashing.hash(raw);
     } catch (RuntimeException rehashFailure) {
       HasLogger.staticLogger().warn("The password hash of user id {} could not be upgraded "
           + "({}); the user has to choose a new password.",
           stored.user.id(), rehashFailure.getClass().getSimpleName());
+      return null;
     }
   }
 

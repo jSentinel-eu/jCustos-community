@@ -961,6 +961,37 @@ läuft das Passwort durch `PasswordPreflight`, und `VersionBumper.bump` wird auf
 einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `UserDirectory`,
 `UserDirectoryError`, das Verzeichnis, `UsersHandler` und die neue Routenzeile in `RestServer`.
 
+### Vaadin-Skill-Demos: ein Login sieht Löschung und Rollenentzug (seit V00.84.30)
+
+Seit **V00.84.30** (SB40, CWE-367, CWE-362) setzt sich in den Vaadin-Skill-Demos
+(`demo-jcustos-vaadin`, `-persistence`, `-hardening`), in `demo-vaadin` und in den Vorlagen der
+Skills `jcustos-vaadin` und `jcustos-vaadin-persistence` ein Löschen oder ein Rollenentzug gegen
+ein gleichzeitig laufendes Login durch. Bis V00.84.20 gab `findByCredentials` die Kopie des
+Kontos zurück, die vor der Schlüsselableitung gelesen worden war, und schrieb sie bei einem
+veralteten Hash mit dem neuen Hash zurück. Ein während der Ableitung gelöschtes Konto stand
+danach wieder im Speicher und im persistierten Snapshot, eine entzogene Rolle ebenso; die neue
+Sitzung erhielt den alten Datensatz. In der Härtungsvariante wurde die Sitzung zudem mit der
+bereits erhöhten Sicherheitsversion aufgezeichnet und von der Drift-Erkennung nie als veraltet
+erkannt.
+
+- Das Verzeichnis liest das Konto nach der Verifikation unter seiner Sperre erneut
+  (`confirmVerified`). Ist es verschwunden oder trägt es einen anderen Hash, schlägt das Login
+  fehl; sonst liefert es den aktuellen Datensatz. Der neue Hash eines veralteten Hashes wird
+  außerhalb der Sperre berechnet und nur auf den aktuellen Datensatz geschrieben.
+- `MyAuthenticationService.authenticate(Credentials)` prüft und liefert den Benutzer aus einem
+  Lesezugriff; `MyLoginView.checkCredentials()` bindet genau diesen Benutzer. Je Login läuft
+  nur noch eine Schlüsselableitung.
+- `MyLoginView.navigateToApp()` liest den gebundenen Benutzer nach Sitzungsaufzeichnung und
+  Versions-Snapshot erneut. Ein inzwischen gelöschtes Konto beendet die Sitzung mit dem Grund
+  `subject-removed-during-login`, ein geänderter Datensatz wird neu gebunden.
+
+Ein Sonderfall bleibt: Melden sich zwei Sitzungen desselben Kontos genau gleichzeitig an und
+verlangt der gespeicherte Hash einen Rehash, schlägt das später fertige Login fehl, weil es den
+Rehash nicht von einem Passwortwechsel unterscheiden kann. Aus einer älteren Skill-Vorlage
+erzeugte Anwendungen übernehmen `InMemoryUserDirectory` bzw. `PersistentUserDirectory`,
+`MyAuthenticationService` und `MyLoginView` neu. Gespeicherte Daten und Snapshot-Format bleiben
+unverändert.
+
 ---
 
 ## 14. Test-Infrastruktur

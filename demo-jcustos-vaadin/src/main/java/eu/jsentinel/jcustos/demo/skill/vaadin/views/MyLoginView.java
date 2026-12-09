@@ -19,10 +19,13 @@ import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.UserDirectoryProvider;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.MyAuthenticationService;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionStoreProvider;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 
 import static eu.jsentinel.jcustos.demo.skill.vaadin.views.MyLoginView.NAV;
 
@@ -40,19 +43,26 @@ public class MyLoginView
 
   public static final String NAV = "login";
 
+  /**
+   * Audit reason of a login whose account was deleted while the login was in progress
+   * (SB40).
+   */
+  public static final String REASON_SUBJECT_REMOVED = "subject-removed-during-login";
+
   private final AuthenticationService<Credentials, User> authenticationService
       = JCustosServiceResolver.authenticationService();
 
+  /**
+   * Checks the credentials once and binds the user that check returned (SB40, CWE-367): one
+   * directory read and one key derivation per login, so the checked and the bound user are
+   * the same. Returns {@code true} only when a user was bound.
+   */
   @Override
   public boolean checkCredentials() {
     Credentials credentials = new Credentials(username(), password());
-    boolean ok = authenticationService.checkCredentials(credentials);
-    if (ok) {
-      UserDirectoryProvider.directory().findByCredentials(credentials).ifPresent(user -> {
-        SubjectStores.subjectStore().setCurrentSubject(user, User.class);
-      });
-    }
-    return ok;
+    Optional<User> user = authenticate(credentials);
+    user.ifPresent(u -> SubjectStores.subjectStore().setCurrentSubject(u, User.class));
+    return user.isPresent();
   }
 
   @Override
@@ -61,11 +71,72 @@ public class MyLoginView
     Notification.show("Credentials not accepted.");
   }
 
+  /**
+   * Runs after {@code LoginSessionRotation.afterLogin} has recorded the session and captured
+   * the security-version snapshot. The bound user is read again first (SB40, CWE-367): see
+   * {@link #refreshBoundSubject()}.
+   */
   @Override
   public void navigateToApp() {
+    if (!refreshBoundSubject()) {
+      return;
+    }
     UI.getCurrent().navigate(DashboardView.class);
   }
 
+  /**
+   * The user the registered authentication service accepts for {@code credentials}. With
+   * {@link MyAuthenticationService} that is one call: the check returns the user it verified
+   * (SB40). Another registered service is asked the classic way, check first, then the
+   * subject.
+   */
+  private Optional<User> authenticate(Credentials credentials) {
+    if (authenticationService instanceof MyAuthenticationService mine) {
+      return mine.authenticate(credentials);
+    }
+    return authenticationService.checkCredentials(credentials)
+        ? Optional.ofNullable(authenticationService.loadSubject(credentials))
+        : Optional.empty();
+  }
+
+  /**
+   * Reads the bound user from the directory again, now that the session is recorded and its
+   * security-version snapshot is taken (SB40, CWE-367). A role revoked or an account deleted
+   * between the password check and the snapshot raised the version <em>before</em> the
+   * snapshot, so the drift detection would never call this session stale, and the session
+   * record did not exist yet when the role administration looked for the user's sessions.
+   * This read sees every such change; a change after it ends the session through the
+   * snapshot or the session record.
+   * <ul>
+   *   <li>The account is gone (or no user is bound): the session ends with
+   *       {@value #REASON_SUBJECT_REMOVED} and the login fails.</li>
+   *   <li>The account changed: the current record is bound instead.</li>
+   * </ul>
+   *
+   * @return {@code true} when the login may go on
+   */
+  private boolean refreshBoundSubject() {
+    Optional<User> bound = SubjectStores.subjectStore().currentSubject(User.class);
+    Optional<User> fresh =
+        bound.flatMap(user -> UserDirectoryProvider.directory().findById(user.id()));
+    if (fresh.isEmpty()) {
+      logger().warn("Login refused: the account was removed while the login was in progress.");
+      VaadinSessionRevocation.endCurrentSession(REASON_SUBJECT_REMOVED);
+      try {
+        reactOnFailedLogin();
+      } catch (RuntimeException reactionFailure) {
+        // the session of this UI has just been ended; a reaction that cannot render in it
+        // must not turn the refusal into an error page
+        logger().warn("reactOnFailedLogin failed after the login was undone: {}",
+            reactionFailure.getClass().getName());
+      }
+      return false;
+    }
+    if (!fresh.get().equals(bound.get())) {
+      SubjectStores.subjectStore().setCurrentSubject(fresh.get(), User.class);
+    }
+    return true;
+  }
 
   /**
    * JS-SEC-060 (CWE-384): the session is recorded only after the HTTP session

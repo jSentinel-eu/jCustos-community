@@ -226,6 +226,19 @@ reads the version, the mutation happens, but the bumped version is
 based on the pre-mutation read — race-free because the increment is
 atomic, but logically odd. Keep the order.
 
+### A bump during the login is seen by the login itself (SB40)
+
+The snapshot is captured after the login has bound the user. A role
+revoked and bumped in between raised the version *before* the snapshot,
+so the drift detection never calls that session stale. Since 00.84.30
+the persistence templates close the gap: the directory reads the
+account again after the key derivation, the login view binds the user
+of that one read, and `navigateToApp` - after the snapshot - reads it
+once more and binds the current record or ends the session of a deleted
+account. A change after that read is caught by the snapshot. Keep these
+templates when you adopt this layer; see "Login against a concurrent
+deletion or revocation" in `jcustos-vaadin-persistence`.
+
 ### Disabling or locking an account does not bump by itself (SB20)
 
 `VersionBumper.bump(user)` covers role and directory mutations in the

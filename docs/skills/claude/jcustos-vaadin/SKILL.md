@@ -678,6 +678,43 @@ session; it takes effect at the next access check through the directory
 lookup. The hardening layer adds the security-version check for such
 cases.
 
+### A login sees a deletion or revocation made while it runs
+
+Since 00.84.30 (SB40, CWE-367, CWE-362) a deletion or a role revocation
+takes precedence over a login that is running at the same time. The key
+derivation takes a few hundred milliseconds; until then the templates
+returned the account as it was read *before* the derivation, wrote that
+copy back when the hash was rehashed, and the login view ran the
+derivation twice and bound whatever the second read saw. A deleted
+account came back in the directory, a revoked role in the new session.
+
+- `InMemoryUserDirectory.findByCredentials` keeps the derivation outside
+  any lock and then calls `confirmVerified`: under the lock of the
+  mutators it reads the entry again. Gone, or a different password hash
+  (changed, or deleted and created again with a new salt): the login
+  fails. Otherwise it returns the user as the directory holds it now. An
+  outdated hash is rehashed outside the lock and written onto the
+  current entry only. Keep this shape when you swap the directory for a
+  database: re-read after the verification, compare-and-swap the hash.
+- `{{SUBJECT_PREFIX}}AuthenticationService.authenticate(Credentials)`
+  checks the password and returns the user from one directory read;
+  `checkCredentials` delegates to it. `{{SUBJECT_PREFIX}}LoginView.checkCredentials()`
+  calls it once and binds that user - one key derivation per login.
+- `{{SUBJECT_PREFIX}}LoginView.navigateToApp()` runs after the session
+  was recorded (and, with the hardening layer, after the security-version
+  snapshot). It reads the bound user again with `findById`: a deleted
+  account ends the session with `VaadinSessionRevocation.endCurrentSession(
+  "subject-removed-during-login")`, a changed record is bound instead.
+  Every change after that read reaches the session through its session
+  record (`/admin/roles`) or the version snapshot.
+
+Two logins of the same account that both rehash an outdated hash at the
+same moment cannot be told apart from a password change; the one that
+finishes second fails and the user signs in again. Projects generated
+from an earlier version: take `InMemoryUserDirectory.java.tmpl`,
+`AuthenticationService.java.tmpl` and `MyLoginView.java.tmpl` again.
+Stored data is unchanged.
+
 ### `<jcustos.version>` property
 
 If the consuming project doesn't already define `<jcustos.version>`

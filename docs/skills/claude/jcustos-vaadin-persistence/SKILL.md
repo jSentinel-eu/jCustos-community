@@ -201,6 +201,24 @@ the lock file. The template uses a single static instance per JVM
 — in clustered deployments swap Eclipse-Store for a network-backed
 store (custom `SessionStore` / `AuditEventStore` impl).
 
+### Login against a concurrent deletion or revocation (SB40)
+
+`PersistentUserDirectory.findByCredentials` follows the layer-1
+directory since 00.84.30 (see "A login sees a deletion or revocation
+made while it runs" in `jcustos-vaadin`): after the key derivation it
+reads the entry again under its lock, fails the login when the account
+is gone or carries another hash, and writes an upgraded hash only onto
+the current entry, followed by `save()`. If that save fails, the old
+entry is put back in memory, so memory and storage keep the same hash.
+Until 00.84.20 a rehash wrote the copy read before the derivation back
+to the store: an account deleted during the login was persisted again
+and could not be deleted through `/admin/roles` until the next restart.
+`MyLoginView.java.tmpl` of this skill binds the user of the one check
+and reads it again in `navigateToApp`, as the layer-1 view does.
+Projects generated from an earlier version: take
+`PersistentUserDirectory.java.tmpl` and `MyLoginView.java.tmpl` again,
+together with `AuthenticationService.java.tmpl` of `jcustos-vaadin`.
+
 ### Audit-store substring filter
 
 The `audit:read` view in `jcustos-vaadin` does a client-side

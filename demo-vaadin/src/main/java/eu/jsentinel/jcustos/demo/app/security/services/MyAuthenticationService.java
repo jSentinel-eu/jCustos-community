@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 
 /**
  * Checks credentials against the demo user directory and audits a successful check.
@@ -46,14 +47,32 @@ public class MyAuthenticationService
 
   @Override
   public boolean checkCredentials(Credentials credentials) {
+    return authenticate(credentials).isPresent();
+  }
+
+  /**
+   * Checks the credentials and returns the user they belong to, from one directory read and
+   * one key derivation (SB40, CWE-367). The login view binds exactly this user: checking the
+   * password first and looking the user up a second time would run the derivation twice and
+   * bind whatever the second read saw, even an account deleted or a role revoked in between.
+   * A successful check is audited as {@code LoginSucceeded}.
+   *
+   * @param credentials the credentials to check; {@code null} fails
+   * @return the user as the directory holds it after the check, or empty when the
+   *     credentials are wrong or the account went away during the check
+   * @throws eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException
+   *     when the password could not be checked (JS-SEC-126)
+   * @since 00.84.30
+   */
+  public Optional<MyUser> authenticate(Credentials credentials) {
     if (credentials == null) {
-      return false;
+      return Optional.empty();
     }
-    boolean ok = directory().checkCredentials(credentials);
-    if (ok) {
+    Optional<MyUser> user = directory().findByCredentials(credentials);
+    if (user.isPresent()) {
       auditLoginSucceeded(credentials.username(), currentClientAddress());
     }
-    return ok;
+    return user;
   }
 
   private static void auditLoginSucceeded(String username, String clientAddress) {
