@@ -60,6 +60,21 @@ with "try again later", and a `LockedOut` result — also returned when
 the account was locked while the password was checked (JS-SEC-123) —
 with the remaining wait. Deny-by-default is on.
 
+Since 00.85.00 (SB80, CWE-307) `Main` asks up to `MAX_LOGIN_PROMPTS`
+(3) times per start; a lockout, a shed check or the end of the input
+ends the prompts at once. The login throttle of this layer is the
+resolver default, an `InMemoryLoginAttemptPolicy`: its counters end with
+the process, and so do the accounts of this layer, so the banner says
+that lockouts last as long as the process. The bootstrap reports that as
+`bruteforce/in-memory-standalone` (INFO in `DEVELOPMENT`, WARNING in
+`PRODUCTION`/`STRICT`). The `BootstrapExtension` SPI has a hook for it:
+`loginAttemptPolicy()` returns an `Optional<LoginAttemptPolicy>`, and
+`BootstrapBuilder.apply(...)` passes the answer of the highest-order
+extension to `.bruteForce(...)`. A layer whose accounts outlive the
+process — `jcustos-standalone-persistence` — contributes a policy over a
+persistent `LoginAttemptStore` there. A CLI started once per guess is
+otherwise never locked out.
+
 Since 00.84.30 (SB13) the method-level checks are audited: every call
 through `SecuredProxy.wrap(...)`, a generated `@Secured` wrapper or
 `JCustosEnforcer.enforce(...)` writes `AccessGranted` or `AccessDenied`

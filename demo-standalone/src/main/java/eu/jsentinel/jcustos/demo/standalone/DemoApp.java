@@ -62,6 +62,16 @@ import java.nio.charset.StandardCharsets;
  *       the loop catches it and prints a denial message.</li>
  * </ol>
  *
+ * <p>Login (SB80, CWE-307): up to {@link #MAX_LOGIN_PROMPTS} attempts per
+ * start; a lockout, a shed check or the end of the input ends them at
+ * once. The login throttle is the resolver default, an
+ * {@code InMemoryLoginAttemptPolicy}: its counters end with the process,
+ * and so do the accounts of this demo, so a restart gains an attacker
+ * nothing. Accounts that outlive the process need a throttle that does
+ * too, such as a {@code StoreBackedLoginAttemptPolicy} over a persistent
+ * {@code LoginAttemptStore} - see the {@code demo-jcustos-standalone-persistence}
+ * module.
+ *
  * <p>Run with: {@code mvn -pl demo-standalone exec:java -Dexec.mainClass=...}
  * or just from your IDE.
  */
@@ -69,6 +79,9 @@ public final class DemoApp {
 
   /** Bootstrap mode of this CLI. */
   public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.DEVELOPMENT;
+
+  /** Login prompts per start; a lockout ends them earlier (SB80). */
+  public static final int MAX_LOGIN_PROMPTS = 3;
 
   private final BufferedReader in;
   private final java.io.PrintStream out;
@@ -156,7 +169,10 @@ public final class DemoApp {
       out.println("No users yet. For a local try-out restart with -D"
           + UserDirectory.INSECURE_SEED_ACCOUNTS_PROPERTY + "=true (DEVELOPMENT only).");
     }
-    User user = promptLogin();
+    // SB80: the throttle is the in-memory default - it ends with the process, as the accounts do.
+    out.println("Login lockouts last as long as this process; for accounts that outlive it, "
+        + "see demo-jcustos-standalone-persistence.");
+    User user = login();
     if (user == null) {
       out.println("Login failed. Goodbye.");
       return;
@@ -168,30 +184,64 @@ public final class DemoApp {
     out.println("Logged out. Bye.");
   }
 
-  private User promptLogin() throws java.io.IOException {
+  /**
+   * Asks up to {@link #MAX_LOGIN_PROMPTS} times (SB80). A rejected
+   * attempt asks again; a lockout, a shed check or the end of the input
+   * stops at once.
+   *
+   * @return the logged-in user, or {@code null} when the login failed
+   */
+  private User login() throws java.io.IOException {
+    for (int prompt = 0; prompt < MAX_LOGIN_PROMPTS; prompt++) {
+      switch (promptLogin()) {
+        case LoginStep.LoggedIn(User user) -> {
+          return user;
+        }
+        case LoginStep.Retry() -> out.println("Login rejected.");
+        case LoginStep.Stop() -> {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Outcome of one login prompt. */
+  private sealed interface LoginStep {
+    record LoggedIn(User user) implements LoginStep {
+    }
+
+    record Retry() implements LoginStep {
+    }
+
+    record Stop() implements LoginStep {
+    }
+  }
+
+  private LoginStep promptLogin() throws java.io.IOException {
     out.print("Username: "); out.flush();
     String username = in.readLine();
-    if (username == null) return null;
+    if (username == null) return new LoginStep.Stop();
     out.print("Password: "); out.flush();
     String password = in.readLine();
-    if (password == null) return null;
+    if (password == null) return new LoginStep.Stop();
     StandaloneLoginFlow.LoginResult<User> result;
     try {
       result = loginFlow.login(new Credentials(username, password), username);
     } catch (CredentialVerificationUnavailableException shed) {
       // JS-SEC-126: the check was shed under load - nothing was counted; not a wrong password.
       out.println("Login temporarily unavailable. Try again later.");
-      return null;
+      return new LoginStep.Stop();
     }
     // LockedOut is also the answer when the account was locked while the
     // password was being checked (JS-SEC-123): no subject is bound then.
     return switch (result) {
-      case StandaloneLoginFlow.LoginResult.Success<User> s -> s.subject();
-      case StandaloneLoginFlow.LoginResult.Rejected<User> ignored -> null;
+      case StandaloneLoginFlow.LoginResult.Success<User> s -> new LoginStep.LoggedIn(s.subject());
+      case StandaloneLoginFlow.LoginResult.Rejected<User> ignored -> new LoginStep.Retry();
       case StandaloneLoginFlow.LoginResult.LockedOut<User> l -> {
         out.println("Account locked. Try again in "
             + l.decision().remaining().toSeconds() + " s.");
-        yield null;
+        yield new LoginStep.Stop();
       }
     };
   }

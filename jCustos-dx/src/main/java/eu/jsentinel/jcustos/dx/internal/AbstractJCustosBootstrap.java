@@ -1829,9 +1829,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   /**
-   * Three findings about where the login throttle counts and where its limits come from. The
+   * Four findings about where the login throttle counts and where its limits come from. The
    * first two do not apply to {@link AdapterKind#STANDALONE}: the CLI adapter has neither a
-   * session model nor a client address.
+   * session model nor a client address. The fourth applies to it alone: a CLI is typically
+   * started once per login, so a throttle that lives in the heap ends with every attempt.
    *
    * <p>Without a registered policy the resolver default is created here (SB68): it reads
    * {@code security.login.attempts.*} / {@code SECURITY_LOGIN_ATTEMPTS_*}, and an invalid value
@@ -1862,6 +1863,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       {@link LoginAttemptConfigurationLoader#loadLimits()}, or a policy of another type,
    *       which jCustos cannot inspect. The keys then have no effect. A WARNING in every mode, on
    *       every adapter.</li>
+   *   <li>{@code bruteforce/in-memory-standalone} (SB80, CWE-307) - the adapter is
+   *       {@link AdapterKind#STANDALONE} and the effective policy is an
+   *       {@link InMemoryLoginAttemptPolicy}, also the resolver default. Its counters end with
+   *       the process: a CLI started once per guess never reaches the threshold, and a restart
+   *       forgets every lockout. A WARNING in PRODUCTION and STRICT, INFO in the development
+   *       modes; STRICT still boots. A long-running standalone process whose accounts end with
+   *       it can ignore the finding.</li>
    * </ul>
    *
    * <p>A policy of another type than the two shipped ones is not inspected, and the no-op is
@@ -1888,17 +1896,29 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         ? registered.flatMap(AbstractJCustosBootstrap::loginAttemptLimits)
         : loginAttemptLimits(JCustosServiceResolver.loginAttemptPolicy());
     registered.ifPresent(policy -> reportIgnoredConfigKeys(policy, warnings));
-    if (adapter == AdapterKind.STANDALONE) {
-      return;
-    }
     // without a registration the resolver default applies: an InMemoryLoginAttemptPolicy with
     // the limits of the login-throttle keys, or the default thresholds without them
     boolean inMemory = registered.isEmpty()
         || registered.get() instanceof InMemoryLoginAttemptPolicy;
-    boolean sessionsStoreBacked = state.sessionsConfigured()
-        && state.sessionState().sessionStore() != null;
     boolean production = state.mode() == JCustosBootstrapMode.PRODUCTION
         || state.mode() == JCustosBootstrapMode.STRICT;
+    if (adapter == AdapterKind.STANDALONE) {
+      if (inMemory) {
+        // SB80: also in the development modes - the shipped CLI demos run in DEVELOPMENT
+        warnings.add(new JCustosBootstrapWarning(
+            production ? Severity.WARNING : Severity.INFO,
+            "bruteforce/in-memory-standalone",
+            "The login throttle of this standalone application is an InMemoryLoginAttemptPolicy: "
+                + "its counters end with the process, so a CLI started once per login never "
+                + "locks an account, and a restart forgets every lockout.",
+            "Pass .bruteForce(new StoreBackedLoginAttemptPolicy(store)) with a persistent "
+                + "LoginAttemptStore (for example EclipseStoreJCustosStorage.loginAttemptStore()); "
+                + "a long-running process whose accounts end with it can ignore this finding."));
+      }
+      return;
+    }
+    boolean sessionsStoreBacked = state.sessionsConfigured()
+        && state.sessionState().sessionStore() != null;
     if (inMemory && sessionsStoreBacked && production) {
       warnings.add(new JCustosBootstrapWarning(
           Severity.WARNING,

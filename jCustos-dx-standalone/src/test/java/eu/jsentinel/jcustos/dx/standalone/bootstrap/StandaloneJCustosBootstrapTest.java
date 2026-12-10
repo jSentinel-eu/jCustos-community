@@ -15,6 +15,9 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptStore;
+import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
+import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
@@ -25,6 +28,8 @@ import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -113,10 +118,47 @@ class StandaloneJCustosBootstrapTest {
         .audit(a -> a.logging()) // JS-SEC-080: without an audit trail the bootstrap now reports audit/noop-fallback
         // JS-SEC-124: without a LogoutService the bootstrap now reports logout/missing-service
         .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
+        // SB80: with the in-memory default the bootstrap reports bruteforce/in-memory-standalone;
+        // an application passes a persistent LoginAttemptStore here
+        .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
         .install();
 
     assertNotNull(runtime);
     assertTrue(runtime.warnings().isEmpty(), runtime.warnings().toString());
+  }
+
+  @Test
+  void inMemoryThrottleIsReportedInTheBootstrapLog() {
+    // SB80 (CWE-307): a CLI started once per login never reaches the threshold of an in-memory
+    // throttle; the finding appears in DEVELOPMENT (INFO) and in STRICT (WARNING, still boots)
+    for (JCustosBootstrapMode mode
+        : List.of(JCustosBootstrapMode.DEVELOPMENT, JCustosBootstrapMode.STRICT)) {
+      JCustosServiceResolver.resetAll();
+      SubjectStores.reset();
+      JCustosRuntime runtime = StandaloneSecurity.bootstrap()
+          .mode(mode)
+          .denyByDefault(true)
+          .authentication(FakeAuthenticationService.forType(String.class))
+          .authorization(new FakeAuthorizationService<String>())
+          .audit(a -> a.logging())
+          .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
+          .install();
+      assertTrue(runtime.log().contains("bruteforce/in-memory-standalone"),
+          mode + ": " + runtime.log());
+    }
+
+    JCustosServiceResolver.resetAll();
+    SubjectStores.reset();
+    JCustosRuntime storeBacked = StandaloneSecurity.bootstrap()
+        .mode(JCustosBootstrapMode.STRICT)
+        .denyByDefault(true)
+        .authentication(FakeAuthenticationService.forType(String.class))
+        .authorization(new FakeAuthorizationService<String>())
+        .audit(a -> a.logging())
+        .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
+        .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
+        .install();
+    assertFalse(storeBacked.log().contains("bruteforce/in-memory-standalone"), storeBacked.log());
   }
 
   // ── V00.74 A2.3 threadPropagation / interactiveLogin ───────────

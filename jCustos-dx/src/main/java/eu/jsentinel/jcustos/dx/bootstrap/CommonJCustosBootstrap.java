@@ -147,7 +147,12 @@ public interface CommonJCustosBootstrap<B extends CommonJCustosBootstrap<B>> {
    * ({@code LoginAttemptLimits.perAddress()}) and no
    * {@link #clientAddress(ClientAddressResolver) client-address resolver} is
    * reported as {@code bruteforce/address-limit-without-resolver} (WARNING).
-   * Neither applies to the standalone adapter.
+   * Neither applies to the standalone adapter. There, SB80: an
+   * {@code InMemoryLoginAttemptPolicy} - also the default - ends with the
+   * process, so a CLI started once per login never locks; {@code install()}
+   * reports {@code bruteforce/in-memory-standalone} (WARNING in PRODUCTION and
+   * STRICT, INFO otherwise). Pass a {@code StoreBackedLoginAttemptPolicy} over
+   * a persistent {@code LoginAttemptStore} instead.
    *
    * @param policy non-null login-attempt policy
    * @return this builder

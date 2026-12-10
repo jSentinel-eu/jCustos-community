@@ -52,7 +52,8 @@ Do this before anything else, and stop when it fails:
 | `InMemoryUserDirectoryPersistence.java.tmpl` | shared (test seam) |
 | `PersistentUserDirectory.java.tmpl` | shared (takes `UserDirectoryPersistence` + `PasswordHasher` via ctor) |
 | `UserDirectoryProvider.java.tmpl` | shared (wires `EclipseStoreUserDirectoryPersistence` + shutdown hook) |
-| `Main.java.tmpl` | OVERWRITE — adds the setup-token prompt path |
+| `PersistenceBootstrapExtension.java.tmpl` | shared — store-backed audit, sessions and login throttle (SB80) |
+| `Main.java.tmpl` | OVERWRITE — adds the setup-token prompt path; up to three login prompts per start (SB80) |
 
 ## Slots
 
@@ -116,6 +117,25 @@ Fix: the rendered `AppStoragePaths` helper reads the
 `${project.build.directory}/test-data`. Every test fork writes
 under `target/`. `mvn clean` is now the only state-reset command
 needed.
+
+## Login throttle across restarts (SB80)
+
+A CLI is started once per login, and the accounts of this layer outlive
+the process. With the resolver's in-memory default every start began at
+zero and no account was ever locked (CWE-307). Since 00.85.00
+`PersistenceBootstrapExtension.loginAttemptPolicy()` contributes a
+`StoreBackedLoginAttemptPolicy` over
+`JCustosStorageProvider.framework().loginAttemptStore()` with the limits
+of `security.login.attempts.*` / `SECURITY_LOGIN_ATTEMPTS_*`; the
+layer-1 `BootstrapBuilder.apply(...)` passes it to `.bruteForce(...)`.
+Failures and lockouts survive a restart; a counter is forgotten once no
+failure has been recorded for a full window. The lockout is flat (no
+progressive backoff). Test seam: `PersistenceBootstrapExtension.useClock(clock)`.
+A regression test restarts the CLI on the same storage directory —
+`JCustosServiceResolver.resetAll()`, reopen the `JCustosStoragePair`,
+`Main.installSecurity()` — and expects the lockout on the sixth start;
+tests that run several CLI instances in one JVM share the counter and
+prove nothing about restarts.
 
 ## First administrator (JS-SEC-134)
 

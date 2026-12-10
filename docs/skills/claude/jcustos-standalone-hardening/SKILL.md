@@ -52,7 +52,7 @@ Do this before anything else, and stop when it fails:
 | `SubjectIdResolverImpl.java.tmpl` | shared |
 | `VersionBumper.java.tmpl` | shared |
 | `PasswordPreflight.java.tmpl` | shared |
-| `HardeningBootstrapExtension.java.tmpl` | NEW — `BouncyCastleHashingServices.modern()` + sessions.securityVersion(...) + preflight for the first admin |
+| `HardeningBootstrapExtension.java.tmpl` | NEW — `BouncyCastleHashingServices.modern()` + sessions.securityVersion(...) + preflight for the first admin; contributes no login throttle, so the store-backed one of the persistence layer stays in force (SB80) |
 | `services-JCustosVersionStore.tmpl` | shared |
 | `services-SubjectIdResolver.tmpl` | shared |
 

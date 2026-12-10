@@ -340,5 +340,12 @@ nodes (the standalone adapter has neither sessions nor client addresses):
 | `bruteforce/in-memory-with-shared-sessions` | WARNING in PRODUCTION and STRICT; not reported in DEVELOPMENT and COMMUNITY_DEFAULTS | sessions are store-backed (`.sessions(s -> s.storeBacked(...))`), but the effective login policy is an `InMemoryLoginAttemptPolicy` - passed to `.bruteForce(...)` or the resolver default |
 | `bruteforce/address-limit-without-resolver` | WARNING | the effective login policy has an address limit (`LoginAttemptLimits.perAddress()`), but no `ClientAddressResolver` was passed to `.clientAddress(...)` or registered; behind a reverse proxy every client then shares the proxy's counter. Without a proxy, confirm the connection peer with `.clientAddress(ClientAddressResolver.remoteAddress())` |
 
+The standalone adapter has a finding of its own (SB80, since 00.85.00):
+`bruteforce/in-memory-standalone` - WARNING in PRODUCTION and STRICT, INFO in the development
+modes - when its effective login policy is an `InMemoryLoginAttemptPolicy`, also the resolver
+default. A CLI is usually started once per login, so heap counters never reach the threshold and
+a restart forgets every lockout; pass a `StoreBackedLoginAttemptPolicy` over a persistent
+`LoginAttemptStore` to `.bruteForce(...)`.
+
 See also [Running jCustos behind a reverse proxy](reverse-proxy.md) for the client address that
 the tuple and address counters are keyed on.

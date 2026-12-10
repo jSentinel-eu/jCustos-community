@@ -33,11 +33,21 @@ import java.util.ServiceLoader;
  * Eclipse-Store backend before login, wires the audit + session
  * stores into the bootstrap chain, and routes the user through the
  * setup-token flow on first start.
+ *
+ * <p>Login (SB80, CWE-307): up to {@link #MAX_LOGIN_PROMPTS} attempts per
+ * start; a lockout, a shed check or the end of the input ends them at
+ * once. The login throttle counts in the framework storage
+ * ({@code PersistenceBootstrapExtension#loginAttemptPolicy()}), so
+ * failures and lockouts carry over to the next start — a CLI that is
+ * started once per guess is locked out like one that asks repeatedly.
  */
 public final class Main implements HasLogger {
 
   /** Bootstrap mode of this CLI. */
   public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.DEVELOPMENT;
+
+  /** Login prompts per start; a lockout ends them earlier (SB80). */
+  public static final int MAX_LOGIN_PROMPTS = 3;
 
   private final BufferedReader in;
   private final PrintStream out;
@@ -86,7 +96,7 @@ public final class Main implements HasLogger {
         return;
       }
     }
-    User subject = promptLogin();
+    User subject = login();
     if (subject == null) {
       out.println("Login failed. Bye.");
       return;
@@ -140,32 +150,66 @@ public final class Main implements HasLogger {
     };
   }
 
-  private User promptLogin() throws IOException {
+  /**
+   * Asks up to {@link #MAX_LOGIN_PROMPTS} times (SB80). A rejected
+   * attempt asks again; a lockout, a shed check or the end of the input
+   * stops at once.
+   *
+   * @return the logged-in subject, or {@code null} when the login failed
+   */
+  private User login() throws IOException {
+    for (int prompt = 0; prompt < MAX_LOGIN_PROMPTS; prompt++) {
+      switch (promptLogin()) {
+        case LoginStep.LoggedIn(User subject) -> {
+          return subject;
+        }
+        case LoginStep.Retry() -> out.println("Login rejected.");
+        case LoginStep.Stop() -> {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Outcome of one login prompt. */
+  private sealed interface LoginStep {
+    record LoggedIn(User subject) implements LoginStep {
+    }
+
+    record Retry() implements LoginStep {
+    }
+
+    record Stop() implements LoginStep {
+    }
+  }
+
+  private LoginStep promptLogin() throws IOException {
     out.print("Username: ");
     out.flush();
     String username = in.readLine();
-    if (username == null) return null;
+    if (username == null) return new LoginStep.Stop();
     out.print("Password: ");
     out.flush();
     String password = in.readLine();
-    if (password == null) return null;
+    if (password == null) return new LoginStep.Stop();
     StandaloneLoginFlow.LoginResult<User> result;
     try {
       result = loginFlow.login(new Credentials(username, password), username);
     } catch (CredentialVerificationUnavailableException shed) {
       // JS-SEC-126: the check was shed under load - nothing was counted; not a wrong password.
       out.println("Login temporarily unavailable. Try again later.");
-      return null;
+      return new LoginStep.Stop();
     }
     // LockedOut is also the answer when the account was locked while the
     // password was being checked (JS-SEC-123): no subject is bound then.
     return switch (result) {
-      case StandaloneLoginFlow.LoginResult.Success<User> s -> s.subject();
-      case StandaloneLoginFlow.LoginResult.Rejected<User> ignored -> null;
+      case StandaloneLoginFlow.LoginResult.Success<User> s -> new LoginStep.LoggedIn(s.subject());
+      case StandaloneLoginFlow.LoginResult.Rejected<User> ignored -> new LoginStep.Retry();
       case StandaloneLoginFlow.LoginResult.LockedOut<User> l -> {
         out.println("Locked. Try again in "
             + l.decision().remaining().toSeconds() + " s.");
-        yield null;
+        yield new LoginStep.Stop();
       }
     };
   }

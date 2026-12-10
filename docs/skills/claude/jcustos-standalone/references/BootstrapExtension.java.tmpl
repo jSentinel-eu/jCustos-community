@@ -1,9 +1,12 @@
 package {{BASE_PACKAGE}}.security.bootstrap;
 
 import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.AuditBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.CredentialBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
+
+import java.util.Optional;
 
 /**
  * Project-local SPI for additive bootstrap configuration.
@@ -18,7 +21,9 @@ import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
  * inside a single {@code .audit / .sessions / .credentials} call on
  * the fluent {@code StandaloneSecurity.bootstrap()} chain — multiple
  * layers can configure the same sub-aspect without overwriting each
- * other.
+ * other. The login throttle is a single object, not a sub-builder:
+ * {@link #loginAttemptPolicy()} answers with one, and the answer of the
+ * extension with the highest {@link #order()} wins.
  */
 public interface BootstrapExtension {
 
@@ -42,6 +47,24 @@ public interface BootstrapExtension {
    */
   default PasswordPolicy initialAdminPasswordPolicy(PasswordPolicy base) {
     return base;
+  }
+
+  /**
+   * Contributes the login throttle; the highest-order non-empty answer
+   * wins and goes to {@code .bruteForce(...)}. Without any answer the
+   * resolver default applies: an {@code InMemoryLoginAttemptPolicy}
+   * whose counters live in the heap and end with the process.
+   *
+   * <p>SB80 (CWE-307): a CLI starts once per login, so a throttle that
+   * forgets its counters with the process never locks an account that
+   * outlives it. A layer that keeps accounts across restarts contributes
+   * a policy over a persistent {@code LoginAttemptStore} here.
+   *
+   * @return the login throttle of this layer, or empty to leave the
+   *         decision to other layers
+   */
+  default Optional<LoginAttemptPolicy> loginAttemptPolicy() {
+    return Optional.empty();
   }
 
   default int order() {

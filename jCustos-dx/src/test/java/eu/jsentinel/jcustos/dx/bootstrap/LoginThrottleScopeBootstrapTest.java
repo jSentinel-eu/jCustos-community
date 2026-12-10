@@ -31,16 +31,18 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The two findings about where the login throttle counts: {@code
- * bruteforce/in-memory-with-shared-sessions} (JS-SEC-166, CWE-307) and {@code
- * bruteforce/address-limit-without-resolver} (JS-SEC-062, CWE-307, CWE-348). The test bootstrap
+ * The findings about where the login throttle counts: {@code
+ * bruteforce/in-memory-with-shared-sessions} (JS-SEC-166, CWE-307), {@code
+ * bruteforce/address-limit-without-resolver} (JS-SEC-062, CWE-307, CWE-348) and {@code
+ * bruteforce/in-memory-standalone} (SB80, CWE-307). The test bootstrap
  * runs the shared configuration pass of the three adapters, {@code applyCommonConfiguration}.
  */
-@DisplayName("JS-SEC-166 / JS-SEC-062: findings about the scope of the login throttle")
+@DisplayName("JS-SEC-166 / JS-SEC-062 / SB80: findings about the scope of the login throttle")
 class LoginThrottleScopeBootstrapTest {
 
   private static final String SHARED_SESSIONS = "bruteforce/in-memory-with-shared-sessions";
   private static final String ADDRESS_WITHOUT_RESOLVER = "bruteforce/address-limit-without-resolver";
+  private static final String IN_MEMORY_STANDALONE = "bruteforce/in-memory-standalone";
   private static final LoginAttemptLimits ADDRESS_LIMITED = LoginAttemptLimits.defaults()
       .withAddressLimit(new LoginAttemptLimits.AddressLimit(20, Duration.ofHours(1),
           Duration.ofMinutes(30), Duration.ofHours(2)));
@@ -181,6 +183,53 @@ class LoginThrottleScopeBootstrapTest {
     assertTrue(findings(new TestBootstrap("STANDALONE")
             .mode(JCustosBootstrapMode.PRODUCTION).bruteForce(limited).apply(),
         ADDRESS_WITHOUT_RESOLVER).isEmpty(), "the CLI adapter has no client address");
+  }
+
+  // ── bruteforce/in-memory-standalone ────────────────────────────────
+
+  @Test
+  @DisplayName("SB80: the standalone adapter with the in-memory default - INFO in the development modes, WARNING in PRODUCTION and STRICT")
+  void standaloneWithTheInMemoryDefault() {
+    for (JCustosBootstrapMode mode : JCustosBootstrapMode.values()) {
+      JCustosServiceResolver.resetAll();
+      List<JCustosBootstrapWarning> found = findings(
+          new TestBootstrap("STANDALONE").mode(mode).apply(), IN_MEMORY_STANDALONE);
+      assertEquals(1, found.size(), mode.name());
+      Severity expected = mode == JCustosBootstrapMode.PRODUCTION
+          || mode == JCustosBootstrapMode.STRICT ? Severity.WARNING : Severity.INFO;
+      assertEquals(expected, found.getFirst().severity(), mode.name());
+      assertTrue(found.getFirst().suggestedFix().contains("StoreBackedLoginAttemptPolicy"),
+          found.getFirst().suggestedFix());
+    }
+  }
+
+  @Test
+  @DisplayName("SB80: an InMemoryLoginAttemptPolicy passed to .bruteForce(...) of the standalone adapter is reported as well")
+  void standaloneWithAnExplicitInMemoryPolicy() {
+    List<JCustosBootstrapWarning> warnings = new TestBootstrap("STANDALONE")
+        .mode(JCustosBootstrapMode.DEVELOPMENT).bruteForce(new InMemoryLoginAttemptPolicy())
+        .apply();
+    assertEquals(1, findings(warnings, IN_MEMORY_STANDALONE).size(), warnings.toString());
+  }
+
+  @Test
+  @DisplayName("SB80: not reported: a store-backed policy, the no-op, the REST and Vaadin adapters")
+  void standaloneFindingStaysQuietWhereItDoesNotApply() {
+    assertTrue(findings(new TestBootstrap("STANDALONE").mode(JCustosBootstrapMode.STRICT)
+            .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
+            .apply(), IN_MEMORY_STANDALONE).isEmpty(),
+        "a store-backed login policy");
+
+    JCustosServiceResolver.resetAll();
+    List<JCustosBootstrapWarning> noop = new TestBootstrap("STANDALONE")
+        .mode(JCustosBootstrapMode.DEVELOPMENT).bruteForce(new NoopLoginAttemptPolicy()).apply();
+    assertTrue(findings(noop, IN_MEMORY_STANDALONE).isEmpty(), "the no-op is not in-memory");
+
+    for (String adapter : List.of("REST", "VAADIN")) {
+      JCustosServiceResolver.resetAll();
+      assertTrue(findings(new TestBootstrap(adapter).mode(JCustosBootstrapMode.PRODUCTION)
+          .apply(), IN_MEMORY_STANDALONE).isEmpty(), adapter + " has findings of its own");
+    }
   }
 
   // ── test double ──────────────────────────────────────────────────
