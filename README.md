@@ -835,6 +835,17 @@ RestDecisionContext.mapperOrDefault()
     .apply(AuthorizationDecision.unauthenticated("bad-credentials"), response);
 ```
 
+A decision mapper of your own renders a refusal, it does not decide it.
+Its return value counts for a `Granted` decision only, where `false`
+keeps the handler from running; for any other decision every REST filter
+stops the request whatever the mapper returns. Since 00.85.00 this holds
+for the annotation decision of `RestAuthorizationFilter` too (SB86): a
+mapper that answers a refusal with `true` no longer lets the request
+through, and it is logged once a minute under
+`rest/decision-mapper-admitted-denial`. Return
+`decision instanceof AuthorizationDecision.Granted` unless you want to
+veto a granted request.
+
 ### 6. (Optional) Operation discovery filtered server-side
 
 `demo-rest` shows a `GET /api/operations` endpoint that returns only the

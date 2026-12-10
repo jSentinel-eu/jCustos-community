@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.dx.rest.bootstrap;
 
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
@@ -79,7 +80,10 @@ class RestJCustosBootstrapTest {
 
   @Test
   void customDecisionMapperOverridesDefault() {
-    RestDecisionMapper custom = (decision, response) -> true;
+    // SB86: a contract-abiding mapper - true for a Granted decision only - so the test does not
+    // hand on the wrong pattern when copied
+    RestDecisionMapper custom =
+        (decision, response) -> decision instanceof AuthorizationDecision.Granted;
 
     JCustosRuntime runtime = RestSecurity.bootstrap()
         .authentication(FakeAuthenticationService.forType(String.class))

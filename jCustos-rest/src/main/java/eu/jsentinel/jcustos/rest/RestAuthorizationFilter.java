@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.AccessGranted;
 import eu.jsentinel.jcustos.audit.AuditEvent;
@@ -80,8 +81,28 @@ import java.util.function.BooleanSupplier;
  * resolver or the handler bound during this call is gone, a credential an enclosing
  * {@code RestTokenCredentialFilter} bound before the call is kept. Stores of other types (a
  * Vaadin session store, a store of the application's own) are not touched.
+ *
+ * <p>SB86 (CWE-863, CWE-636): the decision mapper renders a refusal, it does not decide it.
+ * The handler runs only for a {@link AuthorizationDecision.Granted} decision that the mapper
+ * also lets pass; a mapper may still veto a {@code Granted} decision by returning
+ * {@code false}, but its {@code true} no longer turns {@code Unauthenticated},
+ * {@code Forbidden} or {@code StepUpRequired} into a pass (since 00.85.00). Such a mapper
+ * breaks the contract of {@link RestDecisionMapping#apply}; it is reported once per
+ * {@link RestSessionRevocation#FAILURE_LOG_INTERVAL} under
+ * {@code rest/decision-mapper-admitted-denial}.
  */
 public final class RestAuthorizationFilter {
+
+  /** WARN code: a decision mapper returned {@code true} for a refusal (SB86). */
+  static final String CODE_MAPPER_ADMITTED_DENIAL = "rest/decision-mapper-admitted-denial";
+
+  /**
+   * SB86: reports a mapper that answers a refusal with {@code true}. The line names the
+   * mapper class and the decision type only - no subject, no request data.
+   */
+  static final RateLimitedWarning MAPPER_ADMITTED_DENIAL = new RateLimitedWarning(
+      CODE_MAPPER_ADMITTED_DENIAL, RestSessionRevocation.FAILURE_LOG_INTERVAL,
+      HasLogger.staticLogger());
 
   /** Scanner behind {@link #isOpenByOmission(Method, Class)}; scan results are cached. */
   private static final JCustosAnnotationScanner SHARED_SCANNER = new JCustosAnnotationScanner();
@@ -98,6 +119,8 @@ public final class RestAuthorizationFilter {
    */
   private final RestDecisionMapping decisionMapper;
   private final JCustosAuditService auditService;
+  /** Where a mapper that admits a refusal is reported; {@link #MAPPER_ADMITTED_DENIAL} outside tests. */
+  private final RateLimitedWarning mapperAdmittedDenial;
 
   /**
    * Creates a REST authorization filter.
@@ -145,11 +168,24 @@ public final class RestAuthorizationFilter {
       RestAccessContextFactory contextFactory,
       RestDecisionMapping decisionMapper,
       JCustosAuditService auditService) {
+    this(subjectResolver, scanner, contextFactory, decisionMapper, auditService,
+        MAPPER_ADMITTED_DENIAL);
+  }
+
+  RestAuthorizationFilter(
+      RestSubjectResolver subjectResolver,
+      JCustosAnnotationScanner scanner,
+      RestAccessContextFactory contextFactory,
+      RestDecisionMapping decisionMapper,
+      JCustosAuditService auditService,
+      RateLimitedWarning mapperAdmittedDenial) {
     this.subjectResolver = subjectResolver;
     this.scanner = scanner;
     this.contextFactory = contextFactory;
     this.decisionMapper = decisionMapper;
     this.auditService = auditService;
+    this.mapperAdmittedDenial = java.util.Objects.requireNonNull(
+        mapperAdmittedDenial, "mapperAdmittedDenial");
   }
 
   /**
@@ -390,8 +426,18 @@ public final class RestAuthorizationFilter {
     AccessContext context = contextFactory.create(request, subject, operation, attributes);
     AuthorizationDecision decision = evaluate(pair.get().evaluatorClass(), context, pair.get().annotation());
     audit(decision, context, subject);
-    if (decisionMapper().apply(decision, response)) {
+    // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision
+    // can reach the handler, and the mapper may still veto it with false.
+    RestDecisionMapping mapper = decisionMapper();
+    boolean proceed = mapper.apply(decision, response);
+    boolean granted = decision instanceof AuthorizationDecision.Granted;
+    if (granted && proceed) {
       handler.handle(request, response);
+    } else if (!granted && proceed) {
+      mapperAdmittedDenial.warn("decision mapper " + mapper.getClass().getName()
+          + " returned true for a " + decision.getClass().getSimpleName()
+          + " decision; the request was refused all the same - a mapper renders a refusal,"
+          + " it does not decide it");
     }
   }
 

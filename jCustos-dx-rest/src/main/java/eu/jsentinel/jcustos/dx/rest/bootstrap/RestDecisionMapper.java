@@ -36,9 +36,17 @@ public interface RestDecisionMapper extends
    * supertype, so a mapper configured here now actually reaches it
    * (JS-SEC-026). Existing lambdas and implementations are unaffected.
    *
+   * <p>The mapper renders a refusal, it does not decide it (SB86): for a
+   * decision other than {@code Granted} every jCustos REST filter stops
+   * the request, whatever this method returns; since 00.85.00 that
+   * includes the annotation decision of {@code RestAuthorizationFilter}.
+   * The return value counts for a {@code Granted} decision only, where
+   * {@code false} vetoes the handler.
+   *
    * @param decision decision
    * @param response response
-   * @return {@code true} if the protected handler may continue
+   * @return {@code true} if the protected handler may continue; honoured
+   *     for a {@code Granted} decision only
    */
   @Override
   boolean apply(AuthorizationDecision decision, RestResponse response);
