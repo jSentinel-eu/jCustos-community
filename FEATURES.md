@@ -1216,6 +1216,31 @@ die beiden neuen Vorlagen, die Methoden `logout()`, `revoke(String)`, `currentTo
 `META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener` (siehe `SKILL.md`,
 Abschnitt „Signing out must reach the backend“). Es ändert sich keine Bibliotheks-API.
 
+### `demo-jcustos-vaadin-rest-client`: die Anmeldung legt den Sitzungsdatensatz an (seit V00.85.00)
+
+Seit **V00.85.00** (SB72, CWE-613, CWE-684) speichert die `MyLoginView` der Referenzausgabe
+`demo-jcustos-vaadin-rest-client` bei jeder Anmeldung einen `SessionRecord` im
+`SessionStore`, den der Bootstrap für die anfragebezogene Widerrufsprüfung (JS-SEC-131)
+registriert. Bis V00.84.30 überschrieb sie den Hook `onSessionRotated` nicht. Die Bibliothek
+legt keine Datensätze an, daher blieb die Sitzungsverwaltung unter `/admin/sessions` leer:
+Keine Sitzung ließ sich widerrufen, und ein auf `REVOKED` gesetzter Datensatz eines anderen
+Knotens fand keine Sitzung. Javadoc und Modultest behaupteten das Gegenteil; der Test legte
+den Datensatz selbst an.
+
+- `MyLoginView.onSessionRotated` speichert nach der Rotation der Sitzungs-Id einen
+  Datensatz mit Status `ACTIVE`, Subjekt = Id des Backend-Benutzers, Schlüssel ausschließlich
+  `SessionRef.of(<Sitzungs-Id>)`, nie die Sitzungs-Id selbst (JS-SEC-117) – wie in den
+  übrigen Vaadin-Demos.
+- Ein Fehler beim Speichern blockiert die Anmeldung nicht, wird aber als WARN-Zeile mit dem
+  Klassennamen der Ausnahme protokolliert (kein Id-Wert im Log).
+- `SessionRevocationBrowserlessTest` meldet sich jetzt über die echte `MyLoginView` gegen ein
+  Loopback-Backend an und speichert den Anmeldedatensatz an keiner Stelle selbst.
+
+Migration: Anwendungen, die nach dieser Referenz entstanden sind und eine Sitzungsverwaltung
+mit `storeBacked(...)` verwenden, ergänzen denselben Hook in ihrer Login-Ansicht. Die
+Skill-Vorlage `jcustos-vaadin-rest-client` enthält keine Sitzungsverwaltung und ist nicht
+betroffen. Es ändert sich keine Bibliotheks-API.
+
 ---
 
 ## 14. Test-Infrastruktur

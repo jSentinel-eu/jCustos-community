@@ -16,16 +16,28 @@
  */
 package eu.jsentinel.jcustos.demo.skill.vaadin;
 
+import com.vaadin.browserless.BrowserlessTest;
+import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.textfield.PasswordField;
+import com.vaadin.flow.component.textfield.TextField;
+import com.vaadin.flow.data.renderer.ComponentRenderer;
+import com.vaadin.flow.internal.CurrentInstance;
+import com.vaadin.flow.server.VaadinSession;
+import com.vaadin.flow.server.VaadinSessionState;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.LoginView;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.demo.skill.vaadin.LoginBackendServer.Answer;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.RestBackendClient;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionStoreProvider;
+import eu.jsentinel.jcustos.demo.skill.vaadin.views.MyLoginView;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.PublicHomeView;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.admin.SessionsView;
-import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.SessionId;
@@ -34,22 +46,17 @@ import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
-import com.vaadin.browserless.BrowserlessTest;
-import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.data.renderer.ComponentRenderer;
-import com.vaadin.flow.internal.CurrentInstance;
-import com.vaadin.flow.server.VaadinSession;
-import com.vaadin.flow.server.VaadinSessionState;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -62,31 +69,41 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * JS-SEC-131 (CWE-613) and JS-SEC-117 (CWE-522) in the demo's own wiring: the session
- * inventory holds references, never session ids, and Revoke in {@link SessionsView} ends
- * the revoked session at the click; a record revoked elsewhere ends it on its next request.
+ * JS-SEC-131 (CWE-613) and JS-SEC-117 (CWE-522) in the demo's own wiring: the login records
+ * the session, the session inventory holds references, never session ids, and Revoke in
+ * {@link SessionsView} ends the revoked session at the click; a record revoked elsewhere ends
+ * it on its next request.
  *
- * <p>Two real sessions of one Vaadin service: the user's is the browserless session (its
- * login is a call to the REST backend, so the test binds the subject and records the
- * session the way the login view's rotation hook does); the administrator's is a second
- * {@link VaadinSession} of the same service, in which the real {@link SessionsView} is
- * built and its Revoke button clicked. The demo's bootstrap chain runs as shipped.
+ * <p>SB72 (CWE-613, CWE-684): until V00.85.00 the demo's {@link MyLoginView} did not override
+ * {@code onSessionRotated}, so no login ever wrote a record - the grid stayed empty and nothing
+ * could be revoked - while this test saved the record itself and stayed green. Now every
+ * session comes from a real login: the real {@link MyLoginView} against a JDK
+ * {@code HttpServer} on {@code 127.0.0.1:0} that answers {@code /api/auth/login} and
+ * {@code /api/whoami} as the {@code jcustos-rest} backend does ({@link LoginBackendServer}).
+ * The test never saves the login record; without the hook every test below fails.
+ *
+ * <p>Two real sessions of one Vaadin service: the user's is the browserless session; the
+ * administrator's is a second {@link VaadinSession} of the same service, in which the real
+ * {@link SessionsView} is built and its Revoke button clicked. The demo's bootstrap chain
+ * runs as shipped. No mocks.
  */
-@DisplayName("JS-SEC-131 / JS-SEC-117 — session inventory: references only, Revoke ends the session")
+@DisplayName("SB72 / JS-SEC-131 / JS-SEC-117 — the login records the session, Revoke ends it")
 class SessionRevocationBrowserlessTest extends BrowserlessTest {
 
   private static final User ADMIN = new User(1L, "Admin",
       EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER));
-  private static final User BOB = new User(7L, "Bob", EnumSet.of(AuthorizationRole.USER));
 
   private final RecordingAuditSink audit = new RecordingAuditSink();
+  private LoginBackendServer backend;
 
   /** Strong references: Vaadin's CurrentInstance holds sessions weakly. */
-  private VaadinSession bobSession;
+  private VaadinSession aliceSession;
   private VaadinSession adminSession;
 
   @BeforeEach
-  void setUp() {
+  void setUp() throws IOException {
+    backend = LoginBackendServer.start();
+    System.setProperty(RestBackendClient.BACKEND_URL_PROPERTY, backend.baseUri().toString());
     SkillDemoTestSupport.runDemoBootstrap();
     JCustosServiceResolver.setJCustosAuditService(audit);
     clearInventory();
@@ -94,6 +111,8 @@ class SessionRevocationBrowserlessTest extends BrowserlessTest {
 
   @AfterEach
   void tearDown() {
+    backend.close();
+    System.clearProperty(RestBackendClient.BACKEND_URL_PROPERTY);
     clearInventory();
     JCustosServiceResolver.resetAll();
   }
@@ -103,58 +122,84 @@ class SessionRevocationBrowserlessTest extends BrowserlessTest {
   void bootstrapRegistersTheInventory() {
     SessionStore registered = VaadinSessionRevocation.findSessionStore().orElseThrow(
         () -> new AssertionError("no store registered - a revoked record would end nothing"));
-    SessionRecord probe = record("probe-session", "99");
+    SessionRecord probe = probeRecord();
     SessionStoreProvider.sessionStore().save(probe);
     assertTrue(registered.findById(probe.sessionId()).isPresent(),
         "the registered store must be the inventory the view shows");
   }
 
   @Test
+  @DisplayName("SB72: the login through MyLoginView records one ACTIVE session under the reference of the rotated id")
+  void loginRecordsTheSession() {
+    Login login = logInAsAlice();
+
+    assertNotEquals(login.preLoginSessionId(), login.sessionId(),
+        "precondition: the login rotated the session id");
+    List<SessionRecord> records = SessionStoreProvider.sessionStore().findAll();
+    assertEquals(1, records.size(), "one record for alice's login: " + records);
+    SessionRecord record = records.getFirst();
+    assertEquals(SessionId.of(SessionRef.of(login.sessionId())), record.sessionId(),
+        "the record is keyed by the reference of the live, rotated session id");
+    assertEquals(SessionStatus.ACTIVE, record.status());
+    assertEquals(LoginBackendServer.ALICE_ID, record.subjectId().value(),
+        "the subject is the id of the backend user");
+    assertEquals(TenantId.DEFAULT, record.tenant());
+    assertTrue(SessionStoreProvider.sessionStore()
+            .findById(SessionId.of(login.sessionId())).isEmpty(),
+        "no record under the raw session id - it is the session cookie (JS-SEC-117)");
+    assertTrue(SessionStoreProvider.sessionStore()
+            .findById(SessionId.of(SessionRef.of(login.preLoginSessionId()))).isEmpty(),
+        "no record under the retired pre-login id (JS-SEC-060)");
+  }
+
+  @Test
   @DisplayName("the inventory keeps the session under its reference - no record and no grid row carries the session id")
   void inventoryHoldsReferencesOnly() {
-    String bobSessionId = logInAsBob();
+    String aliceSessionId = logInAsAlice().sessionId();
 
     List<SessionRecord> records = SessionStoreProvider.sessionStore().findAll();
-    assertEquals(1, records.size(), "one row for bob's login: " + records);
-    assertEquals(SessionRef.of(bobSessionId), records.getFirst().sessionId().value(),
+    assertEquals(1, records.size(), "one row for alice's login: " + records);
+    assertEquals(SessionRef.of(aliceSessionId), records.getFirst().sessionId().value(),
         "the row carries the reference of the live session id");
-    assertTrue(records.stream().noneMatch(r -> r.sessionId().value().equals(bobSessionId)),
+    assertTrue(records.stream().noneMatch(r -> r.sessionId().value().equals(aliceSessionId)),
         "the session cookie must not be stored (JS-SEC-117)");
 
     SessionsView view = actAsAdmin(SessionsView::new);
     List<SessionRecord> rows = view.grid().getGenericDataView().getItems().toList();
-    assertEquals(1, rows.size());
-    assertTrue(rows.stream().noneMatch(r -> r.sessionId().value().equals(bobSessionId)),
+    assertEquals(1, rows.size(), "the administrator sees alice's session");
+    assertTrue(rows.stream().noneMatch(r -> r.sessionId().value().equals(aliceSessionId)),
         "no row carries the cookie; the session-id column renders SessionRef.of(...)");
   }
 
   @Test
   @DisplayName("Revoke by the administrator ends the user's session at the click; the administrator stays logged in")
   void revokeEndsTheUsersSessionAtTheClick() {
-    String bobSessionId = logInAsBob();
+    String aliceSessionId = logInAsAlice().sessionId();
     audit.clear();
 
     actAsAdmin(() -> {
       SessionsView view = new SessionsView();
-      SessionRecord bobRow = view.grid().getGenericDataView().getItems()
-          .filter(r -> r.subjectId().value().equals("7"))
-          .findFirst().orElseThrow();
-      revokeButton(view, bobRow).click();
+      SessionRecord aliceRow = view.grid().getGenericDataView().getItems()
+          .filter(r -> r.subjectId().value().equals(LoginBackendServer.ALICE_ID))
+          .findFirst().orElseThrow(() -> new AssertionError(
+              "no row for alice - the login did not record the session"));
+      revokeButton(view, aliceRow).click();
       return view;
     });
 
-    // no request of bob's in between: the session ended at the click
-    assertNotEquals(VaadinSessionState.OPEN, inSession(bobSession, bobSession::getState),
+    // no request of alice's in between: the session ended at the click
+    assertNotEquals(VaadinSessionState.OPEN, inSession(aliceSession, aliceSession::getState),
         "Revoke must end the live session at once, not on its next request");
-    assertNull(inSession(bobSession, () -> bobSession.getAttribute(User.class)),
-        "bob's subject is dropped");
+    assertNull(inSession(aliceSession, () -> aliceSession.getAttribute(User.class)),
+        "alice's subject is dropped");
     assertEquals(List.of(SessionStatus.REVOKED),
         SessionStoreProvider.sessionStore().findAll().stream().map(r -> r.status()).toList(),
         "the record is kept as REVOKED, so every other node refuses the session on its next request");
     SessionInvalidated invalidated = audit.single(SessionInvalidated.class);
     assertEquals(VaadinSessionRevocation.REASON_REVOKED, invalidated.reason());
-    assertEquals("7", invalidated.subjectId(), "the audit names the revoked subject");
-    assertEquals(SessionRef.of(bobSessionId), invalidated.sessionId(),
+    assertEquals(LoginBackendServer.ALICE_ID, invalidated.subjectId(),
+        "the audit names the revoked subject");
+    assertEquals(SessionRef.of(aliceSessionId), invalidated.sessionId(),
         "the audit carries the reference, never the session cookie (JS-SEC-117)");
 
     assertEquals(VaadinSessionState.OPEN, inSession(adminSession, adminSession::getState),
@@ -165,75 +210,88 @@ class SessionRevocationBrowserlessTest extends BrowserlessTest {
   @Test
   @DisplayName("a record revoked elsewhere ends the user's session on its next request")
   void revokedRecordEndsTheSessionOnItsNextRequest() {
-    String bobSessionId = logInAsBob();
+    String aliceSessionId = logInAsAlice().sessionId();
     audit.clear();
     // another node or an operator tool marks the record revoked; the store holds the reference
-    SessionRecord bobRecord = SessionStoreProvider.sessionStore().findAll().getFirst();
-    SessionStoreProvider.sessionStore().save(bobRecord.withStatus(SessionStatus.REVOKED));
+    SessionRecord aliceRecord = SessionStoreProvider.sessionStore()
+        .findById(SessionId.of(SessionRef.of(aliceSessionId)))
+        .orElseThrow(() -> new AssertionError("the login did not record the session"));
+    SessionStoreProvider.sessionStore().save(aliceRecord.withStatus(SessionStatus.REVOKED));
 
-    // bob's next request
+    // alice's next request
     navigateIntoTheEndedSession();
 
     SessionInvalidated invalidated = audit.single(SessionInvalidated.class);
     assertEquals(VaadinSessionRevocation.REASON_REVOKED, invalidated.reason());
-    assertEquals(SessionRef.of(bobSessionId), invalidated.sessionId());
-    assertNotEquals(VaadinSessionState.OPEN, inSession(bobSession, bobSession::getState),
-        "bob's session is closed");
-    assertNull(inSession(bobSession, () -> bobSession.getAttribute(User.class)),
-        "bob's subject is dropped");
+    assertEquals(SessionRef.of(aliceSessionId), invalidated.sessionId());
+    assertNotEquals(VaadinSessionState.OPEN, inSession(aliceSession, aliceSession::getState),
+        "alice's session is closed");
+    assertNull(inSession(aliceSession, () -> aliceSession.getAttribute(User.class)),
+        "alice's subject is dropped");
   }
 
   @Test
   @DisplayName("without a revoke the user's next request goes through")
   void withoutRevokeTheSessionLivesOn() {
-    logInAsBob();
+    logInAsAlice();
     audit.clear();
 
     navigate(PublicHomeView.class);
 
-    assertEquals(VaadinSessionState.OPEN, inSession(bobSession, bobSession::getState));
-    assertEquals(Optional.of(BOB), SubjectStores.subjectStore().currentSubject(User.class));
+    assertEquals(VaadinSessionState.OPEN, inSession(aliceSession, aliceSession::getState));
+    assertEquals(Long.valueOf(LoginBackendServer.ALICE_ID),
+        SubjectStores.subjectStore().currentSubject(User.class).orElseThrow().id());
     assertFalse(audit.events().stream().anyMatch(SessionInvalidated.class::isInstance));
   }
 
   // ── helpers ────────────────────────────────────────────────────
 
-  /**
-   * Bob's login: the subject is bound and the session recorded under the reference of its
-   * live id, as {@code MyLoginView.onSessionRotated} of the other layers does.
-   */
-  private String logInAsBob() {
-    bobSession = VaadinSession.getCurrent();
-    SubjectStores.subjectStore().setCurrentSubject(BOB, User.class);
-    String sessionId = bobSession.getSession().getId();
-    SessionStoreProvider.sessionStore().save(record(SessionRef.of(sessionId), "7"));
-    navigate(PublicHomeView.class);
-    return sessionId;
+  /** The session ids of one login: before and after the rotation. */
+  private record Login(String preLoginSessionId, String sessionId) {
   }
 
-  private static SessionRecord record(String sessionId, String subjectId) {
+  /**
+   * Alice's login through the real {@link MyLoginView} against the loopback backend. The
+   * session record, if any, is written by the view's rotation hook - never by this test.
+   */
+  private Login logInAsAlice() {
+    backend.answerLoginWith(Answer.token("tok-" + UUID.randomUUID()));
+    navigate(MyLoginView.class);
+    aliceSession = VaadinSession.getCurrent();
+    String preLogin = aliceSession.getSession().getId();
+    test($view(TextField.class).id(LoginView.TF_USERNAME_ID)).setValue("alice");
+    test($view(PasswordField.class).id(LoginView.PF_PASSWORD_ID)).setValue("correct-password");
+    test($view(Button.class).id(LoginView.BTN_LOGIN_ID)).click();
+
+    assertTrue(SubjectStores.subjectStore().currentSubject(User.class).isPresent(),
+        "precondition: alice is signed in");
+    return new Login(preLogin, aliceSession.getSession().getId());
+  }
+
+  /** A record that is not the product of a login: only probes the store registration. */
+  private static SessionRecord probeRecord() {
     Instant now = Instant.now();
-    return new SessionRecord(SessionId.of(sessionId), SubjectId.of(subjectId), TenantId.DEFAULT,
+    return new SessionRecord(SessionId.of("probe-session"), SubjectId.of("99"), TenantId.DEFAULT,
         now, now, JCustosVersion.INITIAL, SessionStatus.ACTIVE);
   }
 
   /**
    * Runs {@code action} on the administrator's session: a second session of the same
    * service, bound to the test thread under its own lock as its request thread would have
-   * it. Bob's request is over meanwhile - the container leaves an idle session unlocked -
-   * so his session lock is released for the duration; a command for his session then runs
-   * at once, as it would on a live node. Bob's lock and thread state are restored
+   * it. Alice's request is over meanwhile - the container leaves an idle session unlocked -
+   * so her session lock is released for the duration; a command for her session then runs
+   * at once, as it would on a live node. Alice's lock and thread state are restored
    * afterwards.
    */
   private <T> T actAsAdmin(Supplier<T> action) {
-    Map<Class<?>, CurrentInstance> bobsInstances = CurrentInstance.getInstances();
+    Map<Class<?>, CurrentInstance> alicesInstances = CurrentInstance.getInstances();
     if (adminSession == null) {
       adminSession = openSecondSession();
     }
-    ReentrantLock bobsLock = (ReentrantLock) VaadinSession.getCurrent().getLockInstance();
-    int bobsHolds = bobsLock.getHoldCount();
-    for (int i = 0; i < bobsHolds; i++) {
-      bobsLock.unlock();
+    ReentrantLock alicesLock = (ReentrantLock) VaadinSession.getCurrent().getLockInstance();
+    int alicesHolds = alicesLock.getHoldCount();
+    for (int i = 0; i < alicesHolds; i++) {
+      alicesLock.unlock();
     }
     CurrentInstance.clearAll();
     VaadinSession.setCurrent(adminSession);
@@ -243,11 +301,11 @@ class SessionRevocationBrowserlessTest extends BrowserlessTest {
       return action.get();
     } finally {
       adminSession.getLockInstance().unlock();
-      for (int i = 0; i < bobsHolds; i++) {
-        bobsLock.lock();
+      for (int i = 0; i < alicesHolds; i++) {
+        alicesLock.lock();
       }
       CurrentInstance.clearAll();
-      CurrentInstance.restoreInstances(bobsInstances);
+      CurrentInstance.restoreInstances(alicesInstances);
     }
   }
 

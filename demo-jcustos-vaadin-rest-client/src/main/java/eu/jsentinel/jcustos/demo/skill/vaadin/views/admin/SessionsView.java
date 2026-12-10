@@ -15,6 +15,10 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.views.MainLayout;
  * glue is wiring it to {@link SessionStoreProvider} and to the library's
  * revoke.
  *
+ * <p>The rows are the records {@code MyLoginView} writes in its
+ * {@code onSessionRotated} hook on every login (SB72); a session the login
+ * view did not record cannot be listed or revoked here.
+ *
  * <p>The grid shows the reference of each session ({@code sref-…}), never
  * the session id: the records are stored under the reference
  * (JS-SEC-117, CWE-522), so an administrator cannot copy a session cookie

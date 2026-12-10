@@ -33,7 +33,6 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.LoginView;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
-import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.demo.skill.vaadin.LoginBackendServer.Answer;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.BackendRevokingLogoutService;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.RestBackendClient;
@@ -44,11 +43,7 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.views.MyLoginView;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.PublicHomeView;
 import eu.jsentinel.jcustos.demo.skill.vaadin.views.admin.SessionsView;
 import eu.jsentinel.jcustos.logout.LogoutScope;
-import eu.jsentinel.jcustos.logout.SubjectId;
-import eu.jsentinel.jcustos.session.JCustosVersion;
-import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
-import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,7 +56,6 @@ import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -155,7 +149,6 @@ class BackendLogoutRevocationBrowserlessTest extends BrowserlessTest {
   @DisplayName("Revoke in the session administration: the token of the revoked session is refused with 401")
   void revokeInSessionAdministrationRevokesTheToken() throws Exception {
     String token = logIn();
-    recordUserSession();
 
     actAsAdmin(() -> {
       SessionsView view = new SessionsView();
@@ -304,15 +297,6 @@ class BackendLogoutRevocationBrowserlessTest extends BrowserlessTest {
     } catch (ReflectiveOperationException unexpected) {
       throw new AssertionError("cannot read the pending JavaScript of " + ui, unexpected);
     }
-  }
-
-  /** Records the user's session under the reference of its live id, as the login hook does. */
-  private void recordUserSession() {
-    Instant now = Instant.now();
-    String reference = SessionRef.of(userSession.getSession().getId());
-    SessionStoreProvider.sessionStore().save(new SessionRecord(SessionId.of(reference),
-        SubjectId.of(LoginBackendServer.ALICE_ID), TenantId.DEFAULT, now, now,
-        JCustosVersion.INITIAL, SessionStatus.ACTIVE));
   }
 
   /**

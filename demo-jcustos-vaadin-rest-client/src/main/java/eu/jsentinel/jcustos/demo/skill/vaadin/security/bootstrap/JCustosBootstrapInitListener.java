@@ -37,7 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * (JS-SEC-085); {@code logout(...)} registers the logout service the
  * layout uses (JS-SEC-124), which revokes the token at the REST backend
  * before the local logout (SB79); the session store is registered for the
- * per-request revocation check (JS-SEC-131). There is no
+ * per-request revocation check (JS-SEC-131), and {@code MyLoginView}
+ * records every login there (SB72). There is no
  * {@code stepUpRoute(...)}: the application uses no step-up policy and
  * has no step-up view (JS-SEC-152).
  */
