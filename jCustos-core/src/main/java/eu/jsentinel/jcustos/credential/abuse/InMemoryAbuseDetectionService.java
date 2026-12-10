@@ -29,6 +29,7 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
@@ -151,6 +152,34 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link RateLimitExceeded#subjectId()} of a {@link AbuseDimension#USERNAME} event remains the
  * canonical user name, without the tenant.</p>
  *
+ * <p>Size of a key (since 00.85.00, RF06 of the exit review of 00.84.30, the follow-up of SB06,
+ * CWE-770, CWE-400): the table bounds the <em>number</em> of counters, and since 00.85.00 the
+ * size of each key as well, whatever canonicaliser the service was built with and whatever text
+ * an application passes as client address or tenant. The user name is the canonicaliser's output
+ * passed through {@link SubjectKeyCanonicalizer#boundedKey(String)} - at most
+ * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} (256) code units -, the client address is
+ * {@link AddressBucket#boundedText(String)} of the text - trimmed, lower-cased and at most
+ * {@link AddressBucket#MAX_TEXT_LENGTH} (80) code units -, and the tenant, in the key of the
+ * {@link AbuseDimension#TENANT} dimension and in the account key, is bounded at 256 code units in
+ * the same way. A text over its bound is replaced by its digest key
+ * ({@link SubjectKeyCanonicalizer#OVERLONG_KEY_PREFIX} and a SHA-256): two different over-long
+ * texts keep two different counters, and a text of normal length keeps its key. The key of a
+ * counter is therefore at most 547 code units - 517 for the length-prefixed tenant and the user
+ * name, 30 for the attempt type and the dimension in front of them; with the default bound of
+ * {@link #DEFAULT_MAX_ENTRIES} counters the key text of the table is at most some 55 million code
+ * units - roughly 104 MiB of UTF-16 text in the worst case, half that for Latin-1 text - and
+ * the keys of the audit throttles, at most {@link RefusalAuditThrottle#MAX_TRACKED_KEYS} per
+ * attempt type, dimension and kind of decision, are bounded alike. Until 00.85.00 these texts
+ * were kept as they came: with a canonicaliser of its own that does not bound its result, or
+ * with a client address or tenant taken from request headers, every attempt with a 64-KiB name
+ * held a key of that size, and the table could take several GiB. The canonicalisers that ship -
+ * {@link SubjectKeyCanonicalizer#defaults()} and {@link SubjectKeyCanonicalizer#exact()} -
+ * bound their result since 00.84.30 (SB06), and the client-address resolvers that ship return
+ * parsed IP literals, so the default wiring was not affected. Since 00.85.00 an address that
+ * differs from another only in case or in surrounding whitespace shares its counter, and the
+ * {@link RateLimitExceeded#subjectId()} of a {@link AbuseDimension#CLIENT_ADDRESS} event is the
+ * address as counted.</p>
+ *
  * <p>Auditing is best-effort: block / step-up / delay decisions are
  * published as {@link RateLimitExceeded} events with the attempt type and the
  * dimension of the decision in the {@code scope} field
@@ -267,6 +296,23 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   public static final int DEFAULT_MAX_ENTRIES = 100_000;
 
   /**
+   * RF06 (SB06 follow-up, CWE-770): the longest tenant text a key holds, in UTF-16 code units -
+   * the bound of a canonical user name, {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH}.
+   */
+  static final int MAX_TENANT_KEY_LENGTH = SubjectKeyCanonicalizer.MAX_KEY_LENGTH;
+
+  /**
+   * RF06 (SB06 follow-up, CWE-770): the longest key of a dimension, in UTF-16 code units - the
+   * account key of {@link #accountKey(TenantId, String)}, the length prefix of a bounded tenant,
+   * {@code ':'}, the tenant, {@code '/'} and the bounded user name: 517. The key of the client
+   * address is at most {@link AddressBucket#MAX_TEXT_LENGTH}, that of the tenant at most
+   * {@link #MAX_TENANT_KEY_LENGTH}.
+   */
+  static final int MAX_DIMENSION_KEY_LENGTH =
+      String.valueOf(MAX_TENANT_KEY_LENGTH).length() + 1 + MAX_TENANT_KEY_LENGTH + 1
+          + SubjectKeyCanonicalizer.MAX_KEY_LENGTH;
+
+  /**
    * How long an attempt admitted by {@link #admit} holds its place in a failure counter when
    * neither {@link #complete} nor {@link #abandon} reports it back (SB02). Long enough for a
    * memory-hard KDF behind a saturated limiter or a remote identity provider, short enough that a
@@ -367,6 +413,28 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     } finally {
       lock.unlock();
     }
+  }
+
+  /**
+   * Package-visible for tests: the longest key of a dimension any counter of the table holds, in
+   * UTF-16 code units - the counter key without the attempt type and the dimension in front of it
+   * (RF06, SB06 follow-up); {@code 0} when no counter is tracked.
+   */
+  int longestTrackedKeyLength() {
+    lock.lock();
+    try {
+      int[] longest = {0};
+      counters.forEach((composite, counter) -> longest[0] = Math.max(longest[0],
+          dimensionKeyOf(composite).length()));
+      return longest[0];
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** @return the key of the dimension in a key of {@link #composite}: what follows the second '/' */
+  private static String dimensionKeyOf(String composite) {
+    return composite.substring(composite.indexOf('/', composite.indexOf('/') + 1) + 1);
   }
 
   /**
@@ -880,26 +948,38 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
       AbuseAttemptContext context, AbuseDimension dimension) {
     return switch (dimension) {
       // JS-SEC-123 (CWE-178): one key per account, whatever the spelling;
-      // SB04 (CWE-653): and per tenant, as in LoginAttemptKey.forAccount.
+      // SB04 (CWE-653): and per tenant, as in LoginAttemptKey.forAccount;
+      // RF06 (SB06 follow-up, CWE-770): bounded whatever the canonicaliser returns.
       case USERNAME -> context.username()
           .map(canonicalizer::canonicalize)
+          .map(SubjectKeyCanonicalizer::boundedKey)
           .map(name -> accountKey(context.tenant(), name));
-      // SB04: deliberately across tenants - an address belongs to no tenant.
-      case CLIENT_ADDRESS -> context.clientAddress();
+      // SB04: deliberately across tenants - an address belongs to no tenant;
+      // RF06 (CWE-770): bounded as the login throttles bound it.
+      case CLIENT_ADDRESS -> context.clientAddress().map(AddressBucket::boundedText);
       case TENANT -> Optional.of(tenantKey(context.tenant()));
       case GLOBAL -> Optional.of("*");
     };
   }
 
+  /**
+   * The tenant as a key: its text, or the digest key of a text longer than
+   * {@link #MAX_TENANT_KEY_LENGTH} (RF06, SB06 follow-up, CWE-770) - {@link TenantId} rejects only
+   * blank values, and an application may take the tenant from a request.
+   */
   private static String tenantKey(TenantId tenant) {
-    return tenant == null ? TenantId.DEFAULT.value() : tenant.value();
+    String value = tenant == null ? TenantId.DEFAULT.value() : tenant.value();
+    return SubjectKeyCanonicalizer.boundedKey(value, MAX_TENANT_KEY_LENGTH);
   }
 
   /**
    * SB04 (CWE-653): the key of an account's counter - the tenant together with the canonical user
    * name, so that equal names in different tenants never share a budget. The tenant is free text
    * and may contain {@code '/'} or {@code ':'}; it is prefixed with its length, so that
-   * {@code ("a/b", "c")} and {@code ("a", "b/c")} can never produce the same key.
+   * {@code ("a/b", "c")} and {@code ("a", "b/c")} can never produce the same key. RF06 (SB06
+   * follow-up, CWE-770): a tenant longer than {@link #MAX_TENANT_KEY_LENGTH} is replaced by its
+   * digest key; {@code canonicalName} comes bounded from {@link #keyFor}, so the key is at most
+   * {@link #MAX_DIMENSION_KEY_LENGTH} code units long.
    */
   static String accountKey(TenantId tenant, String canonicalName) {
     String t = tenantKey(tenant);

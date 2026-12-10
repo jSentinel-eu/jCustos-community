@@ -139,6 +139,20 @@ from that version on.
   fill the table with such stale blocks, after which every request
   for any other account and from any address was accepted, without a
   trace in the audit, until a restart.
+- The size of each counter key is bounded as well (since V00.85.00,
+  RF06, the follow-up of SB06, CWE-770): the user name is the
+  canonicaliser's output passed through
+  `SubjectKeyCanonicalizer.boundedKey` (at most 256 code units), the
+  client address `AddressBucket.boundedText` (trimmed, lower-cased,
+  at most 80) and the tenant is bounded at 256; a longer text becomes
+  its `overlong-sha256:` digest key, so two different over-long texts
+  keep two counters. A key is at most 547 code units, the key text of
+  a full table of 100 000 counters at most some 104 MiB. Before, a
+  canonicaliser of the application's own that does not bound its
+  result, or a client address or tenant taken from request headers,
+  let each request with a 64-KiB name keep a key of that size. Since
+  V00.85.00 addresses that differ only in case or surrounding
+  whitespace share one counter.
 - An accepted request still retires the older open links of the
   account (only the newest link works). An attacker can therefore
   invalidate at most as many links per hour as the per-username
