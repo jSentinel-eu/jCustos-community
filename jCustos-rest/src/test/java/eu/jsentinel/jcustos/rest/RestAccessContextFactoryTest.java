@@ -20,11 +20,14 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -65,6 +68,49 @@ class RestAccessContextFactoryTest {
   @AfterEach
   void resetResolver() {
     JCustosServiceResolver.resetAll();
+  }
+
+  // ── facts of a federated login (SB82, CWE-863) ───────────────────
+
+  private static final JCustosSubject ALICE = new JCustosSubject("alice", "alice", Set.of(), Set.of());
+
+  @Test
+  @DisplayName("SB82: oidc.* keys among the caller's attributes are removed")
+  void oidcAttributesFromTheCaller_areRemoved() {
+    Map<String, Object> planted = Map.of(
+        FederatedLoginFacts.ISSUER_ATTRIBUTE, "https://idp.example",
+        FederatedLoginFacts.ACR_ATTRIBUTE, "mfa",
+        FederatedLoginFacts.AMR_ATTRIBUTE, List.of("otp"),
+        FederatedLoginFacts.AUTH_TIME_ATTRIBUTE, Instant.EPOCH,
+        "tenant", "acme");
+
+    AccessContext fourArg = factory.create(req(), Optional.of(ALICE), "read", planted);
+    AccessContext noFacts = factory.create(req(), Optional.of(ALICE), "read", planted, Optional.empty());
+
+    for (AccessContext ctx : List.of(fourArg, noFacts)) {
+      FederatedLoginFacts.ATTRIBUTE_KEYS.forEach(key ->
+          assertFalse(ctx.attributes().containsKey(key), key + " must not come from the caller"));
+      assertEquals("acme", ctx.attributes().get("tenant"), "other attributes stay");
+    }
+  }
+
+  @Test
+  @DisplayName("SB82: the session's facts replace planted values, and only with a subject")
+  void sessionFacts_win_andNeedASubject() {
+    FederatedLoginFacts facts = new FederatedLoginFacts(
+        "https://idp.example", Optional.of("pwd"), List.of("pwd"), Optional.empty());
+    Map<String, Object> planted = Map.of(FederatedLoginFacts.ACR_ATTRIBUTE, "mfa");
+
+    AccessContext withSubject =
+        factory.create(req(), Optional.of(ALICE), "read", planted, Optional.of(facts));
+    assertEquals("https://idp.example", withSubject.attributes().get(FederatedLoginFacts.ISSUER_ATTRIBUTE));
+    assertEquals("pwd", withSubject.attributes().get(FederatedLoginFacts.ACR_ATTRIBUTE));
+    assertEquals(List.of("pwd"), withSubject.attributes().get(FederatedLoginFacts.AMR_ATTRIBUTE));
+
+    AccessContext anonymous =
+        factory.create(req(), Optional.empty(), "read", planted, Optional.of(facts));
+    FederatedLoginFacts.ATTRIBUTE_KEYS.forEach(key ->
+        assertFalse(anonymous.attributes().containsKey(key), key + " without a subject"));
   }
 
   // ── client address (JS-SEC-061, CWE-348) ─────────────────────────

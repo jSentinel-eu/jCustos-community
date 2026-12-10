@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import eu.jsentinel.jcustos.identity.oidc.RpInitiatedLogoutInitiator;
@@ -69,7 +70,8 @@ import java.util.Objects;
  * <ol>
  *   <li>{@code SessionPolicy.onLogout} is notified,</li>
  *   <li>the subject is removed from the {@code SubjectStore} (JS-SEC-028),</li>
- *   <li>a bound token credential and the security-version snapshot are cleared,</li>
+ *   <li>a bound token credential, the security-version snapshot and the facts of the
+ *       federated login ({@link VaadinFederatedLogin}, SB82) are cleared,</li>
  *   <li>{@code LogoutPerformed} is audited,</li>
  *   <li>{@link #onBeforeLogout()} runs,</li>
  *   <li>the browser is sent to the provider's end-session URL - or, when that URL could not
@@ -391,6 +393,8 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
     } catch (RuntimeException ignored) {
       // the session is closed below regardless
     }
+    // SB82 (CWE-863): the facts of the federated login end with it; never throws
+    VaadinFederatedLogin.clear(session);
     try {
       if (subject != null) {
         JCustosServiceResolver.securityAuditService().publish(

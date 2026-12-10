@@ -22,12 +22,14 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
 import eu.jsentinel.jcustos.credential.propagation.BearerToken;
 import eu.jsentinel.jcustos.credential.propagation.vaadin.VaadinSessionTokenCredentialStore;
 import eu.jsentinel.jcustos.identity.oidc.RpInitiatedLogoutInitiator;
 import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.oidc.api.LogoutInitiator;
 import eu.jsentinel.jcustos.oidc.api.LogoutRequest;
 import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectValidator;
@@ -136,6 +138,10 @@ class OidcLogoutViewTest {
     tokens.bind(new BearerToken("access-token", Optional.empty(), Optional.empty(), Optional.empty()));
     VaadinJCustosVersionContext.record(session, SubjectId.of("alice"), TenantId.DEFAULT,
         JCustosVersion.INITIAL, sessionId);
+    // SB82: the facts of the federated login the logout has to end with it
+    VaadinFederatedLogin.record(new FederatedLoginFacts(
+        "https://idp.example", Optional.of("mfa"), List.of("pwd", "otp"), Optional.empty()))
+        .getOrThrow();
     audit.clear();
   }
 
@@ -440,6 +446,8 @@ class OidcLogoutViewTest {
     assertNull(session.getAttribute(String.class), "the subject must be gone");
     assertTrue(tokens.current().isEmpty(), "the bound token credential must be cleared");
     assertTrue(VaadinJCustosVersionContext.current(session).isEmpty(), "the version snapshot must be cleared");
+    assertNull(session.getAttribute(VaadinFederatedLogin.SESSION_ATTRIBUTE),
+        "SB82: the facts of the federated login must be cleared");
     assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the Vaadin session must be closed");
   }
 
@@ -447,6 +455,7 @@ class OidcLogoutViewTest {
     assertEquals("alice", session.getAttribute(String.class));
     assertTrue(tokens.current().isPresent());
     assertTrue(VaadinJCustosVersionContext.current(session).isPresent());
+    assertTrue(VaadinFederatedLogin.current().isPresent());
     assertEquals(VaadinSessionState.OPEN, session.getState());
   }
 

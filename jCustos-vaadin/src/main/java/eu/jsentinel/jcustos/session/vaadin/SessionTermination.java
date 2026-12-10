@@ -21,6 +21,7 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import com.vaadin.flow.internal.CurrentInstance;
 import com.vaadin.flow.server.HandlerHelper;
@@ -176,7 +177,8 @@ final class SessionTermination {
   /**
    * Best-effort removal of everything that authenticates the session bound to the current
    * thread: the subject (through {@link CurrentSubject#clear()}, JS-SEC-097), the
-   * security-version snapshot and a bound token credential. Never throws.
+   * security-version snapshot, the facts of a federated login ({@link VaadinFederatedLogin},
+   * SB82) and a bound token credential. Never throws.
    *
    * <p>SB63 (CWE-613): on its own this call leaves the session open as an anonymous one, and
    * every other UI of the session keeps its restricted view and stays operable - the
@@ -193,6 +195,7 @@ final class SessionTermination {
     } catch (RuntimeException ignored) {
       // the session is closed regardless
     }
+    VaadinFederatedLogin.clear(session);
     try {
       JCustosServiceResolver.findTokenCredentialStore().ifPresent(TokenCredentialStore::clear);
     } catch (RuntimeException ignored) {

@@ -72,6 +72,14 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- SB82: the loopback identity provider the real authorization-code flow and the
+         ID-token validation of the @OidcAuthenticated navigation test talk to -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-test-oidc</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>com.vaadin</groupId>
       <artifactId>browserless-test-junit6</artifactId>

@@ -44,9 +44,12 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.router.BeforeEnterEvent;
@@ -86,6 +89,14 @@ import java.util.Map;
  * {@code state}, forwards to {@link #errorTarget()} without driving the flow. Up to 00.83.00 the
  * view refused a repeated {@code iss} only and took the first of several {@code state} or
  * {@code code} values.
+ *
+ * <p><strong>Facts of the federated login (SB82, CWE-863, since 00.85.00).</strong> An
+ * {@link #onTokens(CallbackResult)} that validates the ID token passes the validated token to
+ * {@link #recordFederatedLogin(ValidatedIdToken)}. Once the session id has rotated, the view
+ * stores the {@link FederatedLoginFacts} - issuer, {@code acr}, {@code amr}, {@code auth_time} -
+ * with the session ({@link VaadinFederatedLogin}), bound to the subject {@code onTokens} bound.
+ * Without them {@code @OidcAuthenticated} refuses the session like one of a form login, and
+ * its {@code acrValues} can never be met. A failed rotation stores nothing.
  */
 public abstract class AbstractOAuth2CallbackView extends Div
     implements BeforeEnterObserver, HasLogger {
@@ -99,6 +110,12 @@ public abstract class AbstractOAuth2CallbackView extends Div
    */
   public static final String REASON_ROTATION_FAILED = LoginSessionRotation.REASON_ROTATION_FAILED;
 
+  /**
+   * SB82: the facts {@link #recordFederatedLogin(ValidatedIdToken)} handed over in this callback.
+   * Lives only for one {@code beforeEnter}; transient, so a serialised UI never carries it.
+   */
+  private transient FederatedLoginFacts pendingFacts;
+
   /** @return the configured authorization-code flow (state store + token client). */
   protected abstract AuthorizationCodeFlow flow();
 
@@ -109,6 +126,24 @@ public abstract class AbstractOAuth2CallbackView extends Div
    * the nonce via {@code IdTokenExpectations.of(issuer, audience, result.nonce())}.
    */
   protected abstract void onTokens(CallbackResult result);
+
+  /**
+   * Hands the validated ID token of this login to the view, which records its
+   * {@link FederatedLoginFacts} with the session once the session id has rotated (SB82). Call it
+   * from {@link #onTokens(CallbackResult)}, with a token returned by an {@code IdTokenValidator}
+   * for the nonce of {@code result.nonce()}, and bind the subject in the same method. A later
+   * call within the same callback replaces the facts of an earlier one.
+   *
+   * @param token the validated ID token; non-null
+   * @return the facts that will be recorded, or a failure when the token carries no
+   *     {@code iss} claim - then nothing is recorded
+   * @since 00.85.00
+   */
+  protected final Result<FederatedLoginFacts, String> recordFederatedLogin(ValidatedIdToken token) {
+    Result<FederatedLoginFacts, String> facts = FederatedLoginFacts.from(token);
+    pendingFacts = facts.toOptional().orElse(null);
+    return facts;
+  }
 
   /** @return the route to forward to after a successful login. */
   protected abstract String successTarget();
@@ -151,6 +186,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
       return;
     }
 
+    pendingFacts = null;
     Result<CallbackResult, OAuth2Error> result = flow().handleCallback(callback.getOrThrow());
     if (result.isSuccess()) {
       onTokens(result.toOptional().orElseThrow());
@@ -162,13 +198,33 @@ public abstract class AbstractOAuth2CallbackView extends Div
         // failed login.
         logger().warn("OAuth2 login aborted: the session id could not be rotated after the "
             + "callback, so the login would have stayed on its pre-login session id.");
+        pendingFacts = null;
         VaadinSessionRevocation.endCurrentSession(REASON_ROTATION_FAILED);
         event.forwardTo(errorTarget());
         return;
       }
+      recordPendingFacts();
       event.forwardTo(successTarget());
     } else {
       event.forwardTo(errorTarget());
+    }
+  }
+
+  /**
+   * SB82 (CWE-863): stores the facts of this login with the session - after the rotation, so
+   * they belong to the surviving session id, and bound to the subject {@code onTokens} bound.
+   */
+  private void recordPendingFacts() {
+    FederatedLoginFacts facts = pendingFacts;
+    pendingFacts = null;
+    if (facts == null) {
+      return;
+    }
+    Result<FederatedLoginFacts, String> recorded = VaadinFederatedLogin.record(facts);
+    if (recorded.isFailure()) {
+      String reason = recorded.fold(ok -> "", e -> e);
+      logger().warn("The facts of the federated login were not recorded ({}); "
+          + "@OidcAuthenticated will refuse this session", reason);
     }
   }
 }

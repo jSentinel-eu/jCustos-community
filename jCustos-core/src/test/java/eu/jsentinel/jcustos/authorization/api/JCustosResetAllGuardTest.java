@@ -140,7 +140,8 @@ class JCustosResetAllGuardTest {
       Map.entry("eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader#LOGIN_KEYS",
           CONSTANT),
       Map.entry("eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader#BOOTSTRAP_KEYS",
-          CONSTANT));
+          CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts#ATTRIBUTE_KEYS", CONSTANT));
 
   /** Real instances for plain reference slots, keyed by the declared type of the slot. */
   private static final Map<Class<?>, Supplier<Object>> SAMPLES = Map.of(

@@ -16,7 +16,9 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionMetadata;
 
@@ -122,6 +124,32 @@ public interface RestSubjectResolver {
    * @since 00.84.00
    */
   default Optional<SessionId> resolveSessionId(RestRequest request) {
+    return Optional.empty();
+  }
+
+  /**
+   * Resolves the facts of the federated (OIDC) login behind the subject of this request
+   * (SB82, CWE-863).
+   * <p>
+   * {@link RestAuthorizationFilter} asks only when {@link #resolveSubject(RestRequest)} found
+   * a subject, and puts the answer into the {@code AccessContext} under the {@code oidc.*} keys
+   * of {@link FederatedLoginFacts}. {@code @OidcAuthenticated} grants access only when these
+   * facts are present, and compares its {@code acrValues} with their {@code acr}. Record the
+   * facts when the {@code OAuth2CallbackHandler.TokenSink} accepts a login - typically
+   * {@code FederatedLoginFacts.from(validatedIdToken)} next to the session or token you issue -
+   * and return them for every request of that session. Never derive them from the request
+   * itself (a header, a query parameter): they must come from your session or token store.
+   * <p>
+   * The default returns {@link Optional#empty()}: subjects of a resolver that does not
+   * override it are treated as not federated, so {@code @OidcAuthenticated} refuses them.
+   *
+   * @param request request
+   * @return the facts of the federated login of this request's session, or empty when the
+   *         session was not established by an OIDC login
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<FederatedLoginFacts> resolveFederatedLoginFacts(RestRequest request) {
     return Optional.empty();
   }
 }

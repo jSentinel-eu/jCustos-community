@@ -206,6 +206,13 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
    - optional UserInfo: `userInfoClient.fetch(result.tokens().accessToken()).toOptional()`
    - `JCustosSubject subject = claimsMapper.map(idt.getOrThrow(), userInfo);`
    - `SubjectStores.subjectStore().setCurrentSubject(subject, JCustosSubject.class);`
+   - `recordFederatedLogin(idt.getOrThrow());` — since 00.85.00 (SB82) `@OidcAuthenticated`
+     admits only sessions that carry the facts of an OIDC login (issuer, `acr`, `amr`); the base
+     view stores them after the session id has rotated, and a later login, a logout and every
+     session teardown remove them. The same facts reach method security (`SecuredProxy`,
+     `@Secured`) through `VaadinSessionSubjectStore.currentFederatedLogin()`. Register a
+     `SubjectIdResolver`, otherwise the facts are bound to the identity of the subject object
+     and no longer match once the store hands out a new instance
    - stash the raw ID token in the session for the logout's `id_token_hint`
 
    After `onTokens` the base view runs `LoginSessionRotation.afterLogin(...)`: the HTTP

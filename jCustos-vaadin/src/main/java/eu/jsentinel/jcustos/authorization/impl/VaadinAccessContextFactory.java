@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.authorization.impl;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import com.vaadin.flow.router.BeforeEnterEvent;
 
 import java.util.LinkedHashMap;
@@ -38,6 +40,11 @@ import java.util.Optional;
  * <p>
  * The legacy {@code RoleBasedAccessEvaluator} family reads the subject
  * directly from the {@code SubjectStore} and is unaffected by this change.
+ * <p>
+ * SB82 (CWE-863): when the session carries the facts of a federated login for the bound
+ * subject ({@link VaadinFederatedLogin}), the context also carries them under the
+ * {@link FederatedLoginFacts#ATTRIBUTE_KEYS oidc.* keys}, which {@code @OidcAuthenticated}
+ * evaluates. Those keys come from the session only.
  */
 public final class VaadinAccessContextFactory {
 
@@ -56,8 +63,13 @@ public final class VaadinAccessContextFactory {
     attributes.put("location", event.getLocation());
     attributes.put("path", event.getLocation().getPath());
     attributes.put("target", event.getNavigationTarget());
+    Optional<JCustosSubject> subject = currentJCustosSubject();
+    // SB82 (CWE-863): the oidc.* attributes come from the session of the federated login and
+    // only while a subject is bound
+    FederatedLoginFacts.applyTo(attributes,
+        subject.isPresent() ? VaadinFederatedLogin.current() : Optional.empty());
     return new AccessContext(
-        currentJCustosSubject(),
+        subject,
         "vaadin-view",
         event.getNavigationTarget().getSimpleName(),
         "navigate",

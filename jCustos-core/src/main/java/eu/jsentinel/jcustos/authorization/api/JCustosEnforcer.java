@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
 import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.impl.RequiresPolicyEvaluator;
 
@@ -34,6 +35,7 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -80,7 +82,11 @@ import java.util.stream.Collectors;
  *
  * <p>All entry points read the current subject through
  * {@link SubjectStores#subjectStore()} and resolve roles / permissions
- * via {@link JCustosServiceResolver#authorizationService()}.
+ * via {@link JCustosServiceResolver#authorizationService()}. Since 00.85.00 (SB82) the access
+ * context of {@link #enforce(AnnotatedElement, Class, String)} also carries the facts of the
+ * subject's federated (OIDC) login, taken from the same store
+ * ({@link SubjectStore#currentFederatedLogin()}); {@code @OidcAuthenticated} on a method or
+ * class needs them.
  *
  * <p>SB13 (CWE-778): method-level decisions are audited through
  * {@link JCustosServiceResolver#securityAuditService()}, with the reason keys of
@@ -493,15 +499,25 @@ public final class JCustosEnforcer {
 
   // ── Helpers ─────────────────────────────────────────────────────
 
+  /**
+   * The access context of a method call. SB82 (CWE-863): while a subject is bound, the facts of
+   * its federated login - as far as the {@link SubjectStore} knows them
+   * ({@link SubjectStore#currentFederatedLogin()}) - become the {@code oidc.*} attributes, so
+   * {@code @OidcAuthenticated} decides on a method as it does on a route. Nothing else puts
+   * attributes into this context.
+   */
   private static AccessContext newContext(Optional<JCustosSubject> subject,
                                           Class<?> declaringClass,
                                           String methodName) {
+    Optional<FederatedLoginFacts> facts = subject.isPresent()
+        ? SubjectStores.subjectStore().currentFederatedLogin()
+        : Optional.empty();
     return new AccessContext(
         subject,
         "method",
         declaringClass.getSimpleName(),
         methodName,
-        Map.of());
+        Map.copyOf(FederatedLoginFacts.applyTo(new HashMap<>(), facts)));
   }
 
   @SuppressWarnings({"rawtypes", "unchecked"})

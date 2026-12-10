@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.logout.InMemorySubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.LogoutListener;
 import eu.jsentinel.jcustos.logout.LogoutScope;
@@ -69,6 +70,8 @@ import java.util.function.Supplier;
  *       SubjectClearingLogoutService.logout} — drops the cached subject
  *       from the {@link SubjectStore} and fans out the
  *       {@link LogoutListener} chain.</li>
+ *   <li>A bound token credential and the facts of a federated login
+ *       ({@link VaadinFederatedLogin}, SB82 since 00.85.00) removed.</li>
  *   <li>Browser redirect scheduled via {@code Page.setLocation(...)} —
  *       the response carries the redirect, so the next request creates a
  *       fresh session even if invalidation happens below.</li>
@@ -361,6 +364,8 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
     if (scope == LogoutScope.CurrentSession) {
       clearBoundTokenCredential();
+      // SB82 (CWE-863): the facts of a federated login end with the login
+      VaadinFederatedLogin.clear();
       String route = targetRoute.get();
       gateway.redirectTo(route);
       if (!closeVaadinSessionOnLogout) {

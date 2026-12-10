@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.authorization.vaadin;
 
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 
 import com.vaadin.flow.server.VaadinSession;
 
@@ -56,5 +57,18 @@ public final class VaadinSessionSubjectStore implements SubjectStore {
     if (session != null) {
       session.setAttribute(subjectType, null);
     }
+  }
+
+  /**
+   * The facts {@link VaadinFederatedLogin} holds for the current session's subject (SB82), so
+   * that {@code @OidcAuthenticated} on a {@code SecuredProxy} or {@code @Secured} method
+   * decides as it does on a route.
+   *
+   * @return {@link VaadinFederatedLogin#current()}
+   * @since 00.85.00
+   */
+  @Override
+  public Optional<FederatedLoginFacts> currentFederatedLogin() {
+    return VaadinFederatedLogin.current();
   }
 }

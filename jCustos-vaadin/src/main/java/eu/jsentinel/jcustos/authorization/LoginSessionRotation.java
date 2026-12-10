@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.session.JCustosVersion;
@@ -104,6 +105,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       {@link VaadinJCustosVersionContext}, with the reference of the session id, when a
  *       {@link JCustosVersionStore} and a {@link SubjectIdResolver} are registered.</li>
  * </ol>
+ *
+ * <p>SB82 (CWE-863): before these steps, the facts of an earlier federated login
+ * ({@link VaadinFederatedLogin}) are removed from the session, so a login by any other method
+ * never inherits them. An OAuth2 / OIDC callback records the facts of its own login after this
+ * sequence returned with a rotated id.</p>
  *
  * <p>Each step runs on its own (exit review XR09-2, CWE-384): the rotation comes first and
  * depends on nothing else - a {@link SessionPolicy} that cannot be resolved or whose
@@ -251,6 +257,8 @@ public final class LoginSessionRotation {
    * @return what was done; never {@code null}
    */
   public static Outcome afterLogin(RotationHook hook) {
+    // SB82 (CWE-863): every login starts without the facts of an earlier federated login
+    VaadinFederatedLogin.clear();
     Outcome outcome = rotateAndNotify(hook);
     captureJCustosVersionSnapshot();
     return outcome;

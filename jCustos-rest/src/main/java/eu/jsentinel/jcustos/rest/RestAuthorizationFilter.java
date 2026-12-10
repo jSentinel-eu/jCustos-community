@@ -31,6 +31,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
 import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.session.SessionMetadata;
 import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
@@ -423,7 +424,13 @@ public final class RestAuthorizationFilter {
       }
     }
 
-    AccessContext context = contextFactory.create(request, subject, operation, attributes);
+    // SB82 (CWE-863): the facts of a federated login come from the resolver's session, never
+    // from the registration attributes or the request
+    Optional<FederatedLoginFacts> federatedLogin = subject.isPresent()
+        ? subjectResolver.resolveFederatedLoginFacts(request)
+        : Optional.empty();
+    AccessContext context = contextFactory.create(
+        request, subject, operation, attributes, federatedLogin);
     AuthorizationDecision decision = evaluate(pair.get().evaluatorClass(), context, pair.get().annotation());
     audit(decision, context, subject);
     // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision

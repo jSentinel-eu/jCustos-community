@@ -47,7 +47,9 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -55,8 +57,10 @@ import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-@DisplayName("OidcAuthenticatedEvaluator — auth + acr step-up mapping")
+@DisplayName("OidcAuthenticatedEvaluator — OIDC login + issuer + acr step-up mapping")
 class OidcAuthenticatedEvaluatorTest {
+
+  private static final String ISSUER = "https://idp.a";
 
   private final OidcAuthenticatedEvaluator evaluator = new OidcAuthenticatedEvaluator();
 
@@ -76,12 +80,22 @@ class OidcAuthenticatedEvaluatorTest {
   private static final class StrongRequired {
   }
 
+  @OidcAuthenticated(issuers = {ISSUER})
+  private static final class IssuerA {
+  }
+
   private static OidcAuthenticated annotation(Class<?> holder) {
     return holder.getAnnotation(OidcAuthenticated.class);
   }
 
   private static AccessContext context(Optional<JCustosSubject> subject, Map<String, Object> attrs) {
     return new AccessContext(subject, "route", "Secure", "view", attrs);
+  }
+
+  /** The attributes the adapters derive from the facts of an OIDC login. */
+  private static Map<String, Object> oidcLogin(String issuer, String acr) {
+    return new FederatedLoginFacts(issuer, Optional.ofNullable(acr), List.of(), Optional.empty())
+        .toAttributes();
   }
 
   private static final JCustosSubject SUBJECT =
@@ -96,18 +110,47 @@ class OidcAuthenticatedEvaluatorTest {
   }
 
   @Test
-  @DisplayName("an authenticated subject with no acr requirement is granted")
-  void authenticatedNoAcrGranted() {
+  @DisplayName("SB82: a subject without an OIDC login (no oidc.issuer) is not granted")
+  void subjectWithoutOidcLoginIsRefused() {
     AuthorizationDecision d = evaluator.evaluate(
         context(Optional.of(SUBJECT), Map.of()), annotation(AnyAuth.class));
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, d);
+
+    // an acr alone does not make a login an OIDC login
+    AuthorizationDecision acrOnly = evaluator.evaluate(
+        context(Optional.of(SUBJECT), Map.of(OidcAuthenticatedEvaluator.ACR_ATTRIBUTE, "mfa")),
+        annotation(MfaRequired.class));
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, acrOnly);
+
+    AuthorizationDecision blankIssuer = evaluator.evaluate(
+        context(Optional.of(SUBJECT), Map.of(OidcAuthenticatedEvaluator.ISSUER_ATTRIBUTE, " ")),
+        annotation(AnyAuth.class));
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, blankIssuer);
+  }
+
+  @Test
+  @DisplayName("an OIDC-authenticated subject with no acr requirement is granted")
+  void oidcLoginNoAcrGranted() {
+    AuthorizationDecision d = evaluator.evaluate(
+        context(Optional.of(SUBJECT), oidcLogin(ISSUER, null)), annotation(AnyAuth.class));
     assertInstanceOf(AuthorizationDecision.Granted.class, d);
+  }
+
+  @Test
+  @DisplayName("issuers: the login's issuer must be listed")
+  void issuerMustBeListed() {
+    assertInstanceOf(AuthorizationDecision.Granted.class, evaluator.evaluate(
+        context(Optional.of(SUBJECT), oidcLogin(ISSUER, null)), annotation(IssuerA.class)));
+    AuthorizationDecision other = evaluator.evaluate(
+        context(Optional.of(SUBJECT), oidcLogin("https://idp.b", null)), annotation(IssuerA.class));
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, other);
   }
 
   @Test
   @DisplayName("a matching acr is granted")
   void matchingAcrGranted() {
     AuthorizationDecision d = evaluator.evaluate(
-        context(Optional.of(SUBJECT), Map.of(OidcAuthenticatedEvaluator.ACR_ATTRIBUTE, "mfa")),
+        context(Optional.of(SUBJECT), oidcLogin(ISSUER, "mfa")),
         annotation(MfaRequired.class));
     assertInstanceOf(AuthorizationDecision.Granted.class, d);
   }
@@ -116,17 +159,25 @@ class OidcAuthenticatedEvaluatorTest {
   @DisplayName("a missing/weaker acr requires step-up with the method derived from the requested acr")
   void weakerAcrStepsUp() {
     AuthorizationDecision mfa = evaluator.evaluate(
-        context(Optional.of(SUBJECT), Map.of(OidcAuthenticatedEvaluator.ACR_ATTRIBUTE, "pwd")),
+        context(Optional.of(SUBJECT), oidcLogin(ISSUER, "pwd")),
         annotation(MfaRequired.class));
     assertEquals("MFA", assertInstanceOf(AuthorizationDecision.StepUpRequired.class, mfa).method());
 
     AuthorizationDecision hwk = evaluator.evaluate(
-        context(Optional.of(SUBJECT), Map.of(OidcAuthenticatedEvaluator.ACR_ATTRIBUTE, "pwd")),
+        context(Optional.of(SUBJECT), oidcLogin(ISSUER, "pwd")),
         annotation(HwkRequired.class));
     assertEquals("HARDWARE", assertInstanceOf(AuthorizationDecision.StepUpRequired.class, hwk).method());
 
     AuthorizationDecision strong = evaluator.evaluate(
-        context(Optional.of(SUBJECT), Map.of()), annotation(StrongRequired.class));
+        context(Optional.of(SUBJECT), oidcLogin(ISSUER, null)), annotation(StrongRequired.class));
     assertEquals("STRONG", assertInstanceOf(AuthorizationDecision.StepUpRequired.class, strong).method());
+  }
+
+  @Test
+  @DisplayName("the attribute keys of the evaluator are those of FederatedLoginFacts")
+  void attributeKeysAreShared() {
+    assertEquals(FederatedLoginFacts.ACR_ATTRIBUTE, OidcAuthenticatedEvaluator.ACR_ATTRIBUTE);
+    assertEquals("oidc.acr", OidcAuthenticatedEvaluator.ACR_ATTRIBUTE);
+    assertEquals(FederatedLoginFacts.ISSUER_ATTRIBUTE, OidcAuthenticatedEvaluator.ISSUER_ATTRIBUTE);
   }
 }

@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.authorization.api;
 
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+
 import java.util.Optional;
 
 /**
@@ -96,5 +98,32 @@ public interface SubjectStore {
   @ExperimentalJCustosApi
   default boolean threadConfined() {
     return false;
+  }
+
+  /**
+   * Returns the facts of the federated (OIDC) login that established the subject this store
+   * currently holds.
+   *
+   * <p>SB82 (CWE-863): {@link JCustosEnforcer} - and with it {@code SecuredProxy} and the
+   * generated {@code @Secured} wrappers - copies these facts into the access context of a
+   * method call, under the {@code oidc.*} keys of {@link FederatedLoginFacts}, and only while a
+   * subject is bound. {@code @OidcAuthenticated} on a method or class therefore admits a caller
+   * only when the store answers here. The answer must come from where the login recorded it,
+   * never from request data, and must belong to the subject that is bound now.
+   *
+   * <p>The default answers empty, so a method guarded by {@code @OidcAuthenticated} refuses
+   * every caller of a store that does not override this method (fail closed). The Vaadin
+   * adapter's {@code VaadinSessionSubjectStore} answers with what
+   * {@code AbstractOAuth2CallbackView.recordFederatedLogin(..)} recorded on the session. A
+   * custom store - for example one used with {@code SecuredProxy} outside Vaadin - overrides
+   * this method when its application signs subjects in through OIDC.
+   *
+   * @return the facts of the current subject's OIDC login; empty when there is none, when the
+   *         subject signed in by any other method, or when the store does not know
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<FederatedLoginFacts> currentFederatedLogin() {
+    return Optional.empty();
   }
 }

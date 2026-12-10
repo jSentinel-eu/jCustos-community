@@ -91,6 +91,22 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   `RetiredSessionIdGuard` refuses the requests still carrying the old id (SB65). A callback
   that does not extend the base view must call
   `LoginSessionRotation.afterLogin()` itself and pass `iss` into `CallbackParams`.
+- **Login facts for `@OidcAuthenticated` (00.85.00, SB82):** in `onTokens(...)`, pass the
+  validated ID token to `recordFederatedLogin(validatedIdToken)`. Once the session id has
+  rotated, the view keeps issuer, `acr`, `amr` and `auth_time` with the session
+  (`VaadinFederatedLogin`), bound to the subject you bound. `@OidcAuthenticated` admits only
+  sessions that carry these facts, and its `acrValues` compare against their `acr`; a form
+  login, an API key or remember-me is refused. A later login, a logout and every teardown of the
+  session remove the facts. A callback that does not extend the base view calls
+  `VaadinFederatedLogin.record(FederatedLoginFacts.from(token)...)` after its own
+  `LoginSessionRotation.afterLogin()`. REST: answer
+  `RestSubjectResolver.resolveFederatedLoginFacts(request)` from the session or token store your
+  `TokenSink` filled. Method security (`SecuredProxy`, `@Secured` wrappers): `JCustosEnforcer`
+  asks the `SubjectStore` (`currentFederatedLogin()`); the Vaadin store answers with the
+  recorded facts, any other store answers empty unless you override that method, and then
+  `@OidcAuthenticated` on a method refuses every caller. Register a `SubjectIdResolver`: without
+  one the facts are bound to the identity of the subject object and no longer match once the
+  store hands out a new instance (for example after the session was deserialised).
 - **Issuer binding for hand-built flows:**
   `config.withExpectedIssuer(metadata.issuer(), metadata.authorizationResponseIssParameterSupported())`
   on the `OAuth2ClientConfig`; one redirect URI per IdP.

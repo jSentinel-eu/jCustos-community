@@ -17,8 +17,10 @@
 package eu.jsentinel.jcustos.rest;
 
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -26,6 +28,12 @@ import java.util.Optional;
 
 /**
  * Creates neutral access contexts from REST requests.
+ * <p>
+ * SB82 (CWE-863): the {@code oidc.*} attributes of {@link FederatedLoginFacts} come only from
+ * the facts passed to {@link #create(RestRequest, Optional, String, Map, Optional)} - the
+ * {@link RestSubjectResolver}'s answer for the request's session. Keys of that name in the
+ * attributes a caller hands in (static registration attributes, for example) are removed, so
+ * nobody can plant an issuer or an {@code acr} that {@code @OidcAuthenticated} would trust.
  */
 public final class RestAccessContextFactory {
 
@@ -51,8 +59,36 @@ public final class RestAccessContextFactory {
       Optional<JCustosSubject> subject,
       String operation,
       Map<String, Object> attributes) {
+    return create(request, subject, operation, attributes, Optional.empty());
+  }
+
+  /**
+   * Creates an access context from a REST request, with the facts of the federated login of
+   * the request's session (SB82).
+   *
+   * @param request        request
+   * @param subject        authenticated subject
+   * @param operation      operation name
+   * @param attributes     additional attributes; any {@code oidc.*} key of
+   *                       {@link FederatedLoginFacts#ATTRIBUTE_KEYS} is dropped
+   * @param federatedLogin the facts of the session's federated login; ignored when
+   *                       {@code subject} is empty
+   * @return access context
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public AccessContext create(
+      RestRequest request,
+      Optional<JCustosSubject> subject,
+      String operation,
+      Map<String, Object> attributes,
+      Optional<FederatedLoginFacts> federatedLogin) {
     Map<String, Object> contextAttributes = new LinkedHashMap<>(
         attributes == null ? Map.of() : attributes);
+    // SB82 (CWE-863): the login facts come from the session only, never from a caller's map
+    FederatedLoginFacts.applyTo(contextAttributes,
+        subject != null && subject.isPresent() && federatedLogin != null
+            ? federatedLogin : Optional.empty());
     // JS-SEC-031 (CWE-117): the request path is attacker-controlled and flows into the
     // audit route (and any consumer of resourceName). Neutralize CR/LF/control chars AND the
     // space delimiter at the adapter boundary (JS-SEC-045: the shared LogFieldScrubber, so this

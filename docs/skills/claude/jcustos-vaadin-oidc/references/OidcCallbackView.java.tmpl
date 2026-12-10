@@ -22,7 +22,10 @@ import java.util.Optional;
  * a response that names several issuers, and exchanges the code through the flow, which
  * compares {@code iss} with the expected issuer before it consumes the state or contacts the
  * token endpoint (JS-SEC-150). {@link #onTokens(CallbackResult)} validates the ID token
- * (signature, iss, aud, nonce, exp), maps the claims to a {@link JCustosSubject} and binds it.
+ * (signature, iss, aud, nonce, exp), maps the claims to a {@link JCustosSubject}, binds it and
+ * hands the validated token to {@code recordFederatedLogin(...)}: the base view keeps issuer,
+ * {@code acr} and {@code amr} with the session once the id has rotated, which is what
+ * {@code @OidcAuthenticated} (and its {@code acrValues}) checks (SB82).
  * The base view then rotates the HTTP session id - the login never stays on the session id
  * the browser arrived with (JS-SEC-146, CWE-384) - and forwards to the dashboard. If the id
  * cannot be rotated, the login is undone and the view forwards to {@link #errorTarget()}.
@@ -58,6 +61,9 @@ public class OidcCallbackView extends AbstractOAuth2CallbackView {
     }
     JCustosSubject subject = clients.claimsMapper().map(idToken.getOrThrow(), Optional.empty());
     SubjectStores.subjectStore().setCurrentSubject(subject, JCustosSubject.class);
+    // The facts of this OIDC login (issuer, acr, amr) for @OidcAuthenticated; stored with the
+    // session after the id has rotated (SB82).
+    recordFederatedLogin(idToken.getOrThrow());
     // Keep the raw ID token so the logout view can pass it as id_token_hint (RP-logout).
     VaadinSession.getCurrent().setAttribute(ID_TOKEN_ATTRIBUTE, rawIdToken.get());
   }

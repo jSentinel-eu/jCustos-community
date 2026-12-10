@@ -44,22 +44,47 @@ package eu.jsentinel.jcustos.identity.oidc;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Set;
 
 /**
- * Evaluates {@link OidcAuthenticated} (V00.78): requires an authenticated subject
- * and, when {@code acrValues} are given, that the request's {@code acr} (read from
- * the {@link AccessContext} attribute {@link #ACR_ATTRIBUTE}, set by the OIDC login)
- * is among them — otherwise a step-up is required. The step-up method is derived
- * from the requested acr: hardware ({@code hwk}) beats MFA beats a generic strong
- * re-auth (OIDC Core §7.4 mapping).
+ * Evaluates {@link OidcAuthenticated} (V00.78): requires a subject whose session was
+ * established by an OIDC login - the {@link AccessContext} carries the issuer under
+ * {@link #ISSUER_ATTRIBUTE} - and, when {@code issuers} are given, that issuer among them.
+ * When {@code acrValues} are given, the {@code acr} of that login ({@link #ACR_ATTRIBUTE}) must
+ * be among them - otherwise a step-up is required. The step-up method is derived from the
+ * requested acr: hardware ({@code hwk}) beats MFA beats a generic strong re-auth
+ * (OIDC Core §7.4 mapping).
+ *
+ * <p>SB82 (CWE-863): the {@code oidc.*} attributes are the {@link FederatedLoginFacts} the
+ * adapters take from the session of the login - see {@link OidcAuthenticated}. Until 00.85.00
+ * the evaluator checked only for a subject, so any login method satisfied the annotation, and
+ * no shipped adapter supplied the {@code acr}.
  */
 public final class OidcAuthenticatedEvaluator implements AuthorizationEvaluator<OidcAuthenticated> {
 
-  /** The {@link AccessContext} attribute the OIDC login populates with the acr claim. */
-  public static final String ACR_ATTRIBUTE = "oidc.acr";
+  /**
+   * The {@link AccessContext} attribute holding the {@code acr} of the OIDC login; the same key
+   * as {@link FederatedLoginFacts#ACR_ATTRIBUTE}.
+   */
+  public static final String ACR_ATTRIBUTE = FederatedLoginFacts.ACR_ATTRIBUTE;
+
+  /**
+   * The {@link AccessContext} attribute holding the issuer of the OIDC login; the same key as
+   * {@link FederatedLoginFacts#ISSUER_ATTRIBUTE}.
+   *
+   * @since 00.85.00
+   */
+  public static final String ISSUER_ATTRIBUTE = FederatedLoginFacts.ISSUER_ATTRIBUTE;
+
+  /** Deny reason when the subject's session carries no OIDC login. */
+  static final String REASON_OIDC_REQUIRED = "OIDC authentication required";
+
+  /** Deny reason when the OIDC login came from an issuer the annotation does not accept. */
+  static final String REASON_ISSUER_NOT_ACCEPTED = "OIDC issuer not accepted";
 
   public OidcAuthenticatedEvaluator() {
   }
@@ -67,7 +92,16 @@ public final class OidcAuthenticatedEvaluator implements AuthorizationEvaluator<
   @Override
   public AuthorizationDecision evaluate(AccessContext context, OidcAuthenticated annotation) {
     if (context.subject().isEmpty()) {
-      return AuthorizationDecision.unauthenticated("OIDC authentication required");
+      return AuthorizationDecision.unauthenticated(REASON_OIDC_REQUIRED);
+    }
+    // SB82 (CWE-863): a subject of any other login method carries no issuer
+    if (!(context.attributes().get(ISSUER_ATTRIBUTE) instanceof String issuer)
+        || issuer.isBlank()) {
+      return AuthorizationDecision.unauthenticated(REASON_OIDC_REQUIRED);
+    }
+    if (annotation.issuers().length > 0
+        && !Arrays.asList(annotation.issuers()).contains(issuer)) {
+      return AuthorizationDecision.unauthenticated(REASON_ISSUER_NOT_ACCEPTED);
     }
     if (annotation.acrValues().length == 0) {
       return AuthorizationDecision.granted();
