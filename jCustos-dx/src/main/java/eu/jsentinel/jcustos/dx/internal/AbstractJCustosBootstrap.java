@@ -1389,6 +1389,22 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     return warnings.stream().anyMatch(w -> w.severity() == Severity.ERROR);
   }
 
+  /**
+   * SA12-2-D1 (00.85.00): hands the mode of this bootstrap and the findings so
+   * far to every registered
+   * {@link eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapExtension}. Each
+   * adapter's {@code install()} calls this once, after all of its own findings
+   * and right before its {@code STRICT} gate, so that findings an extension adds
+   * take part in that gate.
+   *
+   * @param warnings the running warning list to append to
+   * @throws eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException when an
+   *         extension refuses the start, in any mode
+   */
+  protected final void applyBootstrapExtensions(List<JCustosBootstrapWarning> warnings) {
+    BootstrapExtensions.apply(state.mode(), warnings);
+  }
+
   // ---- sub-builder recorders ---------------------------------------------
 
   /**

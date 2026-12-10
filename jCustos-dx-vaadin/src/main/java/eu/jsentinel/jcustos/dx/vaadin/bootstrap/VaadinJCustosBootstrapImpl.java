@@ -301,6 +301,9 @@ final class VaadinJCustosBootstrapImpl
           "bootstrap-password-reset=" + passwordResetRoute, false));
     }
 
+    // SA12-2-D1: editions learn the mode here and may add findings or refuse the start
+    applyBootstrapExtensions(warnings);
+
     JCustosBootstrapMode mode = state.mode();
 
     if (mode == JCustosBootstrapMode.STRICT && warningsContainError(warnings)) {

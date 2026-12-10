@@ -69,3 +69,16 @@ bus, signed envelopes, audit events and the whole identity stack are unaffected
 ## Getting a licence
 
 https://jsentinel.eu/licence/enterprise
+
+## How the licence check meets your bootstrap
+
+From 00.85.00 every `install()` of `StandaloneSecurity`, `RestSecurity` and
+`VaadinSecurity` calls the bootstrap extensions registered under
+`META-INF/services/eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapExtension`
+and hands them the mode of the bootstrap. The enterprise licence module
+registers one: its findings (`enterprise/license-*`) appear on the
+`JCustosRuntime` next to the community findings. In 00.85.00 they are warnings
+in every mode and never prevent the start; the enterprise release notes say
+when that changes. An extension can add findings or refuse the start, but it
+cannot remove or weaken a community finding. Without the enterprise modules on
+the class path nothing changes.

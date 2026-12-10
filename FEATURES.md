@@ -76,6 +76,22 @@ mehrere registrierte Implementierungen sind der ERROR
 `ambiguous-authentication-service`/`ambiguous-authorization-service`
 (`ambiguous-rest-subject-resolver`).
 
+Seit **V00.85.00** (SA12-2-D1) gibt es mit `JCustosBootstrapExtension`
+(`jCustos-dx`, Paket `eu.jsentinel.jcustos.dx.bootstrap`, ⚠️) einen
+Erweiterungspunkt für Editionen: Jeder der drei DX-Bootstraps ruft bei
+`install()` alle per `META-INF/services` registrierten Erweiterungen auf —
+nach den eigenen Befunden, vor dem STRICT-Gate — und übergibt den Modus des
+Bootstraps und die bisherigen Befunde als unveränderliche Kopie
+(`JCustosBootstrapExtension.Context`). Die Erweiterung antwortet mit
+`Result<List<JCustosBootstrapWarning>, List<JCustosBootstrapWarning>>`: Ein
+Erfolg hängt Befunde an die Runtime an, ein Fehlschlag verweigert den Start in
+jedem Modus (`JCustosBootstrapException` mit allen Befunden). Eine Erweiterung
+kann Befunde nur hinzufügen, nie entfernen oder abschwächen. Aufgerufen wird
+in der Reihenfolge von `id()`; gesucht wird über den Thread-Context- und den
+eigenen ClassLoader, eine Klasse wird einmal aufgerufen. Erster Nutzer ist die
+Lizenzprüfung der Enterprise-Edition. Ohne registrierte Erweiterung ändert
+sich nichts.
+
 ### DX-Bootstrap-Befunde (neu oder geändert in V00.84)
 
 `install()` meldet Fehlkonfigurationen als Befunde; ein ERROR lässt den
@@ -100,6 +116,7 @@ Befunde dieses Releases stehen bei ihrem Baustein):
 | `jwt/conflicting-validator-config` (seit **V00.84.30** erweitert), `jwt/expectations-ignored-with-validator` (seit **V00.84.30**) | `IllegalStateException` beim Konfigurieren bzw. ERROR | `.jwt(j -> j.validator(...))` zusammen mit `.jwksUri`, `.algorithmProfile`, `.algorithmAllowList`, `.issuer`, `.audience`, `.clockSkew` oder `.tokenType` — in beiden Reihenfolgen, auch über mehrere `.jwt(...)`-Aufrufe. Bisher wurde nur `.jwksUri` abgewiesen; die übrigen Erwartungen wurden still verworfen, und `aud`/`typ` blieben ungeprüft. Ein Zustand, der den Builder umgeht, ist der ERROR `jwt/expectations-ignored-with-validator`; der Validator wird dann nicht installiert. Ein vorgefertigter Validator trägt seine `ClaimExpectations` selbst (SB42, CWE-684, CWE-345) |
 | `dx/oauth2-recorded-not-wired`, `dx/oidc-recorded-not-wired` (seit **V00.84.30**) | ERROR in STRICT, sonst WARNING | ein nicht leeres `.oauth2(...)` bzw. `.oidc(...)`: Die Konfiguration wird nur aufgezeichnet und geprüft, kein Modul baut daraus einen Ablauf — Nonce, `max_age`, `acr_values`, die Mapper von `.vendor(...)`, PKCE- und Rotationsschalter sowie die Post-Logout-URI wirken nicht. STRICT startet mit einem der beiden Unterbuilder nicht mehr; `JCustosRuntime.services()` listet `bootstrap-oauth2`/`bootstrap-oidc` nicht mehr. Auch ein Block, der nur einen Schalter setzt (`requireNonce(false)`, `pkceRequired(false)`), wird jetzt geprüft (SB41, CWE-684) |
 | `oauth2/endpoint-not-https`, `oidc/issuer-not-https` (seit **V00.84.30**) | ERROR; `http` zu einem Loopback-Host mit `-Djcustos.dev=true` INFO außer in PRODUCTION und STRICT | Token-, Autorisierungs-, Revocation-, Introspection- oder Device-Endpunkt von `.oauth2(...)` bzw. der Issuer von `.oidc(...)` ohne https; dieselbe Regel wie `EndpointSecurity.requireHttps` (SB41) |
+| `bootstrap/extension-load-failure`, `bootstrap/extension-failed`, `bootstrap/extension-refused` (seit **V00.85.00**) | ERROR in PRODUCTION und STRICT, sonst WARNING; `extension-refused` immer ERROR | eine registrierte `JCustosBootstrapExtension` lässt sich nicht laden, wirft, antwortet mit `null` oder verweigert den Start ohne eigenen Befund. Die Meldung nennt nur die Id der Erweiterung und die Klasse eines Fehlers, nie dessen Text. Eine defekte Erweiterung verweigert selbst nichts; STRICT startet wegen des ERROR nicht |
 
 ### Authentifizierung & Autorisierung
 
