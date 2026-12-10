@@ -72,6 +72,16 @@ public final class DpopProofGenerator {
    * Signs a DPoP proof for {@code htm htu} with {@code signingKey} (which MUST contain
    * the private key); when {@code accessToken} is present an {@code ath} claim binds the
    * proof to it.
+   *
+   * <p>SB83: {@code httpUri} must be the absolute {@code http}/{@code https} URI the request is
+   * sent to, with a host and without user information; a host that {@link URI} parses only as a
+   * registry-based authority (an underscore, e.g. a Docker Compose service name) keeps its name
+   * and port in the {@code htu}. Any other form is rejected — up to 00.84.x it produced a
+   * proof whose {@code htu} had lost the host.
+   *
+   * @throws IllegalArgumentException if {@code httpUri} is relative, opaque, not {@code http} or
+   *     {@code https}, has no host or carries user information (the message does not contain the
+   *     URI), or if the key type is not supported
    */
   public String generate(JWK signingKey, String httpMethod, URI httpUri, Optional<String> accessToken) {
     Objects.requireNonNull(signingKey, "signingKey");
@@ -81,6 +91,12 @@ public final class DpopProofGenerator {
     if (!signingKey.isPrivate()) {
       throw new IllegalArgumentException("signingKey must contain a private key to sign a proof");
     }
+    // SB83 (CWE-345): never sign an htu without the host. The message deliberately omits the
+    // URI so that no path or query content reaches a log line.
+    String htu = DpopHttpUri.normalize(httpUri).getOrElse(reason -> {
+      throw new IllegalArgumentException(
+          "httpUri must be an absolute http/https URI with a host and without user information");
+    });
     JWSAlgorithm alg = algorithmFor(signingKey);
     JWSHeader header = new JWSHeader.Builder(alg)
         .type(DPOP_JWT_TYPE)
@@ -90,7 +106,7 @@ public final class DpopProofGenerator {
     JWTClaimsSet.Builder claims = new JWTClaimsSet.Builder()
         .jwtID(jtiSource.get())
         .claim("htm", httpMethod)
-        .claim("htu", DpopHttpUri.normalize(httpUri))
+        .claim("htu", htu)
         .issueTime(Date.from(clock.get()));
     accessToken.ifPresent(token -> claims.claim("ath", accessTokenHash(token)));
 

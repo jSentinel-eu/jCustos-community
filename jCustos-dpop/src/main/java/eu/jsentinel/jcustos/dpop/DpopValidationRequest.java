@@ -38,9 +38,17 @@ import java.util.Optional;
  * carries an access token but no expected thumbprint is now rejected — the validator fails
  * closed.
  *
+ * <p><strong>SB83:</strong> {@code httpUri} is the <em>absolute</em> URI the client used —
+ * scheme, host, port and path — behind a reverse proxy therefore the outer URI, not
+ * {@code HttpExchange#getRequestURI()}, which is relative. Host names with an underscore (Docker
+ * Compose service names) are supported and keep their host and port in the comparison. A relative
+ * URI, a URI without a host, with user information or with a scheme other than {@code http} or
+ * {@code https} is not rejected here; the validator answers it with
+ * {@link DpopValidationError.HtuMismatch} before any {@code jti} is recorded.
+ *
  * @param proofCompact the raw {@code DPoP} header value
  * @param httpMethod   the HTTP method of the request
- * @param httpUri      the request URI
+ * @param httpUri      the absolute request URI the client used (scheme, host, port, path)
  * @param accessToken  the presented access token, at a resource server
  * @param expectedJkt  the {@code cnf.jkt} of the presented access token — the thumbprint of the
  *                     key the proof must be signed with (since 00.84.00)
@@ -90,7 +98,7 @@ public record DpopValidationRequest(
    *
    * @param proofCompact the raw {@code DPoP} header value
    * @param httpMethod   the HTTP method of the request
-   * @param httpUri      the request URI
+   * @param httpUri      the absolute request URI the client used (scheme, host, port, path)
    * @param accessToken  the presented access token
    * @param expectedJkt  the {@code cnf.jkt} of the access token
    * @return the request

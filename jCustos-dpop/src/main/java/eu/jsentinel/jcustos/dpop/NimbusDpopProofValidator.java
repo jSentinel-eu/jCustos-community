@@ -30,6 +30,8 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.jwt.api.JoseLimits;
 import eu.jsentinel.jcustos.replay.api.JtiStore;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
@@ -142,8 +144,22 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
     if (htm == null || !htm.equals(request.httpMethod())) {
       return fail(new DpopValidationError.HtmMismatch("htm does not match request method"));
     }
+    // SB83 (CWE-294, CWE-345): both sides are normalised, and neither may lose its host. Up to
+    // 00.84.x a host that java.net.URI parses only as a registry-based authority (an underscore)
+    // collapsed to "https:///path" on both sides, so a proof for one server matched any other
+    // such server. Normalising the claim too lets a conformant proof with a different host case
+    // or an explicit default port match (RFC 9449 §4.3 step 9, RFC 3986 §6.2.2/§6.2.3). Every
+    // failure here falls before the jti is recorded.
+    Result<String, String> requestHtu = DpopHttpUri.normalize(request.httpUri());
+    if (requestHtu.isFailure()) {
+      return fail(new DpopValidationError.HtuMismatch("request uri cannot be compared as htu"));
+    }
     String htu = claims.getClaim("htu") instanceof String s ? s : null;
-    if (htu == null || !htu.equals(DpopHttpUri.normalize(request.httpUri()))) {
+    if (htu == null || htu.length() > MAX_HTU_CHARS) {
+      return fail(new DpopValidationError.HtuMismatch("htu does not match request uri"));
+    }
+    Result<String, String> proofHtu = parseHtu(htu);
+    if (proofHtu.isFailure() || !proofHtu.getOrThrow().equals(requestHtu.getOrThrow())) {
       return fail(new DpopValidationError.HtuMismatch("htu does not match request uri"));
     }
 
@@ -208,6 +224,13 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
   }
 
   /**
+   * SB83: upper bound of the {@code htu} claim before it is parsed. The whole proof is already
+   * capped by {@link JoseLimits#MAX_COMPACT_BYTES}; this only keeps the URI parser away from
+   * absurd values.
+   */
+  private static final int MAX_HTU_CHARS = 8_192;
+
+  /**
    * JS-SEC-029 (CWE-326): accepted RSA proof-key modulus bounds. JS-SEC-149: the values have their
    * single home in the core API so that the JWKS path applies the same floor.
    */
@@ -231,6 +254,16 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
       return new ECDSAVerifier(ec.toECPublicKey());
     }
     throw new IllegalArgumentException("unsupported jwk type");
+  }
+
+  private static Result<String, String> parseHtu(String htu) {
+    URI parsed;
+    try {
+      parsed = new URI(htu);
+    } catch (URISyntaxException e) {
+      return Result.failure("htu is not a uri");
+    }
+    return DpopHttpUri.normalize(parsed);
   }
 
   private static JwkThumbprint thumbprintOf(JWK jwk) {

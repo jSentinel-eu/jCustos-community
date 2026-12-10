@@ -101,7 +101,7 @@ class DpopHardeningTest {
     JWTClaimsSet.Builder claims = new JWTClaimsSet.Builder()
         .jwtID(jti)
         .claim("htm", "GET")
-        .claim("htu", DpopHttpUri.normalize(RESOURCE))
+        .claim("htu", DpopHttpUri.normalize(RESOURCE).getOrThrow())
         .issueTime(Date.from(now.get()));
     padding.ifPresent(p -> claims.claim("pad", p));
     SignedJWT jws = new SignedJWT(header, claims.build());

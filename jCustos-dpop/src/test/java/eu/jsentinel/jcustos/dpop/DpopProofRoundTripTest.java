@@ -100,7 +100,7 @@ class DpopProofRoundTripTest {
     JWTClaimsSet claims = new JWTClaimsSet.Builder()
         .jwtID("weak-jti")
         .claim("htm", "GET")
-        .claim("htu", DpopHttpUri.normalize(uri))
+        .claim("htu", DpopHttpUri.normalize(uri).getOrThrow())
         .issueTime(Date.from(now.get()))
         .build();
     SignedJWT jws = new SignedJWT(header, claims);

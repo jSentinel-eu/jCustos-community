@@ -163,6 +163,14 @@ token's `cnf.jkt` as `expectedJkt` (JS-SEC-148). A proof signed with another key
 `KeyBindingMismatch` before its `jti` is recorded; the four-argument `boundTo(...)` is
 deprecated and fails closed. Proofs above 100 kB (`JoseLimits`) and `jti` values above 128
 characters are rejected; `InMemoryJtiStore` keeps the SHA-256 of a `jti`, never the value.
+`uri` must be absolute — the scheme, host, port and path the client used, behind a reverse
+proxy the outer URI, not `HttpExchange#getRequestURI()`; a relative URI fails with
+`HtuMismatch` before the `jti` is recorded. Both sides of the `htu` comparison are normalised
+(lower-case scheme and host, default port dropped, query and fragment removed, raw path kept).
+Host names with an underscore, such as Docker Compose service names, are supported and keep
+host and port; up to 00.84.x they collapsed to `https:///path`, so a proof for one such server
+was accepted at another (SB83). `DpopProofGenerator.generate(...)` throws
+`IllegalArgumentException` for a relative, host-less, user-info or non-http(s) URI.
 
 ### Replay stores (RFC 9449 §11 / OIDC BCL)
 

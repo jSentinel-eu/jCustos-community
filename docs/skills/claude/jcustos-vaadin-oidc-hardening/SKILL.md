@@ -149,6 +149,11 @@ signed with any other key fails with `KeyBindingMismatch` before its `jti` is re
 The four-argument `boundTo(...)` without the thumbprint is deprecated and fails closed —
 before 00.84.00 it checked `ath` only, so a thief of the token could sign a proof with a
 key of his own. Proofs above 100 kB and `jti` values above 128 characters are rejected.
+`uri` is the absolute URI the client used (scheme, host, port, path) — behind a reverse
+proxy the outer URI, not `HttpExchange#getRequestURI()`; a relative URI fails with
+`HtuMismatch`. Since 00.85.00 (SB83) host names with an underscore (Docker Compose service
+names) keep host and port in the `htu` comparison; `generate(...)` throws
+`IllegalArgumentException` for a relative, host-less, user-info or non-http(s) URI.
 
 > The access token must itself be DPoP-bound (`cnf.jkt`) by the OP — which requires
 > sending a DPoP proof to the **token endpoint**. The stable `HttpTokenEndpointClient` /
