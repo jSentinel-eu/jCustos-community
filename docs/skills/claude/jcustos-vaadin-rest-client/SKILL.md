@@ -45,6 +45,8 @@ Do this before anything else, and stop when it fails:
 |---|---|
 | `{{REST_BASE_URL}}` | `http://localhost:8081` |
 
+`{{BASE_PACKAGE}}` is the value the `jcustos-vaadin` run used.
+
 ## Templates
 
 | Template | Target | Source |
@@ -52,6 +54,23 @@ Do this before anything else, and stop when it fails:
 | `RestBackendClient.java.tmpl` | `security/RestBackendClient.java` | NEW |
 | `AuthenticationService.java.tmpl` | OVERWRITE existing | NEW |
 | `AuthorizationService.java.tmpl` | OVERWRITE existing | NEW |
+| `BackendRevokingLogoutService.java.tmpl` | `security/BackendRevokingLogoutService.java` | NEW (SB79) |
+| `BackendRevocationInitListener.java.tmpl` | `security/bootstrap/BackendRevocationInitListener.java` | NEW (SB79) |
+| `JCustosBootstrapInitListener-logoutService.java.snippet` | PATCH the method `logoutService(...)` of the layer-1 `security/bootstrap/JCustosBootstrapInitListener.java` | SB79 |
+
+Register the session-destroy hook: append one line to
+`src/main/resources/META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`
+(keep the existing bootstrap line; the order does not matter):
+
+```
+{{BASE_PACKAGE}}.security.bootstrap.BackendRevocationInitListener
+```
+
+The listener patch replaces only the body of the method `logoutService(...)` with the
+snippet and adds `import {{BASE_PACKAGE}}.security.BackendRevokingLogoutService;`. Nothing
+else of the layer-1 listener changes - `.logout(logoutService(authn))` keeps registering
+what the method returns, and `MainLayout` keeps finding it through
+`JCustosServiceResolver.logoutService()`.
 
 Delete after applying:
 - `security/model/InMemoryUserDirectory.java`
@@ -77,6 +96,17 @@ The `RestBackendClient` is a thin `HttpClient` wrapper. Token lives
 in `VaadinSession.getCurrent().setAttribute("jcustos.token", t)`
 so every later authz check can include the `Authorization: Bearer`
 header.
+
+```
+  Sign out (MainLayout)       POST /api/auth/logout (Bearer)
+    → BackendRevokingLogoutService ─────→ AuthHandler.logout: token revoked,
+        1. RestBackendClient.logout()      session record deleted,
+        2. VaadinLogoutService (local)     LogoutPerformed audited
+
+  session timeout / Revoke in /admin/sessions / logout of all sessions
+    → session destroyed → BackendRevocationInitListener
+        → RestBackendClient.revoke(tokenOf(session)) ──→ AuthHandler.logout
+```
 
 ## Pitfalls
 
@@ -195,6 +225,43 @@ If the address cannot be forwarded, exempt the frontend from the backend's
 address limits instead, and let the frontend enforce them on its own.
 `demo-vaadin-rest-client` shows all three steps (`HttpDemoBackendClient`,
 `DemoRestServer`, `DemoPolicyInitListener`).
+
+### Signing out must reach the backend (SB79)
+
+The bearer token is the backend session. The layer-1 `VaadinLogoutService` only clears
+what the Vaadin server holds - subject, token credential, Vaadin and HTTP session - and
+never contacts the backend. Without the two SB79 pieces the token stays valid at the
+backend after the sign-out, after a session timeout and after a revocation under
+`/admin/sessions`, until the backend's absolute lifetime ends it (12 hours in the
+`jcustos-rest` skill); whoever copied it - from the network between frontend and backend,
+a log or a heap dump - keeps the user's rights, and the backend audit never shows a
+`LogoutPerformed` (CWE-613).
+
+- `BackendRevokingLogoutService` wraps the local logout service. For
+  `LogoutScope.CurrentSession` it calls `RestBackendClient.logout()` **first** - the
+  delegate clears the token credential and closes the session, afterwards the token is
+  gone - and then the delegate, in a `finally`: a backend that is down or answers an error
+  costs a WARN line (never with the token), never the local logout.
+- `BackendRevocationInitListener` registers a session-destroy listener that revokes the
+  token of every session that still holds one when it ends. It calls
+  `RestBackendClient.revoke(token)` with the token read through
+  `RestBackendClient.tokenOf(session)`, because `VaadinSession.getCurrent()` may be another
+  session or `null` there. After a regular sign-out the attribute is already cleared and
+  nothing is sent; a second revocation would be harmless (the backend answers `200` for an
+  unknown token).
+
+The revocation runs synchronously with a timeout of five seconds
+(`RestBackendClient.LOGOUT_TIMEOUT`), on the sign-out request and under the lock of an
+ending session.
+
+**Applications generated with an earlier version of this skill are not corrected
+automatically.** Render the two new templates, apply the listener patch, add the services
+line and replace `logout()`/`currentToken()` of `RestBackendClient` with the template's
+`logout()`, `revoke(String)`, `currentToken()` and `tokenOf(VaadinSession)`.
+`demo-jcustos-vaadin-rest-client` is the reference output;
+`BackendLogoutRevocationBrowserlessTest` there signs out, revokes in the session
+administration, lets a session time out and stops the backend, and checks every time with
+a real `GET /api/whoami` that the copied token is refused.
 
 ### Test seam
 

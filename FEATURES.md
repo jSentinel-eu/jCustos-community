@@ -1182,6 +1182,40 @@ Policy-Seiten), bis zum Ende der Sitzung – bei aktiver Nutzung bis zu zwölf S
 
 Kompatibilität: Nur das Demo-Modul ist betroffen; es ändert sich keine Bibliotheks-API.
 
+### Skill `jcustos-vaadin-rest-client`: die Abmeldung widerruft das Token am Backend (seit V00.85.00)
+
+Seit **V00.85.00** (SB79, CWE-613) widerruft eine mit `jcustos-vaadin` und
+`jcustos-vaadin-rest-client` erzeugte Anwendung – und die Referenzausgabe
+`demo-jcustos-vaadin-rest-client` – das Bearer-Token des REST-Backends, wenn ihre Sitzung
+endet. Bis V00.84.30 definierte `RestBackendClient` zwar `logout()`, doch nichts rief es auf:
+Der registrierte `VaadinLogoutService` räumte nur den Zustand des Vaadin-Servers ab. Das Token
+blieb nach der Abmeldung, nach einem Sitzungs-Timeout und nach einem Widerruf unter
+`/admin/sessions` am Backend bis zu zwölf Stunden gültig, und das Backend-Audit verzeichnete
+kein `LogoutPerformed`.
+
+- Neue Vorlage `BackendRevokingLogoutService` (`LogoutService`-Dekorator): Bei
+  `LogoutScope.CurrentSession` ruft er zuerst `RestBackendClient.logout()` und danach – in
+  einem `finally` – den lokalen `VaadinLogoutService` auf. Ein nicht erreichbares Backend
+  kostet eine WARN-Zeile ohne Token, nie die lokale Abmeldung.
+- Neue Vorlage `BackendRevocationInitListener`: Ein Session-Destroy-Listener widerruft das
+  Token jeder Sitzung, die beim Ende noch eines hält (Timeout, Widerruf in der
+  Sitzungsverwaltung, Abmeldung aller Sitzungen eines Subjekts).
+- `RestBackendClient` erhält `revoke(String)` (Timeout fünf Sekunden,
+  `RestBackendClient.LOGOUT_TIMEOUT`, Fehler als WARN statt Ausnahme) und
+  `tokenOf(VaadinSession)`; `logout()` delegiert an `revoke` und leert danach das
+  Sitzungsattribut.
+- Der Bootstrap-Listener von Ebene 1 wird nur in der Methode `logoutService(...)` angepasst
+  (Snippet `JCustosBootstrapInitListener-logoutService.java.snippet`); `MainLayout` bleibt
+  unverändert.
+
+Migration: Bereits erzeugte Anwendungen werden nicht automatisch korrigiert. Sie übernehmen
+die beiden neuen Vorlagen, die Methoden `logout()`, `revoke(String)`, `currentToken()` und
+`tokenOf(VaadinSession)` aus `RestBackendClient.java.tmpl`, das Snippet für
+`logoutService(...)` und die Zeile
+`<Basispaket>.security.bootstrap.BackendRevocationInitListener` in
+`META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener` (siehe `SKILL.md`,
+Abschnitt „Signing out must reach the backend“). Es ändert sich keine Bibliotheks-API.
+
 ---
 
 ## 14. Test-Infrastruktur

@@ -25,6 +25,9 @@ public interface BackendGateway {
   /** @return the whoami JSON body, or empty when the call is rejected. */
   Optional<String> whoami();
 
-  /** Revokes the current token. Best-effort — failures are swallowed. */
+  /**
+   * Revokes the current token at the backend. Best-effort: a failure is logged as a
+   * warning and never thrown, so that it cannot block the local logout (SB79).
+   */
   void logout();
 }

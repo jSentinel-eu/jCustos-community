@@ -7,6 +7,7 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.propagation.vaadin.VaadinSessionTokenCredentialStore;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.demo.skill.vaadin.security.BackendRevokingLogoutService;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.services.SessionStoreProvider;
 import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinSecurity;
 import eu.jsentinel.jcustos.logout.LogoutService;
@@ -34,7 +35,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Fail-closed settings: {@code denyByDefault(true)} denies a route
  * without a security annotation unless it is {@code @PublicRoute}
  * (JS-SEC-085); {@code logout(...)} registers the logout service the
- * layout uses (JS-SEC-124); the session store is registered for the
+ * layout uses (JS-SEC-124), which revokes the token at the REST backend
+ * before the local logout (SB79); the session store is registered for the
  * per-request revocation check (JS-SEC-131). There is no
  * {@code stepUpRoute(...)}: the application uses no step-up policy and
  * has no step-up view (JS-SEC-152).
@@ -79,10 +81,11 @@ public class JCustosBootstrapInitListener implements VaadinServiceInitListener, 
   }
 
   /**
-   * Full logout: subject cleared, Vaadin session closed, HTTP session
-   * invalidated, redirect to the configured login route.
+   * Full logout: the token revoked at the REST backend (SB79), then subject cleared, Vaadin
+   * session closed, HTTP session invalidated, redirect to the configured login route.
    */
   private static <U> LogoutService logoutService(AuthenticationService<?, U> authn) {
-    return new VaadinLogoutService<>(SubjectStores.subjectStore(), authn.subjectType());
+    return new BackendRevokingLogoutService(
+        new VaadinLogoutService<>(SubjectStores.subjectStore(), authn.subjectType()));
   }
 }

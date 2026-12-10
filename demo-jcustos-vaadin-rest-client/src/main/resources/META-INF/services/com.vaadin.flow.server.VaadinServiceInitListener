@@ -1,1 +1,2 @@
 eu.jsentinel.jcustos.demo.skill.vaadin.security.bootstrap.JCustosBootstrapInitListener
+eu.jsentinel.jcustos.demo.skill.vaadin.security.bootstrap.BackendRevocationInitListener

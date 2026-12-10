@@ -1,0 +1,8 @@
+  /**
+   * Full logout: the token revoked at the REST backend (SB79), then subject cleared, Vaadin
+   * session closed, HTTP session invalidated, redirect to the configured login route.
+   */
+  private static <U> LogoutService logoutService(AuthenticationService<?, U> authn) {
+    return new BackendRevokingLogoutService(
+        new VaadinLogoutService<>(SubjectStores.subjectStore(), authn.subjectType()));
+  }

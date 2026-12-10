@@ -35,6 +35,11 @@ public final class RestBackendClient {
   public static final String BASE_URL = "{{REST_BASE_URL}}";
   public static final String TOKEN_SESSION_KEY = "jcustos.token";
 
+  /** Request timeout of the backend logout; a sign-out never waits longer for the backend. */
+  public static final Duration LOGOUT_TIMEOUT = Duration.ofSeconds(5);
+
+  private static final String LOGOUT_PATH = "/api/auth/logout";
+
   private static final HttpClient CLIENT = HttpClient.newBuilder()
       .connectTimeout(Duration.ofSeconds(5))
       .build();
@@ -111,31 +116,78 @@ public final class RestBackendClient {
           .GET()
           .timeout(Duration.ofSeconds(10))
           .build(), HttpResponse.BodyHandlers.ofString());
-      if (response.statusCode() != 200) return Optional.empty();
+      if (response.statusCode() != HttpStatus.OK.code()) return Optional.empty();
       return Optional.of(response.body());
     } catch (Exception e) {
       return Optional.empty();
     }
   }
 
-  /** Revokes the current token. Best-effort. */
+  /**
+   * Revokes the token of the current session at the backend and forgets it locally.
+   * Best-effort, see {@link #revoke(String)}: the attribute is cleared whatever the backend
+   * answered. {@code BackendRevokingLogoutService} calls it on every sign-out, before the
+   * local logout closes the session (SB79).
+   */
   public static void logout() {
-    String token = currentToken();
+    VaadinSession session = VaadinSession.getCurrent();
+    String token = tokenOf(session);
     if (token == null) return;
     try {
-      CLIENT.send(HttpRequest.newBuilder()
-          .uri(URI.create(BASE_URL + "/api/auth/logout"))
-          .header("Authorization", "Bearer " + token)
-          .POST(HttpRequest.BodyPublishers.noBody())
-          .timeout(Duration.ofSeconds(5))
-          .build(), HttpResponse.BodyHandlers.discarding());
-    } catch (Exception ignored) {
+      revoke(token);
+    } finally {
+      session.setAttribute(TOKEN_SESSION_KEY, null);
     }
-    VaadinSession.getCurrent().setAttribute(TOKEN_SESSION_KEY, null);
   }
 
+  /**
+   * Revokes {@code token} at the backend: {@code POST /api/auth/logout} with the token as
+   * bearer credential. The backend drops the token, deletes its session record and audits
+   * {@code LogoutPerformed} (SB79, CWE-613).
+   *
+   * <p>Best-effort and never thrown: a backend that cannot be reached, does not answer within
+   * {@link #LOGOUT_TIMEOUT} or answers anything but {@code 200} is logged as a warning - never
+   * with the token - and the token then stays valid at the backend until it expires. An
+   * interrupt leaves the thread's interrupt flag set.
+   *
+   * @param token the bearer token; {@code null} or blank is ignored
+   */
+  public static void revoke(String token) {
+    if (token == null || token.isBlank()) return;
+    try {
+      HttpResponse<Void> response = CLIENT.send(HttpRequest.newBuilder()
+          .uri(URI.create(BASE_URL + LOGOUT_PATH))
+          .header("Authorization", "Bearer " + token)
+          .POST(HttpRequest.BodyPublishers.noBody())
+          .timeout(LOGOUT_TIMEOUT)
+          .build(), HttpResponse.BodyHandlers.discarding());
+      if (response.statusCode() != HttpStatus.OK.code()) {
+        HasLogger.staticLogger().warn("Backend logout answered {}; the token may stay valid "
+            + "at the backend until it expires", response.statusCode());
+      }
+    } catch (IOException transportFailure) {
+      HasLogger.staticLogger().warn("Backend logout could not be carried out ({}); the token "
+          + "stays valid at the backend until it expires", transportFailure.getClass().getName());
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      HasLogger.staticLogger().warn("Backend logout was interrupted; the token stays valid "
+          + "at the backend until it expires");
+    }
+  }
+
+  /** The token of the current session, or {@code null}. */
   public static String currentToken() {
-    VaadinSession session = VaadinSession.getCurrent();
+    return tokenOf(VaadinSession.getCurrent());
+  }
+
+  /**
+   * The token held by {@code session}, or {@code null}. For a session that is being
+   * destroyed, where {@link VaadinSession#getCurrent()} may be {@code null} or another
+   * session. The caller holds the session's lock.
+   *
+   * @param session the session; {@code null} gives {@code null}
+   */
+  public static String tokenOf(VaadinSession session) {
     if (session == null) return null;
     Object value = session.getAttribute(TOKEN_SESSION_KEY);
     return value instanceof String s ? s : null;

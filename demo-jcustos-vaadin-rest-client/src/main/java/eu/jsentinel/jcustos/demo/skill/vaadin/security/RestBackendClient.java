@@ -7,6 +7,7 @@ import com.vaadin.flow.server.VaadinSession;
 
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.propagation.BearerToken;
+import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.propagation.proxy.PropagatingProxy;
@@ -87,6 +88,9 @@ public final class RestBackendClient {
   public static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
 
   private static final String LOGIN_PATH = "/api/auth/login";
+
+  private static final String AUTHORIZATION_HEADER = "Authorization";
+  private static final String BEARER_PREFIX = "Bearer ";
 
   private static final BackendGateway GATEWAY =
       PropagatingProxy.wrap(BackendGateway.class, new HttpBackendGateway());
@@ -238,22 +242,57 @@ public final class RestBackendClient {
     return GATEWAY.whoami();
   }
 
-  /** Revokes the current token. Best-effort. */
+  /**
+   * Revokes the token of the current session at the backend and forgets it locally: the
+   * bound token credential and the session attribute are cleared whatever the backend
+   * answered. Best-effort - a failure is logged as a warning by {@link HttpBackendGateway}
+   * and never thrown. {@code BackendRevokingLogoutService} calls it on every sign-out, before
+   * the local logout closes the session (SB79, CWE-613).
+   */
   public static void logout() {
-    GATEWAY.logout();
-    credentialStore().clear();
-    VaadinSession session = VaadinSession.getCurrent();
-    if (session != null) {
-      session.setAttribute(TOKEN_SESSION_KEY, null);
+    try {
+      GATEWAY.logout();
+    } finally {
+      credentialStore().clear();
+      VaadinSession session = VaadinSession.getCurrent();
+      if (session != null) {
+        session.setAttribute(TOKEN_SESSION_KEY, null);
+      }
     }
+  }
+
+  /**
+   * Revokes {@code token} at the backend ({@code POST /api/auth/logout}). For a session that
+   * ends without a sign-out: its token credential may already be cleared and no propagation
+   * context exists, so the token is passed explicitly (SB79). Best-effort, never thrown; a
+   * failure is logged as a warning without the token.
+   *
+   * @param token the bearer token; {@code null} or blank is ignored
+   * @since 00.85.00
+   */
+  public static void revoke(String token) {
+    if (token == null || token.isBlank()) return;
+    HttpBackendGateway.revoke(new HeaderValue(AUTHORIZATION_HEADER, BEARER_PREFIX + token));
   }
 
   private static TokenCredentialStore credentialStore() {
     return JCustosServiceResolver.tokenCredentialStore();
   }
 
+  /** The token of the current session, or {@code null}. */
   public static String currentToken() {
-    VaadinSession session = VaadinSession.getCurrent();
+    return tokenOf(VaadinSession.getCurrent());
+  }
+
+  /**
+   * The token held by {@code session}, or {@code null}. For a session that is being
+   * destroyed, where {@link VaadinSession#getCurrent()} may be {@code null} or another
+   * session. The caller holds the session's lock.
+   *
+   * @param session the session; {@code null} gives {@code null}
+   * @since 00.85.00
+   */
+  public static String tokenOf(VaadinSession session) {
     if (session == null) return null;
     Object value = session.getAttribute(TOKEN_SESSION_KEY);
     return value instanceof String s ? s : null;
