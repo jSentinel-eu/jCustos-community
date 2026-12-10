@@ -160,21 +160,22 @@ class ResetRequestConcurrentAdmissionTest {
         .filter(ResetTokenCreationResult.Blocked.class::isInstance).count();
     assertTrue(created <= 6, "block at 6 requests per account and hour, issued " + created);
     assertEquals(THREADS, created + blocked, "every other request is refused");
-    // Not asserted here: that exactly one link stays open. The up to six admitted requests
-    // retire their siblings and store their link without a common lock, so two concurrent
-    // ones can both stay open - a race of its own (JS-SEC-074 under concurrency), recorded
-    // apart from SB02.
+    // NB04 (JS-SEC-074 under concurrency): the up to six admitted requests retire their
+    // siblings and store their link in one store operation, so exactly one link stays open.
+    assertEquals(1, kit.resetTokens.findByUsername("victim").stream()
+        .filter(token -> token.status() == ResetTokenStatus.ISSUED).count(),
+        "only the newest link works");
   }
 
   /**
    * A real in-memory token store whose writes fail, like a store that is down: a JDK dynamic
-   * proxy that hands every call but {@code save} to the real store.
+   * proxy that hands every call but {@code save} and {@code replaceOpenTokens} to the real store.
    */
   private static ResetTokenStore failingSaveStore() {
     InMemoryResetTokenStore real = new InMemoryResetTokenStore();
     return (ResetTokenStore) Proxy.newProxyInstance(ResetTokenStore.class.getClassLoader(),
         new Class<?>[] {ResetTokenStore.class}, (proxy, method, args) -> {
-          if (method.getName().equals("save")) {
+          if (method.getName().equals("save") || method.getName().equals("replaceOpenTokens")) {
             throw new IllegalStateException("reset token store unavailable");
           }
           try {

@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.reset;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
@@ -77,8 +78,14 @@ public final class InMemoryResetTokenStore implements ResetTokenStore {
     this.clock = Objects.requireNonNull(clock, "clock");
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Serialised with {@link #replaceOpenTokens} under the store's lock, so two concurrent
+   * inserts cannot both pass the capacity check (NB04).</p>
+   */
   @Override
-  public void save(ResetTokenRecord record) {
+  public synchronized void save(ResetTokenRecord record) {
     Objects.requireNonNull(record, "record");
     if (records.size() >= maxEntries && !records.containsKey(record.selector())) {
       Instant now = Instant.now(clock);
@@ -90,6 +97,66 @@ public final class InMemoryResetTokenStore implements ResetTokenStore {
             CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE) + ": " + maxEntries);
       }
     }
+    insert(record);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Atomic (NB04, CWE-362/CWE-640/CWE-770): under the store's lock the capacity is checked
+   * with the account's open tokens counted as free, those tokens are marked
+   * {@link ResetTokenStatus#EXPIRED} and the new record is stored. Overlapping requests for one
+   * account therefore leave exactly one open link - the one stored last. A full store refuses
+   * an account without an open link and still lets an account with one replace it; a refusal
+   * changes nothing. A concurrent consume that claims a sibling first keeps its claim.</p>
+   */
+  @Override
+  public synchronized Result<Integer, ResetTokenCapacityExceeded> replaceOpenTokens(
+      ResetTokenRecord record) {
+    Objects.requireNonNull(record, "record");
+    if (records.containsKey(record.selector())) {
+      throw new IllegalStateException("reset token already exists for selector");
+    }
+    List<ResetTokenRecord> open = openTokensOf(record.username());
+    if (records.size() >= maxEntries) {
+      Instant now = Instant.now(clock);
+      if (deadByStatus.get() > 0 || !now.isBefore(earliestExpiry.get())) {
+        purgeDead(now);
+        open = openTokensOf(record.username());
+      }
+      if (records.size() - open.size() >= maxEntries) {
+        return Result.failure(new ResetTokenCapacityExceeded(
+            CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE)));
+      }
+    }
+    int retired = 0;
+    for (ResetTokenRecord sibling : open) {
+      if (transition(sibling.selector(), ResetTokenStatus.ISSUED, ResetTokenStatus.EXPIRED)
+          instanceof ResetTokenUpdateResult.Updated) {
+        retired++;
+      }
+    }
+    if (records.size() >= maxEntries) {
+      // The retired siblings - or siblings a concurrent consume claimed - are dead now.
+      purgeDead(Instant.now(clock));
+    }
+    insert(record);
+    return Result.success(retired);
+  }
+
+  /** Still-ISSUED records of {@code username}. Caller holds the lock. */
+  private List<ResetTokenRecord> openTokensOf(String username) {
+    List<ResetTokenRecord> open = new ArrayList<>();
+    for (ResetTokenRecord stored : findByUsername(username)) {
+      if (stored.status() == ResetTokenStatus.ISSUED) {
+        open.add(stored);
+      }
+    }
+    return open;
+  }
+
+  /** Stores {@code record} and indexes it. Caller holds the lock. */
+  private void insert(ResetTokenRecord record) {
     ResetTokenRecord prior = records.putIfAbsent(record.selector(), record);
     if (prior != null) {
       throw new IllegalStateException(

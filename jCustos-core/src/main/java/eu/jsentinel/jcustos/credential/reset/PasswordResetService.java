@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.reset;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -85,6 +86,16 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link PasswordResetRequested}. The verifier is returned to
  * the caller exactly once; the store retains only the digest
  * (CWE-522 / CWE-209 / CWE-640).</p>
+ *
+ * <p>Since 00.85.00 (NB04, CWE-362) retiring the open tokens and storing the
+ * new one are a single store operation,
+ * {@link ResetTokenStore#replaceOpenTokens(ResetTokenRecord)}. Before, they
+ * were two steps without a common lock, so concurrent requests for one account
+ * that the throttle admitted could each leave their link open. A store full of
+ * other open links now refuses before anything is retired, and the request
+ * fails with an {@link IllegalStateException} carrying the store's
+ * capacity-exceeded code, as it did before; the link the owner already holds
+ * stays valid.</p>
  *
  * <p>A reset request is unauthenticated, so it must not take anything away
  * from the account's owner (JS-SEC-121, CWE-645, CWE-640). Since 00.84.00 the
@@ -562,12 +573,17 @@ public final class PasswordResetService implements HasLogger {
     ResetTokenRecord record = new ResetTokenRecord(
         digest, account, now, expiresAt,
         ResetTokenStatus.ISSUED, 1L);
-    // JS-SEC-074 (CWE-640): only the newest link may work. Retire every open
-    // sibling before the new token exists, so an older intercepted link dies
-    // the moment the user asks again. JS-SEC-121: this point is only reached
-    // by a request that passed the throttle above.
-    retireOpenSiblings(account, null);
-    resetStore.save(record);
+    // JS-SEC-074 (CWE-640): only the newest link may work - an older
+    // intercepted link dies the moment the user asks again. JS-SEC-121: this
+    // point is only reached by a request that passed the throttle above.
+    // NB04 (CWE-362): retiring the open siblings and storing the new link are
+    // one store operation. As two steps, overlapping admitted requests each
+    // retired the siblings they saw and then stored their own link, so several
+    // links stayed open. A full store refuses without retiring anything.
+    Result<Integer, ResetTokenCapacityExceeded> stored = resetStore.replaceOpenTokens(record);
+    if (stored instanceof Result.Failure<Integer, ResetTokenCapacityExceeded> full) {
+      throw new IllegalStateException(full.error().code());
+    }
 
     // The status is read again after the token is stored. JS-SEC-121: a
     // concurrent releaseLapsedReset which just returned the credential to

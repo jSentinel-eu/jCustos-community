@@ -143,7 +143,15 @@ from that version on.
   account (only the newest link works). An attacker can therefore
   invalidate at most as many links per hour as the per-username
   limit lets through; the link of the last accepted request stays
-  usable until it expires.
+  usable until it expires. Since V00.85.00 (NB04, CWE-362) the
+  retirement and the storing of the new link are one store
+  operation, `ResetTokenStore.replaceOpenTokens(record)`: accepted
+  requests that overlap leave exactly one open link. Before, two of
+  them could each keep their link open, so an intercepted older link
+  stayed redeemable. A custom `ResetTokenStore` should override the
+  method atomically and pass `ResetTokenStoreContract` from
+  `jCustos-persistence-testkit`; the default stores first and
+  retires afterwards, which leaves at most one link open.
 - The block is timed (`retryAfter`). The framework does not
   surface this to end users beyond a generic message — that is
   the consuming application's responsibility. **Do not** add a

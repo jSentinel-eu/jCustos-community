@@ -22,9 +22,13 @@
  */
 package eu.jsentinel.jcustos.credential.reset;
 
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
+import eu.jsentinel.jcustos.util.CapacityBound;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -105,6 +109,63 @@ public interface ResetTokenStore {
       }
     }
     return retired;
+  }
+
+  /**
+   * Stores the freshly issued {@code record} as the only open token of its account: every
+   * other still-{@link ResetTokenStatus#ISSUED} token of {@link ResetTokenRecord#username()}
+   * is marked {@link ResetTokenStatus#EXPIRED} (JS-SEC-074, CWE-640: only the newest link
+   * works). The reset service issues every link through this method.
+   *
+   * <p>Implementations make the replacement atomic with respect to concurrent calls for the
+   * same account (NB04, CWE-362): two requests that overlap must not both leave their link
+   * open. The capacity is checked in the same step, with the account's open tokens that the
+   * new one replaces counted as free, so a full store refuses an account without an open link
+   * and still lets an account with one replace it. A refusal changes nothing - the link the
+   * account already holds stays valid. The bundled {@link InMemoryResetTokenStore} does all of
+   * this under its lock.</p>
+   *
+   * <p>The default implementation is not atomic. It stores the record with {@link #save} first
+   * and only then retires the account's other open tokens through
+   * {@link #markExpiredIfCurrent}. That order keeps the guarantee that matters for security:
+   * of two overlapping calls the later sweep sees the other's record, so at most one link stays
+   * open - under an unlucky interleaving none does, and the owner has to ask again. A
+   * {@code save} that fails leaves the open links as they were. The default recognises a full
+   * store by an {@link IllegalStateException} whose message starts with
+   * {@code InMemoryResetTokenStore.CAPACITY_NAMESPACE + "-capacity-exceeded"} and rethrows
+   * every other failure.</p>
+   *
+   * @param record the freshly issued token; non-null, status {@link ResetTokenStatus#ISSUED}
+   * @return the number of open tokens retired, or {@link ResetTokenCapacityExceeded} when the
+   *     store is full of other open links
+   * @throws IllegalStateException when a record with the same selector already exists
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  default Result<Integer, ResetTokenCapacityExceeded> replaceOpenTokens(ResetTokenRecord record) {
+    Objects.requireNonNull(record, "record");
+    String capacityCode = CapacityBound.capacityExceededCode(InMemoryResetTokenStore.CAPACITY_NAMESPACE);
+    try {
+      save(record);
+    } catch (IllegalStateException failure) {
+      String message = failure.getMessage();
+      if (message != null && message.startsWith(capacityCode)) {
+        return Result.failure(new ResetTokenCapacityExceeded(capacityCode));
+      }
+      throw failure;
+    }
+    int retired = 0;
+    for (ResetTokenRecord sibling : findByUsername(record.username())) {
+      if (sibling.status() != ResetTokenStatus.ISSUED
+          || sibling.selector().equals(record.selector())) {
+        continue;
+      }
+      if (markExpiredIfCurrent(sibling.selector(), ResetTokenStatus.ISSUED)
+          instanceof ResetTokenUpdateResult.Updated) {
+        retired++;
+      }
+    }
+    return Result.success(retired);
   }
 
   /**
