@@ -35,7 +35,11 @@ import java.util.Optional;
  * including expired and revoked ones, until they age out via
  * retention. Since V00.81 the retention (and the lazy
  * ACTIVE→EXPIRED transition) is implemented by wrapping the
- * concrete store in a {@link SweepingSessionStore}.
+ * concrete store in a {@link SweepingSessionStore}. Since 00.85.00
+ * that transition follows the absolute lifetime only (SB71): a
+ * record's {@code lastActivityAt} is not advanced while a session is
+ * in use, so the idle timeout is enforced by the adapters against the
+ * live session, not by the store.
  *
  * <p>Mutation pattern: load a record, copy-with via the {@code with…}
  * methods on {@link SessionRecord}, save the new value. Stores upsert

@@ -42,7 +42,10 @@ public record SessionExpired(
   /**
    * Reason value for an idle-timeout expiry — the single home for the
    * literal both producers ({@code TimeoutSessionPolicy},
-   * {@code SweepingSessionStore}) emit.
+   * {@code SweepingSessionStore}) emit. Since 00.85.00 (SB71) the
+   * {@code SweepingSessionStore} emits it only when built with
+   * {@code withRecordIdleExpiry(...)}; by default it ends a record by the
+   * absolute lifetime alone.
    */
   public static final String REASON_IDLE_TIMEOUT = "IdleTimeout";
 

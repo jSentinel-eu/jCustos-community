@@ -69,10 +69,12 @@ import static java.util.Objects.requireNonNull;
  * </ul>
  * A record with the status {@link SessionStatus#EXPIRED} is <em>not</em> a revocation.
  * That status is derived from the lifetime policy, and both filters evaluate the policy
- * against {@link RestSubjectResolver#resolveSessionMetadata(RestRequest)} themselves; a
- * {@code SweepingSessionStore} marks a record {@code EXPIRED} from the record's own
- * {@code lastActivityAt}, which no adapter advances, so treating it as a revocation would
- * end every session one idle timeout after the login. A session the application never
+ * against {@link RestSubjectResolver#resolveSessionMetadata(RestRequest)} themselves.
+ * Since 00.85.00 (SB71) a {@code SweepingSessionStore} marks a record {@code EXPIRED} only
+ * past its absolute lifetime; built with
+ * {@code SweepingSessionStore.withRecordIdleExpiry(...)} it also judges the record's own
+ * {@code lastActivityAt}, which no adapter advances, and treating that status as a
+ * revocation would end every session one idle timeout after the login. A session the application never
  * recorded is not affected either, unless a record is required.
  *
  * <p><strong>The record as a lifetime fallback.</strong> SB60 (CWE-613): when the resolver

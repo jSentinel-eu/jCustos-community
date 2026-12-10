@@ -94,10 +94,12 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>A record with the status {@link SessionStatus#EXPIRED} does <em>not</em> end the session.
  * That status is derived from the lifetime policy; the listener evaluates the same policy
- * against the live session immediately beforehand and is the authority for it. A
- * {@code SweepingSessionStore} marks a record {@code EXPIRED} from the record's own
- * {@code lastActivityAt}, which no adapter advances, so treating it as a revocation would
- * end every session one idle timeout after the login.
+ * against the live session immediately beforehand and is the authority for it. Since
+ * 00.85.00 (SB71) a {@code SweepingSessionStore} marks a record {@code EXPIRED} only past
+ * its absolute lifetime; built with {@code SweepingSessionStore.withRecordIdleExpiry(...)}
+ * it also judges the record's own {@code lastActivityAt}, which no adapter advances, and
+ * treating that status as a revocation would end every session one idle timeout after the
+ * login.
  *
  * <p>Sessions the application never recorded are not affected: without a record under the
  * current session id or its reference there is nothing to revoke. The check only reads the

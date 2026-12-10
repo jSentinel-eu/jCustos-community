@@ -29,7 +29,9 @@ package eu.jsentinel.jcustos.session;
  *       session with a bound subject, the REST authentication and
  *       authorisation filters on every authenticated request, and
  *       {@link SweepingSessionStore} for every {@code ACTIVE} record it
- *       reads. A {@link SessionPolicyDecision} other than
+ *       reads (since 00.85.00 with the read instant as the last activity,
+ *       so the sweep ends a record by the absolute lifetime only, SB71).
+ *       A {@link SessionPolicyDecision} other than
  *       {@link SessionPolicyDecision.Active Active} ends the session
  *       (Vaadin: identity cleared and the session closed; REST: 401).
  *       <strong>A policy that enforces a lifetime must override this

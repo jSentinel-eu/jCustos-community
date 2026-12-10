@@ -106,13 +106,13 @@ class SweepingSessionStoreTest {
   }
 
   @Test
-  @DisplayName("an idle-timeout sweep carries the IdleTimeout reason")
+  @DisplayName("with the record idle opt-in an idle-timeout sweep carries the IdleTimeout reason")
   void idleTimeoutReason() {
     InMemorySessionStore inner = new InMemorySessionStore();
     inner.save(activeSession("sid-idle", "bob", LOGIN));
     Instant fortyMinutesLater = LOGIN.plus(Duration.ofMinutes(40));
     RecordingAuditService audit = new RecordingAuditService();
-    SweepingSessionStore store = new SweepingSessionStore(
+    SweepingSessionStore store = SweepingSessionStore.withRecordIdleExpiry(
         inner, policy(fixed(fortyMinutesLater)), Duration.ofDays(30),
         fixed(fortyMinutesLater), audit);
 
@@ -144,7 +144,7 @@ class SweepingSessionStoreTest {
   void expiredRecordAuditedOnlyOnce() {
     InMemorySessionStore inner = new InMemorySessionStore();
     inner.save(activeSession("sid-once", "dave", LOGIN));
-    Instant later = LOGIN.plus(Duration.ofHours(2));
+    Instant later = LOGIN.plus(Duration.ofHours(13));
     RecordingAuditService audit = new RecordingAuditService();
     SweepingSessionStore store = new SweepingSessionStore(
         inner, policy(fixed(later)), Duration.ofDays(30), fixed(later), audit);

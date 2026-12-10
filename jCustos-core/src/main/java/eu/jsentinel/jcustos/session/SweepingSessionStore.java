@@ -48,7 +48,6 @@ import java.util.Optional;
  * <ul>
  *   <li>an {@link SessionStatus#ACTIVE} record whose
  *       {@link SessionPolicy#evaluate(SessionMetadata)} decision is
- *       {@link SessionPolicyDecision.IdleTimeout} or
  *       {@link SessionPolicyDecision.AbsoluteLifetimeExceeded} is persisted
  *       as {@link SessionStatus#EXPIRED} and a single
  *       {@link SessionExpired} audit event is emitted (never-throwing,
@@ -60,10 +59,31 @@ import java.util.Optional;
  *       it anchors the retention clock.</li>
  * </ul>
  *
+ * <p><strong>The idle timeout is not swept by default (SB71, CWE-684).</strong>
+ * The sweep judges a record only by what the record can prove. Its
+ * {@link SessionRecord#createdAt()} never changes, so the absolute lifetime
+ * is decided reliably. Its {@link SessionRecord#lastActivityAt()} is written
+ * at the login and on a revocation, but no jCustos adapter advances it while
+ * the session is in use; the adapters enforce the idle timeout themselves,
+ * against the live session. Until 00.85.00 the sweep judged the idle timeout
+ * from that stale instant, so every record of a session in continuous use was
+ * persisted as {@code EXPIRED} one idle timeout after the login, and a false
+ * {@code SessionExpired(IdleTimeout)} reached every audit sink. The sweep
+ * therefore asks the policy with the read instant as the last activity, which
+ * no policy can call idle, whatever order it checks its limits in; should a
+ * policy still answer {@link SessionPolicyDecision.IdleTimeout}, the record
+ * is returned unchanged, nothing is saved and nothing is audited. An
+ * application that itself saves {@code lastActivityAt} on activity may opt
+ * back into the idle sweep with
+ * {@link #withRecordIdleExpiry(SessionStore, SessionPolicy, Duration, Clock, JCustosAuditService)}.
+ *
  * <p>Wrap the concrete store once at wiring time:
  * {@code new SweepingSessionStore(new InMemorySessionStore(), policy)} —
  * admin views calling {@link #findAll()} (e.g. {@code SessionManagementView})
- * then always see the policy-true lifecycle state.
+ * then see records past their absolute lifetime as {@code EXPIRED} and
+ * revoked records as {@code REVOKED}. An {@code ACTIVE} record does not prove
+ * that the session behind it is still within its idle timeout; that check
+ * belongs to the adapters.
  *
  * <p>Concurrency: the EXPIRED transition is an idempotent upsert, but two
  * threads sweeping the same stale record for the first time simultaneously
@@ -84,10 +104,12 @@ public final class SweepingSessionStore implements SessionStore {
   private final Duration terminalRetention;
   private final Clock clock;
   private final JCustosAuditService auditService;
+  private final boolean recordIdleExpiry;
 
   /**
    * Decorates {@code delegate} with the {@link #DEFAULT_TERMINAL_RETENTION},
-   * the system UTC clock and resolver-provided audit.
+   * the system UTC clock and resolver-provided audit. Since 00.85.00 it
+   * expires {@code ACTIVE} records by the absolute lifetime only (SB71).
    *
    * @param delegate the concrete store; must not be {@code null}
    * @param policy   the lifetime policy consulted per record; must not be {@code null}
@@ -97,6 +119,11 @@ public final class SweepingSessionStore implements SessionStore {
   }
 
   /**
+   * Decorates {@code delegate}. Since 00.85.00 it expires {@code ACTIVE}
+   * records by the absolute lifetime only (SB71); see
+   * {@link #withRecordIdleExpiry(SessionStore, SessionPolicy, Duration, Clock, JCustosAuditService)}
+   * for the idle sweep.
+   *
    * @param delegate          the concrete store; must not be {@code null}
    * @param policy            the lifetime policy consulted per record; must not be {@code null}
    * @param terminalRetention how long a terminal (EXPIRED/REVOKED) record is
@@ -109,6 +136,12 @@ public final class SweepingSessionStore implements SessionStore {
   public SweepingSessionStore(SessionStore delegate, SessionPolicy<?> policy,
                               Duration terminalRetention, Clock clock,
                               JCustosAuditService auditService) {
+    this(delegate, policy, terminalRetention, clock, auditService, false);
+  }
+
+  private SweepingSessionStore(SessionStore delegate, SessionPolicy<?> policy,
+                               Duration terminalRetention, Clock clock,
+                               JCustosAuditService auditService, boolean recordIdleExpiry) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
     this.policy = Objects.requireNonNull(policy, "policy");
     if (SessionPolicies.inheritsDefaultEvaluate(policy)) {
@@ -124,6 +157,42 @@ public final class SweepingSessionStore implements SessionStore {
     this.terminalRetention = terminalRetention;
     this.clock = Objects.requireNonNull(clock, "clock");
     this.auditService = auditService;
+    this.recordIdleExpiry = recordIdleExpiry;
+  }
+
+  /**
+   * Builds a sweeping store that also expires {@code ACTIVE} records by the
+   * idle timeout, judged from the record's own
+   * {@link SessionRecord#lastActivityAt()} — the behaviour of the
+   * constructors until 00.85.00.
+   *
+   * <p><strong>Use it only when the application saves
+   * {@code lastActivityAt} on activity</strong> (e.g. through
+   * {@code save(record.withLastActivityAt(now))}, throttled as it sees fit).
+   * No jCustos adapter does: the Vaadin and REST adapters enforce the idle
+   * timeout against the live session and never write the record on the
+   * request path. Without such writes every session in continuous use is
+   * persisted as {@code EXPIRED} and audited as
+   * {@code SessionExpired(IdleTimeout)} one idle timeout after the login
+   * (SB71, CWE-684).
+   *
+   * @param delegate          the concrete store; must not be {@code null}
+   * @param policy            the lifetime policy consulted per record; must not be {@code null}
+   * @param terminalRetention how long a terminal (EXPIRED/REVOKED) record is
+   *                          kept for audit queries before the sweep deletes
+   *                          it; must be positive
+   * @param clock             time source — fixed clocks make testing deterministic
+   * @param auditService      audit sink, or {@code null} to resolve from
+   *                          {@link JCustosServiceResolver} on each event
+   * @return a store that sweeps both the absolute lifetime and the idle timeout
+   * @since 00.85.00
+   */
+  public static SweepingSessionStore withRecordIdleExpiry(SessionStore delegate,
+                                                          SessionPolicy<?> policy,
+                                                          Duration terminalRetention,
+                                                          Clock clock,
+                                                          JCustosAuditService auditService) {
+    return new SweepingSessionStore(delegate, policy, terminalRetention, clock, auditService, true);
   }
 
   @Override
@@ -160,15 +229,22 @@ public final class SweepingSessionStore implements SessionStore {
   }
 
   /**
-   * Sweeps one record: expires a stale ACTIVE record (persisted + audited),
-   * purges a terminal record past retention (empty result).
+   * Sweeps one record: expires an ACTIVE record past its absolute lifetime
+   * (or, with the idle opt-in, past its idle timeout) - persisted + audited -
+   * and purges a terminal record past retention (empty result).
    */
   private Optional<SessionRecord> sweep(SessionRecord record) {
     Instant now = Instant.now(clock);
     if (record.status() == SessionStatus.ACTIVE) {
       SessionPolicyDecision decision = policy.evaluate(new SessionMetadata(
-          record.subjectId().value(), record.createdAt(), record.lastActivityAt()));
+          record.subjectId().value(), record.createdAt(), lastActivityFor(record, now)));
       if (decision instanceof SessionPolicyDecision.Active) {
+        return Optional.of(record);
+      }
+      if (!recordIdleExpiry && decision instanceof SessionPolicyDecision.IdleTimeout) {
+        // SB71 (CWE-684): the record cannot prove idleness - no adapter advances its
+        // lastActivityAt. A policy that calls an activity at the read instant idle is not
+        // trusted with the record: leave it as it is, save nothing, audit nothing.
         return Optional.of(record);
       }
       SessionRecord expired = record.withStatus(SessionStatus.EXPIRED);
@@ -187,6 +263,19 @@ public final class SweepingSessionStore implements SessionStore {
       return Optional.empty();
     }
     return Optional.of(record);
+  }
+
+  /**
+   * The last activity the policy is asked about: the record's own instant
+   * with the idle opt-in, otherwise the read instant (never before the
+   * record's creation, which a clock behind another node's could produce),
+   * so only the absolute lifetime can end the record.
+   */
+  private Instant lastActivityFor(SessionRecord record, Instant now) {
+    if (recordIdleExpiry) {
+      return record.lastActivityAt();
+    }
+    return now.isBefore(record.createdAt()) ? record.createdAt() : now;
   }
 
   private static String reasonFor(SessionPolicyDecision decision) {

@@ -24,18 +24,29 @@ import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.html.H1;
 import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.CompositeAuditService;
+import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
+import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.StoreBackedSubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
+import eu.jsentinel.jcustos.session.SweepingSessionStore;
+import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.IntStream;
@@ -165,5 +176,57 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     assertEquals("sid-2", revoked.getFirst().sessionId().value());
     assertEquals(1, grid.size(), "the grid re-read the store after the click");
     assertEquals("sid-1", grid.getRow(0).sessionId().value());
+  }
+
+  @Test
+  @DisplayName("SB71: a session in use for more than an idle timeout stays ACTIVE in the inventory over a sweeping store, unaudited")
+  void sweepingStoreShowsALiveSessionAsActive() {
+    Instant login = Instant.parse("2026-12-01T08:00:00Z");
+    MutableClock clock = new MutableClock(login);
+    RingBufferAuditSink ring = new RingBufferAuditSink();
+    CompositeAuditService audit = new CompositeAuditService(ring);
+    InMemorySessionStore inner = new InMemorySessionStore();
+    SweepingSessionStore store = new SweepingSessionStore(inner,
+        new TimeoutSessionPolicy<>(TimeoutSessionPolicy.Config.defaults("/login"), clock, audit),
+        Duration.ofDays(30), clock, audit);
+    new StoreBackedSubjectSessionRegistry(store, TenantId.DEFAULT, clock)
+        .register(new SubjectId("alice"), "sid-alice");
+    SessionManagementView view = attached(new SessionManagementView(store, r -> { }));
+    var grid = test(view.grid());
+
+    // the administrator reloads the inventory every ten minutes while alice keeps working
+    for (int minutes = 10; minutes <= 40; minutes += 10) {
+      clock.now = login.plus(Duration.ofMinutes(minutes));
+      view.refresh();
+      assertEquals("ACTIVE", grid.getCellText(rowOf(grid, "sid-alice"), 3),
+          "after " + minutes + " minutes the live session must not read EXPIRED");
+    }
+    assertEquals(SessionStatus.ACTIVE,
+        inner.findById(new SessionId("sid-alice")).orElseThrow().status());
+    assertTrue(ring.query(AuditQuery.ofType(SessionExpired.class)).isEmpty(),
+        "no false SessionExpired(IdleTimeout) in the audit trail");
+  }
+
+  private static final class MutableClock extends Clock {
+    Instant now;
+
+    MutableClock(Instant now) {
+      this.now = now;
+    }
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return now;
+    }
   }
 }

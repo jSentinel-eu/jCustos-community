@@ -185,8 +185,9 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
       revokeBtn.addThemeVariants(ButtonVariant.LUMO_ERROR, ButtonVariant.LUMO_SMALL);
       // already-revoked rows: keep the button but disable it so the admin sees what
       // happened to the record without being able to double-revoke. JS-SEC-131: an
-      // EXPIRED row stays revocable - a sweeping store derives that status from the
-      // record's own lastActivityAt, so the session behind it may still be live.
+      // EXPIRED row stays revocable - a store with the idle opt-in derives that status
+      // from the record's own lastActivityAt (SB71), so the session behind it may still
+      // be live.
       if (record.status() == SessionStatus.REVOKED) {
         revokeBtn.setEnabled(false);
       }
