@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendClientProvider;
 import eu.jsentinel.jcustos.demo.restclient.backend.Credentials;
 import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUser;
+import eu.jsentinel.jcustos.demo.restclient.security.RestBackedAuthenticationService;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.notification.Notification;
@@ -35,11 +36,39 @@ import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.Route;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 
+import java.time.Duration;
+import java.util.Locale;
+
 @PublicRoute
 @Route(MyLoginView.NAV)
 public class MyLoginView extends LoginView implements HasLogger, BeforeEnterObserver {
 
   public static final String NAV = "login";
+
+  /**
+   * Shown when the backend gave no verdict about the credentials (SB75). Nothing was counted
+   * against the user.
+   *
+   * @since 00.85.00
+   */
+  public static final String MSG_TEMPORARILY_UNAVAILABLE =
+      "Sign-in is temporarily unavailable, please try again in a moment.";
+
+  /**
+   * Shown when this tier's own credential-check gate deferred the attempt; {@code %d} is the
+   * number of seconds to wait. Nothing was counted against the user.
+   *
+   * @since 00.85.00
+   */
+  public static final String MSG_TOO_MANY_SIGN_INS =
+      "Too many sign-ins right now, please try again in %d seconds.";
+
+  /**
+   * Shown when the backend rejected the credentials and the account is not (yet) locked.
+   *
+   * @since 00.85.00
+   */
+  public static final String MSG_NOT_ACCEPTED = "Credentials not accepted.";
 
   private final AuthenticationService<Credentials, RemoteUser> authenticationService =
       JCustosServiceResolver.authenticationService();
@@ -57,6 +86,14 @@ public class MyLoginView extends LoginView implements HasLogger, BeforeEnterObse
     }
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Returns {@code false} only when the backend rejected the credentials. A backend that
+   * could not check them makes {@link RestBackedAuthenticationService#checkCredentials} throw
+   * {@code CredentialVerificationUnavailableException}; it is deliberately not caught here,
+   * so that {@link LoginView} gives the attempt back instead of counting it (SB75).
+   */
   @Override
   public boolean checkCredentials() {
     Credentials credentials = new Credentials(username(), password());
@@ -75,7 +112,21 @@ public class MyLoginView extends LoginView implements HasLogger, BeforeEnterObse
       showLockoutBanner(lockout);
       return;
     }
-    Notification.show("Credentials not accepted.");
+    Notification.show(MSG_NOT_ACCEPTED);
+  }
+
+  /** SB75: "could not check" is not "wrong" - the user is asked to try again. */
+  @Override
+  protected void reactOnVerificationUnavailable() {
+    logger().info("Login of user {} could not be checked by the backend", username());
+    Notification.show(MSG_TEMPORARILY_UNAVAILABLE);
+  }
+
+  /** SB75: this tier's own gate was busy - the user is told when to try again. */
+  @Override
+  protected void reactOnCredentialCheckDeferred(Duration retryAfter) {
+    long seconds = Math.max(1L, (retryAfter.toMillis() + 999L) / 1000L);
+    Notification.show(String.format(Locale.ROOT, MSG_TOO_MANY_SIGN_INS, seconds));
   }
 
   @Override

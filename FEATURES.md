@@ -861,6 +861,17 @@ Bis V00.84.20 kam jede Anmeldung unter der Adresse
 der Vaadin-Schicht an: 120 Anmeldungen pro Stunde, auch erfolgreiche, sperrten alle Benutzer für
 30 Minuten aus.
 
+⚠️ **V00.85.00** (SB75, CWE-703, CWE-645): Eine Antwort des Backends ohne Urteil über das Passwort
+zählt in der Vaadin-Schicht nicht mehr als Fehlversuch. `HttpDemoBackendClient.login(...)` liefert
+`LoginResult.InvalidCredentials` nur für 401 und 400; 429 und 503 (mit `Retry-After`, höchstens
+eine Stunde), jeder andere 5xx- oder unerwartete Status, 200 ohne Token oder mit nicht lesbarem
+Rumpf, Transportfehler und Unterbrechung ergeben `LoginResult.Unavailable(retryAfter, reason)`.
+`RestBackedAuthenticationService` wirft dafür `CredentialVerificationUnavailableException`;
+`LoginView` gibt den Versuch zurück, zählt nichts und schreibt kein `LoginFailed`, und `MyLoginView`
+meldet „Sign-in is temporarily unavailable“. Bis V00.84.x sperrten fünf Anmeldungen während eines
+Ausfalls oder einer Drosselung des Backends den Benutzernamen lokal über den Ausfall hinaus.
+`LoginResult.TransportError` entfällt (Migrationshinweis in `docs/v00.50.00/demo-vaadin-rest-client.md`).
+
 ### `demo-standalone` (CLI)
 
 Zeigt **beide** Method-Security-Pfade nebeneinander:

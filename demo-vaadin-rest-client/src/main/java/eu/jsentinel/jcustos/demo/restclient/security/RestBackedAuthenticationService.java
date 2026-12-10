@@ -16,10 +16,12 @@
  */
 package eu.jsentinel.jcustos.demo.restclient.security;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
+import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendClientProvider;
 import eu.jsentinel.jcustos.demo.restclient.backend.Credentials;
@@ -28,6 +30,7 @@ import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUser;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 
 /**
@@ -57,11 +60,29 @@ import java.time.Instant;
  * backend's per-address counter. The Vaadin tier's own address counter
  * ({@link DemoPolicyInitListener#newLoginAttemptPolicy()}) only slows a single browser down -
  * it does not keep it below the backend's block threshold.
+ * <p>
+ * SB75 (CWE-703, CWE-645): only a verdict about the credentials returns {@code false}. When
+ * the backend gives none - it throttles or locks the sign-in (HTTP 429), sheds the check
+ * (HTTP 503), fails, answers without a token or cannot be reached - this service throws
+ * {@link CredentialVerificationUnavailableException}. The library {@code LoginView} then
+ * gives the reserved attempt back, counts nothing and writes no {@code LoginFailed}, and the
+ * user is told that sign-in is temporarily unavailable. A throttle or lockout of the backend
+ * is therefore reported as "temporarily unavailable" and never counted a second time here;
+ * before 00.85.00 every such answer counted as a wrong password, so a backend outage locked
+ * users out locally for longer than it lasted.
  */
 @JCustosAutoService(AuthenticationService.class)
 public class RestBackedAuthenticationService
-    implements AuthenticationService<Credentials, RemoteUser> {
+    implements AuthenticationService<Credentials, RemoteUser>, HasLogger {
 
+  /**
+   * {@inheritDoc}
+   *
+   * @return {@code true} when the backend accepted the credentials, {@code false} only when it
+   *         rejected them (HTTP 401 or 400)
+   * @throws CredentialVerificationUnavailableException when the backend gave no verdict
+   *         ({@link LoginResult.Unavailable}, SB75)
+   */
   @Override
   public boolean checkCredentials(Credentials credentials) {
     if (credentials == null) {
@@ -73,12 +94,22 @@ public class RestBackedAuthenticationService
     // user against the Vaadin server's own address.
     String clientAddress = currentClientAddress();
     LoginResult result = BackendClientProvider.client().login(credentials, clientAddress);
-    if (result instanceof LoginResult.Authenticated(String token, RemoteUser user)) {
-      ClientJCustosContext.setActiveLogin(token, user);
-      auditLoginSucceeded(user, clientAddress);
-      return true;
-    }
-    return false;
+    // SB75: a switch over the sealed result, so a future outcome cannot end as a silent false
+    return switch (result) {
+      case LoginResult.Authenticated(String token, RemoteUser user) -> {
+        ClientJCustosContext.setActiveLogin(token, user);
+        auditLoginSucceeded(user, clientAddress);
+        yield true;
+      }
+      case LoginResult.InvalidCredentials ignored -> false;
+      case LoginResult.Unavailable(Duration retryAfter, String reason) -> {
+        // No verdict about the password: exactly this exception, never another one - LoginView
+        // counts every other exception as a failed attempt (XR09-6). Never the credentials.
+        logger().warn("Backend gave no verdict on the sign-in ({}, retry after {}); "
+            + "not counted as a failed attempt", reason, retryAfter);
+        throw new CredentialVerificationUnavailableException();
+      }
+    };
   }
 
   private static void auditLoginSucceeded(RemoteUser user, String clientAddress) {

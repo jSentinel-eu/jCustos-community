@@ -194,11 +194,48 @@ vertrauenswürdigem Proxy starten. Eigene `DemoBackendClient`-Implementierungen
 kompilieren weiter; die neuen Methoden mit Adresse sind Default-Methoden, die
 die Adresse verwerfen.
 
+## Kein Urteil ist kein Fehlversuch (SB75, seit 00.85.00)
+
+`HttpDemoBackendClient.login(...)` unterscheidet drei Ergebnisse von
+`LoginResult`:
+
+- `Authenticated` — HTTP 200 mit Token;
+- `InvalidCredentials` — HTTP 401 (falsches Passwort) und HTTP 400
+  (Benutzername oder Passwort fehlt), das einzige Urteil über die Eingabe;
+- `Unavailable(retryAfter, reason)` — jede Antwort ohne Urteil: HTTP 429
+  (Rate-Limit je Adresse, Missbrauchssperre, bestehende Sperre, belegtes
+  Prüf-Gate) und HTTP 503 (abgeworfene Schlüsselableitung) mit ihrem
+  `Retry-After` in Sekunden, höchstens eine Stunde
+  (`HttpDemoBackendClient.MAX_RETRY_AFTER`); jeder andere 5xx-Status und jeder
+  sonstige unerwartete Status; HTTP 200 ohne Token oder mit nicht lesbarem
+  Rumpf; ein nicht erreichbares Backend, eine Zeitüberschreitung und eine
+  Unterbrechung (das Interrupt-Flag bleibt gesetzt).
+
+`RestBackedAuthenticationService.checkCredentials(...)` liefert `false` nur für
+`InvalidCredentials` und wirft für `Unavailable` genau
+`CredentialVerificationUnavailableException`. Die Bibliotheks-`LoginView` gibt
+den reservierten Versuch dann zurück, zählt nichts und schreibt kein
+`LoginFailed`; `MyLoginView` zeigt „Sign-in is temporarily unavailable, please
+try again in a moment.“ (`reactOnVerificationUnavailable()`) und bei belegtem
+eigenem Prüf-Gate die Wartezeit (`reactOnCredentialCheckDeferred(Duration)`).
+Bis 00.84.x zählte jede dieser Antworten als falsches Passwort: Nach fünf
+Versuchen während eines Ausfalls oder einer Drosselung des Backends war der
+Benutzername in der Vaadin-Schicht gesperrt, auch nachdem das Backend wieder
+antwortete.
+
+**Migrationshinweis für kopierte Demos:** `LoginResult.TransportError` entfällt;
+alle Fälle, die es abdeckte, sind jetzt `LoginResult.Unavailable`. Ein
+eigener `AuthenticationService` muss 401/400 von 429/5xx/Transportfehlern
+unterscheiden und für Letztere `CredentialVerificationUnavailableException`
+werfen; die Exception weder im `AuthenticationService` noch in der Login-Ansicht
+fangen oder in eine andere Exception verpacken, denn `LoginView` zählt jede
+andere Exception als Fehlversuch.
+
 ## Was die Demo zeigt
 
 | Schicht | Mechanismus | Datei |
 |---|---|---|
-| Auth (HTTP) | `RestBackedAuthenticationService` ruft `backend.login(...)`, cached Token + RemoteUser | `security/RestBackedAuthenticationService.java` |
+| Auth (HTTP) | `RestBackedAuthenticationService` ruft `backend.login(...)`, cached Token + RemoteUser; ohne Urteil des Backends `CredentialVerificationUnavailableException` statt `false` (SB75) | `security/RestBackedAuthenticationService.java`, `backend/LoginResult.java` |
 | Authorization-Snapshot | `RestBackedAuthorizationService` liefert Rollen + Permissions aus dem RemoteUser | `security/RestBackedAuthorizationService.java` |
 | Revalidierung (SB76) | `BackendSnapshotRevalidator` fragt vor Navigationen höchstens alle 30 s `GET /api/me` ab, ersetzt geänderte Rollen, beendet die Sitzung bei `401`, verweigert die Navigation bei nicht erreichbarem Backend; `confirmCurrent()` leistet dasselbe vor Aktionen innerhalb einer geöffneten Ansicht | `security/BackendSnapshotRevalidator.java`, `views/standalone/AuditView.java`, `views/standalone/ResourcePolicyDemoView.java`, `views/components/PermissionDemoCard.java` |
 | Sitzungsende bei `401` (SB76) | `BackendSessionGuard` beendet die Vaadin-Sitzung und leitet zur Login-Ansicht | `security/BackendSessionGuard.java` |
@@ -234,9 +271,11 @@ Backend-seitig (gilt für `demo-rest`, nicht für den Client):
 - Kein Token-Refresh — bei `401` endet die Vaadin-Sitzung, und der User muss
   sich neu anmelden (seit V00.85.00, SB76).
 - Kein Audit-Event für Login/Logout/Access-Denied (siehe Konzept V00.60 § 2).
-- UI-Tests nur für den Widerrufspfad (SB76): `BackendRevocationBrowserlessTest` und
-  `BackendRevalidationThrottleBrowserlessTest` laufen als Browserless-Tests gegen ein echtes
-  `demo-rest` auf Loopback; die übrigen Ansichten haben keine UI-Tests.
+- UI-Tests nur für den Widerrufspfad (SB76) und die Anmeldung ohne Urteil des Backends
+  (SB75): `BackendRevocationBrowserlessTest` und `BackendRevalidationThrottleBrowserlessTest`
+  laufen als Browserless-Tests gegen ein echtes `demo-rest` auf Loopback,
+  `BackendWithoutVerdictLoginBrowserlessTest` gegen einen JDK-`HttpServer`, der 429, 503 oder
+  gar nicht antwortet; die übrigen Ansichten haben keine UI-Tests.
 - `RemoteUser` ist ein Cache begrenzter Frische (seit V00.85.00, SB76): Vor
   einer Navigation zu einer nicht öffentlichen Route bestätigt die Vaadin-Schicht
   ihn beim Backend, sobald er älter als `demo.backend.revalidate-interval`

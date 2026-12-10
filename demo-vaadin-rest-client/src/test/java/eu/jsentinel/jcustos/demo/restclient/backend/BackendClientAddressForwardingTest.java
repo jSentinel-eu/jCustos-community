@@ -97,8 +97,10 @@ class BackendClientAddressForwardingTest {
         "a sign-in from another browser is not blocked by the sprayer");
 
     // the block stays exact to the address: the sprayer is refused, the other browser is not
-    assertEquals(new LoginResult.TransportError("unexpected_status_429"),
+    // SB75: the block is no verdict about the password - reported as unavailable, not as wrong
+    LoginResult.Unavailable refused = assertInstanceOf(LoginResult.Unavailable.class,
         client.login(new Credentials("sprayed-" + run + "-last", "wrong-password"), SPRAYER));
+    assertEquals("backend_status_429", refused.reason());
     assertInstanceOf(LoginResult.Authenticated.class,
         client.login(new Credentials("viewer", "viewer"), LEGITIMATE));
 

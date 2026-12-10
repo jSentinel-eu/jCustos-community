@@ -138,6 +138,14 @@ who typed the right password (SB30, CWE-703/CWE-645). Code copied from an
 earlier version of this skill (`if (response.statusCode() != 200) return
 Optional.empty();` plus `catch (Exception e)`) has exactly that bug.
 
+`demo-vaadin-rest-client` shows the same split with a sealed result:
+`HttpDemoBackendClient.login` returns `LoginResult.Unavailable(retryAfter,
+reason)` for every answer without a verdict, and
+`RestBackedAuthenticationService` switches over the result and throws
+`CredentialVerificationUnavailableException` for it (SB75). A `switch` over
+the sealed type, rather than `instanceof Authenticated ... else false`,
+keeps a future outcome from ending as a silent `false`.
+
 Let the login view say so: override `reactOnVerificationUnavailable()`
 (and `reactOnCredentialCheckDeferred(Duration)`) in `MyLoginView`, which by
 default fall back to `reactOnFailedLogin()`:

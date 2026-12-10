@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.restclient.backend;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.bootstrap.BootstrapMode;
@@ -30,6 +31,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -48,6 +50,16 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   private static final String AUTH_HEADER = "Authorization";
   private static final String CONTENT_TYPE = "Content-Type";
   private static final String JSON_CONTENT = "application/json";
+  /**
+   * The longest wait taken over from a backend's {@code Retry-After} (SB75); a larger value
+   * is capped to it.
+   *
+   * @since 00.85.00
+   */
+  public static final Duration MAX_RETRY_AFTER = Duration.ofHours(1);
+  private static final String RETRY_AFTER_HEADER = "Retry-After";
+  private static final String BACKEND_STATUS = "backend_status_";
+  private static final String UNEXPECTED_STATUS = "unexpected_status_";
   /** Longest IP literal accepted for {@code X-Forwarded-For}: a full IPv6 address with an IPv4 tail. */
   private static final int MAX_ADDRESS_LENGTH = 45;
 
@@ -160,6 +172,16 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
    * {@code null}, a host name, a list - sends no such header (SB34). A header the browser
    * sent is never passed on: this class does not see browser headers at all, it builds the
    * header from the address the Vaadin tier resolved.
+   * <p>
+   * SB75 (CWE-703, CWE-645): only HTTP 401 (wrong credentials) and HTTP 400 (username or
+   * password missing) are reported as {@link LoginResult.InvalidCredentials}. Every answer
+   * that is no verdict about the password is {@link LoginResult.Unavailable}: HTTP 429 (the
+   * backend's rate limit, its abuse block, its lockout or its busy credential-check gate) and
+   * HTTP 503 (a shed key derivation) with their {@code Retry-After} in seconds, capped at
+   * {@link #MAX_RETRY_AFTER}; every other 5xx and every other unexpected status; a 200
+   * without a token or with a body that cannot be read; a transport failure (connection
+   * refused, connect or request timeout) and an interrupt, which leaves the thread's
+   * interrupt flag set.
    *
    * @since 00.84.30
    */
@@ -171,22 +193,71 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
     HttpResponse<String> response;
     try {
       response = send("POST", DemoEndpoints.LOGIN, null, body, clientAddress);
-    } catch (BackendException ex) {
-      if (ex.kind() == BackendException.Kind.Transport) {
-        return new LoginResult.TransportError(ex.getMessage());
+    } catch (BackendException transportFailure) {
+      // connection refused, timeout or interrupt (send() keeps the interrupt flag set)
+      return new LoginResult.Unavailable(null, transportFailure.getMessage());
+    }
+    int code = response.statusCode();
+    HttpStatus status;
+    try {
+      status = HttpStatus.fromCode(code);
+    } catch (IllegalArgumentException unknownStatus) {
+      return new LoginResult.Unavailable(null, UNEXPECTED_STATUS + code);
+    }
+    return switch (status) {
+      case OK -> authenticatedFrom(response.body(), credentials);
+      // wrong credentials, or username/password missing: the only answers that count
+      case UNAUTHORIZED, BAD_REQUEST -> new LoginResult.InvalidCredentials();
+      case TOO_MANY_REQUESTS, SERVICE_UNAVAILABLE ->
+          new LoginResult.Unavailable(retryAfterOf(response).orElse(null), BACKEND_STATUS + code);
+      // every other 5xx and every other status says nothing about the password either
+      default -> new LoginResult.Unavailable(null, UNEXPECTED_STATUS + code);
+    };
+  }
+
+  /**
+   * The result of a login answered with 200. A body without a token, or one that cannot be
+   * read, is no verdict - and must not surface as an arbitrary {@link RuntimeException}
+   * either, which {@code LoginView} would count as a failed attempt (XR09-6).
+   */
+  private static LoginResult authenticatedFrom(String body, Credentials credentials) {
+    try {
+      Map<String, Object> payload = DemoJson.decodeObject(body);
+      String token = stringOf(payload.get("token"));
+      if (token == null || token.isBlank()) {
+        return new LoginResult.Unavailable(null, "missing_token");
       }
-      return new LoginResult.TransportError(ex.getMessage());
+      RemoteUser user = remoteUserFrom(stringOf(payload.get("displayName")),
+          credentials.username(), payload);
+      return new LoginResult.Authenticated(token, user);
+    } catch (RuntimeException unreadable) {
+      return new LoginResult.Unavailable(null, "unreadable_body");
     }
-    if (response.statusCode() == 401) return new LoginResult.InvalidCredentials();
-    if (response.statusCode() != 200) {
-      return new LoginResult.TransportError("unexpected_status_" + response.statusCode());
+  }
+
+  /**
+   * The backend's {@code Retry-After} as a number of seconds, capped at
+   * {@link #MAX_RETRY_AFTER}; {@code null} when it is missing, negative or not a plain
+   * number of seconds (an HTTP date is not read).
+   *
+   * @param response the backend's answer
+   * @return the wait the backend asked for, or empty when it named none that can be used
+   */
+  static Optional<Duration> retryAfterOf(HttpResponse<?> response) {
+    Optional<String> header = response.headers().firstValue(RETRY_AFTER_HEADER);
+    if (header.isEmpty()) return Optional.empty();
+    String value = header.get().strip();
+    if (value.isEmpty()) return Optional.empty();
+    for (int i = 0; i < value.length(); i++) {
+      if (value.charAt(i) < '0' || value.charAt(i) > '9') return Optional.empty();
     }
-    Map<String, Object> payload = DemoJson.decodeObject(response.body());
-    String token = stringOf(payload.get("token"));
-    if (token == null) return new LoginResult.TransportError("missing_token");
-    RemoteUser user = remoteUserFrom(stringOf(payload.get("displayName")),
-        credentials.username(), payload);
-    return new LoginResult.Authenticated(token, user);
+    try {
+      Duration wait = Duration.ofSeconds(Long.parseLong(value));
+      return Optional.of(wait.compareTo(MAX_RETRY_AFTER) > 0 ? MAX_RETRY_AFTER : wait);
+    } catch (NumberFormatException beyondLong) {
+      // only digits, so the number is merely too large for a long
+      return Optional.of(MAX_RETRY_AFTER);
+    }
   }
 
   @Override
