@@ -61,6 +61,12 @@ class PersistentUserDirectoryLoginRaceTest {
   private static final User MALLORY_ADMIN = new User(MALLORY_ID, "Mallory",
       EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER));
   private static final Set<AuthorizationRole> USER_ONLY = Set.of(AuthorizationRole.USER);
+  /**
+   * A second administrator: the directory refuses to delete its last administrator or to revoke
+   * that role from it (SB38-B), so Mallory must not be the only one.
+   */
+  private static final User ROOT_ADMIN = new User(1L, "Root",
+      EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER));
 
   /** PBKDF2 as the pipeline stored it before the hardening layer selected Argon2id. */
   private static final PasswordHashingService LEGACY = PasswordHashingServices.defaults();
@@ -84,6 +90,8 @@ class PersistentUserDirectoryLoginRaceTest {
       hashing = new InterleavingHashingService(CURRENT);
       persistence = open();
       directory = new PersistentUserDirectory(persistence, hashing);
+      directory.registerWithHashedPassword("root",
+          CURRENT.hash("root-pass-1234".toCharArray()).encodedHash(), ROOT_ADMIN);
     }
 
     @AfterEach
@@ -112,12 +120,13 @@ class PersistentUserDirectoryLoginRaceTest {
       Optional<User> login = directory.findByCredentials(new Credentials(MALLORY, PASSWORD));
 
       assertEquals(Optional.empty(), login, "a deleted account must not log in");
-      assertEquals(List.of(), directory.all().toList(), "the account must not come back");
+      assertEquals(List.of(ROOT_ADMIN), directory.all().toList(), "the account must not come back");
       assertEquals(Optional.empty(), directory.findById(MALLORY_ID));
       assertFalse(persistence.load().containsKey(MALLORY),
           "the persisted snapshot must not get the account back");
       PersistentUserDirectory restarted = restart();
-      assertEquals(List.of(), restarted.all().toList(), "nor the next start of the application");
+      assertEquals(List.of(ROOT_ADMIN), restarted.all().toList(),
+          "nor the next start of the application");
       assertEquals(Optional.empty(), restarted.findById(MALLORY_ID));
     }
 
@@ -132,11 +141,14 @@ class PersistentUserDirectoryLoginRaceTest {
 
       assertEquals(Optional.of(USER_ONLY), login.map(User::roles).map(Set::copyOf),
           "the login must get the roles the directory holds after the revocation");
-      assertEquals(List.of(USER_ONLY), directory.all().map(u -> Set.copyOf(u.roles())).toList(),
+      assertEquals(List.of(USER_ONLY), directory.all().filter(u -> u.id() == MALLORY_ID)
+              .map(u -> Set.copyOf(u.roles())).toList(),
           "the user-name index must keep the revocation");
       assertEquals(Optional.of(USER_ONLY),
           directory.findById(MALLORY_ID).map(u -> Set.copyOf(u.roles())));
-      assertFalse(directory.hasAnyAdministrator(), "no administrator is left");
+      assertEquals(List.of(ROOT_ADMIN), directory.all()
+              .filter(u -> u.roles().contains(AuthorizationRole.ADMIN)).toList(),
+          "only the second administrator is left");
       StoredUser persisted = persistence.load().get(MALLORY);
       assertEquals(USER_ONLY, Set.copyOf(persisted.user().roles()),
           "the persisted snapshot must keep the revocation");

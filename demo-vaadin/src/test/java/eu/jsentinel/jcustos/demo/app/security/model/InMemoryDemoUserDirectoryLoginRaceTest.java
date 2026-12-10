@@ -60,6 +60,12 @@ class InMemoryDemoUserDirectoryLoginRaceTest {
   private static final MyUser MALLORY_ADMIN = new MyUser(MALLORY_ID, "Mallory",
       EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER));
   private static final Set<AuthorizationRole> USER_ONLY = Set.of(AuthorizationRole.USER);
+  /**
+   * A second administrator: the directory refuses to delete its last administrator or to revoke
+   * that role from it (SB38-B), so Mallory must not be the only one.
+   */
+  private static final MyUser ROOT_ADMIN = new MyUser(1L, "Root",
+      EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER));
 
   /** PBKDF2 at the minimum iterations under policy version 1: what an older release stored. */
   private static final PasswordHashingService LEGACY =
@@ -75,6 +81,8 @@ class InMemoryDemoUserDirectoryLoginRaceTest {
   void setUp() {
     hashing = new InterleavingHashingService(CURRENT);
     directory = new InMemoryDemoUserDirectory(hashing, false);
+    directory.registerWithHashedPassword("root",
+        CURRENT.hash("root-pass-1234".toCharArray()).encodedHash(), ROOT_ADMIN);
   }
 
   @Test
@@ -98,7 +106,7 @@ class InMemoryDemoUserDirectoryLoginRaceTest {
     Optional<MyUser> login = directory.findByCredentials(new Credentials(MALLORY, PASSWORD));
 
     assertEquals(Optional.empty(), login, "a deleted account must not log in");
-    assertEquals(List.of(), directory.all().toList(), "the account must not come back");
+    assertEquals(List.of(ROOT_ADMIN), directory.all().toList(), "the account must not come back");
     assertEquals(Optional.empty(), directory.findById(MALLORY_ID));
     assertEquals(Optional.empty(), directory.findByCredentials(new Credentials(MALLORY, PASSWORD)),
         "nor log in later");
@@ -115,11 +123,14 @@ class InMemoryDemoUserDirectoryLoginRaceTest {
 
     assertEquals(Optional.of(USER_ONLY), login.map(MyUser::roles).map(Set::copyOf),
         "the login must get the roles the directory holds after the revocation");
-    assertEquals(List.of(USER_ONLY), directory.all().map(u -> Set.copyOf(u.roles())).toList(),
+    assertEquals(List.of(USER_ONLY), directory.all().filter(u -> u.id() == MALLORY_ID)
+            .map(u -> Set.copyOf(u.roles())).toList(),
         "the user-name index must keep the revocation");
     assertEquals(Optional.of(USER_ONLY),
         directory.findById(MALLORY_ID).map(u -> Set.copyOf(u.roles())));
-    assertFalse(directory.hasAnyAdministrator(), "no administrator is left");
+    assertEquals(List.of(ROOT_ADMIN), directory.all()
+            .filter(u -> u.roles().contains(AuthorizationRole.ADMIN)).toList(),
+        "only the second administrator is left");
     assertUpgraded(legacy);
   }
 

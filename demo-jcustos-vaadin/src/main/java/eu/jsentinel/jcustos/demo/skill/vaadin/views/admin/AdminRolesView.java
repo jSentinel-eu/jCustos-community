@@ -1,6 +1,7 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.views.admin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.button.Button;
@@ -69,6 +70,12 @@ import java.util.Optional;
  * was never stored, or the account was removed outside this view - names
  * an id no other account will ever hold, so it resolves to no role at all
  * instead of the roles of the next account created.
+ *
+ * <p>The directory never replaces an account and never loses its last
+ * administrator (SB38-B, CWE-694, CWE-754): a taken username is reported
+ * as such, and deleting the last account with the {@code ADMIN} role or
+ * revoking that role from it is refused with a warning. A refused change
+ * writes nothing and ends no session.
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
@@ -127,7 +134,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Already assigned.");
         return;
       }
-      UserDirectoryProvider.directory().assignRole(user.id(), role);
+      Optional<UserDirectoryError> refused =
+          refusalOf(UserDirectoryProvider.directory().assignRole(user.id(), role));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       reportSessionsEnded("Granted " + role.name() + " to " + user.name() + ".", user);
       refresh();
     });
@@ -143,7 +155,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Not assigned.");
         return;
       }
-      UserDirectoryProvider.directory().revokeRole(user.id(), role);
+      Optional<UserDirectoryError> refused =
+          refusalOf(UserDirectoryProvider.directory().revokeRole(user.id(), role));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       reportSessionsEnded("Revoked " + role.name() + " from " + user.name() + ".", user);
       refresh();
     });
@@ -169,11 +186,16 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
+      Optional<UserDirectoryError> refused;
       try {
-        UserDirectoryProvider.directory().deleteUser(user.id());
+        refused = refusalOf(UserDirectoryProvider.directory().deleteUser(user.id()));
       } catch (RuntimeException | Error failure) {
         endSessionsAfterFailedDeletion(user);
         throw failure;
+      }
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
       }
       reportSessionsEnded("Deleted user " + user.name() + ".", user);
       refresh();
@@ -296,6 +318,25 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       }
     }
     return ended;
+  }
+
+  /** The directory's refusal, or empty when it made the change. */
+  private static Optional<UserDirectoryError> refusalOf(Result<User, UserDirectoryError> result) {
+    return result.fold(changed -> Optional.empty(), Optional::of);
+  }
+
+  /**
+   * SB38-B: tells the administrator why the directory refused a change. Nothing was written,
+   * so no session ends and no version changes.
+   */
+  private void reportRefusal(UserDirectoryError error, User user) {
+    warn(switch (error) {
+      case LAST_ADMINISTRATOR -> user.name() + " is the last administrator and keeps the ADMIN"
+          + " role - grant it to another account first.";
+      case UNKNOWN_USER -> user.name() + " no longer exists.";
+      case USERNAME_TAKEN -> "The username is already taken.";
+    });
+    refresh();
   }
 
   private void refresh() {

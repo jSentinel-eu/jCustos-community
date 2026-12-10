@@ -25,16 +25,22 @@ import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Adapter that exposes a {@link DemoUserDirectory} to the bootstrap
  * library.
+ * <p>
+ * The administrator's id lies above every id the directory has issued
+ * (SB38-B), never below {@value #FIRST_ADMINISTRATOR_ID}: it never collides
+ * with an existing account, which the directory would refuse, and never
+ * repeats the id of a deleted account.
  */
 public final class VaadinAdministratorAccountStore implements AdministratorAccountStore {
 
+  /** The lowest id an administrator created by the setup gets. */
+  static final long FIRST_ADMINISTRATOR_ID = 1000L;
+
   private final DemoUserDirectory directory;
-  private final AtomicLong idSequence = new AtomicLong(1000);
 
   public VaadinAdministratorAccountStore(DemoUserDirectory directory) {
     this.directory = Objects.requireNonNull(directory, "directory");
@@ -53,7 +59,8 @@ public final class VaadinAdministratorAccountStore implements AdministratorAccou
     String displayName = newAdministrator.displayName() == null || newAdministrator.displayName().isBlank()
         ? newAdministrator.username()
         : newAdministrator.displayName();
-    MyUser user = new MyUser(idSequence.getAndIncrement(), displayName, roles);
+    MyUser user = new MyUser(
+        Math.max(FIRST_ADMINISTRATOR_ID, directory.highestIssuedId() + 1), displayName, roles);
     directory.registerWithHashedPassword(newAdministrator.username(), newAdministrator.passwordHash(), user);
   }
 }

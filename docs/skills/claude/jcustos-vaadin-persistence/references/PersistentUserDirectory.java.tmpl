@@ -75,6 +75,13 @@ import java.util.stream.Stream;
  * not lower it either; a persistence that keeps no mark falls back to the highest stored id. A
  * session that a deletion missed therefore never resolves to the roles of an account created
  * later.
+ *
+ * <p>An account is never replaced, and the last administrator stays (SB38-B, CWE-694,
+ * CWE-754): a taken user name is refused, and the last account with the {@code ADMIN} role can
+ * neither be deleted nor lose that role. Without that refusal a directory without an
+ * administrator would make the first-administrator setup required again. The checks run under
+ * the directory's lock, so two administrators who remove each other at the same moment cannot
+ * both succeed, and a refused change saves and audits nothing.
  */
 public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
@@ -288,44 +295,63 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public synchronized void deleteUser(Long id) {
-    {{SUBJECT_TYPE}} removed = byId.get(id);
-    if (removed == null) return;
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleteUser(Long id) {
+    {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
     String username = byUsername.entrySet().stream()
-        .filter(e -> e.getValue().user().equals(removed))
+        .filter(e -> e.getValue().user().equals(current))
         .map(Map.Entry::getKey).findFirst().orElse(null);
-    commit(next -> next.values().removeIf(stored -> stored.user().equals(removed)), highestIssuedId);
+    commit(next -> next.values().removeIf(stored -> stored.user().equals(current)), highestIssuedId);
     if (username != null) {
       audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
     }
+    return Result.success(current);
   }
 
   @Override
-  public synchronized void assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    {{SUBJECT_TYPE}} current = byId.get(id);
-    if (current == null || current.roles().contains(role)) return;
+    {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (current.roles().contains(role)) {
+      return Result.success(current);
+    }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.add(role);
     {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
-  public synchronized void revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    {{SUBJECT_TYPE}} current = byId.get(id);
-    if (current == null || !current.roles().contains(role)) return;
+    {{SUBJECT_TYPE}} current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (!current.roles().contains(role)) {
+      return Result.success(current);
+    }
+    if (role == AuthorizationRole.ADMIN && isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.remove(role);
     {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
     commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
@@ -400,6 +426,17 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       throw new IllegalStateException("user id " + user.id()
           + " is not above the highest id ever issued (" + highestIssuedId + ")");
     }
+  }
+
+  /**
+   * Whether {@code user} is the only account with the {@code ADMIN} role (SB38-B). The caller
+   * holds the lock.
+   */
+  private boolean isLastAdministrator({{SUBJECT_TYPE}} user) {
+    return user.roles().contains(AuthorizationRole.ADMIN)
+        && byUsername.values().stream()
+            .filter(stored -> stored.user().roles().contains(AuthorizationRole.ADMIN))
+            .count() <= 1;
   }
 
   private static void replace(Map<String, StoredUser> accounts, {{SUBJECT_TYPE}} oldUser, {{SUBJECT_TYPE}} newUser) {

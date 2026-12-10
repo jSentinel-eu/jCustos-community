@@ -61,6 +61,11 @@ import java.util.stream.Stream;
  * highest one the directory has ever issued, under the directory's lock, and a caller-chosen id
  * at or below that mark is refused. A session that a deletion missed therefore never resolves
  * to the roles of an account created later.
+ *
+ * <p>An account is never replaced, and the last administrator stays (SB38-B, CWE-694,
+ * CWE-754): a taken user name is refused, and the last account with the {@code ADMIN} role can
+ * neither be deleted nor lose that role. The checks run under the directory's lock, so two
+ * administrators who remove each other at the same moment cannot both succeed.
  */
 public final class InMemoryUserDirectory implements UserDirectory {
 
@@ -276,43 +281,65 @@ public final class InMemoryUserDirectory implements UserDirectory {
   }
 
   @Override
-  public synchronized void deleteUser(Long id) {
-    User removed = byId.remove(id);
-    if (removed == null) return;
+  public synchronized Result<User, UserDirectoryError> deleteUser(Long id) {
+    User current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
     String username = byUsername.entrySet().stream()
-        .filter(e -> e.getValue().user.equals(removed))
+        .filter(e -> e.getValue().user.equals(current))
         .map(Map.Entry::getKey)
         .findFirst().orElse(null);
-    byUsername.values().removeIf(stored -> stored.user.equals(removed));
+    byId.remove(id);
+    byUsername.values().removeIf(stored -> stored.user.equals(current));
     if (username != null) {
       audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
     }
+    return Result.success(current);
   }
 
   @Override
-  public synchronized void assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    User current = byId.get(id);
-    if (current == null || current.roles().contains(role)) return;
+    User current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (current.roles().contains(role)) {
+      return Result.success(current);
+    }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.add(role);
-    replace(current, new User(current.id(), current.name(), next));
+    User changed = new User(current.id(), current.name(), next);
+    replace(current, changed);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
-  public synchronized void revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    User current = byId.get(id);
-    if (current == null || !current.roles().contains(role)) return;
+    User current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (!current.roles().contains(role)) {
+      return Result.success(current);
+    }
+    if (role == AuthorizationRole.ADMIN && isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.remove(role);
-    replace(current, new User(current.id(), current.name(), next));
+    User changed = new User(current.id(), current.name(), next);
+    replace(current, changed);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
@@ -339,6 +366,17 @@ public final class InMemoryUserDirectory implements UserDirectory {
       throw new IllegalStateException("user id " + user.id()
           + " is not above the highest id ever issued (" + highestIssuedId + ")");
     }
+  }
+
+  /**
+   * Whether {@code user} is the only account with the {@code ADMIN} role (SB38-B). The caller
+   * holds the lock.
+   */
+  private boolean isLastAdministrator(User user) {
+    return user.roles().contains(AuthorizationRole.ADMIN)
+        && byUsername.values().stream()
+            .filter(stored -> stored.user.roles().contains(AuthorizationRole.ADMIN))
+            .count() <= 1;
   }
 
   private static EnumSet<AuthorizationRole> roleSetOf(User user) {

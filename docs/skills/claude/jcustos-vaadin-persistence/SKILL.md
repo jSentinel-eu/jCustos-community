@@ -266,6 +266,18 @@ earlier version: take `PersistentUserDirectory.java.tmpl` and
 `AdminRolesView.java.tmpl` of `jcustos-vaadin` (or of
 `jcustos-vaadin-hardening`).
 
+### The last administrator stays (SB38-B)
+
+`PersistentUserDirectory` refuses, under its lock and before it saves
+anything, to delete the last account with the `ADMIN` role or to revoke
+that role from it (see "The last administrator stays" in
+`jcustos-vaadin`). Without the refusal a directory without an
+administrator made `bootstrapRequired()` true again and reopened the
+first-administrator setup. Projects generated from an earlier
+version: take `PersistentUserDirectory.java.tmpl` again, together with
+`UserDirectory.java.tmpl`, `UserDirectoryError.java.tmpl` and
+`AdminRolesView.java.tmpl` of `jcustos-vaadin`.
+
 ### Audit-store substring filter
 
 The `audit:read` view in `jcustos-vaadin` does a client-side

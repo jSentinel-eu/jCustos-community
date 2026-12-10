@@ -16,10 +16,12 @@
  */
 package eu.jsentinel.jcustos.demo.app.views;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectory;
 import eu.jsentinel.jcustos.demo.app.security.model.DemoUserDirectoryProvider;
 import eu.jsentinel.jcustos.demo.app.security.model.MyUser;
+import eu.jsentinel.jcustos.demo.app.security.model.UserDirectoryError;
 import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.demo.app.security.services.DemoJCustosVersionBumper;
 import com.vaadin.flow.component.Composite;
@@ -46,6 +48,7 @@ import com.vaadin.flow.router.Route;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -55,6 +58,14 @@ import java.util.Set;
  * {@link eu.jsentinel.jcustos.demo.app.security.model.InMemoryDemoUserDirectory}
  * emits {@code RoleAssigned} / {@code RoleRevoked} audit events for each
  * mutation, so changes are visible in the {@code /audit}-route.
+ * <p>
+ * The directory never replaces an account and never loses its last
+ * administrator (SB38-B, CWE-694, CWE-754). New accounts get their id from
+ * {@link DemoUserDirectory#createUser}, one above every id the directory has
+ * issued, and a taken username is reported as such instead of replacing the
+ * account. Deleting the last account with the {@code ADMIN} role or revoking
+ * that role from it is refused with a warning. A refused change writes
+ * nothing and bumps no version.
  * <p>
  * Demo-only — production deployments would replace the in-memory directory
  * with a real backend and would typically need a more elaborate
@@ -127,7 +138,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
-      DemoUserDirectoryProvider.directory().deleteUser(user.id());
+      Optional<UserDirectoryError> refused =
+          refusalOf(DemoUserDirectoryProvider.directory().deleteUser(user.id()));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       DemoJCustosVersionBumper.bump(user);
       success("Deleted user " + user.name() + ".");
       refresh();
@@ -162,18 +178,17 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Username, password and initial role are required.");
         return;
       }
-      if (DemoUserDirectoryProvider.directory().all().anyMatch(existing ->
-          (displayName.getValue() != null && existing.name().equals(displayName.getValue()))
-              || existing.id().equals(nextId()))) {
-        // collision detection is best-effort for the demo
-      }
-      MyUser created = createMyUser(nextId(),
-          displayName.getValue() == null || displayName.getValue().isBlank()
-              ? u
-              : displayName.getValue(),
-          r);
+      String display = displayName.getValue() == null || displayName.getValue().isBlank()
+          ? u
+          : displayName.getValue();
       try {
-        DemoUserDirectoryProvider.directory().addUser(u, p, created);
+        // SB38-B: the directory issues the id and refuses a taken username
+        Optional<UserDirectoryError> refused = refusalOf(DemoUserDirectoryProvider.directory()
+            .createUser(u, p, display, EnumSet.of(AuthorizationRole.USER, r)));
+        if (refused.isPresent()) {
+          warn("Could not create user: the username is already taken.");
+          return;
+        }
         success("Created user " + u + ".");
         dialog.close();
         refresh();
@@ -188,24 +203,6 @@ public class AdminRolesView extends Composite<VerticalLayout> {
 
     dialog.getFooter().add(cancel, save);
     dialog.open();
-  }
-
-  /**
-   * Demo-only id generator. Picks {@code max(id) + 1} from the current
-   * directory contents. Good enough for an in-memory single-process demo;
-   * production stores would delegate to the underlying persistence layer.
-   */
-  private static Long nextId() {
-    return DemoUserDirectoryProvider.directory().all()
-        .mapToLong(MyUser::id)
-        .max()
-        .orElse(0L) + 1L;
-  }
-
-  private static MyUser createMyUser(Long id, String name, AuthorizationRole role) {
-    EnumSet<AuthorizationRole> roles = EnumSet.of(AuthorizationRole.USER);
-    roles.add(role);
-    return new MyUser(id, name, roles);
   }
 
   private HorizontalLayout buildRoleEditor(MyUser user) {
@@ -224,7 +221,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("User already has " + role.name() + ".");
         return;
       }
-      DemoUserDirectoryProvider.directory().assignRole(user.id(), role);
+      Optional<UserDirectoryError> refused =
+          refusalOf(DemoUserDirectoryProvider.directory().assignRole(user.id(), role));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       DemoJCustosVersionBumper.bump(user);
       success("Granted " + role.name() + " to " + user.name()
           + " — their session will be re-authenticated on next navigation.");
@@ -242,7 +244,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("User does not have " + role.name() + ".");
         return;
       }
-      DemoUserDirectoryProvider.directory().revokeRole(user.id(), role);
+      Optional<UserDirectoryError> refused =
+          refusalOf(DemoUserDirectoryProvider.directory().revokeRole(user.id(), role));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       DemoJCustosVersionBumper.bump(user);
       success("Revoked " + role.name() + " from " + user.name()
           + " — their session will be re-authenticated on next navigation.");
@@ -253,6 +260,25 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     HorizontalLayout row = new HorizontalLayout(roleSelect, assign, revoke);
     row.setSpacing(true);
     return row;
+  }
+
+  /** The directory's refusal, or empty when it made the change. */
+  private static Optional<UserDirectoryError> refusalOf(Result<MyUser, UserDirectoryError> result) {
+    return result.fold(changed -> Optional.empty(), Optional::of);
+  }
+
+  /**
+   * SB38-B: tells the administrator why the directory refused a change. Nothing was written,
+   * so no version changes.
+   */
+  private void reportRefusal(UserDirectoryError error, MyUser user) {
+    warn(switch (error) {
+      case LAST_ADMINISTRATOR -> user.name() + " is the last administrator and keeps the ADMIN"
+          + " role - grant it to another account first.";
+      case UNKNOWN_USER -> user.name() + " no longer exists.";
+      case USERNAME_TAKEN -> "The username is already taken.";
+    });
+    refresh();
   }
 
   private void refresh() {

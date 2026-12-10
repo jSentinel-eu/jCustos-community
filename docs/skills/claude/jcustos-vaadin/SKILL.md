@@ -713,6 +713,30 @@ the new `UserDirectoryError.java.tmpl`, `InMemoryUserDirectory.java.tmpl`
 and `AdminRolesView.java.tmpl` again; a directory of your own adds
 `createUser` and `highestIssuedId`.
 
+### The last administrator stays
+
+Since 00.85.00 (SB38-B, CWE-754) the directory itself refuses to delete
+the last account with the `ADMIN` role or to revoke that role from it.
+Until then `AdminRolesView` did both on request, and the role
+administration locked itself out until the next restart; with the
+persistence layer the first-administrator setup became required again.
+
+- `UserDirectory.deleteUser`, `assignRole` and `revokeRole` return
+  `Result<{{SUBJECT_TYPE}}, UserDirectoryError>`: the user after the change,
+  `UNKNOWN_USER`, or `LAST_ADMINISTRATOR`. A refused change writes and
+  audits nothing. The check runs under the directory's lock, so two
+  administrators who remove each other at the same moment cannot both
+  succeed.
+- `AdminRolesView` shows a refusal as a warning ("... is the last
+  administrator and keeps the ADMIN role") and ends no session.
+- Grant `ADMIN` to a second account before you remove the first one.
+
+Callers that ignore the return value still compile. Projects generated
+from an earlier version: take `UserDirectory.java.tmpl`,
+`UserDirectoryError.java.tmpl`, `InMemoryUserDirectory.java.tmpl` and
+`AdminRolesView.java.tmpl` again; a directory of your own changes the
+three return types.
+
 ### A login sees a deletion or revocation made while it runs
 
 Since 00.84.30 (SB40, CWE-367, CWE-362) a deletion or a role revocation

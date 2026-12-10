@@ -243,6 +243,16 @@ a session never resolves to the roles of an account created later (see
 generated from an earlier version: take `AdminRolesView.java.tmpl` of
 this skill again, together with the directory templates named there.
 
+### The last administrator stays (SB38-B)
+
+Since 00.85.00 the directory refuses to delete the last account with the
+`ADMIN` role or to revoke that role from it (see "The last administrator
+stays" in `jcustos-vaadin`). `AdminRolesView.java.tmpl` of this skill
+shows the refusal as a warning and does not call `VersionBumper.bump`,
+because nothing changed. Projects generated from an earlier version:
+take `AdminRolesView.java.tmpl` of this skill again, together with the
+directory templates named there.
+
 ### A bump during the login is seen by the login itself (SB40)
 
 The snapshot is captured after the login has bound the user. A role

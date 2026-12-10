@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.views.admin;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.button.Button;
@@ -45,6 +46,11 @@ import java.util.Optional;
  * pick up the roles of an account created later. A change the directory
  * cannot store is not applied (SB77); a deletion that fails that way still
  * bumps the version, because the administrator meant to remove the account.
+ * The directory never replaces an account and never loses its last
+ * administrator (SB38-B, CWE-694, CWE-754): a taken username is reported as
+ * such, and deleting the last account with the {@code ADMIN} role or
+ * revoking that role from it is refused with a warning. A refused change
+ * writes nothing and bumps no version.
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
@@ -103,7 +109,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Already assigned.");
         return;
       }
-      UserDirectoryProvider.directory().assignRole(user.id(), role);
+      Optional<UserDirectoryError> refused =
+          refusalOf(UserDirectoryProvider.directory().assignRole(user.id(), role));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       VersionBumper.bump(user);
       success("Granted " + role.name() + " to " + user.name()
           + " — their session will reroute to login on the next click.");
@@ -121,7 +132,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("Not assigned.");
         return;
       }
-      UserDirectoryProvider.directory().revokeRole(user.id(), role);
+      Optional<UserDirectoryError> refused =
+          refusalOf(UserDirectoryProvider.directory().revokeRole(user.id(), role));
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
+      }
       VersionBumper.bump(user);
       success("Revoked " + role.name() + " from " + user.name()
           + " — their session will reroute to login on the next click.");
@@ -149,8 +165,9 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
+      Optional<UserDirectoryError> refused;
       try {
-        UserDirectoryProvider.directory().deleteUser(user.id());
+        refused = refusalOf(UserDirectoryProvider.directory().deleteUser(user.id()));
       } catch (RuntimeException | Error failure) {
         // SB77: the account stays when its deletion cannot be stored, but the
         // administrator meant to remove it - its sessions end all the same
@@ -158,6 +175,10 @@ public class AdminRolesView extends Composite<VerticalLayout> {
         warn("The deletion of " + user.name() + " could not be stored; the account stays,"
             + " its sessions end on the next navigation.");
         throw failure;
+      }
+      if (refused.isPresent()) {
+        reportRefusal(refused.get(), user);
+        return;
       }
       VersionBumper.bump(user);
       success("Deleted user " + user.name() + ".");
@@ -224,6 +245,25 @@ public class AdminRolesView extends Composite<VerticalLayout> {
 
     dialog.getFooter().add(cancel, save);
     dialog.open();
+  }
+
+  /** The directory's refusal, or empty when it made the change. */
+  private static Optional<UserDirectoryError> refusalOf(Result<User, UserDirectoryError> result) {
+    return result.fold(changed -> Optional.empty(), Optional::of);
+  }
+
+  /**
+   * SB38-B: tells the administrator why the directory refused a change. Nothing was written,
+   * so no session ends and no version changes.
+   */
+  private void reportRefusal(UserDirectoryError error, User user) {
+    warn(switch (error) {
+      case LAST_ADMINISTRATOR -> user.name() + " is the last administrator and keeps the ADMIN"
+          + " role - grant it to another account first.";
+      case UNKNOWN_USER -> user.name() + " no longer exists.";
+      case USERNAME_TAKEN -> "The username is already taken.";
+    });
+    refresh();
   }
 
   private void refresh() {

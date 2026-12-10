@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
@@ -41,6 +42,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
@@ -74,6 +76,12 @@ import java.util.stream.Stream;
  * holds the account <em>after</em> the key derivation, not as it was read before it (SB40,
  * CWE-367): an account deleted or a role revoked while the password was being checked takes
  * precedence over the running login and is never written back.
+ * <p>
+ * An account is never replaced, and the last administrator stays (SB38-B, CWE-694, CWE-754): a
+ * taken user name or id is refused, and the last account with the {@code ADMIN} role can
+ * neither be deleted nor lose that role. {@link #createUser} issues the id one above the highest
+ * id the directory has ever issued or registered. All of this runs under the directory's lock,
+ * so two administrators acting at the same moment cannot get the same id or remove each other.
  */
 public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
 
@@ -87,6 +95,8 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   private final PasswordHashingService hashing;
   private final Map<String, StoredUser> byUsername = new ConcurrentHashMap<>();
   private final Map<Long, MyUser> byId = new ConcurrentHashMap<>();
+  /** The highest id ever issued or registered; never goes down. Guarded by {@code this}. */
+  private long highestIssuedId;
 
   /**
    * The directory the demo ships with: hashes through the configured
@@ -147,10 +157,30 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   }
 
   @Override
+  public synchronized Result<MyUser, UserDirectoryError> createUser(String username,
+                                                                   String plaintextPassword,
+                                                                   String name,
+                                                                   Set<AuthorizationRole> roles) {
+    Objects.requireNonNull(username, "username");
+    Objects.requireNonNull(plaintextPassword, "plaintextPassword");
+    Objects.requireNonNull(name, "name");
+    Objects.requireNonNull(roles, "roles");
+    if (byUsername.containsKey(username)) {
+      return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+    }
+    EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
+    roleSet.addAll(roles);
+    MyUser created = new MyUser(highestIssuedId + 1, name, roleSet);
+    addUser(username, plaintextPassword, created);
+    return Result.success(created);
+  }
+
+  @Override
   public synchronized void addUser(String username, String plaintextPassword, MyUser user) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
+    requireNewIdentity(username, user);
     char[] raw = plaintextPassword.toCharArray();
     String hash;
     try {
@@ -158,35 +188,43 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
     } finally {
       Arrays.fill(raw, '\0');
     }
-    byUsername.put(username, new StoredUser(user, hash));
-    byId.put(user.id(), user);
+    put(username, new StoredUser(user, hash));
     audit(new UserCreated(
         Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
   }
 
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, MyUser user) {
-    if (byUsername.containsKey(username)) {
-      throw new IllegalStateException("user already exists: " + username);
-    }
-    byUsername.put(username, new StoredUser(user, passwordHash));
-    byId.put(user.id(), user);
+    requireNewIdentity(username, user);
+    put(username, new StoredUser(user, passwordHash));
   }
 
   @Override
-  public synchronized void deleteUser(Long id) {
-    MyUser removed = byId.remove(id);
-    if (removed == null) return;
+  public synchronized long highestIssuedId() {
+    return highestIssuedId;
+  }
+
+  @Override
+  public synchronized Result<MyUser, UserDirectoryError> deleteUser(Long id) {
+    MyUser current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
+    }
     String username = byUsername.entrySet().stream()
-        .filter(e -> e.getValue().user.equals(removed))
+        .filter(e -> e.getValue().user.equals(current))
         .map(Map.Entry::getKey)
         .findFirst()
         .orElse(null);
-    byUsername.values().removeIf(stored -> stored.user.equals(removed));
+    byId.remove(id);
+    byUsername.values().removeIf(stored -> stored.user.equals(current));
     if (username != null) {
       audit(new UserDeleted(
           Instant.now(Clock.systemUTC()), username, null));
     }
+    return Result.success(current);
   }
 
   @Override
@@ -201,33 +239,76 @@ public final class InMemoryDemoUserDirectory implements DemoUserDirectory {
   }
 
   @Override
-  public synchronized void assignRole(Long id, AuthorizationRole role) {
+  public synchronized Result<MyUser, UserDirectoryError> assignRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    MyUser current = byId.get(id);
-    if (current == null || current.roles().contains(role)) {
-      return;
+    MyUser current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (current.roles().contains(role)) {
+      return Result.success(current);
     }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.add(role);
-    replace(current, new MyUser(current.id(), current.name(), next));
+    MyUser changed = new MyUser(current.id(), current.name(), next);
+    replace(current, changed);
     audit(new RoleAssigned(
         Instant.now(Clock.systemUTC()), current.id().toString(), role.name(), null));
+    return Result.success(changed);
   }
 
   @Override
-  public synchronized void revokeRole(Long id, AuthorizationRole role) {
+  public synchronized Result<MyUser, UserDirectoryError> revokeRole(Long id, AuthorizationRole role) {
     Objects.requireNonNull(role, "role");
-    if (id == null) return;
-    MyUser current = byId.get(id);
-    if (current == null || !current.roles().contains(role)) {
-      return;
+    MyUser current = id == null ? null : byId.get(id);
+    if (current == null) {
+      return Result.failure(UserDirectoryError.UNKNOWN_USER);
+    }
+    if (!current.roles().contains(role)) {
+      return Result.success(current);
+    }
+    if (role == AuthorizationRole.ADMIN && isLastAdministrator(current)) {
+      return Result.failure(UserDirectoryError.LAST_ADMINISTRATOR);
     }
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.remove(role);
-    replace(current, new MyUser(current.id(), current.name(), next));
+    MyUser changed = new MyUser(current.id(), current.name(), next);
+    replace(current, changed);
     audit(new RoleRevoked(
         Instant.now(Clock.systemUTC()), current.id().toString(), role.name(), null));
+    return Result.success(changed);
+  }
+
+  /**
+   * Refuses a user name or an id already in use (SB38-B): an existing account is never
+   * replaced. The caller holds the lock.
+   */
+  private void requireNewIdentity(String username, MyUser user) {
+    Objects.requireNonNull(user.id(), "user.id");
+    if (byUsername.containsKey(username)) {
+      throw new IllegalStateException("user already exists: " + username);
+    }
+    if (byId.containsKey(user.id())) {
+      throw new IllegalStateException("user id already in use: " + user.id());
+    }
+  }
+
+  /** Stores a new account and raises the id mark. The caller holds the lock. */
+  private void put(String username, StoredUser stored) {
+    byUsername.put(username, stored);
+    byId.put(stored.user.id(), stored.user);
+    highestIssuedId = Math.max(highestIssuedId, stored.user.id());
+  }
+
+  /**
+   * Whether {@code user} is the only account with the {@code ADMIN} role (SB38-B). The caller
+   * holds the lock.
+   */
+  private boolean isLastAdministrator(MyUser user) {
+    return user.roles().contains(AuthorizationRole.ADMIN)
+        && byUsername.values().stream()
+            .filter(stored -> stored.user.roles().contains(AuthorizationRole.ADMIN))
+            .count() <= 1;
   }
 
   private static EnumSet<AuthorizationRole> roleSetOf(MyUser user) {

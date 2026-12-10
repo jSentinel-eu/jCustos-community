@@ -21,6 +21,13 @@ import java.util.stream.Stream;
  * across deletions and, for a persistent directory, across restarts -
  * {@link #createUser} issues the next one above it, and an id at or below
  * it is refused when a caller brings its own.
+ *
+ * <p>An existing account is never replaced, and the directory never loses
+ * its last administrator (SB38-B, CWE-694, CWE-754): a taken user name is
+ * refused, and so are the deletion of the last account with the
+ * {@code ADMIN} role and the revocation of that role from it. The
+ * directory enforces this under its own lock, whichever caller asks, and
+ * a refused change writes and audits nothing.
  */
 public interface UserDirectory {
 
@@ -88,14 +95,40 @@ public interface UserDirectory {
    */
   long highestIssuedId();
 
-  void deleteUser(Long id);
+  /**
+   * Deletes the account {@code id}.
+   *
+   * @return the deleted user, {@link UserDirectoryError#UNKNOWN_USER}, or
+   *     {@link UserDirectoryError#LAST_ADMINISTRATOR} for the last account
+   *     with the {@code ADMIN} role (SB38-B) - a refused deletion writes and
+   *     audits nothing
+   * @since 00.85.00 (returns {@code Result}; before, {@code void})
+   */
+  Result<User, UserDirectoryError> deleteUser(Long id);
 
   /** @return {@code true} if at least one user has the {@code ADMIN} role */
   boolean hasAnyAdministrator();
 
-  void assignRole(Long id, AuthorizationRole role);
+  /**
+   * Grants {@code role} to the account {@code id}; a role it already has
+   * leaves it unchanged.
+   *
+   * @return the user after the change, or {@link UserDirectoryError#UNKNOWN_USER}
+   * @since 00.85.00 (returns {@code Result}; before, {@code void})
+   */
+  Result<User, UserDirectoryError> assignRole(Long id, AuthorizationRole role);
 
-  void revokeRole(Long id, AuthorizationRole role);
+  /**
+   * Takes {@code role} from the account {@code id}; a role it does not have
+   * leaves it unchanged.
+   *
+   * @return the user after the change, {@link UserDirectoryError#UNKNOWN_USER},
+   *     or {@link UserDirectoryError#LAST_ADMINISTRATOR} when the last
+   *     administrator would lose the {@code ADMIN} role (SB38-B) - a refused
+   *     revocation writes and audits nothing
+   * @since 00.85.00 (returns {@code Result}; before, {@code void})
+   */
+  Result<User, UserDirectoryError> revokeRole(Long id, AuthorizationRole role);
 
   /**
    * The credential pipeline this directory hashes and verifies with - the

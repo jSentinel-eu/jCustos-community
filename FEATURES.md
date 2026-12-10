@@ -1080,6 +1080,41 @@ Gespeicherte Daten und Schnittstellen bleiben unverändert. Aus einer älteren S
 erzeugte Anwendungen übernehmen `PersistentUserDirectory`,
 `EclipseStoreUserDirectoryPersistence`, `UsersHandler` bzw. `AdminRolesView` neu.
 
+### Vaadin-Demos: kein Ersetzen eines Kontos, der letzte Administrator bleibt (seit V00.85.00)
+
+Seit **V00.85.00** (SB38-B, CWE-694, CWE-754) gilt der Schutz aus SB38 auch für die
+Rollenverwaltung der Vaadin-Demos (`demo-jcustos-vaadin`, `-persistence`, `-hardening`,
+`demo-vaadin`) und für die Vorlagen der Skills `jcustos-vaadin`, `jcustos-vaadin-persistence`
+und `jcustos-vaadin-hardening`. Das Verzeichnis lehnt unter seiner Sperre ab, das letzte Konto
+mit der Rolle `ADMIN` zu löschen oder ihm diese Rolle zu entziehen; `AdminRolesView` meldet die
+Ablehnung als Warnung, beendet keine Sitzung und erhöht keine Version. Bis V00.84.30 führte das
+Verzeichnis beides aus: Die Rollenverwaltung sperrte sich selbst aus, und in den Varianten
+`-persistence` und `-hardening` wurde die Einrichtung des ersten Administrators wieder
+erforderlich.
+
+- `UserDirectory.deleteUser`, `assignRole` und `revokeRole` (Skill-Demos) bzw.
+  `DemoUserDirectory.deleteUser`, `assignRole` und `revokeRole` (`demo-vaadin`) geben
+  `Result<…, UserDirectoryError>` zurück: den geänderten Benutzer, `UNKNOWN_USER` oder
+  `LAST_ADMINISTRATOR`. Eine abgelehnte Änderung schreibt und auditiert nichts.
+- In `demo-vaadin` legte `AdminRolesView` neue Konten mit „höchste Id der Liste + 1“ über
+  `addUser` an, und `addUser` überschrieb ein Konto gleichen Namens. Wer im Dialog „New user“
+  den Namen des einzigen Administrators mit der Rolle `USER` eintrug, ersetzte den letzten
+  Administrator; der alte Datensatz blieb unter seiner Id zurück. Jetzt vergibt
+  `DemoUserDirectory.createUser(username, password, name, roles)` die Id unter der Sperre des
+  Verzeichnisses (eins über der höchsten je vergebenen Id) und lehnt einen vergebenen Namen mit
+  `USERNAME_TAKEN` ab; die Ansicht meldet „the username is already taken“. `addUser` und
+  `registerWithHashedPassword` lehnen einen vergebenen Namen oder eine vergebene Id mit
+  `IllegalStateException` ab. `VaadinAdministratorAccountStore` vergibt dem ersten
+  Administrator eine Id über `highestIssuedId()` (mindestens 1000). In den Vaadin-Skill-Demos
+  galt dieser Teil bereits seit RF10.
+
+Migration: Aufrufe, die den Rückgabewert von `deleteUser`, `assignRole` oder `revokeRole`
+ignorieren, kompilieren weiter; eine eigene Verzeichnis-Implementierung passt die
+Rückgabetypen an, in `demo-vaadin` ergänzt sie zudem `createUser` und `highestIssuedId`. Aus
+einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `UserDirectory`,
+`UserDirectoryError`, `InMemoryUserDirectory` bzw. `PersistentUserDirectory` und
+`AdminRolesView` neu. Gespeicherte Daten bleiben unverändert.
+
 ---
 
 ## 14. Test-Infrastruktur

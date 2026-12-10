@@ -296,7 +296,7 @@ class AdminRolesViewExtendedBrowserlessTest extends BrowserlessTest {
     long afterMaxId = DemoUserDirectoryProvider.directory().all()
         .mapToLong(MyUser::id).max().orElse(0);
     assertEquals(beforeMaxId + 1, afterMaxId,
-        "Create must assign nextId() = max + 1");
+        "Create must issue the next id above the highest one (createUser)");
 
     MyUser created = DemoUserDirectoryProvider.directory().all()
         .filter(u -> u.id() == afterMaxId)
