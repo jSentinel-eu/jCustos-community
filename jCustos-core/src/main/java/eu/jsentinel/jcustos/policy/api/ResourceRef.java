@@ -49,6 +49,13 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * refuses a reference whose tenant contradicts the stored one, and
  * {@code JCustosPolicies.sameTenant(..)} compares against the stored tenant.
  *
+ * <p><strong>{@link TenantId#DEFAULT} is meant for single-tenant
+ * installations only (SB69).</strong> A {@code null} tenant and the
+ * two-argument constructor both yield {@code DEFAULT}. Multi-tenant
+ * applications always build the reference with a tenant; since 00.85.00
+ * {@code JCustosPolicies.sameTenant(..)} denies a reference whose tenant is
+ * {@code DEFAULT}, and only {@code sameTenantAllowingDefault(..)} matches it.
+ *
  * <pre>
  * // router: the tenant of the request is only what the caller asks for
  * attributes.put(ResourceRef.ATTRIBUTE_KEY,
@@ -60,7 +67,8 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * @param resourceType non-blank resource type (e.g. {@code "document"})
  * @param resourceId   non-blank resource identifier (e.g. {@code "42"})
  * @param tenant       tenant scope of the resource; {@code null} is
- *                     normalised to {@link TenantId#DEFAULT}
+ *                     normalised to {@link TenantId#DEFAULT}, which
+ *                     {@code sameTenant(..)} treats as unknown (SB69)
  */
 @ExperimentalJCustosApi
 public record ResourceRef(String resourceType, String resourceId, TenantId tenant) {
@@ -79,7 +87,8 @@ public record ResourceRef(String resourceType, String resourceId, TenantId tenan
    *
    * @param resourceType non-blank resource type
    * @param resourceId   non-blank resource identifier
-   * @param tenant       tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
+   * @param tenant       tenant scope; {@code null} becomes {@link TenantId#DEFAULT},
+   *                     the single-tenant fallback (SB69)
    */
   public ResourceRef {
     if (resourceType == null || resourceType.isBlank()) {
@@ -94,6 +103,11 @@ public record ResourceRef(String resourceType, String resourceId, TenantId tenan
   /**
    * Convenience constructor for single-tenant call sites: implicitly
    * targets {@link TenantId#DEFAULT}.
+   * <p>
+   * Not for multi-tenant applications (SB69): {@code DEFAULT} stands for
+   * "no tenant known", and {@code JCustosPolicies.sameTenant(..)} denies such
+   * a reference since 00.85.00. Pass the tenant through
+   * {@link #ResourceRef(String, String, TenantId)} instead.
    *
    * @param resourceType non-blank resource type
    * @param resourceId   non-blank resource identifier

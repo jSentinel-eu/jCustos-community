@@ -59,6 +59,14 @@ public interface SubjectIdResolver<U> {
    * Returns the {@link TenantId} for {@code subject}. Defaults to
    * {@link TenantId#DEFAULT} so single-tenant applications don't
    * have to override.
+   * <p>
+   * Multi-tenant applications must override this method (SB69): a resolver
+   * written as a lambda answers {@code DEFAULT} for every subject. Since
+   * 00.85.00 {@code JCustosPolicies.sameTenant(..)} treats {@code DEFAULT} as
+   * a tenant that could not be established and denies; only
+   * {@code JCustosPolicies.sameTenantAllowingDefault(..)}, meant for
+   * single-tenant installations, accepts it. A tenant identifier taken from a
+   * claim or a request is built with {@link TenantId#ofExternal(String)}.
    *
    * @param subject typed user; never {@code null}
    * @return tenant scope, never {@code null}

@@ -132,6 +132,17 @@ public final class JCustosPolicies {
   public static final String RESOURCE_TENANT_KEY = "resourceTenantId";
 
   /**
+   * Reason of the {@code Denied} decision of {@link #sameTenant(String)} and
+   * its overloads when either side fell back to {@link TenantId#DEFAULT}
+   * (SB69), so the cause shows in the audit trail.
+   */
+  static final String DEFAULT_TENANT_DENY_REASON =
+      "tenant could not be established (DEFAULT)";
+  /** Reason of the {@code Denied} decision when the two tenants differ or one is unknown. */
+  static final String TENANT_MISMATCH_DENY_REASON =
+      "subject and resource must share the same tenant";
+
+  /**
    * How much evidence {@link #sameTenant(String, String, String, TenantEvidence)}
    * demands for the resource's tenant (SB16, CWE-639, CWE-863).
    *
@@ -162,6 +173,20 @@ public final class JCustosPolicies {
    * tenant must be equal; the policy denies when either side is unknown.
    * Same as {@link #sameTenant(String, String, String, TenantEvidence)} with
    * {@link TenantEvidence#CLAIMED_ALLOWED}.
+   *
+   * <p><strong>{@link TenantId#DEFAULT} counts as unknown (SB69, CWE-1188,
+   * CWE-863).</strong> Every tenant-unaware call site falls back to
+   * {@code DEFAULT}: a {@link SubjectIdResolver} that does not override
+   * {@code tenantFor} - any lambda - and the two-argument
+   * {@link ResourceRef#ResourceRef(String, String)}. Until 00.85.00 two such
+   * fallbacks matched and admitted every subject of every tenant. Since
+   * 00.85.00 the policy denies whenever the subject's or the resource's tenant
+   * is {@code DEFAULT}, with the reason
+   * {@code "tenant could not be established (DEFAULT)"}; a {@code String}
+   * attribute with the reserved value {@code default} (see
+   * {@link TenantId#isReserved(String)}) counts the same way. Single-tenant
+   * applications, where {@code DEFAULT} is the one real tenant, register
+   * {@link #sameTenantAllowingDefault(String, String, String)} instead.
    *
    * <p><strong>Where the two tenants come from (JS-SEC-069, SB16; CWE-639,
    * CWE-863).</strong> Until 00.84.00 both sides were read from the same
@@ -247,6 +272,77 @@ public final class JCustosPolicies {
                                   String subjectTenantKey,
                                   String resourceTenantKey,
                                   TenantEvidence evidence) {
+    return sameTenantPolicy(policyName, subjectTenantKey, resourceTenantKey, evidence, false);
+  }
+
+  /**
+   * Single-tenant variant of {@link #sameTenant(String)}: like that policy,
+   * but {@link TenantId#DEFAULT} on both sides counts as a match (SB69).
+   * This is the behaviour {@code sameTenant} had until 00.85.00.
+   *
+   * <p>Register it only where {@code DEFAULT} is the one real tenant of the
+   * installation. In a multi-tenant application it admits every subject whose
+   * tenant could not be established to every resource described without a
+   * tenant - use {@link #sameTenant(String)} there.
+   *
+   * @param policyName non-blank policy name
+   * @return ready-to-register policy
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static Policy sameTenantAllowingDefault(String policyName) {
+    return sameTenantAllowingDefault(policyName, SUBJECT_TENANT_KEY, RESOURCE_TENANT_KEY);
+  }
+
+  /**
+   * Single-tenant variant of {@link #sameTenant(String, String, String)} in
+   * which {@link TenantId#DEFAULT} on both sides counts as a match (SB69);
+   * see {@link #sameTenantAllowingDefault(String)}.
+   *
+   * @param policyName        non-blank policy name
+   * @param subjectTenantKey  access-attribute key for the subject's tenant
+   * @param resourceTenantKey attribute key for the resource's tenant when no
+   *                          {@link ResourceRef} is present
+   * @return ready-to-register policy
+   * @throws IllegalArgumentException when both keys are equal
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static Policy sameTenantAllowingDefault(String policyName,
+                                                 String subjectTenantKey,
+                                                 String resourceTenantKey) {
+    return sameTenantAllowingDefault(policyName, subjectTenantKey, resourceTenantKey,
+        TenantEvidence.CLAIMED_ALLOWED);
+  }
+
+  /**
+   * Single-tenant variant of
+   * {@link #sameTenant(String, String, String, TenantEvidence)} in which
+   * {@link TenantId#DEFAULT} on both sides counts as a match (SB69); see
+   * {@link #sameTenantAllowingDefault(String)}.
+   *
+   * @param policyName        non-blank policy name
+   * @param subjectTenantKey  access-attribute key for the subject's tenant
+   * @param resourceTenantKey attribute key for the resource's tenant when no
+   *                          {@link ResourceRef} is present
+   * @param evidence          what counts as the resource's tenant
+   * @return ready-to-register policy
+   * @throws IllegalArgumentException when both keys are equal
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static Policy sameTenantAllowingDefault(String policyName,
+                                                 String subjectTenantKey,
+                                                 String resourceTenantKey,
+                                                 TenantEvidence evidence) {
+    return sameTenantPolicy(policyName, subjectTenantKey, resourceTenantKey, evidence, true);
+  }
+
+  private static Policy sameTenantPolicy(String policyName,
+                                         String subjectTenantKey,
+                                         String resourceTenantKey,
+                                         TenantEvidence evidence,
+                                         boolean defaultMatches) {
     Objects.requireNonNull(policyName, "policyName");
     Objects.requireNonNull(subjectTenantKey, "subjectTenantKey");
     Objects.requireNonNull(resourceTenantKey, "resourceTenantKey");
@@ -258,13 +354,23 @@ public final class JCustosPolicies {
               + "attribute '" + subjectTenantKey + "' with itself would admit every request");
     }
     Predicate<PolicyContext> sameTenant = ctx -> {
-      Optional<TenantId> subjectTenant = subjectTenantOf(ctx, subjectTenantKey);
-      Optional<TenantId> resourceTenant = resourceTenantOf(ctx, resourceTenantKey, evidence);
-      return subjectTenant.isPresent() && subjectTenant.equals(resourceTenant);
+      Optional<TenantId> subjectTenant = subjectTenantOf(ctx, subjectTenantKey, defaultMatches);
+      Optional<TenantId> resourceTenant =
+          resourceTenantOf(ctx, resourceTenantKey, evidence, defaultMatches);
+      // SB69 (CWE-1188): DEFAULT is the fallback of tenant-unaware call sites, not a tenant
+      return subjectTenant.isPresent()
+          && (defaultMatches || !subjectTenant.get().equals(TenantId.DEFAULT))
+          && subjectTenant.equals(resourceTenant);
     };
-    return Policy.named(policyName)
+    PolicyBuilder builder = Policy.named(policyName);
+    if (!defaultMatches) {
+      builder = builder.denyIf(
+          ctx -> fallsBackToDefault(ctx, subjectTenantKey, resourceTenantKey, evidence),
+          DEFAULT_TENANT_DENY_REASON);
+    }
+    return builder
         .allowIf(sameTenant)
-        .deny("subject and resource must share the same tenant")
+        .deny(TENANT_MISMATCH_DENY_REASON)
         .build();
   }
 
@@ -276,18 +382,57 @@ public final class JCustosPolicies {
    * {@link ResourceRef} declares one, otherwise the tenant the reference
    * claims; the subject tenant comes from the registered
    * {@link SubjectIdResolver} unless an explicit attribute overrides it.
+   * {@link TenantId#DEFAULT} on either side denies (SB69); single-tenant
+   * applications use {@link #sameTenantAllowingDefault(String)}.
    */
   public static Policy sameTenant(String policyName) {
     return sameTenant(policyName, SUBJECT_TENANT_KEY, RESOURCE_TENANT_KEY);
   }
 
-  static Optional<TenantId> subjectTenantOf(PolicyContext ctx, String subjectTenantKey) {
-    Optional<TenantId> explicit = tenantAttribute(ctx.accessContext().attributes().get(subjectTenantKey));
+  /**
+   * Whether the subject's or the resource's tenant is {@link TenantId#DEFAULT}
+   * or the reserved identifier (SB69). Reads only attributes, the reference
+   * and the current subject - never the resource resolver - so the policy
+   * consults the resolver once per evaluation. A reference without a tenant
+   * suffices: its stored tenant either equals {@code DEFAULT} or contradicts
+   * the reference, and both deny.
+   */
+  private static boolean fallsBackToDefault(PolicyContext ctx, String subjectTenantKey,
+                                            String resourceTenantKey, TenantEvidence evidence) {
+    Object explicitSubject = ctx.accessContext().attributes().get(subjectTenantKey);
+    if (isDefaultMarker(explicitSubject)) {
+      return true;
+    }
+    if (tenantAttribute(explicitSubject, false).isEmpty()
+        && currentSubjectTenant().map(TenantId.DEFAULT::equals).orElse(false)) {
+      return true;
+    }
+    if (ctx.resourceRef().isPresent()) {
+      return ctx.resourceRef().get().tenant().equals(TenantId.DEFAULT);
+    }
+    Object resolved = ctx.resourceAttributes().get(resourceTenantKey);
+    if (resolved != null || evidence == TenantEvidence.STORED_REQUIRED) {
+      return isDefaultMarker(resolved);
+    }
+    return isDefaultMarker(ctx.accessContext().attributes().get(resourceTenantKey));
+  }
+
+  private static boolean isDefaultMarker(Object value) {
+    if (value instanceof TenantId tenant) {
+      return tenant.equals(TenantId.DEFAULT);
+    }
+    return value instanceof String s && TenantId.isReserved(s);
+  }
+
+  static Optional<TenantId> subjectTenantOf(PolicyContext ctx, String subjectTenantKey,
+                                            boolean defaultMatches) {
+    Optional<TenantId> explicit =
+        tenantAttribute(ctx.accessContext().attributes().get(subjectTenantKey), defaultMatches);
     return explicit.isPresent() ? explicit : currentSubjectTenant();
   }
 
   static Optional<TenantId> resourceTenantOf(PolicyContext ctx, String resourceTenantKey,
-                                             TenantEvidence evidence) {
+                                             TenantEvidence evidence, boolean defaultMatches) {
     if (ctx.resourceRef().isPresent()) {
       ResourceRef ref = ctx.resourceRef().get();
       boolean claimAllowed = evidence == TenantEvidence.CLAIMED_ALLOWED;
@@ -303,11 +448,12 @@ public final class JCustosPolicies {
             claimAllowed ? Optional.of(ref.tenant()) : Optional.empty();
       };
     }
-    Optional<TenantId> resolved = tenantAttribute(ctx.resourceAttributes().get(resourceTenantKey));
+    Optional<TenantId> resolved =
+        tenantAttribute(ctx.resourceAttributes().get(resourceTenantKey), defaultMatches);
     if (resolved.isPresent() || evidence == TenantEvidence.STORED_REQUIRED) {
       return resolved;
     }
-    return tenantAttribute(ctx.accessContext().attributes().get(resourceTenantKey));
+    return tenantAttribute(ctx.accessContext().attributes().get(resourceTenantKey), defaultMatches);
   }
 
   private static StoredTenant storedTenantOf(ResourceRef ref) {
@@ -320,11 +466,21 @@ public final class JCustosPolicies {
     }
   }
 
-  private static Optional<TenantId> tenantAttribute(Object value) {
+  /**
+   * Converts an attribute value into a tenant. A {@code String} is an
+   * identifier from outside (request, claim): under the strict policy the
+   * reserved value {@code default} is no tenant at all (SB69,
+   * {@link TenantId#ofExternal(String)}); the single-tenant variant keeps it
+   * as {@link TenantId#DEFAULT}.
+   */
+  private static Optional<TenantId> tenantAttribute(Object value, boolean defaultMatches) {
     if (value instanceof TenantId tenant) {
       return Optional.of(tenant);
     }
     if (value instanceof String s && !s.isBlank()) {
+      if (!defaultMatches && TenantId.isReserved(s)) {
+        return Optional.empty();
+      }
       return Optional.of(TenantId.of(s));
     }
     return Optional.empty();

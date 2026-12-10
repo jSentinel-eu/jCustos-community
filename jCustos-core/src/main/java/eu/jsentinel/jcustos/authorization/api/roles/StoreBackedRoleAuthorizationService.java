@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.authorization.api.roles;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -37,6 +38,12 @@ import static java.util.Objects.requireNonNull;
  * constructor and every lookup runs against
  * {@link TenantId#DEFAULT}.
  *
+ * <p>Multi-tenant applications use the three-argument constructor. A tenant
+ * the resolver cannot establish ({@code null}) yields no roles at all since
+ * 00.85.00 (SB69, CWE-1188); until then the lookup fell back to
+ * {@link TenantId#DEFAULT} and handed the subject the roles stored without a
+ * tenant.
+ *
  * <p>Permissions stay at the {@link AuthorizationService} default
  * (empty) — applications that want store-backed permissions wrap
  * this service with a {@code PermissionAuthorizationService} that
@@ -46,7 +53,8 @@ import static java.util.Objects.requireNonNull;
  * @param <U> application user type
  */
 @ExperimentalJCustosApi
-public final class StoreBackedRoleAuthorizationService<U> implements AuthorizationService<U> {
+public final class StoreBackedRoleAuthorizationService<U>
+    implements AuthorizationService<U>, HasLogger {
 
   private final RoleAssignmentStore store;
   private final Function<U, SubjectId> subjectIdResolver;
@@ -72,8 +80,13 @@ public final class StoreBackedRoleAuthorizationService<U> implements Authorizati
    * @param subjectIdResolver maps a user to its {@code SubjectId};
    *                          non-null
    * @param tenantResolver    maps a user to its {@code TenantId};
-   *                          non-null; may return {@code null}, which
-   *                          becomes {@link TenantId#DEFAULT}
+   *                          non-null; may return {@code null} for a
+   *                          tenant that cannot be established, which
+   *                          yields no roles and a WARN line (SB69) - it
+   *                          is never looked up under
+   *                          {@link TenantId#DEFAULT}. A resolver that
+   *                          returns {@code DEFAULT} explicitly is looked
+   *                          up under {@code DEFAULT}.
    */
   public StoreBackedRoleAuthorizationService(RoleAssignmentStore store,
                                              Function<U, SubjectId> subjectIdResolver,
@@ -92,8 +105,13 @@ public final class StoreBackedRoleAuthorizationService<U> implements Authorizati
         subjectIdResolver.apply(subject),
         "subjectIdResolver must not return null");
     TenantId tenant = tenantResolver.apply(subject);
-    Set<RoleName> roles = store.findRoles(
-        new RoleAssignmentKey(tenant == null ? TenantId.DEFAULT : tenant, subjectId));
+    if (tenant == null) {
+      // SB69 (CWE-1188): an unknown tenant must not inherit the roles stored under DEFAULT
+      logger().warn("roles/tenant-unresolved: the tenant resolver returned no tenant; "
+          + "the subject receives no roles");
+      return () -> List.of();
+    }
+    Set<RoleName> roles = store.findRoles(new RoleAssignmentKey(tenant, subjectId));
     List<RoleName> copy = List.copyOf(roles);
     return () -> copy;
   }

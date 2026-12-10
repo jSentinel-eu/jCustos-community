@@ -27,28 +27,28 @@ import java.util.function.Predicate;
 final class NamedPolicy implements Policy {
 
   private final String name;
-  private final List<Predicate<PolicyContext>> denyPredicates;
+  private final List<PolicyBuilder.DenyRule> denyRules;
   private final List<PolicyBuilder.StepUpRule> stepUpRules;
   private final List<Predicate<PolicyContext>> allowPredicates;
   private final String defaultDenyReason;
   private final boolean allowAnonymous;
 
   NamedPolicy(String name,
-              List<Predicate<PolicyContext>> denyPredicates,
+              List<PolicyBuilder.DenyRule> denyRules,
               List<PolicyBuilder.StepUpRule> stepUpRules,
               List<Predicate<PolicyContext>> allowPredicates,
               String defaultDenyReason) {
-    this(name, denyPredicates, stepUpRules, allowPredicates, defaultDenyReason, false);
+    this(name, denyRules, stepUpRules, allowPredicates, defaultDenyReason, false);
   }
 
   NamedPolicy(String name,
-              List<Predicate<PolicyContext>> denyPredicates,
+              List<PolicyBuilder.DenyRule> denyRules,
               List<PolicyBuilder.StepUpRule> stepUpRules,
               List<Predicate<PolicyContext>> allowPredicates,
               String defaultDenyReason,
               boolean allowAnonymous) {
     this.name = name;
-    this.denyPredicates = denyPredicates;
+    this.denyRules = denyRules;
     this.stepUpRules = stepUpRules;
     this.allowPredicates = allowPredicates;
     this.defaultDenyReason = defaultDenyReason;
@@ -64,7 +64,7 @@ final class NamedPolicy implements Policy {
   /** @return a copy of this policy that opted in to anonymous evaluation */
   NamedPolicy allowingAnonymous() {
     return new NamedPolicy(
-        name, denyPredicates, stepUpRules, allowPredicates, defaultDenyReason, true);
+        name, denyRules, stepUpRules, allowPredicates, defaultDenyReason, true);
   }
 
   @Override
@@ -77,9 +77,11 @@ final class NamedPolicy implements Policy {
     if (context == null) {
       throw new NullPointerException("context must not be null");
     }
-    for (Predicate<PolicyContext> denyPredicate : denyPredicates) {
-      if (denyPredicate.test(context)) {
-        return PolicyDecision.denied("policy '" + name + "' explicit-deny");
+    for (PolicyBuilder.DenyRule rule : denyRules) {
+      if (rule.predicate().test(context)) {
+        return PolicyDecision.denied(rule.reason() == null
+            ? "policy '" + name + "' explicit-deny"
+            : rule.reason());
       }
     }
     for (PolicyBuilder.StepUpRule rule : stepUpRules) {

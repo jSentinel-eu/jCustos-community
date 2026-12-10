@@ -20,9 +20,11 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisplayName("TenantId")
 class TenantIdTest {
@@ -89,5 +91,41 @@ class TenantIdTest {
   @DisplayName("DEFAULT equals an independently constructed TenantId(\"default\")")
   void defaultEqualsConstructed() {
     assertEquals(TenantId.DEFAULT, new TenantId("default"));
+  }
+
+  @Test
+  @DisplayName("SB69: ofExternal refuses the reserved identifier in any case and padding")
+  void ofExternalRefusesReserved() {
+    for (String reserved : new String[]{"default", " Default ", "DEFAULT", "\tdefault\n"}) {
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> TenantId.ofExternal(reserved), reserved);
+      assertTrue(refused.getMessage().contains("reserved"), refused.getMessage());
+    }
+  }
+
+  @Test
+  @DisplayName("SB69: ofExternal accepts a real tenant and keeps the value as given")
+  void ofExternalAcceptsRealTenant() {
+    assertEquals(new TenantId("acme"), TenantId.ofExternal("acme"));
+    assertEquals("Acme", TenantId.ofExternal("Acme").value());
+    assertEquals(new TenantId("default-eu"), TenantId.ofExternal("default-eu"));
+  }
+
+  @Test
+  @DisplayName("SB69: ofExternal keeps the blank check of the constructor")
+  void ofExternalValidatesBlank() {
+    assertThrows(IllegalArgumentException.class, () -> TenantId.ofExternal(null));
+    assertThrows(IllegalArgumentException.class, () -> TenantId.ofExternal(" "));
+  }
+
+  @Test
+  @DisplayName("SB69: isReserved recognises only the DEFAULT identifier")
+  void isReserved() {
+    assertTrue(TenantId.isReserved("default"));
+    assertTrue(TenantId.isReserved(" DeFault "));
+    assertTrue(TenantId.isReserved(TenantId.DEFAULT.value()));
+    assertFalse(TenantId.isReserved("acme"));
+    assertFalse(TenantId.isReserved("defaults"));
+    assertFalse(TenantId.isReserved(null));
   }
 }

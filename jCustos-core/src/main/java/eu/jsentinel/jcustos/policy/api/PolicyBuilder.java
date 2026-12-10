@@ -58,7 +58,7 @@ public final class PolicyBuilder {
   static final String GENERIC_DEFAULT_DENY_REASON = "policy denied";
 
   private final String name;
-  private final List<Predicate<PolicyContext>> denyPredicates = new ArrayList<>();
+  private final List<DenyRule> denyRules = new ArrayList<>();
   private final List<StepUpRule> stepUpRules = new ArrayList<>();
   private final List<Predicate<PolicyContext>> allowPredicates = new ArrayList<>();
   private String defaultDenyReason = GENERIC_DEFAULT_DENY_REASON;
@@ -78,6 +78,17 @@ public final class PolicyBuilder {
       requireNonNull(predicate, "predicate must not be null");
       requireNonNull(method, "method must not be null");
       reason = reason == null ? "" : reason;
+    }
+  }
+
+  /**
+   * Internal deny rule: a predicate plus the reason emitted when it
+   * matches; a {@code null} reason yields the generic
+   * {@code "policy '<name>' explicit-deny"}.
+   */
+  record DenyRule(Predicate<PolicyContext> predicate, String reason) {
+    DenyRule {
+      requireNonNull(predicate, "predicate must not be null");
     }
   }
 
@@ -121,7 +132,24 @@ public final class PolicyBuilder {
    * @return this builder
    */
   public PolicyBuilder denyIf(Predicate<PolicyContext> predicate) {
-    denyPredicates.add(requireNonNull(predicate, "predicate must not be null"));
+    denyRules.add(new DenyRule(predicate, null));
+    return this;
+  }
+
+  /**
+   * Package-private variant of {@link #denyIf(Predicate)} with a reason of
+   * its own, so a pre-built policy can tell one cause of denial from another
+   * in the decision and the audit trail (SB69).
+   *
+   * @param predicate predicate; must not be {@code null}
+   * @param reason    non-blank reason of the {@code Denied} decision
+   * @return this builder
+   */
+  PolicyBuilder denyIf(Predicate<PolicyContext> predicate, String reason) {
+    if (reason == null || reason.isBlank()) {
+      throw new IllegalArgumentException("deny reason must not be blank");
+    }
+    denyRules.add(new DenyRule(predicate, reason));
     return this;
   }
 
@@ -191,14 +219,14 @@ public final class PolicyBuilder {
    *         deny-predicate has been added
    */
   public Policy build() {
-    if (allowPredicates.isEmpty() && denyPredicates.isEmpty() && stepUpRules.isEmpty()) {
+    if (allowPredicates.isEmpty() && denyRules.isEmpty() && stepUpRules.isEmpty()) {
       throw new IllegalStateException(
           "policy '" + name
               + "' requires at least one allowIf/orIf/denyIf/stepUpRequiredIf predicate");
     }
     return new NamedPolicy(
         name,
-        List.copyOf(denyPredicates),
+        List.copyOf(denyRules),
         List.copyOf(stepUpRules),
         List.copyOf(allowPredicates),
         defaultDenyReason,

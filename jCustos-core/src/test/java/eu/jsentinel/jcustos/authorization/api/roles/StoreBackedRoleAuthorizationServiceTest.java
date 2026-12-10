@@ -89,19 +89,31 @@ class StoreBackedRoleAuthorizationServiceTest {
   }
 
   @Test
-  @DisplayName("tenant resolver returning null is normalised to DEFAULT")
-  void tenantResolverNullBecomesDefault() {
+  @DisplayName("SB69: a tenant resolver returning null yields no roles, not the DEFAULT roles")
+  void tenantResolverNullYieldsNoRoles() {
     InMemoryRoleAssignmentStore store = new InMemoryRoleAssignmentStore();
-    store.assignRole(
-        new RoleAssignmentKey(TenantId.DEFAULT, new SubjectId("alice")),
-        ADMIN);
+    store.assignRole(new RoleAssignmentKey(null, new SubjectId("admin")), ADMIN);
 
-    StoreBackedRoleAuthorizationService<DemoUser> service =
+    StoreBackedRoleAuthorizationService<DemoUser> unresolved =
         new StoreBackedRoleAuthorizationService<>(store, SUBJECT_RESOLVER, u -> null);
+    assertTrue(unresolved.rolesFor(new DemoUser("admin", "ignored")).roleNames().isEmpty(),
+        "an unknown tenant used to inherit the roles stored without a tenant");
 
-    Set<RoleName> roles = new HashSet<>(
-        service.rolesFor(new DemoUser("alice", "ignored")).roleNames());
-    assertEquals(Set.of(ADMIN), roles);
+    StoreBackedRoleAuthorizationService<DemoUser> multiTenant =
+        new StoreBackedRoleAuthorizationService<>(store, SUBJECT_RESOLVER, TENANT_RESOLVER);
+    assertTrue(multiTenant.rolesFor(new DemoUser("admin", "acme")).roleNames().isEmpty());
+
+    StoreBackedRoleAuthorizationService<DemoUser> singleTenant =
+        new StoreBackedRoleAuthorizationService<>(store, SUBJECT_RESOLVER);
+    assertEquals(Set.of(ADMIN),
+        new HashSet<>(singleTenant.rolesFor(new DemoUser("admin", "ignored")).roleNames()),
+        "the single-tenant constructor still reads the DEFAULT assignments");
+
+    StoreBackedRoleAuthorizationService<DemoUser> explicitDefault =
+        new StoreBackedRoleAuthorizationService<>(store, SUBJECT_RESOLVER, u -> TenantId.DEFAULT);
+    assertEquals(Set.of(ADMIN),
+        new HashSet<>(explicitDefault.rolesFor(new DemoUser("admin", "ignored")).roleNames()),
+        "a resolver that names DEFAULT explicitly is looked up under DEFAULT");
   }
 
   @Test

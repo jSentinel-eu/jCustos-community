@@ -1193,7 +1193,7 @@ method the index lists as guarded.
 
 | Type | Module / package | Purpose |
 |---|---|---|
-| `RoleAssignmentStore`, `RoleAssignmentKey`, `StoreBackedRoleAuthorizationService<U>` | `jCustos-core/.../authorization/api/roles` | Phase 2b + 4b. Persistent role assignments + generic `AuthorizationService<U>` reading from the store. |
+| `RoleAssignmentStore`, `RoleAssignmentKey`, `StoreBackedRoleAuthorizationService<U>` | `jCustos-core/.../authorization/api/roles` | Phase 2b + 4b. Persistent role assignments + generic `AuthorizationService<U>` reading from the store. Since 00.85.00 (SB69) a tenant resolver returning `null` yields no roles instead of the `DEFAULT` assignments. |
 | `RoleHierarchy` + `StaticRoleHierarchy`, `NoopRoleHierarchy` | `jCustos-core/.../authorization/api/roles` | Role-inheritance SPI; honoured by `RequiresRoleEvaluator` and `RolePermissionResolver`. |
 | `ActionAuthorizationService<U>`, `ActionPermission`, `StaticActionAuthorizationService` | `jCustos-core/.../action` | Stable SPI for `isAllowed`/`requireAllowed` action checks with `ACTION_DENIED` audit on denial. |
 | `StaticRolePermissionMapping`, `RolePermissionResolver` | `…/api/permissions` | Immutable role → permissions map with a builder; hierarchy-aware permission merge. |
@@ -1246,7 +1246,7 @@ method the index lists as guarded.
 
 | Type | Module / package | Purpose |
 |---|---|---|
-| `TenantId`, `ResourceRef`, `ResourceAccessContext` | `jCustos-core/.../authorization/api/tenant` + `…/policy/resource` | Phase 1. Adapter-neutral tenant scope (`TenantId.DEFAULT` for single-tenant) + tenant-aware resource references. Every Phase-2 store key and Phase-4/7 service is tenant-scoped. Since 00.84.30 (SB16) the tenant of a `ResourceRef` counts as a claim: a `ResourceResolver` that implements `tenantOf(resource)` makes the stored tenant authoritative for `JCustosPolicies.sameTenant(..)` and for every resolution through the registry, which receives the full reference (`resolve(ResourceRef)`); `TenantEvidence.STORED_REQUIRED` denies whenever the stored tenant is unknown. |
+| `TenantId`, `ResourceRef`, `ResourceAccessContext` | `jCustos-core/.../authorization/api/tenant` + `…/policy/resource` | Phase 1. Adapter-neutral tenant scope (`TenantId.DEFAULT` for single-tenant) + tenant-aware resource references. Every Phase-2 store key and Phase-4/7 service is tenant-scoped. Since 00.84.30 (SB16) the tenant of a `ResourceRef` counts as a claim: a `ResourceResolver` that implements `tenantOf(resource)` makes the stored tenant authoritative for `JCustosPolicies.sameTenant(..)` and for every resolution through the registry, which receives the full reference (`resolve(ResourceRef)`); `TenantEvidence.STORED_REQUIRED` denies whenever the stored tenant is unknown. Since 00.85.00 (SB69) the identifier `default` is reserved for `TenantId.DEFAULT`: `TenantId.ofExternal(..)` refuses it for identifiers from requests, claims or registrations, and `sameTenant(..)` treats `DEFAULT` as an unknown tenant and denies; single-tenant applications register `sameTenantAllowingDefault(..)`. |
 
 ## Stable vs. Experimental API
 

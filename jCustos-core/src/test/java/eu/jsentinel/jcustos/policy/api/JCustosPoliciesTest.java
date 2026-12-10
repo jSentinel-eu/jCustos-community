@@ -405,6 +405,135 @@ class JCustosPoliciesTest {
         "resolved attributes come before access attributes under CLAIMED_ALLOWED as well");
   }
 
+  // ── sameTenant and the DEFAULT fallback (SB69) ──────────────────
+
+  /** Binds {@code subject} with a resolver written as a lambda: {@code tenantFor} stays DEFAULT. */
+  private static void bindSubjectWithLambdaResolver(String subject) {
+    bindSubjectWithTenant(subject, TenantId.of("unused"));
+    SubjectIdResolver<String> lambda = SubjectId::new;
+    JCustosServiceResolver.setSubjectIdResolver(lambda);
+  }
+
+  @Test
+  @DisplayName("SB69: a lambda resolver and a ResourceRef without tenant no longer match")
+  void sameTenantDeniesTwoDefaultFallbacks() {
+    bindSubjectWithLambdaResolver("alice");
+    PolicyContext ctx = ctxFor("alice", Set.of(), new ResourceRef("document", "42"));
+
+    PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("p").evaluate(ctx),
+        "both sides fell back to DEFAULT - the policy used to admit every subject of every tenant");
+    assertEquals(JCustosPolicies.DEFAULT_TENANT_DENY_REASON, denied.reason());
+    assertEquals("tenant could not be established (DEFAULT)", denied.reason());
+
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenantAllowingDefault("p").evaluate(ctx),
+        "the single-tenant variant keeps the former behaviour");
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenantAllowingDefault("p",
+            JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY).evaluate(ctx));
+  }
+
+  @Test
+  @DisplayName("SB69: a resolver with tenantFor keeps real tenants working")
+  void sameTenantRealTenantsUnchanged() {
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    Policy p = JCustosPolicies.sameTenant("p");
+
+    assertInstanceOf(PolicyDecision.Allowed.class, p.evaluate(
+        ctxFor("alice", Set.of(), new ResourceRef("document", "42", TenantId.of("acme")))));
+    PolicyDecision.Denied foreign = assertInstanceOf(PolicyDecision.Denied.class, p.evaluate(
+        ctxFor("alice", Set.of(), new ResourceRef("document", "42", TenantId.of("globex")))));
+    assertEquals(JCustosPolicies.TENANT_MISMATCH_DENY_REASON, foreign.reason());
+
+    PolicyDecision.Denied tenantless = assertInstanceOf(PolicyDecision.Denied.class, p.evaluate(
+        ctxFor("alice", Set.of(), new ResourceRef("document", "42"))));
+    assertEquals(JCustosPolicies.DEFAULT_TENANT_DENY_REASON, tenantless.reason(),
+        "a reference built without tenant is named as the cause");
+  }
+
+  @Test
+  @DisplayName("SB69: an explicit subject tenant 'default' or TenantId.DEFAULT is denied")
+  void sameTenantDeniesExplicitDefaultSubject() {
+    Policy p = JCustosPolicies.sameTenant("p");
+    for (Object explicit : new Object[]{"default", " Default ", "DEFAULT", TenantId.DEFAULT}) {
+      PolicyDecision d = p.evaluate(ctxWithResource("alice",
+          Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, explicit),
+          new ResourceRef("document", "42")));
+      PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class, d,
+          "subject tenant " + explicit);
+      assertEquals(JCustosPolicies.DEFAULT_TENANT_DENY_REASON, denied.reason());
+    }
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenantAllowingDefault("p").evaluate(ctxWithResource("alice",
+            Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "default"),
+            new ResourceRef("document", "42"))),
+        "single-tenant applications keep the 'default' attribute");
+  }
+
+  @Test
+  @DisplayName("SB69: the reserved string never falls through to the resolver's tenant")
+  void sameTenantReservedAttributeDoesNotFallThrough() {
+    bindSubjectWithTenant("alice", TenantId.of("acme"));
+    PolicyDecision d = JCustosPolicies.sameTenant("p").evaluate(ctxWithResource("alice",
+        Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "default"),
+        new ResourceRef("document", "42", TenantId.of("acme"))));
+    assertInstanceOf(PolicyDecision.Denied.class, d,
+        "an adapter that claims the reserved tenant is refused, not silently replaced");
+  }
+
+  @Test
+  @DisplayName("SB69: without a reference DEFAULT on both attribute sides is denied")
+  void sameTenantDeniesDefaultAttributesWithoutReference() {
+    PolicyContext ctx = ctxWithSubject("alice", Set.of(), Set.of(),
+        Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, TenantId.DEFAULT,
+            JCustosPolicies.RESOURCE_TENANT_KEY, "default"));
+    PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("p").evaluate(ctx));
+    assertEquals(JCustosPolicies.DEFAULT_TENANT_DENY_REASON, denied.reason());
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.sameTenantAllowingDefault("p").evaluate(ctx));
+
+    PolicyContext acmeVsDefault = ctxWithSubject("alice", Set.of(), Set.of(),
+        Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, "acme",
+            JCustosPolicies.RESOURCE_TENANT_KEY, TenantId.DEFAULT));
+    PolicyDecision.Denied resourceSide = assertInstanceOf(PolicyDecision.Denied.class,
+        JCustosPolicies.sameTenant("p").evaluate(acmeVsDefault));
+    assertEquals(JCustosPolicies.DEFAULT_TENANT_DENY_REASON, resourceSide.reason());
+  }
+
+  @Test
+  @DisplayName("SB69: a stored DEFAULT tenant is denied under STORED_REQUIRED, admitted only by the single-tenant variant")
+  void sameTenantStoredDefaultTenant() {
+    PolicyContext ctx = new PolicyContext(
+        ctxWithSubject("alice", Set.of(), Set.of(),
+            Map.of(JCustosPolicies.SUBJECT_TENANT_KEY, TenantId.DEFAULT)).accessContext(),
+        "p", Map.of(JCustosPolicies.RESOURCE_TENANT_KEY, TenantId.DEFAULT));
+    assertInstanceOf(PolicyDecision.Denied.class, JCustosPolicies.sameTenant("p",
+        JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+        JCustosPolicies.TenantEvidence.STORED_REQUIRED).evaluate(ctx));
+    assertInstanceOf(PolicyDecision.Allowed.class, JCustosPolicies.sameTenantAllowingDefault("p",
+        JCustosPolicies.SUBJECT_TENANT_KEY, JCustosPolicies.RESOURCE_TENANT_KEY,
+        JCustosPolicies.TenantEvidence.STORED_REQUIRED).evaluate(ctx));
+  }
+
+  @Test
+  @DisplayName("SB69: the DEFAULT check does not consult the resource resolver a second time")
+  void sameTenantResolvesStoredTenantOnce() {
+    DocumentStore store = registerDocuments(true);
+    bindSubjectWithTenant("bob", TenantId.of("globex"));
+    assertInstanceOf(PolicyDecision.Allowed.class, JCustosPolicies.sameTenant("p").evaluate(
+        ctxFor("bob", Set.of(), new ResourceRef("document", "42", TenantId.of("globex")))));
+    assertEquals(1, store.lookups.size());
+  }
+
+  @Test
+  @DisplayName("SB69: sameTenantAllowingDefault keeps the key check")
+  void sameTenantAllowingDefaultRejectsEqualKeys() {
+    assertThrows(IllegalArgumentException.class,
+        () -> JCustosPolicies.sameTenantAllowingDefault("p", "tenantId", "tenantId"));
+  }
+
   // ── requireStepUp / requireMfa ──────────────────────────────────
 
   @Test

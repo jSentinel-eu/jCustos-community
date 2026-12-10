@@ -31,6 +31,16 @@ import static java.util.Objects.requireNonNull;
  * deployments where a user invited into multiple workspaces has a
  * different role per workspace.
  *
+ * <p>{@link TenantId#DEFAULT} - and with it the {@code null} tenant - is the
+ * scope of single-tenant installations (SB69). Multi-tenant applications
+ * store assignments under the real tenant; roles stored under
+ * {@code DEFAULT} are read only by the single-tenant constructor of
+ * {@link StoreBackedRoleAuthorizationService} or by a tenant resolver that
+ * returns {@code DEFAULT} explicitly, never for a tenant that cannot be
+ * established. Tenant identifiers from outside go through
+ * {@link TenantId#ofExternal(String)}, so no real tenant can collide with
+ * {@code DEFAULT}.
+ *
  * @param tenant    tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
  * @param subjectId subject identifier; non-null
  */

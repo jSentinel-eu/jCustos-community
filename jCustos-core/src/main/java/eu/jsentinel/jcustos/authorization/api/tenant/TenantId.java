@@ -16,6 +16,10 @@
  */
 package eu.jsentinel.jcustos.authorization.api.tenant;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.Locale;
+
 /**
  * Identifier for the tenant scope of a security decision.
  * <p>
@@ -49,6 +53,20 @@ package eu.jsentinel.jcustos.authorization.api.tenant;
  * their persistence layer prefers (UUID, slug, opaque token). The
  * record only guarantees non-blank.
  *
+ * <p><strong>The value {@code default} is reserved (SB69, CWE-1188,
+ * CWE-694).</strong> It is the value of {@link #DEFAULT}, which stands for
+ * the single-tenant case and for every call site that does not know a
+ * tenant. A real tenant must never carry it: a tenant called
+ * {@code default} would be indistinguishable from the fallback and would
+ * reach every record stored without a tenant. Identifiers that come from
+ * outside - a request, a claim, a registration form, a workspace slug -
+ * therefore go through {@link #ofExternal(String)}, which refuses the
+ * reserved value; {@link #isReserved(String)} lets a form validate the
+ * same rule without an exception. The canonical constructor and
+ * {@link #of(String)} keep accepting {@code default}, because
+ * {@link #DEFAULT} itself is built through them and persisted data
+ * contains it.
+ *
  * @param value non-blank tenant identifier
  */
 public record TenantId(String value) {
@@ -56,11 +74,21 @@ public record TenantId(String value) {
   /**
    * Sentinel tenant that single-tenant applications and tenant-unaware
    * call sites use without further configuration.
+   * <p>
+   * Its value {@code default} is reserved: it means "single-tenant
+   * installation" or "tenant not established", never a real tenant (SB69).
+   * Since 00.85.00 {@code JCustosPolicies.sameTenant(..)} treats it as an
+   * unknown tenant and denies; single-tenant applications register
+   * {@code JCustosPolicies.sameTenantAllowingDefault(..)} instead.
    */
   public static final TenantId DEFAULT = new TenantId("default");
 
   /**
    * Validates the record component.
+   * <p>
+   * Accepts the reserved value {@code default}; build identifiers that come
+   * from a request, a claim or a registration with
+   * {@link #ofExternal(String)} instead (SB69).
    *
    * @param value non-blank tenant identifier
    */
@@ -74,11 +102,58 @@ public record TenantId(String value) {
    * Factory mirror of the canonical constructor — useful when readers
    * benefit from the explicit {@code TenantId.of("…")} shape, e.g. in
    * fluent builders.
+   * <p>
+   * Like the constructor it accepts the reserved value {@code default}.
+   * For any identifier taken from a request, a claim or a registration use
+   * {@link #ofExternal(String)} (SB69).
    *
    * @param value non-blank tenant identifier
    * @return new {@code TenantId}
    */
   public static TenantId of(String value) {
     return new TenantId(value);
+  }
+
+  /**
+   * Builds a tenant from an identifier that comes from outside the
+   * application - a request, a token claim, a registration form, a
+   * self-chosen workspace slug - and refuses the reserved value
+   * {@code default} (SB69, CWE-694).
+   * <p>
+   * The reserved value is recognised after {@link String#strip()} and
+   * {@link String#toLowerCase(Locale) toLowerCase(Locale.ROOT)}, so
+   * {@code " Default "} and {@code "DEFAULT"} are refused as well. The
+   * returned tenant keeps {@code value} exactly as given; this factory does
+   * not normalise identifiers.
+   *
+   * @param value non-blank tenant identifier from an external source
+   * @return new {@code TenantId}
+   * @throws IllegalArgumentException when {@code value} is blank or
+   *                                  {@link #isReserved(String) reserved}
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static TenantId ofExternal(String value) {
+    if (isReserved(value)) {
+      throw new IllegalArgumentException(
+          "the tenant identifier '" + DEFAULT.value() + "' is reserved for TenantId.DEFAULT");
+    }
+    return new TenantId(value);
+  }
+
+  /**
+   * Tells whether {@code value} denotes the reserved identifier of
+   * {@link #DEFAULT}, compared after {@link String#strip()} and
+   * {@link String#toLowerCase(Locale) toLowerCase(Locale.ROOT)} (SB69).
+   * Lets registration forms reject the identifier without catching an
+   * exception.
+   *
+   * @param value candidate identifier; {@code null} is not reserved
+   * @return {@code true} when a real tenant must not carry {@code value}
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean isReserved(String value) {
+    return value != null && DEFAULT.value().equals(value.strip().toLowerCase(Locale.ROOT));
   }
 }
