@@ -261,12 +261,18 @@ public final class JCustosServiceResolver {
   /**
    * Returns the registered {@link LoginAttemptPolicy}, or the secure
    * default if no SPI implementation is configured: since 00.84.00 an
-   * {@code InMemoryLoginAttemptPolicy} with the default thresholds
-   * (JS-SEC-124), no longer the no-op. This method <strong>never</strong>
-   * throws. Applications that want no throttling register
-   * {@code NoopLoginAttemptPolicy} explicitly.
+   * {@code InMemoryLoginAttemptPolicy} (JS-SEC-124), no longer the no-op.
+   * Since 00.85.00 (SB68) the default takes its limits from
+   * {@code LoginAttemptConfigurationLoader.loadLimits()}, so
+   * {@code security.login.attempts.*} / {@code SECURITY_LOGIN_ATTEMPTS_*}
+   * apply; without them it keeps the default thresholds. Applications that
+   * want no throttling register {@code NoopLoginAttemptPolicy} explicitly.
    *
    * @return the resolved policy, never {@code null}
+   * @throws IllegalArgumentException when the default is created and a
+   *                                  login-throttle key carries an invalid
+   *                                  value (fail closed); never once a policy
+   *                                  is cached
    */
   public static LoginAttemptPolicy loginAttemptPolicy() {
     return DEFAULT.loginAttemptPolicy();

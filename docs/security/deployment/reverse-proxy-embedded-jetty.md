@@ -153,6 +153,28 @@ VaadinSecurity.bootstrap()
     .install();
 ```
 
+The same limits can come from the environment instead. Since 00.85.00 the resolver default -
+`VaadinSecurity.bootstrap()` or `RestSecurity.bootstrap()` without `.bruteForce(...)` - and the
+no-argument constructors `new InMemoryLoginAttemptPolicy()` and
+`new StoreBackedLoginAttemptPolicy(store)` read `security.login.attempts.*` /
+`SECURITY_LOGIN_ATTEMPTS_*` themselves, for example
+`SECURITY_LOGIN_ATTEMPTS_ADDRESS_THRESHOLD=50` and
+`SECURITY_LOGIN_ATTEMPTS_MAX_CONCURRENT_CHECKS=16`. A policy built in code reads them only when
+its limits come from the loader; keys and code can also be combined:
+
+```java
+LoginAttemptLimits limits = new LoginAttemptConfigurationLoader().loadLimits()
+    .withAddressLimit(new LoginAttemptLimits.AddressLimit(
+        50, Duration.ofMinutes(15), Duration.ofMinutes(1), Duration.ofHours(1)));
+VaadinSecurity.bootstrap()
+    .clientAddress(ClientAddressResolver.trustedProxies("127.0.0.1", "::1"))
+    .bruteForce(new InMemoryLoginAttemptPolicy(limits, Clock.systemUTC(), auditService))
+    .install();
+```
+
+When keys are set but the policy passed to `.bruteForce(...)` does not take its limits from them,
+the bootstrap reports `bruteforce/config-keys-ignored`.
+
 Choose the threshold with the clients in mind that legitimately share one address: an office
 behind one NAT, a mobile carrier's gateway. Only their failed logins count against it: the address
 counter takes no reservation for logins in flight, so many users of one NAT address can log in at
@@ -161,7 +183,10 @@ the same moment (exit review RF03).
 IPv6 clients are counted per prefix, because a host can usually pick a new address within its /64
 for every request: the default is 64 bits, `AddressLimit.withIpv6PrefixLength(48)` or
 `security.login.attempts.address.ipv6-prefix=48` widens the bucket, `128` counts every address
-exactly. Values outside 32 to 128 stop the start. IPv4 addresses, also when written as
+exactly. Values outside 32 to 128 stop the start wherever the keys are read: the resolver default,
+which the DX bootstrap creates during `install()`, the no-argument constructors and
+`LoginAttemptConfigurationLoader.loadLimits()` all throw an `IllegalArgumentException` that names
+the key. IPv4 addresses, also when written as
 IPv4-mapped IPv6 (`::ffff:203.0.113.5`), are always counted exactly.
 
 ## 7. Origin guard for cookie-based REST sessions (CSRF)

@@ -212,9 +212,19 @@ public final class InMemoryLoginAttemptPolicy
   /** Failures that found no room in a table (JS-SEC-122); guarded by {@link #monitor}. */
   private long unrecordedFailures;
 
-  /** Defaults — suitable for single-node demos. */
+  /**
+   * A policy with the limits of the environment - suitable for single-node deployments and for a
+   * {@code META-INF/services} registration. Reads {@code security.login.attempts.*} /
+   * {@code SECURITY_LOGIN_ATTEMPTS_*} through
+   * {@link LoginAttemptConfigurationLoader#loadLimits()} (SB68, since 00.85.00); without any of
+   * these keys the limits are {@code LoginAttemptLimits.of(LoginAttemptConfiguration.defaults())}
+   * as before. Audit events are resolved from {@link JCustosServiceResolver} on each event.
+   *
+   * @throws IllegalArgumentException when a key carries an invalid value; the message names the
+   *                                  key
+   */
   public InMemoryLoginAttemptPolicy() {
-    this(LoginAttemptConfiguration.defaults(), Clock.systemUTC(), null);
+    this(new LoginAttemptConfigurationLoader().loadLimits(), Clock.systemUTC(), null);
   }
 
   /**

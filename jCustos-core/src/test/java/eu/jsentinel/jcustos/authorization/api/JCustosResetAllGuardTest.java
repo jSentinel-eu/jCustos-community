@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
@@ -135,11 +136,17 @@ class JCustosResetAllGuardTest {
       Map.entry("eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService"
           + "#VOLUME_DIMENSIONS", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.audit.AuditCorrelation#RESOLVER_FAILURE_WARNED",
-          WARN_ONCE_CORRELATION));
+          WARN_ONCE_CORRELATION),
+      Map.entry("eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader#LOGIN_KEYS",
+          CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader#BOOTSTRAP_KEYS",
+          CONSTANT));
 
   /** Real instances for plain reference slots, keyed by the declared type of the slot. */
   private static final Map<Class<?>, Supplier<Object>> SAMPLES = Map.of(
       LoginAttemptPolicy.class, NoopLoginAttemptPolicy::new,
+      LoginAttemptConfigurationLoader.class,
+      () -> new LoginAttemptConfigurationLoader(key -> null, key -> null),
       SessionPolicy.class, NoopSessionPolicy::new,
       PasswordHashingService.class, PasswordHashingServices::defaults);
 

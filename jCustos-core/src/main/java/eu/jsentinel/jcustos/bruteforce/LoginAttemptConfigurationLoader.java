@@ -16,9 +16,15 @@
  */
 package eu.jsentinel.jcustos.bruteforce;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.SequencedSet;
 import java.util.function.Function;
 
 /**
@@ -88,7 +94,24 @@ import java.util.function.Function;
  * {@code security.bootstrap.attempts.*} prefixes so the bootstrap
  * endpoint can be tuned independently of the normal login endpoint.
  *
- * <p>Invalid values fail fast with {@link IllegalArgumentException}.
+ * <p>Invalid values fail fast with {@link IllegalArgumentException}; the message names the key.
+ *
+ * <h2>Who reads the keys (SB68, since 00.85.00)</h2>
+ *
+ * <p>The keys of the login endpoint ({@link #loadLimits()}) are read by the resolver default
+ * ({@code JCustosServiceResolver.loginAttemptPolicy()} without a registered policy, which is
+ * also what {@code VaadinSecurity.bootstrap()} and {@code RestSecurity.bootstrap()} use without
+ * {@code .bruteForce(...)}), by {@link InMemoryLoginAttemptPolicy#InMemoryLoginAttemptPolicy()}
+ * and by {@link StoreBackedLoginAttemptPolicy#StoreBackedLoginAttemptPolicy(LoginAttemptStore)}.
+ * A policy built in code with other constructors reads them only when its limits come from
+ * {@code new LoginAttemptConfigurationLoader().loadLimits()}; the DX bootstrap reports
+ * {@code bruteforce/config-keys-ignored} when keys are set but the registered policy does not
+ * use them ({@link #loginKeysSet()}).
+ *
+ * <p>The keys of the bootstrap-admin endpoint ({@code security.bootstrap.attempts.*}) are read
+ * only by {@link #forBootstrap()}. No shipped endpoint throttles a bootstrap-admin login, so they
+ * take effect only in an application that builds its bootstrap policy from
+ * {@code forBootstrap()} itself.
  */
 public final class LoginAttemptConfigurationLoader {
 
@@ -144,6 +167,35 @@ public final class LoginAttemptConfigurationLoader {
   public static final String LOGIN_GATE_RETRY_AFTER_PROPERTY = "security.login.attempts.gate-retry-after";
   public static final String LOGIN_GATE_RETRY_AFTER_ENV = "SECURITY_LOGIN_ATTEMPTS_GATE_RETRY_AFTER";
 
+  /** A key as system property and environment variable. */
+  private record Key(String property, String env) {
+    String describe() {
+      return property + " (" + env + ")";
+    }
+  }
+
+  /** Every key {@link #loadLimits()} reads, in declaration order. */
+  private static final List<Key> LOGIN_KEYS = List.of(
+      new Key(LOGIN_THRESHOLD_PROPERTY, LOGIN_THRESHOLD_ENV),
+      new Key(LOGIN_WINDOW_PROPERTY, LOGIN_WINDOW_ENV),
+      new Key(LOGIN_INITIAL_LOCKOUT_PROPERTY, LOGIN_INITIAL_LOCKOUT_ENV),
+      new Key(LOGIN_MAX_LOCKOUT_PROPERTY, LOGIN_MAX_LOCKOUT_ENV),
+      new Key(LOGIN_ADDRESS_THRESHOLD_PROPERTY, LOGIN_ADDRESS_THRESHOLD_ENV),
+      new Key(LOGIN_ADDRESS_WINDOW_PROPERTY, LOGIN_ADDRESS_WINDOW_ENV),
+      new Key(LOGIN_ADDRESS_INITIAL_LOCKOUT_PROPERTY, LOGIN_ADDRESS_INITIAL_LOCKOUT_ENV),
+      new Key(LOGIN_ADDRESS_MAX_LOCKOUT_PROPERTY, LOGIN_ADDRESS_MAX_LOCKOUT_ENV),
+      new Key(LOGIN_ADDRESS_IPV6_PREFIX_PROPERTY, LOGIN_ADDRESS_IPV6_PREFIX_ENV),
+      new Key(LOGIN_MAX_CONCURRENT_CHECKS_PROPERTY, LOGIN_MAX_CONCURRENT_CHECKS_ENV),
+      new Key(LOGIN_GATE_WAIT_PROPERTY, LOGIN_GATE_WAIT_ENV),
+      new Key(LOGIN_GATE_RETRY_AFTER_PROPERTY, LOGIN_GATE_RETRY_AFTER_ENV));
+
+  /** Every key {@link #forBootstrap()} reads, in declaration order. */
+  private static final List<Key> BOOTSTRAP_KEYS = List.of(
+      new Key(BOOTSTRAP_THRESHOLD_PROPERTY, BOOTSTRAP_THRESHOLD_ENV),
+      new Key(BOOTSTRAP_WINDOW_PROPERTY, BOOTSTRAP_WINDOW_ENV),
+      new Key(BOOTSTRAP_INITIAL_LOCKOUT_PROPERTY, BOOTSTRAP_INITIAL_LOCKOUT_ENV),
+      new Key(BOOTSTRAP_MAX_LOCKOUT_PROPERTY, BOOTSTRAP_MAX_LOCKOUT_ENV));
+
   private final Function<String, String> sysprop;
   private final Function<String, String> env;
 
@@ -193,6 +245,44 @@ public final class LoginAttemptConfigurationLoader {
         BOOTSTRAP_WINDOW_PROPERTY, BOOTSTRAP_WINDOW_ENV,
         BOOTSTRAP_INITIAL_LOCKOUT_PROPERTY, BOOTSTRAP_INITIAL_LOCKOUT_ENV,
         BOOTSTRAP_MAX_LOCKOUT_PROPERTY, BOOTSTRAP_MAX_LOCKOUT_ENV);
+  }
+
+  /**
+   * The keys of the login endpoint - those {@link #loadLimits()} reads - that carry a non-blank
+   * value (SB68). Each key is named once, as its system property when that is set, otherwise as
+   * its environment variable. Only names, never values: the result may be logged or shown in a
+   * bootstrap report.
+   *
+   * @return the names of the keys that are set, in declaration order; empty when none is set
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public SequencedSet<String> loginKeysSet() {
+    return keysSet(LOGIN_KEYS);
+  }
+
+  /**
+   * The keys of the bootstrap-admin endpoint - those {@link #forBootstrap()} reads - that carry a
+   * non-blank value, named as in {@link #loginKeysSet()}.
+   *
+   * @return the names of the keys that are set, in declaration order; empty when none is set
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public SequencedSet<String> bootstrapKeysSet() {
+    return keysSet(BOOTSTRAP_KEYS);
+  }
+
+  private SequencedSet<String> keysSet(List<Key> keys) {
+    SequencedSet<String> set = new LinkedHashSet<>();
+    for (Key key : keys) {
+      if (!isBlank(sysprop.apply(key.property()))) {
+        set.add(key.property());
+      } else if (!isBlank(env.apply(key.env()))) {
+        set.add(key.env());
+      }
+    }
+    return Collections.unmodifiableSequencedSet(set);
   }
 
   /**
@@ -248,7 +338,8 @@ public final class LoginAttemptConfigurationLoader {
         LoginAttemptLimits.DEFAULT_GATE_WAIT);
     if (gateWait.compareTo(LoginAttemptLimits.MAX_GATE_WAIT) > 0) {
       throw new IllegalArgumentException("Login gate wait must not exceed "
-          + LoginAttemptLimits.MAX_GATE_WAIT + ": " + gateWait);
+          + LoginAttemptLimits.MAX_GATE_WAIT + ": " + gateWait + " in "
+          + new Key(LOGIN_GATE_WAIT_PROPERTY, LOGIN_GATE_WAIT_ENV).describe());
     }
     return limits
         .withGateWait(gateWait)
@@ -267,7 +358,9 @@ public final class LoginAttemptConfigurationLoader {
       parsed = Integer.parseInt(value.trim());
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException("Invalid IPv6 prefix length '" + value
-          + "' for the per-address login limit. Expected an integer from "
+          + "' for the per-address login limit in "
+          + new Key(LOGIN_ADDRESS_IPV6_PREFIX_PROPERTY, LOGIN_ADDRESS_IPV6_PREFIX_ENV).describe()
+          + ". Expected an integer from "
           + LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH + " to "
           + LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH + ".", e);
     }
@@ -275,7 +368,8 @@ public final class LoginAttemptConfigurationLoader {
         || parsed > LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH) {
       throw new IllegalArgumentException("IPv6 prefix length of the per-address login limit must"
           + " be from " + LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH + " to "
-          + LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH + ": " + value);
+          + LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH + ": " + value + " in "
+          + new Key(LOGIN_ADDRESS_IPV6_PREFIX_PROPERTY, LOGIN_ADDRESS_IPV6_PREFIX_ENV).describe());
     }
     return parsed;
   }
@@ -293,12 +387,14 @@ public final class LoginAttemptConfigurationLoader {
       int parsed = Integer.parseInt(value.trim());
       if (parsed < 0) {
         throw new IllegalArgumentException(
-            "Login attempt limit must be >= 0 (0 = unbounded): " + value);
+            "Login attempt limit must be >= 0 (0 = unbounded): " + value + " in "
+                + new Key(property, envVar).describe());
       }
       return parsed;
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException(
-          "Invalid login attempt limit '" + value + "'. Expected a non-negative integer.", e);
+          "Invalid login attempt limit '" + value + "' in " + new Key(property, envVar).describe()
+              + ". Expected a non-negative integer.", e);
     }
   }
 
@@ -311,13 +407,15 @@ public final class LoginAttemptConfigurationLoader {
       Duration parsed = Duration.parse(value.trim());
       if (parsed.isNegative()) {
         throw new IllegalArgumentException(
-            "Login attempt duration must not be negative: " + value);
+            "Login attempt duration must not be negative: " + value + " in "
+                + new Key(property, envVar).describe());
       }
       return parsed;
     } catch (DateTimeParseException e) {
       throw new IllegalArgumentException(
-          "Invalid login attempt duration '" + value
-              + "'. Expected ISO-8601 (e.g. PT0.25S, PT1S).", e);
+          "Invalid login attempt duration '" + value + "' in "
+              + new Key(property, envVar).describe()
+              + ". Expected ISO-8601 (e.g. PT0.25S, PT1S).", e);
     }
   }
 
@@ -343,12 +441,14 @@ public final class LoginAttemptConfigurationLoader {
       int parsed = Integer.parseInt(value.trim());
       if (parsed < 1) {
         throw new IllegalArgumentException(
-            "Login attempt threshold must be >= 1: " + value);
+            "Login attempt threshold must be >= 1: " + value + " in "
+                + new Key(property, envVar).describe());
       }
       return parsed;
     } catch (NumberFormatException e) {
       throw new IllegalArgumentException(
-          "Invalid login attempt threshold '" + value + "'. Expected a positive integer.", e);
+          "Invalid login attempt threshold '" + value + "' in "
+              + new Key(property, envVar).describe() + ". Expected a positive integer.", e);
     }
   }
 
@@ -361,14 +461,20 @@ public final class LoginAttemptConfigurationLoader {
       Duration parsed = Duration.parse(value.trim());
       if (parsed.isNegative() || parsed.isZero()) {
         throw new IllegalArgumentException(
-            "Login attempt duration must be positive: " + value);
+            "Login attempt duration must be positive: " + value + " in "
+                + new Key(property, envVar).describe());
       }
       return parsed;
     } catch (DateTimeParseException e) {
       throw new IllegalArgumentException(
-          "Invalid login attempt duration '" + value
-              + "'. Expected ISO-8601 (e.g. PT5M, PT1H).", e);
+          "Invalid login attempt duration '" + value + "' in "
+              + new Key(property, envVar).describe()
+              + ". Expected ISO-8601 (e.g. PT5M, PT1H).", e);
     }
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.isBlank();
   }
 
   private static String firstNonBlank(String a, String b) {

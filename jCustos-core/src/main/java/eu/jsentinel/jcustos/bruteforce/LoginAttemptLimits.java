@@ -45,7 +45,9 @@ import java.util.Optional;
  * <p>{@link #of(LoginAttemptConfiguration)} and {@link #defaults()} keep the behaviour of a
  * policy built from a plain {@link LoginAttemptConfiguration}: no address counter, no bound on
  * concurrent checks. Nothing changes until one of them is configured, in code through the
- * {@code with...} methods or through {@link LoginAttemptConfigurationLoader#loadLimits()}.
+ * {@code with...} methods or through {@link LoginAttemptConfigurationLoader#loadLimits()}. Since
+ * 00.85.00 (SB68) the resolver default and the no-argument constructors of both shipped policies
+ * build their limits through the loader, so its keys apply to them without code.
  *
  * @param perAccount                    thresholds of the account counters; non-null
  * @param perAddress                    thresholds of the address counter; empty switches it off

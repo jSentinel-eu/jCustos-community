@@ -32,6 +32,8 @@ import eu.jsentinel.jcustos.authorization.api.roles.NoopRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
@@ -51,8 +53,10 @@ import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 
 import java.time.Clock;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -117,6 +121,11 @@ public final class JCustosContext {
   private final Object loginAttemptPolicyDefaultLock = new Object();
   /** JS-SEC-124: the policy {@link #loginAttemptPolicy()} created as its secure default, if any. */
   private volatile LoginAttemptPolicy defaultedLoginAttemptPolicy;
+  /**
+   * SB68: where the secure default reads its limits from when a test hands in other sources;
+   * {@code null} reads the system properties and the environment.
+   */
+  private volatile LoginAttemptConfigurationLoader loginAttemptConfigurationLoaderOverride;
   /** JS-SEC-065: the policy {@link #sessionPolicy()} created as its secure default, if any. */
   private volatile SessionPolicy<?> defaultedSessionPolicy;
   private final AtomicReference<SessionPolicy<?>> sessionPolicyRef =
@@ -477,11 +486,21 @@ public final class JCustosContext {
 
   /**
    * Returns the registered {@link LoginAttemptPolicy}, or the secure default - an
-   * {@link InMemoryLoginAttemptPolicy} with {@link LoginAttemptConfiguration#defaults()}
-   * (JS-SEC-124) - if no SPI implementation is configured. This method
-   * <strong>never</strong> throws.
+   * {@link InMemoryLoginAttemptPolicy} (JS-SEC-124) - if no SPI implementation is configured.
+   * Since 00.85.00 (SB68) the default takes its limits from
+   * {@link LoginAttemptConfigurationLoader#loadLimits()}, so {@code security.login.attempts.*} /
+   * {@code SECURITY_LOGIN_ATTEMPTS_*} apply to it; without any of these keys the limits are those
+   * of {@link LoginAttemptConfiguration#defaults()} as before.
+   *
+   * <p>The method throws only when the default has to be created and a key carries an invalid
+   * value: the first resolution then fails with the {@link IllegalArgumentException} of the
+   * loader, and so does the start of an application that resolves the policy while it starts -
+   * fail closed rather than run with limits the operator did not ask for. Once a policy is
+   * cached, it never throws.
    *
    * @return the resolved policy, never {@code null}
+   * @throws IllegalArgumentException when the default is created and a login-throttle key is
+   *                                  invalid
    */
   public LoginAttemptPolicy loginAttemptPolicy() {
     LoginAttemptPolicy cached = loginAttemptPolicyRef.get();
@@ -521,14 +540,60 @@ public final class JCustosContext {
       if (current != null) {
         return current;
       }
+      LoginAttemptConfigurationLoader override = loginAttemptConfigurationLoaderOverride;
+      LoginAttemptConfigurationLoader loader = override != null
+          ? override
+          : new LoginAttemptConfigurationLoader();
+      // SB68: an invalid key throws here, deliberately not caught - fail closed
+      LoginAttemptLimits limits = loader.loadLimits();
       LoginAttemptPolicy created = new InMemoryLoginAttemptPolicy(
-          LoginAttemptConfiguration.defaults(), Clock.systemUTC(), contextAuditService());
+          limits, Clock.systemUTC(), contextAuditService());
       defaultedLoginAttemptPolicy = created;
       if (!loginAttemptPolicyRef.compareAndSet(null, created)) {
         defaultedLoginAttemptPolicy = null;
+      } else {
+        logDefaultLoginLimits(limits, loader.loginKeysSet());
       }
       return loginAttemptPolicyRef.get();
     }
+  }
+
+  /**
+   * SB68: one INFO line per created default with the limits in force and the keys they came
+   * from - names only, no values beyond the limits themselves, no user data.
+   */
+  private static void logDefaultLoginLimits(LoginAttemptLimits limits,
+                                            Set<String> keysSet) {
+    LoginAttemptConfiguration account = limits.perAccount();
+    String address = limits.perAddress()
+        .map(a -> a.failureThreshold() + " failures in " + a.window() + ", lockout "
+            + a.initialLockout() + " up to " + a.maxLockout() + ", IPv6 per /"
+            + a.ipv6PrefixLength())
+        .orElse("off");
+    int permits = limits.maxConcurrentCredentialChecks();
+    String gate = permits == LoginAttemptLimits.UNBOUNDED_CREDENTIAL_CHECKS
+        ? "unbounded"
+        : permits + " permits, wait " + limits.gateWait()
+            + ", retry after " + limits.gateRetryAfter();
+    String source = keysSet.isEmpty()
+        ? "no security.login.attempts.* key set, built-in defaults"
+        : "keys " + String.join(", ", keysSet);
+    HasLogger.staticLogger().info("bruteforce/default-policy: InMemoryLoginAttemptPolicy with "
+            + "{} failures in {}, lockout {} up to {}; address limit: {}; credential-check gate: "
+            + "{} ({})",
+        account.failureThreshold(), account.window(), account.initialLockout(),
+        account.maxLockout(), address, gate, source);
+  }
+
+  /**
+   * Test seam (SB68): the loader the secure default of {@link #loginAttemptPolicy()} reads its
+   * limits from. Takes effect for a default created after the call; {@link #resetAll()} returns
+   * to the system properties and the environment.
+   *
+   * @param loader the loader, typically one with {@code Map::get} sources; non-null
+   */
+  void useLoginAttemptConfigurationLoader(LoginAttemptConfigurationLoader loader) {
+    loginAttemptConfigurationLoaderOverride = Objects.requireNonNull(loader, "loader");
   }
 
   /** An audit sink that resolves this context's service on every event. */
@@ -1642,6 +1707,7 @@ public final class JCustosContext {
     actionAuthServiceRef.set(null);
     loginAttemptPolicyRef.set(null);
     defaultedLoginAttemptPolicy = null;
+    loginAttemptConfigurationLoaderOverride = null;
     sessionPolicyRef.set(null);
     defaultedSessionPolicy = null;
     passwordHasherRef.set(null);

@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
@@ -72,6 +73,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -1827,9 +1829,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   /**
-   * Two findings about where the login throttle counts. Neither applies to
-   * {@link AdapterKind#STANDALONE}: the CLI adapter has neither a session model nor a client
-   * address.
+   * Three findings about where the login throttle counts and where its limits come from. The
+   * first two do not apply to {@link AdapterKind#STANDALONE}: the CLI adapter has neither a
+   * session model nor a client address.
+   *
+   * <p>Without a registered policy the resolver default is created here (SB68): it reads
+   * {@code security.login.attempts.*} / {@code SECURITY_LOGIN_ATTEMPTS_*}, and an invalid value
+   * stops the start with the {@link IllegalArgumentException} of
+   * {@link LoginAttemptConfigurationLoader#loadLimits()} instead of failing the first login.
    *
    * <ul>
    *   <li>{@code bruteforce/in-memory-with-shared-sessions} (JS-SEC-166, CWE-307) - sessions are
@@ -1845,7 +1852,16 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       ({@link LoginAttemptLimits#perAddress()}), but no {@link ClientAddressResolver} was
    *       passed to {@code .clientAddress(...)} or registered. Behind a reverse proxy every client
    *       then has the proxy's address: all of them share one counter, and a few failed logins
-   *       lock everybody out. A WARNING in every mode.</li>
+   *       lock everybody out. A WARNING in every mode. Since 00.85.00 this includes the resolver
+   *       default when {@code security.login.attempts.address.threshold} switches its address
+   *       counter on.</li>
+   *   <li>{@code bruteforce/config-keys-ignored} (SB68, CWE-684) - at least one key of
+   *       {@link LoginAttemptConfigurationLoader#loginKeysSet()} is set, but the registered policy
+   *       ({@code .bruteForce(...)}, the resolver or {@code META-INF/services}) does not take its
+   *       limits from them: a shipped policy whose limits differ from
+   *       {@link LoginAttemptConfigurationLoader#loadLimits()}, or a policy of another type,
+   *       which jCustos cannot inspect. The keys then have no effect. A WARNING in every mode, on
+   *       every adapter.</li>
    * </ul>
    *
    * <p>A policy of another type than the two shipped ones is not inspected, and the no-op is
@@ -1857,9 +1873,6 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    */
   private void reportLoginThrottleScope(AdapterKind adapter,
                                         List<JCustosBootstrapWarning> warnings) {
-    if (adapter == AdapterKind.STANDALONE) {
-      return;
-    }
     Optional<LoginAttemptPolicy> registered;
     try {
       registered = JCustosServiceResolver.findLoginAttemptPolicy();
@@ -1869,8 +1882,17 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     } catch (IllegalStateException severalImplementations) {
       return;
     }
+    // SB68: without a registration, create the resolver default now - it reads the keys, and an
+    // invalid one throws here and stops the start (fail closed), not at the first login
+    Optional<LoginAttemptLimits> effectiveLimits = registered.isPresent()
+        ? registered.flatMap(AbstractJCustosBootstrap::loginAttemptLimits)
+        : loginAttemptLimits(JCustosServiceResolver.loginAttemptPolicy());
+    registered.ifPresent(policy -> reportIgnoredConfigKeys(policy, warnings));
+    if (adapter == AdapterKind.STANDALONE) {
+      return;
+    }
     // without a registration the resolver default applies: an InMemoryLoginAttemptPolicy with
-    // the default thresholds and no address counter
+    // the limits of the login-throttle keys, or the default thresholds without them
     boolean inMemory = registered.isEmpty()
         || registered.get() instanceof InMemoryLoginAttemptPolicy;
     boolean sessionsStoreBacked = state.sessionsConfigured()
@@ -1887,9 +1909,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
               + "LoginAttemptStore that every node shares (docs/security/deployment/cluster.md); "
               + "a single node that may lose its lockouts on restart can ignore this finding."));
     }
-    boolean addressLimit = registered.flatMap(AbstractJCustosBootstrap::loginAttemptLimits)
-        .flatMap(LoginAttemptLimits::perAddress)
-        .isPresent();
+    boolean addressLimit = effectiveLimits.flatMap(LoginAttemptLimits::perAddress).isPresent();
     if (addressLimit && state.clientAddressResolver() == null && !clientAddressResolverRegistered()) {
       warnings.add(new JCustosBootstrapWarning(
           Severity.WARNING,
@@ -1901,6 +1921,49 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
               + "the proxy addresses; without one confirm the connection peer with "
               + ".clientAddress(ClientAddressResolver.remoteAddress())."));
     }
+  }
+
+  /**
+   * SB68 (CWE-684): {@code bruteforce/config-keys-ignored}. Names the keys, never their values.
+   *
+   * @param policy   the registered policy
+   * @param warnings findings, appended to
+   */
+  private static void reportIgnoredConfigKeys(LoginAttemptPolicy policy,
+                                              List<JCustosBootstrapWarning> warnings) {
+    LoginAttemptConfigurationLoader loader = new LoginAttemptConfigurationLoader();
+    Set<String> keys = loader.loginKeysSet();
+    if (keys.isEmpty()) {
+      return;
+    }
+    Optional<LoginAttemptLimits> limits = loginAttemptLimits(policy);
+    String invalid = "";
+    boolean fromKeys;
+    try {
+      LoginAttemptLimits configured = loader.loadLimits();
+      fromKeys = limits.map(configured::equals).orElse(false);
+    } catch (IllegalArgumentException invalidKey) {
+      fromKeys = false;
+      // the loader's message carries the value; the finding names keys only
+      invalid = " At least one of them is also invalid; "
+          + "LoginAttemptConfigurationLoader.loadLimits() names it.";
+    }
+    if (fromKeys) {
+      return;
+    }
+    String policyType = policy.getClass().getName();
+    String effect = limits.isPresent()
+        ? "the registered " + policyType + " was built in code with other limits; the keys have "
+            + "no effect."
+        : "the registered " + policyType + " is not a shipped policy, and jCustos cannot tell "
+            + "whether it reads them.";
+    warnings.add(new JCustosBootstrapWarning(
+        Severity.WARNING,
+        "bruteforce/config-keys-ignored",
+        "Login throttle keys are set (" + String.join(", ", keys) + "), but " + effect + invalid,
+        "Build the policy from new LoginAttemptConfigurationLoader().loadLimits() - for example "
+            + "new InMemoryLoginAttemptPolicy(new LoginAttemptConfigurationLoader().loadLimits(), "
+            + "clock, audit) -, use the no-argument constructor, or remove the keys."));
   }
 
   /** The limits of a shipped login policy; empty for any other implementation. */

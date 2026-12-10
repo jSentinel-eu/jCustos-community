@@ -195,13 +195,19 @@ public final class StoreBackedLoginAttemptPolicy
   private final JCustosAuditService auditService;
 
   /**
-   * Builds a policy with {@link LoginAttemptConfiguration#defaults()}
-   * and {@link TenantId#DEFAULT}.
+   * Builds a policy with the limits of the environment and {@link TenantId#DEFAULT}. Reads
+   * {@code security.login.attempts.*} / {@code SECURITY_LOGIN_ATTEMPTS_*} through
+   * {@link LoginAttemptConfigurationLoader#loadLimits()} (SB68, since 00.85.00); without any of
+   * these keys the limits are {@code LoginAttemptLimits.of(LoginAttemptConfiguration.defaults())}
+   * as before.
    *
    * @param store backing store; non-null
+   * @throws IllegalArgumentException when a key carries an invalid value; the message names the
+   *                                  key
    */
   public StoreBackedLoginAttemptPolicy(LoginAttemptStore store) {
-    this(store, LoginAttemptConfiguration.defaults(), TenantId.DEFAULT, Clock.systemUTC());
+    this(store, new LoginAttemptConfigurationLoader().loadLimits(), TenantId.DEFAULT,
+        Clock.systemUTC(), SubjectKeyCanonicalizer.defaults(), null);
   }
 
   /**

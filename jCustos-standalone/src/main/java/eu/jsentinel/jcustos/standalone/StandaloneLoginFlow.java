@@ -171,8 +171,10 @@ public final class StandaloneLoginFlow<T, U> {
   /**
    * Runs one login attempt from a known client address (JS-SEC-062, CWE-307): as
    * {@link #login(Object, String)}, and the policy also counts the attempt on the address. With
-   * an address limit configured ({@code LoginAttemptLimits.withAddressLimit(...)} or
-   * {@code security.login.attempts.address.threshold}), failures from one address across many
+   * an address limit configured ({@code LoginAttemptLimits.withAddressLimit(...)}, or
+   * {@code security.login.attempts.address.threshold} for the resolver default, the no-argument
+   * policy constructors and a policy built from
+   * {@code LoginAttemptConfigurationLoader.loadLimits()}), failures from one address across many
    * user names lock that address - password spraying. {@code login(credentials, username)} is
    * this method with {@code clientAddress} {@code null}.
    *
