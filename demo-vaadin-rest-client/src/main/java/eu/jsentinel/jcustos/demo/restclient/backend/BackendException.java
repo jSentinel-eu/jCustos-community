@@ -28,7 +28,10 @@ public final class BackendException extends RuntimeException {
 
   /** Semantic categories the UI can map to UX. */
   public enum Kind {
-    /** No / invalid token — UI should reroute to the login view. */
+    /**
+     * No / invalid token — the UI ends the session and reroutes to the login view
+     * ({@code BackendSessionGuard}, SB76).
+     */
     Unauthenticated,
     /** Authenticated but missing the required permission — UX denial. */
     Forbidden,

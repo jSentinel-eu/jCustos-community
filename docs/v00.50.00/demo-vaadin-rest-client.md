@@ -200,6 +200,8 @@ die Adresse verwerfen.
 |---|---|---|
 | Auth (HTTP) | `RestBackedAuthenticationService` ruft `backend.login(...)`, cached Token + RemoteUser | `security/RestBackedAuthenticationService.java` |
 | Authorization-Snapshot | `RestBackedAuthorizationService` liefert Rollen + Permissions aus dem RemoteUser | `security/RestBackedAuthorizationService.java` |
+| Revalidierung (SB76) | `BackendSnapshotRevalidator` fragt vor Navigationen höchstens alle 30 s `GET /api/me` ab, ersetzt geänderte Rollen, beendet die Sitzung bei `401`, verweigert die Navigation bei nicht erreichbarem Backend; `confirmCurrent()` leistet dasselbe vor Aktionen innerhalb einer geöffneten Ansicht | `security/BackendSnapshotRevalidator.java`, `views/standalone/AuditView.java`, `views/standalone/ResourcePolicyDemoView.java`, `views/components/PermissionDemoCard.java` |
+| Sitzungsende bei `401` (SB76) | `BackendSessionGuard` beendet die Vaadin-Sitzung und leitet zur Login-Ansicht | `security/BackendSessionGuard.java` |
 | View-Schutz Stil A1 | `@RequiresPermission` auf der Route | `views/standalone/DocumentsView.java` |
 | View-Schutz Stil A2 | `@RequiresRole` auf der Route | `views/standalone/AdminStatusView.java` |
 | View-Schutz Stil B | Projekt-eigene `@VisibleForRoles` + `ProjectRoleAccessEvaluator` | `views/standalone/NerdView.java`, `security/VisibleForRoles.java`, `security/ProjectRoleAccessEvaluator.java` |
@@ -215,6 +217,7 @@ die Adresse verwerfen.
 | `demo.backend.url` | `DEMO_BACKEND_URL` | `http://localhost:8080` |
 | `demo.backend.connect-timeout` | `DEMO_BACKEND_CONNECT_TIMEOUT` | `PT5S` |
 | `demo.backend.request-timeout` | `DEMO_BACKEND_REQUEST_TIMEOUT` | `PT10S` |
+| `demo.backend.revalidate-interval` | `DEMO_BACKEND_REVALIDATE_INTERVAL` | `PT30S` (`PT0S`: bei jeder Navigation) |
 
 Backend-seitig (gilt für `demo-rest`, nicht für den Client):
 
@@ -228,8 +231,22 @@ Backend-seitig (gilt für `demo-rest`, nicht für den Client):
 
 ## Bekannte Limitierungen
 
-- Kein Token-Refresh — bei `401` muss der User neu einloggen.
+- Kein Token-Refresh — bei `401` endet die Vaadin-Sitzung, und der User muss
+  sich neu anmelden (seit V00.85.00, SB76).
 - Kein Audit-Event für Login/Logout/Access-Denied (siehe Konzept V00.60 § 2).
-- Keine UI-Tests (analog zu den anderen Vaadin-Demos).
-- `RemoteUser` ist ein Snapshot; Permission-Änderungen am Backend wirken
-  erst nach Re-Login.
+- UI-Tests nur für den Widerrufspfad (SB76): `BackendRevocationBrowserlessTest` und
+  `BackendRevalidationThrottleBrowserlessTest` laufen als Browserless-Tests gegen ein echtes
+  `demo-rest` auf Loopback; die übrigen Ansichten haben keine UI-Tests.
+- `RemoteUser` ist ein Cache begrenzter Frische (seit V00.85.00, SB76): Vor
+  einer Navigation zu einer nicht öffentlichen Route bestätigt die Vaadin-Schicht
+  ihn beim Backend, sobald er älter als `demo.backend.revalidate-interval`
+  (30 s) ist. Klicks innerhalb einer geöffneten Ansicht navigieren nicht. Ruft
+  ein Klick das Backend auf, prüft das Backend selbst, und eine `401` beendet die
+  Sitzung. Entscheidet die Vaadin-Schicht einen Klick selbst (Aktualisieren und
+  Filter der Audit-Ansicht, „Try edit“ der Ressourcen-Policy-Demo, lokaler Guard
+  der Berechtigungs-Demo), bestätigt sie den Benutzer vorher über
+  `BackendSnapshotRevalidator.confirmCurrent()` mit derselben Drosselung.
+- Innerhalb des Intervalls entscheidet die Vaadin-Schicht weiterhin mit dem
+  zuletzt bestätigten Stand; ein Widerruf wirkt dort spätestens nach
+  `demo.backend.revalidate-interval`. `PT0S` schließt dieses Fenster auf Kosten
+  eines Backend-Aufrufs je Navigation und Aktion.

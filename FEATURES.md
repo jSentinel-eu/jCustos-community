@@ -1151,6 +1151,37 @@ erzeugte Anwendungen übernehmen `UserDirectory`, `VerifiedLogin`, `InMemoryUser
 Anmeldedaten-Stand wird nicht gespeichert, weil die Token, die er schützt, einen Neustart
 ebenfalls nicht überdauern.
 
+### `demo-vaadin-rest-client`: ein Widerruf am Backend erreicht die Vaadin-Schicht (seit V00.85.00)
+
+Seit **V00.85.00** (SB76, CWE-613, CWE-672, CWE-863) behandelt `demo-vaadin-rest-client` den
+beim Login übernommenen `RemoteUser` als Cache begrenzter Frische. Bis V00.84.30 galten Rollen
+und Berechtigungen des Logins für die ganze Sitzung, und eine `401` des Backends erzeugte nur
+einen Hinweistext: Ein am Backend herabgestufter, gelöschter oder abgemeldeter Benutzer behielt
+alle Ansichten, die die Vaadin-Schicht selbst entscheidet (Audit-Puffer, Admin- und
+Policy-Seiten), bis zum Ende der Sitzung – bei aktiver Nutzung bis zu zwölf Stunden.
+
+- `BackendSnapshotRevalidator` (eigener `VaadinServiceInitListener`, Priorität vor dem
+  `AuthorizationListener`) ruft vor einer Navigation zu einer nicht öffentlichen Route
+  `GET /api/me` auf, höchstens einmal je `demo.backend.revalidate-interval`
+  (`DEMO_BACKEND_REVALIDATE_INTERVAL`, Standard `PT30S`, `PT0S` = bei jeder Navigation); ein
+  Login gilt als Bestätigung. Eine `401` beendet die Sitzung, geänderte Rollen oder
+  Berechtigungen ersetzen den Cache vor der Entscheidung, ein nicht erreichbares Backend
+  verweigert die Navigation (Weiterleitung zur Login-Ansicht, die Sitzung bleibt bestehen).
+- Aktionen innerhalb einer geöffneten Ansicht, die die Vaadin-Schicht selbst entscheidet
+  (Aktualisieren und Filter der `AuditView`, „Try edit“ der `ResourcePolicyDemoView`, lokaler
+  Guard der `PermissionDemoCard`), rufen vorher `BackendSnapshotRevalidator.confirmCurrent()`
+  auf – gleiche Drosselung, gleiche Folgen. Ohne diesen Schritt hätte ein widerrufener
+  Administrator auf einer geöffneten Audit-Ansicht weiterhin neue Audit-Ereignisse abrufen
+  können.
+- `BackendSessionGuard` beendet die Sitzung bei jeder `401` aus einer Aktion
+  (`BackendOperationCard`, `AdminRolesView`): Token entfernen,
+  `VaadinSessionRevocation.endCurrentSession("BackendUnauthenticated")`, Neuladen der Seite
+  auf der Login-Ansicht in einer neuen Sitzung.
+- Endet eine Sitzung, meldet ein Session-Destroy-Listener ein noch gebundenes Token am Backend
+  ab.
+
+Kompatibilität: Nur das Demo-Modul ist betroffen; es ändert sich keine Bibliotheks-API.
+
 ---
 
 ## 14. Test-Infrastruktur

@@ -49,6 +49,10 @@ import eu.jsentinel.jcustos.audit.UserCreated;
 import eu.jsentinel.jcustos.audit.UserDeleted;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.PermissionGuard;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
+import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUser;
+import eu.jsentinel.jcustos.demo.restclient.security.BackendSnapshotRevalidator;
 import eu.jsentinel.jcustos.demo.restclient.views.MainView;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.UI;
@@ -60,6 +64,8 @@ import com.vaadin.flow.component.html.H1;
 import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.icon.VaadinIcon;
+import com.vaadin.flow.component.notification.Notification;
+import com.vaadin.flow.component.notification.NotificationVariant;
 import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.textfield.TextField;
@@ -83,12 +89,23 @@ import java.util.Set;
  * navigation, session, action) — not the backend's. To inspect the
  * backend's audit log, the corresponding {@code demo-vaadin} application
  * runs the same view against its own ring buffer.
+ * <p>
+ * SB76 (CWE-613, CWE-863): the Refresh button and the filters re-query the live ring buffer
+ * without navigating, so the navigation check never sees them. Each of them first confirms
+ * the session's user against the backend ({@link BackendSnapshotRevalidator#confirmCurrent()},
+ * throttled like the navigation check) and re-reads the buffer only when the confirmed user
+ * still holds {@value #PERMISSION}. A user the backend has revoked loses the session; one
+ * whose rights were narrowed is sent back to the home view; without the backend's answer the
+ * grid is emptied rather than refreshed with the cached rights.
  */
 @Route(AuditView.NAV)
-@RequiresPermission("audit:read")
+@RequiresPermission(AuditView.PERMISSION)
 public class AuditView extends Composite<VerticalLayout> {
 
   public static final String NAV = "audit";
+
+  /** The permission this view requires - on the route and before every re-read. */
+  public static final String PERMISSION = "audit:read";
 
   private static final DateTimeFormatter TIMESTAMP =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
@@ -135,7 +152,8 @@ public class AuditView extends Composite<VerticalLayout> {
     grid.addColumn(AuditView::subjectOf).setHeader("Subject").setWidth("14em").setFlexGrow(0);
     grid.addColumn(AuditView::summaryOf).setHeader("Detail").setFlexGrow(1);
 
-    refresh();
+    // the navigation that builds this view has just been confirmed (BackendSnapshotRevalidator)
+    reload();
   }
 
   private HorizontalLayout buildToolbar() {
@@ -160,7 +178,35 @@ public class AuditView extends Composite<VerticalLayout> {
     return toolbar;
   }
 
+  /**
+   * SB76: an in-view re-read. Confirms the session's user against the backend first and
+   * re-reads only for a user that still holds {@value #PERMISSION}.
+   */
   private void refresh() {
+    boolean confirmed = BackendSnapshotRevalidator.confirmCurrent()
+        .fold(this::stillAllowed, unconfirmed -> false);
+    if (confirmed) {
+      reload();
+    } else {
+      // nothing read with rights the backend has not confirmed stays on the screen
+      grid.setItems(List.of());
+      rowCount.setText("Not refreshed: the backend did not confirm your access.");
+    }
+  }
+
+  private boolean stillAllowed(RemoteUser user) {
+    if (PermissionGuard.hasPermission(user, new PermissionName(PERMISSION))) {
+      return true;
+    }
+    Notification notification = Notification.show(
+        "Your rights have changed - the audit log is no longer available to you.",
+        4000, Notification.Position.TOP_CENTER);
+    notification.addThemeVariants(NotificationVariant.LUMO_ERROR);
+    UI.getCurrent().navigate(MainView.class);
+    return false;
+  }
+
+  private void reload() {
     JCustosAuditService audit = JCustosServiceResolver.securityAuditService();
     Class<? extends AuditEvent> selectedType = typeFilter.getValue();
     String subject = subjectFilter.getValue() == null ? null : subjectFilter.getValue().trim();

@@ -23,7 +23,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUser;
-import eu.jsentinel.jcustos.demo.restclient.security.ClientJCustosContext;
+import eu.jsentinel.jcustos.demo.restclient.security.BackendSnapshotRevalidator;
 import eu.jsentinel.jcustos.demo.restclient.security.DemoPolicyInitListener;
 import eu.jsentinel.jcustos.demo.restclient.security.resource.DemoDocument;
 import eu.jsentinel.jcustos.demo.restclient.security.resource.DemoDocumentStore;
@@ -69,6 +69,12 @@ import java.util.Set;
  *
  * <p>This view itself is open to every authenticated role — the
  * resource-based filtering is performed per click, not per route.
+ *
+ * <p>SB76 (CWE-613, CWE-863): a click does not navigate, so the navigation check of the
+ * cached user never sees it. Each "Try edit" therefore confirms the session's user against
+ * the backend first ({@link BackendSnapshotRevalidator#confirmCurrent()}, throttled like the
+ * navigation check) and evaluates the policy with the user the backend confirmed - never with
+ * the roles of the login. Without a confirmation nothing is evaluated.
  */
 @Route(ResourcePolicyDemoView.NAV)
 @RequiresRole({"ROLE_ADMIN", "ROLE_EDITOR", "ROLE_VIEWER"})
@@ -113,15 +119,20 @@ public class ResourcePolicyDemoView extends Composite<Div> {
   }
 
   private static void attemptEdit(DemoDocument doc) {
-    PolicyContext policyContext = buildPolicyContext(doc.id());
+    // SB76: the revoked user loses the session, an unreachable backend decides nothing
+    BackendSnapshotRevalidator.confirmCurrent().peek(user -> evaluate(doc, user));
+  }
+
+  private static void evaluate(DemoDocument doc, RemoteUser user) {
+    PolicyContext policyContext = buildPolicyContext(doc.id(), user);
     PolicyDecision decision = JCustosServiceResolver.policyRegistry()
         .evaluate(DemoPolicyInitListener.POLICY_DOCUMENT_OWNER_OR_ADMIN, policyContext);
     publishAudit(decision, policyContext);
     showNotification(doc, decision);
   }
 
-  private static PolicyContext buildPolicyContext(String docId) {
-    Optional<JCustosSubject> subject = currentJCustosSubject();
+  private static PolicyContext buildPolicyContext(String docId, RemoteUser user) {
+    Optional<JCustosSubject> subject = Optional.of(toJCustosSubject(user));
     ResourceRef ref = new ResourceRef(DemoDocumentResolver.RESOURCE_TYPE, docId);
     AccessContext access = new AccessContext(
         subject,
@@ -133,10 +144,6 @@ public class ResourcePolicyDemoView extends Composite<Div> {
         access,
         DemoPolicyInitListener.POLICY_DOCUMENT_OWNER_OR_ADMIN,
         ref);
-  }
-
-  private static Optional<JCustosSubject> currentJCustosSubject() {
-    return ClientJCustosContext.user().map(ResourcePolicyDemoView::toJCustosSubject);
   }
 
   private static JCustosSubject toJCustosSubject(RemoteUser user) {

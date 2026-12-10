@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendClientProvider;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendException;
 import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUserEntry;
+import eu.jsentinel.jcustos.demo.restclient.security.BackendSessionGuard;
 import eu.jsentinel.jcustos.demo.restclient.security.ClientJCustosContext;
 import eu.jsentinel.jcustos.demo.restclient.views.MainView;
 import com.vaadin.flow.component.Composite;
@@ -54,9 +55,11 @@ import java.util.List;
  * <p>
  * Restricted by {@code @RequiresPermission("admin:roles")}. The backend
  * grants {@code admin:roles} to {@code ROLE_ADMIN}; it arrives on the
- * {@code RemoteUser} snapshot at login time, so the framework's
- * {@code AuthorizationListener} reroutes non-admin subjects before this
- * view renders.
+ * {@code RemoteUser} snapshot at login time and is confirmed against the
+ * backend before navigations ({@code BackendSnapshotRevalidator}, SB76), so
+ * the framework's {@code AuthorizationListener} reroutes non-admin subjects
+ * before this view renders. A {@code 401} from any backend call ends the
+ * session ({@link BackendSessionGuard}).
  */
 @Route(AdminRolesView.NAV)
 @RequiresPermission("admin:roles")
@@ -141,10 +144,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       success("Deleted user " + username + ".");
       refresh();
     } catch (BackendException ex) {
+      if (endSessionIfRevoked(ex)) {
+        return;
+      }
       warn(switch (ex.kind()) {
         case Forbidden -> "Backend denied the deletion (forbidden).";
         case NotFound -> "User not found.";
-        case Unauthenticated -> "Session expired — please sign in again.";
         default -> "Backend error: " + ex.getMessage();
       });
     }
@@ -206,11 +211,13 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       dialog.close();
       refresh();
     } catch (BackendException ex) {
+      if (endSessionIfRevoked(ex)) {
+        return;
+      }
       warn(switch (ex.kind()) {
         case Conflict -> "Username already exists.";
         case BadRequest -> "Backend rejected the input.";
         case Forbidden -> "Backend denied the creation (forbidden).";
-        case Unauthenticated -> "Session expired — please sign in again.";
         default -> "Backend error: " + ex.getMessage();
       });
     }
@@ -248,11 +255,13 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       success("Role of " + updated.username() + " is now " + updated.role() + ".");
       refresh();
     } catch (BackendException ex) {
+      if (endSessionIfRevoked(ex)) {
+        return;
+      }
       warn(switch (ex.kind()) {
         case Forbidden -> "Backend denied the change (forbidden).";
         case NotFound -> "User not found.";
         case BadRequest -> "Backend rejected the role.";
-        case Unauthenticated -> "Session expired — please sign in again.";
         default -> "Backend error: " + ex.getMessage();
       });
     }
@@ -269,8 +278,26 @@ public class AdminRolesView extends Composite<VerticalLayout> {
       grid.setItems(users);
     } catch (BackendException ex) {
       grid.setItems(List.of());
+      if (endSessionIfRevoked(ex)) {
+        return;
+      }
       warn("Could not load users: " + ex.getMessage());
     }
+  }
+
+  /**
+   * SB76 (CWE-613): a {@code 401} means the backend has revoked this session's token - the
+   * administrator was demoted, deleted or signed out there. The session ends and the browser
+   * goes to the login view; a hint alone would leave the cached rights in place.
+   *
+   * @return {@code true} when the session was ended
+   */
+  private static boolean endSessionIfRevoked(BackendException ex) {
+    if (ex.kind() != BackendException.Kind.Unauthenticated) {
+      return false;
+    }
+    BackendSessionGuard.onUnauthenticated();
+    return true;
   }
 
   private static void success(String message) {

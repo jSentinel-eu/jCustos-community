@@ -1,1 +1,2 @@
 eu.jsentinel.jcustos.demo.restclient.security.DemoPolicyInitListener
+eu.jsentinel.jcustos.demo.restclient.security.BackendSnapshotRevalidator

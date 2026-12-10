@@ -53,6 +53,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * </ul>
  * No hand-written {@code META-INF/services/*} files for those SPIs.
  * <p>
+ * SB76 (CWE-613): the {@code RemoteUser} those services cache is kept in step with the
+ * backend by {@link BackendSnapshotRevalidator}, a {@code VaadinServiceInitListener} of its
+ * own next to this one: it confirms the cached user before navigations (and, through
+ * {@link BackendSnapshotRevalidator#confirmCurrent()}, before in-view actions the Vaadin tier
+ * decides itself), ends the session on
+ * a {@code 401} and signs a remaining token out at the backend when the session ends. It is
+ * registered separately because this listener's bootstrap runs once per JVM, while the
+ * revalidation has to be attached to every service instance.
+ * <p>
  * The bootstrap that {@link #serviceInit(ServiceInitEvent)} runs shows the V00.73 way:
  * one fluent call to {@link VaadinSecurity#bootstrap()}, the
  * {@code VaadinJCustosStarter.developmentDefaults()} profile, and a

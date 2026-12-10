@@ -423,6 +423,19 @@ failures in 15 minutes), but that only slows a single browser down - it
 still gets about 210 failures an hour through, and successful sign-ins are
 not throttled there at all. Only the property above removes the shared
 counter.
+
+The roles and permissions the UI decides with are a cache of what the
+backend said (SB76, since 00.85.00). Before a navigation to a non-public
+route the tier confirms them through `GET /api/me` once they are older than
+`demo.backend.revalidate-interval` (default `PT30S`): a demoted or deleted
+user's next navigation ends the session, changed rights replace the cache,
+and an unreachable backend refuses the navigation instead of falling back to
+the cache. Actions inside an open view that the tier decides itself (the
+audit view's refresh and filters, the policy and permission demos) confirm
+the user the same way, under the same throttle, before they run. Any `401`
+from an action ends the Vaadin session as well, and a session that ends
+signs its token out at the backend.
+
 Walkthrough: [`docs/demo-vaadin-rest-client.md`](docs/v00.50.00/demo-vaadin-rest-client.md).
 
 ### `demo-standalone` — Interactive CLI

@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.demo.restclient.backend.BackendClientProvider;
 import eu.jsentinel.jcustos.demo.restclient.backend.BackendException;
 import eu.jsentinel.jcustos.demo.restclient.backend.RemoteAdminStatus;
 import eu.jsentinel.jcustos.demo.restclient.backend.RemoteDocument;
+import eu.jsentinel.jcustos.demo.restclient.security.BackendSessionGuard;
 import eu.jsentinel.jcustos.demo.restclient.security.ClientJCustosContext;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.button.Button;
@@ -39,6 +40,10 @@ import java.util.List;
  * the {@code 200} comes from there. Demonstrates that even if the UI
  * shows the button (e.g. by intent or by mistake), the backend remains
  * the security boundary.
+ * <p>
+ * A {@code 401} means the backend has revoked the session's token - the user was demoted,
+ * deleted or signed out there. The card then ends the Vaadin session through
+ * {@link BackendSessionGuard} and sends the browser to the login view (SB76).
  */
 public class BackendOperationCard extends Composite<VerticalLayout> {
 
@@ -107,7 +112,9 @@ public class BackendOperationCard extends Composite<VerticalLayout> {
     } catch (BackendException ex) {
       switch (ex.kind()) {
         case Forbidden       -> err("403 — backend denied: missing permission");
-        case Unauthenticated -> err("401 — session expired, please log in");
+        // SB76 (CWE-613): the backend no longer accepts the token - end the session
+        // instead of leaving the user signed in with the cached roles.
+        case Unauthenticated -> BackendSessionGuard.onUnauthenticated();
         case NotFound        -> err("404 — resource not found");
         case BadRequest      -> err("400 — bad request");
         case Conflict        -> err("409 — conflict");

@@ -32,6 +32,14 @@ import java.util.Set;
  * {@code AuthorizationListener} and {@code PermissionGuard} locally
  * without round-tripping for every UI decision. The server remains
  * authoritative for mutating actions — see {@code BackendOperationCard}.
+ * <p>
+ * SB76 (CWE-613): the snapshot is a cache of bounded freshness. The Vaadin
+ * tier confirms it with the backend before a navigation, and before an action
+ * inside an open view that the tier decides itself, once it is older than
+ * the revalidation interval ({@code BackendSnapshotRevalidator}, 30 seconds by
+ * default), replaces it when the backend reports other roles or permissions,
+ * and discards it with the session on every {@code 401}
+ * ({@code BackendSessionGuard}).
  */
 public record RemoteUser(
     String subjectId,

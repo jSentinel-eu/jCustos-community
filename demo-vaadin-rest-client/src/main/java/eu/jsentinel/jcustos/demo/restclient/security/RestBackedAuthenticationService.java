@@ -37,7 +37,9 @@ import java.time.Instant;
  * On a successful login the returned token + {@link RemoteUser} are
  * stored in {@link ClientJCustosContext} so subsequent calls
  * ({@code loadSubject}, {@code SubjectStore.currentSubject(...)}) return
- * them without another round-trip.
+ * them without another round-trip. The user is a cache: from then on
+ * {@link BackendSnapshotRevalidator} confirms it with the backend before
+ * navigations and before in-view actions the UI decides itself (SB76).
  * <p>
  * Repeated failures are throttled locally, but not from here: since 00.84.00
  * the library {@code LoginView} runs the complete {@code LoginAttemptPolicy}

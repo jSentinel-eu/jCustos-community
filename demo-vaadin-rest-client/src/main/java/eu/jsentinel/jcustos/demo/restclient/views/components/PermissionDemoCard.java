@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.demo.restclient.views.components;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.PermissionGuard;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
+import eu.jsentinel.jcustos.demo.restclient.security.BackendSnapshotRevalidator;
 import eu.jsentinel.jcustos.demo.restclient.security.ClientJCustosContext;
 import eu.jsentinel.jcustos.demo.restclient.security.DemoPolicyInitListener;
 import eu.jsentinel.jcustos.starter.ui.SecuredUi;
@@ -38,6 +39,10 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
  * Pattern A vs Pattern B for the cached {@link eu.jsentinel.jcustos.demo.restclient.backend.RemoteUser}
  * snapshot — purely a UX device. Mutating actions still go through
  * {@link BackendOperationCard} so the server has the final word.
+ * <p>
+ * SB76 (CWE-613): the local guard of Pattern B decides on click, which is no navigation.
+ * It confirms the session's user against the backend first
+ * ({@link BackendSnapshotRevalidator#confirmCurrent()}) and guards with the confirmed user.
  */
 public class PermissionDemoCard extends Composite<VerticalLayout> {
 
@@ -122,15 +127,16 @@ public class PermissionDemoCard extends Composite<VerticalLayout> {
   }
 
   private static Button buildGuardedButton(PermissionName perm, String label) {
-    Button button = new Button(label + " (" + perm.value() + ")", e -> {
-      var subject = ClientJCustosContext.user().orElse(null);
-      try {
-        PermissionGuard.requirePermission(subject, perm);
-        success(perm);
-      } catch (AccessDeniedException ex) {
-        denied(perm);
-      }
-    });
+    Button button = new Button(label + " (" + perm.value() + ")", e ->
+        // SB76: guard with the user the backend has just confirmed, not the login's snapshot
+        BackendSnapshotRevalidator.confirmCurrent().peek(subject -> {
+          try {
+            PermissionGuard.requirePermission(subject, perm);
+            success(perm);
+          } catch (AccessDeniedException ex) {
+            denied(perm);
+          }
+        }));
     button.addThemeVariants(ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_SMALL);
     return button;
   }

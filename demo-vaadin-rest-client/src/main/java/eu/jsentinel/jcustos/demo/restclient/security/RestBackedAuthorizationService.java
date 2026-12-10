@@ -25,9 +25,17 @@ import eu.jsentinel.jcustos.demo.restclient.backend.RemoteUser;
 import java.util.Objects;
 
 /**
- * Authorization data is delivered by the backend at login time and stored
- * on the {@link RemoteUser} snapshot. This service simply returns the
- * snapshot — no further round-trips per UI decision.
+ * Authorization data is delivered by the backend and cached on the
+ * {@link RemoteUser} snapshot. This service returns the snapshot, so a UI
+ * decision itself costs no round-trip.
+ * <p>
+ * SB76 (CWE-613): the snapshot is a cache of bounded freshness, not a grant
+ * of its own. {@link BackendSnapshotRevalidator} confirms it with the backend
+ * before a navigation, and before an in-view action the UI decides itself
+ * ({@link BackendSnapshotRevalidator#confirmCurrent()}), once it is older than
+ * its interval (30 seconds by default) and replaces it when the roles or permissions changed; any
+ * {@code 401} of the backend - at a revalidation or from an action - ends the
+ * session through {@link BackendSessionGuard} and discards the snapshot.
  */
 @JCustosAutoService(AuthorizationService.class)
 public class RestBackedAuthorizationService implements AuthorizationService<RemoteUser> {
