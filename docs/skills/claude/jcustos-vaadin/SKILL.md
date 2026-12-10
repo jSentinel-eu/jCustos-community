@@ -433,14 +433,19 @@ in `JCustosBootstrapInitListener` and recompile.
 
 The listener also calls `VaadinJCustosStarter.serviceInit(event,
 {{SUBJECT_PREFIX}}LoginView.class)` for every Vaadin service: one call
-that installs the reference error handler (JS-SEC-067) and - once a
-`JCustosVersionStore` is registered, as the hardening layer does - the
-security-version check on every request path and, for an
-`ObservableJCustosVersionStore`, its proactive reaction (R8). Do not add
-init listeners of your own for these parts.
+that installs the reference error handler (JS-SEC-067), the
+security-version check on every request path - it checks against the
+`JCustosVersionStore` registered at the time of the request, as the
+hardening layer registers one - and, for an
+`ObservableJCustosVersionStore` registered before the call, its proactive
+reaction (R8). Keep the bootstrap and this call in the one listener,
+bootstrap first; do not add init listeners of your own for these parts.
+A registered store without the check is reported as
+`vaadin/version-enforcer-missing` and with a WARN line at the first login
+(SB91).
 
 Without the hardening layer no `JCustosVersionStore` is registered, so
-the security-version check is not installed. A role change still
+the security-version check passes every request. A role change still
 reaches open sessions in this layer: `/admin/roles` revokes the user's
 session records and the authorisation service reads the roles from the
 directory on every check (SB31, see "Role changes end the user's

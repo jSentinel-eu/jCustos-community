@@ -16,6 +16,8 @@ import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import eu.jsentinel.jcustos.dx.diagnostics.DiagnosticContributor;
 import eu.jsentinel.jcustos.dx.diagnostics.DiagnosticReportBuilder;
 import eu.jsentinel.jcustos.dx.diagnostics.ServiceWarning;
+import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
+import com.vaadin.flow.server.VaadinService;
 
 import java.util.Optional;
 
@@ -38,6 +40,12 @@ import java.util.Optional;
  *       rendered in, carries a restriction (SB62). A visitor that restriction denies gets
  *       Vaadin's built-in error page instead of the error view. One finding per error view;
  *       the bootstrap reports it as a warning, and as an error in STRICT and PRODUCTION.</li>
+ *   <li>{@code vaadin/version-enforcer-missing} — a {@code JCustosVersionStore} is registered,
+ *       but no {@code JCustosVersionEnforcerListener} is registered on the current
+ *       {@code VaadinService} ({@link VersionEnforcement}), so security-version drift is not
+ *       enforced (SB91). Needs a current {@code VaadinService}; without one it stays silent.
+ *       The bootstrap does not report it: in the documented order
+ *       {@code VaadinJCustosStarter.serviceInit(...)} runs after {@code install()}.</li>
  * </ul>
  * The two {@code -unresolved} rules and {@code vaadin/error-view-restricted} need Vaadin's
  * route registry. Where it cannot be read - {@code inspect()} called without a current
@@ -124,6 +132,53 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
           + "any restriction from the error view itself: @ParentLayout must not point into a "
           + "restricted application shell.";
 
+  /**
+   * Finding code: a {@code JCustosVersionStore} is registered, but no
+   * {@code JCustosVersionEnforcerListener} on the current {@code VaadinService} (SB91, CWE-636,
+   * CWE-613).
+   *
+   * @since 00.85.00
+   */
+  public static final String VERSION_ENFORCER_MISSING = "vaadin/version-enforcer-missing";
+
+  /**
+   * Message of {@link #VERSION_ENFORCER_MISSING}.
+   *
+   * @since 00.85.00
+   */
+  public static final String VERSION_ENFORCER_MISSING_MESSAGE =
+      "A JCustosVersionStore is registered, but no JCustosVersionEnforcerListener is registered "
+          + "on this VaadinService; security-version drift is not enforced.";
+
+  /**
+   * Suggested fix of {@link #VERSION_ENFORCER_MISSING}.
+   *
+   * @since 00.85.00
+   */
+  public static final String VERSION_ENFORCER_MISSING_FIX =
+      "Call VaadinJCustosStarter.serviceInit(event, LoginView.class) after "
+          + "VaadinSecurity.bootstrap()...install(), in the same VaadinServiceInitListener, or "
+          + "register a JCustosVersionEnforcerListener with register(event).";
+
+  /**
+   * Code of the INFO the bootstrap adds to the runtime report when it registers a
+   * {@code JCustosVersionStore} on a service that has no {@code JCustosVersionEnforcerListener}
+   * yet (SB91): the store is enforced only once the listener is registered.
+   *
+   * @since 00.85.00
+   */
+  public static final String VERSION_ENFORCEMENT_NEEDS_LISTENER =
+      "vaadin/version-enforcement-needs-listener";
+
+  /**
+   * Message of {@link #VERSION_ENFORCEMENT_NEEDS_LISTENER}.
+   *
+   * @since 00.85.00
+   */
+  public static final String VERSION_ENFORCEMENT_NEEDS_LISTENER_MESSAGE =
+      "The JCustosVersionStore is registered; enforcement requires "
+          + "VaadinJCustosStarter.serviceInit(...) or a registered JCustosVersionEnforcerListener.";
+
   /** ServiceLoader requires a public no-arg constructor. */
   public VaadinDiagnosticContributor() {
   }
@@ -178,6 +233,19 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
           "route-name check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage(),
           "Inspect JCustosServiceResolver state."));
     }
+    // SB91 (CWE-636, CWE-613): a store without the listener that compares the login snapshot
+    // with it looks like a working check, but a revoked subject keeps its session.
+    try {
+      if (versionEnforcerMissing()) {
+        builder.addWarning(new ServiceWarning(
+            VERSION_ENFORCER_MISSING, VERSION_ENFORCER_MISSING_MESSAGE, VERSION_ENFORCER_MISSING_FIX));
+      }
+    } catch (RuntimeException e) {
+      builder.addWarning(new ServiceWarning(
+          "vaadin/rule-failed",
+          "version-enforcer check failed: " + e.getClass().getSimpleName() + ": " + e.getMessage(),
+          "Inspect JCustosServiceResolver state."));
+    }
     // SB62 (CWE-636, CWE-285): an error view under a restriction is not shown to a visitor
     // that restriction denies - the listener aborts the error navigation instead.
     ErrorViewRestrictionCheck.check().peek(restricted -> restricted.forEach(finding ->
@@ -185,6 +253,21 @@ public final class VaadinDiagnosticContributor implements DiagnosticContributor 
             ERROR_VIEW_RESTRICTED,
             ErrorViewRestrictionCheck.message(finding),
             ERROR_VIEW_RESTRICTED_FIX))));
+  }
+
+  /**
+   * Checks the rule {@link #VERSION_ENFORCER_MISSING} against the current {@code VaadinService}.
+   *
+   * @return {@code true} when a {@code JCustosVersionStore} is registered and the current
+   *     service carries no {@link VersionEnforcement} mark; {@code false} also when there is no
+   *     current service
+   * @since 00.85.00
+   */
+  public static boolean versionEnforcerMissing() {
+    VaadinService service = VaadinService.getCurrent();
+    return service != null
+        && JCustosServiceResolver.findJCustosVersionStore().isPresent()
+        && !VersionEnforcement.isRegistered(service);
   }
 
   /**

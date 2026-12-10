@@ -85,14 +85,16 @@ class VaadinJCustosServiceInitTest {
   }
 
   @Test
-  @DisplayName("no version store registered: only the error handler; no enforcer, no bridge")
-  void noVersionStore_errorHandlerOnly() {
+  @DisplayName("no version store registered yet: the enforcer (resolving the store per request) and the error handler; no bridge")
+  void noVersionStore_enforcerAndErrorHandler() {
     ServiceInitEvent event = new ServiceInitEvent(service);
 
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class);
 
-    assertEquals(EnumSet.of(Part.ERROR_HANDLER), parts);
-    assertTrue(enforcers(event).isEmpty());
+    // SB91: until 00.85.00 the enforcer was left out here, so a store registered afterwards
+    // was never enforced
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER), parts);
+    assertEquals(1, enforcers(event).size());
     assertInstanceOf(JCustosErrorHandler.class, errorHandlerOfANewSession(),
         "every session created afterwards gets the reference error handler");
   }
@@ -135,7 +137,7 @@ class VaadinJCustosServiceInitTest {
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class,
         Options.defaults().withoutErrorHandler());
 
-    assertTrue(parts.isEmpty(), parts.toString());
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER), parts, "SB91: the enforcer is always installed");
     assertFalse(errorHandlerOfANewSession() instanceof JCustosErrorHandler);
   }
 

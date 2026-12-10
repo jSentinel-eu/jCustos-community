@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.starter.profile;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
@@ -29,6 +30,8 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -43,15 +46,22 @@ import static java.util.Objects.requireNonNull;
  * {@link #install(ServiceInitEvent, Class, Options)} wires each part whose prerequisite is
  * there and logs, once per service, what it installed and what it skipped:
  * <ol>
- *   <li>{@link Part#VERSION_ENFORCER} - when a {@link JCustosVersionStore} is registered
- *       ({@code JCustosServiceResolver.findJCustosVersionStore()}):
- *       {@link JCustosVersionEnforcerListener#register(ServiceInitEvent)} with a
- *       {@link JCustosVersionEnforcer} over that store and the registered audit service. A
- *       drifted session is refused on navigation, client message, push message and download
- *       and sent to {@code rerouteTarget}.</li>
- *   <li>{@link Part#VERSION_CHANGE_BRIDGE} - when that store is an
- *       {@link ObservableJCustosVersionStore}: {@link VaadinJCustosVersionChangeBridge} ends the
- *       open sessions of a subject at once when its version changes (R8, JS-SEC-167).</li>
+ *   <li>{@link Part#VERSION_ENFORCER} - always:
+ *       {@link JCustosVersionEnforcerListener#register(ServiceInitEvent)} with a listener that
+ *       resolves the {@link JCustosVersionStore} ({@code JCustosServiceResolver.findJCustosVersionStore()})
+ *       and the registered audit service per check
+ *       ({@link JCustosVersionEnforcerListener#resolvingPerRequest}). A drifted session is
+ *       refused on navigation, client message, push message and download and sent to
+ *       {@code rerouteTarget}; while no store is registered the check passes every request.
+ *       Until 00.85.00 the listener was installed only when a store was registered at the
+ *       moment of this call, so a call ahead of the bootstrap left the check out without a
+ *       word (SB91).</li>
+ *   <li>{@link Part#VERSION_CHANGE_BRIDGE} - when a store is registered at the moment of this
+ *       call and it is an {@link ObservableJCustosVersionStore}:
+ *       {@link VaadinJCustosVersionChangeBridge} ends the open sessions of a subject at once
+ *       when its version changes (R8, JS-SEC-167). The bridge subscribes to the store, so it
+ *       needs the store now; an observable store registered later is reported with a WARN line
+ *       at the first login.</li>
  *   <li>{@link Part#ERROR_HANDLER} - unless {@link Options#withoutErrorHandler()}:
  *       {@link JCustosErrorHandler#install(ServiceInitEvent)} (JS-SEC-067).</li>
  *   <li>{@link Part#OIDC_SESSION_REGISTRY_CLEANUP} - when a registry was passed through
@@ -63,7 +73,8 @@ import static java.util.Objects.requireNonNull;
  * Call it from the application's {@code VaadinServiceInitListener}, after
  * {@code VaadinSecurity.bootstrap()...install()} - the bootstrap registers the version store
  * and the audit service the parts read - and once per service: every part registers
- * listeners on {@code event.getSource()}.
+ * listeners on {@code event.getSource()}. Keep both calls in one {@code VaadinServiceInitListener}:
+ * the {@code ServiceLoader} does not order two listeners.
  *
  * @since 00.84.00
  */
@@ -147,23 +158,26 @@ public final class VaadinJCustosServiceInit {
     requireNonNull(options, "options must not be null");
     Set<Part> installed = EnumSet.noneOf(Part.class);
 
+    // SB91 (CWE-636, CWE-613): the listener is always installed and resolves the store per
+    // check. Taking the store at this moment left the check out when this call ran ahead of
+    // the bootstrap that registers it, and nothing said so.
+    JCustosVersionEnforcerListener.resolvingPerRequest(registeredEnforcer(), rerouteTarget)
+        .register(event);
+    installed.add(Part.VERSION_ENFORCER);
     Optional<JCustosVersionStore> versionStore = JCustosServiceResolver.findJCustosVersionStore();
-    if (versionStore.isPresent()) {
-      JCustosVersionEnforcer enforcer = new JCustosVersionEnforcer(versionStore.get(),
+    if (versionStore.isEmpty()) {
+      HasLogger.staticLogger().debug("starter/version-store-absent: no JCustosVersionStore is "
+          + "registered yet; the security-version check resolves it per request, the change "
+          + "bridge is not installed");
+    } else if (versionStore.get() instanceof ObservableJCustosVersionStore observable) {
+      JCustosVersionEnforcer enforcer = new JCustosVersionEnforcer(observable,
           JCustosServiceResolver.securityAuditService());
-      new JCustosVersionEnforcerListener(enforcer, rerouteTarget).register(event);
-      installed.add(Part.VERSION_ENFORCER);
-      if (versionStore.get() instanceof ObservableJCustosVersionStore observable) {
-        new VaadinJCustosVersionChangeBridge(enforcer, rerouteTarget).register(event, observable);
-        installed.add(Part.VERSION_CHANGE_BRIDGE);
-      } else {
-        HasLogger.staticLogger().info("starter/version-change-bridge-skipped: the registered "
-            + "JCustosVersionStore is not an ObservableJCustosVersionStore; open sessions learn of "
-            + "a version change with their next request");
-      }
+      new VaadinJCustosVersionChangeBridge(enforcer, rerouteTarget).register(event, observable);
+      installed.add(Part.VERSION_CHANGE_BRIDGE);
     } else {
-      HasLogger.staticLogger().info("starter/version-enforcer-skipped: no JCustosVersionStore is "
-          + "registered, so the security-version check is not installed");
+      HasLogger.staticLogger().info("starter/version-change-bridge-skipped: the registered "
+          + "JCustosVersionStore is not an ObservableJCustosVersionStore; open sessions learn of "
+          + "a version change with their next request");
     }
 
     if (options.errorHandler()) {
@@ -179,6 +193,35 @@ public final class VaadinJCustosServiceInit {
 
     HasLogger.staticLogger().info("starter/service-init: installed {}", installed);
     return Collections.unmodifiableSet(installed);
+  }
+
+  /**
+   * The enforcer over the version store and the audit service registered at the moment of the
+   * call, or empty while no store is registered (SB91). The enforcer is kept while both stay
+   * the same, so a check does not build one per request.
+   */
+  static Supplier<Optional<JCustosVersionEnforcer>> registeredEnforcer() {
+    AtomicReference<ResolvedEnforcer> last = new AtomicReference<>();
+    return () -> {
+      Optional<JCustosVersionStore> store = JCustosServiceResolver.findJCustosVersionStore();
+      if (store.isEmpty()) {
+        return Optional.empty();
+      }
+      JCustosAuditService audit = JCustosServiceResolver.securityAuditService();
+      ResolvedEnforcer known = last.get();
+      if (known != null && known.store() == store.get() && known.audit() == audit) {
+        return Optional.of(known.enforcer());
+      }
+      ResolvedEnforcer fresh = new ResolvedEnforcer(store.get(), audit,
+          new JCustosVersionEnforcer(store.get(), audit));
+      last.set(fresh);
+      return Optional.of(fresh.enforcer());
+    };
+  }
+
+  /** An enforcer and the store and audit service it was built over. */
+  private record ResolvedEnforcer(JCustosVersionStore store, JCustosAuditService audit,
+                                  JCustosVersionEnforcer enforcer) {
   }
 
   /**

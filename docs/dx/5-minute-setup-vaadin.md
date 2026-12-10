@@ -149,7 +149,10 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   denial ends in the error view (JS-SEC-158).
 - **Version drift.** `VaadinJCustosStarter.serviceInit(event, MyLoginView.class)` registers
   `JCustosVersionEnforcerListener` on every request path - navigation, UIDL, WebSocket-only
-  push messages, downloads (JS-SEC-155) - as soon as a `JCustosVersionStore` is registered.
+  push messages, downloads (JS-SEC-155); it checks against the `JCustosVersionStore` registered
+  at the time of the request. The bootstrap alone registers the store but enforces nothing:
+  without the listener the diagnostics report `vaadin/version-enforcer-missing` and the first
+  login logs a WARN line (SB91).
   Register the store as an `ObservableJCustosVersionStore` and the open session of a user whose
   roles change ends at once instead of on the next click (R8, see below).
 - **An ended session ends for every tab.** Since 00.84.30 an idle timeout, an exceeded
@@ -200,14 +203,36 @@ public final class AppServiceInitListener implements VaadinServiceInitListener {
 
 | Part | Installed when |
 |---|---|
-| `JCustosVersionEnforcerListener` - drift refused on navigation, UIDL, push and download | a `JCustosVersionStore` is registered (`.sessions(s -> s.securityVersion(...))`, `META-INF/services`) |
-| `VaadinJCustosVersionChangeBridge` - drift acted on at once (R8) | that store is an `ObservableJCustosVersionStore` |
+| `JCustosVersionEnforcerListener` - drift refused on navigation, UIDL, push and download | always; it resolves the `JCustosVersionStore` (`.sessions(s -> s.securityVersion(...))`, `META-INF/services`) per request and passes every request while none is registered (since 00.85.00) |
+| `VaadinJCustosVersionChangeBridge` - drift acted on at once (R8) | a store is registered at the time of the call and it is an `ObservableJCustosVersionStore` |
 | `JCustosErrorHandler` on every new session | always, unless `Options.defaults().withoutErrorHandler()` |
 | `VaadinSessionRegistryCleanup` of the OIDC module | `Options.defaults().withOidcSessionRegistry(registry)` and `jCustos-identity-oidc-vaadin` on the class path |
 
 `serviceInit(...)` returns the installed parts and logs them (`starter/service-init: installed
 [...]`); a part whose prerequisite is missing is skipped with an INFO line. Hand-written init
 listeners for these parts are no longer needed - remove them, or the parts are registered twice.
+
+Keep the bootstrap and `serviceInit(...)` in **one** `VaadinServiceInitListener`, bootstrap first.
+The `ServiceLoader` does not order two listeners. Since 00.85.00 the security-version check works
+in either order, because it resolves the store per request, but the change bridge subscribes to
+the store when `serviceInit(...)` runs and is left out when the store comes later. A store
+without an enforcer is no longer silent (SB91):
+
+- `JCustosDiagnostics.inspect()` reports `vaadin/version-enforcer-missing` while a
+  `JCustosVersionStore` is registered and the current `VaadinService` has no
+  `JCustosVersionEnforcerListener`.
+- The first login that captures a version snapshot on such a service logs the WARN line
+  `JCustosVersion drift detection is inert: a JCustosVersionStore is registered and a login
+  snapshot is captured, but no JCustosVersionEnforcerListener is registered on this
+  VaadinService ...` - once per service. An observable store without the change bridge is
+  reported the same way (`starter/version-change-bridge-skipped: ...`, WARN).
+- The runtime report of `install()` carries the INFO
+  `vaadin/version-enforcement-needs-listener` next to the store, as a reminder that the store
+  is enforced only once the listener is registered.
+
+`JCustosVersionEnforcerListener.register(event)` marks the service. An application that attaches
+the listener to the service entry points entirely by hand calls
+`VersionEnforcement.markRegistered(event.getSource())` as well, or it receives the WARN line.
 
 ### Open sessions after a role change (R8, 00.84.00)
 

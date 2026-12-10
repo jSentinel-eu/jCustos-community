@@ -30,8 +30,12 @@ import java.time.Duration;
  *
  * <p>Adapter symmetry (Konzept §4.1):
  * <ul>
- *   <li>Vaadin — full consumption (policy / version / resolver /
- *       store via SessionManagementView).</li>
+ *   <li>Vaadin — policy / resolver / store via SessionManagementView; the
+ *       version store is enforced by {@code JCustosVersionEnforcerListener},
+ *       installed by {@code VaadinJCustosStarter.serviceInit(...)} or by hand.
+ *       The bootstrap alone registers the store but does not compare the
+ *       login snapshot with it (SB91); a store without the listener is
+ *       reported as {@code vaadin/version-enforcer-missing}.</li>
  *   <li>REST — full consumption: policy / version / resolver, and
  *       since 00.84.00 the store of {@code .storeBacked(...)}, which the
  *       REST filters read to refuse revoked sessions (JS-SEC-131).

@@ -31,8 +31,11 @@ import eu.jsentinel.jcustos.dx.vaadin.routes.SessionManagementContext;
 import eu.jsentinel.jcustos.dx.vaadin.routes.SessionManagementRoute;
 import eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext;
 import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
+import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
+import com.vaadin.flow.server.VaadinService;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -193,6 +196,9 @@ final class VaadinJCustosBootstrapImpl
     // (direct-set services, audit, sessions, roles, credentials, policies,
     // propagation, JWT) — identical across adapters — is hoisted into the base.
     applyCommonConfiguration(AdapterKind.VAADIN, services, warnings);
+
+    // SB91 (CWE-636, CWE-613): the store alone does not enforce anything.
+    noteVersionEnforcement(services, warnings);
 
     // V00.73 (Prompt 012 / Konzept §8.5): deterministic SecureRoute
     // cross-validation if discovery is opt-in.
@@ -381,6 +387,33 @@ final class VaadinJCustosBootstrapImpl
    *       application without a resolver does not boot.</li>
    * </ul>
    */
+  /**
+   * SB91 (CWE-636, CWE-613): the bootstrap registers the {@code JCustosVersionStore}, but only
+   * a {@code JCustosVersionEnforcerListener} compares the login snapshot with it. In the
+   * documented order {@code VaadinJCustosStarter.serviceInit(...)} installs the listener after
+   * {@code install()}, so a missing listener is not a finding here - the diagnostics
+   * ({@code vaadin/version-enforcer-missing}) and the first login report it. The runtime report
+   * carries the hint {@code vaadin/version-enforcement-needs-listener} (INFO) next to the store,
+   * unless the current service already has the listener.
+   */
+  private static void noteVersionEnforcement(List<RegisteredJCustosService> services,
+                                             List<JCustosBootstrapWarning> warnings) {
+    boolean storeRegistered = services.stream()
+        .anyMatch(service -> service.spi() == JCustosVersionStore.class);
+    if (!storeRegistered) {
+      return;
+    }
+    VaadinService current = VaadinService.getCurrent();
+    if (current != null && VersionEnforcement.isRegistered(current)) {
+      return;
+    }
+    warnings.add(new JCustosBootstrapWarning(
+        Severity.INFO,
+        VaadinDiagnosticContributor.VERSION_ENFORCEMENT_NEEDS_LISTENER,
+        VaadinDiagnosticContributor.VERSION_ENFORCEMENT_NEEDS_LISTENER_MESSAGE,
+        VaadinDiagnosticContributor.VERSION_ENFORCER_MISSING_FIX));
+  }
+
   private void checkSubjectIdResolver(List<JCustosBootstrapWarning> warnings) {
     VaadinDiagnosticContributor.subjectIdResolverProblem().ifPresent(message ->
         warnings.add(new JCustosBootstrapWarning(

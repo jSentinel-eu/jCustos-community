@@ -202,6 +202,38 @@ class JCustosVersionEnforcerListenerTest {
     assertThrows(NullPointerException.class,
         () -> new JCustosVersionEnforcerListener(
             new JCustosVersionEnforcer(versionStore, audit), null));
+    assertThrows(NullPointerException.class,
+        () -> JCustosVersionEnforcerListener.resolvingPerRequest(null, DummyLoginView.class));
+    assertThrows(NullPointerException.class,
+        () -> JCustosVersionEnforcerListener.resolvingPerRequest(Optional::empty, null));
+  }
+
+  @Test
+  @DisplayName("SB91: resolvingPerRequest - without an enforcer a drifted snapshot passes, the enforcer of the moment refuses it")
+  void resolvingPerRequest_usesTheEnforcerOfTheMoment() {
+    List<JCustosVersionEnforcer> registered = new ArrayList<>();
+    JCustosVersionEnforcerListener lazy = JCustosVersionEnforcerListener.resolvingPerRequest(
+        () -> registered.stream().findFirst(), DummyLoginView.class);
+    InMemoryVaadinSession session = bindSession();
+    VaadinJCustosVersionContext.record(session, ALICE, TenantId.DEFAULT,
+        JCustosVersion.INITIAL, "sid-91");
+    versionStore.increment(ALICE_KEY);
+
+    RecordingEvent beforeTheStore = new RecordingEvent();
+    VaadinSession.setCurrent(session);
+    lazy.beforeEnter(beforeTheStore);
+
+    assertNull(beforeTheStore.rerouteTarget, "no enforcer yet: the check passes");
+    assertTrue(VaadinJCustosVersionContext.current(session).isPresent(), "the snapshot stays");
+
+    registered.add(new JCustosVersionEnforcer(versionStore, audit));
+    RecordingEvent afterTheStore = new RecordingEvent();
+    VaadinSession.setCurrent(session);
+    lazy.beforeEnter(afterTheStore);
+
+    assertSame(DummyLoginView.class, afterTheStore.rerouteTarget,
+        "the enforcer registered after the listener refuses the drifted session");
+    assertEquals(1, audit.published.size());
   }
 
   private static InMemoryVaadinSession bindSession() {

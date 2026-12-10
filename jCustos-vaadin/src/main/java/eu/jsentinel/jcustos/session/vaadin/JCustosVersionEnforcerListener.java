@@ -37,6 +37,7 @@ import com.vaadin.flow.shared.Registration;
 
 import java.io.IOException;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -87,7 +88,16 @@ import static java.util.Objects.requireNonNull;
  * entry points. Applications that register by hand need the navigation listener on every
  * UI, {@code ServiceInitEvent.addRequestHandler(listener)} and
  * {@code ServiceInitEvent.addVaadinRequestInterceptor(listener)}; without the interceptor
- * a WebSocket-only push transport is checked on navigation only.
+ * a WebSocket-only push transport is checked on navigation only. They also call
+ * {@link VersionEnforcement#markRegistered(com.vaadin.flow.server.VaadinService)}:
+ * {@link #register(ServiceInitEvent)} sets that mark, and without it the login and the
+ * diagnostics report the version store as not enforced (SB91).
+ *
+ * <p><strong>Enforcer resolved per request.</strong> {@link #resolvingPerRequest} builds a
+ * listener that asks a supplier for the enforcer whenever a session with a recorded snapshot
+ * is checked, instead of taking it at construction. The starter uses it, so the check works
+ * however {@code VaadinJCustosStarter.serviceInit(...)} and the bootstrap that registers the
+ * version store are ordered (SB91). Without an enforcer the check passes the request.
  *
  * <p>The target route is supplied as a {@code Class<?>} so apps
  * keep type-safety with their {@code LoginView} subclass and so
@@ -99,7 +109,7 @@ import static java.util.Objects.requireNonNull;
 public final class JCustosVersionEnforcerListener
     implements BeforeEnterListener, RequestHandler, VaadinRequestInterceptor, HasLogger {
 
-  private final JCustosVersionEnforcer enforcer;
+  private final Supplier<Optional<JCustosVersionEnforcer>> enforcer;
   private final Class<? extends Component> rerouteTargetOnStale;
 
   /**
@@ -110,9 +120,40 @@ public final class JCustosVersionEnforcerListener
    */
   public JCustosVersionEnforcerListener(JCustosVersionEnforcer enforcer,
                                          Class<? extends Component> rerouteTargetOnStale) {
-    this.enforcer = requireNonNull(enforcer, "enforcer must not be null");
+    this(fixed(requireNonNull(enforcer, "enforcer must not be null")), rerouteTargetOnStale);
+  }
+
+  private JCustosVersionEnforcerListener(Supplier<Optional<JCustosVersionEnforcer>> enforcer,
+                                         Class<? extends Component> rerouteTargetOnStale) {
+    this.enforcer = enforcer;
     this.rerouteTargetOnStale = requireNonNull(rerouteTargetOnStale,
         "rerouteTargetOnStale must not be null");
+  }
+
+  /**
+   * A listener that resolves its enforcer per check (SB91): {@code enforcer} is asked whenever
+   * a session with a recorded snapshot is checked, so a version store registered after the
+   * listener is still enforced. While the supplier returns empty the check passes the request,
+   * as it does for a session without a snapshot. A supplier that throws is treated as a
+   * failed check - see the class description.
+   *
+   * @param enforcer             supplies the enforcer of the moment, or empty while no
+   *                             version store is registered; non-null, must not return
+   *                             {@code null}
+   * @param rerouteTargetOnStale navigation target for drifted sessions; non-null
+   * @return the listener; register it with {@link #register(ServiceInitEvent)}
+   * @since 00.85.00
+   */
+  public static JCustosVersionEnforcerListener resolvingPerRequest(
+      Supplier<Optional<JCustosVersionEnforcer>> enforcer,
+      Class<? extends Component> rerouteTargetOnStale) {
+    return new JCustosVersionEnforcerListener(
+        requireNonNull(enforcer, "enforcer must not be null"), rerouteTargetOnStale);
+  }
+
+  private static Supplier<Optional<JCustosVersionEnforcer>> fixed(JCustosVersionEnforcer enforcer) {
+    Optional<JCustosVersionEnforcer> always = Optional.of(enforcer);
+    return () -> always;
   }
 
   @Override
@@ -122,11 +163,15 @@ public final class JCustosVersionEnforcerListener
     if (snapshotOpt.isEmpty()) {
       return;
     }
+    Optional<JCustosVersionEnforcer> currentEnforcer = enforcer.get();
+    if (currentEnforcer.isEmpty()) {
+      return;
+    }
     VaadinJCustosVersionContext.Snapshot snapshot = snapshotOpt.get();
     String route = event.getNavigationTarget() == null
         ? null
         : event.getNavigationTarget().getName();
-    EnforcementOutcome outcome = enforcer.enforce(
+    EnforcementOutcome outcome = currentEnforcer.get().enforce(
         snapshot.subjectId(),
         snapshot.tenant(),
         snapshot.snapshot(),
@@ -157,7 +202,9 @@ public final class JCustosVersionEnforcerListener
   /**
    * Wires the listener into a service: the navigation listener on every UI, the request
    * handler for UIDL requests and the request interceptor for messages that arrive through
-   * the push channel (JS-SEC-155).
+   * the push channel (JS-SEC-155). Marks the service through
+   * {@link VersionEnforcement#markRegistered(com.vaadin.flow.server.VaadinService)}, so the
+   * login and the diagnostics know that the version store is enforced (SB91).
    *
    * @param event the service-init event of the application's {@code VaadinServiceInitListener}
    * @since 00.84.00
@@ -171,6 +218,7 @@ public final class JCustosVersionEnforcerListener
       Registration registration = ui.addBeforeEnterListener(this);
       ui.addDetachListener(detach -> registration.remove());
     });
+    VersionEnforcement.markRegistered(event.getSource());
   }
 
   /**
@@ -266,8 +314,12 @@ public final class JCustosVersionEnforcerListener
     if (snapshotOpt.isEmpty()) {
       return false;
     }
+    Optional<JCustosVersionEnforcer> currentEnforcer = enforcer.get();
+    if (currentEnforcer.isEmpty()) {
+      return false;
+    }
     VaadinJCustosVersionContext.Snapshot snapshot = snapshotOpt.get();
-    EnforcementOutcome outcome = enforcer.enforce(
+    EnforcementOutcome outcome = currentEnforcer.get().enforce(
         snapshot.subjectId(),
         snapshot.tenant(),
         snapshot.snapshot(),

@@ -25,9 +25,11 @@ defaults" to "V00.71 production hardening" in three concerns:
    (R8, JS-SEC-167), otherwise with the user's next request. No more
    "this user keeps using a role we just revoked until they log out."
    The layer-1 listener's `VaadinJCustosStarter.serviceInit(event, ...)`
-   installs the check and the proactive reaction as soon as this layer
-   registers the store — there is no init listener of its own any more
-   (JS-SEC-168). Since 00.84.30 the layer-1 role administration already
+   installs the check and the proactive reaction for the store this layer
+   registers — there is no init listener of its own any more
+   (JS-SEC-168). The bootstrap must run before that call in the same
+   listener, or the proactive reaction is left out; a store without the
+   check is reported as `vaadin/version-enforcer-missing` (SB91). Since 00.84.30 the layer-1 role administration already
    ends the affected user's sessions and the authorisation service reads
    the roles from the directory on every check (SB31); the version check
    of this layer also reaches sessions the inventory does not list and

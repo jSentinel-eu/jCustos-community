@@ -61,9 +61,11 @@ public sealed interface VaadinJCustosStarter
 
   /**
    * Wires the starter's service parts with the default options: the security-version check
-   * (when a version store is registered), its proactive reaction (when that store is an
-   * {@code ObservableJCustosVersionStore}) and the reference error handler. Call it from the
-   * application's {@code VaadinServiceInitListener}, after the bootstrap's {@code install()}:
+   * (always; it resolves the version store per request, SB91), its proactive reaction (when
+   * the store registered now is an {@code ObservableJCustosVersionStore}) and the reference
+   * error handler. Call it from the application's {@code VaadinServiceInitListener}, after the
+   * bootstrap's {@code install()} and in the same listener - the {@code ServiceLoader} does
+   * not order two listeners:
    * <pre>
    *   public void serviceInit(ServiceInitEvent event) {
    *     VaadinSecurity.bootstrap().use(VaadinJCustosStarter.productionDefaults()) ... .install();

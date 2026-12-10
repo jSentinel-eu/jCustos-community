@@ -129,7 +129,9 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
   /**
    * Subscribes the bridge to {@code store} and tracks every UI the service creates from now on.
    * The subscription ends when the service is destroyed, so a store that outlives the service
-   * - it is usually process-wide - does not keep the bridge.
+   * - it is usually process-wide - does not keep the bridge. Marks the service through
+   * {@link VersionEnforcement#markChangeBridgeRegistered(com.vaadin.flow.server.VaadinService)}
+   * (SB91).
    *
    * @param event the service-init event of the application's {@code VaadinServiceInitListener}
    * @param store the store whose changes the bridge acts on; the instance every version change
@@ -140,6 +142,7 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
     requireNonNull(event, "event must not be null");
     requireNonNull(store, "store must not be null");
     store.addListener(this);
+    VersionEnforcement.markChangeBridgeRegistered(event.getSource());
     Registration uiInit = event.getSource().addUIInitListener((UIInitListener) init -> track(init.getUI()));
     Registration destroy = event.getSource().addServiceDestroyListener(destroyed -> store.removeListener(this));
     return () -> {

@@ -31,10 +31,12 @@ import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.ObservableJCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionDecision;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
+import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinService;
@@ -151,6 +153,26 @@ public final class LoginSessionRotation {
    * silently inert.
    */
   private static final AtomicBoolean DRIFT_INERT_WARNED = new AtomicBoolean(false);
+
+  /**
+   * SB91: the beginning of the WARN line logged when a snapshot is captured on a service
+   * without a registered {@code JCustosVersionEnforcerListener}.
+   *
+   * @since 00.85.00
+   */
+  public static final String ENFORCER_MISSING_WARNING = "JCustosVersion drift detection is inert: "
+      + "a JCustosVersionStore is registered and a login snapshot is captured, but no "
+      + "JCustosVersionEnforcerListener is registered on this VaadinService";
+
+  /**
+   * SB91: the beginning of the WARN line logged when an observable version store is registered
+   * but no {@code VaadinJCustosVersionChangeBridge} on the service.
+   *
+   * @since 00.85.00
+   */
+  public static final String CHANGE_BRIDGE_MISSING_WARNING = "starter/version-change-bridge-skipped: "
+      + "the registered JCustosVersionStore is an ObservableJCustosVersionStore, but no "
+      + "VaadinJCustosVersionChangeBridge is registered on this VaadinService";
 
   private LoginSessionRotation() {
     throw new AssertionError("no instances");
@@ -558,6 +580,10 @@ public final class LoginSessionRotation {
    *       application's typed user, so skip.</li>
    *   <li>No active Vaadin session / no current subject — skip.</li>
    * </ol>
+   * With store and resolver in place, a service without a registered
+   * {@code JCustosVersionEnforcerListener} ({@link VersionEnforcement}) is reported with a
+   * WARN line once per service: the snapshot would never be compared (SB91). The login goes
+   * on, and the snapshot is captured all the same.
    * Any exception thrown by the resolver, the store, or
    * {@link VaadinJCustosVersionContext#record} is swallowed —
    * snapshot capture must never block the login flow.
@@ -584,6 +610,7 @@ public final class LoginSessionRotation {
         }
         return;
       }
+      warnWhenNotEnforced(storeOpt.get());
       Object subject = CurrentSubject.current().orElse(null);
       if (subject == null) {
         return;
@@ -606,5 +633,39 @@ public final class LoginSessionRotation {
       HasLogger.staticLogger().warn("JCustosVersion snapshot capture failed: {}",
           captureFailure.toString());
     }
+  }
+
+  /**
+   * SB91 (CWE-636, CWE-613): a store, a resolver and a snapshot look like a working check, but
+   * without the enforcer listener nobody compares the snapshot - a revoked subject keeps its
+   * session. Warns once per service; a service that cannot be determined is not judged.
+   */
+  private static void warnWhenNotEnforced(JCustosVersionStore store) {
+    VaadinService service = VaadinService.getCurrent();
+    if (service == null) {
+      return;
+    }
+    WarnedOnService warned = service.getContext()
+        .getAttribute(WarnedOnService.class, WarnedOnService::new);
+    if (!VersionEnforcement.isRegistered(service)) {
+      if (warned.enforcerMissing.compareAndSet(false, true)) {
+        HasLogger.staticLogger().warn(ENFORCER_MISSING_WARNING + ", so mid-session revocation "
+            + "will not be enforced. Call VaadinJCustosStarter.serviceInit(event, LoginView.class) "
+            + "after the bootstrap, in the same VaadinServiceInitListener.");
+      }
+    } else if (store instanceof ObservableJCustosVersionStore
+        && !VersionEnforcement.isChangeBridgeRegistered(service)
+        && warned.changeBridgeMissing.compareAndSet(false, true)) {
+      HasLogger.staticLogger().warn(CHANGE_BRIDGE_MISSING_WARNING + " (registered after "
+          + "VaadinJCustosStarter.serviceInit(...) ran?); open sessions learn of a version change "
+          + "with their next request only. Call VaadinJCustosStarter.serviceInit(...) after the "
+          + "bootstrap.");
+    }
+  }
+
+  /** The SB91 warnings already logged for one service. */
+  private static final class WarnedOnService {
+    private final AtomicBoolean enforcerMissing = new AtomicBoolean(false);
+    private final AtomicBoolean changeBridgeMissing = new AtomicBoolean(false);
   }
 }
