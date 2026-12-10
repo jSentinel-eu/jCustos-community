@@ -2,7 +2,7 @@
 name: jcustos-rest-hardening
 description: Layer-3 follow-up to `jcustos-rest` (and optionally `jcustos-rest-persistence`) — wires the V00.71 production-hardening features for REST: modern password hashing via Argon2id (`BouncyCastleHashingServices.modern()`), optional HIBP password-leak check, and Phase-4c JCustos-version drift detection via `RestJCustosVersionFilter` so revoking a role mid-session forces the affected user back to /api/auth/login on the next request (the existing token starts returning 401). Prerequisite: a project that already ran `jcustos-rest`. Use PROACTIVELY when the user mentions Argon2id REST, modern crypto REST, HIBP REST, drift detection REST, `RestJCustosVersionFilter`, "kick REST client out on role revoke", "production-ready REST jCustos", "REST V00.71 features". Adds 2 dependencies (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 4 new templates (`PasswordPreflight`, `VersionBumper`, `SubjectIdResolverImpl`, `DriftDetection` wiring), 2 replacement templates (`RestServer` swaps hashing + wires `.sessions(.securityVersion(...))` + integrates the `RestJCustosVersionFilter` ahead of every protected handler, `UsersHandler` calls `VersionBumper.bump(user)` after role mutations), 2 new META-INF/services entries.
 metadata:
-  jcustos-version: "00.84.30"
+  jcustos-version: "00.85.00"
 ---
 
 # jCustos REST hardening — layer 3

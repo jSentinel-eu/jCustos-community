@@ -2,7 +2,7 @@
 name: jcustos-migration
 description: Mechanical migration of a consumer project from jSentinel (com.svenruppert.jsentinel:jSentinel-*, packages com.svenruppert.jsentinel, up to V00.81.00) to jCustos (eu.jsentinel:jCustos-*, packages eu.jsentinel.jcustos, V00.81.10+). Use PROACTIVELY when a project depends on any com.svenruppert.jsentinel artifact, imports com.svenruppert.jsentinel.*, references JSentinel* types, jsentinel.* config keys, X-JSentinel-* webhook headers, or when the user mentions "migrate to jCustos", "jSentinel rebrand", "eu.jsentinel", "relocation warning" (Maven prints one when resolving the old coordinates at 00.81.10). Covers the GAV swap, the import/type/config renames, the operator-name mapping table, and the Eclipse-Store fresh-storage break. Wire formats are unchanged — signed envelopes, audit-chain exports and all protocol domain strings stay byte-identical.
 metadata:
-  jcustos-version: "00.84.30"
+  jcustos-version: "00.85.00"
 ---
 
 # jCustos migration (jSentinel → jCustos, V00.81.10)

@@ -2,7 +2,7 @@
 name: jcustos-standalone-persistence
 description: Layer-2 follow-up to the `jcustos-standalone` skill — swaps the in-memory stores for Eclipse-Store + replaces the plaintext admin/admin seed with the token-based first-admin bootstrap. The CLI gets a new "setup" command that prompts for the bootstrap token + admin credentials when `bootstrapRequired()` is true; the regular login command is blocked until then. User-directory persistence is **pluggable** — the default `EclipseStoreUserDirectoryPersistence` runs in its own `EmbeddedStorageManager` under `{{STORAGE_DIR}}/users`, independent of the framework storage; swap for JDBC / LDAP by implementing `UserDirectoryPersistence`. **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `Main`'s bootstrap; persistence ships a `PersistenceBootstrapExtension` picked up by `BootstrapBuilder.apply(...)`. Prerequisite: a project that already ran `jcustos-standalone`. Adds 1 dependency (`jCustos-persistence-eclipsestore`), 9 templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `PersistentUserDirectory`, `Main` delta, `StoredUser`, `UserDirectoryPersistence`, `EclipseStoreUserDirectoryPersistence`, `InMemoryUserDirectoryPersistence`).
 metadata:
-  jcustos-version: "00.84.30"
+  jcustos-version: "00.85.00"
 ---
 
 # jCustos Standalone persistence — layer 2

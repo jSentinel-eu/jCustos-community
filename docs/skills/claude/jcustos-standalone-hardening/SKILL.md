@@ -2,7 +2,7 @@
 name: jcustos-standalone-hardening
 description: Layer-3 follow-up to the `jcustos-standalone` skill — Argon2id hashing + optional HIBP + Phase-4c drift detection wired into the CLI's bootstrap chain. Drift detection in standalone is best-effort because the CLI's lifetime is usually one session; the bumper still runs on role mutations and the version store keeps state for the session. Prerequisite: a project that already ran `jcustos-standalone`. Adds 2 deps (`jCustos-crypto-bc`, `jCustos-credentials-hibp`), 4 new templates (`SubjectIdResolverImpl`, `VersionBumper`, `PasswordPreflight`, `Main` delta) + 2 META-INF/services.
 metadata:
-  jcustos-version: "00.84.30"
+  jcustos-version: "00.85.00"
 ---
 
 # jCustos Standalone hardening — layer 3

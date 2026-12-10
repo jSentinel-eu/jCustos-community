@@ -2,7 +2,7 @@
 name: jcustos-vaadin-rest-client
 description: Hybrid skill — patches the `jcustos-vaadin` output so the Vaadin frontend delegates authentication and authorization to an existing jCustos-secured REST backend (built with the `jcustos-rest` skill). Replaces the local `UserDirectory`-backed `AuthenticationService` with an HTTP-client variant that POSTs `/api/auth/login` and stores the returned Bearer token in the Vaadin session; replaces `AuthorizationService` so role/permission lookups consult `/api/whoami`; the `AdminRolesView` proxies its CRUD to the REST endpoints. Prerequisite: a project that already ran `jcustos-vaadin`. The REST backend URL is the only required slot. Adds NO new persistence (server holds the truth), removes the local `UserDirectory*` and `InMemoryUserDirectory` from the previous output (the Vaadin app no longer keeps users locally). Does NOT cover offline mode, retry policies, refresh-token rotation — those belong on the REST side or in a separate hardening skill.
 metadata:
-  jcustos-version: "00.84.30"
+  jcustos-version: "00.85.00"
 ---
 
 # jCustos Vaadin → REST backend — hybrid
