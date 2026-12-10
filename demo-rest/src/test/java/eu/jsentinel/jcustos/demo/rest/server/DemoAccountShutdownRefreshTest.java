@@ -68,8 +68,10 @@ class DemoAccountShutdownRefreshTest {
   @Test
   @DisplayName("ACTIVE -> DISABLED: refresh 401 + TokenRotated, no pair; login and issue refused")
   void disabledAccountCannotRefresh() throws IOException, InterruptedException {
-    assertEquals(OK.code(), client.login("editor", "editor").statusCode());
-    String refresh = issueRefreshToken("editor");
+    HttpResponse<String> login = client.login("editor", "editor");
+    assertEquals(OK.code(), login.statusCode());
+    String bearer = String.valueOf(DemoJson.decodeObject(login.body()).get("token"));
+    String refresh = issueRefreshToken(bearer);
     HttpResponse<String> beforeShutdown = refresh(refresh);
     assertEquals(OK.code(), beforeShutdown.statusCode(), "rotation works while ACTIVE");
     refresh = String.valueOf(DemoJson.decodeObject(beforeShutdown.body()).get("refreshToken"));
@@ -86,15 +88,19 @@ class DemoAccountShutdownRefreshTest {
 
     assertEquals(UNAUTHORIZED.code(), client.login("editor", "editor").statusCode(),
         "the password sign-in refuses the disabled account as well");
-    assertEquals(UNAUTHORIZED.code(), client.call("POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
-        "{\"subjectId\":\"editor\"}").statusCode(), "no new pair is issued");
-    assertEquals(OK.code(), refresh(issueRefreshToken("viewer")).statusCode(),
+    assertEquals(UNAUTHORIZED.code(), client.call("POST", DemoEndpoints.AUTH_TOKEN_ISSUE, bearer,
+        "{}").statusCode(), "no new pair is issued, not even with the session still at hand");
+    HttpResponse<String> viewer = client.login("viewer", "viewer");
+    assertEquals(OK.code(), viewer.statusCode());
+    assertEquals(OK.code(), refresh(issueRefreshToken(
+            String.valueOf(DemoJson.decodeObject(viewer.body()).get("token")))).statusCode(),
         "other accounts are not affected");
   }
 
-  private String issueRefreshToken(String subjectId) throws IOException, InterruptedException {
-    HttpResponse<String> issued = client.call("POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
-        "{\"subjectId\":\"" + subjectId + "\"}");
+  /** SB73: the pair is issued for the account the bearer token signed in. */
+  private String issueRefreshToken(String bearer) throws IOException, InterruptedException {
+    HttpResponse<String> issued = client.call("POST", DemoEndpoints.AUTH_TOKEN_ISSUE, bearer,
+        "{}");
     assertEquals(OK.code(), issued.statusCode());
     Map<String, Object> pair = DemoJson.decodeObject(issued.body());
     return String.valueOf(pair.get("refreshToken"));

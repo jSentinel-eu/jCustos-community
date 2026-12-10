@@ -61,8 +61,21 @@ import java.util.Map;
  * session's activity ({@link DemoSubjectResolver#recordActivity}) before it runs - that is,
  * only once the filter has accepted the request. A request refused with {@code 401} or
  * {@code 403} leaves the session's idle clock where it was.
+ * <p>
+ * SB73 (CWE-306, CWE-770), since 00.85.00: a request body larger than
+ * {@link #MAX_REQUEST_BODY_BYTES} is answered with {@code 413}, and
+ * {@code POST /api/auth/token/issue} sits behind the {@link RestAuthenticationFilter}. Public
+ * are only the bootstrap, login and JWT routes, the password-reset routes and the rotation
+ * and revocation of a refresh token, which presents the refresh token itself.
  */
 public final class DemoHttpRouter implements HttpHandler {
+
+  /**
+   * Largest request body the router reads (SB73, CWE-770): {@value} bytes (64 KiB). A larger
+   * body is answered with {@code 413} before any filter or handler runs; until 00.84.30 the
+   * body was read in full, whatever its size.
+   */
+  static final int MAX_REQUEST_BODY_BYTES = 64 * 1024;
 
   /** The class whose instance serves every protected route (JS-SEC-114). */
   private static final Class<DemoHandlers> HANDLER_CLASS = DemoHandlers.class;
@@ -139,7 +152,18 @@ public final class DemoHttpRouter implements HttpHandler {
         writeResponse(exchange, response);
         return;
       }
-      DemoHttpRequest request = readRequest(exchange);
+      byte[] body;
+      try (InputStream in = exchange.getRequestBody()) {
+        // SB73 (CWE-770): one byte past the limit is enough to know the body is too large
+        body = in.readNBytes(MAX_REQUEST_BODY_BYTES + 1);
+      }
+      if (body.length > MAX_REQUEST_BODY_BYTES) {
+        response.status(HttpStatus.CONTENT_TOO_LARGE.code());
+        response.body(HttpStatus.CONTENT_TOO_LARGE.reason());
+        writeResponse(exchange, response);
+        return;
+      }
+      DemoHttpRequest request = toRequest(exchange, body);
       // R5 (JS-SEC-066): one correlation scope per request, outermost - also for the bootstrap
       // handlers and the version filter, which audit outside the REST filters
       RestAuditCorrelation.run(request, () -> dispatch(request, response));
@@ -183,10 +207,6 @@ public final class DemoHttpRouter implements HttpHandler {
       handlers.consumePasswordReset(request, response);
       return;
     }
-    if (DemoEndpoints.AUTH_TOKEN_ISSUE.equals(path) && "POST".equals(method)) {
-      handlers.issueTokenPair(request, response);
-      return;
-    }
     if (DemoEndpoints.AUTH_TOKEN_REFRESH.equals(path) && "POST".equals(method)) {
       handlers.rotateTokenPair(request, response);
       return;
@@ -212,6 +232,13 @@ public final class DemoHttpRouter implements HttpHandler {
     }
     if (DemoEndpoints.LOGOUT.equals(path) && "POST".equals(method)) {
       authenticationFilter.requireAuthenticated(request, response, accepted(handlers::logout));
+      return;
+    }
+    // SB73 (CWE-306): a refresh-token pair only for the signed-in subject - until 00.84.30
+    // this route sat with the public ones and issued a pair for any subject id.
+    if (DemoEndpoints.AUTH_TOKEN_ISSUE.equals(path) && "POST".equals(method)) {
+      authenticationFilter.requireAuthenticated(request, response,
+          accepted(handlers::issueTokenPair));
       return;
     }
     // The "/api/documents/inspect" endpoint must be matched ahead of the
@@ -306,11 +333,8 @@ public final class DemoHttpRouter implements HttpHandler {
     response.body(HttpStatus.METHOD_NOT_ALLOWED.reason());
   }
 
-  private static DemoHttpRequest readRequest(HttpExchange exchange) throws IOException {
-    String body;
-    try (InputStream in = exchange.getRequestBody()) {
-      body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-    }
+  private static DemoHttpRequest toRequest(HttpExchange exchange, byte[] rawBody) {
+    String body = new String(rawBody, StandardCharsets.UTF_8);
     URI uri = exchange.getRequestURI();
     return DemoHttpRequest.fromHeaderLines(
         exchange.getRequestMethod(),

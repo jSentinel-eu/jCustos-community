@@ -126,14 +126,52 @@ not be moved into `jSentinel-core`, `jSentinel-vaadin`, or `jSentinel-rest`.
 
 | Method | Path                    | Authorization                    |
 |--------|-------------------------|----------------------------------|
-| POST   | `/api/login`            | anonymous                        |
+| GET    | `/api/bootstrap/status` | anonymous                        |
+| POST   | `/api/bootstrap/admin`  | bootstrap token in the body      |
+| POST   | `/api/login`            | anonymous, rate-limited per address |
+| POST   | `/api/jwt/demo`         | JWT in the `Authorization` header (self-authenticating) |
 | POST   | `/api/logout`           | authenticated                    |
 | GET    | `/api/me`               | authenticated                    |
 | GET    | `/api/operations`       | authenticated, filtered server-side |
 | GET    | `/api/documents`        | `@RequiresPermission("document:read")`   |
 | POST   | `/api/documents`        | `@RequiresPermission("document:create")` |
 | DELETE | `/api/documents/{id}`   | `@RequiresPermission("document:delete")` |
+| GET    | `/api/documents/inspect` | `@RequiresAnyPermission({"document:read", "document:create"})` |
+| GET    | `/api/owned-documents/{id}` | `@RequiresPolicy("document.owner-or-admin")` |
 | GET    | `/api/admin/status`     | `@RequiresPermission("admin:access")`    |
+| GET, POST | `/api/admin/users`   | `@RequiresPermission("admin:roles")`     |
+| PUT, DELETE | `/api/admin/users/{username}` | `@RequiresPermission("admin:roles")` |
+| GET    | `/api/audit`            | `@RequiresPermission("audit:read")`      |
+| POST   | `/api/admin/api-keys`   | `@RequiresPermission("admin:roles")`     |
+| POST   | `/api/admin/api-keys/revoke` | `@RequiresPermission("admin:roles")` |
+| POST   | `/api/password-reset/request` | anonymous, rate-limited per address and throttled per account |
+| POST   | `/api/password-reset/consume` | reset token in the body, rate-limited per address |
+| POST   | `/api/auth/token/issue` | authenticated; issues for the signed-in subject only |
+| POST   | `/api/auth/token/refresh` | refresh token in the body, rate-limited per address |
+| POST   | `/api/auth/token/revoke` | refresh token in the body, rate-limited per address |
+
+### Public routes and their bounds (SB73, NB03, since 00.85.00)
+
+- `POST /api/auth/token/issue` sits behind the `RestAuthenticationFilter`: no sign-in means
+  `401`, a `subjectId` in the body that is not the signed-in subject means `403`. The body may
+  be empty. Until 00.84.30 the route was anonymous and issued a pair for any subject id.
+- `POST /api/password-reset/request` answers every request alike - `200` with
+  `{"subjectId": "...", "status": "accepted"}` - whether the account exists, the request was
+  throttled or a link was issued. The plain token goes to the account holder's channel, the
+  `JCustosNotificationSender`; the demo wires a logging outbox that masks the token in the log
+  and is not reachable over HTTP. Until 00.84.30 the answer carried `token` and `expiresAt`, so
+  anybody who knew a user name could reset that account's password.
+- The insecure development switch `-Djcustos.demo.insecure-reset-token-echo=true` brings
+  `token` and `expiresAt` back for a throw-away local instance; the start logs a warning.
+  Never set it anywhere else.
+- The password-reset request, the password-reset consumption and the three refresh-token
+  routes count per client address (60 requests a minute per route group) and answer `429`
+  with `Retry-After` beyond that. A refused reset request does not retire the link the
+  account holder already has.
+- The router reads at most 64 KiB of request body and answers `413` beyond that; a
+  `subjectId` longer than 256 characters or containing a control character is a `400`.
+- A housekeeping thread purges expired refresh tokens and reset links every five minutes and
+  stops with the server.
 
 Permission-protected endpoints run through `RestAuthorizationFilter` from
 `jSentinel-rest`. The filter resolves the subject, scans the handler method

@@ -18,7 +18,6 @@ package eu.jsentinel.jcustos.demo.rest.server;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.accountlifecycle.InMemoryPasswordResetTokenStore;
-import eu.jsentinel.jcustos.accountlifecycle.LoggingNotificationSender;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
 import eu.jsentinel.jcustos.authentication.ApiKeyAuthenticationService;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
@@ -90,6 +89,9 @@ import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Demo REST server using only JDK APIs ({@link HttpServer}).
@@ -149,6 +151,16 @@ import java.util.Optional;
  * property no header is trusted (fail closed) and the start logs a warning. The server binds
  * to loopback only, so trusting {@code 127.0.0.1} lets every local process choose its
  * address; outside the demo, name the address of the tier, never a network.
+ * <p>
+ * SB73, NB03 (CWE-306, CWE-640, CWE-770), since 00.85.00: the public routes are bounded.
+ * {@code /api/auth/token/issue} requires a sign-in and issues for the signed-in subject only;
+ * the password-reset request no longer returns the token - it goes to the notification sender,
+ * a logging outbox here - unless the development switch
+ * {@value #INSECURE_RESET_TOKEN_ECHO_PROPERTY} is set; the password-reset and refresh-token
+ * routes count against a per-address limit of 60 requests a minute each ({@code 429} with
+ * {@code Retry-After}); request bodies are capped at 64 KiB ({@code 413}); and a
+ * housekeeping thread purges expired refresh tokens and reset links every five minutes until
+ * {@link #stop()}.
  */
 public final class DemoRestServer {
 
@@ -161,6 +173,27 @@ public final class DemoRestServer {
    */
   public static final String TRUSTED_PROXIES_PROPERTY = "jcustos.demo.rest.trusted-proxies";
 
+  /**
+   * Insecure development switch (SB73, NB03): {@value}. Set to {@code true}, the
+   * password-reset request answers with the plain token of an issued link and its expiry, as
+   * it did until 00.84.30 - whoever knows a user name can then reset that account's password.
+   * Off by default; the start logs a warning when it is on.
+   *
+   * @since 00.85.00
+   */
+  public static final String INSECURE_RESET_TOKEN_ECHO_PROPERTY =
+      "jcustos.demo.insecure-reset-token-echo";
+
+  /**
+   * Requests a minute that one client address may send to each public route group - the
+   * password-reset request, the password-reset consumption and the refresh-token routes
+   * (SB73): {@value}.
+   */
+  static final int PUBLIC_ENDPOINT_REQUESTS_PER_MINUTE = 60;
+
+  /** Interval of the purge of expired refresh tokens and reset links (SB73). */
+  static final Duration PURGE_INTERVAL = Duration.ofMinutes(5);
+
   /** Demo subjects are keyed on their user name - the key the version store is bumped on. */
   private static final SubjectIdResolver<DemoUser> DEMO_SUBJECT_IDS =
       user -> SubjectId.of(user.username());
@@ -172,11 +205,17 @@ public final class DemoRestServer {
   private final CredentialLifecycleService accountLifecycle;
   private final ApiKeyStore apiKeyStore;
   private final JCustosVersionStore versionStore;
+  private final TokenService tokenService;
+  private final PasswordResetService passwordResetService;
+  private final DemoNotificationOutbox notificationOutbox;
+  private final ScheduledExecutorService housekeeping;
 
   private DemoRestServer(HttpServer httpServer, int port,
                          RestSubjectResolver subjectResolver, SessionStore sessionStore,
                          CredentialLifecycleService accountLifecycle,
-                         ApiKeyStore apiKeyStore, JCustosVersionStore versionStore) {
+                         ApiKeyStore apiKeyStore, JCustosVersionStore versionStore,
+                         TokenService tokenService, PasswordResetService passwordResetService,
+                         DemoNotificationOutbox notificationOutbox) {
     this.httpServer = httpServer;
     this.port = port;
     this.subjectResolver = subjectResolver;
@@ -184,6 +223,54 @@ public final class DemoRestServer {
     this.accountLifecycle = accountLifecycle;
     this.apiKeyStore = apiKeyStore;
     this.versionStore = versionStore;
+    this.tokenService = tokenService;
+    this.passwordResetService = passwordResetService;
+    this.notificationOutbox = notificationOutbox;
+    // SB73 (CWE-770): expired records leave the stores on a timer, not only at their bound
+    this.housekeeping = Executors.newSingleThreadScheduledExecutor(runnable -> {
+      Thread thread = new Thread(runnable, "demo-rest-purge");
+      thread.setDaemon(true);
+      return thread;
+    });
+    long interval = PURGE_INTERVAL.toMillis();
+    housekeeping.scheduleWithFixedDelay(this::purgeExpired, interval, interval,
+        TimeUnit.MILLISECONDS);
+  }
+
+  /**
+   * Removes the expired refresh tokens and password-reset links (SB73). Runs every
+   * {@link #PURGE_INTERVAL}; a failure is logged and the next run tries again.
+   *
+   * @return the number of records removed
+   */
+  int purgeExpired() {
+    int purged = 0;
+    try {
+      purged += tokenService.purgeExpired();
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("Purge of expired refresh tokens failed: {}",
+          failure.getClass().getName());
+    }
+    try {
+      purged += passwordResetService.purgeExpired();
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("Purge of expired password-reset links failed: {}",
+          failure.getClass().getName());
+    }
+    return purged;
+  }
+
+  /** @return {@code true} once the purge thread has been shut down by {@link #stop()} */
+  boolean housekeepingStopped() {
+    return housekeeping.isShutdown();
+  }
+
+  /**
+   * @return whether {@value #INSECURE_RESET_TOKEN_ECHO_PROPERTY} is set to {@code true}
+   * @since 00.85.00
+   */
+  public static boolean insecureResetTokenEchoRequested() {
+    return Boolean.getBoolean(INSECURE_RESET_TOKEN_ECHO_PROPERTY);
   }
 
   public static DemoRestServer start(int port) throws IOException {
@@ -284,6 +371,9 @@ public final class DemoRestServer {
     // token-hash → record lookup actually matches. The SPI-resolved
     // PasswordHasher (PBKDF2 / Argon2id) is salted by design and would
     // produce a different hash every call — wrong tool for this job.
+    // SB73, NB03 (CWE-640): the token goes to the account holder's channel - here a
+    // logging outbox - never to the anonymous caller.
+    DemoNotificationOutbox notificationOutbox = new DemoNotificationOutbox();
     // SB17 (CWE-799): the request endpoint is unauthenticated, so the service
     // asks a throttle (RESET_REQUEST per subject and per client address)
     // before it retires the link a subject already holds.
@@ -291,7 +381,7 @@ public final class DemoRestServer {
         new InMemoryPasswordResetTokenStore(),
         new Sha256TokenHasher(),
         JCustosServiceResolver.securityAuditService(),
-        new LoggingNotificationSender())
+        notificationOutbox)
         .withAbuseDetection(new InMemoryAbuseDetectionService(
             AbuseLimitsPolicy.defaults(), JCustosServiceResolver.securityAuditService()));
     // V00.70 Phase-7c per-IP login rate limiting — 200 attempts per minute.
@@ -307,6 +397,13 @@ public final class DemoRestServer {
         new InMemoryRateLimitStore(),
         JCustosServiceResolver.securityAuditService(),
         200,
+        Duration.ofMinutes(1));
+    // SB73 (CWE-770): the password-reset and refresh-token routes are public too; one
+    // policy, a key per route group and client address, refused with 429 + Retry-After.
+    RateLimitPolicy publicEndpointRateLimit = new InMemoryRateLimitPolicy(
+        new InMemoryRateLimitStore(),
+        JCustosServiceResolver.securityAuditService(),
+        PUBLIC_ENDPOINT_REQUESTS_PER_MINUTE,
         Duration.ofMinutes(1));
     // V00.70 Phase-7b — rotating refresh tokens. Uses the same
     // Sha256TokenHasher as API keys (deterministic lookup) and a
@@ -342,7 +439,13 @@ public final class DemoRestServer {
     DemoHandlers handlers = new DemoHandlers(
         users, tokens, documents, registry, resolver, loginAttemptPolicy,
         versionStore, passwordResetService, loginRateLimit,
-        apiKeyStore, apiKeyHasher, tokenService);
+        apiKeyStore, apiKeyHasher, tokenService, publicEndpointRateLimit);
+    if (insecureResetTokenEchoRequested()) {
+      handlers.enableInsecureResetTokenEcho();
+      HasLogger.staticLogger().warn("INSECURE development switch -D{} is on: the password-reset "
+          + "request returns the reset token to any caller who names a user. Never use it "
+          + "outside a throw-away local instance.", INSECURE_RESET_TOKEN_ECHO_PROPERTY);
+    }
 
     // V00.70 Policy-DSL example — register the document.owner-or-admin
     // policy and the matching ResourceResolver, then inject the
@@ -421,7 +524,8 @@ public final class DemoRestServer {
     server.createContext(DemoEndpoints.API_PREFIX, router);
     server.start();
     return new DemoRestServer(server, server.getAddress().getPort(), resolver, sessionStore,
-        accountLifecycle, apiKeyStore, versionStore);
+        accountLifecycle, apiKeyStore, versionStore, tokenService, passwordResetService,
+        notificationOutbox);
   }
 
   /**
@@ -544,7 +648,18 @@ public final class DemoRestServer {
     return sessionStore;
   }
 
+  /** @return the outbox the reset tokens are delivered to (SB73, NB03); test seam */
+  DemoNotificationOutbox notificationOutbox() {
+    return notificationOutbox;
+  }
+
+  /** @return the refresh-token service (SB73); test seam */
+  TokenService tokenService() {
+    return tokenService;
+  }
+
   public void stop() {
+    housekeeping.shutdownNow();
     httpServer.stop(0);
   }
 
@@ -582,6 +697,10 @@ public final class DemoRestServer {
     } else {
       System.out.println("No demo accounts: create the first administrator through the "
           + "bootstrap flow (POST " + DemoEndpoints.BOOTSTRAP_ADMIN + ").");
+    }
+    if (insecureResetTokenEchoRequested()) {
+      System.out.println("INSECURE development switch " + INSECURE_RESET_TOKEN_ECHO_PROPERTY
+          + " is on: the password-reset request returns the reset token to any caller.");
     }
     System.out.println("Press Ctrl+C to stop.");
     Runtime.getRuntime().addShutdownHook(new Thread(server::stop));

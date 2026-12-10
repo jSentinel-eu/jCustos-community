@@ -136,8 +136,14 @@ class DemoAuditCorrelationTest {
   @Test
   @DisplayName("a refresh-token rotation is audited with the id of its request")
   void tokenRotationCarriesTheCorrelationId() {
-    DemoHttpResponse issued = post("/api/auth/token/issue", "{\"subjectId\":\"viewer\"}",
-        handlers::issueTokenPair);
+    // SB73: a pair only for the signed-in subject - sign in first
+    DemoHttpResponse signedIn = login("viewer", "viewer");
+    assertEquals(OK.code(), signedIn.status());
+    String bearer = String.valueOf(DemoJson.decodeObject(signedIn.getBody()).get("token"));
+    DemoHttpRequest issueRequest = new DemoHttpRequest("POST", "/api/auth/token/issue",
+        Map.of("Authorization", "Bearer " + bearer), Map.of(), "{}", CLIENT);
+    DemoHttpResponse issued = new DemoHttpResponse();
+    handlers.issueTokenPair(issueRequest, issued);
     assertEquals(OK.code(), issued.status());
     Object refreshToken = DemoJson.decodeObject(issued.getBody()).get("refreshToken");
     DemoHttpResponse rotated = post("/api/auth/token/refresh",

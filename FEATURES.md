@@ -770,11 +770,20 @@ nicht als Einschränkung.
 |---|---|---|---|
 | `/api/bootstrap/status` | GET | open | Bootstrap-Status |
 | `/api/bootstrap/admin` | POST | bootstrap-token | Initial-Admin anlegen |
-| `/api/login` | POST | open | Token holen |
+| `/api/login` | POST | open | Token holen (Ratenbegrenzung je Adresse) |
+| `/api/jwt/demo` | POST | JWT im `Authorization`-Header | JWT gegen den konfigurierten `JwtValidator` prüfen |
 | `/api/logout` | POST | bearer-token | Token revoken |
 | `/api/me` | GET | bearer-token | Aktuelles Subject |
 | `/api/operations` | GET | bearer-token | Erlaubte Operationen für Subject |
-| `/api/documents` | GET / POST / PUT / DELETE | bearer + `@RequiresPermission` | Dokument-CRUD |
+| `/api/documents` | GET / POST | `document:read` / `document:create` | Dokumente listen / anlegen |
+| `/api/documents/{id}` | DELETE | `document:delete` | Dokument löschen |
+| `/api/documents/inspect` | GET | `document:read` oder `document:create` (`@RequiresAnyPermission`) | Dokument-Übersicht |
+| `/api/owned-documents/{id}` | GET | Richtlinie `document.owner-or-admin` (`@RequiresPolicy`) | Dokument des Eigentümers |
+| `/api/password-reset/request` | POST | open, Drossel | Reset-Link anfordern; Antwort stets `{"subjectId","status":"accepted"}`, das Token geht an den `JCustosNotificationSender` |
+| `/api/password-reset/consume` | POST | Reset-Token im Rumpf, Drossel | Reset-Link einlösen |
+| `/api/auth/token/issue` | POST | bearer-token oder API-Schlüssel | Refresh-Token-Paar für das angemeldete Subject |
+| `/api/auth/token/refresh` | POST | Refresh-Token im Rumpf, Drossel | Paar rotieren |
+| `/api/auth/token/revoke` | POST | Refresh-Token im Rumpf, Drossel | Refresh-Token widerrufen |
 | `/api/admin/status` | GET | `admin:access` | Admin-Status |
 | `/api/admin/users` | GET / POST | `admin:roles` | User listen / anlegen |
 | `/api/admin/users/{username}` | PUT / DELETE | `admin:roles` | Rolle setzen / User löschen |
@@ -833,6 +842,36 @@ oder CIDR-Bereiche, kommagetrennt) registriert beim Start
 ungültiger Eintrag verweigert den Start. Ohne die Eigenschaft bleibt der Verbindungs-Peer die
 Client-Adresse, und der Start protokolliert eine Warnung: Alle Anmeldungen über eine vorgeschaltete
 Schicht fallen dann in einen Zähler (Missbrauchssperre ab 120 Versuchen pro Stunde).
+
+⚠️ **V00.85.00** (SB73, NB03; CWE-306, CWE-640, CWE-770, CWE-203): Die öffentlichen Routen
+geben keine Zugangsdaten mehr an anonyme Aufrufer heraus und sind begrenzt.
+
+- `POST /api/auth/token/issue` liegt hinter dem `RestAuthenticationFilter` und stellt das Paar
+  nur für das angemeldete Subject aus; ohne Anmeldung `401`, eine abweichende `subjectId` im
+  Rumpf `403`. Der Rumpf darf leer sein. Bis V00.84.30 war die Route anonym und stellte für
+  jede genannte `subjectId` ein Paar mit 30 Tage gültigem Refresh-Token aus.
+- `POST /api/password-reset/request` antwortet für bekannte und unbekannte Konten gleich
+  (`200`, `subjectId`, `status: accepted`) und liefert das Klartext-Token nicht mehr aus. Es
+  geht an den `JCustosNotificationSender`, in der Demo an einen protokollierenden Ausgang
+  (`DemoNotificationOutbox`, maskiert im Log, über HTTP nicht erreichbar). Bis V00.84.30
+  enthielt die Antwort `token` und `expiresAt`: Wer einen Benutzernamen kannte, erhielt einen
+  gültigen Reset-Link. Nur der Entwicklungsschalter
+  `-Djcustos.demo.insecure-reset-token-echo=true` stellt die beiden Felder wieder her; der
+  Start protokolliert dann eine Warnung.
+- Reset-Anforderung, Reset-Einlösung und die Token-Routen zählen je Client-Adresse (eigene
+  Schlüssel `reset:ip:`, `reset-consume:ip:`, `token:ip:`, je 60 Anfragen pro Minute) und
+  antworten darüber mit `429` und `Retry-After`. Eine abgewiesene Anforderung verdrängt den
+  ausstehenden Link nicht; die Drossel `RESET_REQUEST` des Reset-Dienstes je Konto (SB17)
+  bleibt davor bestehen.
+- Der Router liest höchstens 64 KiB Rumpf und antwortet bei mehr mit `413`; eine `subjectId`
+  über 256 Zeichen oder mit Steuerzeichen ergibt `400`.
+- Ein Hintergrund-Thread entfernt alle fünf Minuten abgelaufene Refresh-Tokens und
+  Reset-Links und endet mit `stop()`.
+
+Migration: Clients von `token/issue` melden sich vorher an und senden das Bearer-Token mit.
+Integrationstests lesen das Reset-Token aus dem Benachrichtigungskanal statt aus der Antwort.
+Es ändert sich keine Bibliotheks-API; `DemoHandlers` erhält zwei Konstruktoren mit der
+zusätzlichen Ratenbegrenzung und `enableInsecureResetTokenEcho()`.
 
 Plus CLI-Client (`DemoClient.main`) mit Login, Operation-Listing,
 Document-Operations.

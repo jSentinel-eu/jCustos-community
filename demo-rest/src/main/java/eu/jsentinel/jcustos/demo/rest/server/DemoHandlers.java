@@ -128,9 +128,14 @@ import java.util.Set;
  * <p>
  * The per-address login rate limit is answered through {@link RestRateLimit}, so a block of
  * an escalating policy is refused like a throttle (00.84.00). The public handlers that audit
- * outside the REST filters - {@link #login}, the {@code /api/auth/token/*} handlers and the
+ * outside the REST filters - {@link #login}, the refresh-token rotation and revocation and the
  * password-reset handlers - run inside {@link RestAuditCorrelation#run} (R5, JS-SEC-066):
  * their audit events carry the request's correlation id.
+ * <p>
+ * SB73, NB03 (since 00.85.00): {@link #issueTokenPair} requires a sign-in and issues for the
+ * signed-in subject only; {@link #requestPasswordReset} no longer returns the reset token
+ * (development switch {@link #enableInsecureResetTokenEcho()}); the public password-reset and
+ * refresh-token routes count against a per-address rate limit.
  */
 public final class DemoHandlers {
 
@@ -145,6 +150,22 @@ public final class DemoHandlers {
    * may ask for (SB32): 90 days. A key used to live forever.
    */
   static final Duration API_KEY_MAX_LIFETIME = Duration.ofDays(90);
+
+  /**
+   * Longest {@code subjectId} the public password-reset and refresh-token routes accept
+   * (SB73): {@value} characters. A longer one, or one with a control character, is a
+   * {@code 400}.
+   */
+  static final int MAX_SUBJECT_ID_LENGTH = 256;
+
+  /** Rate-limit key prefix of {@code POST /api/password-reset/request} (SB73): {@value}. */
+  static final String RESET_REQUEST_RATE_LIMIT_SCOPE = "reset:ip:";
+
+  /** Rate-limit key prefix of {@code POST /api/password-reset/consume} (SB73): {@value}. */
+  static final String RESET_CONSUME_RATE_LIMIT_SCOPE = "reset-consume:ip:";
+
+  /** Rate-limit key prefix of the {@code /api/auth/token/*} routes (SB73): {@value}. */
+  static final String TOKEN_RATE_LIMIT_SCOPE = "token:ip:";
 
   private final DemoUserStore userStore;
   private final DemoTokenStore tokenStore;
@@ -161,6 +182,9 @@ public final class DemoHandlers {
   private final ApiKeyStore apiKeyStore;
   private final TokenHasher apiKeyHasher;
   private final TokenService tokenService;
+  private final RateLimitPolicy publicEndpointRateLimit;
+  /** SB73, NB03: the reset token goes to the notification sender only, unless switched on. */
+  private volatile boolean echoResetToken;
   /**
    * Pure data accessor for the Policy-DSL example — the policy
    * machinery does the authorization, this field only feeds the
@@ -306,6 +330,35 @@ public final class DemoHandlers {
       ApiKeyStore apiKeyStore,
       TokenHasher apiKeyHasher,
       TokenService tokenService) {
+    this(userStore, tokenStore, documents, registry, subjectResolver, loginAttemptPolicy,
+        securityVersionStore, passwordResetService, loginRateLimit, apiKeyStore, apiKeyHasher,
+        tokenService, null);
+  }
+
+  /**
+   * Full constructor including the per-address rate limit of the public password-reset and
+   * refresh-token routes (SB73).
+   *
+   * @param publicEndpointRateLimit counts the requests to {@code /api/password-reset/*} and
+   *                                {@code /api/auth/token/*} per client address and answers a
+   *                                refused one with {@code 429} and {@code Retry-After};
+   *                                {@code null} leaves these routes without that limit
+   * @since 00.85.00
+   */
+  public DemoHandlers(
+      DemoUserStore userStore,
+      DemoTokenStore tokenStore,
+      DemoDocumentStore documents,
+      DemoOperationRegistry registry,
+      DemoSubjectResolver subjectResolver,
+      LoginAttemptPolicy loginAttemptPolicy,
+      JCustosVersionStore securityVersionStore,
+      PasswordResetService passwordResetService,
+      RateLimitPolicy loginRateLimit,
+      ApiKeyStore apiKeyStore,
+      TokenHasher apiKeyHasher,
+      TokenService tokenService,
+      RateLimitPolicy publicEndpointRateLimit) {
     this(userStore, tokenStore, documents, registry, subjectResolver,
         loginAttemptPolicy,
         defaultAbuseDetection(),
@@ -316,7 +369,8 @@ public final class DemoHandlers {
         loginRateLimit,
         apiKeyStore,
         apiKeyHasher,
-        tokenService);
+        tokenService,
+        publicEndpointRateLimit);
   }
 
   public DemoHandlers(
@@ -384,6 +438,36 @@ public final class DemoHandlers {
       ApiKeyStore apiKeyStore,
       TokenHasher apiKeyHasher,
       TokenService tokenService) {
+    this(userStore, tokenStore, documents, registry, subjectResolver, loginAttemptPolicy,
+        abuseDetection, compromisedChecker, compromisedPolicy, securityVersionStore,
+        passwordResetService, loginRateLimit, apiKeyStore, apiKeyHasher, tokenService, null);
+  }
+
+  /**
+   * Full wiring.
+   *
+   * @param publicEndpointRateLimit per-address rate limit of the public password-reset and
+   *                                refresh-token routes (SB73); {@code null} leaves them
+   *                                without it
+   * @since 00.85.00
+   */
+  public DemoHandlers(
+      DemoUserStore userStore,
+      DemoTokenStore tokenStore,
+      DemoDocumentStore documents,
+      DemoOperationRegistry registry,
+      DemoSubjectResolver subjectResolver,
+      LoginAttemptPolicy loginAttemptPolicy,
+      AbuseDetectionService abuseDetection,
+      CompromisedPasswordChecker compromisedChecker,
+      CompromisedPasswordPolicy compromisedPolicy,
+      JCustosVersionStore securityVersionStore,
+      PasswordResetService passwordResetService,
+      RateLimitPolicy loginRateLimit,
+      ApiKeyStore apiKeyStore,
+      TokenHasher apiKeyHasher,
+      TokenService tokenService,
+      RateLimitPolicy publicEndpointRateLimit) {
     this.userStore = userStore;
     this.tokenStore = tokenStore;
     this.documents = documents;
@@ -400,6 +484,21 @@ public final class DemoHandlers {
     this.apiKeyStore = apiKeyStore;
     this.apiKeyHasher = apiKeyHasher;
     this.tokenService = tokenService;
+    this.publicEndpointRateLimit = publicEndpointRateLimit;
+  }
+
+  /**
+   * Turns on the insecure development switch
+   * {@value DemoRestServer#INSECURE_RESET_TOKEN_ECHO_PROPERTY} (SB73, NB03): from now on
+   * {@link #requestPasswordReset} writes the plain token of an issued link and its expiry
+   * into the answer. Whoever knows a user name can then reset that account's password
+   * without access to its mailbox - development only. There is no way to turn it off again
+   * short of a new instance.
+   *
+   * @since 00.85.00
+   */
+  public void enableInsecureResetTokenEcho() {
+    this.echoResetToken = true;
   }
 
   /** Test seam — exposes the wired store so integration tests can bump. */
@@ -934,15 +1033,22 @@ public final class DemoHandlers {
   }
 
   /**
-   * V00.70 Phase-7b — issues a fresh
-   * {@link TokenService.TokenPair} for the supplied subject id.
-   * Body: {@code {"subjectId":"…"}}. Demo-only: unauthenticated;
-   * production would couple this to a credential challenge.
+   * V00.70 Phase-7b — issues a fresh {@link TokenService.TokenPair} for the signed-in
+   * subject.
+   * <p>
+   * SB73 (CWE-306, CWE-770), since 00.85.00: the route sits behind the
+   * {@code RestAuthenticationFilter}, so a request without a valid bearer token or API key
+   * gets {@code 401} before this handler runs, and the pair is issued for the authenticated
+   * subject only. The body may be empty; a {@code subjectId} in it has to name that subject,
+   * any other is answered with {@code 403}. Until 00.84.30 the route was anonymous and issued
+   * a pair for whatever subject id the body named. Requests count against the per-address
+   * limit of the token routes ({@code 429} with {@code Retry-After}).
+   * <p>
    * SB08: the subject has to be an account that admits a sign-in; any other subject
-   * - unknown, disabled, locked, compromised - is answered with 401.
+   * - disabled, locked, compromised - is answered with 401.
    */
   public void issueTokenPair(RestRequest request, RestResponse response) {
-    // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
+    // R5 (JS-SEC-066): audited by the service, inside the request's scope
     RestAuditCorrelation.run(request, () -> issueTokenPairInScope(request, response));
   }
 
@@ -951,17 +1057,38 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
       return;
     }
-    Map<String, Object> body;
-    try {
-      body = DemoJson.decodeObject(requireBody(request));
-    } catch (RuntimeException e) {
-      writeError(response, HttpStatus.BAD_REQUEST);
+    Optional<JCustosSubject> caller = subjectResolver.resolveSubject(request);
+    if (caller.isEmpty()) {
+      // the router runs this behind the authentication filter; a direct call without a
+      // credential is refused the same way
+      unauthenticated(response, "token-issue-requires-sign-in");
       return;
     }
-    Object subjectValue = body.get("subjectId");
-    if (!(subjectValue instanceof String subjectId) || subjectId.isBlank()) {
-      writeError(response, HttpStatus.BAD_REQUEST);
+    if (rateLimited(request, response, TOKEN_RATE_LIMIT_SCOPE)) {
       return;
+    }
+    String subjectId = caller.get().subjectId();
+    String rawBody = request instanceof BodyRestRequest bodyRequest ? bodyRequest.bodyAsUtf8() : "";
+    if (!rawBody.isBlank()) {
+      Map<String, Object> body;
+      try {
+        body = DemoJson.decodeObject(rawBody);
+      } catch (RuntimeException e) {
+        writeError(response, HttpStatus.BAD_REQUEST);
+        return;
+      }
+      Object requested = body.get("subjectId");
+      if (requested != null) {
+        if (!(requested instanceof String requestedId) || !wellFormedSubjectId(requestedId)) {
+          writeError(response, HttpStatus.BAD_REQUEST);
+          return;
+        }
+        if (!requestedId.equals(subjectId)) {
+          // SB73: a signed-in caller never obtains a pair for somebody else
+          writeError(response, HttpStatus.FORBIDDEN);
+          return;
+        }
+      }
     }
     TokenService.TokenPair pair;
     try {
@@ -981,6 +1108,8 @@ public final class DemoHandlers {
    * + 200; on every failure mode (unknown, replayed, revoked,
    * expired, and since 00.84.30 an account that no longer admits a
    * sign-in, SB08) returns 401 + {@code WWW-Authenticate: TokenRotated}.
+   * Public - the refresh token is the credential - but counted against the per-address
+   * limit of the token routes (SB73, since 00.85.00).
    */
   public void rotateTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
@@ -990,6 +1119,9 @@ public final class DemoHandlers {
   private void rotateTokenPairInScope(RestRequest request, RestResponse response) {
     if (tokenService == null) {
       writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
+      return;
+    }
+    if (rateLimited(request, response, TOKEN_RATE_LIMIT_SCOPE)) {
       return;
     }
     Map<String, Object> body;
@@ -1019,7 +1151,8 @@ public final class DemoHandlers {
   /**
    * V00.70 Phase-7b — revokes a still-active refresh token.
    * Idempotent: revoking an unknown / already-revoked / replaced
-   * token returns 200 with {@code revoked:false}.
+   * token returns 200 with {@code revoked:false}. Public, counted against the per-address
+   * limit of the token routes (SB73, since 00.85.00).
    */
   public void revokeTokenPair(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
@@ -1029,6 +1162,9 @@ public final class DemoHandlers {
   private void revokeTokenPairInScope(RestRequest request, RestResponse response) {
     if (tokenService == null) {
       writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
+      return;
+    }
+    if (rateLimited(request, response, TOKEN_RATE_LIMIT_SCOPE)) {
       return;
     }
     Map<String, Object> body;
@@ -1073,11 +1209,9 @@ public final class DemoHandlers {
 
   /**
    * V00.70 Phase-7a account-lifecycle — request a single-use
-   * password-reset token for a known subject. Demo-only: returns
-   * the token in the JSON response so integration tests can pick
-   * it up; production wiring would never echo the token and rely
-   * on {@link eu.jsentinel.jcustos.accountlifecycle.JCustosNotificationSender}
-   * to deliver it out-of-band.
+   * password-reset token for a known subject. The token reaches the account holder only
+   * through the {@link eu.jsentinel.jcustos.accountlifecycle.JCustosNotificationSender}
+   * the service is wired with - in the demo a logging outbox.
    * <p>
    * Unauthenticated endpoint. SB17 (CWE-799, CWE-640, CWE-770): only a
    * subject id that names an existing demo account reaches the service,
@@ -1086,9 +1220,18 @@ public final class DemoHandlers {
    * link the owner holds or fill the token store with invented subjects.
    * An unknown subject, a throttled request and a full store all get the
    * same generic answer ({@code 200}, {@code subjectId} and
-   * {@code status: accepted}); only an issued link adds the demo's
-   * {@code token} / {@code expiresAt} fields. The service publishes a
+   * {@code status: accepted}). The service publishes a
    * {@code PasswordResetRequested} audit event for every issued link.
+   * <p>
+   * SB73, NB03 (CWE-640, CWE-200, CWE-203, CWE-770), since 00.85.00: an issued link gets the
+   * same generic answer - until 00.84.30 it added the plain {@code token} and
+   * {@code expiresAt}, so whoever knew a user name could reset that account's password.
+   * Only the insecure development switch
+   * {@value DemoRestServer#INSECURE_RESET_TOKEN_ECHO_PROPERTY}
+   * ({@link #enableInsecureResetTokenEcho()}) brings the two fields back. A
+   * {@code subjectId} longer than 256 characters or with a control character
+   * is a {@code 400}, and the route counts against a per-address limit ({@code 429} with
+   * {@code Retry-After}) in front of the service's own throttle.
    */
   public void requestPasswordReset(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
@@ -1100,6 +1243,9 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
       return;
     }
+    if (rateLimited(request, response, RESET_REQUEST_RATE_LIMIT_SCOPE)) {
+      return;
+    }
     Map<String, Object> body;
     try {
       body = DemoJson.decodeObject(requireBody(request));
@@ -1108,7 +1254,7 @@ public final class DemoHandlers {
       return;
     }
     Object subjectValue = body.get("subjectId");
-    if (!(subjectValue instanceof String subjectId) || subjectId.isBlank()) {
+    if (!(subjectValue instanceof String subjectId) || !wellFormedSubjectId(subjectId)) {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
@@ -1122,12 +1268,15 @@ public final class DemoHandlers {
       Result<PasswordResetService.IssuedToken, TokenRequestRefusal> issued =
           passwordResetService.request(SubjectId.of(subjectId), Duration.ofMinutes(15),
               clientAddress);
-      // Demo convenience: the token is echoed so the integration tests can use
-      // it; production wiring delivers it through the notification sender only.
-      issued.peek(token -> {
-        payload.put("token", token.plainToken());
-        payload.put("expiresAt", token.record().expiresAt().toString());
-      });
+      // SB73, NB03 (CWE-640): the service has handed the token to the notification
+      // sender - the account holder's channel. The caller gets it only behind the
+      // insecure development switch.
+      if (echoResetToken) {
+        issued.peek(token -> {
+          payload.put("token", token.plainToken());
+          payload.put("expiresAt", token.record().expiresAt().toString());
+        });
+      }
     }
     response.status(HttpStatus.OK.code());
     response.body(DemoJson.encode(payload));
@@ -1138,6 +1287,8 @@ public final class DemoHandlers {
    * issued password-reset token. Returns 200 with the resolved
    * subjectId on success, 404 when the token is unknown / expired
    * / wrong tenant, 410 when the token has already been consumed.
+   * Counted against its own per-address limit (SB73, since 00.85.00), so a throttled
+   * request route does not keep the holder of a link from redeeming it.
    */
   public void consumePasswordReset(RestRequest request, RestResponse response) {
     // R5 (JS-SEC-066): dispatched without the REST filters, audited by the service
@@ -1147,6 +1298,9 @@ public final class DemoHandlers {
   private void consumePasswordResetInScope(RestRequest request, RestResponse response) {
     if (passwordResetService == null) {
       writeError(response, HttpStatus.SERVICE_UNAVAILABLE);
+      return;
+    }
+    if (rateLimited(request, response, RESET_CONSUME_RATE_LIMIT_SCOPE)) {
       return;
     }
     Map<String, Object> body;
@@ -1743,6 +1897,31 @@ public final class DemoHandlers {
   private static void writeError(RestResponse response, HttpStatus status) {
     response.status(status.code());
     response.body(status.reason());
+  }
+
+  /**
+   * SB73 (CWE-770): counts {@code request} against the per-address limit of a public route
+   * and writes {@code 429} with {@code Retry-After} when the limit refuses it.
+   *
+   * @return {@code true} when the request was refused and the answer written
+   */
+  private boolean rateLimited(RestRequest request, RestResponse response, String scope) {
+    if (publicEndpointRateLimit == null) {
+      return false;
+    }
+    String clientAddress = RestClientAddress.resolve(request).orElse("unknown");
+    return RestRateLimit.respond(publicEndpointRateLimit.tryAcquire(
+        new RateLimitKey(TenantId.DEFAULT, scope + clientAddress)), response);
+  }
+
+  /**
+   * SB73 (CWE-770): a subject id the public routes pass on - not blank, at most
+   * {@link #MAX_SUBJECT_ID_LENGTH} characters, no control character.
+   */
+  static boolean wellFormedSubjectId(String subjectId) {
+    return !subjectId.isBlank()
+        && subjectId.length() <= MAX_SUBJECT_ID_LENGTH
+        && subjectId.chars().noneMatch(Character::isISOControl);
   }
 
   private static String requireBody(RestRequest request) {

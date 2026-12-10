@@ -50,6 +50,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
  *       refresh token; rotating it afterwards fails.</li>
  *   <li>SB08: the subject has to be an account that admits a sign-in;
  *       pairs are issued for the seeded demo accounts only.</li>
+ *   <li>SB73: issuing requires a sign-in and yields a pair for the signed-in
+ *       subject only.</li>
  * </ul>
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -142,19 +144,24 @@ class DemoTokenServiceTest {
   @DisplayName("issue with blank subjectId → 400")
   void issueRejectsBlankSubject() throws IOException, InterruptedException {
     HttpResponse<String> response = client.call(
-        "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
+        "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, login("viewer"),
         "{\"subjectId\":\"\"}");
     assertEquals(BAD_REQUEST.code(), response.statusCode());
   }
 
   @Test
-  @DisplayName("SB08: issue for a subject without an account → 401, no pair")
+  @DisplayName("SB73: issue for a subject without an account → 401 without a sign-in, 403 with one")
   void issueRejectsUnknownAccount() throws IOException, InterruptedException {
-    HttpResponse<String> response = client.call(
+    HttpResponse<String> anonymous = client.call(
         "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
         "{\"subjectId\":\"no-such-account\"}");
-    assertEquals(UNAUTHORIZED.code(), response.statusCode());
-    assertFalse(response.body().contains("refreshToken"));
+    assertEquals(UNAUTHORIZED.code(), anonymous.statusCode());
+    assertFalse(anonymous.body().contains("refreshToken"));
+    HttpResponse<String> signedIn = client.call(
+        "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, login("viewer"),
+        "{\"subjectId\":\"no-such-account\"}");
+    assertEquals(FORBIDDEN.code(), signedIn.statusCode());
+    assertFalse(signedIn.body().contains("refreshToken"));
   }
 
   @Test
@@ -169,9 +176,16 @@ class DemoTokenServiceTest {
   private Map<String, Object> issue(String subjectId)
       throws IOException, InterruptedException {
     HttpResponse<String> response = client.call(
-        "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, null,
+        "POST", DemoEndpoints.AUTH_TOKEN_ISSUE, login(subjectId),
         "{\"subjectId\":\"" + subjectId + "\"}");
     assertEquals(OK.code(), response.statusCode());
     return DemoJson.decodeObject(response.body());
+  }
+
+  /** The seeded demo accounts use their name as password. */
+  private String login(String username) throws IOException, InterruptedException {
+    HttpResponse<String> response = client.login(username, username);
+    assertEquals(OK.code(), response.statusCode());
+    return String.valueOf(DemoJson.decodeObject(response.body()).get("token"));
   }
 }

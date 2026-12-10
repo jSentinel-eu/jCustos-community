@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import eu.jsentinel.jcustos.accountlifecycle.JCustosNotification;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.demo.rest.cli.CliOperationClient;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
@@ -33,14 +34,14 @@ import java.util.Map;
 
 import static com.svenruppert.dependencies.core.net.HttpStatus.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * End-to-end coverage of the V00.70 Phase-7a account-lifecycle
  * endpoints exposed by demo-rest:
- * {@code POST /api/password-reset/request} → issued token (demo
- * convenience: token returned in body so tests can pick it up);
+ * {@code POST /api/password-reset/request} → issued token, delivered to the account
+ * holder's notification channel - the demo's outbox - and never in the answer (SB73, NB03);
  * {@code POST /api/password-reset/consume} → single-use, idempotent.
  * <p>
  * Drives the live server (no mocks) and asserts on observable
@@ -65,19 +66,22 @@ class DemoPasswordResetTest {
   }
 
   @Test
-  @DisplayName("request → returns a plain token + expiresAt for the subject")
+  @DisplayName("request → the plain token reaches the outbox, the answer stays generic")
   void requestIssuesToken() throws IOException, InterruptedException {
+    int before = deliveredTokens("viewer").size();
     HttpResponse<String> response = client.call(
         "POST", DemoEndpoints.PASSWORD_RESET_REQUEST, null,
         "{\"subjectId\":\"viewer\"}");
     assertEquals(OK.code(), response.statusCode());
 
     Map<String, Object> payload = DemoJson.decodeObject(response.body());
-    assertEquals("viewer", payload.get("subjectId"));
-    assertNotNull(payload.get("token"), "request must echo the plain token");
-    assertNotNull(payload.get("expiresAt"), "request must surface expiresAt");
-    assertTrue(((String) payload.get("token")).length() > 16,
+    assertEquals(Map.of("subjectId", "viewer", "status", "accepted"), payload,
+        "SB73, NB03: the answer carries neither token nor expiresAt");
+    List<String> delivered = deliveredTokens("viewer");
+    assertEquals(before + 1, delivered.size(), "the token went to the notification sender");
+    assertTrue(delivered.getLast().length() > 16,
         "token must carry enough entropy to be unguessable");
+    assertFalse(response.body().contains(delivered.getLast()));
   }
 
   @Test
@@ -139,7 +143,12 @@ class DemoPasswordResetTest {
         "POST", DemoEndpoints.PASSWORD_RESET_REQUEST, null,
         "{\"subjectId\":\"" + subjectId + "\"}");
     assertEquals(OK.code(), response.statusCode());
-    return String.valueOf(DemoJson.decodeObject(response.body()).get("token"));
+    return deliveredTokens(subjectId).getLast();
+  }
+
+  private List<String> deliveredTokens(String subjectId) {
+    return server.notificationOutbox()
+        .plainTokens(JCustosNotification.Kind.PASSWORD_RESET_REQUESTED, subjectId);
   }
 
   private String login(String username, String password)

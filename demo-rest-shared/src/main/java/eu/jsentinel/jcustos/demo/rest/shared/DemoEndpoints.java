@@ -51,14 +51,17 @@ public final class DemoEndpoints {
   public static final String BOOTSTRAP_STATUS = "/api/bootstrap/status";
   public static final String BOOTSTRAP_ADMIN = "/api/bootstrap/admin";
   /**
-   * Password-reset request endpoint — POST {"subjectId":"…"}, returns 200
-   * with the issued plain token (demo-only; production never echoes the
-   * token, the {@code JCustosNotificationSender} delivers it instead).
+   * Password-reset request endpoint — POST {"subjectId":"…"}, public. Returns 200 with
+   * {@code {"subjectId":"…","status":"accepted"}} for every request, known account or not;
+   * the plain token reaches the account holder through the {@code JCustosNotificationSender}
+   * only (SB73, NB03, since 00.85.00 - until 00.84.30 the answer carried it). Rate-limited per
+   * client address and throttled per account.
    */
   public static final String PASSWORD_RESET_REQUEST = "/api/password-reset/request";
   /**
    * Password-reset consume endpoint — POST {"token":"…"}, returns 200 on
-   * success / 404 on unknown / 410 on already-consumed or expired.
+   * success / 404 on unknown / 410 on already-consumed or expired. Public, rate-limited per
+   * client address (SB73).
    */
   public static final String PASSWORD_RESET_CONSUME = "/api/password-reset/consume";
   /**
@@ -76,18 +79,20 @@ public final class DemoEndpoints {
    */
   public static final String ADMIN_API_KEYS_REVOKE = "/api/admin/api-keys/revoke";
   /**
-   * Rotating refresh-token issue endpoint — POST {"subjectId":"…"}
-   * returns {@code {"accessToken":"…","accessExpiresAt":"…",
-   * "refreshToken":"…","refreshExpiresAt":"…"}}. Demo-only:
-   * unauthenticated; production deployments would couple this to a
-   * username/password or API-key authentication step first.
+   * Rotating refresh-token issue endpoint — POST with a bearer token or API key, body empty
+   * or {"subjectId":"…"} naming the signed-in subject; returns
+   * {@code {"subjectId":"…","accessToken":"…","accessExpiresAt":"…",
+   * "refreshToken":"…","refreshExpiresAt":"…"}} for the signed-in subject. Without a sign-in
+   * 401, for another subject 403 (SB73, since 00.85.00 - until 00.84.30 the route was
+   * anonymous and issued a pair for any subject id).
    */
   public static final String AUTH_TOKEN_ISSUE = "/api/auth/token/issue";
   /**
    * Refresh-token rotation endpoint — POST {"refreshToken":"…"}
    * consumes the supplied refresh token and returns a fresh
    * {@code TokenPair}. Replaying a consumed refresh token returns
-   * 401 with {@code WWW-Authenticate: TokenRotated}.
+   * 401 with {@code WWW-Authenticate: TokenRotated}. Public, rate-limited per client address
+   * (SB73).
    */
   public static final String AUTH_TOKEN_REFRESH = "/api/auth/token/refresh";
   /**

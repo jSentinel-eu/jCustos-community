@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.demo.rest.server;
 
 import com.svenruppert.dependencies.core.net.MediaType;
+import eu.jsentinel.jcustos.accountlifecycle.JCustosNotification;
 import eu.jsentinel.jcustos.audit.ApiKeyDenied;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
@@ -271,15 +272,18 @@ class DemoApiKeyRevocationTest {
   @DisplayName("refresh token and reset link of a deleted account are refused")
   void refreshAndResetTokensEndWithTheAccount() throws Exception {
     createUser("svc", "ROLE_EDITOR");
-    HttpResponse<String> issued = post(DemoEndpoints.AUTH_TOKEN_ISSUE, null, null,
-        Map.of("subjectId", "svc"));
+    HttpResponse<String> issued = post(DemoEndpoints.AUTH_TOKEN_ISSUE, login("svc", PASSWORD),
+        null, Map.of("subjectId", "svc"));
     assertEquals(OK.code(), issued.statusCode());
     String refreshToken = (String) DemoJson.decodeObject(issued.body()).get("refreshToken");
     HttpResponse<String> reset = post(DemoEndpoints.PASSWORD_RESET_REQUEST, null, null,
         Map.of("subjectId", "svc"));
     assertEquals(OK.code(), reset.statusCode());
-    String resetToken = (String) DemoJson.decodeObject(reset.body()).get("token");
-    assertTrue(resetToken != null && !resetToken.isBlank(), "a reset link was issued");
+    // SB73, NB03: the link reaches the account's notification channel, not the caller
+    List<String> resetTokens = server.notificationOutbox()
+        .plainTokens(JCustosNotification.Kind.PASSWORD_RESET_REQUESTED, "svc");
+    assertEquals(1, resetTokens.size(), "a reset link was issued");
+    String resetToken = resetTokens.getFirst();
 
     assertEquals(NO_CONTENT.code(), delete(DemoEndpoints.ADMIN_USER_BY_NAME + "svc"));
 

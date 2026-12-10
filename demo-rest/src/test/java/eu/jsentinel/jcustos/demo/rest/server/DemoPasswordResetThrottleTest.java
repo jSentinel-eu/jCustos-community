@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import eu.jsentinel.jcustos.accountlifecycle.JCustosNotification;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.demo.rest.cli.CliOperationClient;
 import eu.jsentinel.jcustos.demo.rest.shared.DemoEndpoints;
@@ -32,8 +33,6 @@ import java.util.Map;
 
 import static com.svenruppert.dependencies.core.net.HttpStatus.OK;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -41,7 +40,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * goes through the throttled {@code accountlifecycle.PasswordResetService}. Once the
  * per-subject budget of the default policy is spent, further requests get the same generic
  * answer and the link issued before stays redeemable; an unknown subject gets the same answer
- * and no link. Drives the live server on the loopback interface, port 0, without mocks.
+ * and no link. Since 00.85.00 (SB73, NB03) every answer is the generic one; the issued links
+ * are read from the demo's notification outbox. Drives the live server on the loopback
+ * interface, port 0, without mocks.
  */
 @DisplayName("Demo REST server - the password-reset request is throttled (SB17)")
 class DemoPasswordResetThrottleTest {
@@ -72,19 +73,13 @@ class DemoPasswordResetThrottleTest {
   @Test
   @DisplayName("past the policy limit the answer is generic and the link issued before stays redeemable")
   void throttledRequestsKeepTheIssuedLink() throws IOException, InterruptedException {
-    String lastToken = null;
-    int issued = 0;
-    Map<String, Object> payload = requestReset("viewer");
-    while (payload.get("token") != null && issued < 20) {
-      lastToken = (String) payload.get("token");
-      issued++;
-      payload = requestReset("viewer");
+    Map<String, Object> generic = Map.of("subjectId", "viewer", "status", "accepted");
+    for (int request = 0; request < 10; request++) {
+      assertEquals(generic, requestReset("viewer"), "every answer is the generic one");
     }
-    assertEquals(6, issued, "the default policy blocks the seventh request per subject and hour");
-    assertEquals(Map.of("subjectId", "viewer", "status", "accepted"), payload,
-        "a throttled request gets the generic answer");
-    assertEquals(payload, requestReset("viewer"), "and keeps getting it");
-    assertNotNull(lastToken);
+    List<String> issued = delivered("viewer");
+    assertEquals(6, issued.size(), "the default policy blocks the seventh request per subject and hour");
+    String lastToken = issued.getLast();
 
     HttpResponse<String> consumed = client.call(
         "POST", DemoEndpoints.PASSWORD_RESET_CONSUME, null,
@@ -112,7 +107,13 @@ class DemoPasswordResetThrottleTest {
         (List<Map<String, Object>>) DemoJson.decodeObject(audit.body()).get("events");
     assertTrue(events.isEmpty(), "no link was issued, so nothing was stored or audited: " + events);
 
-    Map<String, Object> known = requestReset("editor");
-    assertFalse(known.get("token") == null, "a known subject still gets its link");
+    assertTrue(delivered(ghost).isEmpty(), "no link for a subject without an account");
+    assertEquals(Map.of("subjectId", "editor", "status", "accepted"), requestReset("editor"));
+    assertEquals(1, delivered("editor").size(), "a known subject still gets its link");
+  }
+
+  private List<String> delivered(String subjectId) {
+    return server.notificationOutbox()
+        .plainTokens(JCustosNotification.Kind.PASSWORD_RESET_REQUESTED, subjectId);
   }
 }
