@@ -23,12 +23,15 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -58,6 +61,33 @@ import java.util.function.Function;
  * for everyone; they are protected by the directory above them, and
  * {@link #restrictStorageFiles} takes the same rights away from them, so that a tree that is
  * copied or archived does not carry open modes with it.</p>
+ *
+ * <h2>What an existing directory holds (SB84, CWE-283, CWE-345, CWE-732)</h2>
+ * <p>Restricting a directory says nothing about who wrote what it already holds. Up to 00.84.30
+ * a storage directory that group or others could write until the start was restricted and its
+ * content adopted as the security state, and the files in it were restricted without looking
+ * at their owner; one that could not be restricted only earned a warning. Since 00.85.00
+ * {@link #requireOwnerOnly} refuses, without changing anything:</p>
+ * <ul>
+ *   <li>a directory that group or others may write and that already holds a storage - a type
+ *       dictionary or a channel directory. Nobody can tell who wrote it; an empty one is
+ *       restricted and used as before;</li>
+ *   <li>a storage entry - the type dictionary, the lock file, a channel directory or a file in
+ *       it - that is a symbolic link, belongs to another user, is a regular file with more than
+ *       one hard link, or, inside a channel directory, is not a regular file;</li>
+ *   <li>a type dictionary, a channel directory or a file in a channel that group or others may
+ *       write and reach - every directory from the storage directory down to it lets them pass.
+ *       Such an entry could have been rewritten in place while the application was stopped,
+ *       even though the storage directory itself was not writable for them (a {@code 0755}
+ *       directory holding {@code 0664} files, as a umask of {@code 0002} leaves them).</li>
+ * </ul>
+ * <p>A storage jCustos created or opened itself is never refused for its modes: its directory
+ * is {@code 0700}, so nothing below it can be reached by anybody else. A storage file that
+ * cannot be restricted to its owner afterwards stops the open as well. The checks of the
+ * entries are repeated once the directory is owner-only, so that nothing can be slipped in
+ * between the check and the restriction. An entry that disappears while it is checked - a
+ * running instance cleaning up its files - is passed over: what no longer exists is not
+ * opened, and the lock of the storage directory refuses the second process afterwards.</p>
  *
  * <h2>Symbolic links and the path above (JS-SEC-136, CWE-367, CWE-59)</h2>
  * <p>The check and the storage each resolved the configured path on their own, and a symbolic
@@ -111,6 +141,37 @@ public final class StorageTreeHardening {
   private static final String CHANNEL_DIRECTORY_GLOB = "channel_*";
   /** The type dictionary Eclipse Store keeps next to the channel directories. */
   private static final String TYPE_DICTIONARY_GLOB = "*.ptd";
+  /**
+   * The lock file of the storage directory (SB58). The Eclipse Store setup jCustos uses
+   * ({@code EmbeddedStorage.start(Path)}) creates no lock file of its own; the only lock file
+   * in the directory is the one of {@link StorageDirectoryLock}.
+   */
+  private static final String LOCK_FILE_NAME = StorageDirectoryLock.LOCK_FILE_NAME;
+  /** The attribute of the {@code unix} view that counts the hard links of a file. */
+  private static final String LINK_COUNT_ATTRIBUTE = "unix:nlink";
+
+  /** What to do about a directory that is not owner-only or does not belong to the process. */
+  private static final String DIRECTORY_REMEDY = "Hand the directory to the user the process"
+      + " runs as and restrict it to 0700, or choose another directory.";
+  /** What to do about a storage whose content cannot be trusted (SB84). */
+  private static final String CONTENT_REMEDY = "Verify the content, hand it to the user the"
+      + " process runs as, restrict the directory and its storage files to their owner yourself"
+      + " and start again, or choose another directory.";
+
+  /**
+   * A reason to refuse a directory, as a phrase for a message, with what the operator can do
+   * about it.
+   */
+  private record Problem(String text, String remedy) {
+
+    static Problem ofDirectory(String text) {
+      return new Problem(text, DIRECTORY_REMEDY);
+    }
+
+    static Problem ofContent(String text) {
+      return new Problem(text, CONTENT_REMEDY);
+    }
+  }
 
   private StorageTreeHardening() {
     // utility class — never instantiated
@@ -133,23 +194,32 @@ public final class StorageTreeHardening {
    *                        roles and token hashes")
    */
   public static void hardenOwnerOnly(Path dir, String logPrefix, String storeDescription) {
-    Optional<String> problem = restrict(dir, logPrefix, StorageTreeHardening::processUser);
+    Optional<Problem> problem =
+        restrict(dir, logPrefix, StorageTreeHardening::processUser, false);
     if (problem.isPresent()) {
-      HasLogger.staticLogger().warn("{}: {}; {}", logPrefix, problem.get(), storeDescription);
+      HasLogger.staticLogger().warn("{}: {}; {}", logPrefix, problem.get().text(),
+          storeDescription);
     }
   }
 
   /**
    * Like {@link #hardenOwnerOnly}, but fails when {@code dir} is not owner-only afterwards
    * (JS-SEC-136, CWE-276, CWE-732): it belongs to another user, it is not a directory, or its
-   * permissions could not be restricted. The files Eclipse Store already keeps in the
-   * directory are restricted as well ({@link #restrictStorageFiles}). A no-op on non-POSIX
-   * filesystems, where owner and permissions cannot be checked (JS-SEC-016).
+   * permissions could not be restricted. It also refuses a directory whose content cannot be
+   * trusted (SB84, CWE-283, CWE-345): one that group or others may write and that already holds
+   * a storage, one with a storage entry that is a symbolic link, belongs to another user or
+   * is a regular file with more than one hard link, and one with a storage entry that group or
+   * others may write and reach through the directories above it. Such a directory is refused
+   * before its permissions are changed. The files Eclipse Store already keeps in the directory are
+   * restricted as well ({@link #restrictStorageFiles}); one that cannot be restricted stops the
+   * open. A no-op on non-POSIX filesystems, where owner and permissions cannot be checked
+   * (JS-SEC-016).
    *
    * @param dir              storage directory; created owner-only if missing
    * @param logPrefix        stable code that starts the exception message and the log lines
    * @param storeDescription short human phrase naming what the store holds
-   * @throws IllegalStateException when the directory cannot be made owner-only
+   * @throws IllegalStateException when the directory cannot be made owner-only, or when its
+   *                               content cannot be trusted (SB84)
    * @since 00.84.00
    */
   public static void requireOwnerOnly(Path dir, String logPrefix, String storeDescription) {
@@ -161,15 +231,19 @@ public final class StorageTreeHardening {
    * configured path resolved once, after the checks (JS-SEC-136, CWE-367). A caller that opens
    * the storage at the returned path opens the directory that was checked, even if a link
    * above it is changed afterwards. Refuses a {@code dir} that is a symbolic link; reports a
-   * directory above it that another user can replace. On a non-POSIX filesystem the path is
-   * returned as it is.
+   * directory above it that another user can replace. Refuses, like
+   * {@link #requireOwnerOnly}, a directory whose content cannot be trusted (SB84): group or
+   * others could write it and it already holds a storage, or a storage entry in it is a
+   * symbolic link, belongs to another user, has more than one hard link, can be written and
+   * reached by group or others, or cannot be restricted to its owner. On a non-POSIX
+   * filesystem the path is returned as it is.
    *
    * @param dir              storage directory; created owner-only if missing
    * @param logPrefix        stable code that starts the exception message and the log lines
    * @param storeDescription short human phrase naming what the store holds
    * @return the real path of the checked directory
-   * @throws IllegalStateException when the directory cannot be made owner-only or is a
-   *                               symbolic link
+   * @throws IllegalStateException when the directory cannot be made owner-only, is a
+   *                               symbolic link, or its content cannot be trusted (SB84)
    * @since 00.84.00
    */
   public static Path requireOwnerOnlyDirectory(Path dir, String logPrefix,
@@ -180,12 +254,23 @@ public final class StorageTreeHardening {
   /** Test seam: {@code whoAmI} names the principal the directory has to belong to. */
   static Path requireOwnerOnly(Path dir, String logPrefix, String storeDescription,
                                Function<Path, Optional<UserPrincipal>> whoAmI) {
-    Optional<String> problem = restrict(dir, logPrefix, whoAmI);
+    Optional<Problem> problem = restrict(dir, logPrefix, whoAmI, true);
     if (problem.isPresent()) {
       throw refusal(logPrefix, problem.get(), storeDescription);
     }
     Path real = realPath(dir, logPrefix, storeDescription);
-    restrictStorageFiles(real, logPrefix);
+    if (isPosix(real)) {
+      // SB84 (CWE-283): once more, now that only the owner can add anything - an entry slipped
+      // in before the directory was restricted is caught here
+      Optional<UserPrincipal> self = whoAmI.apply(real);
+      Optional<String> entries = self.isEmpty()
+          ? Optional.of("the user this process runs as could not be determined for " + real)
+          : storageEntriesProblem(real, self.get());
+      if (entries.isPresent()) {
+        throw refusal(logPrefix, Problem.ofContent(entries.get()), storeDescription);
+      }
+    }
+    restrictStorageFiles(real, logPrefix, true);
     return real;
   }
 
@@ -247,54 +332,94 @@ public final class StorageTreeHardening {
    * channel directories, the files in them and the type dictionary (JS-SEC-136), and the lock
    * file {@value StorageDirectoryLock#LOCK_FILE_NAME} of the directory (SB58). Nothing else
    * in the directory is touched, so pointing a storage at a directory that also holds other
-   * files does not change those. Best-effort — the directory above is what protects the
-   * files; a file that cannot be restricted is reported with a warning. A no-op on non-POSIX
-   * filesystems.
+   * files does not change those. Lenient: an entry that cannot be restricted - it belongs to
+   * another user, or its channel directory cannot be read - is reported with a warning, and
+   * the remaining entries are restricted all the same (SB84). Owners are not checked here; a
+   * storage directory is opened only after {@link #requireOwnerOnlyDirectory} has verified
+   * them and refused any entry that could not be restricted. A no-op on non-POSIX filesystems.
    *
    * @param dir       storage directory or the target of a backup
    * @param logPrefix stable log code prefix for the warning
    * @since 00.84.00
    */
   public static void restrictStorageFiles(Path dir, String logPrefix) {
+    restrictStorageFiles(dir, logPrefix, false);
+  }
+
+  /**
+   * SB84: restricts every storage entry of {@code dir} on its own, so that one entry that
+   * cannot be restricted does not leave the others open.
+   *
+   * An entry that disappears in the meantime needs no restriction and is passed over.
+   *
+   * @param strict {@code true} to refuse the directory when an entry could not be restricted,
+   *               {@code false} to report each such entry with a warning
+   * @throws IllegalStateException in strict mode, when an entry could not be restricted
+   */
+  static void restrictStorageFiles(Path dir, String logPrefix, boolean strict) {
     if (!isPosix(dir) || !Files.isDirectory(dir)) {
       return;
     }
-    try {
-      try (DirectoryStream<Path> dictionaries = Files.newDirectoryStream(dir, TYPE_DICTIONARY_GLOB)) {
-        for (Path dictionary : dictionaries) {
-          dropGroupAndOthers(dictionary);
-        }
+    List<String> failures = new ArrayList<>();
+    for (Path dictionary : listOrReport(dir, TYPE_DICTIONARY_GLOB, failures)) {
+      dropGroupAndOthers(dictionary, failures);
+    }
+    // SB58: created owner-only, but a lock file of a copied tree keeps the mode it was given
+    Path lockFile = dir.resolve(LOCK_FILE_NAME);
+    if (Files.isRegularFile(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+      dropGroupAndOthers(lockFile, failures);
+    }
+    for (Path channel : listOrReport(dir, CHANNEL_DIRECTORY_GLOB, failures)) {
+      if (!Files.isDirectory(channel, LinkOption.NOFOLLOW_LINKS)) {
+        continue;
       }
-      // SB58: created owner-only, but a lock file of a copied tree keeps the mode it was given
-      Path lockFile = dir.resolve(StorageDirectoryLock.LOCK_FILE_NAME);
-      if (Files.isRegularFile(lockFile, LinkOption.NOFOLLOW_LINKS)) {
-        dropGroupAndOthers(lockFile);
+      dropGroupAndOthers(channel, failures);
+      for (Path file : listOrReport(channel, null, failures)) {
+        dropGroupAndOthers(file, failures);
       }
-      try (DirectoryStream<Path> channels = Files.newDirectoryStream(dir, CHANNEL_DIRECTORY_GLOB)) {
-        for (Path channel : channels) {
-          if (!Files.isDirectory(channel, LinkOption.NOFOLLOW_LINKS)) {
-            continue;
-          }
-          dropGroupAndOthers(channel);
-          try (DirectoryStream<Path> files = Files.newDirectoryStream(channel)) {
-            for (Path file : files) {
-              dropGroupAndOthers(file);
-            }
-          }
-        }
-      }
-    } catch (IOException | RuntimeException restrictFailure) {
-      HasLogger.staticLogger().warn("{}: could not restrict the files in {} to their owner: {}",
-          logPrefix, dir, restrictFailure.toString());
+    }
+    if (failures.isEmpty()) {
+      return;
+    }
+    if (strict) {
+      throw new IllegalStateException(logPrefix + ": " + String.join("; ", failures)
+          + ". Hand the storage files to the user the process runs as and restrict them to"
+          + " their owner, or choose another directory.");
+    }
+    for (String failure : failures) {
+      HasLogger.staticLogger().warn("{}: {}", logPrefix, failure);
     }
   }
 
   /**
-   * @return empty when {@code dir} is owner-only now (or the filesystem has no POSIX
-   *     attributes); otherwise what is wrong with it, as a phrase for a message
+   * The entries of {@code dir} that match {@code glob} (all entries for {@code null}); a
+   * directory that cannot be listed is recorded in {@code failures} and yields no entries.
    */
-  private static Optional<String> restrict(Path dir, String logPrefix,
-                                           Function<Path, Optional<UserPrincipal>> whoAmI) {
+  private static List<Path> listOrReport(Path dir, String glob, List<String> failures) {
+    List<Path> entries = new ArrayList<>();
+    try (DirectoryStream<Path> stream = glob == null
+        ? Files.newDirectoryStream(dir)
+        : Files.newDirectoryStream(dir, glob)) {
+      stream.forEach(entries::add);
+    } catch (NoSuchFileException vanished) {
+      // removed in the meantime (a running instance cleaning up): nothing left to restrict
+    } catch (IOException | RuntimeException listFailure) {
+      failures.add("could not restrict the files in " + dir + " to their owner: " + listFailure);
+    }
+    return entries;
+  }
+
+  /**
+   * @param refuseOpenWithContent {@code true} to refuse, before anything is changed, a
+   *                              directory whose content cannot be trusted (SB84): group or
+   *                              others could write it and it already holds a storage, or a
+   *                              storage entry in it fails {@link #storageEntriesProblem}
+   * @return empty when {@code dir} is owner-only now (or the filesystem has no POSIX
+   *     attributes); otherwise what is wrong with it
+   */
+  private static Optional<Problem> restrict(Path dir, String logPrefix,
+                                           Function<Path, Optional<UserPrincipal>> whoAmI,
+                                           boolean refuseOpenWithContent) {
     if (!isPosix(dir)) {
       return Optional.empty();
     }
@@ -306,13 +431,21 @@ public final class StorageTreeHardening {
           Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
       Optional<String> notOwned = ownershipProblem(dir, attributes, whoAmI);
       if (notOwned.isPresent()) {
-        return notOwned;
+        return notOwned.map(Problem::ofDirectory);
+      }
+      if (refuseOpenWithContent) {
+        Optional<String> untrusted = untrustedContentProblem(dir, attributes, whoAmI);
+        if (untrusted.isPresent()) {
+          return untrusted.map(Problem::ofContent);
+        }
       }
       EnumSet<PosixFilePermission> ownerBits = EnumSet.noneOf(PosixFilePermission.class);
       ownerBits.addAll(attributes.permissions());
       if (ownerBits.removeAll(GROUP_OR_OTHERS)) {
         // rights are taken away, never added: the owner's own bits stay as they are
         Files.setPosixFilePermissions(dir, ownerBits);
+        // SB84: only an empty directory, or one whose content nobody else could write, gets
+        // this far
         HasLogger.staticLogger().warn(
             "{}: {} was accessible beyond its owner ({}) and has been restricted to {}",
             logPrefix, dir, PosixFilePermissions.toString(attributes.permissions()),
@@ -320,14 +453,259 @@ public final class StorageTreeHardening {
         // some mounts accept the call and keep their fixed mode: believe what is there now
         Set<PosixFilePermission> effective = Files.getPosixFilePermissions(dir);
         if (effective.stream().anyMatch(GROUP_OR_OTHERS::contains)) {
-          return Optional.of(dir + " is still accessible beyond its owner ("
-              + PosixFilePermissions.toString(effective) + "); the filesystem ignored the change");
+          return Optional.of(Problem.ofDirectory(dir + " is still accessible beyond its owner ("
+              + PosixFilePermissions.toString(effective) + "); the filesystem ignored the change"));
         }
       }
       return Optional.empty();
     } catch (IOException | RuntimeException hardenFailure) {
-      return Optional.of("could not restrict " + dir + " to its owner: " + hardenFailure);
+      return Optional.of(Problem.ofDirectory(
+          "could not restrict " + dir + " to its owner: " + hardenFailure));
     }
+  }
+
+  /**
+   * SB84 (CWE-283, CWE-345): what an existing directory of the process user already holds is
+   * adopted as the security state only when nobody else can have written it. A directory that
+   * group or others may write and that holds a storage is refused; so is one with a storage
+   * entry that fails {@link #storageEntriesProblem} or {@link #reachableWritableEntryProblem}.
+   * Nothing is changed for the check.
+   */
+  private static Optional<String> untrustedContentProblem(Path dir,
+      PosixFileAttributes attributes, Function<Path, Optional<UserPrincipal>> whoAmI)
+      throws IOException {
+    Set<PosixFilePermission> permissions = attributes.permissions();
+    boolean writableByOthers = permissions.contains(PosixFilePermission.GROUP_WRITE)
+        || permissions.contains(PosixFilePermission.OTHERS_WRITE);
+    if (writableByOthers && holdsStorage(dir)) {
+      return Optional.of(dir + " could be written by group or others ("
+          + PosixFilePermissions.toString(permissions) + ") and already holds a storage; this"
+          + " process cannot tell who wrote it");
+    }
+    Optional<UserPrincipal> self = whoAmI.apply(dir);
+    if (self.isEmpty()) {
+      return Optional.of("the user this process runs as could not be determined for " + dir);
+    }
+    Optional<String> entries = storageEntriesProblem(dir, self.get());
+    if (entries.isPresent()) {
+      return entries;
+    }
+    return reachableWritableEntryProblem(dir, permissions);
+  }
+
+  /**
+   * SB84 (CWE-345, CWE-732): a type dictionary, a channel directory or a file in a channel that
+   * group or others may write, and that they can reach because the storage directory - and, for
+   * a file, its channel directory - lets them pass. Such an entry could have been rewritten in
+   * place while the application was stopped, although the storage directory itself was not
+   * writable for them. The lock file holds no state that is adopted and is not judged here.
+   *
+   * <p>The classes are not matched against the groups of the entries: whether a group member
+   * passes a directory through its group bits or its other bits depends on the group the
+   * directory belongs to. An entry is refused as soon as group or others may write it and every
+   * directory on its way grants execute to group or others; this refuses a few modes nobody
+   * else could in fact use, and never misses one they could. Runs after
+   * {@link #storageEntriesProblem}, so links and entries of other users are already refused.
+   * An entry that disappears in the meantime is passed over. Nothing is changed.</p>
+   *
+   * @param dir            the storage directory
+   * @param dirPermissions the permissions of {@code dir}, as read for the ownership check
+   * @return what is wrong, as a phrase for a message; empty when nobody else can write an entry
+   */
+  private static Optional<String> reachableWritableEntryProblem(Path dir,
+      Set<PosixFilePermission> dirPermissions) throws IOException {
+    if (!passableByOthers(dirPermissions)) {
+      return Optional.empty(); // nobody else reaches anything below an owner-only directory
+    }
+    try (DirectoryStream<Path> dictionaries = Files.newDirectoryStream(dir, TYPE_DICTIONARY_GLOB)) {
+      for (Path dictionary : dictionaries) {
+        Optional<String> problem = writableEntry(dictionary, dir, dirPermissions);
+        if (problem.isPresent()) {
+          return problem;
+        }
+      }
+    }
+    try (DirectoryStream<Path> channels = Files.newDirectoryStream(dir, CHANNEL_DIRECTORY_GLOB)) {
+      for (Path channel : channels) {
+        Optional<PosixFileAttributes> channelAttributes = existingAttributes(channel);
+        if (channelAttributes.isEmpty() || !channelAttributes.get().isDirectory()) {
+          continue; // vanished, or nothing Eclipse Store reads as a channel
+        }
+        Optional<String> problem = writableEntry(channel, dir, dirPermissions);
+        if (problem.isPresent()) {
+          return problem;
+        }
+        if (!passableByOthers(channelAttributes.get().permissions())) {
+          continue;
+        }
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(channel)) {
+          for (Path file : files) {
+            Optional<String> fileProblem = writableEntry(file, dir, dirPermissions);
+            if (fileProblem.isPresent()) {
+              return fileProblem;
+            }
+          }
+        } catch (NoSuchFileException vanished) {
+          // the channel was removed in the meantime: nothing of it is opened
+        }
+      }
+    }
+    return Optional.empty();
+  }
+
+  /** SB84: {@code entry}, reached through {@code dir}, if group or others may write it. */
+  private static Optional<String> writableEntry(Path entry, Path dir,
+                                                Set<PosixFilePermission> dirPermissions)
+      throws IOException {
+    Optional<PosixFileAttributes> attributes = existingAttributes(entry);
+    if (attributes.isEmpty()) {
+      return Optional.empty();
+    }
+    Set<PosixFilePermission> permissions = attributes.get().permissions();
+    if (!permissions.contains(PosixFilePermission.GROUP_WRITE)
+        && !permissions.contains(PosixFilePermission.OTHERS_WRITE)) {
+      return Optional.empty();
+    }
+    return Optional.of(entry + " could be written by group or others ("
+        + PosixFilePermissions.toString(permissions) + "), who reach it through " + dir + " ("
+        + PosixFilePermissions.toString(dirPermissions) + "); this process cannot tell who"
+        + " wrote it");
+  }
+
+  /** Whether group or others may pass through a directory with these permissions. */
+  private static boolean passableByOthers(Set<PosixFilePermission> permissions) {
+    return permissions.contains(PosixFilePermission.GROUP_EXECUTE)
+        || permissions.contains(PosixFilePermission.OTHERS_EXECUTE);
+  }
+
+  /**
+   * The attributes of {@code entry}, read without following a link; empty when it no longer
+   * exists.
+   */
+  private static Optional<PosixFileAttributes> existingAttributes(Path entry) throws IOException {
+    try {
+      return Optional.of(
+          Files.readAttributes(entry, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS));
+    } catch (NoSuchFileException vanished) {
+      return Optional.empty();
+    }
+  }
+
+  /** Whether {@code dir} holds a type dictionary or a channel directory of Eclipse Store. */
+  private static boolean holdsStorage(Path dir) throws IOException {
+    for (String glob : List.of(TYPE_DICTIONARY_GLOB, CHANNEL_DIRECTORY_GLOB)) {
+      try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir, glob)) {
+        if (entries.iterator().hasNext()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * SB84 (CWE-283, CWE-345, CWE-59): judges every entry Eclipse Store reads from {@code real} -
+   * the type dictionaries, the lock file {@value StorageDirectoryLock#LOCK_FILE_NAME}, the
+   * channel directories and every entry in them - read without following a link. Another
+   * account cannot create a file that belongs to the process user, so an entry of another
+   * owner is the trace of a storage that was laid out by someone else. An entry is refused
+   * when it is a symbolic link (Eclipse Store would follow it), belongs to another user than
+   * {@code self} (who could open its permissions again at any time), is a regular file with
+   * more than one hard link (a second name outside the directory keeps it readable and
+   * writable) or, inside a channel directory, is not a regular file. The link count is read
+   * only where the filesystem offers the {@code unix} attribute view. An entry that disappears
+   * while it is checked - a running instance cleaning up its files - is passed over: nothing
+   * opens it, and the lock of the storage directory refuses a second process afterwards with
+   * its own code. Nothing is changed.
+   *
+   * @param real the storage directory
+   * @param self the principal the entries have to belong to
+   * @return what is wrong, as a phrase for a message; empty when every entry is sound or the
+   *     filesystem has no POSIX attributes
+   */
+  static Optional<String> storageEntriesProblem(Path real, UserPrincipal self) {
+    if (!isPosix(real)) {
+      return Optional.empty();
+    }
+    boolean countLinks = real.getFileSystem().supportedFileAttributeViews().contains("unix");
+    try {
+      List<Path> topLevel = new ArrayList<>();
+      try (DirectoryStream<Path> dictionaries = Files.newDirectoryStream(real, TYPE_DICTIONARY_GLOB)) {
+        dictionaries.forEach(topLevel::add);
+      }
+      Path lockFile = real.resolve(LOCK_FILE_NAME);
+      if (Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+        topLevel.add(lockFile);
+      }
+      for (Path entry : topLevel) {
+        Optional<String> problem = entryProblem(entry, self, countLinks, false);
+        if (problem.isPresent()) {
+          return problem;
+        }
+      }
+      try (DirectoryStream<Path> channels = Files.newDirectoryStream(real, CHANNEL_DIRECTORY_GLOB)) {
+        for (Path channel : channels) {
+          Optional<String> problem = entryProblem(channel, self, countLinks, false);
+          if (problem.isPresent()) {
+            return problem;
+          }
+          if (!Files.isDirectory(channel, LinkOption.NOFOLLOW_LINKS)) {
+            continue; // not a channel Eclipse Store would read
+          }
+          try (DirectoryStream<Path> files = Files.newDirectoryStream(channel)) {
+            for (Path file : files) {
+              Optional<String> fileProblem = entryProblem(file, self, countLinks, true);
+              if (fileProblem.isPresent()) {
+                return fileProblem;
+              }
+            }
+          } catch (NoSuchFileException vanished) {
+            // the channel was removed in the meantime: nothing of it is opened
+          }
+        }
+      }
+      return Optional.empty();
+    } catch (IOException | RuntimeException unreadable) {
+      return Optional.of("could not verify the storage files in " + real + ": " + unreadable);
+    }
+  }
+
+  /**
+   * SB84: one storage entry, read without following a link; see {@link #storageEntriesProblem}.
+   * An entry that no longer exists is no problem: nothing opens it.
+   */
+  static Optional<String> entryProblem(Path entry, UserPrincipal self, boolean countLinks,
+                                       boolean regularFileOnly) throws IOException {
+    Optional<PosixFileAttributes> existing = existingAttributes(entry);
+    if (existing.isEmpty()) {
+      return Optional.empty();
+    }
+    PosixFileAttributes attributes = existing.get();
+    if (attributes.isSymbolicLink()) {
+      return Optional.of(entry + " is a symbolic link; the storage would follow it to whatever it"
+          + " points to");
+    }
+    if (!self.equals(attributes.owner())) {
+      return Optional.of(entry + " belongs to '" + attributes.owner().getName()
+          + "', not to the user this process runs as; the storage was not written by this"
+          + " application");
+    }
+    if (regularFileOnly && !attributes.isRegularFile()) {
+      return Optional.of(entry + " is not a regular file; a channel directory holds nothing else");
+    }
+    if (countLinks && attributes.isRegularFile()) {
+      int links;
+      try {
+        links = (Integer) Files.getAttribute(entry, LINK_COUNT_ATTRIBUTE, LinkOption.NOFOLLOW_LINKS);
+      } catch (NoSuchFileException vanished) {
+        return Optional.empty();
+      }
+      if (links > 1) {
+        return Optional.of(entry + " has " + links + " hard links; another name for a storage"
+            + " file keeps it readable and writable outside the storage directory");
+      }
+    }
+    return Optional.empty();
   }
 
   /**
@@ -389,7 +767,7 @@ public final class StorageTreeHardening {
       problem = Optional.of("could not inspect " + dir + ": " + inspectFailure);
     }
     if (problem.isPresent()) {
-      throw refusal(logPrefix, problem.get(), storeDescription);
+      throw refusal(logPrefix, Problem.ofDirectory(problem.get()), storeDescription);
     }
     return realPath(dir, logPrefix, storeDescription);
   }
@@ -402,7 +780,7 @@ public final class StorageTreeHardening {
    */
   static void restrictOwnedDirectory(Path real, String logPrefix, String storeDescription,
                                      Function<Path, Optional<UserPrincipal>> whoAmI) {
-    Optional<String> problem = restrict(real, logPrefix, whoAmI);
+    Optional<Problem> problem = restrict(real, logPrefix, whoAmI, false);
     if (problem.isPresent()) {
       throw refusal(logPrefix, problem.get(), storeDescription);
     }
@@ -434,32 +812,46 @@ public final class StorageTreeHardening {
       problem = Optional.of("could not inspect " + real + ": " + inspectFailure);
     }
     if (problem.isPresent()) {
-      throw refusal(logPrefix, problem.get(), storeDescription);
+      throw refusal(logPrefix, Problem.ofDirectory(problem.get()), storeDescription);
     }
   }
 
-  private static IllegalStateException refusal(String logPrefix, String problem,
+  private static IllegalStateException refusal(String logPrefix, Problem problem,
                                                String storeDescription) {
-    return new IllegalStateException(logPrefix + ": " + problem + "; " + storeDescription
-        + ". Hand the directory to the user the process runs as and restrict it to 0700,"
-        + " or choose another directory.");
+    return new IllegalStateException(logPrefix + ": " + problem.text() + "; " + storeDescription
+        + ". " + problem.remedy());
   }
 
   private static boolean isPosix(Path path) {
     return path.getFileSystem().supportedFileAttributeViews().contains("posix");
   }
 
-  /** Removes group and other access from one entry the process owns; symbolic links are left alone. */
-  private static void dropGroupAndOthers(Path entry) throws IOException {
-    PosixFileAttributes attributes =
-        Files.readAttributes(entry, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-    if (attributes.isSymbolicLink()) {
-      return;
-    }
-    EnumSet<PosixFilePermission> ownerBits = EnumSet.noneOf(PosixFilePermission.class);
-    ownerBits.addAll(attributes.permissions());
-    if (ownerBits.removeAll(GROUP_OR_OTHERS)) {
-      Files.setPosixFilePermissions(entry, ownerBits);
+  /**
+   * Removes group and other access from one entry; a symbolic link is left alone. The owner is
+   * not compared here: for an entry of another user the change fails, and the failure is
+   * recorded in {@code failures} instead of ending the pass (SB84). A storage directory has
+   * had the owners of its entries verified before ({@link #storageEntriesProblem}). An entry
+   * that no longer exists needs no restriction.
+   */
+  private static void dropGroupAndOthers(Path entry, List<String> failures) {
+    try {
+      Optional<PosixFileAttributes> existing = existingAttributes(entry);
+      if (existing.isEmpty()) {
+        return;
+      }
+      PosixFileAttributes attributes = existing.get();
+      if (attributes.isSymbolicLink()) {
+        return;
+      }
+      EnumSet<PosixFilePermission> ownerBits = EnumSet.noneOf(PosixFilePermission.class);
+      ownerBits.addAll(attributes.permissions());
+      if (ownerBits.removeAll(GROUP_OR_OTHERS)) {
+        Files.setPosixFilePermissions(entry, ownerBits);
+      }
+    } catch (NoSuchFileException vanished) {
+      // removed between reading and restricting: nothing left to restrict
+    } catch (IOException | RuntimeException restrictFailure) {
+      failures.add("could not restrict " + entry + " to its owner: " + restrictFailure);
     }
   }
 

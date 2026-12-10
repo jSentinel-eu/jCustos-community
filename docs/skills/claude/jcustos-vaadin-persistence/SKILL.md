@@ -177,6 +177,19 @@ Eclipse-Store creates the directory if missing but needs write
 permission. In production: a dedicated data directory outside the
 WAR, with the servlet user owning it.
 
+On POSIX jCustos creates the directory with mode 0700 and restricts an
+existing, empty one to 0700. Since 00.85.00 (SB84) it refuses to start
+— `IllegalStateException` `persistence/storage-permissions` — when an
+existing directory that group or others could write already holds a
+storage, or when a storage file in it belongs to another user, is a
+symbolic link, has a second hard link, or could be written by group or
+others through the directories above it (a `0755` directory holding
+`0664` files, as a umask of `0002` leaves them): nobody can tell who
+wrote that content. Check it, `chown -R` the tree to the servlet user if
+needed, `chmod -R go-rwx` the tree and `chmod 700` the directory
+yourself, and start again. Deployment tools that set the directory to
+`2775` on every deployment have to stop doing so.
+
 ### Token file readability
 
 `{{BOOTSTRAP_TOKEN_FILE}}` is a plaintext file containing a
