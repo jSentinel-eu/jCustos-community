@@ -22,8 +22,11 @@
  */
 package eu.jsentinel.jcustos.credential.compromised.hibp;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
@@ -33,6 +36,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
@@ -85,9 +89,22 @@ import java.util.function.IntFunction;
  * <p>The UTF-8 bytes of the candidate are encoded into one buffer that is
  * zeroed once the digest is computed, and nowhere else (since 00.84.00;
  * before, the encoder's own buffer kept them on the heap).</p>
+ *
+ * <p>Only a well-formed range response yields a verdict (since 00.85.00, SB70,
+ * CWE-636, CWE-754). Every non-empty line of the body must have exactly the form
+ * {@code SUFFIX:COUNT} - 35 hexadecimal characters, a colon and 1 to 19 decimal
+ * digits, with {@code \n} or {@code \r\n} line endings - and the whole body is
+ * validated, even after the candidate's suffix has been found. A body with any
+ * other line (an HTML block page, a JSON error document, a comment), a count that
+ * does not fit into a {@code long}, or an empty body is a
+ * {@link CompromisedPasswordResult.CheckFailed} with
+ * {@link CompromisedPasswordResult.FailureReason#MALFORMED_RESPONSE}, so a
+ * {@code CheckFailurePolicy.BLOCK} applies to it. Before 00.85.00 every non-empty
+ * 2xx body that did not happen to contain the suffix was {@code Clean}, and a
+ * non-numeric count was {@code Pwned(1)}.</p>
  */
 public final class HaveIBeenPwnedCompromisedPasswordChecker
-    implements CompromisedPasswordChecker {
+    implements CompromisedPasswordChecker, HasLogger {
 
   /**
    * Default endpoint per the HaveIBeenPwned k-anonymity API.
@@ -102,9 +119,30 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
    */
   static final int MAX_RANGE_BYTES = 1024 * 1024;
 
+  /**
+   * Fewest well-formed entries a range response from {@link #usingJdkHttpClient(URI, Duration)}
+   * must carry: {@value}. The factory requests {@code Add-Padding: true}, and a padded response
+   * of the HaveIBeenPwned API carries at least about 800 entries; the bound leaves room for a
+   * mirror that pads less. A response with fewer entries is a
+   * {@link CompromisedPasswordResult.FailureReason#MALFORMED_RESPONSE} failure. A mirror without
+   * padding is wired with {@link #usingJdkHttpClient(URI, Duration, int)}.
+   *
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static final int DEFAULT_MIN_RANGE_ENTRIES = 100;
+
+  /** Length of the suffix part of a range line: the SHA-1 hex digest without its prefix. */
+  private static final int SUFFIX_LENGTH = 35;
+  /** Most digits a count may have; a 19-digit count above {@link Long#MAX_VALUE} is refused too. */
+  private static final int MAX_COUNT_DIGITS = 19;
+  private static final String CONTENT_TYPE = "Content-Type";
+
   private final Function<String, RangeResponse> rangeLookup;
   /** Hands out the buffer the candidate's UTF-8 bytes are encoded into; a test seam. */
   private final IntFunction<byte[]> utf8Buffers;
+  /** Fewest well-formed entries a body must carry to yield a verdict. */
+  private final int minEntries;
 
   HaveIBeenPwnedCompromisedPasswordChecker(
       Function<String, RangeResponse> rangeLookup) {
@@ -114,13 +152,43 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
   /** Test seam: {@code utf8Buffers} allocates the buffer the candidate is encoded into. */
   HaveIBeenPwnedCompromisedPasswordChecker(
       Function<String, RangeResponse> rangeLookup, IntFunction<byte[]> utf8Buffers) {
+    this(rangeLookup, utf8Buffers, 1);
+  }
+
+  /**
+   * @param minEntries fewest well-formed entries a body must carry; at least 1 (an empty body
+   *                   is never a verdict, JS-SEC-046)
+   */
+  HaveIBeenPwnedCompromisedPasswordChecker(
+      Function<String, RangeResponse> rangeLookup, IntFunction<byte[]> utf8Buffers,
+      int minEntries) {
     this.rangeLookup = Objects.requireNonNull(rangeLookup, "rangeLookup");
     this.utf8Buffers = Objects.requireNonNull(utf8Buffers, "utf8Buffers");
+    this.minEntries = requireMinEntries(minEntries);
+  }
+
+  private static int requireMinEntries(int minEntries) {
+    if (minEntries < 1) {
+      throw new IllegalArgumentException("minEntries must be at least 1: " + minEntries);
+    }
+    return minEntries;
   }
 
   /**
    * Builds an instance that performs the range lookup via the
-   * JDK {@link HttpClient}.
+   * JDK {@link HttpClient}, with padded responses
+   * ({@code Add-Padding: true}) of at least {@link #DEFAULT_MIN_RANGE_ENTRIES}
+   * entries.
+   *
+   * <p>Since 00.85.00 (SB70) only a {@code 200} answer is a range response: another 2xx (such
+   * as {@code 203} or {@code 204}), a {@code Content-Type} other than {@code text/plain}
+   * (parameters such as {@code charset} aside; a missing header is accepted), a line that is not
+   * {@code SUFFIX:COUNT} or fewer than {@link #DEFAULT_MIN_RANGE_ENTRIES} entries are a
+   * {@link CompromisedPasswordResult.FailureReason#MALFORMED_RESPONSE} failure, not a verdict.
+   * A TLS-intercepting proxy that answers with a block page, or a mirror that answers an unknown
+   * path with an index page, therefore no longer passes every password as {@code Clean}. A
+   * mirror must support padding, or be wired with
+   * {@link #usingJdkHttpClient(URI, Duration, int)} and a lower bound.</p>
    *
    * @param endpoint base URI; the 5-char prefix is appended as a
    *                 path segment. {@code https}; plain {@code http} only
@@ -136,8 +204,31 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
    */
   public static HaveIBeenPwnedCompromisedPasswordChecker usingJdkHttpClient(
       URI endpoint, Duration timeout) {
+    return usingJdkHttpClient(endpoint, timeout, DEFAULT_MIN_RANGE_ENTRIES);
+  }
+
+  /**
+   * {@link #usingJdkHttpClient(URI, Duration)} with an explicit lower bound for the number of
+   * well-formed entries a range response must carry - for a mirror that does not pad its
+   * responses. Every other rule of the two-argument factory applies unchanged.
+   *
+   * @param endpoint   base URI, as for {@link #usingJdkHttpClient(URI, Duration)}
+   * @param timeout    deadline of one range query, as for
+   *                   {@link #usingJdkHttpClient(URI, Duration)}
+   * @param minEntries fewest well-formed entries a range response must carry, at least 1; a
+   *                   response with fewer is a
+   *                   {@link CompromisedPasswordResult.FailureReason#MALFORMED_RESPONSE} failure
+   * @return the checker
+   * @throws IllegalArgumentException if {@code minEntries} is below 1, or the endpoint is not
+   *                                  {@code https}
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static HaveIBeenPwnedCompromisedPasswordChecker usingJdkHttpClient(
+      URI endpoint, Duration timeout, int minEntries) {
     Objects.requireNonNull(endpoint, "endpoint");
     Objects.requireNonNull(timeout, "timeout");
+    requireMinEntries(minEntries);
     // JS-SEC-046 (CWE-319): the operator-supplied endpoint must be https. A plaintext hop would
     // expose the 5-char SHA-1 prefix of every candidate password (eroding the documented
     // k-anonymity guarantee) and let a MITM strip the body to force every breached password to
@@ -205,9 +296,38 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
         return new RangeResponse(null,
             CompromisedPasswordResult.FailureReason.NETWORK);
       }
+      if (!isRangeResponse(status, res.headers())) {
+        // SB70 (CWE-636): a 2xx other than 200, or an HTML / JSON body, is not a range response
+        // - a block page of an intercepting proxy, an index page of a mirror. Not a verdict.
+        HasLogger.staticLogger().warn("hibp/malformed-range-response: status {}, content type {};"
+                + " not a range response, no verdict", status,
+            LogFieldScrubber.scrubAndBound(res.headers().firstValue(CONTENT_TYPE).orElse("-")));
+        return new RangeResponse(null,
+            CompromisedPasswordResult.FailureReason.MALFORMED_RESPONSE);
+      }
       return new RangeResponse(new String(res.body(), StandardCharsets.US_ASCII), null);
     };
-    return new HaveIBeenPwnedCompromisedPasswordChecker(lookup);
+    return new HaveIBeenPwnedCompromisedPasswordChecker(lookup, byte[]::new, minEntries);
+  }
+
+  /**
+   * SB70: whether a 2xx answer is a range response - status {@code 200}, and a
+   * {@code Content-Type} that is {@code text/plain} or missing (a plain mirror may send none).
+   * Parameters such as {@code charset} are ignored.
+   */
+  private static boolean isRangeResponse(int status, HttpHeaders headers) {
+    if (status != HttpStatus.OK.code()) {
+      return false;
+    }
+    return headers.firstValue(CONTENT_TYPE)
+        .map(HaveIBeenPwnedCompromisedPasswordChecker::isTextPlain)
+        .orElse(true);
+  }
+
+  private static boolean isTextPlain(String contentType) {
+    int parameters = contentType.indexOf(';');
+    String mime = (parameters < 0 ? contentType : contentType.substring(0, parameters)).strip();
+    return mime.equalsIgnoreCase(MediaType.TEXT_PLAIN.mime());
   }
 
   /** @return {@code duration} in nanoseconds, {@link Long#MAX_VALUE} for a longer one */
@@ -225,12 +345,13 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
   }
 
   /**
-   * The body of a range response: read in full for a 2xx, within the limit of the handler
-   * around it; not read at all otherwise - the status decides, and a hostile mirror cannot
-   * hold the thread with the body of an error.
+   * The body of a range response: read in full for a {@code 200} with an acceptable
+   * {@code Content-Type}, within the limit of the handler around it; not read at all otherwise
+   * - status and type decide, and a hostile mirror cannot hold the thread with the body of an
+   * error or of a block page (SB70).
    */
   private static HttpResponse.BodySubscriber<byte[]> rangeBody(HttpResponse.ResponseInfo info) {
-    if (successful(info.statusCode())) {
+    if (isRangeResponse(info.statusCode(), info.headers())) {
       return HttpResponse.BodySubscribers.ofByteArray();
     }
     return HttpResponse.BodySubscribers.mapping(HttpResponse.BodySubscribers.ofInputStream(),
@@ -272,6 +393,8 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
         return new CompromisedPasswordResult.CheckFailed(
             CompromisedPasswordResult.FailureReason.MALFORMED_RESPONSE);
       }
+      // SB70 (CWE-636, CWE-754): a non-empty body is a verdict only if it is a well-formed range
+      // response as a whole - a block page or an error document is MALFORMED_RESPONSE too.
       return scan(response.body(), suffix);
     } catch (RuntimeException unexpected) {
       return new CompromisedPasswordResult.CheckFailed(
@@ -284,77 +407,98 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
     }
   }
 
-  private static CompromisedPasswordResult scan(
-      String body, String suffix) {
-    if (body == null || body.isEmpty()) {
-      return CompromisedPasswordResult.Clean.INSTANCE;
-    }
+  /**
+   * Validates the whole body and then reports the verdict for {@code suffix} (SB70). Every
+   * non-empty line must be {@code SUFFIX:COUNT} (35 hex characters, a colon, 1 to 19 digits; a
+   * trailing {@code \r} is removed, empty lines are skipped), the count must fit into a
+   * {@code long}, and the body must carry at least {@code minEntries} entries; otherwise the
+   * result is {@code MALFORMED_RESPONSE}. A match found before a malformed line is no verdict.
+   */
+  private CompromisedPasswordResult scan(String body, String suffix) {
+    int entries = 0;
+    long matchCount = -1L;
     int from = 0;
     int len = body.length();
     while (from < len) {
       int eol = body.indexOf('\n', from);
       int end = eol < 0 ? len : eol;
-      int colon = body.indexOf(':', from);
-      if (colon > from && colon < end) {
-        if (equalsIgnoreCaseRange(body, from, colon, suffix)) {
-          long count = parseCountSafe(body, colon + 1, end);
-          // R022: with Add-Padding, padding entries carry a count of 0. A real
-          // suffix match with count 0 means the password is NOT in any breach —
-          // returning Pwned here would be a false positive.
-          return count > 0
-              ? new CompromisedPasswordResult.Pwned(count)
-              : CompromisedPasswordResult.Clean.INSTANCE;
+      if (end > from && body.charAt(end - 1) == '\r') {
+        end--;
+      }
+      if (end > from) {
+        long count = parseEntry(body, from, end);
+        if (count < 0) {
+          return malformed(entries, "a line is not SUFFIX:COUNT");
         }
-      } else if (eol < 0) {
-        break;
+        entries++;
+        if (equalsIgnoreCaseRange(body, from, suffix)) {
+          matchCount = Math.max(matchCount, count);
+        }
       }
       if (eol < 0) {
         break;
       }
       from = eol + 1;
     }
-    return CompromisedPasswordResult.Clean.INSTANCE;
+    if (entries < minEntries) {
+      return malformed(entries, "fewer entries than " + minEntries);
+    }
+    // R022: with Add-Padding, padding entries carry a count of 0. A real suffix match with
+    // count 0 means the password is NOT in any breach - returning Pwned would be a false
+    // positive.
+    return matchCount > 0
+        ? new CompromisedPasswordResult.Pwned(matchCount)
+        : CompromisedPasswordResult.Clean.INSTANCE;
   }
 
-  private static boolean equalsIgnoreCaseRange(
-      String body, int start, int end, String suffix) {
-    int rangeLen = end - start;
-    while (rangeLen > 0
-        && Character.isWhitespace(body.charAt(start + rangeLen - 1))) {
-      rangeLen--;
+  /** Logs the anomaly - never the body, the prefix or the suffix - and fails the check. */
+  private CompromisedPasswordResult malformed(int validEntries, String what) {
+    logger().warn("hibp/malformed-range-response: {} ({} valid entries); no verdict", what,
+        validEntries);
+    return new CompromisedPasswordResult.CheckFailed(
+        CompromisedPasswordResult.FailureReason.MALFORMED_RESPONSE);
+  }
+
+  /**
+   * Parses one range line {@code body[start, end)} of the exact form
+   * {@code [0-9A-Fa-f]{35}:[0-9]{1,19}}.
+   *
+   * @return the count, or {@code -1} for a line of another form or a count beyond
+   *     {@link Long#MAX_VALUE}
+   */
+  private static long parseEntry(String body, int start, int end) {
+    int colon = start + SUFFIX_LENGTH;
+    int digits = end - colon - 1;
+    if (digits < 1 || digits > MAX_COUNT_DIGITS || body.charAt(colon) != ':') {
+      return -1L;
     }
-    if (rangeLen != suffix.length()) {
-      return false;
-    }
-    for (int i = 0; i < rangeLen; i++) {
-      char a = Character.toUpperCase(body.charAt(start + i));
-      char b = Character.toUpperCase(suffix.charAt(i));
-      if (a != b) {
-        return false;
+    for (int i = start; i < colon; i++) {
+      if (!isAsciiHex(body.charAt(i))) {
+        return -1L;
       }
     }
-    return true;
-  }
-
-  private static long parseCountSafe(String body, int start, int end) {
-    long result = 0L;
-    boolean any = false;
-    for (int i = start; i < end; i++) {
+    long count = 0L;
+    for (int i = colon + 1; i < end; i++) {
       char c = body.charAt(i);
-      if (c >= '0' && c <= '9') {
-        result = result * 10 + (c - '0');
-        any = true;
-      } else if (Character.isWhitespace(c)) {
-        if (any) {
-          break;
-        }
-      } else {
-        if (any) {
-          break;
-        }
+      if (c < '0' || c > '9') {
+        return -1L;
       }
+      int digit = c - '0';
+      if (count > (Long.MAX_VALUE - digit) / 10) {
+        return -1L;
+      }
+      count = count * 10 + digit;
     }
-    return any ? result : 1L;
+    return count;
+  }
+
+  private static boolean isAsciiHex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+  }
+
+  /** Whether the 35-char suffix part starting at {@code start} equals {@code suffix}, ignoring case. */
+  private static boolean equalsIgnoreCaseRange(String body, int start, String suffix) {
+    return body.regionMatches(true, start, suffix, 0, SUFFIX_LENGTH);
   }
 
   /**

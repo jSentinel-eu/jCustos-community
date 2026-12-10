@@ -303,6 +303,16 @@ design: a network outage should not block legitimate password
 changes). Use `CheckFailurePolicy.BLOCK` where an unchecked password
 must not be set; the change service then answers "try again later".
 
+Since 00.85.00 (SB70) only a well-formed range response counts as a
+verdict: status `200`, a `Content-Type` of `text/plain` (or none), every
+line `SUFFIX:COUNT` and at least 100 entries, which a padded response
+always has. A block page from a TLS-intercepting egress proxy, or the
+index page of a mirror that does not know the path, is a `CheckFailed`
+(`MALFORMED_RESPONSE`, logged as `hibp/malformed-range-response`) rather
+than a silent "clean". If `-Djcustos.demo.hibpEndpoint` points at a mirror
+that does not pad its responses, wire the checker with
+`usingJdkHttpClient(endpoint, timeout, 1)`.
+
 ### Argon2id is intentionally slow
 
 Argon2id with the modern profile defaults targets ~250 ms per hash.

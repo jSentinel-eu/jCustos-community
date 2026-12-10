@@ -129,10 +129,11 @@ class CompromisedPasswordServicesOverHibpTest {
         return;
       }
       String prefix = exchange.getRequestURI().getPath().substring("/range/".length());
-      // Padded like the real API: entries with a count of 0 are padding.
-      String body = "0000000000000000000000000000000000A:0\r\n"
-          + (prefix.equals(breachedPrefix) ? breached.substring(5) + ":1234\r\n" : "")
-          + "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0\r\n";
+      // Padded like the real API: entries with a count of 0 are padding. Since 00.85.00
+      // (SB70) a range response needs at least DEFAULT_MIN_RANGE_ENTRIES entries.
+      String body = prefix.equals(breachedPrefix)
+          ? PaddedRange.body(breached.substring(5) + ":1234")
+          : PaddedRange.body();
       byte[] bytes = body.getBytes(StandardCharsets.US_ASCII);
       exchange.sendResponseHeaders(200, bytes.length);
       try (OutputStream out = exchange.getResponseBody()) {

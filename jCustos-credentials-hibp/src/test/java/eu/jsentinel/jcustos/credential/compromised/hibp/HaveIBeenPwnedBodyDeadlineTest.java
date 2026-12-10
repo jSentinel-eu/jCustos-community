@@ -152,8 +152,8 @@ class HaveIBeenPwnedBodyDeadlineTest {
   @DisplayName("a body that arrives in time is still read and scanned")
   void timelyBodyIsScanned() throws IOException {
     start(exchange -> {
-      byte[] body = "0000000000000000000000000000000000A:0\r\n"
-          .getBytes(StandardCharsets.US_ASCII);
+      // padded like the real API: since 00.85.00 (SB70) a response needs enough entries
+      byte[] body = PaddedRange.body().getBytes(StandardCharsets.US_ASCII);
       exchange.sendResponseHeaders(HttpStatus.OK.code(), body.length);
       try (OutputStream out = exchange.getResponseBody()) {
         out.write(body);

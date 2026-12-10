@@ -82,6 +82,8 @@ class FirstAdministratorBrowserlessTest extends BrowserlessTest {
   private static final String BREACHED = "Tangerine-Harbour-Kite-77";
 
   private InMemoryUserDirectoryPersistence persistence;
+  /** Padding entries of a range answer - a real padded response has at least about 800. */
+  private static final int PADDING_ENTRIES = 900;
   private HttpServer hibp;
   private final AtomicInteger hibpQueries = new AtomicInteger();
 
@@ -220,7 +222,12 @@ class FirstAdministratorBrowserlessTest extends BrowserlessTest {
     hibp.createContext("/range/", exchange -> {
       hibpQueries.incrementAndGet();
       String prefix = exchange.getRequestURI().getPath().substring("/range/".length());
-      StringBuilder body = new StringBuilder("0000000000000000000000000000000000A:0\r\n");
+      // Padded like the real API: since 00.85.00 (SB70) the checker wants at least
+      // DEFAULT_MIN_RANGE_ENTRIES well-formed entries.
+      StringBuilder body = new StringBuilder();
+      for (int i = 0; i < PADDING_ENTRIES; i++) {
+        body.append(String.format(Locale.ROOT, "F0%033X", i)).append(":0\r\n");
+      }
       if (prefix.equalsIgnoreCase(breachedPrefix)) {
         body.append(breachedSuffix).append(":4711\r\n");
       }
