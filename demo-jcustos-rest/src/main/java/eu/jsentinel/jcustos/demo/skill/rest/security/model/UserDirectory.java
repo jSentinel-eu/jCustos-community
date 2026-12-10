@@ -27,12 +27,51 @@ public interface UserDirectory {
    * a wrong password, so the answer time does not reveal which names exist
    * (CWE-208).
    *
-   * @return the user, or empty for unknown name or wrong password
+   * <p>Besides the account, the answer carries the credential version of the
+   * hash the password was checked against (SB38-C). The hash and the version
+   * are read together, before the key derivation, which runs outside the
+   * directory's lock; a login that issues a token checks the version
+   * afterwards with {@link #isCredentialVersionCurrent(VerifiedLogin)}.
+   *
+   * @return the verified account, or empty for unknown name or wrong password
    * @throws CredentialVerificationUnavailableException when the
    *         verification was shed under load (JS-SEC-126) — neither a
    *         success nor a failed attempt; answer "try again later"
+   * @since 00.85.00
    */
-  Optional<User> findByCredentials(Credentials credentials);
+  Optional<VerifiedLogin> verifyCredentials(Credentials credentials);
+
+  /**
+   * Verifies the credentials like {@link #verifyCredentials(Credentials)}
+   * and drops the credential version. Code that hands out a session or a
+   * token after the check uses {@link #verifyCredentials(Credentials)}
+   * instead, so that a password change or a deletion during the check is
+   * not lost (SB38-C).
+   *
+   * @return the user, or empty for unknown name or wrong password
+   * @throws CredentialVerificationUnavailableException when the
+   *         verification was shed under load (JS-SEC-126)
+   */
+  default Optional<User> findByCredentials(Credentials credentials) {
+    return verifyCredentials(credentials).map(VerifiedLogin::user);
+  }
+
+  /**
+   * Whether the credentials of the verified account are still the ones its
+   * password was checked against (SB38-C, CWE-367). Every password change
+   * raises an account's credential version and a deletion removes it, so the
+   * answer is {@code false} once either has happened since
+   * {@link #verifyCredentials(Credentials)} read the hash. Decided under the
+   * lock the mutators hold.
+   *
+   * <p>A login calls it <em>after</em> it has issued its token: a change that
+   * comes later ends that token through the caller's
+   * {@code TokenStore.revokeAllOf}, a change that came earlier is seen here,
+   * and the login revokes the token itself. No order leaves a token alive.
+   *
+   * @since 00.85.00
+   */
+  boolean isCredentialVersionCurrent(VerifiedLogin verified);
 
   default boolean checkCredentials(Credentials credentials) {
     return findByCredentials(credentials).isPresent();
@@ -80,7 +119,9 @@ public interface UserDirectory {
 
   /**
    * Replaces the password of the account {@code id}; the id, the name and
-   * the roles stay. The caller ends the account's open sessions (SB38).
+   * the roles stay. The caller ends the account's open sessions (SB38); the
+   * account's credential version rises, so a login that checked the old
+   * password meanwhile hands out no token (SB38-C).
    *
    * @return the account, or {@link UserDirectoryError#UNKNOWN_USER}
    * @since 00.84.30
@@ -88,7 +129,8 @@ public interface UserDirectory {
   Result<User, UserDirectoryError> changePassword(Long id, String plaintextPassword);
 
   /**
-   * Deletes the account {@code id}.
+   * Deletes the account {@code id} together with its credential version, so
+   * a login that checked its password meanwhile hands out no token (SB38-C).
    *
    * @return the deleted user, {@link UserDirectoryError#UNKNOWN_USER}, or
    *         {@link UserDirectoryError#LAST_ADMINISTRATOR} for the last

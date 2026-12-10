@@ -90,6 +90,11 @@ session. `PUT /api/users/{id}/password` runs the password through
 `PasswordPreflight` (422 on refusal), keeps the id, then calls
 `VersionBumper.bump(user)` and `TokenStore.INSTANCE.revokeAllOf(id)`:
 the account's open token is gone and answers 401 on its next request.
+A login that was checking the old password at that moment gets no
+token either (SB38-C): the layer-1 `AuthHandler` re-checks the
+account's credential version after issuing the token and revokes it -
+the version snapshot such a login takes after the bump would not have
+made it stale.
 Reset a compromised account this way or by deleting it, never by
 creating it again. A `DELETE /api/users/{id}` that the directory cannot
 store answers 500 and leaves the account in place, but still revokes its

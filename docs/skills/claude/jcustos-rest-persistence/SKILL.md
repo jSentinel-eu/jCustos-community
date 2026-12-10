@@ -174,6 +174,13 @@ Both methods are `default` methods: a custom persistence written for an
 earlier version keeps compiling, but only remembers the mark across
 restarts once it overrides them.
 
+`PersistentUserDirectory` also keeps the layer-1 credential version per
+account (SB38-C): it is drawn anew when an account is loaded or added and
+after every password change that was saved, and dropped after a saved
+deletion; a change whose save fails leaves it as it was. It lives in
+memory only - the tokens it guards do not survive a restart either - so
+the stored format is unchanged.
+
 ## A change that cannot be stored is not applied (SB77)
 
 Every mutator of `PersistentUserDirectory` (`createUser`, `addUser`,

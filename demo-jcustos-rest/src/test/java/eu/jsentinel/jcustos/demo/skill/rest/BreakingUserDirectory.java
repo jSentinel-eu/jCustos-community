@@ -6,6 +6,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.model.Credentials;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.User;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectory;
 import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryError;
+import eu.jsentinel.jcustos.demo.skill.rest.security.model.VerifiedLogin;
 import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
 
 import java.util.Optional;
@@ -27,11 +28,16 @@ final class BreakingUserDirectory implements UserDirectory {
   }
 
   @Override
-  public Optional<User> findByCredentials(Credentials credentials) {
+  public Optional<VerifiedLogin> verifyCredentials(Credentials credentials) {
     if (breaksFor.equals(credentials.username())) {
       throw new IllegalStateException("the directory lookup failed on this input");
     }
-    return delegate.findByCredentials(credentials);
+    return delegate.verifyCredentials(credentials);
+  }
+
+  @Override
+  public boolean isCredentialVersionCurrent(VerifiedLogin verified) {
+    return delegate.isCredentialVersionCurrent(verified);
   }
 
   @Override

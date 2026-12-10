@@ -41,7 +41,9 @@ import {{BASE_PACKAGE}}.security.SessionStoreProvider;
 import {{BASE_PACKAGE}}.security.TokenStore;
 import {{BASE_PACKAGE}}.security.model.Credentials;
 import {{BASE_PACKAGE}}.security.model.{{SUBJECT_TYPE}};
+import {{BASE_PACKAGE}}.security.model.UserDirectory;
 import {{BASE_PACKAGE}}.security.model.UserDirectoryProvider;
+import {{BASE_PACKAGE}}.security.model.VerifiedLogin;
 
 import java.io.IOException;
 import java.time.Clock;
@@ -75,6 +77,15 @@ import java.util.Optional;
  * check runs inside the policy's credential-check gate (JS-SEC-063); an
  * attempt the gate defers is given back and answered like a lockout, with
  * 429 and the {@code Retry-After} of {@link RestThrottleResponses}.
+ *
+ * <p>A password change or a deletion of the account while its password is
+ * being checked wins over the login (SB38-C, CWE-367): after the token is
+ * issued, the login asks the directory whether the credential version it
+ * checked against is still current. If not, it revokes the token and the
+ * session record it has just created, audits {@code LoginFailed} with
+ * {@link #CREDENTIALS_CHANGED_REASON} and answers 401. A change that comes
+ * after that question ends the token through {@code TokenStore.revokeAllOf}
+ * in {@code UsersHandler}.
  */
 public final class AuthHandler {
 
@@ -89,6 +100,15 @@ public final class AuthHandler {
 
   /** The {@code LoginFailed} reason of a credential check that threw: {@value}. */
   public static final String CHECK_FAILED_REASON = "Credential check failed";
+
+  /**
+   * The {@code LoginFailed} reason of a login whose account had its password
+   * changed or was deleted while the password was being checked (SB38-C): {@value}.
+   *
+   * @since 00.85.00
+   */
+  public static final String CREDENTIALS_CHANGED_REASON =
+      "Credentials changed while the attempt was in flight";
 
   private static final BearerTokenExtractor BEARER = new BearerTokenExtractor();
 
@@ -147,9 +167,11 @@ public final class AuthHandler {
       }
       case CredentialCheckGate.Admission.Entered entered -> permit = entered;
     }
-    Optional<{{SUBJECT_TYPE}}> user;
+    // SB38-C: one directory for the check and for the version check after the token is issued
+    UserDirectory directory = UserDirectoryProvider.directory();
+    Optional<VerifiedLogin> verified;
     try {
-      user = UserDirectoryProvider.directory().findByCredentials(new Credentials(username, password));
+      verified = directory.verifyCredentials(new Credentials(username, password));
     } catch (CredentialVerificationUnavailableException shed) {
       // JS-SEC-126: no verdict - give the attempt back, count nothing, audit no failure.
       policy.abandonAttempt(attempt);
@@ -172,7 +194,7 @@ public final class AuthHandler {
       permit.close();
     }
 
-    if (user.isEmpty()) {
+    if (verified.isEmpty()) {
       // The library's login-attempt policies publish the LoginFailed event themselves.
       policy.recordFailure(attempt);
       Router.refuse(exchange, AuthorizationDecision.unauthenticated("invalid-credentials"));
@@ -186,7 +208,7 @@ public final class AuthHandler {
       return;
     }
 
-    {{SUBJECT_TYPE}} u = user.get();
+    {{SUBJECT_TYPE}} u = verified.get().user();
     JCustosVersionKey versionKey =
         new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(String.valueOf(u.id())));
     JCustosVersion snapshot = JCustosServiceResolver.findJCustosVersionStore()
@@ -204,6 +226,15 @@ public final class AuthHandler {
         session.lastActivityAt(),
         snapshot == null ? JCustosVersion.INITIAL : snapshot,
         SessionStatus.ACTIVE));
+    // SB38-C (CWE-367): a password change or deletion during the check wins. Asked after the
+    // token exists, so a change after this question reaches it through revokeAllOf.
+    if (!directory.isCredentialVersionCurrent(verified.get())) {
+      TokenStore.INSTANCE.revoke(token);
+      SessionStoreProvider.sessionStore().delete(SessionId.of(session.reference()));
+      audit(new LoginFailed(now(), username, clientAddress, CREDENTIALS_CHANGED_REASON));
+      Router.refuse(exchange, AuthorizationDecision.unauthenticated("invalid-credentials"));
+      return;
+    }
     audit(new LoginSucceeded(now(), username, clientAddress, session.reference()));
     Router.respondJson(exchange, HttpStatus.OK.code(), Json.encode(Map.of(
         "token", token,

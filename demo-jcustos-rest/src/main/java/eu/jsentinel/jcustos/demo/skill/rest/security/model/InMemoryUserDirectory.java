@@ -22,7 +22,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.EnumSet;
-
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -49,6 +49,13 @@ import java.util.stream.Stream;
  * exist only when the development switch
  * {@value #INSECURE_SEED_ACCOUNTS_PROPERTY}{@code =true} is set, and the
  * server refuses to start with it outside {@code DEVELOPMENT} mode.
+ *
+ * <p>Every account carries a credential version (SB38-C): drawn from a
+ * directory-wide counter when the account is added and on every password
+ * change, dropped on deletion, kept when an outdated hash is replaced.
+ * {@link #verifyCredentials(Credentials)} reads it together with the hash,
+ * and {@link #isCredentialVersionCurrent(VerifiedLogin)} lets a login find
+ * out whether either changed while the key derivation was running.
  * <strong>Migrate to the InitialAdminBootstrapService token flow
  * ({@code jcustos-rest-persistence}) before any deployment.</strong>
  */
@@ -66,6 +73,14 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   private final Map<Long, User> byId = new ConcurrentHashMap<>();
   /** The highest id ever held; never goes down, so ids are not reused (SB38). Guarded by {@code this}. */
   private long highestIssuedId;
+  /**
+   * The credential version of each account (SB38-C). Values come from
+   * {@link #credentialSequence}, so an id that is added again never gets back
+   * a value it had before. Guarded by {@code this}.
+   */
+  private final Map<Long, Long> credentialVersions = new HashMap<>();
+  /** The last credential version handed out. Guarded by {@code this}. */
+  private long credentialSequence;
 
   /** Hashes through the pipeline the bootstrap configured. */
   public InMemoryUserDirectory() {
@@ -100,7 +115,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   }
 
   @Override
-  public Optional<User> findByCredentials(Credentials credentials) {
+  public Optional<VerifiedLogin> verifyCredentials(Credentials credentials) {
     if (credentials == null
         || credentials.username() == null
         || credentials.password() == null) {
@@ -109,7 +124,9 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     PasswordHashingService service = hashing.get();
     char[] raw = credentials.password().toCharArray();
     try {
-      StoredUser stored = byUsername.get(credentials.username());
+      // SB38-C: the hash and its credential version are read together
+      Optional<Candidate> candidate = candidate(credentials.username());
+      StoredUser stored = candidate.map(Candidate::stored).orElse(null);
       // CWE-208: an unknown name costs one KDF run, like a wrong password.
       // SB19: the outcome is audited when the bootstrap registered a publisher.
       CredentialVerificationResult result = verifyAndAudit(
@@ -123,10 +140,28 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
       if (service.needsRehash(stored.passwordHash) instanceof RehashDecision.Required required) {
         rehash(credentials.username(), stored, raw, service, verified, required);
       }
-      return Optional.of(stored.user);
+      return Optional.of(new VerifiedLogin(stored.user, candidate.get().credentialVersion()));
     } finally {
       Arrays.fill(raw, '\0');
     }
+  }
+
+  @Override
+  public synchronized boolean isCredentialVersionCurrent(VerifiedLogin verified) {
+    Long current = verified == null ? null : credentialVersions.get(verified.user().id());
+    return current != null && current == verified.credentialVersion();
+  }
+
+  /**
+   * The account named {@code username} and its credential version, read
+   * under the lock the mutators hold (SB38-C), or empty for an unknown name.
+   */
+  private synchronized Optional<Candidate> candidate(String username) {
+    StoredUser stored = byUsername.get(username);
+    if (stored == null) {
+      return Optional.empty();
+    }
+    return Optional.of(new Candidate(stored, credentialVersions.getOrDefault(stored.user.id(), 0L)));
   }
 
   /**
@@ -203,6 +238,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     byUsername.put(username, new StoredUser(user, passwordHash));
     byId.put(user.id(), user);
     highestIssuedId = Math.max(highestIssuedId, user.id());
+    credentialVersions.put(user.id(), ++credentialSequence);
   }
 
   @Override
@@ -239,6 +275,7 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     byUsername.put(username, new StoredUser(user, hash));
     byId.put(user.id(), user);
     highestIssuedId = Math.max(highestIssuedId, user.id());
+    credentialVersions.put(user.id(), ++credentialSequence);
     audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
     return Result.success(user);
   }
@@ -253,6 +290,8 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     User user = byId.get(id);
     String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
     byUsername.put(username.get(), new StoredUser(user, hash));
+    // SB38-C: a login that checked the old password hands out no token
+    credentialVersions.put(id, ++credentialSequence);
     audit(new PasswordChanged(Instant.now(Clock.systemUTC()), username.get()));
     return Result.success(user);
   }
@@ -269,6 +308,8 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
     Optional<String> username = usernameOf(id);
     byId.remove(id);
     byUsername.values().removeIf(stored -> stored.user.equals(current));
+    // SB38-C: a login that checked the password meanwhile hands out no token
+    credentialVersions.remove(id);
     username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, null)));
     return Result.success(current);
   }
@@ -372,5 +413,9 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
   }
 
   private record StoredUser(User user, String passwordHash) {
+  }
+
+  /** An account and the credential version read with it (SB38-C). */
+  private record Candidate(StoredUser stored, long credentialVersion) {
   }
 }

@@ -1115,6 +1115,42 @@ einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `UserDirectory`,
 `UserDirectoryError`, `InMemoryUserDirectory` bzw. `PersistentUserDirectory` und
 `AdminRolesView` neu. Gespeicherte Daten bleiben unverändert.
 
+### REST-Skill-Demos: Passwortwechsel und Löschen setzen sich gegen ein laufendes Login durch (seit V00.85.00)
+
+Seit **V00.85.00** (SB38-C, CWE-367) erhält in den REST-Skill-Demos (`demo-jcustos-rest`,
+`-persistence`, `-hardening`) und in den Vorlagen der Skills `jcustos-rest`,
+`jcustos-rest-persistence` und `jcustos-rest-hardening` ein Login kein Token mehr, wenn das
+Passwort des Kontos gewechselt oder das Konto gelöscht wurde, während das Login das alte
+Passwort prüfte. Bis V00.84.30 prüfte das Verzeichnis das Passwort außerhalb seiner Sperre,
+und `AuthHandler` stellte das Token erst danach aus – unter Umständen nach dem
+`TokenStore.revokeAllOf` von `PUT /api/users/{id}/password` bzw. `DELETE /api/users/{id}`. Die
+Sitzung überlebte den Wechsel bis zum Ende ihrer Lebensdauer; in der Härtungsvariante las das
+Login den Versions-Snapshot erst nach dem `VersionBumper.bump`, sodass auch die
+Drift-Erkennung sie nicht als veraltet erkannte. Das Fenster entsprach etwa einer
+Schlüsselableitung.
+
+- Das Verzeichnis führt je Konto einen Anmeldedaten-Stand (Zähler im Speicher). Er wird beim
+  Anlegen und bei jedem gespeicherten Passwortwechsel aus einem verzeichnisweiten Zähler neu
+  vergeben und beim Löschen entfernt; eine Rollenänderung und die Erneuerung eines veralteten
+  Hashes lassen ihn unverändert. Ein nicht gespeicherter Passwortwechsel (SB77) ändert ihn
+  nicht.
+- Die neue Methode `UserDirectory.verifyCredentials(Credentials)` liefert ein
+  `VerifiedLogin(user, credentialVersion)`; Hash und Stand werden gemeinsam unter der Sperre
+  gelesen. `findByCredentials` bleibt als Default-Methode erhalten.
+- `AuthHandler` fragt nach dem Ausstellen des Tokens mit
+  `UserDirectory.isCredentialVersionCurrent(VerifiedLogin)`, ob der geprüfte Stand noch gilt.
+  Gilt er nicht, widerruft das Login das gerade ausgestellte Token und den Sitzungsdatensatz,
+  auditiert `LoginFailed` mit dem Grund `AuthHandler.CREDENTIALS_CHANGED_REASON` und antwortet
+  mit 401. Ein Wechsel nach dieser Frage beendet das Token über `revokeAllOf`; in keiner
+  Reihenfolge bleibt ein Token gültig.
+
+Migration: Eine eigene `UserDirectory`-Implementierung ersetzt `findByCredentials` durch
+`verifyCredentials` und ergänzt `isCredentialVersionCurrent`. Aus einer älteren Skill-Vorlage
+erzeugte Anwendungen übernehmen `UserDirectory`, `VerifiedLogin`, `InMemoryUserDirectory` bzw.
+`PersistentUserDirectory` und `AuthHandler` neu. Gespeicherte Daten bleiben unverändert; der
+Anmeldedaten-Stand wird nicht gespeichert, weil die Token, die er schützt, einen Neustart
+ebenfalls nicht überdauern.
+
 ---
 
 ## 14. Test-Infrastruktur

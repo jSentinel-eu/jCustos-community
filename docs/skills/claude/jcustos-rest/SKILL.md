@@ -91,6 +91,7 @@ Do this before anything else, and stop when it fails:
 | `Credentials.java.tmpl` | `{{BASE_PATH}}/security/model/Credentials.java` |
 | `UserDirectory.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectory.java` |
 | `UserDirectoryError.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectoryError.java` |
+| `VerifiedLogin.java.tmpl` | `{{BASE_PATH}}/security/model/VerifiedLogin.java` |
 | `InMemoryUserDirectory.java.tmpl` | `{{BASE_PATH}}/security/model/InMemoryUserDirectory.java` |
 | `UserDirectoryProvider.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectoryProvider.java` |
 | `AuthorizationRole.java.tmpl` | `{{BASE_PATH}}/security/roles/AuthorizationRole.java` |
@@ -216,6 +217,26 @@ Do this before anything else, and stop when it fails:
   from an earlier version of this skill take over `UserDirectory`,
   `UserDirectoryError`, `InMemoryUserDirectory`, `UsersHandler` and the
   route line in `RestServer`.
+- **A password change or deletion wins over a running login (SB38-C,
+  00.85.00).** The directory keeps a credential version per account: a
+  fresh value from a directory-wide counter when the account is added and
+  on every password change, none after a deletion; a role change and the
+  replacement of an outdated hash keep it. `verifyCredentials(...)`
+  reads the hash and the version together and returns a
+  `VerifiedLogin(user, credentialVersion)`; `findByCredentials` stays as
+  a default method. After it has issued the token, `AuthHandler.login`
+  asks `isCredentialVersionCurrent(verified)`; if the password was changed
+  or the account deleted while the key derivation was running, it revokes
+  the token and the session record it has just created, audits
+  `LoginFailed` with `AuthHandler.CREDENTIALS_CHANGED_REASON` and answers
+  401. A change after that question ends the token through
+  `revokeAllOf`, so no order leaves a token alive. Up to 00.84.30 such a
+  login received its token after the `revokeAllOf` of the change and kept
+  it for its whole lifetime. A custom directory replaces
+  `findByCredentials` with `verifyCredentials` and adds
+  `isCredentialVersionCurrent`; applications rendered from an earlier
+  version take over `UserDirectory`, `VerifiedLogin`,
+  `InMemoryUserDirectory` and `AuthHandler`.
 - **A failed deletion still ends the tokens (SB77, 00.85.00).** A
   `DELETE /api/users/{id}` whose deletion the directory cannot store -
   with the persistence layer, a full disk or a closed storage - answers
