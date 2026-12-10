@@ -674,7 +674,10 @@ session ended and could assign the role to himself again.
   and the live session ends at the click, also for a view that is
   already open. The notification names the number of sessions ended; if
   the store fails, the change stands and the notification points to
-  `/admin/sessions`.
+  `/admin/sessions`. A deletion the directory cannot store (SB77) ends
+  the sessions all the same - the administrator meant to remove the
+  account - and the failure then reaches the error handler; the account
+  stays, and a second click deletes it.
 
 The user signs in again after every role change, also after a grant.
 Projects generated from an earlier version: take

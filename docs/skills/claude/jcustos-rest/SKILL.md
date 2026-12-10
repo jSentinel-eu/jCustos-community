@@ -216,6 +216,13 @@ Do this before anything else, and stop when it fails:
   from an earlier version of this skill take over `UserDirectory`,
   `UserDirectoryError`, `InMemoryUserDirectory`, `UsersHandler` and the
   route line in `RestServer`.
+- **A failed deletion still ends the tokens (SB77, 00.85.00).** A
+  `DELETE /api/users/{id}` whose deletion the directory cannot store -
+  with the persistence layer, a full disk or a closed storage - answers
+  500 and leaves the account in place, but `UsersHandler.delete` revokes
+  the account's tokens all the same: the administrator meant to remove
+  the account. A retry deletes it. Applications rendered from an earlier
+  version take over `UsersHandler`.
 - **Credential audit events (SB19, 00.84.30).** `InMemoryUserDirectory`
   verifies through `ConstantCostCredentialCheck.verify(...)` with the
   `CredentialAuditPublisher` from

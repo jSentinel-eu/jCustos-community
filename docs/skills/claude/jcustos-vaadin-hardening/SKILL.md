@@ -226,7 +226,10 @@ This skill registers both; do not delete either META-INF entry.
 calls `VersionBumper.bump(user)`. Reversed order means: the bumper
 reads the version, the mutation happens, but the bumped version is
 based on the pre-mutation read — race-free because the increment is
-atomic, but logically odd. Keep the order.
+atomic, but logically odd. Keep the order. A deletion the directory
+cannot store (SB77) bumps the version all the same - the administrator
+meant to remove the account - and then lets the failure reach the error
+handler.
 
 ### New accounts never reuse an id (RF10)
 

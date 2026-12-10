@@ -137,6 +137,25 @@ A regression test restarts the CLI on the same storage directory —
 tests that run several CLI instances in one JVM share the counter and
 prove nothing about restarts.
 
+## A change that cannot be stored is not applied (SB77)
+
+Every mutator of `PersistentUserDirectory` (`addUser`,
+`registerWithHashedPassword`, `deleteUser`, `assignRole`, `revokeRole`
+and the hash upgrade after a login) applies its change to a copy, saves
+the copy and only then puts it in place. When
+`UserDirectoryPersistence.save` throws - a full disk, an I/O error, a
+closed storage, or the `java.lang.Error` a start without
+`--add-exports java.base/jdk.internal.misc=ALL-UNNAMED` produces - the
+directory stays exactly as it was, logs the failure at `ERROR` and
+rethrows it. Up to 00.84.30 the change stayed in memory: a revoked
+`ADMIN` role was gone until the next restart and then came back, and a
+first administrator existed only in memory.
+`EclipseStoreUserDirectoryPersistence` also puts its root back when the
+commit fails, so `load()` in the same process returns the stored state.
+Projects generated from an earlier version: take
+`PersistentUserDirectory.java.tmpl` and
+`EclipseStoreUserDirectoryPersistence.java.tmpl` again.
+
 ## First administrator (JS-SEC-134)
 
 - `BootstrapWiring` hashes the first administrator with the user

@@ -91,7 +91,10 @@ session. `PUT /api/users/{id}/password` runs the password through
 `VersionBumper.bump(user)` and `TokenStore.INSTANCE.revokeAllOf(id)`:
 the account's open token is gone and answers 401 on its next request.
 Reset a compromised account this way or by deleting it, never by
-creating it again.
+creating it again. A `DELETE /api/users/{id}` that the directory cannot
+store answers 500 and leaves the account in place, but still revokes its
+tokens and bumps its version (SB77): the administrator meant to remove
+the account.
 
 ## Account shutdown and tokens (SB08)
 

@@ -174,6 +174,31 @@ Both methods are `default` methods: a custom persistence written for an
 earlier version keeps compiling, but only remembers the mark across
 restarts once it overrides them.
 
+## A change that cannot be stored is not applied (SB77)
+
+Every mutator of `PersistentUserDirectory` (`createUser`, `addUser`,
+`registerWithHashedPassword`, `changePassword`, `deleteUser`,
+`assignRole`, `revokeRole` and the hash upgrade after a login) applies
+its change to a copy, saves the copy and only then puts it in place.
+When `UserDirectoryPersistence.save` throws - a full disk, an I/O
+error, a closed storage, or the `java.lang.Error` a start without
+`--add-exports java.base/jdk.internal.misc=ALL-UNNAMED` produces - the
+directory stays exactly as it was, logs the failure at `ERROR` and
+rethrows it; the endpoint answers 500. Up to 00.84.30 the change stayed
+in memory: a revoked `ADMIN` role was gone until the next restart and
+then came back, a retry of `DELETE /api/users/{id}/roles/ADMIN`
+answered 200 without saving anything, a retry of `DELETE /api/users/{id}`
+answered 404, and a first administrator existed only in memory, so the
+setup guard was lifted. Now a retry runs the change again.
+`EclipseStoreUserDirectoryPersistence` also puts its root back when the
+commit fails, so `load()` in the same process returns the stored state.
+`UsersHandler.delete` revokes the account's tokens even when the
+deletion cannot be stored: the administrator meant to remove the
+account. Projects generated from an earlier version: take
+`PersistentUserDirectory.java.tmpl` and
+`EclipseStoreUserDirectoryPersistence.java.tmpl` again, together with
+`UsersHandler.java.tmpl` of `jcustos-rest` (or of `jcustos-rest-hardening`).
+
 ## First administrator (JS-SEC-134)
 
 - `BootstrapWiring` hashes the first administrator with the user

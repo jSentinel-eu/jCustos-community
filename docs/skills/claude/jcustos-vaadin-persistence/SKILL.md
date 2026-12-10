@@ -208,8 +208,8 @@ directory since 00.84.30 (see "A login sees a deletion or revocation
 made while it runs" in `jcustos-vaadin`): after the key derivation it
 reads the entry again under its lock, fails the login when the account
 is gone or carries another hash, and writes an upgraded hash only onto
-the current entry, followed by `save()`. If that save fails, the old
-entry is put back in memory, so memory and storage keep the same hash.
+the current entry, saved before it is put in place. If that save fails,
+the old entry stays in memory, so memory and storage keep the same hash.
 Until 00.84.20 a rehash wrote the copy read before the derivation back
 to the store: an account deleted during the login was persisted again
 and could not be deleted through `/admin/roles` until the next restart.
@@ -241,6 +241,30 @@ a restart. Projects generated from an earlier version: take
 `AdministratorAccountStoreImpl.java.tmpl` again, together with
 `UserDirectory.java.tmpl`, `UserDirectoryError.java.tmpl` and
 `AdminRolesView.java.tmpl` of `jcustos-vaadin`.
+
+### A change that cannot be stored is not applied (SB77)
+
+Every mutator of `PersistentUserDirectory` (`createUser`, `addUser`,
+`registerWithHashedPassword`, `deleteUser`, `assignRole`, `revokeRole`
+and the hash upgrade after a login) applies its change to a copy, saves
+the copy and only then puts it in place. When
+`UserDirectoryPersistence.save` throws - a full disk, an I/O error, a
+closed storage, or the `java.lang.Error` a start without
+`--add-exports java.base/jdk.internal.misc=ALL-UNNAMED` produces - the
+directory stays exactly as it was, logs the failure at `ERROR` and
+rethrows it. Up to 00.84.30 the change stayed in memory: a revoked
+`ADMIN` role was gone until the next restart and then came back, a
+second click on Revoke found nothing to do, and a first administrator
+existed only in memory, so the setup guard was lifted.
+`EclipseStoreUserDirectoryPersistence` also puts its root back when the
+commit fails, so `load()` in the same process returns the stored state.
+A deletion in `AdminRolesView` that cannot be stored still ends the
+user's sessions (the hardening view bumps the version), because the
+administrator meant to remove the account. Projects generated from an
+earlier version: take `PersistentUserDirectory.java.tmpl` and
+`EclipseStoreUserDirectoryPersistence.java.tmpl` again, together with
+`AdminRolesView.java.tmpl` of `jcustos-vaadin` (or of
+`jcustos-vaadin-hardening`).
 
 ### Audit-store substring filter
 

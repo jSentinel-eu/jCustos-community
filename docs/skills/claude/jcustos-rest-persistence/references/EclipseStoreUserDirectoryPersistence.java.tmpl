@@ -87,9 +87,7 @@ public final class EclipseStoreUserDirectoryPersistence
     if (closed.get()) {
       throw new IllegalStateException("persistence is closed");
     }
-    root.byUsername.clear();
-    root.byUsername.putAll(snapshot);
-    manager.store(root.byUsername);
+    replaceRoot(snapshot, root.highestIssuedId, () -> manager.store(root.byUsername));
   }
 
   @Override
@@ -103,10 +101,29 @@ public final class EclipseStoreUserDirectoryPersistence
     if (closed.get()) {
       throw new IllegalStateException("persistence is closed");
     }
+    replaceRoot(snapshot, highestIssuedId, () -> manager.storeAll(root.byUsername, root));
+  }
+
+  /**
+   * Puts {@code snapshot} and the raised id mark into the root and runs {@code store}. If the
+   * store fails, the root gets its previous users and mark back before the failure propagates,
+   * so {@link #load()} in this process keeps returning the last stored state, as
+   * {@link UserDirectoryPersistence#save(Map)} promises (SB77).
+   */
+  private void replaceRoot(Map<String, StoredUser> snapshot, long highestIssuedId, Runnable store) {
+    Map<String, StoredUser> previousUsers = new LinkedHashMap<>(root.byUsername);
+    long previousMark = root.highestIssuedId;
     root.byUsername.clear();
     root.byUsername.putAll(snapshot);
-    root.highestIssuedId = Math.max(root.highestIssuedId, highestIssuedId);
-    manager.storeAll(root.byUsername, root);
+    root.highestIssuedId = Math.max(previousMark, highestIssuedId);
+    try {
+      store.run();
+    } catch (Throwable failure) {
+      root.byUsername.clear();
+      root.byUsername.putAll(previousUsers);
+      root.highestIssuedId = previousMark;
+      throw failure;
+    }
   }
 
   /**

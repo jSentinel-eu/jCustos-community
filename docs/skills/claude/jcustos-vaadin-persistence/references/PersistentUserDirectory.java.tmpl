@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 /**
@@ -37,10 +38,15 @@ import java.util.stream.Stream;
  *
  * <p>The directory keeps an in-memory working copy
  * ({@code byUsername} / {@code byId}) for fast reads. Every mutation
- * pushes a fresh snapshot to the persistence layer; failures are
- * logged at {@code ERROR} <em>before</em> the exception propagates,
- * so callers (e.g. {@code InitialAdminBootstrapService}) that catch
- * blanket {@code RuntimeException} still leave a diagnostic trail.
+ * is all or nothing (SB77, CWE-460): it is applied to a copy, the copy
+ * is saved, and only a save that returns puts it in place. A save that
+ * fails leaves the working copy as it was - a revoked role, a deleted
+ * account or a first administrator is never in effect in memory while
+ * the storage still holds the old state, and does not reappear after
+ * a restart. Such failures are logged at {@code ERROR} <em>before</em>
+ * the exception propagates, so callers (e.g.
+ * {@code InitialAdminBootstrapService}) that catch blanket
+ * {@code RuntimeException} still leave a diagnostic trail.
  *
  * <p>Compared to the previous {@code users.ser}-based design this
  * avoids Java serialization entirely — neither {@link User}
@@ -195,16 +201,15 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
 
   /**
    * Writes the upgraded hash onto the current entry and persists it. If the snapshot cannot be
-   * saved, the old entry is put back, so memory and storage keep the same hash. The caller
-   * holds the lock.
+   * saved, the new hash is not put in place, so memory and storage keep the same hash (SB77).
+   * The caller holds the lock.
    */
   private boolean storeUpgradedHash(String username, StoredUser current, PasswordHashResult fresh) {
-    byUsername.put(username, new StoredUser(current.user(), fresh.encodedHash()));
     try {
-      save();
+      commit(next -> next.put(username, new StoredUser(current.user(), fresh.encodedHash())),
+          highestIssuedId);
       return true;
     } catch (RuntimeException saveFailure) {
-      byUsername.put(username, current);
       logger().warn("The upgraded password hash of user id {} could not be stored ({}); "
           + "the old hash stays in place.",
           current.user().id(), saveFailure.getClass().getSimpleName());
@@ -272,31 +277,24 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     } finally {
       Arrays.fill(raw, '\0');
     }
-    byUsername.put(username, new StoredUser(user, hash));
-    byId.put(user.id(), user);
-    highestIssuedId = user.id();
-    save();
+    commit(next -> next.put(username, new StoredUser(user, hash)), user.id());
     audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
   }
 
   @Override
   public synchronized void registerWithHashedPassword(String username, String passwordHash, {{SUBJECT_TYPE}} user) {
     requireNewIdentity(username, user);
-    byUsername.put(username, new StoredUser(user, passwordHash));
-    byId.put(user.id(), user);
-    highestIssuedId = user.id();
-    save();
+    commit(next -> next.put(username, new StoredUser(user, passwordHash)), user.id());
   }
 
   @Override
   public synchronized void deleteUser(Long id) {
-    {{SUBJECT_TYPE}} removed = byId.remove(id);
+    {{SUBJECT_TYPE}} removed = byId.get(id);
     if (removed == null) return;
     String username = byUsername.entrySet().stream()
         .filter(e -> e.getValue().user().equals(removed))
         .map(Map.Entry::getKey).findFirst().orElse(null);
-    byUsername.values().removeIf(stored -> stored.user().equals(removed));
-    save();
+    commit(next -> next.values().removeIf(stored -> stored.user().equals(removed)), highestIssuedId);
     if (username != null) {
       audit(new UserDeleted(Instant.now(Clock.systemUTC()), username, null));
     }
@@ -310,8 +308,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     if (current == null || current.roles().contains(role)) return;
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.add(role);
-    replace(current, new {{SUBJECT_TYPE}}(current.id(), current.name(), next));
-    save();
+    {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
+    commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleAssigned(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
   }
@@ -324,8 +322,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     if (current == null || !current.roles().contains(role)) return;
     EnumSet<AuthorizationRole> next = roleSetOf(current);
     next.remove(role);
-    replace(current, new {{SUBJECT_TYPE}}(current.id(), current.name(), next));
-    save();
+    {{SUBJECT_TYPE}} changed = new {{SUBJECT_TYPE}}(current.id(), current.name(), next);
+    commit(accounts -> replace(accounts, current, changed), highestIssuedId);
     audit(new RoleRevoked(Instant.now(Clock.systemUTC()),
         current.id().toString(), role.name(), null));
   }
@@ -343,21 +341,49 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   // ── Internal ───────────────────────────────────────────────────
 
   /**
-   * Pushes the current state to the persistence layer. Logs the
-   * username inventory at {@code ERROR} before re-throwing so the
+   * Applies a change all or nothing (SB77, CWE-460, CWE-755). {@code change}
+   * edits a copy of the accounts; the copy is saved together with
+   * {@code nextHighestIssuedId}, and only a save that returns puts it in
+   * place. A save that fails - an exception, or an error such as the one a
+   * start without {@code --add-exports java.base/jdk.internal.misc=ALL-UNNAMED}
+   * produces - leaves the in-memory state exactly as it was: what is in effect
+   * is what is stored, a retry runs the change again, and a restart brings
+   * back nothing that was reported as removed. The failure is logged with the
+   * username inventory at {@code ERROR} before it propagates, so the
    * jCustos-Core's blanket
    * {@code RuntimeException → InternalError("could not persist
-   * administrator")} catch doesn't swallow all diagnostic info.
+   * administrator")} catch doesn't swallow all diagnostic info; a
+   * {@link VirtualMachineError} propagates without a log line. The caller
+   * holds the lock.
    */
-  private void save() {
+  private void commit(Consumer<Map<String, StoredUser>> change, long nextHighestIssuedId) {
+    Map<String, StoredUser> next = new LinkedHashMap<>(byUsername);
+    change.accept(next);
     try {
-      Map<String, StoredUser> snapshot = new LinkedHashMap<>(byUsername);
-      persistence.save(snapshot, highestIssuedId);
-    } catch (RuntimeException failure) {
-      logger().error("Failed to persist user directory ({} user(s) in memory): {}",
-          byUsername.size(), failure.toString(), failure);
+      persistence.save(new LinkedHashMap<>(next), nextHighestIssuedId);
+    } catch (Throwable failure) {
+      if (!(failure instanceof VirtualMachineError)) {
+        logger().error("Failed to persist user directory; the change is not applied "
+            + "({} user(s) in memory): {}", byUsername.size(), failure.toString(), failure);
+      }
       throw failure;
     }
+    install(next);
+    highestIssuedId = nextHighestIssuedId;
+  }
+
+  /**
+   * Puts a saved state in place. Entries are added and replaced before the
+   * ones that are gone are removed, so a reader without the lock never sees
+   * an empty directory in between.
+   */
+  private void install(Map<String, StoredUser> next) {
+    Map<Long, {{SUBJECT_TYPE}}> nextById = new LinkedHashMap<>();
+    next.values().forEach(stored -> nextById.put(stored.user().id(), stored.user()));
+    byUsername.putAll(next);
+    byUsername.keySet().retainAll(next.keySet());
+    byId.putAll(nextById);
+    byId.keySet().retainAll(nextById.keySet());
   }
 
   /**
@@ -376,9 +402,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     }
   }
 
-  private void replace({{SUBJECT_TYPE}} oldUser, {{SUBJECT_TYPE}} newUser) {
-    byId.put(newUser.id(), newUser);
-    byUsername.replaceAll((username, stored) ->
+  private static void replace(Map<String, StoredUser> accounts, {{SUBJECT_TYPE}} oldUser, {{SUBJECT_TYPE}} newUser) {
+    accounts.replaceAll((username, stored) ->
         stored.user().equals(oldUser) ? new StoredUser(newUser, stored.passwordHash()) : stored);
   }
 

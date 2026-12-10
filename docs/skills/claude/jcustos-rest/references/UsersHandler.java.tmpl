@@ -44,6 +44,11 @@ import java.util.Optional;
  * account's open sessions, or by deleting it — not by creating it again.
  * The directory enforces both rules and the last-administrator rule
  * itself; the checks here only answer early.
+ *
+ * <p>A change the directory cannot store is not applied and answers
+ * {@code 500}; a retry runs it again (SB77). A deletion that fails that
+ * way still ends the account's open tokens: the administrator meant to
+ * remove the account, so it does not keep its access until the retry.
  */
 public final class UsersHandler {
 
@@ -124,8 +129,15 @@ public final class UsersHandler {
           Json.encode(Map.of("error", "the last administrator cannot be deleted")));
       return;
     }
-    Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleted = UserDirectoryProvider.directory()
-        .deleteUser(existing.get().id());
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> deleted;
+    try {
+      deleted = UserDirectoryProvider.directory().deleteUser(existing.get().id());
+    } catch (RuntimeException | Error failure) {
+      // SB77: the account stays when its deletion cannot be stored, but the
+      // administrator meant to remove it - its tokens end all the same
+      TokenStore.INSTANCE.revokeAllOf(existing.get().id());
+      throw failure;
+    }
     if (refused(exchange, deleted, "the last administrator cannot be deleted")) {
       return;
     }

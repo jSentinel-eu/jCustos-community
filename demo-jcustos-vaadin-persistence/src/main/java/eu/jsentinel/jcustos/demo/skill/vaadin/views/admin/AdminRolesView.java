@@ -58,7 +58,10 @@ import java.util.Optional;
  * user (SB31, CWE-613): the user signs in again and gets the roles the
  * directory holds now. The authorisation service reads the roles from the
  * directory on every check as well, so a revoked role is gone even for a
- * session the inventory does not list.
+ * session the inventory does not list. A change the directory cannot
+ * store is not applied (SB77); a deletion that fails that way still ends
+ * the user's sessions, because the administrator meant to remove the
+ * account.
  *
  * <p>New accounts get their id from the directory
  * ({@link UserDirectory#createUser}): one above every id it has ever
@@ -166,7 +169,12 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
-      UserDirectoryProvider.directory().deleteUser(user.id());
+      try {
+        UserDirectoryProvider.directory().deleteUser(user.id());
+      } catch (RuntimeException | Error failure) {
+        endSessionsAfterFailedDeletion(user);
+        throw failure;
+      }
       reportSessionsEnded("Deleted user " + user.name() + ".", user);
       refresh();
     });
@@ -245,6 +253,26 @@ public class AdminRolesView extends Composite<VerticalLayout> {
           + " ended ({})", user.id(), storeFailure.getClass().getName());
       warn(change + " The user's open sessions could not all be ended - revoke them in"
           + " /admin/sessions.");
+    }
+  }
+
+  /**
+   * SB77: a deletion the directory could not store leaves the account in
+   * place, unchanged. The administrator meant to remove it, so its open
+   * sessions end all the same; the deletion's own failure then propagates
+   * to the error handler, and a retry runs the deletion again. A failing
+   * session store is logged and does not hide that failure.
+   */
+  private static void endSessionsAfterFailedDeletion(User user) {
+    try {
+      endSessionsOf(user);
+      warn("The deletion of " + user.name() + " could not be stored; the account stays,"
+          + " its open sessions ended.");
+    } catch (RuntimeException storeFailure) {
+      HasLogger.staticLogger().warn("Role administration: the sessions of user {} could not all be"
+          + " ended ({})", user.id(), storeFailure.getClass().getName());
+      warn("The deletion of " + user.name() + " could not be stored, and the user's open"
+          + " sessions could not all be ended - revoke them in /admin/sessions.");
     }
   }
 

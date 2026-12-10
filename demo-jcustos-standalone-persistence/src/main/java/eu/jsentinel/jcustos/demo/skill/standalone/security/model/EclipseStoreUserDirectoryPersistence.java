@@ -52,9 +52,17 @@ public final class EclipseStoreUserDirectoryPersistence
     if (closed.get()) {
       throw new IllegalStateException("persistence is closed");
     }
+    Map<String, StoredUser> previousUsers = new LinkedHashMap<>(root.byUsername);
     root.byUsername.clear();
     root.byUsername.putAll(snapshot);
-    manager.store(root.byUsername);
+    try {
+      manager.store(root.byUsername);
+    } catch (Throwable failure) {
+      // SB77: load() in this process keeps returning the last stored state
+      root.byUsername.clear();
+      root.byUsername.putAll(previousUsers);
+      throw failure;
+    }
   }
 
   @Override

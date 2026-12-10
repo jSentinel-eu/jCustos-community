@@ -42,7 +42,9 @@ import java.util.Optional;
  * pass through {@link PasswordPreflight}. New accounts get their id from
  * the directory ({@code UserDirectory.createUser}), never the id of a
  * deleted account (RF10), so a session the version bump missed cannot
- * pick up the roles of an account created later.
+ * pick up the roles of an account created later. A change the directory
+ * cannot store is not applied (SB77); a deletion that fails that way still
+ * bumps the version, because the administrator meant to remove the account.
  */
 @Route(value = AdminRolesView.NAV, layout = MainLayout.class)
 @RequiresPermission("admin:roles")
@@ -147,7 +149,16 @@ public class AdminRolesView extends Composite<VerticalLayout> {
     dialog.setConfirmText("Delete");
     dialog.setConfirmButtonTheme("error primary");
     dialog.addConfirmListener(e -> {
-      UserDirectoryProvider.directory().deleteUser(user.id());
+      try {
+        UserDirectoryProvider.directory().deleteUser(user.id());
+      } catch (RuntimeException | Error failure) {
+        // SB77: the account stays when its deletion cannot be stored, but the
+        // administrator meant to remove it - its sessions end all the same
+        VersionBumper.bump(user);
+        warn("The deletion of " + user.name() + " could not be stored; the account stays,"
+            + " its sessions end on the next navigation.");
+        throw failure;
+      }
       VersionBumper.bump(user);
       success("Deleted user " + user.name() + ".");
       refresh();

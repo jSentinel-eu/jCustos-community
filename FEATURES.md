@@ -1051,6 +1051,35 @@ Aus einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `UserDirectory
 `AdminRolesView` neu. Eine eigene `UserDirectory`-Implementierung ergänzt `createUser` und
 `highestIssuedId`.
 
+### Persistente Skill-Demos: eine nicht gespeicherte Änderung gilt nicht (seit V00.85.00)
+
+Seit **V00.85.00** (SB77, CWE-460, CWE-755) ändert `PersistentUserDirectory` in den Demos
+`demo-jcustos-{rest,vaadin,standalone}-{persistence,hardening}` und in den Vorlagen der Skills
+`jcustos-rest-persistence`, `jcustos-vaadin-persistence` und `jcustos-standalone-persistence`
+den Speicherzustand nur noch nach erfolgreichem Speichern. Jede Änderung – Anlegen,
+Einrichtung des ersten Administrators, Passwortwechsel, Löschen, Rollenzuweisung und
+-entzug, Hash-Erneuerung nach einem Login – entsteht auf einer Kopie; die Kopie wird gespeichert
+und erst danach übernommen. Scheitert das Speichern (volle Platte, I/O-Fehler, geschlossener
+Speicher oder der `java.lang.Error` bei fehlendem
+`--add-exports java.base/jdk.internal.misc=ALL-UNNAMED`), bleibt das Verzeichnis unverändert,
+der Fehler wird auf `ERROR` protokolliert und weitergereicht. Bis V00.84.30 blieb die Änderung
+im Speicher wirksam: Eine entzogene `ADMIN`-Rolle fehlte bis zum nächsten Neustart und war
+danach wieder vorhanden, ein wiederholter Entzug antwortete mit 200, ohne etwas zu speichern,
+ein gelöschtes Konto kehrte nach dem Neustart zurück, und ein nur im Speicher angelegter erster
+Administrator hob den Einrichtungsschutz auf.
+
+- `EclipseStoreUserDirectoryPersistence` stellt bei einem gescheiterten Commit den vorherigen
+  Inhalt seines Wurzelobjekts wieder her; `load()` liefert im selben Prozess den gespeicherten
+  Stand.
+- `DELETE /api/users/{id}` widerruft die Token des Kontos auch dann, wenn das Löschen nicht
+  gespeichert werden kann (Antwort 500, das Konto bleibt bestehen); die Hardening-Variante
+  erhöht zusätzlich die Sicherheitsversion. `AdminRolesView` beendet in diesem Fall die
+  Sitzungen des Kontos bzw. erhöht die Version. Ein erneuter Versuch löscht das Konto.
+
+Gespeicherte Daten und Schnittstellen bleiben unverändert. Aus einer älteren Skill-Vorlage
+erzeugte Anwendungen übernehmen `PersistentUserDirectory`,
+`EclipseStoreUserDirectoryPersistence`, `UsersHandler` bzw. `AdminRolesView` neu.
+
 ---
 
 ## 14. Test-Infrastruktur
