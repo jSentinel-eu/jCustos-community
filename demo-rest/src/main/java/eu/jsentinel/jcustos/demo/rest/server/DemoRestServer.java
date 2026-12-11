@@ -89,8 +89,11 @@ import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -161,6 +164,29 @@ import java.util.concurrent.TimeUnit;
  * {@code Retry-After}); request bodies are capped at 64 KiB ({@code 413}); and a
  * housekeeping thread purges expired refresh tokens and reset links every five minutes until
  * {@link #stop()}.
+ * <p>
+ * SB74 (CWE-400, CWE-770), since 00.85.00: one slow client no longer stops the server.
+ * <ul>
+ *   <li>Every exchange runs on a virtual thread of its own ({@link HttpServer#setExecutor});
+ *       until 00.84.30 the JDK default executor ran each handler on the server's single
+ *       dispatcher thread, so one client holding back an announced body blocked every other
+ *       request - login, bootstrap and revocation included.</li>
+ *   <li>Every blocking step of a handler on its connection - reading the body, writing the
+ *       answer, the drain of an unread body - has a total budget of
+ *       {@link #REQUEST_DEADLINE} (10 seconds) and the connection is closed when it runs out,
+ *       however steadily bytes trickle in ({@link DemoRequestDeadline}).</li>
+ *   <li>{@link #main} also sets the JDK system property
+ *       {@value #JDK_MAX_REQUEST_TIME_PROPERTY} to 10 (seconds) unless it is set already. It
+ *       bounds the time from the first header byte until the body is read and so covers the
+ *       request header, which the JDK reads before the handler runs. The property is read
+ *       once per JVM, when the first {@link HttpServer} is created, and applies to every JDK
+ *       HTTP server in that JVM; an embedding application decides it for itself.</li>
+ *   <li>The body is read only for a served route, at most 64 KiB, and a declared
+ *       {@code Content-Length} above that is answered with {@code 413} before the body is
+ *       read ({@link DemoHttpRouter}); user names, display names and titles are limited to
+ *       256 characters ({@link DemoHandlers}).</li>
+ * </ul>
+ * {@link #stop()} ends the handler threads and the deadline timer with the server.
  */
 public final class DemoRestServer {
 
@@ -191,6 +217,19 @@ public final class DemoRestServer {
    */
   static final int PUBLIC_ENDPOINT_REQUESTS_PER_MINUTE = 60;
 
+  /**
+   * Budget of each blocking step a handler takes on its connection (SB74): 10 seconds. A body
+   * that has not arrived within it, or an answer the client does not take within it, ends the
+   * connection.
+   */
+  static final Duration REQUEST_DEADLINE = Duration.ofSeconds(10);
+
+  /**
+   * JDK system property bounding, in seconds, the time from the first byte of a request until
+   * its body is read (SB74): {@value}. Read once per JVM; {@link #main} sets it when unset.
+   */
+  static final String JDK_MAX_REQUEST_TIME_PROPERTY = "sun.net.httpserver.maxReqTime";
+
   /** Interval of the purge of expired refresh tokens and reset links (SB73). */
   static final Duration PURGE_INTERVAL = Duration.ofMinutes(5);
 
@@ -209,14 +248,19 @@ public final class DemoRestServer {
   private final PasswordResetService passwordResetService;
   private final DemoNotificationOutbox notificationOutbox;
   private final ScheduledExecutorService housekeeping;
+  private final ExecutorService requestThreads;
+  private final ScheduledExecutorService deadlineTimer;
 
-  private DemoRestServer(HttpServer httpServer, int port,
+  private DemoRestServer(HttpServer httpServer, ExecutorService requestThreads,
+                         ScheduledExecutorService deadlineTimer, int port,
                          RestSubjectResolver subjectResolver, SessionStore sessionStore,
                          CredentialLifecycleService accountLifecycle,
                          ApiKeyStore apiKeyStore, JCustosVersionStore versionStore,
                          TokenService tokenService, PasswordResetService passwordResetService,
                          DemoNotificationOutbox notificationOutbox) {
     this.httpServer = httpServer;
+    this.requestThreads = requestThreads;
+    this.deadlineTimer = deadlineTimer;
     this.port = port;
     this.subjectResolver = subjectResolver;
     this.sessionStore = sessionStore;
@@ -263,6 +307,14 @@ public final class DemoRestServer {
   /** @return {@code true} once the purge thread has been shut down by {@link #stop()} */
   boolean housekeepingStopped() {
     return housekeeping.isShutdown();
+  }
+
+  /**
+   * @return {@code true} once the handler threads and the deadline timer have been shut down
+   *         by {@link #stop()} (SB74)
+   */
+  boolean requestThreadsStopped() {
+    return requestThreads.isShutdown() && deadlineTimer.isShutdown();
   }
 
   /**
@@ -323,6 +375,23 @@ public final class DemoRestServer {
                                      LoginAttemptPolicy loginAttemptPolicy,
                                      LoginAttemptPolicy bootstrapAttemptPolicy,
                                      boolean insecureSeedAccounts) throws IOException {
+    return start(port, bootstrapConfig, loginAttemptPolicy, bootstrapAttemptPolicy,
+        insecureSeedAccounts, REQUEST_DEADLINE);
+  }
+
+  /**
+   * Full wiring with the budget of each blocking step on a connection (SB74) - tests pass a
+   * short one.
+   *
+   * @param requestDeadline budget of each blocking step a handler takes on its connection;
+   *                        positive
+   */
+  static DemoRestServer start(int port,
+                              BootstrapConfiguration bootstrapConfig,
+                              LoginAttemptPolicy loginAttemptPolicy,
+                              LoginAttemptPolicy bootstrapAttemptPolicy,
+                              boolean insecureSeedAccounts,
+                              Duration requestDeadline) throws IOException {
     boolean bootstrapMode = bootstrapConfig.mode() != BootstrapMode.DISABLED;
     if (!bootstrapMode && !insecureSeedAccounts) {
       // JS-SEC-137 (CWE-798): DISABLED used to create admin/admin silently.
@@ -516,16 +585,53 @@ public final class DemoRestServer {
     BootstrapStartup.initializeIfRequired(
         stateService, tokenStore, new BootstrapTokenGenerator(), tokenOutput, bootstrapConfig);
 
+    // SB74 (CWE-400, CWE-770): a virtual thread per exchange - the JDK default executor runs
+    // every handler on the single dispatcher thread - and a budget for every blocking step
+    // of a handler on its connection.
+    ScheduledExecutorService deadlineTimer = deadlineTimer();
     DemoHttpRouter router = new DemoHttpRouter(
-        handlers, bootstrapHandlers, resolver, versionFilter);
+        handlers, bootstrapHandlers, resolver, versionFilter,
+        DemoRequestDeadline.of(deadlineTimer, requestDeadline));
     // JS-SEC-137 (CWE-319, CWE-1188): plain HTTP, so loopback only.
     HttpServer server = HttpServer.create(
         new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+    ExecutorService requestThreads = Executors.newThreadPerTaskExecutor(
+        Thread.ofVirtual().name("demo-rest-request-", 0).factory());
+    server.setExecutor(requestThreads);
     server.createContext(DemoEndpoints.API_PREFIX, router);
     server.start();
-    return new DemoRestServer(server, server.getAddress().getPort(), resolver, sessionStore,
+    return new DemoRestServer(server, requestThreads, deadlineTimer,
+        server.getAddress().getPort(), resolver, sessionStore,
         accountLifecycle, apiKeyStore, versionStore, tokenService, passwordResetService,
         notificationOutbox);
+  }
+
+  /** SB74: one daemon thread that fires the step deadlines; a finished step's task is removed. */
+  private static ScheduledExecutorService deadlineTimer() {
+    ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, runnable -> {
+      Thread thread = new Thread(runnable, "demo-rest-deadline");
+      thread.setDaemon(true);
+      return thread;
+    });
+    timer.setRemoveOnCancelPolicy(true);
+    return timer;
+  }
+
+  /**
+   * SB74: sets {@value #JDK_MAX_REQUEST_TIME_PROPERTY} to the seconds of
+   * {@link #REQUEST_DEADLINE} unless a value is set already - an operator's choice stands.
+   * {@link #main} calls it with the system properties before the first server is created.
+   *
+   * @param properties the properties to complete
+   * @return {@code true} when the default was set
+   */
+  static boolean defaultJdkRequestTimeLimit(Properties properties) {
+    if (properties.getProperty(JDK_MAX_REQUEST_TIME_PROPERTY) != null) {
+      return false;
+    }
+    properties.setProperty(JDK_MAX_REQUEST_TIME_PROPERTY,
+        Long.toString(REQUEST_DEADLINE.toSeconds()));
+    return true;
   }
 
   /**
@@ -581,7 +687,8 @@ public final class DemoRestServer {
     }
   }
 
-  private static LoginAttemptPolicy defaultBootstrapAttemptPolicy() {
+  /** The strict bootstrap throttle of the default wiring; package-private for tests (SB74). */
+  static LoginAttemptPolicy defaultBootstrapAttemptPolicy() {
     return new InMemoryLoginAttemptPolicy(
         LoginAttemptConfiguration.strictBootstrap(),
         Clock.systemUTC(),
@@ -658,9 +765,15 @@ public final class DemoRestServer {
     return tokenService;
   }
 
+  /**
+   * Stops the server, the purge thread (SB73), the handler threads and the deadline timer
+   * (SB74).
+   */
   public void stop() {
     housekeeping.shutdownNow();
     httpServer.stop(0);
+    requestThreads.shutdownNow();
+    deadlineTimer.shutdownNow();
   }
 
   /**
@@ -683,6 +796,8 @@ public final class DemoRestServer {
 
   public static void main(String[] args) throws IOException {
     int port = args.length > 0 ? Integer.parseInt(args[0]) : 8080;
+    // SB74: bound the request header too - before the first HttpServer reads the property
+    defaultJdkRequestTimeLimit(System.getProperties());
     // V00.73: the RestSecurity.bootstrap() chain that prints the
     // JCustosRuntime diagnostic banner now lives inside start(...) —
     // every demo entry point (main, tests) sees the same wiring.

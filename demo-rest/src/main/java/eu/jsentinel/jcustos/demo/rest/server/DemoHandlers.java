@@ -158,6 +158,13 @@ public final class DemoHandlers {
    */
   static final int MAX_SUBJECT_ID_LENGTH = 256;
 
+  /**
+   * Longest user name, display name or document title the handlers accept (SB74): {@value}
+   * characters. A longer value is a {@code 400} before it reaches a rate-limit key, an attempt
+   * counter, an audit event or a log line; a user name with a control character as well.
+   */
+  static final int MAX_FIELD_LENGTH = 256;
+
   /** Rate-limit key prefix of {@code POST /api/password-reset/request} (SB73): {@value}. */
   static final String RESET_REQUEST_RATE_LIMIT_SCOPE = "reset:ip:";
 
@@ -591,6 +598,10 @@ public final class DemoHandlers {
    * {@code POST /api/login}. Audits outside the REST filters - the login-attempt policy's
    * events, {@code LoginSucceeded}, {@code RateLimitExceeded} - so it opens the request's
    * correlation scope itself (R5, JS-SEC-066).
+   * <p>
+   * SB74 (CWE-400, CWE-770), since 00.85.00: a user name longer than
+   * {@link #MAX_FIELD_LENGTH} characters or with a control character is a {@code 400} - no
+   * rate-limit key, attempt counter, abuse event, audit event or log line is created for it.
    */
   public void login(RestRequest request, RestResponse response) {
     RestAuditCorrelation.run(request, () -> loginInScope(request, response));
@@ -607,6 +618,11 @@ public final class DemoHandlers {
     Object usernameValue = body.get("username");
     Object passwordValue = body.get("password");
     if (!(usernameValue instanceof String username) || !(passwordValue instanceof String password)) {
+      writeError(response, HttpStatus.BAD_REQUEST);
+      return;
+    }
+    // SB74 (CWE-770): refused before the name becomes a key, a counter or an audit entry
+    if (!boundedName(username)) {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
@@ -1373,6 +1389,11 @@ public final class DemoHandlers {
     response.body(DemoJson.encode(Map.of("documents", docs)));
   }
 
+  /**
+   * {@code POST /api/documents}: creates a document from {@code {"title"}}. A missing or
+   * blank title is a {@code 400}, and - SB74 - one longer than {@link #MAX_FIELD_LENGTH}
+   * characters.
+   */
   @RequiresPermission("document:create")
   public void createDocument(RestRequest request, RestResponse response) {
     Map<String, Object> body;
@@ -1383,7 +1404,9 @@ public final class DemoHandlers {
       return;
     }
     Object titleValue = body.get("title");
-    if (!(titleValue instanceof String title) || title.isBlank()) {
+    // SB74 (CWE-770): at most MAX_FIELD_LENGTH characters
+    if (!(titleValue instanceof String title) || title.isBlank()
+        || title.length() > MAX_FIELD_LENGTH) {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
@@ -1550,7 +1573,9 @@ public final class DemoHandlers {
    * Creates a new user. Body shape:
    * {@code {"username","password","displayName?","role"}}.
    * Returns {@code 201} + the new user JSON, {@code 409} if the username
-   * already exists, {@code 400} for malformed body or unknown role.
+   * already exists, {@code 400} for malformed body or unknown role, and - SB74 - for a user
+   * name or display name longer than {@link #MAX_FIELD_LENGTH} characters or a user name with
+   * a control character.
    * Emits {@link eu.jsentinel.jcustos.audit.UserCreated}.
    */
   @RequiresPermission("admin:roles")
@@ -1569,6 +1594,12 @@ public final class DemoHandlers {
     if (!(usernameValue instanceof String username) || username.isBlank()
         || !(passwordValue instanceof String password) || password.isEmpty()
         || !(roleValue instanceof String roleName)) {
+      writeError(response, HttpStatus.BAD_REQUEST);
+      return;
+    }
+    // SB74 (CWE-770): bounded user and display names
+    if (!boundedName(username)
+        || (displayNameValue instanceof String named && named.length() > MAX_FIELD_LENGTH)) {
       writeError(response, HttpStatus.BAD_REQUEST);
       return;
     }
@@ -1922,6 +1953,15 @@ public final class DemoHandlers {
     return !subjectId.isBlank()
         && subjectId.length() <= MAX_SUBJECT_ID_LENGTH
         && subjectId.chars().noneMatch(Character::isISOControl);
+  }
+
+  /**
+   * SB74 (CWE-770, CWE-117): a user name the handlers pass on - at most
+   * {@link #MAX_FIELD_LENGTH} characters, no control character.
+   */
+  static boolean boundedName(String username) {
+    return username.length() <= MAX_FIELD_LENGTH
+        && username.chars().noneMatch(Character::isISOControl);
   }
 
   private static String requireBody(RestRequest request) {

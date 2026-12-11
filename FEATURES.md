@@ -892,6 +892,37 @@ Integrationstests lesen das Reset-Token aus dem Benachrichtigungskanal statt aus
 Es ändert sich keine Bibliotheks-API; `DemoHandlers` erhält zwei Konstruktoren mit der
 zusätzlichen Ratenbegrenzung und `enableInsecureResetTokenEcho()`.
 
+⚠️ **V00.85.00** (SB74; CWE-400, CWE-770): Eine einzelne langsame oder übergroße Anfrage hält
+den Server nicht mehr an.
+
+- Jeder Austausch läuft auf einem eigenen virtuellen Thread (`HttpServer.setExecutor`). Bis
+  V00.84.30 führte der Standard-Executor des JDK jeden Handler auf dem einzigen
+  Dispatcher-Thread aus; ein anonymer Client, der einen Rumpf ankündigte und tröpfchenweise
+  sendete, blockierte damit alle übrigen Anfragen einschließlich Login, Bootstrap und Widerruf.
+- Jeder blockierende Schritt eines Handlers auf seiner Verbindung (Rumpf lesen, Antwort
+  schreiben, ungelesenen Rumpf verwerfen) hat ein Gesamtbudget von 10 Sekunden
+  (`DemoRestServer.REQUEST_DEADLINE`, `DemoRequestDeadline`). Nach Ablauf wird die Verbindung
+  geschlossen, auch wenn laufend Bytes eintreffen. `DemoRestServer.main` setzt zusätzlich die
+  JDK-Systemeigenschaft `sun.net.httpserver.maxReqTime=10`, sofern sie nicht gesetzt ist; sie
+  begrenzt auch das Lesen der Kopfzeilen und gilt JVM-weit.
+- Der Router entscheidet die Route aus Methode und Pfad, bevor er den Rumpf liest. Nur eine
+  bediente Route mit `POST`, `PUT` oder `PATCH` liest ihn; unbekannte Routen, `405` und `GET`
+  puffern nichts. Ein angekündigter `Content-Length` über 64 KiB ergibt `413`, bevor ein
+  Rumpf-Byte gelesen wird, ein fehlerhafter oder widersprüchlicher `400`; beide Antworten
+  schließen die Verbindung (`Connection: close`). Der Rumpf wird nicht mehr über einen
+  `String` doppelt kopiert.
+- Benutzername (Login, Benutzer anlegen), Anzeigename und Dokumenttitel sind auf 256 Zeichen
+  begrenzt (`DemoHandlers.MAX_FIELD_LENGTH`), ein Benutzername mit Steuerzeichen ist ebenfalls
+  `400`. Ein abgewiesener Login-Name erzeugt weder Rate-Limit-Schlüssel noch Versuchszähler,
+  Missbrauchs- oder Audit-Ereignis noch Logzeile.
+- `DemoUserStore` leitet Schlüssel nicht mehr unter seinem Monitor ab; parallele Anmeldungen
+  warten nicht aufeinander. Wurde der Hash während der Prüfung ersetzt, ist das kein Urteil
+  (`CredentialVerificationUnavailableException`, `503` mit `Retry-After`).
+
+Migration: keine Bibliotheks-API betroffen. Clients mit Rümpfen über 64 KiB oder Feldern über
+256 Zeichen erhalten `413` bzw. `400`; CLI und `demo-vaadin-rest-client` senden nur kleine
+Rümpfe.
+
 Plus CLI-Client (`DemoClient.main`) mit Login, Operation-Listing,
 Document-Operations.
 

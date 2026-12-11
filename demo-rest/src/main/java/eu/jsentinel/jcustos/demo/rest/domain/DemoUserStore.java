@@ -65,6 +65,15 @@ import java.util.Optional;
  * {@code CredentialStatusSignInGate} of the refresh-token service reads. A disabled, locked
  * or compromised account therefore neither signs in with its password nor renews its
  * refresh tokens.
+ * <p>
+ * SB74 (CWE-400, CWE-770), since 00.85.00: the server runs its handlers in parallel, so no
+ * key derivation runs under the store's monitor any more - until 00.84.30
+ * {@link #authenticate} and {@link #create} hashed while holding it, and every sign-in waited
+ * for the one before it. {@link #authenticate} reads the account under the monitor, derives
+ * outside it and decides under it again, against the account as it is then: when its hash
+ * changed while the password was being checked, the check is no verdict
+ * ({@link CredentialVerificationUnavailableException}). A rehash is stored only when the hash
+ * is still the one that was verified.
  */
 public final class DemoUserStore implements CredentialStore, HasLogger {
 
@@ -151,10 +160,14 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
    *         carried out - the KDF limiter shed it (JS-SEC-126). That is no verdict: the
    *         caller answers "try again later" and counts no failed attempt.
    */
-  public synchronized Optional<DemoUser> authenticate(String username, String password) {
+  public Optional<DemoUser> authenticate(String username, String password) {
     char[] raw = password.toCharArray();
-    DemoUser user = users.get(username);
-    // an unknown user still runs a comparable dummy KDF so the response is not
+    DemoUser user;
+    synchronized (this) {
+      user = users.get(username);
+    }
+    // SB74: the key derivation runs outside the monitor, so sign-ins run in parallel.
+    // An unknown user still runs a comparable dummy KDF so the response is not
     // distinguishable from a wrong password (CWE-203, CWE-208); SB19 (CWE-778): the
     // outcome becomes a credential audit event when the bootstrap registered a publisher
     Optional<String> storedHash = Optional.ofNullable(user).map(DemoUser::passwordHash);
@@ -169,22 +182,38 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
     if (user == null || !(result instanceof CredentialVerificationResult.Verified verified)) {
       return Optional.empty();
     }
-    // SB08: the account's status decides after the password, so the answer costs
-    // the same KDF run as a wrong password.
-    if (!admitsSignIn(accounts.get(username))) {
-      return Optional.empty();
+    String verifiedHash = user.passwordHash();
+    DemoUser current;
+    synchronized (this) {
+      current = users.get(username);
+      // SB74: the password was checked against a hash that has since been replaced - a
+      // password change, a reset or another sign-in's rehash. That is no verdict on the
+      // account as it is now; the caller answers "try again" and counts nothing.
+      if (current == null || !current.passwordHash().equals(verifiedHash)) {
+        throw new CredentialVerificationUnavailableException();
+      }
+      // SB08: the account's status decides after the password, so the answer costs
+      // the same KDF run as a wrong password.
+      if (!admitsSignIn(accounts.get(username))) {
+        return Optional.empty();
+      }
     }
-    DemoUser current = user;
-    RehashDecision rehash = hashingService.needsRehash(current.passwordHash());
+    RehashDecision rehash = hashingService.needsRehash(verifiedHash);
     if (rehash instanceof RehashDecision.Required required) {
       try {
         PasswordHashResult fresh = hashingService.hash(raw);
-        DemoUser upgraded = new DemoUser(
-            current.username(), current.displayName(), fresh.encodedHash(), current.role());
-        users.put(upgraded.username(), upgraded);
-        current = upgraded;
-        // SB19: every rehashRequired=true is followed by a CredentialRehashed
-        publisher.ifPresent(p -> p.publishRehash(username, verified, required, fresh));
+        synchronized (this) {
+          DemoUser stored = users.get(username);
+          // SB74: hashed outside the monitor - store it only over the hash it replaces
+          if (stored != null && stored.passwordHash().equals(verifiedHash)) {
+            DemoUser upgraded = new DemoUser(
+                stored.username(), stored.displayName(), fresh.encodedHash(), stored.role());
+            users.put(upgraded.username(), upgraded);
+            current = upgraded;
+            // SB19: every rehashRequired=true is followed by a CredentialRehashed
+            publisher.ifPresent(p -> p.publishRehash(username, verified, required, fresh));
+          }
+        }
       } catch (RuntimeException rehashFailure) {
         // Login already succeeded against the existing hash. A rehash can fail for a
         // password the new algorithm refuses - JS-SEC-133: bcrypt rejects a legacy password
@@ -219,20 +248,29 @@ public final class DemoUserStore implements CredentialStore, HasLogger {
    * {@link IllegalStateException} if the username already exists. Emits
    * a {@link UserCreated} audit event on success.
    */
-  public synchronized DemoUser create(
+  public DemoUser create(
       String username, String plaintextPassword, String displayName, DemoRole role) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(plaintextPassword, "password");
     Objects.requireNonNull(role, "role");
-    if (users.containsKey(username)) {
-      throw new IllegalStateException("user already exists: " + username);
+    synchronized (this) {
+      if (users.containsKey(username)) {
+        throw new IllegalStateException("user already exists: " + username);
+      }
     }
+    // SB74: the key derivation runs outside the monitor; the name is checked again before
+    // the account is stored, in case a parallel request took it in the meantime.
     String hash = hashingService.hash(plaintextPassword.toCharArray()).encodedHash();
     DemoUser user = new DemoUser(
         username, displayName == null ? username : displayName, hash, role);
-    put(user);
-    audit(new UserCreated(
-        Instant.now(Clock.systemUTC()), username, role.name(), null));
+    synchronized (this) {
+      if (users.containsKey(username)) {
+        throw new IllegalStateException("user already exists: " + username);
+      }
+      put(user);
+      audit(new UserCreated(
+          Instant.now(Clock.systemUTC()), username, role.name(), null));
+    }
     return user;
   }
 

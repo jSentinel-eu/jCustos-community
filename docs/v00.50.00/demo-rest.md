@@ -173,6 +173,34 @@ not be moved into `jSentinel-core`, `jSentinel-vaadin`, or `jSentinel-rest`.
 - A housekeeping thread purges expired refresh tokens and reset links every five minutes and
   stops with the server.
 
+### Slow and oversized requests (SB74, since 00.85.00)
+
+- Every exchange runs on a virtual thread of its own (`HttpServer.setExecutor`). Until
+  00.84.30 the JDK default executor ran every handler on the server's single dispatcher
+  thread, so one anonymous client that announced a body and trickled it held up every other
+  request - sign-in, bootstrap and revocation included.
+- Every blocking step a handler takes on its connection - reading the body, writing the
+  answer, discarding an unread body - has a total budget of 10 seconds
+  (`DemoRestServer.REQUEST_DEADLINE`, `DemoRequestDeadline`). When it runs out the connection
+  is closed, however steadily bytes keep arriving. `DemoRestServer.main` also sets the JDK
+  system property `sun.net.httpserver.maxReqTime=10` unless it is set already; it bounds the
+  request header as well and applies to every JDK HTTP server in the JVM.
+- The router decides the route from method and path before it reads the body, and only a
+  served `POST`, `PUT` or `PATCH` route reads it; an unknown route, a `405` or a `GET` buffers
+  nothing. A declared `Content-Length` above 64 KiB is answered with `413` before a body byte
+  is read, a malformed or contradictory one with `400`; both answers close the connection.
+- User names (sign-in, user creation), display names and document titles are limited to 256
+  characters (`DemoHandlers.MAX_FIELD_LENGTH`); a user name with a control character is a
+  `400` as well. A refused sign-in name creates no rate-limit key, attempt counter, abuse or
+  audit event and no log line.
+- `DemoUserStore` no longer derives keys while holding its monitor, so sign-ins do not wait
+  for each other. When the stored hash was replaced while a password was being checked, the
+  check is no verdict (`503` with `Retry-After`).
+
+To copy the pattern into a server of your own: give the `HttpServer` an executor of its own,
+read the body only after routing and only up to a limit, and bound every blocking read and
+write on the connection by a total budget, not by an idle timeout.
+
 Permission-protected endpoints run through `RestAuthorizationFilter` from
 `jSentinel-rest`. The filter resolves the subject, scans the handler method
 for a `@RequiresPermission` annotation, and maps the decision:

@@ -27,6 +27,9 @@ import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestHeaderLines;
 import eu.jsentinel.jcustos.rest.RestJCustosVersionFilter;
+import eu.jsentinel.jcustos.rest.RestRequest;
+import eu.jsentinel.jcustos.rest.RestResponse;
+import com.svenruppert.functional.result.Result;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
@@ -42,6 +45,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Routes incoming {@link HttpExchange} requests to demo handlers and applies
@@ -67,6 +71,17 @@ import java.util.Map;
  * {@code POST /api/auth/token/issue} sits behind the {@link RestAuthenticationFilter}. Public
  * are only the bootstrap, login and JWT routes, the password-reset routes and the rotation
  * and revocation of a refresh token, which presents the refresh token itself.
+ * <p>
+ * SB74 (CWE-400, CWE-770), since 00.85.00: the route is decided from method and path before
+ * the body is read, and only a served route whose method carries a body ({@code POST},
+ * {@code PUT}, {@code PATCH}) reads it - a request for an unknown route, a {@code 405} or a
+ * {@code GET} buffers nothing. A declared {@code Content-Length} above the limit is answered
+ * with {@code 413} before a body byte is read, a malformed or contradictory one with
+ * {@code 400}; both answers close the connection. Every blocking step on the connection -
+ * reading the body, writing the answer, closing the exchange - runs within the time budget of
+ * a {@link DemoRequestDeadline}, so a client that trickles its body is cut off after the
+ * budget even though bytes keep arriving. The budget relies on a handler executor of its own;
+ * {@link DemoRestServer} runs every exchange on a virtual thread.
  */
 public final class DemoHttpRouter implements HttpHandler {
 
@@ -77,6 +92,11 @@ public final class DemoHttpRouter implements HttpHandler {
    */
   static final int MAX_REQUEST_BODY_BYTES = 64 * 1024;
 
+  private static final byte[] NO_BODY = new byte[0];
+  private static final String CONTENT_LENGTH = "Content-Length";
+  private static final String CONNECTION = "Connection";
+  private static final String CONNECTION_CLOSE = "close";
+
   /** The class whose instance serves every protected route (JS-SEC-114). */
   private static final Class<DemoHandlers> HANDLER_CLASS = DemoHandlers.class;
 
@@ -86,6 +106,7 @@ public final class DemoHttpRouter implements HttpHandler {
   private final RestAuthorizationFilter filter;
   private final RestAuthenticationFilter authenticationFilter;
   private final RestJCustosVersionFilter versionFilter;
+  private final DemoRequestDeadline deadline;
 
   private final Method listDocumentsMethod;
   private final Method createDocumentMethod;
@@ -108,11 +129,30 @@ public final class DemoHttpRouter implements HttpHandler {
     this(handlers, bootstrapHandlers, subjectResolver, null);
   }
 
+  /**
+   * A router without a time budget for the steps on the connection; {@link DemoRestServer}
+   * builds its router with one (SB74).
+   */
   public DemoHttpRouter(
       DemoHandlers handlers,
       DemoBootstrapHandlers bootstrapHandlers,
       DemoSubjectResolver subjectResolver,
       RestJCustosVersionFilter versionFilter) {
+    this(handlers, bootstrapHandlers, subjectResolver, versionFilter,
+        DemoRequestDeadline.UNBOUNDED);
+  }
+
+  /**
+   * @param deadline the time budget of every blocking step on the connection (SB74); only
+   *                 for a server whose handler executor is not the JDK dispatcher thread
+   */
+  DemoHttpRouter(
+      DemoHandlers handlers,
+      DemoBootstrapHandlers bootstrapHandlers,
+      DemoSubjectResolver subjectResolver,
+      RestJCustosVersionFilter versionFilter,
+      DemoRequestDeadline deadline) {
+    this.deadline = Objects.requireNonNull(deadline, "deadline");
     this.handlers = handlers;
     this.bootstrapHandlers = bootstrapHandlers;
     this.subjectResolver = subjectResolver;
@@ -145,121 +185,175 @@ public final class DemoHttpRouter implements HttpHandler {
   @Override
   public void handle(HttpExchange exchange) throws IOException {
     try {
+      respond(exchange);
+    } finally {
+      try {
+        // SB74: closing drains an unread body - a blocking read, so it is bounded as well
+        deadline.runVoid(exchange::close);
+      } catch (IOException connectionGone) {
+        // the connection is closed already; nothing left to answer
+      }
+    }
+  }
+
+  /**
+   * Routes first, reads the body only for a served route that takes one (SB74), runs the
+   * route and writes the answer. Every blocking step on the connection runs within the
+   * {@link #deadline}.
+   */
+  private void respond(HttpExchange exchange) throws IOException {
+    DemoHttpResponse answer;
+    try {
       DemoHttpResponse response = new DemoHttpResponse();
+      answer = response;
       // JS-SEC-113: two lines of a credential header are never legitimate - refuse before
       // any filter or handler sees the request.
-      if (RestHeaderLines.rejectDuplicates(exchange.getRequestHeaders(), response)) {
-        writeResponse(exchange, response);
-        return;
+      if (!RestHeaderLines.rejectDuplicates(exchange.getRequestHeaders(), response)) {
+        URI uri = exchange.getRequestURI();
+        Route route = route(exchange.getRequestMethod(), uri.getPath());
+        byte[] body = NO_BODY;
+        if (route.readsBody()) {
+          Result<byte[], HttpStatus> read = deadline.run(() -> readBody(exchange));
+          if (read.isFailure()) {
+            refuseBody(response, read.fold(ignored -> HttpStatus.BAD_REQUEST, status -> status));
+            deadline.runVoid(() -> writeResponse(exchange, response));
+            return;
+          }
+          body = read.getOrThrow();
+        }
+        DemoHttpRequest request = toRequest(exchange, body);
+        // R5 (JS-SEC-066): one correlation scope per request, outermost - also for the
+        // bootstrap handlers and the version filter, which audit outside the REST filters
+        RestAuditCorrelation.run(request, () -> route.handler().handle(request, response));
       }
-      byte[] body;
-      try (InputStream in = exchange.getRequestBody()) {
-        // SB73 (CWE-770): one byte past the limit is enough to know the body is too large
-        body = in.readNBytes(MAX_REQUEST_BODY_BYTES + 1);
-      }
-      if (body.length > MAX_REQUEST_BODY_BYTES) {
-        response.status(HttpStatus.CONTENT_TOO_LARGE.code());
-        response.body(HttpStatus.CONTENT_TOO_LARGE.reason());
-        writeResponse(exchange, response);
-        return;
-      }
-      DemoHttpRequest request = toRequest(exchange, body);
-      // R5 (JS-SEC-066): one correlation scope per request, outermost - also for the bootstrap
-      // handlers and the version filter, which audit outside the REST filters
-      RestAuditCorrelation.run(request, () -> dispatch(request, response));
-      writeResponse(exchange, response);
     } catch (RuntimeException e) {
       DemoHttpResponse fallback = new DemoHttpResponse();
       fallback.status(HttpStatus.INTERNAL_SERVER_ERROR.code());
       fallback.body(HttpStatus.INTERNAL_SERVER_ERROR.reason());
-      writeResponse(exchange, fallback);
-    } finally {
-      exchange.close();
+      answer = fallback;
     }
+    DemoHttpResponse written = answer;
+    deadline.runVoid(() -> writeResponse(exchange, written));
   }
 
-  private void dispatch(DemoHttpRequest request, DemoHttpResponse response) {
-    String method = request.method();
-    String path = request.path();
+  /**
+   * Reads the request body within {@link #MAX_REQUEST_BODY_BYTES} (SB73, SB74, CWE-770).
+   * A declared {@code Content-Length} above the limit is refused before a single body byte is
+   * read; a chunked body is read up to one byte past the limit, which is enough to know it is
+   * too large. Package-private for its test.
+   *
+   * @return the body, or {@code 413} when it is larger than the limit, or {@code 400} when
+   *         the {@code Content-Length} lines are malformed or disagree
+   */
+  static Result<byte[], HttpStatus> readBody(HttpExchange exchange) throws IOException {
+    List<String> declared = exchange.getRequestHeaders().get(CONTENT_LENGTH);
+    if (declared != null && !declared.isEmpty()) {
+      long length = -1;
+      for (String line : declared) {
+        long value;
+        try {
+          value = Long.parseLong(line.trim());
+        } catch (NumberFormatException malformed) {
+          return Result.failure(HttpStatus.BAD_REQUEST);
+        }
+        if (value < 0 || (length >= 0 && value != length)) {
+          return Result.failure(HttpStatus.BAD_REQUEST);
+        }
+        length = value;
+      }
+      if (length > MAX_REQUEST_BODY_BYTES) {
+        return Result.failure(HttpStatus.CONTENT_TOO_LARGE);
+      }
+    }
+    // SB73 (CWE-770): one byte past the limit is enough to know the body is too large.
+    // SB74: the stream is left open - closing it would drain the rest of an oversized body
+    // before the 413 is written; the exchange's close does that after the answer.
+    InputStream in = exchange.getRequestBody();
+    byte[] body = in.readNBytes(MAX_REQUEST_BODY_BYTES + 1);
+    return body.length > MAX_REQUEST_BODY_BYTES
+        ? Result.failure(HttpStatus.CONTENT_TOO_LARGE)
+        : Result.success(body);
+  }
 
+  /**
+   * A refused body ends the connection (SB74): the rest of the body is never read, so the
+   * connection cannot carry a further request.
+   */
+  private static void refuseBody(DemoHttpResponse response, HttpStatus status) {
+    response.status(status.code());
+    response.body(status.reason());
+    response.header(CONNECTION, CONNECTION_CLOSE);
+  }
+
+  /**
+   * SB74: the route of a request, decided from method and path alone - before the body is
+   * read. A route that is not served (404, 405) reads no body.
+   */
+  private Route route(String method, String path) {
     if (DemoEndpoints.BOOTSTRAP_STATUS.equals(path) && "GET".equals(method)) {
-      bootstrapHandlers.status(request, response);
-      return;
+      return served(method, bootstrapHandlers::status);
     }
     if (DemoEndpoints.BOOTSTRAP_ADMIN.equals(path) && "POST".equals(method)) {
-      bootstrapHandlers.createInitialAdmin(request, response);
-      return;
+      return served(method, bootstrapHandlers::createInitialAdmin);
     }
     if (DemoEndpoints.LOGIN.equals(path) && "POST".equals(method)) {
-      handlers.login(request, response);
-      return;
+      return served(method, handlers::login);
     }
     // V00.76: the JWT is self-authenticating, so this route is dispatched directly.
     if (DemoEndpoints.JWT_DEMO.equals(path) && "POST".equals(method)) {
-      handlers.jwtDemo(request, response);
-      return;
+      return served(method, handlers::jwtDemo);
     }
     if (DemoEndpoints.PASSWORD_RESET_REQUEST.equals(path) && "POST".equals(method)) {
-      handlers.requestPasswordReset(request, response);
-      return;
+      return served(method, handlers::requestPasswordReset);
     }
     if (DemoEndpoints.PASSWORD_RESET_CONSUME.equals(path) && "POST".equals(method)) {
-      handlers.consumePasswordReset(request, response);
-      return;
+      return served(method, handlers::consumePasswordReset);
     }
     if (DemoEndpoints.AUTH_TOKEN_REFRESH.equals(path) && "POST".equals(method)) {
-      handlers.rotateTokenPair(request, response);
-      return;
+      return served(method, handlers::rotateTokenPair);
     }
     if (DemoEndpoints.AUTH_TOKEN_REVOKE.equals(path) && "POST".equals(method)) {
-      handlers.revokeTokenPair(request, response);
-      return;
+      return served(method, handlers::revokeTokenPair);
     }
 
-    // Phase 4c — refuse drifted sessions ahead of authentication / authorization.
-    // No filter (transient demo configurations) or unbound token → pass-through.
-    if (versionFilter != null && !versionFilter.allow(request, response, path)) {
-      return;
-    }
-
+    // Phase 4c — every route below is behind the version filter, which refuses drifted
+    // sessions ahead of authentication / authorization (see versionChecked).
     if (DemoEndpoints.ME.equals(path) && "GET".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response, accepted(handlers::me));
-      return;
+      return servedAfterVersionCheck(method, path, (request, response) ->
+          authenticationFilter.requireAuthenticated(request, response, accepted(handlers::me)));
     }
     if (DemoEndpoints.OPERATIONS.equals(path) && "GET".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response, accepted(handlers::operations));
-      return;
+      return servedAfterVersionCheck(method, path, (request, response) ->
+          authenticationFilter.requireAuthenticated(request, response,
+              accepted(handlers::operations)));
     }
     if (DemoEndpoints.LOGOUT.equals(path) && "POST".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response, accepted(handlers::logout));
-      return;
+      return servedAfterVersionCheck(method, path, (request, response) ->
+          authenticationFilter.requireAuthenticated(request, response,
+              accepted(handlers::logout)));
     }
     // SB73 (CWE-306): a refresh-token pair only for the signed-in subject - until 00.84.30
     // this route sat with the public ones and issued a pair for any subject id.
     if (DemoEndpoints.AUTH_TOKEN_ISSUE.equals(path) && "POST".equals(method)) {
-      authenticationFilter.requireAuthenticated(request, response,
-          accepted(handlers::issueTokenPair));
-      return;
+      return servedAfterVersionCheck(method, path, (request, response) ->
+          authenticationFilter.requireAuthenticated(request, response,
+              accepted(handlers::issueTokenPair)));
     }
     // The "/api/documents/inspect" endpoint must be matched ahead of the
     // generic "/api/documents/" prefix so the inspector handler is the one
     // that fires.
     if (DemoEndpoints.DOCUMENTS_INSPECT.equals(path) && "GET".equals(method)) {
-      filter.authorizeAndHandle(request, response,
-          accepted(handlers::inspectDocuments), inspectDocumentsMethod, HANDLER_CLASS);
-      return;
+      return authorized(method, path, handlers::inspectDocuments, inspectDocumentsMethod);
     }
     if (DemoEndpoints.DOCUMENTS.equals(path)) {
-      switch (method) {
-        case "GET" -> filter.authorizeAndHandle(request, response, accepted(handlers::listDocuments), listDocumentsMethod, HANDLER_CLASS);
-        case "POST" -> filter.authorizeAndHandle(request, response, accepted(handlers::createDocument), createDocumentMethod, HANDLER_CLASS);
-        default -> notAllowed(response);
-      }
-      return;
+      return switch (method) {
+        case "GET" -> authorized(method, path, handlers::listDocuments, listDocumentsMethod);
+        case "POST" -> authorized(method, path, handlers::createDocument, createDocumentMethod);
+        default -> refusedAfterVersionCheck(path, DemoHttpRouter::notAllowed);
+      };
     }
     if (path.startsWith(DemoEndpoints.DOCUMENT_BY_ID) && "DELETE".equals(method)) {
-      filter.authorizeAndHandle(request, response, accepted(handlers::deleteDocument), deleteDocumentMethod, HANDLER_CLASS);
-      return;
+      return authorized(method, path, handlers::deleteDocument, deleteDocumentMethod);
     }
     // V00.70 Policy-DSL — the /api/owned-documents/{id} path carries
     // the ResourceRef into AccessContext.attributes so the
@@ -272,49 +366,88 @@ public final class DemoHttpRouter implements HttpHandler {
           : Map.of(ResourceRef.ATTRIBUTE_KEY,
               new ResourceRef(DemoOwnedDocumentResolver.RESOURCE_TYPE,
                   id, TenantId.DEFAULT));
-      filter.authorizeAndHandle(request, response,
-          accepted(handlers::inspectOwnedDocument), inspectOwnedDocumentMethod, HANDLER_CLASS,
-          "get", attributes);
-      return;
+      return servedAfterVersionCheck(method, path, (request, response) ->
+          filter.authorizeAndHandle(request, response,
+              accepted(handlers::inspectOwnedDocument), inspectOwnedDocumentMethod,
+              HANDLER_CLASS, "get", attributes));
     }
     if (DemoEndpoints.ADMIN_STATUS.equals(path) && "GET".equals(method)) {
-      filter.authorizeAndHandle(request, response, accepted(handlers::adminStatus), adminStatusMethod, HANDLER_CLASS);
-      return;
+      return authorized(method, path, handlers::adminStatus, adminStatusMethod);
     }
     if (DemoEndpoints.AUDIT.equals(path) && "GET".equals(method)) {
-      filter.authorizeAndHandle(request, response, accepted(handlers::auditEvents), auditEventsMethod, HANDLER_CLASS);
-      return;
+      return authorized(method, path, handlers::auditEvents, auditEventsMethod);
     }
     if (DemoEndpoints.ADMIN_USERS.equals(path)) {
-      switch (method) {
-        case "GET" -> filter.authorizeAndHandle(request, response, accepted(handlers::listUsers), listUsersMethod, HANDLER_CLASS);
-        case "POST" -> filter.authorizeAndHandle(request, response, accepted(handlers::createUser), createUserMethod, HANDLER_CLASS);
-        default -> notAllowed(response);
-      }
-      return;
+      return switch (method) {
+        case "GET" -> authorized(method, path, handlers::listUsers, listUsersMethod);
+        case "POST" -> authorized(method, path, handlers::createUser, createUserMethod);
+        default -> refusedAfterVersionCheck(path, DemoHttpRouter::notAllowed);
+      };
     }
     if (path.startsWith(DemoEndpoints.ADMIN_USER_BY_NAME)) {
-      switch (method) {
-        case "PUT" -> filter.authorizeAndHandle(request, response, accepted(handlers::setUserRole), setUserRoleMethod, HANDLER_CLASS);
-        case "DELETE" -> filter.authorizeAndHandle(request, response, accepted(handlers::deleteUser), deleteUserMethod, HANDLER_CLASS);
-        default -> notAllowed(response);
-      }
-      return;
+      return switch (method) {
+        case "PUT" -> authorized(method, path, handlers::setUserRole, setUserRoleMethod);
+        case "DELETE" -> authorized(method, path, handlers::deleteUser, deleteUserMethod);
+        default -> refusedAfterVersionCheck(path, DemoHttpRouter::notAllowed);
+      };
     }
     // Phase-7b API-key admin endpoints. Match the more-specific
     // /revoke path before the bare /api-keys collection.
     if (DemoEndpoints.ADMIN_API_KEYS_REVOKE.equals(path) && "POST".equals(method)) {
-      filter.authorizeAndHandle(request, response,
-          accepted(handlers::revokeApiKey), revokeApiKeyMethod, HANDLER_CLASS);
-      return;
+      return authorized(method, path, handlers::revokeApiKey, revokeApiKeyMethod);
     }
     if (DemoEndpoints.ADMIN_API_KEYS.equals(path) && "POST".equals(method)) {
-      filter.authorizeAndHandle(request, response,
-          accepted(handlers::createApiKey), createApiKeyMethod, HANDLER_CLASS);
-      return;
+      return authorized(method, path, handlers::createApiKey, createApiKeyMethod);
     }
-    response.status(HttpStatus.NOT_FOUND.code());
-    response.body(HttpStatus.NOT_FOUND.reason());
+    return refusedAfterVersionCheck(path, DemoHttpRouter::notFound);
+  }
+
+  /** A public route: no version filter, the body is read when the method carries one. */
+  private static Route served(String method, RestHandler handler) {
+    return new Route(handler, takesBody(method));
+  }
+
+  /** A route behind the version filter. */
+  private Route servedAfterVersionCheck(String method, String path, RestHandler handler) {
+    return new Route(versionChecked(path, handler), takesBody(method));
+  }
+
+  /** A permission-protected route: version filter, then the authorisation filter. */
+  private Route authorized(String method, String path, RestHandler handler, Method target) {
+    return servedAfterVersionCheck(method, path, (request, response) ->
+        filter.authorizeAndHandle(request, response, accepted(handler), target, HANDLER_CLASS));
+  }
+
+  /**
+   * A refusal (404, 405) behind the version filter, as before SB74: a drifted session still
+   * gets the filter's answer first. The body is never read.
+   */
+  private Route refusedAfterVersionCheck(String path, RestHandler refusal) {
+    return new Route(versionChecked(path, refusal), false);
+  }
+
+  /** No filter (transient demo configurations) or unbound token → pass-through. */
+  private RestHandler versionChecked(String path, RestHandler handler) {
+    return (request, response) -> {
+      if (versionFilter != null && !versionFilter.allow(request, response, path)) {
+        return;
+      }
+      handler.handle(request, response);
+    };
+  }
+
+  /** SB74: only these methods carry a body the demo routes read. */
+  private static boolean takesBody(String method) {
+    return "POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method);
+  }
+
+  /**
+   * A route: what answers the request and whether its body is read (SB74).
+   *
+   * @param handler   runs the request; the body is in place when {@code readsBody}
+   * @param readsBody {@code true} when the body is read before {@code handler} runs
+   */
+  private record Route(RestHandler handler, boolean readsBody) {
   }
 
   /**
@@ -328,20 +461,25 @@ public final class DemoHttpRouter implements HttpHandler {
     };
   }
 
-  private static void notAllowed(DemoHttpResponse response) {
+  private static void notAllowed(RestRequest request, RestResponse response) {
     response.status(HttpStatus.METHOD_NOT_ALLOWED.code());
     response.body(HttpStatus.METHOD_NOT_ALLOWED.reason());
   }
 
-  private static DemoHttpRequest toRequest(HttpExchange exchange, byte[] rawBody) {
-    String body = new String(rawBody, StandardCharsets.UTF_8);
+  private static void notFound(RestRequest request, RestResponse response) {
+    response.status(HttpStatus.NOT_FOUND.code());
+    response.body(HttpStatus.NOT_FOUND.reason());
+  }
+
+  /** SB74: the bytes as read - no detour through a {@code String} and back. */
+  private static DemoHttpRequest toRequest(HttpExchange exchange, byte[] body) {
     URI uri = exchange.getRequestURI();
     return DemoHttpRequest.fromHeaderLines(
         exchange.getRequestMethod(),
         uri.getPath(),
         headerLines(exchange.getRequestHeaders()),
         parseQuery(uri.getRawQuery()),
-        body.getBytes(StandardCharsets.UTF_8),
+        body,
         remoteAddress(exchange));
   }
 
