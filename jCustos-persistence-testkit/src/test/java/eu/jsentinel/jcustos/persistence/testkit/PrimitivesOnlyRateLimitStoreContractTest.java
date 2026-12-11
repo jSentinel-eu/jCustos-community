@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.LockSupport;
@@ -48,6 +49,12 @@ class PrimitivesOnlyRateLimitStoreContractTest implements RateLimitStoreContract
   @Override
   public RateLimitStore newStore() {
     return new PrimitivesOnlyStore();
+  }
+
+  /** SB89: this store has no bound on its keys. */
+  @Override
+  public Optional<RateLimitStore> newBoundedStore(int maxKeys) {
+    return Optional.empty();
   }
 
   @Override

@@ -45,6 +45,18 @@ import java.util.Optional;
  * methods on {@link SessionRecord}, save the new value. Stores upsert
  * on {@link #save(SessionRecord)} — there is no separate update call.
  *
+ * <p>A bounded store (JS-SEC-131, CWE-613; stated for every store since
+ * 00.85.00, SB89): a store that holds at most a fixed number of records must
+ * not evict a {@link SessionStatus#REVOKED} record within its retention to make
+ * room - that record is what tells every node, and every node after a restart,
+ * that the session is over. At the bound an {@link SessionStatus#EXPIRED}
+ * record goes first, then the oldest {@link SessionStatus#ACTIVE} one; a store
+ * full of revoked records refuses the new record by throwing an unchecked
+ * exception, and still saves the records it already holds. The Eclipse-Store
+ * adapter does so; {@link InMemorySessionStore} is unbounded. The
+ * {@code SessionStoreContract} in {@code jCustos-persistence-testkit} checks it
+ * through its {@code newBoundedStore(int)} hook.
+ *
  * <p>Implementations must be thread-safe.
  */
 @ExperimentalJCustosApi

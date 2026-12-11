@@ -39,6 +39,12 @@ class CounterOnlyLoginAttemptStoreContractTest implements LoginAttemptStoreContr
     return new CounterOnlyStore();
   }
 
+  /** SB89: this store has no bound on its keys. */
+  @Override
+  public Optional<LoginAttemptStore> newBoundedStore(int maxKeys) {
+    return Optional.empty();
+  }
+
   private static final class CounterOnlyStore implements LoginAttemptStore {
 
     private record Entry(int count, Instant last) {

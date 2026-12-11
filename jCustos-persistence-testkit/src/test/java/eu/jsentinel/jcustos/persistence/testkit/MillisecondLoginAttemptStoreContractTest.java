@@ -42,6 +42,12 @@ class MillisecondLoginAttemptStoreContractTest implements AtomicLoginAttemptStor
     return new MillisecondStore(new InMemoryLoginAttemptStore());
   }
 
+  /** SB89: bounded like the store it wraps. */
+  @Override
+  public Optional<LoginAttemptStore> newBoundedStore(int maxKeys) {
+    return Optional.of(new MillisecondStore(new InMemoryLoginAttemptStore(maxKeys)));
+  }
+
   private static final class MillisecondStore implements LoginAttemptStore {
     private final LoginAttemptStore inner;
 

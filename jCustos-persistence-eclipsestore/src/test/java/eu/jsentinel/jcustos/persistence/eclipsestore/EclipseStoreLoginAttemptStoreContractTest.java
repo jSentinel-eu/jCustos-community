@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.persistence.testkit.AtomicLoginAttemptStoreContract;
 
+import java.util.Optional;
+
 class EclipseStoreLoginAttemptStoreContractTest
     extends EclipseStoreContractTestBase
     implements AtomicLoginAttemptStoreContract {
@@ -26,6 +28,12 @@ class EclipseStoreLoginAttemptStoreContractTest
   @Override
   public LoginAttemptStore newStore() {
     return storage.loginAttemptStore();
+  }
+
+  /** SB89: a storage of its own whose login-attempt table holds at most {@code maxKeys} keys. */
+  @Override
+  public Optional<LoginAttemptStore> newBoundedStore(int maxKeys) {
+    return Optional.of(boundedStorage(maxKeys).loginAttemptStore());
   }
 
   /** JS-SEC-166: node B gets an adapter of its own over the same storage. */

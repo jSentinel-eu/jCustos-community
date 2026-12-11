@@ -74,7 +74,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * that it refuses blocks instead of dropping them. A store with a bound on its
  * keys builds a small one through {@link #newBoundedStore(int)}: a key whose block
  * lasts must survive a flood of new keys at the bound - unblocked keys make room.
- * A store without such a bound keeps the default, which skips that test.</p>
+ * Since 00.85.00 (SB89) every binding declares the bound: the default of the hook
+ * fails the capacity test with a message that asks for it, and a store without a
+ * bound returns {@code Optional.empty()}, which skips that test as "store declared
+ * unbounded via newBoundedStore(int)". Until 00.84.x the default skipped it, so a
+ * bounded store that left the hook alone came out green untested.</p>
  *
  * <p>Several nodes (JS-SEC-166, since 00.84.00): the tests whose name starts with
  * {@code JS-SEC-166} run two {@link InMemoryRateLimitPolicy} instances - two
@@ -143,14 +147,19 @@ public interface RateLimitStoreContract {
 
   /**
    * A fresh, empty store of the kind under test that tracks at most {@code maxKeys} keys, for
-   * the capacity test. The default is empty: a store without a bound on its keys skips it.
+   * the capacity test. A store without a bound on its keys returns {@code Optional.empty()},
+   * which skips that test.
+   *
+   * <p>Since 00.85.00 (SB89) the default fails the capacity test and asks the binding to
+   * override this method: a bounded store that kept the former default, an empty
+   * {@code Optional}, skipped the test silently.</p>
    *
    * @param maxKeys the bound; the contract asks for a small one
    * @return the store; empty for a store whose keys are not bounded
    * @since 00.84.00
    */
   default Optional<RateLimitStore> newBoundedStore(int maxKeys) {
-    return Optional.empty();
+    return StoreBound.undeclared();
   }
 
   /**
@@ -607,9 +616,7 @@ public interface RateLimitStoreContract {
   default void lastingBlockSurvivesCapacityPressure() {
     assumeTrue(keepsBlocks(), "this store keeps no blocks");
     int maxKeys = 4;
-    Optional<RateLimitStore> bounded = newBoundedStore(maxKeys);
-    assumeTrue(bounded.isPresent(), "the store under test has no bound on its keys");
-    RateLimitStore store = bounded.get();
+    RateLimitStore store = StoreBound.requireBounded(newBoundedStore(maxKeys));
     Duration blockDuration = Duration.ofHours(1);
     InMemoryRateLimitPolicy policy = node(store, Clock.fixed(T0, ZoneOffset.UTC), 1,
         Duration.ofMinutes(1), new RateLimitEscalation(1, Duration.ofHours(1), blockDuration));

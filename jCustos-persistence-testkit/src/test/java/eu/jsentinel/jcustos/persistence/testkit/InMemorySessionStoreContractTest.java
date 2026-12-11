@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.persistence.testkit;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 
+import java.util.Optional;
+
 /**
  * Runs every default test in {@link SessionStoreContract} against the
  * {@link InMemorySessionStore} default.
@@ -28,5 +30,11 @@ class InMemorySessionStoreContractTest implements SessionStoreContract {
   @Override
   public SessionStore newStore() {
     return new InMemorySessionStore();
+  }
+
+  /** SB89: the in-memory session store has no bound on its records. */
+  @Override
+  public Optional<SessionStore> newBoundedStore(int maxRecords) {
+    return Optional.empty();
   }
 }

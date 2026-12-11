@@ -70,7 +70,12 @@ import java.util.Optional;
  * and performs each as one atomic step per key —
  * {@link InMemoryLoginAttemptStore} and the Eclipse-Store adapter do. The
  * shared contract in {@code jCustos-persistence-testkit} states what an
- * atomic implementation has to satisfy.
+ * atomic implementation has to satisfy. Since 00.85.00 (SB89) that includes
+ * the bound: a binding of {@code AtomicLoginAttemptStoreContract} declares it
+ * through {@code newBoundedStore(int)}, and the contract checks that a live
+ * lockout survives a spray of new keys, that every new key of the spray is
+ * still admitted because unlocked counters make room, and that a store full
+ * of lockouts refuses a new key - see {@link #tryBeginAttempt}.
  *
  * <h2>Address keys (since 00.84.00)</h2>
  *

@@ -16,16 +16,25 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.AttemptStatus;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore.LockedKey;
+import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -51,6 +61,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link LoginAttemptStore#resetAccount} and {@link LoginAttemptStore#lockedKeys}:
  * an operator's unlock clears every key of the account and keeps the attempts
  * in flight, and the locked keys can be listed.
+ *
+ * <p>Capacity (SB89, since 00.85.00): the tests whose name starts with {@code SB89}
+ * build a small store through {@link #newBoundedStore(int)} and check what the SPI asks
+ * of a bounded store (JS-SEC-122, CWE-307, CWE-770): a live lockout - of the
+ * (account, address) key, the account key and the address key - survives a spray of
+ * new keys at the bound, every sprayed login is still admitted because unlocked counters
+ * make room, a store full of live lockouts refuses a new key and stores nothing for it, and
+ * every lockout still ends on time. A store that evicts the key it has tracked longest,
+ * locked or not - a table with a size limit that drops its oldest row, a cache with LRU
+ * eviction - fails them; until 00.84.x it passed every test of this contract. So does a
+ * store that, once full, refuses every new key although it holds unlocked counters it could
+ * evict: one failed login per fresh user name would lock every new user out for a window.
  *
  * <p>A store that passes this contract gives
  * {@code StoreBackedLoginAttemptPolicy} its full guarantees. A store that
@@ -312,5 +334,124 @@ public interface AtomicLoginAttemptStoreContract extends LoginAttemptStoreContra
     AttemptStatus relocked = store.completeFailure(k, afterLockout, limits);
     assertTrue(relocked.blocked());
     assertEquals(Optional.of(afterLockout.plus(limits.lockout())), relocked.blockedUntil());
+  }
+
+  // ── capacity (SB89, since 00.85.00) ────────────────────────────────
+
+  @Test
+  @DisplayName("SB89 (JS-SEC-122): at the bound a live lockout - tuple, account and address key - survives a spray of three times as many new keys, and ends on time")
+  default void liveLockoutSurvivesAKeySpray() {
+    int maxKeys = 12;
+    LoginAttemptStore store = StoreBound.requireBounded(newBoundedStore(maxKeys));
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    SharedTime time = new SharedTime(t0);
+    Duration accountLockout = Duration.ofMinutes(5);
+    Duration addressLockout = Duration.ofMinutes(30);
+    LoginAttemptLimits limits = LoginAttemptLimits.of(new LoginAttemptConfiguration(3,
+            Duration.ofMinutes(10), accountLockout, accountLockout))
+        .withAddressLimit(new LoginAttemptLimits.AddressLimit(3, Duration.ofHours(1),
+            addressLockout, Duration.ofHours(4)));
+    LoginAttemptPolicy policy = new StoreBackedLoginAttemptPolicy(store, limits, TenantId.DEFAULT,
+        time.node(Duration.ZERO), SubjectKeyCanonicalizer.defaults(),
+        NoopJCustosAuditService.INSTANCE);
+
+    // three guesses lock the (victim, address) key, the account key and the address key
+    for (int i = 0; i < limits.perAccount().failureThreshold(); i++) {
+      LoginAttemptContext guess = new LoginAttemptContext("victim", "10.0.0.1", null, time.now());
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(guess), "guess " + (i + 1));
+      policy.recordFailure(guess);
+    }
+    assertLockedOut(policy, time, "victim", "10.0.0.1", "before the spray: the (account, address) key");
+    assertLockedOut(policy, time, "victim", "10.0.0.9", "before the spray: the account key");
+    assertLockedOut(policy, time, "bystander", "10.0.0.1", "before the spray: the address key");
+
+    // the attacker stops guessing and mints fresh user names from fresh addresses:
+    // three new keys per failed login, the victim's keys see no activity and are the oldest.
+    // Every sprayed login is admitted: its keys hold one failure each, below the threshold,
+    // so a full store has to make room by evicting an unlocked counter. A store that refuses
+    // every new key once it is full would let one failed login per fresh name lock every new
+    // user out for a whole window (CWE-770).
+    // The victim's keys are read only every maxKeys sprayed logins - three times as many new
+    // keys as the store holds - so that the reads do not keep them the most recently used
+    // entries of a store with LRU eviction that renews an entry on a read.
+    for (int i = 0; i < 3 * maxKeys; i++) {
+      time.set(time.now().plusMillis(10));
+      LoginAttemptContext junk = new LoginAttemptContext("junk-" + i,
+          "10.9." + (i / 250) + "." + (i % 250), null, time.now());
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(junk),
+          "sprayed login " + (i + 1) + ": " + StoreBound.UNLOCKED_KEYS_MAKE_ROOM);
+      policy.recordFailure(junk);
+      if ((i + 1) % maxKeys == 0) {
+        String after = " - pushed out after " + (i + 1) + " sprayed logins";
+        assertLockedOut(policy, time, "victim", "10.0.0.1", "the (account, address) key" + after);
+        assertLockedOut(policy, time, "victim", "10.0.0.9", "the account key" + after);
+        assertLockedOut(policy, time, "bystander", "10.0.0.1", "the address key" + after);
+      }
+    }
+    assertEquals(limits.perAccount().failureThreshold(),
+        store.failureCount(LoginAttemptKey.forAccount(TenantId.DEFAULT, "victim")),
+        "the account key keeps its failures");
+
+    // the protection is no lockout for good: each lockout ends on time
+    Duration margin = Duration.ofSeconds(2);
+    time.set(t0.plus(accountLockout).minus(margin));
+    assertLockedOut(policy, time, "victim", "10.0.0.9", "the account lockout before its end");
+    time.set(t0.plus(accountLockout).plus(margin));
+    assertEquals(LoginAttemptDecision.allowed(),
+        policy.peek(new LoginAttemptContext("victim", "10.0.0.9", null, time.now())),
+        "the account lockout has ended");
+    time.set(t0.plus(addressLockout).minus(margin));
+    assertLockedOut(policy, time, "bystander", "10.0.0.1", "the address lockout before its end");
+    time.set(t0.plus(addressLockout).plus(margin));
+    assertEquals(LoginAttemptDecision.allowed(),
+        policy.peek(new LoginAttemptContext("bystander", "10.0.0.1", null, time.now())),
+        "the address lockout has ended");
+  }
+
+  @Test
+  @DisplayName("SB89 (JS-SEC-122): with only live lockouts left, a new key is refused until the first of them ends and nothing is stored for it")
+  default void storeFullOfLockoutsRefusesANewKey() {
+    LoginAttemptStore store = StoreBound.requireBounded(newBoundedStore(2));
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    AttemptLimits limits = limits();
+    LoginAttemptKey first = key("first", "1.1.1.1");
+    LoginAttemptKey second = key("second", "1.1.1.1");
+    LoginAttemptKey newcomer = key("newcomer", "1.1.1.1");
+    for (int i = 0; i < limits.failureThreshold(); i++) {
+      assertFalse(store.tryBeginAttempt(first, t0, limits).blocked());
+      store.completeFailure(first, t0, limits);
+      assertFalse(store.tryBeginAttempt(second, t0.plusSeconds(1), limits).blocked());
+      store.completeFailure(second, t0.plusSeconds(1), limits);
+    }
+
+    Instant during = t0.plusSeconds(2);
+    AttemptStatus refused = store.tryBeginAttempt(newcomer, during, limits);
+    assertTrue(refused.blocked(), "a store full of live lockouts must refuse a new key, not evict one");
+    assertEquals(Optional.of(t0.plus(limits.lockout())), refused.blockedUntil(),
+        "the refusal ends when the first lockout ends");
+    store.completeFailure(newcomer, during, limits);
+    assertEquals(0, store.failureCount(newcomer), "nothing is stored for the refused key");
+    assertTrue(store.lastFailureAt(newcomer).isEmpty(), "nothing is stored for the refused key");
+    assertTrue(store.tryBeginAttempt(first, during, limits).blocked(), "the first lockout stays");
+    assertTrue(store.tryBeginAttempt(second, during, limits).blocked(), "the second lockout stays");
+    assertEquals(limits.failureThreshold(), store.failureCount(first));
+    assertEquals(limits.failureThreshold(), store.failureCount(second));
+
+    // no lockout for good: the first key is admitted once its lockout has ended, and the
+    // newcomer once the counters are forgotten
+    Instant afterLockout = t0.plus(limits.lockout());
+    assertFalse(store.tryBeginAttempt(first, afterLockout, limits).blocked(),
+        "the lockout ends on time although the store is full");
+    store.abandonAttempt(first, afterLockout);
+    Instant afterWindow = t0.plusSeconds(1).plus(limits.window());
+    assertFalse(store.tryBeginAttempt(newcomer, afterWindow, limits).blocked(),
+        "once the lockouts and their window are over there is room again");
+  }
+
+  /** Fails unless {@code policy} refuses {@code user} from {@code address} right now. */
+  private static void assertLockedOut(LoginAttemptPolicy policy, SharedTime time, String user,
+                                      String address, String message) {
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        policy.peek(new LoginAttemptContext(user, address, null, time.now())), message);
   }
 }

@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.persistence.testkit;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 
+import java.util.Optional;
+
 /**
  * Runs every default test in {@link LoginAttemptStoreContract} and
  * {@link AtomicLoginAttemptStoreContract} against the
@@ -29,5 +31,11 @@ class InMemoryLoginAttemptStoreContractTest implements AtomicLoginAttemptStoreCo
   @Override
   public LoginAttemptStore newStore() {
     return new InMemoryLoginAttemptStore();
+  }
+
+  /** SB89: the store is bounded; at the bound it keeps live lockouts. */
+  @Override
+  public Optional<LoginAttemptStore> newBoundedStore(int maxKeys) {
+    return Optional.of(new InMemoryLoginAttemptStore(maxKeys));
   }
 }

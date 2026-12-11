@@ -27,6 +27,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 
@@ -37,6 +38,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Contract every {@link SessionStore} implementation must satisfy.
+ *
+ * <p>Capacity (SB89, since 00.85.00): a store whose number of records is bounded must not
+ * evict a {@link SessionStatus#REVOKED} record within its retention to make room, because
+ * that record is what tells every node that the session is over (JS-SEC-131, CWE-613). The
+ * tests whose name starts with {@code SB89} build a small store through
+ * {@link #newBoundedStore(int)}: at the bound an {@link SessionStatus#EXPIRED} record makes
+ * room first, then the oldest {@link SessionStatus#ACTIVE} one; a revoked record stays,
+ * however old; a store full of revoked records refuses a new session with an exception and
+ * still updates the records it holds. A store that evicts its oldest record whatever its
+ * status fails them. Every binding declares its bound; an unbounded store returns
+ * {@code Optional.empty()}.
  */
 @DisplayName("SessionStore — contract")
 public interface SessionStoreContract {
@@ -45,6 +57,25 @@ public interface SessionStoreContract {
    * @return a fresh, empty {@code SessionStore}
    */
   SessionStore newStore();
+
+  /**
+   * A fresh, empty store of the kind under test that holds at most {@code maxRecords}
+   * records, for the capacity tests (SB89). A store without a bound returns
+   * {@code Optional.empty()}, which skips them as "store declared unbounded via
+   * newBoundedStore(int)".
+   *
+   * <p>The tests write records whose {@code lastActivityAt} is the current wall-clock time;
+   * a store that judges the retention of revoked records against a clock of its own must
+   * keep them. The default fails the capacity tests with a message that asks the binding to
+   * override this method.</p>
+   *
+   * @param maxRecords the bound; the contract asks for a small one
+   * @return the store; empty for a store whose records are not bounded
+   * @since 00.85.00
+   */
+  default Optional<SessionStore> newBoundedStore(int maxRecords) {
+    return StoreBound.undeclared();
+  }
 
   /**
    * Builds a sample session record.
@@ -205,5 +236,79 @@ public interface SessionStoreContract {
   default void deleteRejectsNull() {
     SessionStore store = newStore();
     assertThrows(NullPointerException.class, () -> store.delete(null));
+  }
+
+  // ── capacity (SB89, since 00.85.00) ────────────────────────────────
+
+  /**
+   * A record of {@code alice} for the capacity tests, last active now - well within the
+   * retention a store keeps revoked records for.
+   */
+  private static SessionRecord recentSession(String sid, SessionStatus status) {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+    return new SessionRecord(new SessionId(sid), new SubjectId("alice"), TenantId.DEFAULT,
+        now, now, JCustosVersion.INITIAL, status);
+  }
+
+  private static boolean holds(SessionStore store, String sid) {
+    return store.findById(new SessionId(sid)).isPresent();
+  }
+
+  @Test
+  @DisplayName("SB89 (JS-SEC-131): at the bound the oldest ACTIVE record makes room - a REVOKED record stays, although it is the oldest")
+  default void revokedRecordSurvivesTheBound() {
+    SessionStore store = StoreBound.requireBounded(newBoundedStore(3));
+    store.save(recentSession("revoked", SessionStatus.REVOKED));
+    store.save(recentSession("a1", SessionStatus.ACTIVE));
+    store.save(recentSession("a2", SessionStatus.ACTIVE));
+
+    store.save(recentSession("a3", SessionStatus.ACTIVE));
+    store.save(recentSession("a4", SessionStatus.ACTIVE));
+
+    SessionRecord revoked = store.findById(new SessionId("revoked")).orElseThrow(
+        () -> new AssertionError("the revocation was evicted to make room for a new session"));
+    assertEquals(SessionStatus.REVOKED, revoked.status());
+    assertTrue(holds(store, "a3") && holds(store, "a4"), "the new sessions are stored");
+    assertFalse(holds(store, "a1") || holds(store, "a2"),
+        "the oldest active records made room - the store holds at most 3");
+  }
+
+  @Test
+  @DisplayName("SB89 (JS-SEC-131): at the bound an EXPIRED record makes room before any ACTIVE one, a REVOKED record stays")
+  default void expiredRecordMakesRoomFirst() {
+    SessionStore store = StoreBound.requireBounded(newBoundedStore(3));
+    store.save(recentSession("a0", SessionStatus.ACTIVE));
+    store.save(recentSession("expired", SessionStatus.EXPIRED));
+    store.save(recentSession("revoked", SessionStatus.REVOKED));
+
+    store.save(recentSession("new", SessionStatus.ACTIVE));
+
+    assertFalse(holds(store, "expired"), "the expired record made room");
+    assertTrue(holds(store, "a0"), "the active record stays while an expired one can go");
+    assertTrue(holds(store, "revoked"), "the revocation stays");
+    assertTrue(holds(store, "new"), "the new session is stored");
+  }
+
+  @Test
+  @DisplayName("SB89 (JS-SEC-131): a store full of REVOKED records refuses a new session, keeps every revocation and still updates the records it holds")
+  default void storeFullOfRevokedRecordsRefuses() {
+    SessionStore store = StoreBound.requireBounded(newBoundedStore(2));
+    SessionRecord first = recentSession("r1", SessionStatus.REVOKED);
+    store.save(first);
+    store.save(recentSession("r2", SessionStatus.REVOKED));
+
+    assertThrows(RuntimeException.class,
+        () -> store.save(recentSession("new", SessionStatus.ACTIVE)),
+        "a store full of revocations must refuse a new session, not evict a revocation");
+
+    assertFalse(holds(store, "new"), "nothing was added");
+    assertEquals(SessionStatus.REVOKED,
+        store.findById(new SessionId("r1")).orElseThrow().status(), "r1 is still revoked");
+    assertEquals(SessionStatus.REVOKED,
+        store.findById(new SessionId("r2")).orElseThrow().status(), "r2 is still revoked");
+    // a known session is updated in place, the bound does not stand in the way
+    SessionRecord touched = first.withLastActivityAt(first.lastActivityAt().plusSeconds(5));
+    store.save(touched);
+    assertEquals(Optional.of(touched), store.findById(new SessionId("r1")));
   }
 }

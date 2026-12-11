@@ -21,6 +21,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Boilerplate for every contract test that runs an Eclipse-Store-
@@ -31,7 +33,9 @@ import java.nio.file.Path;
  * Concrete contract tests extend this class <strong>and</strong>
  * implement the corresponding {@code …Contract} interface from
  * {@code security-persistence-testkit}; the contract's
- * {@code newStore()} factory delegates into {@link #storage}.
+ * {@code newStore()} factory delegates into {@link #storage}. The
+ * {@code newBoundedStore(int)} hooks (SB89) open a storage of their own through
+ * {@link #boundedStorage(int)}.
  */
 abstract class EclipseStoreContractTestBase {
 
@@ -40,6 +44,9 @@ abstract class EclipseStoreContractTestBase {
 
   protected EclipseStoreJCustosStorage storage;
 
+  /** Storages opened with a small bound for the capacity tests; closed after each test. */
+  private final List<EclipseStoreJCustosStorage> bounded = new ArrayList<>();
+
   @BeforeEach
   void startStorage() {
     storage = EclipseStoreJCustosStorage.openAt(tempDir);
@@ -47,8 +54,24 @@ abstract class EclipseStoreContractTestBase {
 
   @AfterEach
   void closeStorage() {
+    bounded.forEach(EclipseStoreJCustosStorage::close);
+    bounded.clear();
     if (storage != null) {
       storage.close();
     }
+  }
+
+  /**
+   * A storage of its own, in a directory of its own, whose request-keyed stores hold at most
+   * {@code maxEntries} entries each.
+   *
+   * @param maxEntries the bound
+   * @return the started storage; closed after the test
+   */
+  protected EclipseStoreJCustosStorage boundedStorage(int maxEntries) {
+    EclipseStoreJCustosStorage small = EclipseStoreJCustosStorage.openAt(
+        tempDir.resolve("bounded-" + bounded.size()), maxEntries);
+    bounded.add(small);
+    return small;
   }
 }

@@ -298,6 +298,14 @@ this release; their limits therefore add up across the nodes.
   longer one.
 - **The store is bounded and never evicts a live lockout.** It is keyed on values an attacker
   chooses; see the `LoginAttemptStore` Javadoc for what a bounded store must do when it is full.
+  Since 00.85.00 (SB89) `AtomicLoginAttemptStoreContract` checks it: a lockout survives a spray of
+  new keys at the bound, every new key of the spray is still admitted because unlocked counters
+  make room, and only a store full of lockouts refuses a new key.
+- **A bounded session store never evicts a revocation.** A `REVOKED` record within its retention
+  is what tells every node that a session is over (JS-SEC-131, CWE-613). At the bound an `EXPIRED`
+  record goes first, then the oldest `ACTIVE` one; a store full of revoked records refuses the new
+  session with an exception. See the `SessionStore` Javadoc; `SessionStoreContract` checks it
+  since 00.85.00 (SB89).
 - **Lockouts follow from counter, last failure and the caller's limits.** The store keeps a
   counter and a last-failure instant per key, as the SPI defaults do; a lockout restored from them
   survives a restart of the store as well.
@@ -314,8 +322,21 @@ locked for good. Keep the nodes synchronised (NTP); the contract tests check a s
 
 `jCustos-persistence-testkit` contains the contracts a store has to pass:
 `LoginAttemptStoreContract` and `AtomicLoginAttemptStoreContract` for a `LoginAttemptStore`,
-`RateLimitStoreContract` for a `RateLimitStore`. Implement the contract interface in a test class
-and return a fresh store from `newStore()`. Since 00.84.00 the tests whose name starts with
+`RateLimitStoreContract` for a `RateLimitStore`, `SessionStoreContract` for a `SessionStore`.
+Implement the contract interface in a test class and return a fresh store from `newStore()`.
+
+Since 00.85.00 (SB89) every binding also declares the bound of its store through
+`newBoundedStore(int)`: return a fresh store of the kind under test that holds at most the given
+number of keys (or records), or `Optional.empty()` for a store without a bound. The capacity tests
+then check that a live lockout, a lasting rate-limit block and a revoked session record survive
+the bound, and that a store full of lockouts or of revocations refuses a new entry. A binding
+that keeps the default fails these tests with a message that asks for the hook;
+`Optional.empty()` skips them as "store declared unbounded via newBoundedStore(int)". A store
+keyed on values an attacker chooses should be bounded - a cache with LRU eviction or a table that
+deletes its oldest row is exactly what the capacity tests catch, and so is a store that refuses
+every new key once it is full although it could evict an unlocked counter.
+
+Since 00.84.00 the tests whose name starts with
 `JS-SEC-166` run two policies - two "nodes" - against the store:
 
 - a lockout earned through node A refuses the account on node B, from any address;

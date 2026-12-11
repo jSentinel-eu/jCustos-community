@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 import eu.jsentinel.jcustos.persistence.testkit.SessionStoreContract;
 import eu.jsentinel.jcustos.session.SessionStore;
 
+import java.util.Optional;
+
 class EclipseStoreSessionStoreContractTest
     extends EclipseStoreContractTestBase
     implements SessionStoreContract {
@@ -26,5 +28,14 @@ class EclipseStoreSessionStoreContractTest
   @Override
   public SessionStore newStore() {
     return storage.sessionStore();
+  }
+
+  /**
+   * SB89: a storage of its own whose session table holds at most {@code maxRecords} records;
+   * it keeps revoked records for {@code EclipseStoreSessionStore.REVOKED_RETENTION}.
+   */
+  @Override
+  public Optional<SessionStore> newBoundedStore(int maxRecords) {
+    return Optional.of(boundedStorage(maxRecords).sessionStore());
   }
 }

@@ -109,6 +109,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * lockout on every store - with the SPI default of
  * {@link LoginAttemptStore#resetAccount}, which clears the account key only, as
  * well as with an override.
+ *
+ * <p>Capacity (SB89, since 00.85.00): a store keyed on values an attacker chooses is
+ * bounded, and at its bound it must not evict a live lockout (JS-SEC-122, CWE-307,
+ * CWE-770). Every binding declares its bound through {@link #newBoundedStore(int)}; the
+ * capacity tests are in {@link AtomicLoginAttemptStoreContract}, because only an atomic
+ * store can refuse a new key when it is full of lockouts.
  */
 @DisplayName("LoginAttemptStore — contract")
 public interface LoginAttemptStoreContract {
@@ -117,6 +123,24 @@ public interface LoginAttemptStoreContract {
    * @return a fresh, empty {@code LoginAttemptStore}
    */
   LoginAttemptStore newStore();
+
+  /**
+   * A fresh, empty store of the kind under test that holds at most {@code maxKeys} keys, for
+   * the capacity tests of {@link AtomicLoginAttemptStoreContract} (SB89). A store without a
+   * bound on its keys returns {@code Optional.empty()}, which skips them as "store declared
+   * unbounded via newBoundedStore(int)" - but a store for production is keyed on attacker-chosen
+   * values and should be bounded.
+   *
+   * <p>The default fails the capacity tests with a message that asks the binding to override
+   * this method: a bounded store must not pass the contract without them.</p>
+   *
+   * @param maxKeys the bound; the contract asks for a small one
+   * @return the store; empty for a store whose keys are not bounded
+   * @since 00.85.00
+   */
+  default Optional<LoginAttemptStore> newBoundedStore(int maxKeys) {
+    return StoreBound.undeclared();
+  }
 
   /**
    * Builds a key with {@link TenantId#DEFAULT}.
