@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.password.pepper;
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.RecordingSlf4jLogger;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.PublicFailureType;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
@@ -37,6 +38,7 @@ import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashPolicy
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.event.Level;
 
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
@@ -119,7 +121,8 @@ class KeyStorePepperServiceStoreModeTest {
     InMemoryPepperService exportable = InMemoryPepperService.withActiveKey("pepper-2026",
         material);
 
-    assertTrue(onToken.computesInStore());
+    assertFalse(onToken.computesInStore(),
+        "the software token offers no Mac service: SunJCE computes the tag in the JVM (RF05)");
     assertEquals(Optional.of("pepper-2026"), onToken.activeKeyId());
     assertEquals(Optional.empty(), onToken.resolve("pepper-2026"),
         "the key never leaves the store, not even through resolve");
@@ -148,7 +151,125 @@ class KeyStorePepperServiceStoreModeTest {
     assertTrue(token.engineRead(), "the HMAC engine computed the tags");
     assertEquals(java.util.List.of(), token.foreignReads(),
         "no code path but the HMAC engine asked a token key for its bytes");
-    assertTrue(onToken.toString().contains("computedInStore=true"), onToken.toString());
+    assertTrue(onToken.toString().contains("storeMode=true, computedInStore=false"),
+        onToken.toString());
+  }
+
+  @Test
+  @DisplayName("RF05: a store without an HMAC service - the WARN names the JVM provider, computesInStore answers false")
+  void fallbackToTheJvmIsReported() throws Exception {
+    SoftwareToken token = new SoftwareToken()
+        .importKey("pepper-2025", key())
+        .importKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").retiredAlias("pepper-2025").computeInStore()
+        .logTo(log).load();
+
+    assertFalse(loaded.computesInStore(), "the tag is not computed in the store");
+    assertTrue(loaded.containsKey("pepper-2026"), "store mode still keeps the handles");
+    assertEquals(Optional.empty(), loaded.resolve("pepper-2026"));
+    assertTrue(loaded.toString().contains("hmacProvider=[SunJCE]"), loaded.toString());
+    assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
+    String warning = log.messages.get(0);
+    assertTrue(warning.startsWith(KeyStorePepperService.HMAC_IN_JVM_CODE + ":"), warning);
+    assertTrue(warning.contains("computed in the JVM by SunJCE"), warning);
+    assertTrue(warning.contains("the key store's provider SoftwareToken offers no HmacSHA256"),
+        "names the key store's provider: " + warning);
+    assertTrue(warning.contains("the key leaves the store"), warning);
+    String loadedLine = log.messages.get(1);
+    assertTrue(loadedLine.startsWith("pepper/keys-loaded:"), loadedLine);
+    assertTrue(loadedLine.contains("computed in the JVM by SunJCE"), loadedLine);
+    assertFalse(loadedLine.contains("computed in the store"), loadedLine);
+    assertFalse(loadedLine.contains("no key byte is read"), loadedLine);
+    assertTrue(token.engineRead(), "SunJCE read the key value - the fallback is real");
+  }
+
+  @Test
+  @DisplayName("RF05: a software key store whose own provider offers HmacSHA256 (JCEKS/SunJCE) still computes in the JVM - WARN")
+  void softwareKeyStoreProviderIsReportedAsJvm() throws Exception {
+    // JCEKS belongs to SunJCE, which offers HmacSHA256: the store's own provider computes the
+    // tag, but with a SecretKeySpec on the heap whose value it reads for every tag. Only a PKCS11
+    // key store of SunPKCS11 counts as computing in the store (SoftHsmPkcs11PepperTest)
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+    KeyStore jceks = KeyStore.getInstance("JCEKS");
+    jceks.load(null, null);
+    jceks.setEntry("pepper-2026",
+        new KeyStore.SecretKeyEntry(new SecretKeySpec(key(), "HmacSHA256")),
+        new KeyStore.PasswordProtection(entryPassword));
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+        .activeAlias("pepper-2026").computeInStore().logTo(log).load();
+
+    assertFalse(loaded.computesInStore(), "SunJCE reads the key value of a JCEKS entry");
+    assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
+    String warning = log.messages.get(0);
+    assertTrue(warning.startsWith(KeyStorePepperService.HMAC_IN_JVM_CODE + ":"), warning);
+    assertTrue(warning.contains("computed in the JVM by SunJCE"), warning);
+    assertTrue(warning.contains("of type JCEKS, a software key store whose provider SunJCE"),
+        warning);
+    assertTrue(warning.contains("the key leaves the store"), warning);
+    String loadedLine = log.messages.get(1);
+    assertTrue(loadedLine.contains("computed in the JVM by SunJCE"), loadedLine);
+    assertFalse(loadedLine.contains("computed in the store"), loadedLine);
+    assertFalse(loadedLine.contains("no key byte is read"), loadedLine);
+    assertTrue(loaded.toString().contains("storeMode=true, computedInStore=false,"
+        + " hmacProvider=[SunJCE]"), loaded.toString());
+    assertTrue(loaded.mac("pepper-2026", INPUT).isSuccess(), "the fallback still computes");
+  }
+
+  @Test
+  @DisplayName("RF05: the provider of the trial HMAC is pinned - a later change of the provider list does not move the computation")
+  void trialProviderIsPinnedForRuntime() throws Exception {
+    byte[] material = key();
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", material);
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").computeInStore().logTo(new RecordingSlf4jLogger()).load();
+    byte[] expected = InMemoryPepperService.withActiveKey("pepper-2026", material)
+        .mac("pepper-2026", INPUT).getOrThrow();
+
+    java.security.Provider sunJce = java.security.Security.getProvider("SunJCE");
+    int position = java.util.Arrays.asList(java.security.Security.getProviders()).indexOf(sunJce);
+    java.security.Security.removeProvider("SunJCE");
+    try {
+      // a JCA provider selection would find no HmacSHA256 now and report UNAVAILABLE; the pinned
+      // SunJCE instance that computed the trial HMAC keeps computing, as reported at load
+      assertArrayEquals(expected, loaded.mac("pepper-2026", INPUT).getOrThrow());
+    } finally {
+      java.security.Security.insertProviderAt(sunJce, position + 1);
+    }
+    assertEquals(sunJce, java.security.Security.getProvider("SunJCE"));
+  }
+
+  @Test
+  @DisplayName("RF05: hmacProvider lists the providers in the order of the aliases")
+  void hmacProviderOrderIsStable() throws Exception {
+    SoftwareToken token = new SoftwareToken()
+        .importKey("pepper-2024", key())
+        .importKey("pepper-2025", key())
+        .importKey("pepper-2026", key());
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").retiredAlias("pepper-2025").retiredAlias("pepper-2024")
+        .computeInStore().logTo(new RecordingSlf4jLogger()).load();
+    assertTrue(loaded.toString().endsWith("keyIds=[pepper-2026, pepper-2025, pepper-2024],"
+        + " storeMode=true, computedInStore=false, hmacProvider=[SunJCE]]"), loaded.toString());
+  }
+
+  @Test
+  @DisplayName("RF05: copy mode never claims to compute in the store")
+  void copyModeDoesNotComputeInStore() throws Exception {
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+    KeyStore pkcs12 = KeyStore.getInstance("PKCS12");
+    pkcs12.load(null, null);
+    pkcs12.setEntry("pepper-2026",
+        new KeyStore.SecretKeyEntry(new SecretKeySpec(key(), "HmacSHA256")),
+        new KeyStore.PasswordProtection(entryPassword));
+    KeyStorePepperService copied = KeyStorePepperService.fromKeyStore(pkcs12, entryPassword)
+        .activeAlias("pepper-2026").load();
+    assertFalse(copied.computesInStore());
+    assertFalse(copied.toString().contains("storeMode"), copied.toString());
   }
 
   @Test
@@ -296,6 +417,8 @@ class KeyStorePepperServiceStoreModeTest {
 
     assertArrayEquals(copied.mac("pepper-2026", INPUT).getOrThrow(),
         inStore.mac("pepper-2026", INPUT).getOrThrow());
+    assertFalse(inStore.computesInStore(),
+        "the PKCS12 store's provider (SUN) offers no HmacSHA256; SunJCE computes it in the JVM");
     String hash = pipeline(inStore).hash(PASSWORD).encodedHash();
     assertInstanceOf(CredentialVerificationResult.Verified.class,
         pipeline(copied).verify(PASSWORD, hash));

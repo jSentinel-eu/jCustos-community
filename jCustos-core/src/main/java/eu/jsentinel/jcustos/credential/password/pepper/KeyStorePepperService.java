@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.password.pepper;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import org.slf4j.Logger;
 
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
@@ -104,16 +105,33 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code CKA_EXTRACTABLE=true}): the token protects the key at rest, not in use. A key that does
  * not leave the token is refused at load in this mode.</p>
  *
- * <p><strong>Store mode</strong> ({@link Builder#computeInStore()}, since 00.85.00): no key byte
- * is read. The service keeps the store's key handles and lets the store's JCA provider compute
- * every tag — with {@code SunPKCS11} the token computes {@code CKM_SHA256_HMAC}, so a key with
- * {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} works and never reaches the JVM.
- * {@link #resolve(String)} then returns {@link Optional#empty()} for every key id; the pipeline
- * uses {@link #containsKey(String)} and {@link #mac(String, byte[])} instead. A token that cannot
- * compute a tag at runtime (removed, unreachable, logged out) yields
+ * <p><strong>Store mode</strong> ({@link Builder#computeInStore()}, since 00.85.00): this class
+ * reads no key byte. The service keeps the store's key handles and lets the store's JCA provider
+ * compute every tag — with {@code SunPKCS11} the token computes {@code CKM_SHA256_HMAC}, so a key
+ * with {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} works and never reaches the
+ * JVM. {@link #resolve(String)} then returns {@link Optional#empty()} for every key id; the
+ * pipeline uses {@link #containsKey(String)} and {@link #mac(String, byte[])} instead. A token
+ * that cannot compute a tag at runtime (removed, unreachable, logged out) yields
  * {@link PepperMacFailure#UNAVAILABLE}: verification answers {@code TEMPORARILY_UNAVAILABLE},
  * hashing throws {@link PepperUnavailableException} — fail closed, never a wrong-password
  * answer and never a hash without the pepper.</p>
+ *
+ * <p>Store mode keeps the key in the store only when a PKCS#11 token computes the tag. With
+ * any other store the tag is computed in the JVM, and the provider that computes it reads the key
+ * value for every tag: the key leaves the store (or, in a software key store such as PKCS12,
+ * JCEKS, BCFKS or BKS, never was anywhere but on the heap) and is on the heap while a tag is
+ * computed. That happens when the store's provider offers no {@code HmacSHA256} (a PKCS#11 module
+ * without {@code CKM_SHA256_HMAC}, a PKCS12 store), so that the JCA's provider selection picks a
+ * provider of the JVM such as {@code SunJCE}, and when the store is a software key store whose
+ * own provider computes the HMAC in the JVM (JCEKS with {@code SunJCE}, BCFKS or BKS with
+ * Bouncy Castle). {@link Builder#load()} recognises the computation as in the store only for a
+ * key store of type {@code PKCS11} whose own provider ({@code SunPKCS11}) computed the trial HMAC
+ * with every key; otherwise it logs {@code pepper/keystore-hmac-in-jvm} at WARN with the
+ * providers' names, and {@link #computesInStore()} answers {@code false}. A key provisioned as
+ * prescribed ({@code CKA_SENSITIVE=true}, {@code CKA_EXTRACTABLE=false}) cannot be read by a
+ * software provider, so its load fails instead. The provider that computed the trial HMAC with a
+ * key is pinned and computes every later tag with it, so the report cannot drift from the
+ * runtime when the JVM's provider list changes after the load.</p>
  *
  * <p>Neither the key material nor a password appears in a message, a log line or
  * {@link #toString()}.</p>
@@ -132,7 +150,20 @@ public final class KeyStorePepperService implements PepperService {
   /** Stable code that starts every load failure and log line of this source. */
   static final String CODE = "pepper/keystore-rejected";
 
+  /**
+   * Stable code of the WARN line that store mode logs at load when the HMAC is not computed by the
+   * key store's provider but in the JVM, where the key value leaves the store.
+   *
+   * @since 00.85.00
+   */
+  static final String HMAC_IN_JVM_CODE = "pepper/keystore-hmac-in-jvm";
+
   private static final String PKCS12 = "PKCS12";
+  /**
+   * The key store type of the JDK's {@code SunPKCS11} provider: the only store whose own provider
+   * is recognised as computing the tag outside the JVM.
+   */
+  private static final String PKCS11 = "PKCS11";
   private static final String RAW_FORMAT = "RAW";
 
   private static final String HMAC_ALG = "HmacSHA256";
@@ -233,13 +264,21 @@ public final class KeyStorePepperService implements PepperService {
   }
 
   /**
-   * @return {@code true} when the keys stay in the store and the store computes every tag
-   *         ({@link Builder#computeInStore()})
+   * Whether the keys stay in a PKCS#11 token and the token computes every tag. In store mode
+   * ({@link Builder#computeInStore()}) this is decided at load: {@code true} only for a key store
+   * of type {@code PKCS11} whose own provider ({@code SunPKCS11}) computed the trial HMAC with
+   * every key. It is {@code false} when the key store's provider offers no {@code HmacSHA256} and
+   * a provider of the JVM (for example {@code SunJCE}) computed it, and for a software key store
+   * (PKCS12, JCEKS, BCFKS, BKS, ...) even when its own provider computes the HMAC, because such a
+   * provider reads the key value from the heap for every tag; the load then logs
+   * {@code pepper/keystore-hmac-in-jvm} at WARN. Always {@code false} in copy mode.
+   *
+   * @return {@code true} only when no key value leaves the store to compute a tag
    * @since 00.85.00
    */
   @ExperimentalJCustosApi
   public boolean computesInStore() {
-    return storeKeys != null;
+    return storeKeys != null && storeKeys.inStore;
   }
 
   /**
@@ -266,13 +305,16 @@ public final class KeyStorePepperService implements PepperService {
   public String toString() {
     return "KeyStorePepperService[source=" + source + ", activeKeyId="
         + activeKeyId().orElse("<none>") + ", keyIds=" + aliases
-        + (storeKeys != null ? ", computedInStore=true" : "") + "]";
+        + (storeKeys != null
+            ? ", storeMode=true, computedInStore=" + storeKeys.inStore
+                + ", hmacProvider=" + storeKeys.macProviders
+            : "") + "]";
   }
 
   /**
-   * Store mode: the key handles of the named aliases and the provider that computes with them.
-   * A handle is an opaque reference (on a PKCS#11 token an object handle); this class never
-   * asks it for its encoding.
+   * Store mode: the key handles of the named aliases and, per alias, the provider that computed
+   * the trial HMAC at load and computes every later tag. A handle is an opaque reference (on a
+   * PKCS#11 token an object handle); this class never asks it for its encoding.
    */
   private static final class StoreKeys implements HasLogger {
 
@@ -280,23 +322,33 @@ public final class KeyStorePepperService implements PepperService {
     private static final long LOG_INTERVAL_NANOS = 10_000_000_000L;
 
     private final Map<String, SecretKey> handles;
-    private final Provider provider;
+    /** Per alias: the provider pinned at load; no JCA provider selection happens at runtime. */
+    private final Map<String, Provider> providers;
     private final String activeAlias;
     private final String source;
+    /** Whether the provider of a PKCS11 key store computed the trial HMAC with every key. */
+    private final boolean inStore;
+    /** The names of the providers that computed the trial HMACs, in the order of the aliases. */
+    private final List<String> macProviders;
     private final AtomicLong nextLog = new AtomicLong(System.nanoTime());
     private final AtomicLong suppressed = new AtomicLong();
 
-    private StoreKeys(Map<String, SecretKey> handles, Provider provider, String activeAlias,
-                      String source) {
+    private StoreKeys(Map<String, SecretKey> handles, Map<String, Provider> providers,
+                      String activeAlias, String source, boolean inStore,
+                      Set<String> macProviders) {
       this.handles = new ConcurrentHashMap<>(handles);
-      this.provider = provider;
+      this.providers = Map.copyOf(providers);
       this.activeAlias = activeAlias;
       this.source = source;
+      this.inStore = inStore;
+      // an ordered copy keeps the toString() format stable
+      this.macProviders = List.copyOf(macProviders);
     }
 
     private Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
       SecretKey handle = handles.get(keyId);
-      if (handle == null) {
+      Provider provider = providers.get(keyId);
+      if (handle == null || provider == null) {
         return Result.failure(PepperMacFailure.UNKNOWN_KEY);
       }
       try {
@@ -323,12 +375,13 @@ public final class KeyStorePepperService implements PepperService {
   }
 
   /**
-   * {@code HMAC-SHA-256(handle, input)} computed by {@code provider}, or by the JCA's provider
-   * selection when {@code provider} is {@code null}. Never calls {@code getEncoded()}.
+   * {@code HMAC-SHA-256(handle, input)} computed by {@code provider}, the provider pinned at load
+   * for this key. Never calls {@code getEncoded()} itself; a provider of the JVM does (see
+   * {@link #computesInStore()}).
    */
   private static byte[] computeMac(Provider provider, SecretKey handle, byte[] input)
       throws GeneralSecurityException {
-    Mac mac = provider != null ? Mac.getInstance(HMAC_ALG, provider) : Mac.getInstance(HMAC_ALG);
+    Mac mac = Mac.getInstance(HMAC_ALG, provider);
     mac.init(handle);
     return mac.doFinal(input);
   }
@@ -348,6 +401,8 @@ public final class KeyStorePepperService implements PepperService {
     private final List<String> retiredAliases = new ArrayList<>();
     private boolean loaded;
     private boolean computeInStore;
+    /** Test seam: the logger of the load lines; {@code null} uses the class logger. */
+    private Logger logger;
 
     private Builder(Path file, KeyStore keyStore, char[] password) {
       this.file = file;
@@ -381,7 +436,7 @@ public final class KeyStorePepperService implements PepperService {
 
     /**
      * Keeps the keys in the store and lets the store compute every pepper tag (since
-     * 00.85.00). No key byte is read, so a PKCS#11 key generated or imported with
+     * 00.85.00). This class reads no key byte, so a PKCS#11 key generated or imported with
      * {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} can be used and never reaches
      * the JVM.
      *
@@ -389,9 +444,16 @@ public final class KeyStorePepperService implements PepperService {
      * named key, through the key store's own provider when it offers {@code HmacSHA256} (as
      * {@code SunPKCS11} does for a token that supports {@code CKM_SHA256_HMAC}), otherwise
      * through the JCA's provider selection; a key the store cannot compute with stops the load.
+     * The provider that computed a key's trial HMAC is pinned and computes all its later tags.
      * The JCA's software providers cannot read a sensitive key, so the load fails rather than
-     * extract it. The key length cannot be checked without reading the key; generate pepper keys
-     * on the token with at least 256 bits.</p>
+     * extract it. A key they can read (extractable, not sensitive, or in a software key store
+     * such as PKCS12, JCEKS, BCFKS or BKS) loads, but its HMAC is then computed in the JVM and
+     * its value is on the heap for every tag: the load logs {@code pepper/keystore-hmac-in-jvm}
+     * at WARN, naming the providers, and {@link KeyStorePepperService#computesInStore()} answers
+     * {@code false}. Only a key store of type {@code PKCS11} whose {@code SunPKCS11} provider
+     * computed every trial HMAC counts as computing in the store. The key length cannot be
+     * checked without reading the key; generate pepper keys on the token with at least 256
+     * bits.</p>
      *
      * <p>At runtime a store that cannot compute a tag fails closed: verification answers
      * {@code TEMPORARILY_UNAVAILABLE}, {@code hash(...)} throws
@@ -427,6 +489,16 @@ public final class KeyStorePepperService implements PepperService {
      */
     public KeyStorePepperService load() {
       return load(InMemoryPepperService.builder());
+    }
+
+    /** Test seam: the load lines go to {@code logger} instead of the class logger. */
+    Builder logTo(Logger logger) {
+      this.logger = Objects.requireNonNull(logger, "logger");
+      return this;
+    }
+
+    private Logger logger() {
+      return logger != null ? logger : HasLogger.staticLogger();
     }
 
     /** Test seam: loads into {@code keys}, which is wiped when the load fails. */
@@ -468,7 +540,7 @@ public final class KeyStorePepperService implements PepperService {
         }
         KeyStorePepperService service =
             new KeyStorePepperService(source, ids, keys.activeKeyId(activeAlias).build(), null);
-        HasLogger.staticLogger().info("pepper/keys-loaded: {} key(s) from {}, active key id {}",
+        logger().info("pepper/keys-loaded: {} key(s) from {}, active key id {}",
             ids.size(), source, activeAlias);
         built = true;
         return service;
@@ -484,18 +556,35 @@ public final class KeyStorePepperService implements PepperService {
       }
     }
 
-    /** Store mode: keeps the handles of the named keys after a trial HMAC with each. */
+    /**
+     * Store mode: keeps the handles of the named keys after a trial HMAC with each, pins the
+     * provider that computed it, and decides whether the tag is computed in a token: only when
+     * the store is a {@code PKCS11} key store and its own provider computed every trial HMAC.
+     * A software key store whose own provider offers {@code HmacSHA256} (JCEKS with
+     * {@code SunJCE}, BCFKS or BKS with Bouncy Castle) computes in the JVM all the same.
+     */
     private KeyStorePepperService loadHandles(KeyStore store,
                                               KeyStore.ProtectionParameter protection,
                                               List<String> ids, Set<String> listed,
                                               String source) {
+      Provider storeProvider = store.getProvider();
       Provider provider = macProvider(store);
+      boolean tokenStore = PKCS11.equalsIgnoreCase(store.getType());
       Map<String, SecretKey> handles = new LinkedHashMap<>();
+      Map<String, Provider> pinned = new LinkedHashMap<>();
+      Set<String> macProviders = new LinkedHashSet<>();
+      boolean inStore = true;
       for (String alias : ids) {
         SecretKey handle = secretKeyEntry(store, protection, alias, listed, source);
         byte[] probe = null;
+        Provider computedBy;
         try {
-          probe = computeMac(provider, handle, PROBE_INPUT);
+          Mac mac = newMac(provider);
+          mac.init(handle);
+          probe = mac.doFinal(PROBE_INPUT);
+          // after init the JCA's delayed provider selection has settled on one provider; it is
+          // pinned, so a later change of the JVM's provider list cannot move the computation
+          computedBy = Objects.requireNonNull(mac.getProvider(), "provider of the trial HMAC");
         } catch (GeneralSecurityException | RuntimeException refused) {
           throw new IllegalStateException(CODE + ": the key '" + alias + "' in " + source
               + " cannot compute HMAC-SHA-256 in the store ("
@@ -506,16 +595,48 @@ public final class KeyStorePepperService implements PepperService {
             Arrays.fill(probe, (byte) 0);
           }
         }
+        if (!tokenStore || storeProvider == null || computedBy != storeProvider) {
+          inStore = false;
+        }
+        macProviders.add(computedBy.getName());
+        pinned.put(alias, computedBy);
         handles.put(alias, handle);
       }
       KeyStorePepperService service = new KeyStorePepperService(source, ids, null,
-          new StoreKeys(handles, provider, activeAlias, source));
-      HasLogger.staticLogger().info("pepper/keys-loaded: {} key handle(s) from {}, active key id"
-              + " {}; the HMAC is computed in the store by {}, no key byte is read (the key"
-              + " length is not checked in this mode)",
-          ids.size(), source, activeAlias,
-          provider != null ? provider.getName() : "the JCA provider selection");
+          new StoreKeys(handles, pinned, activeAlias, source, inStore, macProviders));
+      if (inStore) {
+        logger().info("pepper/keys-loaded: {} key handle(s) from {}, active key id {}; the HMAC"
+                + " is computed in the store by {}, no key byte is read (the key length is not"
+                + " checked in this mode)",
+            ids.size(), source, activeAlias, String.join(", ", macProviders));
+      } else {
+        String storeProviderName = storeProvider != null ? storeProvider.getName() : "no provider";
+        String reason = provider == null
+            ? "the key store's provider " + storeProviderName + " offers no HmacSHA256"
+            : "the key store is of type " + store.getType() + ", a software key store whose"
+                + " provider " + storeProviderName + " holds the key on the heap, not a PKCS11"
+                + " token";
+        logger().warn("{}: the pepper HMAC of {} key handle(s) from {} is computed in the JVM by"
+                + " {}, because {}; that provider reads the key value for every tag, so the key"
+                + " leaves the store and is on the heap while a tag is computed. To keep the key"
+                + " in the store, use a PKCS#11 token through SunPKCS11 that supports"
+                + " CKM_SHA256_HMAC and provision the key with CKA_SENSITIVE=true and"
+                + " CKA_EXTRACTABLE=false",
+            HMAC_IN_JVM_CODE, ids.size(), source, String.join(", ", macProviders), reason);
+        logger().info("pepper/keys-loaded: {} key handle(s) from {}, active key id {}; the HMAC"
+                + " is computed in the JVM by {}, not in the store (the key length is not checked"
+                + " in this mode)",
+            ids.size(), source, activeAlias, String.join(", ", macProviders));
+      }
       return service;
+    }
+
+    /**
+     * A {@code Mac} of {@code provider}, or of the JCA's provider selection when {@code null}
+     * (only for the trial HMAC at load; the provider it settles on is then pinned).
+     */
+    private static Mac newMac(Provider provider) throws NoSuchAlgorithmException {
+      return provider != null ? Mac.getInstance(HMAC_ALG, provider) : Mac.getInstance(HMAC_ALG);
     }
 
     /**

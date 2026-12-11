@@ -145,14 +145,52 @@ PepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
 ```
 
 In store mode the service keeps the key handles and never calls
-`getEncoded()`. Every tag is computed by the key store's own provider
-when it offers `HmacSHA256` — `SunPKCS11` does for a token that supports
-`CKM_SHA256_HMAC` — and otherwise through the JCA's provider selection.
-The JDK's software providers cannot read a key marked
+`getEncoded()` itself. Every tag is computed by the key store's own
+provider when it offers `HmacSHA256` — `SunPKCS11` does for a token that
+supports `CKM_SHA256_HMAC` — and otherwise through the JCA's provider
+selection. The JDK's software providers cannot read a key marked
 `CKA_SENSITIVE=true`, so with such a key the load fails rather than
-extract it. The key protects the hashes at rest **and** in use: an
-attacker with the heap of the process has no key, only the ability to
-ask the token for tags while the process runs.
+extract it. When the token computes the tag, the key protects the hashes
+at rest **and** in use: an attacker with the heap of the process has no
+key, only the ability to ask the token for tags while the process runs.
+
+**Fallback to the JVM.** This protection holds only when the token
+computes the tag. If the PKCS#11 module does not support
+`CKM_SHA256_HMAC` and the key was provisioned extractable or not
+sensitive, a software provider of the JVM (for example `SunJCE`)
+computes the tag and reads the key value from the store for every tag:
+the key leaves the store and is on the heap while a tag is computed,
+and a heap dump can reveal it. The same holds for `computeInStore()`
+over a software key store — PKCS12, JCEKS, BCFKS, BKS or UBER — even
+when the store's own provider offers `HmacSHA256` (as `SunJCE` does for
+JCEKS): such a store keeps its keys on the heap, and its provider reads
+the key value for every tag. `load()` therefore counts a tag as
+computed in the store only for a key store of type `PKCS11` whose own
+provider (`SunPKCS11`) computed the trial HMAC with every named key, and
+reports everything else truthfully:
+
+- it logs `pepper/keystore-hmac-in-jvm` at WARN, naming the providers
+  that computed the tag and the reason (the key store's provider offers
+  no `HmacSHA256`, or the store is a software key store), and the
+  `pepper/keys-loaded` line says "computed in the JVM by …" instead of
+  "computed in the store";
+- `KeyStorePepperService.computesInStore()` answers `false`;
+  `toString()` shows `computedInStore` and `hmacProvider` (in the order
+  of the aliases).
+
+The provider that computed a key's trial HMAC is pinned and computes
+every later tag with that key, so the report cannot drift from the
+runtime when the JVM's provider list changes after the load. An HSM
+vendor's own JCA provider with its own key store type (not `PKCS11`)
+is reported as computing in the JVM as well; whether such providers
+should count as computing in the store is open (decision RF05-2 of
+V00.85.00).
+
+The fallback is not refused: the load still succeeds, and the hashes are
+the same. Monitor the WARN line or `computesInStore()` when the key must
+not leave the token, and provision it as below; a key provisioned that
+way makes the fallback impossible, because the software provider cannot
+read it and the load fails closed.
 
 Provision the key on the token with `CKA_TOKEN=true`,
 `CKA_SENSITIVE=true`, `CKA_EXTRACTABLE=false`, of type

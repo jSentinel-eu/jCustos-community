@@ -50,7 +50,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>The engine-only release is needed because the Oracle JDK accepts no unsigned JCE provider
  * for {@code Mac}, so the HMAC itself must come from {@code SunJCE}; the token's store has no
  * {@code Mac} service, and {@link KeyStorePepperService} falls back to the JCA's provider
- * selection, as documented.</p>
+ * selection, as documented. Since RF05 the service reports that fallback truthfully: the load
+ * logs {@code pepper/keystore-hmac-in-jvm} at WARN and {@code computesInStore()} answers
+ * {@code false}, because {@code SunJCE} reads the key value for every tag.</p>
  */
 final class SoftwareToken {
 

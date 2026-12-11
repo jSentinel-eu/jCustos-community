@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.password.pepper;
 
+import eu.jsentinel.jcustos.audit.RecordingSlf4jLogger;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.PublicFailureType;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.event.Level;
 
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
@@ -147,10 +149,15 @@ class SoftHsmPkcs11PepperTest {
     assertInstanceOf(SecretKey.class, onToken);
     assertNull(onToken.getEncoded(), "the token key must not be extractable");
 
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
     KeyStorePepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
         .activeAlias(ACTIVE)
         .computeInStore()
+        .logTo(log)
         .load();
+    assertTrue(pepper.computesInStore(), "SunPKCS11 computes CKM_SHA256_HMAC on the token");
+    assertEquals(java.util.List.of(Level.INFO), log.levels,
+        "no " + KeyStorePepperService.HMAC_IN_JVM_CODE + " warning: " + log.messages);
     InMemoryPepperService exportable = InMemoryPepperService.withActiveKey(ACTIVE, material);
     byte[] input = "kdf-output".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     assertArrayEquals(exportable.mac(ACTIVE, input).getOrThrow(),
