@@ -494,17 +494,20 @@ otherwise the last recorded measurement (00.84.00).
 | `jCustos-dpop` | 70 % (00.84.00) | 79 % (112/142) | 80 % | +9 pp |
 | `jCustos-identity-oidc` | 83 % (00.84.00) | 83 % (191/229) | 91 % | flat |
 | `jCustos-identity-oidc-vaadin` | 90 % (00.84.00) | 93 % (66/71) | 90 % | +3 pp |
-| `jCustos-oauth2-vaadin` | 93 % (00.84.00) | 81 % (26/32) | 87 % | **−12 pp** |
+| `jCustos-oauth2-vaadin` | 93 % (00.84.00) | 94 % (30/32), first run 81 % (26/32) | 98 % | +1 pp (first run −12 pp) |
 | `jCustos-vaadin-starter` | 74 % (00.84.00) | 74 % (223/302) | 81 % | flat |
 
-Against 00.84.30, the two modules measured there stay within the 3-pp bar. Three modules fall more than 3 pp under
-their last recorded value, which for them is 00.84.00, so the drop spans 00.84.10 to 00.85.00:
+Against 00.84.30, the two modules measured there stay within the 3-pp bar. Two modules fall more than 3 pp under
+their last recorded value, which for them is 00.84.00, so the drop spans 00.84.10 to 00.85.00; neither drop comes
+from this window's changes:
 
-- `jCustos-oauth2-vaadin` −12 pp (25/27 → 26/32): the surviving and uncovered mutants in
-  `AbstractOAuth2CallbackView` all sit on lines this window added with SB82 (`recordFederatedLogin` without
-  coverage, the `recordPendingFacts()` call in `beforeEnter` survived, the failure branch of `recordPendingFacts`
-  without coverage). This is a regression of this window and **breaches the 3-pp bar**; no test was added for these
-  lines in this release.
+- `jCustos-oauth2-vaadin` was first measured at 81 % (26/32, line coverage 87 %), −12 pp: the four surviving and
+  uncovered mutants in `AbstractOAuth2CallbackView` all sat on lines this window added with SB82
+  (`recordFederatedLogin` without coverage, the `recordPendingFacts()` call in `beforeEnter` survived, the failure
+  branch of `recordPendingFacts` without coverage). Tests were added after that first measurement (PIT01,
+  `OAuth2CallbackFederatedLoginTest`: the recorded facts, their replacement, a token without `iss`, and the failure
+  branch with its logged reason); the re-run measures 94 % (30/32, line coverage 98 %). The two remaining survivors
+  are in `VaadinSessionStateStore`, which this window did not change.
 - `jCustos-rest` −4 pp: 23 of the 45 non-killed mutants are in `RestLockoutAdministrationHandler`, added in 00.84.30
   (SB07); four more are in `RestAuthorizationFilter` audit lines from 00.84.x, not in this window's changes.
 - `jCustos-dx-standalone` −4 pp: the three survivors are in `StandaloneThreadPropagationContext`, which this window
@@ -518,6 +521,8 @@ The enterprise modules are reported in the enterprise release notes.
 
 Full clean builds before the finalize commit: the community reactor runs 7512 tests, 51 of them skipped — among
 them the SoftHSM tests, which skip without `softhsm2` installed; the enterprise reactor runs 900 tests. None fails.
+The PIT01 follow-up after the finalize commit adds five tests to `jCustos-oauth2-vaadin` (16 → 21, all passing),
+which brings the community count to 7517.
 Counted as `<testcase>` elements of the Surefire reports. New regression tests use real stores, servers and
 storages; no mocking framework is used.
 
@@ -560,8 +565,6 @@ Each of these decision items is open for the maintainer; the release implements 
 - **SB66 retention sweep:** a built-in scheduled purge for the in-memory audit store is not part of this release;
   it is suggested for 00.87.00.
 - **SBK274** is closed by RF01.
-- **Mutation coverage:** `jCustos-oauth2-vaadin` falls 12 pp under its last recorded value on lines added by SB82
-  (see "Mutation coverage").
 
 ## Upgrading
 
