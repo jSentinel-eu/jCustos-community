@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.dx.standalone.bootstrap.StandaloneSecurity;
 import eu.jsentinel.jcustos.standalone.SecuredProxy;
 import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 
+import java.util.Optional;
 import java.util.ServiceLoader;
 
 import java.io.BufferedReader;
@@ -172,11 +173,12 @@ public final class DemoApp {
     // SB80: the throttle is the in-memory default - it ends with the process, as the accounts do.
     out.println("Login lockouts last as long as this process; for accounts that outlive it, "
         + "see demo-jcustos-standalone-persistence.");
-    User user = login();
-    if (user == null) {
+    Optional<User> loggedIn = login();
+    if (loggedIn.isEmpty()) {
       out.println("Login failed. Goodbye.");
       return;
     }
+    User user = loggedIn.get();
     out.println("Welcome, " + user.displayName() + ". Roles: " + user.roles());
     printHelp();
     loop();
@@ -189,21 +191,21 @@ public final class DemoApp {
    * attempt asks again; a lockout, a shed check or the end of the input
    * stops at once.
    *
-   * @return the logged-in user, or {@code null} when the login failed
+   * @return the logged-in user, or empty when the login failed
    */
-  private User login() throws java.io.IOException {
+  private Optional<User> login() throws java.io.IOException {
     for (int prompt = 0; prompt < MAX_LOGIN_PROMPTS; prompt++) {
       switch (promptLogin()) {
         case LoginStep.LoggedIn(User user) -> {
-          return user;
+          return Optional.of(user);
         }
         case LoginStep.Retry() -> out.println("Login rejected.");
         case LoginStep.Stop() -> {
-          return null;
+          return Optional.empty();
         }
       }
     }
-    return null;
+    return Optional.empty();
   }
 
   /** Outcome of one login prompt. */

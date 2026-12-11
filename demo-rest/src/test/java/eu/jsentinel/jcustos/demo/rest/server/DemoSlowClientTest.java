@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -300,7 +301,7 @@ class DemoSlowClientTest {
   private static byte[] head(String method, String path, String bodyHeader) {
     return (method + " " + path + " HTTP/1.1\r\n"
         + "Host: 127.0.0.1\r\n"
-        + "Content-Type: application/json\r\n"
+        + "Content-Type: " + MediaType.APPLICATION_JSON.mime() + "\r\n"
         + bodyHeader + "\r\n"
         + "\r\n").getBytes(StandardCharsets.US_ASCII);
   }

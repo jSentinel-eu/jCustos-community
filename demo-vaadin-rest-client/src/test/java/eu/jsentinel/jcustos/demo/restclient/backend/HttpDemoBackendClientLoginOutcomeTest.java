@@ -167,20 +167,24 @@ class HttpDemoBackendClientLoginOutcomeTest {
   @DisplayName("200 without a token -> Unavailable")
   void okWithoutTokenIsUnavailable() {
     backend.answerLoginWith(Answer.ok("{\"displayName\":\"Alice\"}"));
-    assertEquals("missing_token", unavailable(client.login(ALICE)).reason());
+    assertEquals(HttpDemoBackendClient.MISSING_TOKEN_REASON,
+        unavailable(client.login(ALICE)).reason());
 
     backend.answerLoginWith(Answer.ok("{\"token\":\"\"}"));
-    assertEquals("missing_token", unavailable(client.login(ALICE)).reason());
+    assertEquals(HttpDemoBackendClient.MISSING_TOKEN_REASON,
+        unavailable(client.login(ALICE)).reason());
   }
 
   @Test
   @DisplayName("200 with invalid JSON or an empty body -> Unavailable, no exception")
   void okWithUnreadableBodyIsUnavailable() {
     backend.answerLoginWith(Answer.ok("{\"token\": broken"));
-    assertEquals("unreadable_body", unavailable(client.login(ALICE)).reason());
+    assertEquals(HttpDemoBackendClient.UNREADABLE_BODY_REASON,
+        unavailable(client.login(ALICE)).reason());
 
     backend.answerLoginWith(Answer.ok("[\"token\"]"));
-    assertEquals("unreadable_body", unavailable(client.login(ALICE)).reason());
+    assertEquals(HttpDemoBackendClient.UNREADABLE_BODY_REASON,
+        unavailable(client.login(ALICE)).reason());
 
     backend.answerLoginWith(Answer.ok(""));
     unavailable(client.login(ALICE));

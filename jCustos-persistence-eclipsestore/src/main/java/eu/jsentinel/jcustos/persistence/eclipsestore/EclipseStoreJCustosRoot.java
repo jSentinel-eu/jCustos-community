@@ -41,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -380,18 +381,20 @@ final class EclipseStoreJCustosRoot {
       return !eventChunks.isEmpty();
     }
 
-    /** @return the oldest event; {@code null} when there is none */
-    Instant oldestEvent() {
-      return eventChunks.isEmpty() ? null : eventChunks.get(0).get(headSkip);
+    /** @return the oldest event; empty when there is none */
+    Optional<Instant> oldestEvent() {
+      return eventChunks.isEmpty()
+          ? Optional.empty()
+          : Optional.of(eventChunks.get(0).get(headSkip));
     }
 
-    /** @return the newest event; {@code null} when there is none */
-    Instant newestEvent() {
+    /** @return the newest event; empty when there is none */
+    Optional<Instant> newestEvent() {
       if (eventChunks.isEmpty()) {
-        return null;
+        return Optional.empty();
       }
       ArrayList<Instant> last = eventChunks.get(eventChunks.size() - 1);
-      return last.get(last.size() - 1);
+      return Optional.of(last.get(last.size() - 1));
     }
 
     /** @return the number of events before {@code bound} */
@@ -565,10 +568,11 @@ final class EclipseStoreJCustosRoot {
     }
 
     private Instant eventsDeadAt() {
-      Instant newest = newestEvent();
-      if (newest == null) {
+      Optional<Instant> newestEvent = newestEvent();
+      if (newestEvent.isEmpty()) {
         return Instant.MIN;
       }
+      Instant newest = newestEvent.get();
       if (retentionMillis <= 0) {
         return Instant.MAX; // only recordEvent has touched it: the window is unknown
       }

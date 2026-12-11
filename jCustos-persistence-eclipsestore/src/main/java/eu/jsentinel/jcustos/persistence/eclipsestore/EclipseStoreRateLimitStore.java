@@ -385,7 +385,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
   }
 
   private static Optional<Instant> oldestEvent(RateLimitBucket bucket) {
-    return Optional.ofNullable(bucket.oldestEvent());
+    return bucket.oldestEvent();
   }
 
   /** @return the window {@code [since, at]} in milliseconds, rounded up; 0 when there is none */

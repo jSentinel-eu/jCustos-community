@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.rest;
 
+import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.demo.skill.rest.handlers.AuthHandler;
 import eu.jsentinel.jcustos.demo.skill.rest.security.TokenStore;
@@ -198,7 +199,7 @@ class SlowClientTest {
         String body = "{\"username\":\"parallel-login-" + i + "\",\"password\":\"" + PASSWORD + "\"}";
         logins.add(() -> CLIENT.send(HttpRequest.newBuilder(uri("/api/auth/login"))
                 .timeout(BUDGET.plusSeconds(8))
-                .header("Content-Type", "application/json")
+                .header("Content-Type", MediaType.APPLICATION_JSON.mime())
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
             HttpResponse.BodyHandlers.ofString()));
       }
@@ -398,7 +399,7 @@ class SlowClientTest {
   private static byte[] head(String method, String path, String bodyHeader) {
     return (method + " " + path + " HTTP/1.1\r\n"
         + "Host: 127.0.0.1\r\n"
-        + "Content-Type: application/json\r\n"
+        + "Content-Type: " + MediaType.APPLICATION_JSON.mime() + "\r\n"
         + bodyHeader + "\r\n"
         + "\r\n").getBytes(StandardCharsets.US_ASCII);
   }

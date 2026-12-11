@@ -152,15 +152,15 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
     // failure here falls before the jti is recorded.
     Result<String, String> requestHtu = DpopHttpUri.normalize(request.httpUri());
     if (requestHtu.isFailure()) {
-      return fail(new DpopValidationError.HtuMismatch("request uri cannot be compared as htu"));
+      return fail(new DpopValidationError.HtuMismatch(REQUEST_URI_NOT_COMPARABLE_DETAIL));
     }
     String htu = claims.getClaim("htu") instanceof String s ? s : null;
     if (htu == null || htu.length() > MAX_HTU_CHARS) {
-      return fail(new DpopValidationError.HtuMismatch("htu does not match request uri"));
+      return fail(new DpopValidationError.HtuMismatch(HTU_MISMATCH_DETAIL));
     }
     Result<String, String> proofHtu = parseHtu(htu);
     if (proofHtu.isFailure() || !proofHtu.getOrThrow().equals(requestHtu.getOrThrow())) {
-      return fail(new DpopValidationError.HtuMismatch("htu does not match request uri"));
+      return fail(new DpopValidationError.HtuMismatch(HTU_MISMATCH_DETAIL));
     }
 
     Date iat = claims.getIssueTime();
@@ -229,6 +229,12 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
    * absurd values.
    */
   private static final int MAX_HTU_CHARS = 8_192;
+
+  /** Detail of the {@code HtuMismatch} when the proof's {@code htu} and the request URI differ. */
+  static final String HTU_MISMATCH_DETAIL = "htu does not match request uri";
+
+  /** Detail of the {@code HtuMismatch} when the request URI itself cannot be normalised (SB83). */
+  static final String REQUEST_URI_NOT_COMPARABLE_DETAIL = "request uri cannot be compared as htu";
 
   /**
    * JS-SEC-029 (CWE-326): accepted RSA proof-key modulus bounds. JS-SEC-149: the values have their

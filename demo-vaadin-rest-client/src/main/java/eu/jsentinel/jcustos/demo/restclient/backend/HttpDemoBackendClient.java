@@ -60,6 +60,10 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
   private static final String RETRY_AFTER_HEADER = "Retry-After";
   private static final String BACKEND_STATUS = "backend_status_";
   private static final String UNEXPECTED_STATUS = "unexpected_status_";
+  /** Reason of the {@code Unavailable} login result when a 200 answer carries no token. */
+  static final String MISSING_TOKEN_REASON = "missing_token";
+  /** Reason of the {@code Unavailable} login result when a 200 answer cannot be read. */
+  static final String UNREADABLE_BODY_REASON = "unreadable_body";
   /** Longest IP literal accepted for {@code X-Forwarded-For}: a full IPv6 address with an IPv4 tail. */
   private static final int MAX_ADDRESS_LENGTH = 45;
 
@@ -225,13 +229,13 @@ public final class HttpDemoBackendClient implements DemoBackendClient {
       Map<String, Object> payload = DemoJson.decodeObject(body);
       String token = stringOf(payload.get("token"));
       if (token == null || token.isBlank()) {
-        return new LoginResult.Unavailable(null, "missing_token");
+        return new LoginResult.Unavailable(null, MISSING_TOKEN_REASON);
       }
       RemoteUser user = remoteUserFrom(stringOf(payload.get("displayName")),
           credentials.username(), payload);
       return new LoginResult.Authenticated(token, user);
     } catch (RuntimeException unreadable) {
-      return new LoginResult.Unavailable(null, "unreadable_body");
+      return new LoginResult.Unavailable(null, UNREADABLE_BODY_REASON);
     }
   }
 

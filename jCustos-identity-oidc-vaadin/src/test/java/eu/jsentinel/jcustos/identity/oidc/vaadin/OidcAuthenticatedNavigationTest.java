@@ -35,6 +35,7 @@ import eu.jsentinel.jcustos.jwt.api.ClockSkewPolicy;
 import eu.jsentinel.jcustos.jwt.impl.HttpJwksClient;
 import eu.jsentinel.jcustos.jwt.impl.NimbusJwtValidator;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.net.EndpointSecurity;
 import eu.jsentinel.jcustos.oauth2.HttpAuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.HttpTokenEndpointClient;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
@@ -128,7 +129,7 @@ class OidcAuthenticatedNavigationTest {
 
   @BeforeEach
   void wire() {
-    System.setProperty("jcustos.dev", "true");
+    System.setProperty(EndpointSecurity.DEV_MODE_PROPERTY, "true");
     idp = StubIdentityProvider.start(CLIENT_ID, Instant::now);
     issuer = idp.issuer();
     JCustosServiceResolver.resetAll();
@@ -180,7 +181,7 @@ class OidcAuthenticatedNavigationTest {
       MockVaadin.tearDown();
     } finally {
       idp.close();
-      System.clearProperty("jcustos.dev");
+      System.clearProperty(EndpointSecurity.DEV_MODE_PROPERTY);
       JCustosServiceResolver.resetAll();
       SubjectStores.reset();
       flow = null;

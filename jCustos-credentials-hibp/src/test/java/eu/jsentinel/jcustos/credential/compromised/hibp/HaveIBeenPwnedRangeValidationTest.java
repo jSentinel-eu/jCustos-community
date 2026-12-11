@@ -29,6 +29,7 @@ import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordPolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordScreen;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
+import eu.jsentinel.jcustos.net.EndpointSecurity;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -68,7 +69,7 @@ class HaveIBeenPwnedRangeValidationTest {
 
   @BeforeEach
   void start() throws IOException {
-    System.setProperty("jcustos.dev", "true");
+    System.setProperty(EndpointSecurity.DEV_MODE_PROPERTY, "true");
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/range/", exchange -> {
       byte[] bytes = body.getBytes(StandardCharsets.US_ASCII);
@@ -90,14 +91,15 @@ class HaveIBeenPwnedRangeValidationTest {
 
   @AfterEach
   void stop() {
-    System.clearProperty("jcustos.dev");
+    System.clearProperty(EndpointSecurity.DEV_MODE_PROPERTY);
     server.stop(0);
   }
 
   @Test
   @DisplayName("1: a 200 HTML block page is MALFORMED_RESPONSE, and the fail-closed screen refuses")
   void htmlBlockPage() {
-    answer(HttpStatus.OK, "text/html; charset=utf-8", "<html><body>blocked</body></html>");
+    answer(HttpStatus.OK, MediaType.TEXT_HTML.withCharsetUtf8(),
+        "<html><body>blocked</body></html>");
     assertMalformed(checker().check(candidate()));
     assertEquals(CompromisedPasswordScreen.Outcome.UNAVAILABLE, failClosedScreen());
   }
@@ -120,7 +122,7 @@ class HaveIBeenPwnedRangeValidationTest {
   @Test
   @DisplayName("2b: a padded body labelled as HTML is MALFORMED_RESPONSE as well")
   void paddedBodyWithWrongType() {
-    answer(HttpStatus.OK, "text/html", PaddedRange.body());
+    answer(HttpStatus.OK, MediaType.TEXT_HTML.mime(), PaddedRange.body());
     assertMalformed(checker().check(candidate()));
   }
 
@@ -177,7 +179,7 @@ class HaveIBeenPwnedRangeValidationTest {
   @Test
   @DisplayName("6: the suffix with a count of 5 in a padded body is Pwned(5); the screen lists it")
   void listedCandidate() {
-    answer(HttpStatus.OK, "text/plain; charset=utf-8", PaddedRange.body(SUFFIX + ":5"));
+    answer(HttpStatus.OK, MediaType.TEXT_PLAIN.withCharsetUtf8(), PaddedRange.body(SUFFIX + ":5"));
     assertEquals(5L, assertInstanceOf(CompromisedPasswordResult.Pwned.class,
         checker().check(candidate())).occurrences());
     assertEquals(CompromisedPasswordScreen.Outcome.LISTED, failClosedScreen());

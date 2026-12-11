@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 import java.util.ServiceLoader;
 
 /**
@@ -106,11 +107,12 @@ public final class Main implements HasLogger {
     // SB80: the throttle is the in-memory default - it ends with the process, as the accounts do.
     out.println("Login lockouts last as long as this process; for accounts that outlive it, "
         + "use the persistence layer.");
-    User subject = login();
-    if (subject == null) {
+    Optional<User> loggedIn = login();
+    if (loggedIn.isEmpty()) {
       out.println("Login failed. Bye.");
       return;
     }
+    User subject = loggedIn.get();
     out.println("Welcome, " + subject.name() + " — roles=" + subject.roles());
     printHelp();
     loop(subject);
@@ -123,21 +125,21 @@ public final class Main implements HasLogger {
    * attempt asks again; a lockout, a shed check or the end of the input
    * stops at once.
    *
-   * @return the logged-in subject, or {@code null} when the login failed
+   * @return the logged-in subject, or empty when the login failed
    */
-  private User login() throws IOException {
+  private Optional<User> login() throws IOException {
     for (int prompt = 0; prompt < MAX_LOGIN_PROMPTS; prompt++) {
       switch (promptLogin()) {
         case LoginStep.LoggedIn(User subject) -> {
-          return subject;
+          return Optional.of(subject);
         }
         case LoginStep.Retry() -> out.println("Login rejected.");
         case LoginStep.Stop() -> {
-          return null;
+          return Optional.empty();
         }
       }
     }
-    return null;
+    return Optional.empty();
   }
 
   /** Outcome of one login prompt. */

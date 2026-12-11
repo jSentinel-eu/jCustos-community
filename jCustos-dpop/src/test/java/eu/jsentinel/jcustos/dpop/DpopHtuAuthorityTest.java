@@ -208,7 +208,8 @@ class DpopHtuAuthorityTest {
 
     DpopValidationError error = validate(validator, proof, URI.create(PATH), key).fold(ok -> null, e -> e);
     assertInstanceOf(HtuMismatch.class, error);
-    assertEquals("request uri cannot be compared as htu", ((HtuMismatch) error).detail());
+    assertEquals(NimbusDpopProofValidator.REQUEST_URI_NOT_COMPARABLE_DETAIL,
+        ((HtuMismatch) error).detail());
 
     assertTrue(validate(validator, proof, absolute, key).isSuccess(), "no jti may have been consumed");
   }
@@ -241,7 +242,7 @@ class DpopHtuAuthorityTest {
     DpopValidationError error = validate(server(), handSigned(key, overCap), URI.create(overCap), key)
         .fold(ok -> null, e -> e);
     assertInstanceOf(HtuMismatch.class, error, "over-long htu");
-    assertEquals("htu does not match request uri", ((HtuMismatch) error).detail());
+    assertEquals(NimbusDpopProofValidator.HTU_MISMATCH_DETAIL, ((HtuMismatch) error).detail());
   }
 
   @Test
