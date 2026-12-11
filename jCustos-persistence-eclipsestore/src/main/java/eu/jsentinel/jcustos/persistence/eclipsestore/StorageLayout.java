@@ -33,6 +33,13 @@ import java.util.Objects;
  * {@code new StorageLayout(".", "users")} to keep the framework data
  * at the parent directory itself and place application data alongside.
  *
+ * <p>A half at {@code "."} makes the parent itself a storage directory, and
+ * {@link JCustosStorageFactory} checks it as one before anything in it is
+ * changed (RF01, SB84): a parent that group or others could write and that
+ * already holds a storage, or whose storage files group or others could
+ * write through it, is refused instead of being restricted, and a parent
+ * that is a symbolic link is refused. Since 00.85.00.
+ *
  * <p>The compact constructor rejects {@code null} / blank names, names
  * containing path separators ({@code /}, {@code \}) or NUL bytes, and
  * the case where the framework and app sub-directories would collide.

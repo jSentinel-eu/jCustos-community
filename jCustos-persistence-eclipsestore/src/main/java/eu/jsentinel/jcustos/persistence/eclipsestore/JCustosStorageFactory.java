@@ -49,7 +49,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link StorageLayout#DEFAULT}. Consumers who need a non-default
  * sub-directory layout (e.g. {@code new StorageLayout(".", "users")}
  * to retain the V00.70 single-storage layout) pass the explicit
- * overload.
+ * overload. With such a layout the parent itself is a storage directory and
+ * is checked strictly, like the storage directories below it: since 00.85.00
+ * (RF01) an open parent that already holds a storage is refused rather than
+ * restricted, and a parent that is a symbolic link is refused.
  *
  * <p>This Phase-1 skeleton throws {@link UnsupportedOperationException}
  * from the two-arg overload; the real implementation lands in
@@ -59,6 +62,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @ExperimentalJCustosApi
 public final class JCustosStorageFactory {
+
+  /** The sub-directory name that places one half of the pair at the parent itself. */
+  private static final String CURRENT_DIRECTORY = ".";
+  /** What the framework store holds, for the messages of the permission checks. */
+  private static final String FRAMEWORK_STORE_DESCRIPTION =
+      "the framework store holds session handles, roles and token hashes";
 
   private JCustosStorageFactory() {
     // utility class — never instantiated
@@ -137,7 +146,7 @@ public final class JCustosStorageFactory {
     // JS-SEC-136 (CWE-367): the app storage starts at the directory the check resolved
     Path appDir = hardenStorageTree(parent, layout);
 
-    Path frameworkDir = parent.resolve(layout.frameworkSubdir());
+    Path frameworkDir = storageDirectory(parent, layout.frameworkSubdir());
 
     EclipseStoreJCustosStorage.StartedStorage framework = null;
     StorageDirectoryLock appLock = null;
@@ -212,14 +221,44 @@ public final class JCustosStorageFactory {
    * restricted when it belongs to the process user and reported otherwise; the two storage
    * directories must be owner-only, and one that cannot be made so stops the open.
    *
+   * <p>RF01 (SB84, CWE-345, CWE-732): with a layout that names {@value #CURRENT_DIRECTORY} for
+   * one half — the V00.70 layout {@code new StorageLayout(".", "users")}, or
+   * {@code new StorageLayout("fw", ".")} — the parent <em>is</em> a storage directory. The
+   * lenient restriction of the parent would then take group and other rights away before the
+   * strict checks of SB84 have looked at what the parent holds, and those checks would find an
+   * owner-only directory with nothing to object to: a storage that a group member could
+   * rewrite while the application was stopped would be adopted as the security state. Such a
+   * parent therefore goes through the strict {@link StorageTreeHardening#requireOwnerOnlyDirectory}
+   * first, which refuses untrusted content without changing anything and restricts the
+   * directory only afterwards. It is checked under its own name, not as {@code parent/.}, so
+   * that a symbolic link as parent is refused like any other storage directory that is a link
+   * (JS-SEC-136, CWE-59).
+   *
    * @return the real path of the checked app directory, where the app storage is started
    */
   private static Path hardenStorageTree(Path parent, StorageLayout layout) {
-    StorageTreeHardening.hardenOwnerOnly(parent, "persistence/storage-permissions",
-        "the framework store holds session handles, roles and token hashes");
-    return StorageTreeHardening.requireOwnerOnlyDirectory(parent.resolve(layout.appSubdir()),
+    if (CURRENT_DIRECTORY.equals(layout.frameworkSubdir())) {
+      StorageTreeHardening.requireOwnerOnlyDirectory(parent, "persistence/storage-permissions",
+          FRAMEWORK_STORE_DESCRIPTION);
+    } else if (!CURRENT_DIRECTORY.equals(layout.appSubdir())) {
+      StorageTreeHardening.hardenOwnerOnly(parent, "persistence/storage-permissions",
+          FRAMEWORK_STORE_DESCRIPTION);
+    }
+    // an app half at "." is the parent itself: the strict check below is its only hardening
+    return StorageTreeHardening.requireOwnerOnlyDirectory(
+        storageDirectory(parent, layout.appSubdir()),
         "persistence/storage-permissions",
         "the app store shares the framework's owner-only tree");
+  }
+
+  /**
+   * RF01 (JS-SEC-136, CWE-59): the directory of one half of the pair. A half at
+   * {@value #CURRENT_DIRECTORY} is the parent itself, named as such — {@code parent/.} would
+   * let a check that reads the entry without following a link follow a link as parent all the
+   * same.
+   */
+  private static Path storageDirectory(Path parent, String subdir) {
+    return CURRENT_DIRECTORY.equals(subdir) ? parent : parent.resolve(subdir);
   }
 
   /**

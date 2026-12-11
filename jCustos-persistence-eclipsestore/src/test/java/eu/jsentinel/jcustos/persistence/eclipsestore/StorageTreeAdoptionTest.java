@@ -632,6 +632,138 @@ class StorageTreeAdoptionTest {
     return process.exitValue();
   }
 
+  // ── RF01: a layout that puts one half at the parent itself ─────────
+
+  /** The V00.70 layout: the framework storage is the parent itself. */
+  private static final StorageLayout FRAMEWORK_AT_PARENT = new StorageLayout(".", "users");
+  /** The mirror image: the app storage is the parent itself. */
+  private static final StorageLayout APP_AT_PARENT = new StorageLayout("fw", ".");
+
+  /**
+   * A storage pair in {@code layout}, written once and closed, with a role assignment in the
+   * framework half and a root in the app half.
+   */
+  private Path pairWithRole(String name, StorageLayout layout) {
+    Path parent = base.resolve(name);
+    try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent, layout)) {
+      pair.framework().roleAssignmentStore().assignRole(MALLORY, ADMIN);
+      pair.app().setRoot(new ArrayList<>(List.of("bob")));
+      pair.app().storeRoot();
+    }
+    return parent;
+  }
+
+  /** Gives every file in {@code channel} the mode {@code mode}. */
+  private static void setFileModes(Path channel, Set<PosixFilePermission> mode) throws IOException {
+    try (Stream<Path> files = Files.list(channel)) {
+      for (Path file : files.toList()) {
+        Files.setPosixFilePermissions(file, mode);
+      }
+    }
+  }
+
+  /**
+   * RF01: the storage at {@code parent} - the half {@code layout} places there - is opened up as
+   * a deployment with a umask of {@code 0002} would leave it; the pair must be refused with
+   * nothing changed, and open again once the operator has restricted the tree.
+   */
+  private void assertPairAtParentRefusedUnchanged(StorageLayout layout,
+                                                  Set<PosixFilePermission> parentMode,
+                                                  Set<PosixFilePermission> channelMode,
+                                                  String expectedReason) throws IOException {
+    assumePosix();
+    Path parent = pairWithRole("legacy", layout);
+    Path channel = parent.resolve("channel_0");
+    assertTrue(Files.isDirectory(channel), "the half at the parent keeps its channels there");
+    Files.setPosixFilePermissions(parent, parentMode);
+    Files.setPosixFilePermissions(channel, channelMode);
+    setFileModes(channel, GROUP_WRITABLE_FILE);
+    Map<Path, String> before = fingerprint(parent);
+
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> JCustosStorageFactory.openAt(parent, layout).close());
+
+    assertTrue(refused.getMessage().startsWith(REFUSAL), refused.getMessage());
+    assertTrue(refused.getMessage().contains(expectedReason), refused.getMessage());
+    assertContentRemedy(refused);
+    assertEquals(before, fingerprint(parent),
+        "a refused parent keeps its modes and its content - the parent itself included");
+
+    // the operator has verified the content and restricted the tree: the pair opens
+    Files.setPosixFilePermissions(parent, OWNER_ONLY);
+    Files.setPosixFilePermissions(channel, OWNER_ONLY);
+    setFileModes(channel, PosixFilePermissions.fromString("rw-------"));
+    try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent, layout)) {
+      assertEquals(Set.of(ADMIN), pair.framework().roleAssignmentStore().findRoles(MALLORY));
+      assertEquals(List.of("bob"), pair.app().root());
+    }
+  }
+
+  @Test
+  @DisplayName("RF01: a group-writable parent that is the framework storage (layout \".\", \"users\") is refused unchanged")
+  void frameworkAtGroupWritableParentIsRefusedUnchanged() throws IOException {
+    assertPairAtParentRefusedUnchanged(FRAMEWORK_AT_PARENT, GROUP_WRITABLE, GROUP_WRITABLE,
+        "could be written by group or others (rwxrwxr-x) and already holds a storage");
+  }
+
+  @Test
+  @DisplayName("RF01: a group-writable parent that is the app storage (layout \"fw\", \".\") is refused unchanged")
+  void appAtGroupWritableParentIsRefusedUnchanged() throws IOException {
+    assertPairAtParentRefusedUnchanged(APP_AT_PARENT, GROUP_WRITABLE, GROUP_WRITABLE,
+        "could be written by group or others (rwxrwxr-x) and already holds a storage");
+  }
+
+  @Test
+  @DisplayName("RF01: group-writable framework files below a passable parent (layout \".\", \"users\") are refused unchanged")
+  void frameworkFilesBelowPassableParentAreRefusedUnchanged() throws IOException {
+    assertPairAtParentRefusedUnchanged(FRAMEWORK_AT_PARENT, PASSABLE, PASSABLE,
+        "could be written by group or others (rw-rw-r--), who reach it through");
+  }
+
+  @Test
+  @DisplayName("RF01: group-writable app files below a passable parent (layout \"fw\", \".\") are refused unchanged")
+  void appFilesBelowPassableParentAreRefusedUnchanged() throws IOException {
+    assertPairAtParentRefusedUnchanged(APP_AT_PARENT, PASSABLE, PASSABLE,
+        "could be written by group or others (rw-rw-r--), who reach it through");
+  }
+
+  @Test
+  @DisplayName("RF01: a parent that is a storage and a symbolic link is refused, for either half")
+  void parentThatIsAStorageAndALinkIsRefused() throws IOException {
+    assumePosix();
+    for (StorageLayout layout : List.of(FRAMEWORK_AT_PARENT, APP_AT_PARENT)) {
+      Path parent = pairWithRole("linked-" + layout.frameworkSubdir().replace('.', 'p'), layout);
+      Path link = Files.createSymbolicLink(
+          base.resolve("link-" + layout.appSubdir().replace('.', 'p')), parent);
+
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> JCustosStorageFactory.openAt(link, layout).close());
+
+      assertTrue(refused.getMessage().startsWith(REFUSAL), refused.getMessage());
+      assertTrue(refused.getMessage().contains(link + " is a symbolic link"), refused.getMessage());
+      // the directory it points to is the one to configure, and it opens
+      try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent, layout)) {
+        assertEquals(Set.of(ADMIN), pair.framework().roleAssignmentStore().findRoles(MALLORY));
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("RF01: a pair in either layout at the parent opens again, owner-only, as before")
+  void pairAtParentOpensAgain() throws IOException {
+    assumePosix();
+    for (StorageLayout layout : List.of(FRAMEWORK_AT_PARENT, APP_AT_PARENT)) {
+      Path parent = pairWithRole("again-" + layout.frameworkSubdir().replace('.', 'p'), layout);
+      for (int open = 0; open < 2; open++) {
+        try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent, layout)) {
+          assertEquals(Set.of(ADMIN), pair.framework().roleAssignmentStore().findRoles(MALLORY));
+          assertEquals(List.of("bob"), pair.app().root());
+        }
+      }
+      assertEquals(OWNER_ONLY, Files.getPosixFilePermissions(parent));
+    }
+  }
+
   // ── the ordinary case ──────────────────────────────────────────────
 
   @Test

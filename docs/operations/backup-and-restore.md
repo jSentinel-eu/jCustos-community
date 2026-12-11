@@ -163,7 +163,9 @@ try (var pair = JCustosStorageFactory.openAt(backupDirectory, layout)) { ... }
    owned by the process user, no symbolic links, one link per file (SB84). A backup written by
    `backupTo` of the same user passes these checks; a copy that was made by another user, or with
    open modes in a directory others can write, is refused - restore it with the right owner and
-   modes instead of loosening anything.
+   modes instead of loosening anything. With a pair layout that puts one half at the parent
+   itself (`new StorageLayout(".", "users")` or `new StorageLayout("fw", ".")`), the parent is
+   that storage directory and is checked as one (RF01): restore it owner-only as well.
 5. Check the restored state, then remove the damaged copy.
 
 A backup can be opened while the storage it was taken from keeps running: each storage takes the

@@ -190,6 +190,14 @@ needed, `chmod -R go-rwx` the tree and `chmod 700` the directory
 yourself, and start again. Deployment tools that set the directory to
 `2775` on every deployment have to stop doing so.
 
+With a storage pair whose layout places one half at the parent itself
+(`new StorageLayout(".", "users")`, the V00.70 layout, or
+`new StorageLayout("fw", ".")`), the parent *is* a storage directory and
+gets the same checks before anything in it is changed: an open parent
+that holds a storage is refused, not restricted (RF01, 00.85.00). Such a
+parent must not be a symbolic link either - configure the directory the
+link points to.
+
 ### Token file readability
 
 `{{BOOTSTRAP_TOKEN_FILE}}` is a plaintext file containing a
