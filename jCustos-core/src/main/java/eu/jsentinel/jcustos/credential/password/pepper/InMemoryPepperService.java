@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.password.pepper;
 
+import com.svenruppert.functional.result.Result;
+
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -92,6 +94,30 @@ public final class InMemoryPepperService implements PepperService {
     Objects.requireNonNull(keyId, "keyId");
     byte[] key = keysById.get(keyId);
     return Optional.ofNullable(key == null ? null : key.clone());
+  }
+
+  /**
+   * Answers from the held keys without copying one (since 00.85.00).
+   */
+  @Override
+  public synchronized boolean containsKey(String keyId) {
+    Objects.requireNonNull(keyId, "keyId");
+    byte[] key = keysById.get(keyId);
+    return key != null && key.length >= PepperReference.MIN_KEY_BYTES;
+  }
+
+  /**
+   * Computes the HMAC with the held key directly, without handing out a copy (since 00.85.00).
+   */
+  @Override
+  public synchronized Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
+    Objects.requireNonNull(keyId, "keyId");
+    Objects.requireNonNull(input, "input");
+    byte[] key = keysById.get(keyId);
+    if (key == null || key.length < PepperReference.MIN_KEY_BYTES) {
+      return Result.failure(PepperMacFailure.UNKNOWN_KEY);
+    }
+    return PepperApplicator.hmac(key, input);
   }
 
   /**

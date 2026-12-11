@@ -1,6 +1,6 @@
 # PKCS#11 / HSM as Pepper Key Source
 
-Status: current — V00.84.00
+Status: current — V00.85.00 (HMAC on the token since V00.85.00, F26)
 CWE: CWE-320 (Key Management Errors), CWE-522 (Insufficiently
 Protected Credentials)
 
@@ -12,28 +12,42 @@ holds the password database but not the pepper cannot test guesses
 offline. The pepper therefore has to live somewhere else than the
 database and its backups — see `../playbooks/pepper-compromise.md`.
 
-## The SPI as it is
+## The SPI
 
-`PepperService` (jCustos-core) has two methods:
+`PepperService` (jCustos-core) has these methods:
 
 - `activeKeyId()` — the key id new hashes are peppered with;
-- `resolve(keyId)` — the key bytes for a key id, as a copy.
+- `resolve(keyId)` — the key bytes for a key id, as a copy;
+- `containsKey(keyId)` (since 00.85.00) — whether the source holds a
+  usable key under that id;
+- `mac(keyId, input)` (since 00.85.00) — the tag
+  `HMAC-SHA-256(key, input)` as `Result<byte[], PepperMacFailure>`.
 
-The HMAC itself is computed **inside the JVM** by `PepperApplicator`.
-Every implementation therefore hands key bytes to the JVM; none of
-them keeps the key on a token while hashing.
+Since 00.85.00 the hashing pipeline never asks for key bytes. It asks
+`containsKey` before the KDF (an unknown key id takes the dummy path, as
+before) and hands the provider a `PepperReference.computedBy(keyId, mac)`
+that holds no key; `PepperApplicator` lets the source compute the tag.
+The defaults of `containsKey` and `mac` call `resolve` and compute the
+HMAC in the JVM, so a source that only implements `activeKeyId` and
+`resolve` keeps working unchanged. A source that keeps its keys elsewhere
+overrides both and may return nothing from `resolve`.
+
+Until 00.84.x the HMAC was always computed inside the JVM, and every
+source handed key bytes to it.
 
 ## Key sources shipped since 00.84.00
 
 | Source | Use | Notes |
 |---|---|---|
 | `KeyStorePepperService.fromPkcs12(path, password)` | a PKCS12 file | Secret-key entries, key id = alias (compared exactly; PKCS12 stores aliases in lower case). The file must belong to the process user, carry no group or other permissions and must not be a symbolic link. |
-| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | The key must be **extractable** (`CKA_SENSITIVE=false`, `CKA_EXTRACTABLE=true`); a key that never leaves the token is refused at `load()` with "not extractable". |
+| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | Copy mode (the default): the key must be **extractable** (`CKA_SENSITIVE=false`, `CKA_EXTRACTABLE=true`); a key that never leaves the token is refused at `load()` with "not extractable". |
+| `KeyStorePepperService.fromKeyStore(keyStore, null)…computeInStore()` (since 00.85.00) | a PKCS#11 token whose key never leaves it | Store mode: no key byte is read; the token computes `CKM_SHA256_HMAC`. See "PKCS#11 with a non-extractable key". |
 | `FilePepperService.fromDirectory(dir)` | one Base64 file per key id, e.g. `/run/secrets` | Same file checks as the PKCS12 source, plus the key-directory rules below. Kubernetes secret volumes (symbolic links, root-owned, group-readable) are refused; see "Key files in containers". |
 | `InMemoryPepperService` | tests, or keys the application obtained itself | Heap only. |
 
 All sources load only the key ids that are named (one active, any
-number retired), refuse keys shorter than 32 bytes, fail closed at
+number retired), refuse keys shorter than 32 bytes (except store mode,
+which cannot see the key), fail closed at
 `load()` and never put key material, file content or a password into a
 message, a log line or `toString()`.
 
@@ -116,13 +130,108 @@ This protects the key at rest (it is stored on the token, not in a file
 next to the application) but not in use: the bytes are read once at
 start and held in memory, as with every other source.
 
-## What 00.84.00 does **not** offer
+## PKCS#11 with a non-extractable key (since 00.85.00)
 
-- HMAC on the token (`CKM_SHA256_HMAC` with a non-extractable key). It
-  needs a different SPI — the service would compute the tag instead of
-  handing out the key — and is a candidate for a later release.
+```java
+Provider p11 = Security.getProvider("SunPKCS11")
+    .configure("name=corp-hsm\nlibrary=/usr/lib/softhsm/libsofthsm2.so\nslot=0");
+KeyStore token = KeyStore.getInstance("PKCS11", p11);
+token.load(null, pin);
+PepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
+    .activeAlias("pepper-2026")
+    .retiredAlias("pepper-2025")          // optional, rotation as below
+    .computeInStore()
+    .load();
+```
+
+In store mode the service keeps the key handles and never calls
+`getEncoded()`. Every tag is computed by the key store's own provider
+when it offers `HmacSHA256` — `SunPKCS11` does for a token that supports
+`CKM_SHA256_HMAC` — and otherwise through the JCA's provider selection.
+The JDK's software providers cannot read a key marked
+`CKA_SENSITIVE=true`, so with such a key the load fails rather than
+extract it. The key protects the hashes at rest **and** in use: an
+attacker with the heap of the process has no key, only the ability to
+ask the token for tags while the process runs.
+
+Provision the key on the token with `CKA_TOKEN=true`,
+`CKA_SENSITIVE=true`, `CKA_EXTRACTABLE=false`, of type
+`CKK_GENERIC_SECRET` (or `CKK_SHA256_HMAC`) with at least 256 bits, and
+with the label used as alias. When the value must also exist outside the
+token — to migrate hashes from a PKCS12 file or a key file — import it
+with these attributes, for example through `SunPKCS11` with
+
+```
+attributes(import, CKO_SECRET_KEY, *) = {
+  CKA_SENSITIVE = true
+  CKA_EXTRACTABLE = false
+}
+```
+
+in the provider configuration and `KeyStore.setEntry(alias, new
+SecretKeyEntry(new SecretKeySpec(bytes, "HmacSHA256")), null)`. The tag
+is the same HMAC as in the JVM: hashes made in copy mode verify in store
+mode and the other way round.
+
+`load()` computes one trial HMAC with every named key and fails closed
+when the token cannot. It cannot check the key length without reading
+the key; that check stays with whoever provisions the token.
+
+**Token unreachable.** When the token cannot compute a tag at runtime —
+removed, network HSM unreachable, session lost, user logged out — the
+source reports `PepperMacFailure.UNAVAILABLE`. Nothing was evaluated, so
+jCustos fails closed without counting a failed attempt:
+
+- `verify(...)` answers `TEMPORARILY_UNAVAILABLE` with the internal event
+  `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`, for a right and a wrong
+  password alike; `CredentialVerificationUnavailableException` and the
+  login flows treat it like a shed verification ("try again later");
+- `hash(...)` throws `PepperUnavailableException`; no hash without the
+  pepper is ever written; `PasswordChangeService` answers
+  `VerificationUnavailable`;
+- the pipeline logs `credential/verification-system-failure` at WARN at
+  most once per second, the source `pepper/keystore-rejected` at most once
+  per ten seconds, with the key id and the exception class only.
+
+The pipeline records the failure itself, so the outcome holds even for a
+third-party `PasswordHashProvider` that folds the exception into a
+provider error.
+
+Whether the outage ends by itself depends on its cause:
+
+- **Transient** — a network HSM that is briefly unreachable, a dropped
+  connection, a busy token. The key handles stay valid; once the token
+  answers again, verification resumes without a restart.
+- **Permanent until reload** — the token was removed and plugged in
+  again, the token was re-initialised, or the PKCS#11 provider was
+  re-initialised (for example after a `CKR_DEVICE_REMOVED` or a provider
+  reset). Store mode takes its key handles once, in `load()`. With
+  `SunPKCS11` such a handle stays bound to the token object it came from;
+  a sensitive key cannot be converted to the new one, so every tag keeps
+  failing with `UNAVAILABLE`. "Try again later" does not help here, and
+  neither does the transient treatment in `PasswordHistoryCheck`: the
+  pepper service has to be loaded again, which today means **restarting
+  the application** (or rebuilding the hashing service with a freshly
+  loaded `KeyStorePepperService`). Monitor the
+  `credential/verification-system-failure` WARN line with
+  `type=VERIFICATION_FAILED_PEPPER_UNAVAILABLE`: if it persists after the
+  token is back, restart.
+
+**Acceptance status.** The logic is covered by tests against a software
+key store whose keys only the JDK's HMAC engine may read
+(`KeyStorePepperServiceStoreModeTest`). The run against a real token,
+`SoftHsmPkcs11PepperTest`, is skipped unless a PKCS#11 library is
+configured; run it after `brew install softhsm` as described in its
+Javadoc (`-Djcustos.test.pkcs11.library=… -Djcustos.test.pkcs11.pin=…`).
+
+## What 00.85.00 does **not** offer
+
 - Vendor-specific HSM adapters; a vendor JCA provider is wired the same
   way as `SunPKCS11` above.
+- A key length check for keys that never leave the token.
+- A reload of the key handles at runtime. After a token was removed and
+  re-inserted, or the provider was re-initialised, the application must
+  be restarted (see "Token unreachable" above).
 - Key generation. Generate the key with the token's tools or, for
   PKCS12, with
   `keytool -genseckey -storetype PKCS12 -keystore pepper.p12 -alias pepper-2026 -keyalg HmacSHA256 -keysize 256`.
@@ -135,11 +244,14 @@ Load the new key as active and the old one as retired
 Hashes peppered with the old key keep verifying; `needsRehash` reports
 `RehashReason.PEPPER_KEY_ROTATED`, and they are re-encoded under the new
 key at the next successful login. Retire a key only after the
-population has been rehashed or reset.
+population has been rehashed or reset. Store mode rotates the same way;
+both keys stay on the token.
 
 ## What the framework guarantees
 
 - Key bytes are never logged, persisted by the framework, included in
   `toString()` or accepted as input to `AuditEvent` types.
+- Since 00.85.00 the hashing pipeline never asks a pepper source for key
+  bytes; a source in store mode never reads them.
 - An unknown key id in a stored envelope is answered like a wrong
   password, after a dummy KDF run at real cost.

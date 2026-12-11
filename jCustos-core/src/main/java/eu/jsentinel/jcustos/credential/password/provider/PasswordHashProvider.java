@@ -51,9 +51,15 @@ import java.util.Optional;
  *       {@link ProviderVerificationResult.NotMatched} instead.</li>
  * </ul>
  *
- * <p>Pepper material is threaded through as an {@link Optional} byte
- * array; Phase 1a always supplies {@link Optional#empty()} (the
- * {@code NoOpPepperService}).</p>
+ * <p>The pepper is threaded through as an {@link Optional}
+ * {@link PepperReference}; {@link Optional#empty()} when peppering is off.
+ * Since 00.85.00 the pipeline hands out references without key bytes
+ * ({@link PepperReference#computedBy}): a provider applies the pepper only
+ * through {@code PepperApplicator.apply(...)} and never calls
+ * {@link PepperReference#copyKey()}. {@code PepperApplicator} throws
+ * {@code PepperUnavailableException} when the pepper source (a PKCS#11
+ * token, say) cannot compute the tag at the moment; a provider must let it
+ * pass rather than turn it into a provider error.</p>
  */
 public interface PasswordHashProvider {
 
@@ -92,8 +98,8 @@ public interface PasswordHashProvider {
    *                   {@link Optional#empty()} when peppering is off;
    *                   the provider applies the pepper as
    *                   {@code HMAC-SHA-256(pepper.key, KDF(password,salt))}
-   *                   and writes the {@code pepper.keyId} into the
-   *                   envelope
+   *                   through {@code PepperApplicator} and writes the
+   *                   {@code pepper.keyId} into the envelope
    */
   PasswordHashResult hash(
       char[] password,

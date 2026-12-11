@@ -69,7 +69,6 @@ import eu.jsentinel.jcustos.dx.runtime.Severity;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -1642,7 +1641,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * {@link PepperReference#MIN_KEY_BYTES} bytes makes every {@code hash(...)} throw; report it
    * at boot instead of at the first registration. A service without an active key id is not
    * reported: it verifies peppered hashes and writes unpeppered ones, the way out of a pepper.
-   * The resolved copy is zeroed at once and never leaves this method.
+   * Since 00.85.00 the check asks {@link PepperService#containsKey(String)}, so a source whose
+   * keys never leave a token is checked without reading key material.
    */
   private static Optional<JCustosBootstrapWarning> pepperActiveKeyProblem(PepperService pepper) {
     String problem;
@@ -1651,18 +1651,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       if (active == null || active.isEmpty()) {
         return Optional.empty();
       }
-      Optional<byte[]> key = pepper.resolve(active.get());
-      if (key == null || key.isEmpty()) {
-        problem = "the active key id '" + active.get() + "' does not resolve";
-      } else {
-        int length = key.get().length;
-        Arrays.fill(key.get(), (byte) 0);
-        if (length >= PepperReference.MIN_KEY_BYTES) {
-          return Optional.empty();
-        }
-        problem = "the active key '" + active.get() + "' has " + length + " bytes, fewer than "
-            + PepperReference.MIN_KEY_BYTES;
+      if (pepper.containsKey(active.get())) {
+        return Optional.empty();
       }
+      problem = "the active key id '" + active.get() + "' does not resolve to a key of at least "
+          + PepperReference.MIN_KEY_BYTES + " bytes";
     } catch (RuntimeException lookupFailed) {
       problem = "looking up the active key failed (" + lookupFailed.getClass().getName() + ")";
     }

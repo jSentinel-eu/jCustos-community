@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperApplicator;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
@@ -216,6 +217,10 @@ public final class ScryptPasswordHashProvider implements PasswordHashProvider {
       return new ProviderVerificationResult.ProviderError(
           InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR,
           e.getMessage());
+    } catch (PepperUnavailableException e) {
+      // F26: an unreachable pepper source (a token in store mode) is no provider
+      // error; the pipeline answers it with TEMPORARILY_UNAVAILABLE
+      throw e;
     } catch (RuntimeException e) {
       return new ProviderVerificationResult.ProviderError(
           InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR,

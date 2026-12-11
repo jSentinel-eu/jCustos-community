@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperApplicator;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
@@ -58,7 +59,11 @@ import java.util.Optional;
  * <p>When the pipeline resolves a pepper, the derived key is passed
  * through {@link PepperApplicator} (HMAC-SHA-256) and the key id is
  * recorded in the envelope; with {@code NoOpPepperService} the provider
- * receives {@link Optional#empty()} and stores the derived key as it is.</p>
+ * receives {@link Optional#empty()} and stores the derived key as it is.
+ * Since 00.85.00 the pepper reference carries no key bytes: the pepper
+ * source computes the tag, on a PKCS#11 token in store mode the token
+ * itself, and an unreachable source ({@link PepperUnavailableException})
+ * passes through to the pipeline instead of becoming a provider error.</p>
  */
 public final class Argon2idPasswordHashProvider implements PasswordHashProvider {
 
@@ -217,6 +222,10 @@ public final class Argon2idPasswordHashProvider implements PasswordHashProvider 
       return new ProviderVerificationResult.ProviderError(
           InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR,
           e.getMessage());
+    } catch (PepperUnavailableException e) {
+      // F26: an unreachable pepper source (a token in store mode) is no provider
+      // error; the pipeline answers it with TEMPORARILY_UNAVAILABLE
+      throw e;
     } catch (RuntimeException e) {
       return new ProviderVerificationResult.ProviderError(
           InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR,

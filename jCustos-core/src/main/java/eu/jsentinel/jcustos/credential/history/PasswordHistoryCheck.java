@@ -88,12 +88,14 @@ public sealed interface PasswordHistoryCheck
     }
 
     /**
-     * @return {@code true} when the cause is load shedding and a retry can
+     * @return {@code true} when the cause is load shedding or, since
+     *         00.85.00, an unreachable pepper source, and a retry can
      *         succeed; {@code false} when the entry stays unverifiable until
      *         the configuration changes
      */
     public boolean transientCondition() {
-      return reason == InternalAuditEventType.VERIFICATION_REJECTED_KDF_LIMIT;
+      return reason == InternalAuditEventType.VERIFICATION_REJECTED_KDF_LIMIT
+          || reason == InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE;
     }
   }
 }

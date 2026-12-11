@@ -22,8 +22,11 @@
  */
 package eu.jsentinel.jcustos.credential.password.pepper;
 
+import com.svenruppert.functional.result.Result;
+
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -41,6 +44,12 @@ import java.util.Optional;
  * <p>When the supplied {@link PepperReference} is absent, the KDF output
  * is returned verbatim — the pepper application is a pure no-op so the
  * envelope shape stays the same.</p>
+ *
+ * <p>Since 00.85.00 a reference may carry no key bytes but a {@link PepperMac}
+ * ({@link PepperReference#computedBy(String, PepperMac)}); the tag is then computed where the
+ * key is kept — a PKCS#11 token, for instance — and this class never sees the key. The
+ * verification pipeline hands out only such references; the tag is the same as with the key
+ * bytes, so hashes made either way verify either way.</p>
  */
 public final class PepperApplicator {
 
@@ -55,6 +64,12 @@ public final class PepperApplicator {
    *
    * <p>The supplied {@code kdfOutput} array is <em>not</em> zeroed
    * here; the caller still owns it.</p>
+   *
+   * @throws PepperUnavailableException when the source of a
+   *         {@linkplain PepperReference#computedBySource() computed} reference cannot compute
+   *         the tag at the moment (since 00.85.00); a provider lets it pass
+   * @throws PepperApplicationException when the key is unknown to its source or refused by the
+   *         HMAC engine
    */
   public static byte[] apply(byte[] kdfOutput, Optional<PepperReference> pepper) {
     Objects.requireNonNull(kdfOutput, "kdfOutput");
@@ -63,23 +78,48 @@ public final class PepperApplicator {
       return kdfOutput.clone();
     }
     PepperReference ref = pepper.get();
-    byte[] keyBytes = ref.copyKey();
-    try {
-      Mac mac;
+    Result<byte[], PepperMacFailure> tag;
+    if (ref.computedBySource()) {
+      tag = Objects.requireNonNull(ref.mac().mac(kdfOutput), "mac result");
+    } else {
+      byte[] keyBytes = ref.copyKey();
       try {
-        mac = Mac.getInstance(HMAC_ALG);
-      } catch (NoSuchAlgorithmException e) {
-        // HmacSHA256 is mandatory in every conformant JCA provider;
-        // refusing to substitute a fallback (CWE-693).
-        throw new PepperApplicationException(
-            "HmacSHA256 unavailable in the current JCA provider");
+        tag = hmac(keyBytes, kdfOutput);
+      } finally {
+        Arrays.fill(keyBytes, (byte) 0);
       }
-      mac.init(new SecretKeySpec(keyBytes, HMAC_ALG));
-      return mac.doFinal(kdfOutput);
-    } catch (java.security.InvalidKeyException e) {
-      throw new PepperApplicationException("pepper key rejected by HMAC");
-    } finally {
-      Arrays.fill(keyBytes, (byte) 0);
+    }
+    if (tag.isSuccess()) {
+      return tag.getOrThrow();
+    }
+    PepperMacFailure failure = tag.fold(ignored -> PepperMacFailure.KEY_REJECTED, f -> f);
+    switch (failure) {
+      case UNAVAILABLE -> throw new PepperUnavailableException();
+      case UNKNOWN_KEY -> throw new PepperApplicationException("pepper key unknown to its source");
+      case KEY_REJECTED -> throw new PepperApplicationException("pepper key rejected by HMAC");
+      default -> throw new PepperApplicationException("pepper tag could not be computed");
+    }
+  }
+
+  /**
+   * {@code HMAC-SHA-256(key, input)} in the JVM; the default of
+   * {@link PepperService#mac(String, byte[])}. The caller owns and zeroes {@code key}.
+   */
+  static Result<byte[], PepperMacFailure> hmac(byte[] key, byte[] input) {
+    Mac mac;
+    try {
+      mac = Mac.getInstance(HMAC_ALG);
+    } catch (NoSuchAlgorithmException e) {
+      // HmacSHA256 is mandatory in every conformant JCA provider;
+      // refusing to substitute a fallback (CWE-693).
+      throw new PepperApplicationException(
+          "HmacSHA256 unavailable in the current JCA provider");
+    }
+    try {
+      mac.init(new SecretKeySpec(key, HMAC_ALG));
+      return Result.success(mac.doFinal(input));
+    } catch (InvalidKeyException | IllegalArgumentException e) {
+      return Result.failure(PepperMacFailure.KEY_REJECTED);
     }
   }
 

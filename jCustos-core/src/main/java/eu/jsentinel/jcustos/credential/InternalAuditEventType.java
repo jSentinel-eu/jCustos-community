@@ -124,5 +124,17 @@ public enum InternalAuditEventType {
    *
    * @since 00.84.30
    */
-  VERIFICATION_FAILED_NEWER_POLICY_VERSION
+  VERIFICATION_FAILED_NEWER_POLICY_VERSION,
+  /**
+   * The pepper source could not compute the pepper tag at the moment, typically
+   * because the PKCS#11 token that holds a key in store mode is unreachable,
+   * removed or logged out (F26, CWE-703, CWE-636). Nothing was evaluated: the
+   * public outcome is {@code TEMPORARILY_UNAVAILABLE}, not
+   * {@code INVALID_CREDENTIALS}, so a caller does not record a failed attempt;
+   * the pipeline logs it at WARN under
+   * {@code credential/verification-system-failure}, at most once per second.
+   *
+   * @since 00.85.00
+   */
+  VERIFICATION_FAILED_PEPPER_UNAVAILABLE
 }

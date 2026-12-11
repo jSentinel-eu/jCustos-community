@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.password;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
@@ -36,8 +37,11 @@ import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashRecord;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfBudgetReport;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLimiter;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperMac;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperMacFailure;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperService;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.password.policy.NewerPolicyVersionException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicyConsistency;
@@ -72,10 +76,14 @@ import java.util.Optional;
  *       {@link ResourceEstimate} of the work to come, covers the rest of
  *       the call, including any dummy KDF taken on failure;</li>
  *   <li><strong>resolvePepper</strong> &mdash; ask the
- *       {@link PepperService} for the stored pepper key; a key id the
- *       service cannot resolve (with {@code NoOpPepperService}: every
+ *       {@link PepperService} whether it holds the stored pepper key
+ *       ({@link PepperService#containsKey(String)}); a key id the
+ *       service does not hold (with {@code NoOpPepperService}: every
  *       key id) fails verification through the dummy path rather than
- *       being silently downgraded;</li>
+ *       being silently downgraded. Since 00.85.00 the provider receives a
+ *       {@link PepperReference} without key bytes, and the tag is computed
+ *       by {@link PepperService#mac(String, byte[])} &mdash; on a PKCS#11
+ *       token in store mode by the token itself;</li>
  *   <li><strong>verify</strong> &mdash; delegate the constant-time
  *       comparison to the provider;</li>
  *   <li><strong>rehashDecision</strong> &mdash; on success, compute
@@ -139,6 +147,20 @@ import java.util.Optional;
  * 00.84.30 the permit was a plain count: sixteen concurrent anonymous
  * Argon2id runs of 64&nbsp;MiB each passed the default limiter and could
  * exhaust a small heap.</p>
+ *
+ * <p><strong>Pepper source unavailable (F26, CWE-703, CWE-636, since
+ * 00.85.00):</strong> when the pepper source cannot compute the tag at the
+ * moment ({@link PepperMacFailure#UNAVAILABLE}, typically an unreachable
+ * PKCS#11 token), nothing was evaluated: verification answers
+ * {@link PublicFailureType#TEMPORARILY_UNAVAILABLE} with
+ * {@link InternalAuditEventType#VERIFICATION_FAILED_PEPPER_UNAVAILABLE}, so a
+ * caller does not count a correct password as a failed attempt, and
+ * {@link #hash(char[])} throws {@link PepperUnavailableException} instead of
+ * writing a hash. The pipeline records the failure itself, so the outcome
+ * holds even for a provider that turns the exception into a provider
+ * error. The WARN line under {@code credential/verification-system-failure}
+ * is written at most once per second, with the number suppressed in
+ * between.</p>
  *
  * <p><strong>Observed and logged outcomes (SB19, CWE-778, CWE-223, since
  * 00.84.30):</strong> every outcome of {@code verify(...)},
@@ -220,6 +242,7 @@ public final class DefaultPasswordHashingService
   private final VerificationCostFloor costFloor;
   private final CredentialVerificationObserver observer;
   private final ShedLogThrottle shedLogThrottle = new ShedLogThrottle();
+  private final ShedLogThrottle pepperLogThrottle = new ShedLogThrottle();
 
   /**
    * Wires the pipeline with a {@link VerificationCostFloor} calibrated
@@ -359,13 +382,33 @@ public final class DefaultPasswordHashingService
         .resolve(policy.preferredProviderId(), policy.preferredAlgorithm())
         .orElseThrow(() -> new IllegalStateException(
             "preferred provider disappeared after construction"));
-    Optional<PepperReference> pepper = resolveActivePepper();
+    Optional<TrackedPepperMac> activeMac = activePepperMac();
+    Optional<PepperReference> pepper = activeMac.map(TrackedPepperMac::reference);
     Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(preferredEstimate(provider));
     if (lease.isEmpty()) {
       throw new KdfLimitExceededException();
     }
     try (KdfExecutionLimiter.Lease l = lease.get()) {
-      return provider.hash(password, policy, pepper);
+      PasswordHashResult result;
+      try {
+        result = provider.hash(password, policy, pepper);
+      } catch (PepperUnavailableException unavailable) {
+        throw unavailable;
+      } catch (RuntimeException failure) {
+        // F26: a provider that wrapped the pepper failure must not hide an unreachable token
+        if (activeMac.map(TrackedPepperMac::unavailable).orElse(false)) {
+          throw new PepperUnavailableException();
+        }
+        throw failure;
+      }
+      if (activeMac.isPresent() && activeMac.get().failure() != null) {
+        // the provider swallowed a failed tag and still produced a hash: never hand it out
+        if (activeMac.get().unavailable()) {
+          throw new PepperUnavailableException();
+        }
+        throw new IllegalStateException("the pepper tag of the new hash could not be computed");
+      }
+      return result;
     }
   }
 
@@ -639,6 +682,16 @@ public final class DefaultPasswordHashingService
               SYSTEM_FAILURE_LOG_KEY, type, suppressed);
         }
       }
+      case VERIFICATION_FAILED_PEPPER_UNAVAILABLE -> {
+        long suppressed = pepperLogThrottle.tryAcquire();
+        if (suppressed != ShedLogThrottle.SUPPRESSED) {
+          logger().warn("{}: type={} pepperKeyId={} suppressedSinceLastLine={}",
+              SYSTEM_FAILURE_LOG_KEY, type,
+              LogFieldScrubber.scrub(
+                  envelope.flatMap(PasswordHashEnvelope::pepperKeyId).orElse("-")),
+              suppressed);
+        }
+      }
       case VERIFICATION_FAILED_DECODE_ERROR -> {
         if (storedHashGiven) {
           logSystemFailure(failed, envelope);
@@ -689,35 +742,43 @@ public final class DefaultPasswordHashingService
       char[] password, PasswordHashRecord record, PasswordHashProvider provider) {
     PasswordHashEnvelope envelope = record.envelope();
 
-    Optional<PepperReference> pepperReference;
+    // F26: the pipeline never asks for key bytes; the provider gets a reference
+    // whose tag the pepper source computes - on a token in store mode, the token.
+    Optional<TrackedPepperMac> pepperMac;
     if (envelope.pepperKeyId().isPresent()) {
       String keyId = envelope.pepperKeyId().get();
-      Optional<byte[]> resolved = pepperService.resolve(keyId);
-      if (resolved.isEmpty()) {
+      if (!pepperService.containsKey(keyId)) {
         dummyService.runDummyKdf(password,
             DummyVerificationContext.PEPPER_KEY_UNKNOWN);
         return failed(
             InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY);
       }
-      try {
-        pepperReference = Optional.of(new PepperReference(keyId, resolved.get()));
-      } catch (IllegalArgumentException e) {
-        dummyService.runDummyKdf(password,
-            DummyVerificationContext.PEPPER_KEY_UNKNOWN);
-        return failed(
-            InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY);
-      } finally {
-        java.util.Arrays.fill(resolved.get(), (byte) 0);
-      }
+      pepperMac = Optional.of(new TrackedPepperMac(pepperService, keyId));
     } else {
-      pepperReference = Optional.empty();
+      pepperMac = Optional.empty();
     }
 
     // One KDF only, whatever the algorithm, provider or parameters of the
     // stored hash (SB18): the difference to the dummy path's cost is evened
     // out by the verification time floor in verify(), not by a second KDF.
-    ProviderVerificationResult providerResult = provider
-        .verify(password, envelope, pepperReference);
+    ProviderVerificationResult providerResult;
+    try {
+      providerResult = provider
+          .verify(password, envelope, pepperMac.map(TrackedPepperMac::reference));
+    } catch (PepperUnavailableException unavailable) {
+      return pepperUnavailable();
+    }
+    // F26: recorded by the pipeline itself, so a provider that turned the
+    // failure into a provider error cannot make an outage a wrong password or a
+    // match; a key that vanished since containsKey (wiped) is an unknown key; a
+    // refused key stays the provider error the provider reported
+    PepperMacFailure macFailure = pepperMac.map(TrackedPepperMac::failure).orElse(null);
+    if (macFailure == PepperMacFailure.UNAVAILABLE) {
+      return pepperUnavailable();
+    }
+    if (macFailure == PepperMacFailure.UNKNOWN_KEY) {
+      return failed(InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY);
+    }
 
     return switch (providerResult) {
       case ProviderVerificationResult.Matched ignored ->
@@ -796,21 +857,78 @@ public final class DefaultPasswordHashingService
         InternalAuditEventType.VERIFICATION_REJECTED_KDF_LIMIT);
   }
 
-  private Optional<PepperReference> resolveActivePepper() {
+  /**
+   * F26 (CWE-703, CWE-636): the pepper source could not compute the tag. Nothing
+   * was evaluated, so the answer is "try again", whatever the password was.
+   */
+  private static CredentialVerificationResult.Failed pepperUnavailable() {
+    return new CredentialVerificationResult.Failed(
+        PublicFailureType.TEMPORARILY_UNAVAILABLE,
+        InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE);
+  }
+
+  private Optional<TrackedPepperMac> activePepperMac() {
     Optional<String> activeKey = pepperService.activeKeyId();
     if (activeKey.isEmpty()) {
       return Optional.empty();
     }
-    Optional<byte[]> resolved = pepperService.resolve(activeKey.get());
-    if (resolved.isEmpty()) {
+    if (!pepperService.containsKey(activeKey.get())) {
       throw new IllegalStateException(
           "active pepper key id does not resolve in the pepper service");
     }
-    byte[] keyBytes = resolved.get();
-    try {
-      return Optional.of(new PepperReference(activeKey.get(), keyBytes));
-    } finally {
-      java.util.Arrays.fill(keyBytes, (byte) 0);
+    return Optional.of(new TrackedPepperMac(pepperService, activeKey.get()));
+  }
+
+  /**
+   * F26: the {@link PepperMac} of one hash or verify call. It asks the pepper
+   * service for the tag and records a failure, so the pipeline can tell an
+   * unreachable source from a wrong password even when a provider folds the
+   * resulting exception into a provider error. A runtime exception of the
+   * source counts as {@link PepperMacFailure#UNAVAILABLE}. Never holds key bytes.
+   */
+  private static final class TrackedPepperMac implements PepperMac {
+
+    private final PepperService service;
+    private final String keyId;
+    private volatile PepperMacFailure failure;
+
+    private TrackedPepperMac(PepperService service, String keyId) {
+      this.service = service;
+      this.keyId = keyId;
+    }
+
+    @Override
+    public Result<byte[], PepperMacFailure> mac(byte[] input) {
+      Result<byte[], PepperMacFailure> tag;
+      try {
+        tag = Objects.requireNonNull(service.mac(keyId, input), "PepperService.mac returned null");
+      } catch (RuntimeException sourceFailure) {
+        // a source that throws instead of answering UNAVAILABLE (or a resolve-only source
+        // whose resolve() fails between containsKey and mac) is an outage, not a wrong
+        // password: recorded here, so no provider can fold it into a provider error. The
+        // throttled WARN of the verification outcome reports it; only the class is logged.
+        HasLogger.staticLogger().debug(
+            "credential/pepper-source-failure: pepperKeyId={} exception={}",
+            LogFieldScrubber.scrub(keyId), sourceFailure.getClass().getName());
+        failure = PepperMacFailure.UNAVAILABLE;
+        return Result.failure(PepperMacFailure.UNAVAILABLE);
+      }
+      if (tag.isFailure()) {
+        failure = tag.fold(ignored -> PepperMacFailure.KEY_REJECTED, f -> f);
+      }
+      return tag;
+    }
+
+    PepperReference reference() {
+      return PepperReference.computedBy(keyId, this);
+    }
+
+    PepperMacFailure failure() {
+      return failure;
+    }
+
+    boolean unavailable() {
+      return failure == PepperMacFailure.UNAVAILABLE;
     }
   }
 

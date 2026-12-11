@@ -45,6 +45,7 @@ import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
@@ -95,7 +96,8 @@ import java.util.Optional;
  *       KDF limiter sheds ({@link DefaultPasswordHashingService.KdfLimitExceededException})
  *       → {@code VerificationUnavailable}, the answer of a shed verification,
  *       so that it does not single out a right guess of the current password
- *       (since 00.84.00).</li>
+ *       (since 00.84.00); likewise a hash whose pepper source cannot compute
+ *       the tag ({@code PepperUnavailableException}, since 00.85.00).</li>
  *   <li>Compare-and-swap the encoded hash with the original envelope as
  *       witness, through {@link CredentialStore#replaceSecretIfCurrent}: the
  *       change time is recorded and a compromise marker cleared in the same
@@ -388,6 +390,10 @@ public final class PasswordChangeService implements HasLogger {
       // current password that the guess was right - a wrong guess ends above as
       // CurrentPasswordRejected - while nothing changed. "Try again later" is the answer a
       // shed verification of any password gets; nothing is written, nobody is notified.
+      return unavailable(account);
+    } catch (PepperUnavailableException pepperUnavailable) {
+      // F26 (CWE-703): the pepper source - a token in store mode - could not compute the tag
+      // of the new hash. Same answer as a shed hash: try again later, nothing written.
       return unavailable(account);
     }
 

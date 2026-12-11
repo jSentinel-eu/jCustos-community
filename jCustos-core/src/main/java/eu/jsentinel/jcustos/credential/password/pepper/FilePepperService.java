@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.password.pepper;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.nio.file.Path;
@@ -116,6 +117,16 @@ public final class FilePepperService implements PepperService {
   @Override
   public Optional<byte[]> resolve(String keyId) {
     return keys.resolve(keyId);
+  }
+
+  @Override
+  public boolean containsKey(String keyId) {
+    return keys.containsKey(keyId);
+  }
+
+  @Override
+  public Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
+    return keys.mac(keyId, input);
   }
 
   /**

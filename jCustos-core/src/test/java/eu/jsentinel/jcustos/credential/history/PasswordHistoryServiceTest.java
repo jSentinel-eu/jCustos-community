@@ -273,4 +273,13 @@ class PasswordHistoryServiceTest {
     assertSame(PasswordHistoryCheck.NotReused.INSTANCE,
         f.service.check("bob", SecretValue.ofString("hunter222"), PasswordHistoryPolicy.disabled()));
   }
+
+  @Test
+  @DisplayName("F26: an unreachable pepper source is a transient condition, like load shedding")
+  void pepperUnavailableIsTransient() {
+    assertTrue(new PasswordHistoryCheck.Indeterminate(
+        InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE).transientCondition());
+    assertFalse(new PasswordHistoryCheck.Indeterminate(
+        InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY).transientCondition());
+  }
 }
