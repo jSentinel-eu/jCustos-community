@@ -47,6 +47,12 @@ final class LegacyStorageFixtures {
   static final String WRITTEN_BY_00_84_00_BEFORE_REMEMBER_ME_MARKS =
       "written-by-00.84.00-before-remember-me-marks";
 
+  /**
+   * Written with the released 00.84.30 artefacts: rate-limit buckets whose events are one list,
+   * the layout from 00.84.00 to 00.84.30, before SB85 stored them in chunks.
+   */
+  static final String RATE_LIMIT_LISTS_WRITTEN_BY_00_84_30 = "written-by-00.84.30-rate-limit-lists";
+
   /** An application root holding credential records of 00.83.00 - no security store. */
   static final String CREDENTIAL_RECORDS_WRITTEN_BY_00_83_00 = "written-by-00.83.00-credential-records";
 

@@ -90,7 +90,12 @@ import static java.util.Objects.requireNonNull;
  * A new key writes one segment of its table, a changed value its own slot —
  * until 00.84.00 each mutation rewrote the whole map of its store. A storage
  * written in that earlier layout is moved over when it is opened; the
- * releases before 00.84.00 cannot read it afterwards.</p>
+ * releases before 00.84.00 cannot read it afterwards. Since 00.85.00 the
+ * same holds one level further down for the events of a rate-limit key
+ * (SB85): they are stored in chunks, and an admission writes one chunk
+ * instead of all events of its key. Rate-limit buckets stored before are
+ * converted when the storage is opened; the releases before 00.85.00
+ * cannot read them afterwards.</p>
  *
  * <h2>Bounds</h2>
  * <p>The stores whose keys arrive with requests — sessions, remember-me
@@ -139,6 +144,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * files changed underneath it (SB58): most likely another process wrote to the directory.
    */
   static final String STORAGE_DIVERGED_CODE = "persistence/storage-diverged";
+
+  /**
+   * Stable code of the log line that reports rate-limit buckets of a storage written before
+   * 00.85.00 moved to the layout of chunks when the storage was opened (SB85).
+   */
+  static final String RATE_LIMIT_LAYOUT_MIGRATED_CODE = "persistence/rate-limit-layout-migrated";
 
   /**
    * An Eclipse-Store manager that was started together with the lock of its directory (SB58).
@@ -235,6 +246,33 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
           + " security store. Nothing was changed.");
     }
     attach(root.tables);
+    adoptEarlierRateLimitBuckets();
+  }
+
+  /**
+   * SB85: converts the rate-limit buckets stored before 00.85.00, whose events were one list
+   * that every admission wrote as a whole, into the layout of chunks. Runs once, when a storage
+   * holding such buckets is opened, under the write lock and in one transaction: it writes the
+   * events of those buckets one more time, afterwards an admission writes one chunk. Nothing
+   * else reads the earlier list, so no read path has to know both layouts.
+   */
+  private void adoptEarlierRateLimitBuckets() {
+    int adopted = write(() -> {
+      int count = 0;
+      for (RateLimitBucket bucket : root.tables.rateLimitBuckets.values()) {
+        if (bucket.adoptEarlierLayout()) {
+          markChanged(bucket); // its new chunks are new objects and are written with it
+          count++;
+        }
+      }
+      return count;
+    });
+    if (adopted > 0) {
+      logger().info("{}: the events of {} rate-limit keys were moved to the layout of 00.85.00,"
+          + " in which an admission writes one chunk instead of all events of its key (SB85);"
+          + " releases before 00.85.00 cannot read the rate-limit store of this storage any more",
+          RATE_LIMIT_LAYOUT_MIGRATED_CODE, adopted);
+    }
   }
 
   /**
@@ -365,8 +403,9 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     }
     earlier.rateLimitEvents.forEach((key, instants) -> {
       RateLimitBucket bucket = new RateLimitBucket();
-      bucket.events.addAll(instants);
-      bucket.events.sort(null);
+      List<Instant> ascending = new ArrayList<>(instants);
+      ascending.sort(null);
+      bucket.appendAll(ascending); // a new bucket: written with the tables
       tables.rateLimitBuckets.put(key, bucket);
     });
     earlier.securityVersions.forEach(tables.securityVersions::put);
@@ -800,6 +839,16 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * Returns the Eclipse-Store-backed {@link RateLimitStore}. Admission is
    * atomic (JS-SEC-118). Bounded in keys and in events per key: dead buckets
    * go first, then the key used least recently.
+   *
+   * <p>Write volume (SB85, since 00.85.00): the events of a key are stored in
+   * chunks, and an admitted event writes one of them - at most 64 references -
+   * plus, now and then, the list of chunks or the few fields of the key's
+   * bucket, whatever the limit. Until 00.85.00 every admission wrote all events
+   * of its key: a key at the highest limit of 10 000 events per window cost some
+   * 400 MB of writes to fill and some 80 kB per further admission, the pattern
+   * JS-SEC-125 removed from the maps. Buckets stored before are converted when
+   * the storage is opened, logged with {@value #RATE_LIMIT_LAYOUT_MIGRATED_CODE};
+   * releases before 00.85.00 cannot read them afterwards.</p>
    *
    * <p>Every call returns a new adapter, but all of them work on the one
    * table of this storage (SB10): a key means the same bucket through each of

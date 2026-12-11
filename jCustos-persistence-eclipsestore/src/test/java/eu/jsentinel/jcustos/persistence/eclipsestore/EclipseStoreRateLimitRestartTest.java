@@ -31,6 +31,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -130,6 +131,44 @@ class EclipseStoreRateLimitRestartTest {
       RateLimitStore.Admission refused = reopened.rateLimitStore().tryAdmit(KEY, T0, since, 3);
       assertEquals(false, refused.admitted(), "a restart must not hand out a fresh budget");
       assertEquals(3, refused.eventsInWindow());
+    }
+  }
+
+  @Test
+  @DisplayName("SB85: a full window spread over several chunks with a skipped head survives a close/reopen")
+  void chunkedWindowSurvivesRestart() {
+    Duration hour = Duration.ofHours(1);
+    int limit = 300;
+    Instant slid = T0.plus(hour).plusMillis(10_500);
+    Instant blockedUntil = T0.plus(Duration.ofHours(2));
+    RateLimitStore.Admission before;
+    long retentionBefore;
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(tempDir)) {
+      RateLimitStore store = storage.rateLimitStore();
+      for (int i = 0; i < limit; i++) {
+        assertTrue(store.tryAdmit(KEY, T0.plusSeconds(i), T0.plusSeconds(i).minus(hour), limit)
+            .admitted());
+      }
+      // the window slides past the first eleven events: they are skipped, not rewritten
+      before = store.tryAdmit(KEY, slid, slid.minus(hour), limit);
+      assertTrue(before.admitted());
+      assertEquals(limit - 10, before.eventsInWindow());
+      assertEquals(11, storage.tables().rateLimitBuckets.get(KEY).headSkip);
+      store.block(KEY, blockedUntil);
+      retentionBefore = storage.tables().rateLimitBuckets.get(KEY).retentionMillis;
+    }
+    try (EclipseStoreJCustosStorage reopened = EclipseStoreJCustosStorage.openAt(tempDir)) {
+      EclipseStoreRateLimitChunkTest.assertInvariants(reopened);
+      RateLimitStore store = reopened.rateLimitStore();
+      assertEquals(limit - 10, store.countSince(KEY, slid.minus(hour)));
+      assertEquals(retentionBefore, reopened.tables().rateLimitBuckets.get(KEY).retentionMillis);
+      assertEquals(Optional.of(blockedUntil), store.blockedUntil(KEY));
+
+      RateLimitStore.Admission refused = store.tryAdmit(KEY, slid, slid.minus(hour), limit - 10);
+      assertEquals(false, refused.admitted(), "a restart must not hand out a fresh budget");
+      assertEquals(before.eventsInWindow(), refused.eventsInWindow());
+      assertEquals(before.oldestInWindow(), refused.oldestInWindow());
+      assertEquals(Optional.of(T0.plusSeconds(11)), refused.oldestInWindow());
     }
   }
 

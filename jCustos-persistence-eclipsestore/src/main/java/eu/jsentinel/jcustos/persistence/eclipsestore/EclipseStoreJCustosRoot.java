@@ -39,7 +39,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Package-private container for everything an Eclipse-Store-backed
@@ -255,13 +257,53 @@ final class EclipseStoreJCustosRoot {
 
   /**
    * The events of one rate-limit key (JS-SEC-118) and, since 00.84.00, its block.
-   * A list in ascending order, not a set: two requests in the same clock tick are
+   * A sequence in ascending order, not a set: two requests in the same clock tick are
    * two events.
+   *
+   * <h2>Events in chunks (SB85, since 00.85.00)</h2>
+   * <p>Until 00.85.00 the events were one list, {@link #events}, and every admission wrote
+   * it as a whole - 8 bytes for every event already in the window. Filling a window of
+   * 10 000 events wrote some 400 MB, and in a full window every admission wrote some
+   * 80 kB: the pattern JS-SEC-125 removed from the maps, one level further down. The events
+   * now live in {@link #eventChunks} of at most {@value #EVENTS_PER_CHUNK}; the head of the
+   * first chunk that left the window is skipped ({@link #headSkip}) until the whole chunk
+   * has left it. An admission writes the chunk it changed, every
+   * {@value #EVENTS_PER_CHUNK}th one also the list of chunks, and a pruned head the few
+   * fields of the bucket - an amount that does not depend on the limit.</p>
+   *
+   * <p>A stored type: its name and its non-transient fields are part of the stored format.
+   * The methods that change the events report every object they change in place to the sink
+   * they are handed; the caller holds the storage's write lock.</p>
    */
   static final class RateLimitBucket {
 
-    /** Event instants, ascending; equal instants are kept. */
-    final ArrayList<Instant> events = new ArrayList<>(4);
+    /** Events per chunk; an admission writes at most this many references (SB85). */
+    static final int EVENTS_PER_CHUNK = 64;
+
+    /** Capacity of the first chunk; most keys never see more than a few events. */
+    private static final int FIRST_CHUNK_CAPACITY = 4;
+
+    /**
+     * Event instants, ascending, in the layout before 00.85.00: one list that every admission
+     * wrote as a whole. Kept, with its name and type, because Eclipse Store maps a stored
+     * bucket to this class field by field. {@code null} in a bucket created since 00.85.00;
+     * {@link #adoptEarlierLayout()} moves a loaded list into {@link #eventChunks} and drops it.
+     */
+    ArrayList<Instant> events;
+
+    /**
+     * Event instants, ascending; equal instants are kept (SB85, since 00.85.00). No chunk is
+     * empty and none holds more than {@value #EVENTS_PER_CHUNK}; the events of the bucket are
+     * their concatenation without the first {@link #headSkip}. {@code null} in a bucket stored
+     * before 00.85.00 until {@link #adoptEarlierLayout()} has converted it.
+     */
+    ArrayList<ArrayList<Instant>> eventChunks = new ArrayList<>(1);
+
+    /**
+     * Events at the head of the first chunk that were dropped but are still stored there;
+     * smaller than the size of the first chunk, {@code 0} while there is none (SB85).
+     */
+    int headSkip;
 
     /**
      * The widest window, in milliseconds, a policy has applied to this key
@@ -288,6 +330,230 @@ final class EclipseStoreJCustosRoot {
     }
 
     /**
+     * Converts a bucket stored before 00.85.00 (SB85): the events of {@link #events} move into
+     * chunks and the list is dropped. The new chunks are new objects and are written with the
+     * bucket, which the caller has to store.
+     *
+     * @return {@code true} when the bucket was in the earlier layout and has been converted
+     */
+    boolean adoptEarlierLayout() {
+      if (events == null && eventChunks != null) {
+        return false; // the layout of 00.85.00
+      }
+      // Eclipse Store fills a loaded bucket field by field without running its initialisers:
+      // a bucket stored before has no chunks. Should they exist anyway, they are empty.
+      if (eventChunks == null) {
+        eventChunks = new ArrayList<>(1);
+        headSkip = 0;
+      }
+      if (events != null) {
+        ArrayList<Instant> ascending = new ArrayList<>(events);
+        ascending.sort(null); // ascending already; the sort only guards the invariant
+        appendAll(ascending);
+      }
+      events = null;
+      return true;
+    }
+
+    /**
+     * Appends {@code ascending} to a bucket that is not stored yet or is stored as a whole by
+     * the caller; nothing is reported.
+     */
+    void appendAll(Iterable<Instant> ascending) {
+      for (Instant at : ascending) {
+        insertEvent(at, unreported -> { });
+      }
+    }
+
+    // ── reads ──────────────────────────────────────────────────────────
+
+    /** @return the number of events */
+    int eventCount() {
+      int count = -headSkip;
+      for (ArrayList<Instant> chunk : eventChunks) {
+        count += chunk.size();
+      }
+      return count;
+    }
+
+    boolean hasEvents() {
+      return !eventChunks.isEmpty();
+    }
+
+    /** @return the oldest event; {@code null} when there is none */
+    Instant oldestEvent() {
+      return eventChunks.isEmpty() ? null : eventChunks.get(0).get(headSkip);
+    }
+
+    /** @return the newest event; {@code null} when there is none */
+    Instant newestEvent() {
+      if (eventChunks.isEmpty()) {
+        return null;
+      }
+      ArrayList<Instant> last = eventChunks.get(eventChunks.size() - 1);
+      return last.get(last.size() - 1);
+    }
+
+    /** @return the number of events before {@code bound} */
+    int countBefore(Instant bound) {
+      int count = -headSkip;
+      for (int index = 0; index < eventChunks.size(); index++) {
+        ArrayList<Instant> chunk = eventChunks.get(index);
+        if (!chunk.get(chunk.size() - 1).isBefore(bound)) {
+          return count + firstAtOrAfter(chunk, index == 0 ? headSkip : 0, bound);
+        }
+        count += chunk.size();
+      }
+      return count;
+    }
+
+    // ── writes; the caller holds the write lock ────────────────────────
+
+    /**
+     * Inserts {@code at} behind every event that is not later, keeping the events ascending.
+     * When time moves forward - the usual case - the event goes to the last chunk; an event
+     * out of order goes to the chunk that holds its place, which is split when it overflows.
+     *
+     * @param changed receives every object changed in place
+     */
+    void insertEvent(Instant at, Consumer<Object> changed) {
+      int chunks = eventChunks.size();
+      ArrayList<Instant> last = chunks == 0 ? null : eventChunks.get(chunks - 1);
+      if (last == null || !last.get(last.size() - 1).isAfter(at)) {
+        if (last == null || last.size() >= EVENTS_PER_CHUNK) {
+          // a key that filled a chunk is busy: its next chunk gets the full capacity at once
+          last = new ArrayList<>(last == null ? FIRST_CHUNK_CAPACITY : EVENTS_PER_CHUNK);
+          eventChunks.add(last);
+          changed.accept(eventChunks);
+        }
+        last.add(at);
+        changed.accept(last);
+        return;
+      }
+      // the first chunk whose newest event is later than at holds its place
+      int low = 0;
+      int high = chunks;
+      while (low < high) {
+        int mid = (low + high) >>> 1;
+        ArrayList<Instant> chunk = eventChunks.get(mid);
+        if (chunk.get(chunk.size() - 1).isAfter(at)) {
+          high = mid;
+        } else {
+          low = mid + 1;
+        }
+      }
+      ArrayList<Instant> chunk = eventChunks.get(low);
+      chunk.add(firstAfter(chunk, low == 0 ? headSkip : 0, at), at);
+      changed.accept(chunk);
+      if (chunk.size() > EVENTS_PER_CHUNK) {
+        split(low, changed);
+      }
+    }
+
+    /**
+     * Drops the events before {@code bound}. Chunks that left as a whole are removed from the
+     * list of chunks; within the first chunk only {@link #headSkip} moves, so the chunk itself
+     * is not written again.
+     *
+     * @param changed receives every object changed in place
+     * @return the number of events dropped
+     */
+    int dropEventsBefore(Instant bound, Consumer<Object> changed) {
+      int skipBefore = headSkip;
+      int dropped = 0;
+      boolean chunkRemoved = false;
+      while (!eventChunks.isEmpty()) {
+        ArrayList<Instant> first = eventChunks.get(0);
+        if (first.get(first.size() - 1).isBefore(bound)) {
+          dropped += first.size() - headSkip;
+          eventChunks.remove(0);
+          headSkip = 0;
+          chunkRemoved = true;
+          continue;
+        }
+        int kept = firstAtOrAfter(first, headSkip, bound);
+        dropped += kept - headSkip;
+        headSkip = kept;
+        break;
+      }
+      if (chunkRemoved) {
+        changed.accept(eventChunks);
+      }
+      if (headSkip != skipBefore) {
+        changed.accept(this);
+      }
+      return dropped;
+    }
+
+    /**
+     * Drops the oldest event; the bucket must have one.
+     *
+     * @param changed receives every object changed in place
+     */
+    void dropOldestEvent(Consumer<Object> changed) {
+      headSkip++;
+      if (headSkip >= eventChunks.get(0).size()) {
+        eventChunks.remove(0);
+        headSkip = 0;
+        changed.accept(eventChunks);
+      }
+      changed.accept(this);
+    }
+
+    /** Splits the chunk at {@code index}, which holds one event more than a chunk may. */
+    private void split(int index, Consumer<Object> changed) {
+      ArrayList<Instant> chunk = eventChunks.get(index);
+      if (index == 0 && headSkip > 0) {
+        chunk.subList(0, headSkip).clear(); // the dropped head would otherwise fill the lower half
+        headSkip = 0;
+        changed.accept(this);
+        if (chunk.size() <= EVENTS_PER_CHUNK) {
+          return;
+        }
+      }
+      int half = chunk.size() / 2;
+      List<Instant> upperHalf = chunk.subList(half, chunk.size());
+      ArrayList<Instant> upper = new ArrayList<>(EVENTS_PER_CHUNK);
+      upper.addAll(upperHalf);
+      upperHalf.clear();
+      eventChunks.add(index + 1, upper);
+      changed.accept(chunk);
+      changed.accept(eventChunks);
+    }
+
+    /** @return index of the first event at or after {@code bound} from {@code from} on */
+    private static int firstAtOrAfter(List<Instant> chunk, int from, Instant bound) {
+      int low = from;
+      int high = chunk.size();
+      while (low < high) {
+        int mid = (low + high) >>> 1;
+        if (chunk.get(mid).isBefore(bound)) {
+          low = mid + 1;
+        } else {
+          high = mid;
+        }
+      }
+      return low;
+    }
+
+    /** @return index of the first event later than {@code at} from {@code from} on */
+    private static int firstAfter(List<Instant> chunk, int from, Instant at) {
+      int low = from;
+      int high = chunk.size();
+      while (low < high) {
+        int mid = (low + high) >>> 1;
+        if (chunk.get(mid).isAfter(at)) {
+          high = mid;
+        } else {
+          low = mid + 1;
+        }
+      }
+      return low;
+    }
+
+    // ── expiry ─────────────────────────────────────────────────────────
+
+    /**
      * @return the instant from which this bucket can no longer influence a decision: its
      *     events are out of every window applied to it and its block has ended
      */
@@ -299,7 +565,8 @@ final class EclipseStoreJCustosRoot {
     }
 
     private Instant eventsDeadAt() {
-      if (events.isEmpty()) {
+      Instant newest = newestEvent();
+      if (newest == null) {
         return Instant.MIN;
       }
       if (retentionMillis <= 0) {
@@ -307,7 +574,7 @@ final class EclipseStoreJCustosRoot {
       }
       try {
         // one millisecond of slack: an event exactly at the window start still counts
-        return events.get(events.size() - 1).plusMillis(retentionMillis).plusMillis(1);
+        return newest.plusMillis(retentionMillis).plusMillis(1);
       } catch (DateTimeException | ArithmeticException beyondTheTimeline) {
         return Instant.MAX;
       }

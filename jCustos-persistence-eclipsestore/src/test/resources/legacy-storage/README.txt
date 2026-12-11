@@ -1,5 +1,5 @@
-Storage directories in the layout of the releases before JS-SEC-125 (00.84.00)
-==============================================================================
+Storage directories in the layouts of earlier releases (before JS-SEC-125 in 00.84.00, before SB85 in 00.85.00)
+=============================================================================================================
 
 LegacyStorageCompatibilityTest copies these directories to a temporary directory and opens them
 with the current code. They prove that a security store written by an earlier release still opens,
@@ -19,6 +19,16 @@ keeps every record and works afterwards.
       before the table of remember-me "invalid before" marks (JS-SEC-129, exit review XR07) was
       added to EclipseStoreJCustosRoot.Tables; run with the argument "with-revoke-all".
       Opened by RememberMeMarkLayoutCompatibilityTest.
+
+  written-by-00.84.30-rate-limit-lists/
+      written with the released artefacts eu.jsentinel:jCustos-core:00.84.30 and
+      eu.jsentinel:jCustos-persistence-eclipsestore:00.84.30 (Eclipse Store 4.1.0) by
+      RateLimitListFixtureWriter (source next to this file, as .txt): rate-limit buckets whose
+      events are one list - the layout of 00.84.00 to 00.84.30, before SB85 stored them in chunks.
+      Four keys: 200 admissions under a limit of 200 an hour, three admissions with a block, three
+      recorded events (two at one instant), and a block without events.
+      Opened by RateLimitChunkLayoutCompatibilityTest. Run like LegacyStorageFixtureWriter below,
+      without an argument.
 
 These were produced by LegacyStorageFixtureWriter (source next to this file, kept as .txt so that it
 is not compiled with the tests; it uses the public API only). Synthetic data only.

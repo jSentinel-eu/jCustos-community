@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitWindowSharing;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -63,8 +64,17 @@ import static java.util.Objects.requireNonNull;
  *       removes them.</li>
  * </ul>
  *
- * <p>An admitted event writes the key's event list; a refused request writes
- * nothing unless it pruned.</p>
+ * <h2>Write volume per admission (SB85, since 00.85.00)</h2>
+ * <p>An admitted event writes one chunk of the key's events - at most
+ * {@value RateLimitBucket#EVENTS_PER_CHUNK} references - and, once per
+ * {@value RateLimitBucket#EVENTS_PER_CHUNK} events, the list of the key's chunks; pruning
+ * writes the few fields of the bucket, or the list of chunks when whole chunks left the
+ * window. A refused request writes nothing unless it pruned. The amount does not depend on
+ * the limit. Until 00.85.00 the events of a key were one list that every admission wrote as a
+ * whole: filling a window of {@link InMemoryRateLimitStore#DEFAULT_MAX_EVENTS_PER_KEY} events
+ * wrote some 400 MB, and every admission in the full window some 80 kB - the pattern
+ * JS-SEC-125 removed from the maps, one level further down. A bucket stored before 00.85.00 is
+ * converted when the storage is opened; see {@link EclipseStoreJCustosStorage}.</p>
  *
  * <h2>One bucket, one window (SB10, since 00.84.30)</h2>
  * <p>Every adapter {@link EclipseStoreJCustosStorage#rateLimitStore()} returns works on
@@ -114,6 +124,10 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
   }
 
   /**
+   * The events of a key are stored in chunks (SB85, since 00.85.00), so the bound costs memory
+   * and disk space, but not write volume: an admission writes at most one chunk of
+   * {@value RateLimitBucket#EVENTS_PER_CHUNK} references, however many events the key holds.
+   *
    * @return the most events kept under one key; {@code InMemoryRateLimitPolicy} refuses a
    *         larger limit at construction (XR08, 00.84.00)
    */
@@ -132,11 +146,11 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
         addBucket(key, at, withEvent(at, 0L));
         return;
       }
-      insertInOrder(bucket.events, at);
-      if (bucket.events.size() > maxEventsPerKey) {
-        bucket.events.remove(0); // the oldest event of the key makes room
+      // changed in place: the bucket reports what it changed (R002, SB85)
+      bucket.insertEvent(at, storage::markChanged);
+      if (bucket.eventCount() > maxEventsPerKey) {
+        bucket.dropOldestEvent(storage::markChanged); // the oldest event of the key makes room
       }
-      storage.markChanged(bucket.events); // changed in place (R002)
     });
   }
 
@@ -160,12 +174,8 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
           bucket.narrowerWindowReported = true; // SB10: once per bucket
           widerBefore[0] = bucket.retentionMillis;
         }
-        int stale = firstAtOrAfter(bucket.events, since);
-        if (stale > 0) {
-          bucket.events.subList(0, stale).clear(); // outside the window
-          storage.markChanged(bucket.events);
-        }
-        current = bucket.events.size();
+        bucket.dropEventsBefore(since, storage::markChanged); // outside the window
+        current = bucket.eventCount();
       }
       if (current >= limit || current >= maxEventsPerKey) {
         if (bucket == null) {
@@ -179,8 +189,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
         addBucket(key, at, withEvent(at, windowMillis(at, since)));
         return new Admission(true, 1, Optional.of(at));
       }
-      insertInOrder(bucket.events, at);
-      storage.markChanged(bucket.events);
+      bucket.insertEvent(at, storage::markChanged);
       rememberWindow(bucket, windowMillis(at, since));
       return new Admission(true, current + 1, oldestEvent(bucket));
     });
@@ -198,7 +207,7 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
     requireNonNull(since, "since must not be null");
     return storage.read(() -> {
       RateLimitBucket bucket = storage.tables().rateLimitBuckets.get(key);
-      return bucket == null ? 0 : bucket.events.size() - firstAtOrAfter(bucket.events, since);
+      return bucket == null ? 0 : bucket.eventCount() - bucket.countBefore(since);
     });
   }
 
@@ -227,25 +236,22 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
     return storage.write(() -> {
       int[] purged = {0};
       StoredTable<RateLimitKey, RateLimitBucket> buckets = storage.tables().rateLimitBuckets;
+      // what the purge changes in a bucket is stored only when the bucket stays
+      List<Object> changedInPlace = new ArrayList<>(2);
       buckets.removeIf((key, bucket) -> {
         if (!key.scope().startsWith(scopePrefix)) {
           return false;
         }
-        int stale = firstAtOrAfter(bucket.events, cutoff);
-        if (stale > 0) {
-          bucket.events.subList(0, stale).clear();
-          purged[0] += stale;
-        }
+        changedInPlace.clear();
+        purged[0] += bucket.dropEventsBefore(cutoff, changedInPlace::add);
         boolean blockEnded = bucket.blockedUntil != null && bucket.blockedUntil.isBefore(cutoff);
         if (blockEnded) {
           bucket.blockedUntil = null;
         }
-        if (bucket.events.isEmpty() && bucket.blockedUntil == null) {
+        if (!bucket.hasEvents() && bucket.blockedUntil == null) {
           return true;
         }
-        if (stale > 0) {
-          storage.markChanged(bucket.events);
-        }
+        changedInPlace.forEach(storage::markChanged);
         if (blockEnded) {
           storage.markChanged(bucket);
           buckets.noteDeadline(bucket.deadAt()); // without its block the bucket dies sooner
@@ -370,16 +376,16 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
     return true;
   }
 
-  /** @return a new bucket holding {@code firstEvent} */
+  /** @return a new bucket holding {@code firstEvent}; it is written as a whole when it is added */
   private static RateLimitBucket withEvent(Instant firstEvent, long windowMillis) {
     RateLimitBucket bucket = new RateLimitBucket();
-    bucket.events.add(firstEvent);
+    bucket.appendAll(List.of(firstEvent));
     bucket.retentionMillis = windowMillis;
     return bucket;
   }
 
   private static Optional<Instant> oldestEvent(RateLimitBucket bucket) {
-    return bucket.events.isEmpty() ? Optional.empty() : Optional.of(bucket.events.get(0));
+    return Optional.ofNullable(bucket.oldestEvent());
   }
 
   /** @return the window {@code [since, at]} in milliseconds, rounded up; 0 when there is none */
@@ -417,40 +423,5 @@ final class EclipseStoreRateLimitStore implements RateLimitStore, HasLogger {
         ? now.plus(SWEEP_INTERVAL)
         : Instant.MAX;
     storage.tables().rateLimitBuckets.dropDead(now);
-  }
-
-  /** Inserts {@code at} behind every event that is not later, keeping the list ascending. */
-  private static void insertInOrder(List<Instant> events, Instant at) {
-    int size = events.size();
-    if (size == 0 || !events.get(size - 1).isAfter(at)) {
-      events.add(at); // the usual case: time moves forward
-      return;
-    }
-    int low = 0;
-    int high = size;
-    while (low < high) {
-      int mid = (low + high) >>> 1;
-      if (events.get(mid).isAfter(at)) {
-        high = mid;
-      } else {
-        low = mid + 1;
-      }
-    }
-    events.add(low, at);
-  }
-
-  /** @return index of the first event at or after {@code bound}; the list size when there is none */
-  private static int firstAtOrAfter(List<Instant> events, Instant bound) {
-    int low = 0;
-    int high = events.size();
-    while (low < high) {
-      int mid = (low + high) >>> 1;
-      if (events.get(mid).isBefore(bound)) {
-        low = mid + 1;
-      } else {
-        high = mid;
-      }
-    }
-    return low;
   }
 }

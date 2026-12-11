@@ -1,0 +1,57 @@
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
+import eu.jsentinel.jcustos.ratelimiting.RateLimitKey;
+import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+
+/**
+ * Writes the storage directory that {@code RateLimitChunkLayoutCompatibilityTest} opens: rate-limit
+ * buckets in the layout before SB85, where the events of a key were one list. It uses the public
+ * API of the persistence module only and is run against the released 00.84.30 artefacts, whose
+ * bucket layout is the one of 00.84.00 to 00.84.30. Synthetic data only.
+ * Usage: {@code RateLimitListFixtureWriter <empty directory>}.
+ */
+public final class RateLimitListFixtureWriter {
+
+  static final Instant T0 = Instant.parse("2026-03-01T08:00:00Z");
+  static final TenantId ACME = new TenantId("acme");
+  static final Duration HOUR = Duration.ofHours(1);
+
+  private RateLimitListFixtureWriter() {
+  }
+
+  public static void main(String[] args) {
+    Path directory = Path.of(args[0]);
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(directory)) {
+      RateLimitStore store = storage.rateLimitStore();
+
+      // 200 admissions a second apart under a limit of 200 an hour: the window is full
+      RateLimitKey importer = new RateLimitKey(TenantId.DEFAULT, "api-client:importer");
+      for (int i = 0; i < 200; i++) {
+        Instant at = T0.plusSeconds(i);
+        if (!store.tryAdmit(importer, at, at.minus(HOUR), 200).admitted()) {
+          throw new IllegalStateException("admission " + i + " refused");
+        }
+      }
+
+      // three admissions and a block until two hours after T0
+      RateLimitKey client = new RateLimitKey(TenantId.DEFAULT, "ip:203.0.113.5");
+      for (int i = 0; i < 3; i++) {
+        store.tryAdmit(client, T0.plusSeconds(i), T0.plusSeconds(i).minusSeconds(60), 5);
+      }
+      store.block(client, T0.plus(Duration.ofHours(2)));
+
+      // events recorded without an admission - no window known - two of them at one instant
+      RateLimitKey bob = new RateLimitKey(ACME, "subject:bob");
+      store.recordEvent(bob, T0.plusSeconds(10));
+      store.recordEvent(bob, T0.plusSeconds(10));
+      store.recordEvent(bob, T0.plusSeconds(5));
+
+      // a block without any event
+      store.block(new RateLimitKey(ACME, "ip:198.51.100.77"), T0.plus(HOUR));
+    }
+  }
+}

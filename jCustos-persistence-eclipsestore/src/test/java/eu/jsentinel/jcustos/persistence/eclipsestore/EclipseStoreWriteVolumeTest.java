@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.ratelimiting.InMemoryRateLimitStore;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitKey;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
 import eu.jsentinel.jcustos.session.JCustosVersion;
@@ -39,6 +40,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.function.IntConsumer;
@@ -145,6 +147,42 @@ class EclipseStoreWriteVolumeTest {
       long admissions = growth(0, OPERATIONS, i -> store.tryAdmit(
           busy, T0.plusSeconds(i), T0.plusSeconds(i).minusSeconds(60), 100));
       assertWithinBudget("admissions on one key", admissions);
+    }
+  }
+
+  /**
+   * SB85 (CWE-770, CWE-400, CWE-407): until 00.85.00 the events of one key were one list, and
+   * every admission rewrote it - 8 bytes per event already in the window. Filling a window of
+   * 10 000 wrote some 400 MB, and once it was full every further admission wrote some 80 kB.
+   * Now an admission writes one chunk of at most
+   * {@value EclipseStoreJCustosRoot.RateLimitBucket#EVENTS_PER_CHUNK} events and the fields of
+   * the bucket.
+   */
+  @Test
+  @DisplayName("SB85: one key filled to the highest limit of 10 000 an hour, then 1 000 admissions in the full window")
+  void rateLimitKeyAtTheHighestLimit() {
+    int limit = InMemoryRateLimitStore.DEFAULT_MAX_EVENTS_PER_KEY;
+    Duration window = Duration.ofHours(1);
+    RateLimitKey key = new RateLimitKey(TenantId.DEFAULT, "api-client:bulk-importer");
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(tempDir)) {
+      RateLimitStore store = storage.rateLimitStore();
+      long filled = growth(0, limit, i -> {
+        Instant at = T0.plusMillis(100L * i);
+        assertTrue(store.tryAdmit(key, at, at.minus(window), limit).admitted(), "admission " + i);
+      });
+      assertTrue(filled < 8_000_000L,
+          "filling the window of 10 000 wrote " + filled + " bytes - before SB85 some 400 MB");
+
+      // every admission now pushes the oldest event out of the window: the window stays full
+      long full = growth(0, 1_000, i -> {
+        Instant at = T0.plus(window).plusMillis(100L * i + 1);
+        RateLimitStore.Admission admission = store.tryAdmit(key, at, at.minus(window), limit);
+        assertTrue(admission.admitted(), "admission " + i + " in the full window");
+        assertEquals(limit, admission.eventsInWindow());
+        assertEquals(Optional.of(T0.plusMillis(100L * (i + 1))), admission.oldestInWindow());
+      });
+      assertTrue(full < 1_000_000L,
+          "1 000 admissions in the full window wrote " + full + " bytes - before SB85 some 80 MB");
     }
   }
 
