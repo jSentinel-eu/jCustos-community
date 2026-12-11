@@ -111,7 +111,9 @@ public interface PepperService {
    *
    * @param keyId the key id
    * @param input the KDF output; not modified and not retained
-   * @return the 32-byte tag, owned by the caller; or {@link PepperMacFailure#UNKNOWN_KEY} for a
+   * @return the 32-byte tag, owned by the caller (a tag of any other length than {@link PepperApplicator#TAG_BYTES} is refused: the hashing pipeline
+   *         records it as {@link PepperMacFailure#KEY_REJECTED}, {@code hash} refuses and
+   *         {@code verify} reports a provider error, never a match); or {@link PepperMacFailure#UNKNOWN_KEY} for a
    *         key id the source does not hold, {@link PepperMacFailure#KEY_REJECTED} when the
    *         HMAC engine refuses the key, {@link PepperMacFailure#UNAVAILABLE} when the source
    *         cannot compute it at the moment

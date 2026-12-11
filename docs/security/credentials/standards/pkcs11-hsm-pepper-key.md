@@ -32,6 +32,17 @@ custom source that obtains key bytes elsewhere (a secret manager, say)
 loads them into an `InMemoryPepperService` and delegates both methods to
 it.
 
+A successful tag must be exactly 32 bytes long
+(`PepperApplicator.TAG_BYTES`, the output length of HMAC-SHA-256). Since
+the pipeline no longer computes the HMAC itself, it checks the length of
+what a source answers (RF09): a shorter or longer tag is zeroed and refused like a key the HMAC engine rejects — `hash(..)` throws
+`IllegalStateException` and writes no hash, `verify(..)` answers
+`INVALID_CREDENTIALS` with `VERIFICATION_FAILED_PROVIDER_ERROR`, never a
+match. Without the check a source that answered with one byte of the
+digest made one wrong password in 256 verify. The shipped sources always
+answer with 32 bytes; a source that answers with a constant 32-byte value
+is not detected by the check.
+
 Until 00.84.x the interface had `resolve(keyId)`, which returned a copy
 of the key, and the HMAC was always computed inside the JVM;
 `PepperReference` was `(keyId, byte[] key)` with `copyKey()`. Both were

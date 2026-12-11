@@ -112,6 +112,27 @@ class PepperReferenceTest {
   }
 
   @Test
+  @DisplayName("RF09: PepperApplicator takes a tag only at the 32 bytes of HMAC-SHA-256 and zeroes a wrong one")
+  void applicatorRefusesATagOfTheWrongLength() {
+    byte[] kdfOutput = {1, 2, 3};
+    for (int length : new int[] {0, 1, 31, 33, 64}) {
+      byte[] wrong = new byte[length];
+      Arrays.fill(wrong, (byte) 0x7f);
+      PepperApplicator.PepperApplicationException refused = assertThrows(
+          PepperApplicator.PepperApplicationException.class,
+          () -> PepperApplicator.apply(kdfOutput, Optional.of(
+              new PepperReference("k1", input -> Result.success(wrong)))),
+          "a tag of " + length + " bytes must not be compared");
+      assertEquals("pepper tag has the wrong length", refused.getMessage());
+      assertArrayEquals(new byte[length], wrong, "the refused tag is zeroed");
+    }
+    byte[] exact = new byte[PepperApplicator.TAG_BYTES];
+    Arrays.fill(exact, (byte) 0x7f);
+    assertSame(exact, PepperApplicator.apply(kdfOutput, Optional.of(
+        new PepperReference("k1", input -> Result.success(exact)))));
+  }
+
+  @Test
   @DisplayName("F26-1: the shipped sources answer without key bytes; NoOp holds nothing")
   void shippedSourcesAnswerWithoutKeyBytes() {
     InMemoryPepperService keys = InMemoryPepperService.withActiveKey("k1", key32());

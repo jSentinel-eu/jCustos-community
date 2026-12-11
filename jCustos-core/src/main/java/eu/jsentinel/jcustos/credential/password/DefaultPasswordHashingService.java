@@ -37,6 +37,7 @@ import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashRecord;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfBudgetReport;
 import eu.jsentinel.jcustos.credential.password.limiter.KdfExecutionLimiter;
 import eu.jsentinel.jcustos.credential.password.limiter.SemaphoreKdfExecutionLimiter;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperApplicator;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperMac;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperMacFailure;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
@@ -399,6 +400,12 @@ public final class DefaultPasswordHashingService
         // F26: a provider that wrapped the pepper failure must not hide an unreachable token
         if (activeMac.map(TrackedPepperMac::unavailable).orElse(false)) {
           throw new PepperUnavailableException();
+        }
+        // RF09: a recorded tag failure (unknown key, refused key, tag of the wrong length)
+        // surfaces the same way whatever exception the provider wrapped it in
+        if (activeMac.isPresent() && activeMac.get().failure() != null) {
+          throw new IllegalStateException(
+              "the pepper tag of the new hash could not be computed", failure);
         }
         throw failure;
       }
@@ -780,6 +787,12 @@ public final class DefaultPasswordHashingService
     if (macFailure == PepperMacFailure.UNKNOWN_KEY) {
       return failed(InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY);
     }
+    // RF09: a refused key or a tag of the wrong length is never a match, and not a wrong
+    // password either - even behind a provider that ignored the failure
+    if (macFailure == PepperMacFailure.KEY_REJECTED
+        && !(providerResult instanceof ProviderVerificationResult.ProviderError)) {
+      return failed(InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR);
+    }
 
     return switch (providerResult) {
       case ProviderVerificationResult.Matched ignored ->
@@ -885,7 +898,11 @@ public final class DefaultPasswordHashingService
    * service for the tag and records a failure, so the pipeline can tell an
    * unreachable source from a wrong password even when a provider folds the
    * resulting exception into a provider error. A runtime exception of the
-   * source counts as {@link PepperMacFailure#UNAVAILABLE}. Never holds key bytes.
+   * source counts as {@link PepperMacFailure#UNAVAILABLE}; a successful answer
+   * whose tag is {@code null} or not {@link PepperApplicator#TAG_BYTES} long
+   * counts as {@link PepperMacFailure#KEY_REJECTED} (RF09) and is handed on
+   * unchanged, so {@link PepperApplicator} refuses it with its own message.
+   * Never holds key bytes.
    */
   private static final class TrackedPepperMac implements PepperMac {
 
@@ -916,6 +933,12 @@ public final class DefaultPasswordHashingService
       }
       if (tag.isFailure()) {
         failure = tag.fold(ignored -> PepperMacFailure.KEY_REJECTED, f -> f);
+      } else if (tag.fold(t -> t == null || t.length != PepperApplicator.TAG_BYTES,
+          ignored -> false)) {
+        // RF09: a third-party source that answers with a truncated or missing tag
+        HasLogger.staticLogger().debug(
+            "credential/pepper-tag-wrong-length: pepperKeyId={}", LogFieldScrubber.scrub(keyId));
+        failure = PepperMacFailure.KEY_REJECTED;
       }
       return tag;
     }

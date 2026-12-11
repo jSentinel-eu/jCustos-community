@@ -42,7 +42,9 @@ public interface PepperMac {
 
   /**
    * @param input the KDF output to tag; not modified and not retained
-   * @return the 32-byte tag, or why it could not be computed
+   * @return the 32-byte tag, or why it could not be computed; {@link PepperApplicator} refuses a
+   *         tag of any other length than
+   *         {@link PepperApplicator#TAG_BYTES} and treats it as a refused key (since 00.85.00)
    */
   Result<byte[], PepperMacFailure> mac(byte[] input);
 }

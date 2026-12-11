@@ -247,6 +247,14 @@ that cannot compute a tag fails closed: verification answers `TEMPORARILY_UNAVAI
 password change is refused — never "wrong password" and never a hash without pepper. Handles are taken once at
 `load()`; after a token is re-inserted the application must restart.
 
+Since the pipeline no longer computes the tag itself, it checks the length of the tag a source answers with
+(exit review RF09): `PepperApplicator` accepts a successful `mac` only as exactly `PepperApplicator.TAG_BYTES`
+(32) bytes and zeroes and refuses a shorter or longer one; `DefaultPasswordHashingService` records it as
+`PepperMacFailure.KEY_REJECTED`, so `hash(..)` throws `IllegalStateException` and verification answers
+`VERIFICATION_FAILED_PROVIDER_ERROR`, never a match. Without the check a custom source that answered with a
+truncated tag (one byte, a hex prefix) let one wrong password in 256 verify. The shipped sources always answer with
+32 bytes.
+
 **Acceptance:** `SoftHsmPkcs11PepperTest` ran against SoftHSM 2.7.0 through `SunPKCS11` on 11 December 2026 (not
 skipped): store mode by default, the refused load without length confirmation, copy mode refusing the
 non-extractable key, `requireStoreComputation()` accepting the token, tags equal to the JVM HMAC, and

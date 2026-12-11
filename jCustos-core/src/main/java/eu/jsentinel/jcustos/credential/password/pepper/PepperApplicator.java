@@ -23,12 +23,14 @@
 package eu.jsentinel.jcustos.credential.password.pepper;
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -47,10 +49,25 @@ import java.util.Optional;
  * <p>Since 00.85.00 a reference carries no key bytes but a {@link PepperMac}; the tag is
  * computed where the key is kept — a PKCS#11 token, for instance — and this class never sees
  * the key. The tag is the same HMAC as before, so hashes made with 00.84 verify unchanged.</p>
+ *
+ * <p>Because the tag is no longer computed here, its length is checked here: a successful
+ * {@link PepperMac} answer must be a tag of exactly {@link #TAG_BYTES} bytes, the output length
+ * of HMAC-SHA-256. A source that answers with a shorter or longer tag is refused
+ * with a {@link PepperApplicationException} (RF09): a truncated tag would otherwise shrink the
+ * space a wrong password has to hit, down to one in 256 for a one-byte tag.</p>
  */
 public final class PepperApplicator {
 
   private static final String HMAC_ALG = "HmacSHA256";
+
+  /**
+   * The length of every pepper tag in bytes: the output length of HMAC-SHA-256. A
+   * {@link PepperMac} that answers with a tag of any other length is refused (RF09).
+   *
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static final int TAG_BYTES = 32;
 
   private PepperApplicator() {
   }
@@ -65,7 +82,8 @@ public final class PepperApplicator {
    * @throws PepperUnavailableException when the source cannot compute the tag at the moment
    *         (since 00.85.00); a provider lets it pass
    * @throws PepperApplicationException when the key is unknown to its source or refused by the
-   *         HMAC engine
+   *         HMAC engine, or when the source answers with a tag that is not
+   *         exactly {@link #TAG_BYTES} bytes long (since 00.85.00; the wrong tag is zeroed)
    */
   public static byte[] apply(byte[] kdfOutput, Optional<PepperReference> pepper) {
     Objects.requireNonNull(kdfOutput, "kdfOutput");
@@ -76,7 +94,7 @@ public final class PepperApplicator {
     Result<byte[], PepperMacFailure> tag =
         Objects.requireNonNull(pepper.get().mac().mac(kdfOutput), "mac result");
     if (tag.isSuccess()) {
-      return tag.getOrThrow();
+      return checkedTag(tag.getOrThrow());
     }
     PepperMacFailure failure = tag.fold(ignored -> PepperMacFailure.KEY_REJECTED, f -> f);
     switch (failure) {
@@ -85,6 +103,20 @@ public final class PepperApplicator {
       case KEY_REJECTED -> throw new PepperApplicationException("pepper key rejected by HMAC");
       default -> throw new PepperApplicationException("pepper tag could not be computed");
     }
+  }
+
+  /**
+   * RF09: the tag of a {@link PepperMac} that computes it outside this class is taken only at
+   * the length of HMAC-SHA-256. Fails closed: a wrong tag is zeroed and never compared.
+   */
+  private static byte[] checkedTag(byte[] tag) {
+    if (tag != null && tag.length == TAG_BYTES) {
+      return tag;
+    }
+    if (tag != null) {
+      Arrays.fill(tag, (byte) 0);
+    }
+    throw new PepperApplicationException("pepper tag has the wrong length");
   }
 
   /**
