@@ -921,6 +921,14 @@ den Server nicht mehr an.
 - `DemoUserStore` leitet Schlüssel nicht mehr unter seinem Monitor ab; parallele Anmeldungen
   warten nicht aufeinander. Wurde der Hash während der Prüfung ersetzt, ist das kein Urteil
   (`CredentialVerificationUnavailableException`, `503` mit `Retry-After`).
+- RF06 (CWE-367, CWE-613): Der Login nimmt den Versions-Snapshot des Tokens, bevor er das
+  Konto liest. Rollenwechsel und Löschen ändern zuerst das Konto und erhöhen danach die
+  Version; seit die Handler parallel laufen, konnte ein Login zwischen beiden Lesevorgängen ein
+  Token mit der alten Rolle und der neuen Version erhalten. Jetzt ist eine Änderung entweder im
+  gelesenen Konto sichtbar, oder das Token ist veraltet und wird bei der ersten Verwendung mit
+  `401 SessionStale` abgewiesen; das gilt auch für ein gelöschtes und unter demselben Namen neu
+  angelegtes Konto. Scheitert der Versionsspeicher beim Snapshot, gilt das wie jede andere
+  gescheiterte Prüfung als Fehlversuch (`401`); die Prüfgenehmigung wird freigegeben.
 
 Migration: keine Bibliotheks-API betroffen. Clients mit Rümpfen über 64 KiB oder Feldern über
 256 Zeichen erhalten `413` bzw. `400`; CLI und `demo-vaadin-rest-client` senden nur kleine

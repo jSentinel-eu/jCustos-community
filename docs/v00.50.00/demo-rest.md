@@ -196,6 +196,16 @@ not be moved into `jSentinel-core`, `jSentinel-vaadin`, or `jSentinel-rest`.
 - `DemoUserStore` no longer derives keys while holding its monitor, so sign-ins do not wait
   for each other. When the stored hash was replaced while a password was being checked, the
   check is no verdict (`503` with `Retry-After`).
+- Because handlers now run in parallel, the sign-in takes the token's security-version
+  snapshot before it reads the account (RF06, CWE-367, CWE-613). A role change or a deletion
+  changes the account first and bumps the version second, so a sign-in in flight either sees
+  the change in the account it reads or receives a token that is already stale and refused
+  with `401 SessionStale` on first use - also when the name has been taken by a new account
+  meanwhile. Before 00.85.00 the snapshot followed the account read; once the handlers ran in
+  parallel (SB74), a demotion or deletion between the two reads let the token keep the old
+  role. A version store that fails while the snapshot is taken is handled like any other
+  failed credential check: the attempt counts as failed and is answered with `401`, and the
+  credential-check permit is released.
 
 To copy the pattern into a server of your own: give the `HttpServer` an executor of its own,
 read the body only after routing and only up to a limit, and bound every blocking read and

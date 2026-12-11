@@ -602,6 +602,12 @@ public final class DemoHandlers {
    * SB74 (CWE-400, CWE-770), since 00.85.00: a user name longer than
    * {@link #MAX_FIELD_LENGTH} characters or with a control character is a {@code 400} - no
    * rate-limit key, attempt counter, abuse event, audit event or log line is created for it.
+   * <p>
+   * RF06 (CWE-367, CWE-613), since 00.85.00: the token's security-version snapshot is taken
+   * before the account is read. A role change or a deletion that runs while the login is in
+   * flight therefore either shows in the account the token is issued for, or leaves the
+   * token stale - it is refused with {@code 401 SessionStale} on its first use and never
+   * carries the old role at the new version.
    */
   public void login(RestRequest request, RestResponse response) {
     RestAuditCorrelation.run(request, () -> loginInScope(request, response));
@@ -682,8 +688,24 @@ public final class DemoHandlers {
       }
       case CredentialCheckGate.Admission.Entered entered -> permit = entered;
     }
+    JCustosVersion snapshot;
     Optional<DemoUser> user;
     try {
+      // RF06 (CWE-367, CWE-613): the version snapshot is taken before the account is read.
+      // setUserRole and deleteUser change the account first and bump the version second, and
+      // handlers run in parallel since SB74. A bump after this snapshot leaves the token
+      // stale at once; a change before it is already visible in the account read below.
+      // Before 00.85.00 the snapshot followed the account read, and once the handlers ran in
+      // parallel a demotion or deletion between the two reads let the token carry the old
+      // role at the new version. current() only reads, so an unknown user name leaves no
+      // entry behind; a blank name is no account (createUser refuses it) and no SubjectId
+      // either - it is answered like any unknown name below. The read sits inside this try:
+      // a store that throws is closed out like any other failed check - the permit is
+      // released and the reservation and the abuse admission are reported back once.
+      snapshot = username.isBlank()
+          ? JCustosVersion.INITIAL
+          : securityVersionStore.current(
+              new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(username)));
       user = userStore.authenticate(username, password);
     } catch (CredentialVerificationUnavailableException unavailable) {
       // JS-SEC-126 (CWE-703): the KDF limiter shed the verification. That is no verdict on
@@ -726,8 +748,6 @@ public final class DemoHandlers {
     }
     abuseDetection.complete(abuseContext, AttemptOutcome.SUCCESS);
     DemoUser u = user.get();
-    JCustosVersion snapshot = securityVersionStore.current(
-        new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(u.username())));
     String token = tokenStore.issue(u, snapshot);
     // JS-SEC-117 (CWE-522): the audit trail names the session by its reference - the token
     // is a credential and is returned to its owner in this response only.
