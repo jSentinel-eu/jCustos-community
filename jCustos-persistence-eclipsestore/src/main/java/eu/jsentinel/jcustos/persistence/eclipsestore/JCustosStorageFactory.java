@@ -103,8 +103,9 @@ public final class JCustosStorageFactory {
    *                                  validation codes if {@code parent}
    *                                  exists and is not a writable
    *                                  directory
-   * @throws IllegalStateException    {@code persistence/storage-permissions} or
-   *                                  {@code persistence/foreign-root}, see
+   * @throws IllegalStateException    {@code persistence/storage-permissions},
+   *                                  {@code persistence/foreign-root} or
+   *                                  {@code persistence/storage-pair-backup-incomplete}, see
    *                                  {@link #openAt(Path, StorageLayout, int)}
    */
   public static JCustosStoragePair openAt(Path parent, StorageLayout layout) {
@@ -134,7 +135,10 @@ public final class JCustosStorageFactory {
    *                                  another storage of this JVM — holds the framework or the app
    *                                  directory open, {@code persistence/storage-lock-failed} when
    *                                  a directory lock cannot be taken (SB58); nothing is left
-   *                                  open then
+   *                                  open then; {@code persistence/storage-pair-backup-incomplete}
+   *                                  when {@code parent} is the target of a pair backup that did
+   *                                  not finish - it still holds the marker
+   *                                  {@code .jcustos-backup-in-progress} (RF04, since 00.85.00)
    * @since 00.84.00
    */
   public static JCustosStoragePair openAt(Path parent, StorageLayout layout,
@@ -143,6 +147,9 @@ public final class JCustosStorageFactory {
     Objects.requireNonNull(layout, "layout");
     CapacityBound.requirePositiveCapacity(maxEntriesPerStore);
     ensureParentIsWritableDirectory(parent);
+    // RF04: the target of a pair backup that did not finish is refused before anything is
+    // created or restricted - with the default layout its marker sits in the parent only
+    StorageTreeHardening.requireNoUnfinishedPairBackup(parent);
     // JS-SEC-136 (CWE-367): the app storage starts at the directory the check resolved
     Path appDir = hardenStorageTree(parent, layout);
 

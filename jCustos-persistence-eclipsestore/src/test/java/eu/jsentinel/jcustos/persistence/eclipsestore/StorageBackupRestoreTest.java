@@ -27,6 +27,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -201,6 +202,8 @@ class StorageBackupRestoreTest {
     }
     assertTrue(Files.isDirectory(written.resolve(StorageLayout.DEFAULT.frameworkSubdir())));
     assertTrue(Files.isDirectory(written.resolve(StorageLayout.DEFAULT.appSubdir())));
+    assertFalse(Files.exists(written.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER),
+        LinkOption.NOFOLLOW_LINKS), "a finished backup no longer carries the marker (RF04)");
     try (JCustosStoragePair restored = JCustosStorageFactory.openAt(written)) {
       assertEquals(Set.of(ADMIN), restored.framework().roleAssignmentStore().findRoles(ALICE));
       assertEquals(List.of("alice"), restored.app().root(), "the app half - the user directory");
@@ -219,6 +222,8 @@ class StorageBackupRestoreTest {
       pair.app().storeRoot();
       pair.backupTo(backup);
     }
+    assertFalse(Files.exists(backup.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER),
+        LinkOption.NOFOLLOW_LINKS), "a finished backup no longer carries the marker (RF04)");
     try (JCustosStoragePair restored = JCustosStorageFactory.openAt(backup, legacy)) {
       assertEquals(Set.of(ADMIN), restored.framework().roleAssignmentStore().findRoles(ALICE));
       assertEquals(List.of("bob"), restored.app().root());
@@ -256,13 +261,15 @@ class StorageBackupRestoreTest {
     JCustosStoragePair pair = JCustosStorageFactory.openAt(parent);
     try {
       IllegalStateException incomplete = assertThrows(IllegalStateException.class,
-          () -> pair.backupTo(backup, pair::close));
+          () -> pair.backupTo(backup, () -> { }, pair::close));
       assertTrue(incomplete.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
           incomplete.getMessage());
       assertTrue(Files.isDirectory(backup.resolve(StorageLayout.DEFAULT.frameworkSubdir())),
           "the first half stays where it was written - the caller discards the target");
       assertFalse(Files.exists(backup.resolve(StorageLayout.DEFAULT.appSubdir())),
           "the application half was never started on a closed pair");
+      assertTrue(Files.exists(backup.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER)),
+          "the incomplete backup keeps its marker (RF04)");
     } finally {
       pair.close(); // idempotent
     }
@@ -284,7 +291,7 @@ class StorageBackupRestoreTest {
         }
       };
       IllegalStateException incomplete = assertThrows(IllegalStateException.class,
-          () -> pair.backupTo(backup, linkTheAppHalfAway));
+          () -> pair.backupTo(backup, () -> { }, linkTheAppHalfAway));
       assertTrue(incomplete.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
           incomplete.getMessage());
       assertTrue(incomplete.getCause().getMessage().startsWith("persistence/backup-permissions"),
@@ -292,6 +299,118 @@ class StorageBackupRestoreTest {
       assertEquals(List.of(), everythingBelow(elsewhere), "nothing was exported through the link");
       assertTrue(pair.app().isRunning(), "the pair itself is unharmed and stays open");
     }
+  }
+
+  @Test
+  @DisplayName("RF04: a failure of the first half is reported as incomplete, the target is marked and refused by openAt")
+  void pairFirstHalfFailureIsIncompleteAndMarked() throws IOException {
+    Path parent = base.resolve("data");
+    Path backup = base.resolve("pair-backup");
+    Path frameworkHalf = backup.resolve(StorageLayout.DEFAULT.frameworkSubdir());
+    try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent)) {
+      pair.framework().roleAssignmentStore().assignRole(ALICE, ADMIN);
+      // the framework half finds its directory occupied - a stand-in for a failure in the export
+      Runnable occupyTheFrameworkHalf = () -> {
+        try {
+          Files.createDirectories(frameworkHalf);
+          Files.writeString(frameworkHalf.resolve("partial.dat"), "x");
+        } catch (IOException e) {
+          throw new IllegalStateException(e);
+        }
+      };
+      IllegalStateException incomplete = assertThrows(IllegalStateException.class,
+          () -> pair.backupTo(backup, occupyTheFrameworkHalf, () -> { }));
+      assertTrue(incomplete.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+          incomplete.getMessage());
+      assertTrue(incomplete.getCause() instanceof StorageExceptionBackupFullBackupTargetNotEmpty,
+          String.valueOf(incomplete.getCause()));
+      assertTrue(pair.app().isRunning(), "the pair itself is unharmed and stays open");
+    }
+    Path marker = backup.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER);
+    assertTrue(Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS),
+        "the incomplete backup carries the marker");
+    if (isPosix()) {
+      assertEquals(PosixFilePermissions.fromString("rw-------"),
+          Files.getPosixFilePermissions(marker, LinkOption.NOFOLLOW_LINKS), "owner-only marker");
+    }
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> JCustosStorageFactory.openAt(backup, StorageLayout.DEFAULT));
+    assertTrue(refused.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+        refused.getMessage());
+    assertFalse(Files.exists(backup.resolve(StorageLayout.DEFAULT.appSubdir())),
+        "the refused open created nothing - no fresh, empty half next to the partial one");
+  }
+
+  @Test
+  @DisplayName("RF04: with the framework half at the target itself, a first half that wrote something and failed is marked afterwards")
+  void legacyLayoutFirstHalfFailureIsMarkedAfterwards() {
+    StorageLayout legacy = new StorageLayout(".", "users");
+    Path parent = base.resolve("data");
+    Path backup = base.resolve("pair-backup");
+    try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent, legacy)) {
+      // a first half that has written part of the export when the disk runs full
+      Runnable partialWriteThenFailure = () -> {
+        try {
+          Files.createDirectories(backup);
+          Files.writeString(backup.resolve("partial.dat"), "x");
+        } catch (IOException e) {
+          throw new IllegalStateException(e);
+        }
+        throw new IllegalStateException("simulated I/O failure: no space left on device");
+      };
+      IllegalStateException incomplete = assertThrows(IllegalStateException.class,
+          () -> pair.backupTo(backup, partialWriteThenFailure, () -> { }));
+      assertTrue(incomplete.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+          incomplete.getMessage());
+      assertTrue(incomplete.getCause().getMessage().startsWith("simulated I/O failure"),
+          String.valueOf(incomplete.getCause()));
+    }
+    assertTrue(Files.exists(backup.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER)));
+    IllegalStateException pairRefused = assertThrows(IllegalStateException.class,
+        () -> JCustosStorageFactory.openAt(backup, legacy));
+    assertTrue(pairRefused.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+        pairRefused.getMessage());
+    IllegalStateException halfRefused = assertThrows(IllegalStateException.class,
+        () -> EclipseStoreJCustosStorage.openAt(backup));
+    assertTrue(halfRefused.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+        "the framework half opened on its own is refused as well: " + halfRefused.getMessage());
+  }
+
+  @Test
+  @DisplayName("RF04: with the app half at the target itself, a failed second half leaves a marked target that openAt refuses")
+  void appAtTargetSecondHalfFailureIsMarked() {
+    StorageLayout appAtParent = new StorageLayout("fw", ".");
+    Path parent = base.resolve("data");
+    Path backup = base.resolve("pair-backup");
+    JCustosStoragePair pair = JCustosStorageFactory.openAt(parent, appAtParent);
+    try {
+      IllegalStateException incomplete = assertThrows(IllegalStateException.class,
+          () -> pair.backupTo(backup, () -> { }, pair::close));
+      assertTrue(incomplete.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+          incomplete.getMessage());
+    } finally {
+      pair.close(); // idempotent
+    }
+    assertTrue(Files.exists(backup.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER)));
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> JCustosStorageFactory.openAt(backup, appAtParent));
+    assertTrue(refused.getMessage().startsWith(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE),
+        refused.getMessage());
+    assertFalse(Files.exists(backup.resolve("fw")), "no fresh, empty framework half was created");
+  }
+
+  @Test
+  @DisplayName("RF04: a target refused before anything was written is not marked and keeps its content")
+  void refusedTargetIsNotMarked() throws IOException {
+    StorageLayout legacy = new StorageLayout(".", "users");
+    Path target = Files.createDirectory(base.resolve("used"));
+    Path resident = Files.writeString(target.resolve("resident.txt"), "x");
+    try (JCustosStoragePair pair = JCustosStorageFactory.openAt(base.resolve("data"), legacy)) {
+      assertThrows(StorageExceptionBackupFullBackupTargetNotEmpty.class, () -> pair.backupTo(target));
+    }
+    assertEquals("x", Files.readString(resident));
+    assertFalse(Files.exists(target.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER)),
+        "a target that held something of its own is left exactly as it was");
   }
 
   @Test
@@ -312,6 +431,10 @@ class StorageBackupRestoreTest {
   }
 
   // ── helpers ────────────────────────────────────────────────────────
+
+  private boolean isPosix() {
+    return base.getFileSystem().supportedFileAttributeViews().contains("posix");
+  }
 
   private void assumePosix() {
     assumeTrue(base.getFileSystem().supportedFileAttributeViews().contains("posix"),

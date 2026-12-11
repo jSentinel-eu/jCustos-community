@@ -22,10 +22,17 @@ import org.eclipse.store.afs.nio.types.NioFileSystem;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 import org.eclipse.store.storage.exceptions.StorageExceptionBackupFullBackupTargetNotEmpty;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Linked-lifecycle handle around two Eclipse-Store storages opened at
@@ -123,14 +130,29 @@ public record JCustosStoragePair(
   /** Stable code of the log line that reports a finished backup of the pair. */
   static final String PAIR_BACKUP_WRITTEN_CODE = "persistence/storage-pair-backup-written";
 
-  /** Stable code of the failure of a pair backup that left only one half in its target. */
+  /**
+   * Stable code of the failure of a pair backup that left an incomplete backup in its target, and
+   * of the refusal to open a directory that still carries {@link #BACKUP_IN_PROGRESS_MARKER}.
+   */
   static final String PAIR_BACKUP_INCOMPLETE_CODE = "persistence/storage-pair-backup-incomplete";
+
+  /**
+   * RF04: name of the owner-only file a pair backup keeps in its target while it runs. A
+   * directory that holds it is the target of a backup that did not finish and is refused by
+   * every open ({@link StorageTreeHardening#requireNoUnfinishedPairBackup(Path)}).
+   */
+  static final String BACKUP_IN_PROGRESS_MARKER = ".jcustos-backup-in-progress";
 
   private static final String BACKUP_PERMISSIONS_CODE = "persistence/backup-permissions";
   private static final String APP_BACKUP_DESCRIPTION =
       "the backup holds the application data of the storage pair, its user directory included";
   private static final String CURRENT_DIRECTORY = ".";
   private static final String PARENT_DIRECTORY = "..";
+  private static final Set<PosixFilePermission> OWNER_ONLY_FILE =
+      PosixFilePermissions.fromString("rw-------");
+  private static final String MARKER_TEXT = "A jCustos storage-pair backup is being written into"
+      + " this directory. If this file remains, the backup did not finish: it is incomplete and"
+      + " must not be restored. Discard the directory.\n";
 
   /**
    * Writes an online backup of both storages of the pair into {@code targetDirectory}, in the
@@ -147,12 +169,28 @@ public record JCustosStoragePair(
    * the other. Take the backup at a quiet time, or stop the application and copy the parent
    * directory, when the two halves have to agree to the last write.</p>
    *
-   * <p><strong>A failed backup is incomplete.</strong> When the second half fails after the
-   * first was written, the target keeps the first half: it is no longer empty, and it would open
-   * as a pair with one half missing - for instance a framework storage without its users. The
-   * call then throws {@code persistence/storage-pair-backup-incomplete} with the cause; discard
-   * that target and repeat the backup into a new directory. Nothing is deleted on the caller's
-   * behalf.</p>
+   * <p><strong>A failed backup is incomplete.</strong> Once the target holds anything of the
+   * backup, every failure - of the first half as of the second, an I/O error, a refused
+   * sub-directory, the pair closed meanwhile - throws {@code persistence/storage-pair-backup-incomplete}
+   * with the cause and logs the same code at ERROR. The target keeps what was written: it is no
+   * longer empty, and opened as a pair it could show one half missing - for instance a fresh,
+   * empty framework storage next to the users. Discard that target and repeat the backup into a
+   * new directory; nothing is deleted on the caller's behalf. A failure before anything was
+   * written - a refused or non-empty target, a closed pair - is thrown as it is.</p>
+   *
+   * <p><strong>The marker of a backup in progress (RF04).</strong> The target carries the
+   * owner-only file {@code .jcustos-backup-in-progress} while the backup runs; it is removed only
+   * after both halves were written and the target was verified to be still owner-only.
+   * {@link JCustosStorageFactory#openAt(Path, StorageLayout)} - and every jCustos storage opened
+   * at a directory holding the marker - refuses such a target with
+   * {@code persistence/storage-pair-backup-incomplete}, so that a scheduled job that logs the
+   * failure and carries on does not leave a directory behind that a later restore would open.
+   * With the default layout the marker is written before the first half. With a layout that
+   * places one half at the target itself ({@code "."}) Eclipse Store needs the target empty for
+   * that half, so the marker follows it - right after it, or after its failure once it has
+   * written something. Only a process that ends abruptly during that first half leaves a target
+   * without the marker; the rule above - restore only a target whose backup call returned
+   * normally - still applies.</p>
    *
    * <p><strong>Closing during a backup.</strong> The pair is checked to be open - its flag and
    * the application manager - before the first half and again before the second. Only the
@@ -168,8 +206,9 @@ public record JCustosStoragePair(
    * @param targetDirectory directory the backup of the pair is written into
    * @return the real path of the backup - the parent to open it at
    * @throws IllegalStateException when the pair is closed,
-   *     {@code persistence/storage-pair-backup-incomplete} when the second half failed after
-   *     the first was written (the target holds an incomplete backup and has to be discarded),
+   *     {@code persistence/storage-pair-backup-incomplete} when a half failed after the target
+   *     received anything of the backup (the target holds an incomplete backup, carries the
+   *     marker {@code .jcustos-backup-in-progress} and has to be discarded),
    *     {@value StorageBackup#BACKUP_TARGET_IN_STORAGE_CODE} when the target lies inside a
    *     storage directory of the pair or contains one, {@code persistence/backup-permissions}
    *     when the target or a half of the backup is not the process user's own owner-only
@@ -179,35 +218,48 @@ public record JCustosStoragePair(
    * @since 00.85.00
    */
   public Path backupTo(Path targetDirectory) {
-    return backupTo(targetDirectory, () -> { });
+    return backupTo(targetDirectory, () -> { }, () -> { });
   }
 
   /**
-   * Test seam of {@link #backupTo(Path)}: {@code betweenHalves} runs after the first half was
-   * written and before the second is started.
+   * Test seam of {@link #backupTo(Path)}: {@code beforeFirstHalf} runs right before the first
+   * half is written - after the marker with the default layout - and its failure counts as one
+   * of the first half; {@code betweenHalves} runs after the first half was written and before
+   * the second is started.
    */
-  Path backupTo(Path targetDirectory, Runnable betweenHalves) {
+  Path backupTo(Path targetDirectory, Runnable beforeFirstHalf, Runnable betweenHalves) {
     Objects.requireNonNull(targetDirectory, "targetDirectory must not be null");
+    Objects.requireNonNull(beforeFirstHalf, "beforeFirstHalf must not be null");
     Objects.requireNonNull(betweenHalves, "betweenHalves must not be null");
     requireOpen();
     requireNameInsideTarget(layout.frameworkSubdir());
     requireNameInsideTarget(layout.appSubdir());
     List<Path> storages = framework.storageDirectories();
-    StorageBackup.requireOutsideStorage(StorageBackup.resolvedPath(targetDirectory), storages);
+    Path resolvedTarget = StorageBackup.resolvedPath(targetDirectory);
+    StorageBackup.requireOutsideStorage(resolvedTarget, storages);
     Path written;
     if (CURRENT_DIRECTORY.equals(layout.frameworkSubdir())) {
-      // the framework storage is the target itself and needs it empty: it goes first
-      written = framework.backupTo(targetDirectory);
-      completeBackup(written, betweenHalves,
+      // the framework storage is the target itself and needs it empty: it goes first, the
+      // marker follows it
+      written = firstHalfAtTarget(resolvedTarget, beforeFirstHalf,
+          () -> framework.backupTo(targetDirectory));
+      completeBackup(written, () -> markInProgress(written), betweenHalves,
           () -> backUpApp(storages, inside(written, layout.appSubdir())));
     } else if (CURRENT_DIRECTORY.equals(layout.appSubdir())) {
-      written = backUpApp(storages, targetDirectory);
-      completeBackup(written, betweenHalves,
+      written = firstHalfAtTarget(resolvedTarget, beforeFirstHalf,
+          () -> backUpApp(storages, targetDirectory));
+      completeBackup(written, () -> markInProgress(written), betweenHalves,
           () -> framework.backupTo(inside(written, layout.frameworkSubdir())));
     } else {
+      // checked, empty and owner-only: from here on the target is the backup's
       written = prepareTarget(targetDirectory, storages);
-      framework.backupTo(inside(written, layout.frameworkSubdir()));
-      completeBackup(written, betweenHalves,
+      completeBackup(written,
+          () -> {
+            markInProgress(written);
+            beforeFirstHalf.run();
+            framework.backupTo(inside(written, layout.frameworkSubdir()));
+          },
+          betweenHalves,
           () -> backUpApp(storages, inside(written, layout.appSubdir())));
     }
     logger().info("{}: the storage pair at {} was backed up to {}", PAIR_BACKUP_WRITTEN_CODE,
@@ -216,22 +268,91 @@ public record JCustosStoragePair(
   }
 
   /**
-   * Writes the second half into {@code written}, which already holds the first. A failure leaves
-   * an incomplete backup behind: it is reported as such and left for the caller to discard -
-   * nothing is deleted here.
+   * RF04: the first half of a layout that places it at the target itself. Eclipse Store needs
+   * the target empty for it, so no marker can precede it. A failure that left something in a
+   * target that was empty before is an incomplete backup: the marker is written after the fact
+   * and the failure reported as such. A target Eclipse Store refused as not empty, and one that
+   * held entries before or is still empty, is passed on as it is - nothing of the backup is in
+   * it.
    */
-  private void completeBackup(Path written, Runnable betweenHalves, Runnable secondHalf) {
+  private Path firstHalfAtTarget(Path resolvedTarget, Runnable beforeFirstHalf,
+                                 Supplier<Path> firstHalf) {
+    boolean emptyBefore = !StorageBackup.holdsEntries(resolvedTarget);
     try {
+      beforeFirstHalf.run();
+      return firstHalf.get();
+    } catch (StorageExceptionBackupFullBackupTargetNotEmpty notEmpty) {
+      throw notEmpty;
+    } catch (RuntimeException failure) {
+      if (!emptyBefore || !StorageBackup.holdsEntries(resolvedTarget)) {
+        throw failure;
+      }
+      try {
+        markInProgress(resolvedTarget);
+      } catch (RuntimeException markFailure) {
+        failure.addSuppressed(markFailure);
+      }
+      throw incomplete(resolvedTarget, failure);
+    }
+  }
+
+  /**
+   * Writes the rest of the backup into {@code written}, which is the backup's from here on:
+   * {@code firstStep} (the marker, and with the default layout the first half), the second
+   * half, the check that the target is still owner-only, and the removal of the marker. A
+   * failure leaves an incomplete backup behind: it is reported as such and left for the caller
+   * to discard - nothing is deleted here, the marker stays.
+   */
+  private void completeBackup(Path written, Runnable firstStep, Runnable betweenHalves,
+                              Runnable secondHalf) {
+    try {
+      firstStep.run();
       betweenHalves.run();
       requireOpen();
       secondHalf.run();
+      StorageTreeHardening.requireStillOwnerOnly(written, BACKUP_PERMISSIONS_CODE,
+          "the backup of the storage pair that was just written into it must not be trusted",
+          StorageTreeHardening::processUser);
+      clearInProgress(written);
     } catch (RuntimeException failure) {
-      logger().error("{}: the backup of the storage pair at {} failed after its first half was"
-          + " written; discard {} and repeat the backup into a new directory",
-          PAIR_BACKUP_INCOMPLETE_CODE, parent, written, failure);
-      throw new IllegalStateException(PAIR_BACKUP_INCOMPLETE_CODE + ": the backup in " + written
-          + " holds only one half of the storage pair and must not be restored. Discard it and"
-          + " repeat the backup into a new directory.", failure);
+      throw incomplete(written, failure);
+    }
+  }
+
+  private IllegalStateException incomplete(Path written, RuntimeException failure) {
+    logger().error("{}: the backup of the storage pair at {} failed after it had started writing"
+        + " into {}; discard that directory and repeat the backup into a new one",
+        PAIR_BACKUP_INCOMPLETE_CODE, parent, written, failure);
+    return new IllegalStateException(PAIR_BACKUP_INCOMPLETE_CODE + ": the backup in " + written
+        + " is incomplete and must not be restored; it carries the marker "
+        + BACKUP_IN_PROGRESS_MARKER + " unless writing it failed as well. Discard it and repeat"
+        + " the backup into a new directory.", failure);
+  }
+
+  /** RF04: the owner-only marker of a backup in progress, created in the target. */
+  private static void markInProgress(Path target) {
+    Path marker = target.resolve(BACKUP_IN_PROGRESS_MARKER);
+    try {
+      if (target.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        Files.createFile(marker, PosixFilePermissions.asFileAttribute(OWNER_ONLY_FILE));
+      } else {
+        Files.createFile(marker);
+      }
+      Files.writeString(marker, MARKER_TEXT, StandardCharsets.UTF_8);
+    } catch (IOException | RuntimeException markFailure) {
+      throw new IllegalStateException(BACKUP_PERMISSIONS_CODE + ": could not write the marker "
+          + marker + " of the backup in progress: " + markFailure, markFailure);
+    }
+  }
+
+  /** RF04: removes the marker once the backup is complete and verified. */
+  private static void clearInProgress(Path target) {
+    Path marker = target.resolve(BACKUP_IN_PROGRESS_MARKER);
+    try {
+      Files.delete(marker);
+    } catch (IOException removeFailure) {
+      throw new IllegalStateException(BACKUP_PERMISSIONS_CODE + ": could not remove the marker "
+          + marker + " of the finished backup: " + removeFailure, removeFailure);
     }
   }
 

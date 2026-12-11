@@ -219,7 +219,10 @@ public final class StorageTreeHardening {
    * @param logPrefix        stable code that starts the exception message and the log lines
    * @param storeDescription short human phrase naming what the store holds
    * @throws IllegalStateException when the directory cannot be made owner-only, or when its
-   *                               content cannot be trusted (SB84)
+   *                               content cannot be trusted (SB84); since 00.85.00 (RF04)
+   *                               {@code persistence/storage-pair-backup-incomplete} when it
+   *                               holds the marker of an unfinished storage-pair backup
+   *                               ({@code .jcustos-backup-in-progress}), before anything is changed
    * @since 00.84.00
    */
   public static void requireOwnerOnly(Path dir, String logPrefix, String storeDescription) {
@@ -243,7 +246,10 @@ public final class StorageTreeHardening {
    * @param storeDescription short human phrase naming what the store holds
    * @return the real path of the checked directory
    * @throws IllegalStateException when the directory cannot be made owner-only, is a
-   *                               symbolic link, or its content cannot be trusted (SB84)
+   *                               symbolic link, or its content cannot be trusted (SB84); since
+   *                               00.85.00 (RF04) {@code persistence/storage-pair-backup-incomplete}
+   *                               when it holds the marker of an unfinished storage-pair backup
+   *                               ({@code .jcustos-backup-in-progress}), before anything is changed
    * @since 00.84.00
    */
   public static Path requireOwnerOnlyDirectory(Path dir, String logPrefix,
@@ -254,6 +260,7 @@ public final class StorageTreeHardening {
   /** Test seam: {@code whoAmI} names the principal the directory has to belong to. */
   static Path requireOwnerOnly(Path dir, String logPrefix, String storeDescription,
                                Function<Path, Optional<UserPrincipal>> whoAmI) {
+    requireNoUnfinishedPairBackup(dir);
     Optional<Problem> problem = restrict(dir, logPrefix, whoAmI, true);
     if (problem.isPresent()) {
       throw refusal(logPrefix, problem.get(), storeDescription);
@@ -272,6 +279,27 @@ public final class StorageTreeHardening {
     }
     restrictStorageFiles(real, logPrefix, true);
     return real;
+  }
+
+  /**
+   * RF04: refuses a directory that still carries the marker of a storage-pair backup that did not
+   * finish ({@code .jcustos-backup-in-progress}, see {@link JCustosStoragePair#backupTo(Path)}).
+   * Such a directory holds an incomplete backup - one half may be missing, or only partly written
+   * - and must not be opened as a storage. Nothing is created or changed. A marker that is a
+   * symbolic link counts as well.
+   *
+   * @throws IllegalStateException {@code persistence/storage-pair-backup-incomplete} when the
+   *                               marker is present
+   */
+  static void requireNoUnfinishedPairBackup(Path dir) {
+    Path marker = dir.resolve(JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER);
+    if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IllegalStateException(JCustosStoragePair.PAIR_BACKUP_INCOMPLETE_CODE + ": " + dir
+          + " holds the marker " + JCustosStoragePair.BACKUP_IN_PROGRESS_MARKER + " of a"
+          + " storage-pair backup that did not finish. Its content is incomplete and must not be"
+          + " opened or restored. Discard it and restore a complete backup instead. Nothing was"
+          + " opened.");
+    }
   }
 
   /** Resolves {@code dir} once and verifies the directories above the result. */

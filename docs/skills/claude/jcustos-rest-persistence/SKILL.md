@@ -248,7 +248,8 @@ included; see `docs/operations/backup-and-restore.md` of jCustos.
 
 A pair backup that throws (`persistence/storage-pair-backup-incomplete`
 or any other exception) may have written one half only: discard that
-target and repeat into a new directory. A project generated before
+target and repeat into a new directory. Such a target keeps the marker
+`.jcustos-backup-in-progress`, and `openAt` refuses it. A project generated before
 00.74.20 may still start its user directory in an `EmbeddedStorageManager`
 of its own (`EmbeddedStorage.start(...)`, for instance under
 `{{STORAGE_DIR}}/users`); `backupTo` does not cover that storage - back it

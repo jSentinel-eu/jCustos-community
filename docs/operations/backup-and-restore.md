@@ -103,13 +103,29 @@ the backup at a quiet time, or use the offline backup, when the halves have to a
 write.
 
 **A failed pair backup is incomplete - discard it.** The halves are written into one target one
-after the other. When the second half fails (an I/O error, a refused sub-directory, the pair
-closed meanwhile), the first half stays in the target: the target is no longer empty, and it
-would open as a pair with one half missing - a framework storage without its users, for
-instance. `backupTo` then throws `IllegalStateException`
-`persistence/storage-pair-backup-incomplete` with the cause and logs the same code at ERROR.
-jCustos deletes nothing on your behalf: remove that target and repeat the backup into a new
-directory. Never restore a target whose backup call did not return normally.
+after the other. Once the target holds anything of the backup, every failure - of the first half
+as of the second: an I/O error such as a full disk, a refused sub-directory, the pair closed
+meanwhile - leaves what was written in the target: it is no longer empty, and it would open as a
+pair with one half missing or only partly written - a fresh, empty framework storage (no roles,
+no revocations, no bootstrap state) next to the users, for instance. `backupTo` then throws
+`IllegalStateException` `persistence/storage-pair-backup-incomplete` with the cause and logs the
+same code at ERROR. A failure before anything was written - a target that is refused or not empty,
+a closed pair - is thrown as it is, and the target is left as it was. jCustos deletes nothing on
+your behalf: remove that target and repeat the backup into a new directory. Never restore a target
+whose backup call did not return normally.
+
+**The marker of an unfinished backup.** While a pair backup runs, its target carries the
+owner-only file `.jcustos-backup-in-progress`. It is removed only after both halves were written
+and the target was verified to be still owner-only. A target that keeps it is an unfinished
+backup: `JCustosStorageFactory.openAt` refuses it, and so does every jCustos storage opened at a
+directory holding it, with `persistence/storage-pair-backup-incomplete` - before anything is
+created in it. A scheduled job that logs the failure and carries on therefore cannot leave a
+directory behind that a later restore opens as a pair. With the default layout the marker is
+written before the first half. With a layout that places a half at the target itself (`"."`, for
+instance the V00.70 layout `new StorageLayout(".", "users")`), Eclipse Store needs the target
+empty for that half, so the marker follows it - right after it, or after its failure once it has
+written something. Only a process that ends abruptly during that first half leaves such a target
+without the marker. Do not remove the marker to make a target open; discard the target.
 
 **Do not close the pair while a backup runs.** The pair is checked to be open before the first
 half and again before the second. The framework half runs under the lock of the framework
@@ -192,7 +208,8 @@ to users again.
   to the pair - projects generated before 00.74.20, `demo-jcustos-vaadin-hardening`), back that
   storage up as well; no `backupTo` covers it.
 - A pair backup that threw (`persistence/storage-pair-backup-incomplete` or any other exception)
-  is incomplete: discard the target and repeat into a new directory.
+  is incomplete: discard the target and repeat into a new directory. A target that still holds
+  `.jcustos-backup-in-progress` is an unfinished backup; `openAt` refuses it.
 - Targets: outside the storage, new and empty, owned by the service user, below a directory only
   it can write.
 - Keep backups on another machine or medium, encrypted when they leave the host.
