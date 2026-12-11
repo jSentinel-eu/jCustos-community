@@ -151,6 +151,26 @@ Do this before anything else, and stop when it fails:
   Applications rendered before 00.85.00 take over `RestServer`,
   `Router` and the new `RequestDeadline` from this version, or set an
   executor, a request time limit and a body limit in their own server.
+- **Long JSON values (NB05, 00.85.00).** `Json.parseFlat` reads the
+  body character by character, without a regular expression and
+  without recursion; nested objects and arrays are skipped with an
+  explicit bracket stack. Until 00.84.30 a regex with a recursive
+  alternation read the strings, and a value of some 4 000 characters
+  threw `StackOverflowError` in the request thread - the connection
+  closed without an answer. A body that is not one flat JSON object
+  (duplicate key, unknown escape, raw control character, trailing
+  content) gives an empty map, which the handlers answer with 400. The
+  handlers bound user names and display names to
+  `Json.MAX_FIELD_LENGTH` (256) characters and refuse a user name with
+  a control character (400), as `demo-rest` does (SB74): at login
+  before the login-attempt policy sees the name, and at user creation.
+  Passwords stay bounded by the 64-KiB body only. A display name may
+  still hold control characters; `Json.encode` therefore writes every
+  character below U+0020 escaped (`\n`, `\r`, `\t`, otherwise
+  `\u00XX`), so the strict readers - `parseFlat` here and in the
+  `jcustos-vaadin-rest-client` skill - read every answer the server
+  writes, `/api/whoami` included. Applications rendered before 00.85.00
+  take over `Json`, `AuthHandler` and `UsersHandler`.
 - **Bearer-token sessions.** Login returns 32 random bytes as hex;
   the `TokenStore` keeps only the token's SHA-256 → user **id**,
   security-version snapshot, creation and last-activity time. The

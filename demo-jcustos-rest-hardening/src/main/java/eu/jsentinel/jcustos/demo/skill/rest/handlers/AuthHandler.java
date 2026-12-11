@@ -86,6 +86,10 @@ import java.util.Optional;
  * {@link #CREDENTIALS_CHANGED_REASON} and answers 401. A change that comes
  * after that question ends the token through {@code TokenStore.revokeAllOf}
  * in {@code UsersHandler}.
+ *
+ * <p>A user name longer than {@link Json#MAX_FIELD_LENGTH} characters or
+ * with a control character is a {@code 400} before anything else of the
+ * login runs (NB05, since 00.85.00).
  */
 public final class AuthHandler {
 
@@ -125,6 +129,13 @@ public final class AuthHandler {
     if (username == null || password == null) {
       Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(),
           Json.encode(Map.of("error", "username and password required")));
+      return;
+    }
+    // NB05 (CWE-770, CWE-117): refused before the name reaches the login-attempt
+    // policy, an audit event or a log line
+    if (!Json.boundedName(username)) {
+      Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(),
+          Json.encode(Map.of("error", "invalid username")));
       return;
     }
     RestRequest request = Router.restRequest(exchange);

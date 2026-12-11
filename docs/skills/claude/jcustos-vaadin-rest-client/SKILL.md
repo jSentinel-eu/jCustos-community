@@ -118,6 +118,21 @@ seeded it. The Vaadin's own `MainLayout` drawer / `SecuredUi`
 visibility still works because the role / permission set is fetched
 from `/api/whoami` and stored on the subject in the SubjectStore.
 
+### Reading the backend's answers (NB05)
+
+`RestBackendClient.parseFlat` reads the login and `whoami` answers
+character by character and skips lists such as `roles`. Until 00.84.30 a
+regular expression with a recursive alternation read the strings, and a
+value of some 4 000 characters threw `StackOverflowError` in the UI
+thread. An answer that is not one JSON object gives an empty map; like
+the backend's reader it refuses raw control characters, and the backend's
+`Json.encode` writes them escaped. In the other direction the login body
+escapes quote, backslash and every character below U+0020 as `\u00XX`, so
+a password with a tab or a line break reaches the backend's strict reader
+as valid JSON instead of a 400 that `login` would count as a failed
+attempt. Applications rendered before 00.85.00 take over `parseFlat`, its
+reader and `escape` from the template.
+
 ### "Could not check" is not "wrong password"
 
 `RestBackendClient.login` returns empty **only** for HTTP 401 (wrong

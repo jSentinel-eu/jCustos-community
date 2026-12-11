@@ -181,6 +181,17 @@ credential-check gate decide how many derivations run at once. The
 so a user creation, a password change or a rehash on login does not make
 other logins wait.
 
+## Long field values (NB05)
+
+The replaced `UsersHandler.java.tmpl` keeps the layer-1 bounds (00.85.00):
+`POST /api/users` answers 400 for a user name or name longer than
+`Json.MAX_FIELD_LENGTH` (256) characters and for a user name with a control
+character, before `PasswordPreflight` runs. `Json.parseFlat` of layer 1 reads
+strings character by character; until 00.84.30 a value of some 4 000
+characters overflowed the stack and the connection closed without an answer.
+Applications rendered before 00.85.00 take over `Json` (layer 1) and this
+`UsersHandler`.
+
 ## Audit log level (SB67)
 
 Production logging configurations often raise the root logger or

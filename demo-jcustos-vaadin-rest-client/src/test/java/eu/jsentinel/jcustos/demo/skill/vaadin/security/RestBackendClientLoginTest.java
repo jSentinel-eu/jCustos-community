@@ -34,6 +34,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -191,6 +192,23 @@ class RestBackendClientLoginTest extends BrowserlessTest {
     if (System.getenv(RestBackendClient.BACKEND_URL_ENV) == null) {
       assertEquals(URI.create(RestBackendClient.BASE_URL), RestBackendClient.backendBaseUri());
     }
+  }
+
+  @Test
+  @DisplayName("NB05: control characters in the credentials are escaped - the body stays valid JSON")
+  void controlCharactersAreEscapedInTheLoginBody() {
+    backend.answerLoginWith(Answer.token("tok-3"));
+    String username = "al\tice\u0001";
+    String password = "pa\nss\r\b\f\u001f\"\\";
+
+    assertEquals(Optional.of("tok-3"),
+        RestBackendClient.login(backend.baseUri(), TIMEOUT, username, password));
+
+    String body = backend.lastLoginBody();
+    assertTrue(body.chars().noneMatch(c -> c < 0x20), "no raw control character: " + body);
+    assertEquals(Map.of("username", username, "password", password),
+        RestBackendClient.parseFlat(body),
+        "the strict reader, as strict as the backend's, reads the credentials back unchanged");
   }
 
   private Optional<String> login() {

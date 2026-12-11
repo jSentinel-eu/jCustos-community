@@ -23,6 +23,11 @@ import java.util.Map;
  * <p>After a successful call the next bootstrap-required check
  * returns false and the Router lifts the 503 guard on every other
  * endpoint.
+ *
+ * <p>A user name, name or e-mail address longer than
+ * {@link Json#MAX_FIELD_LENGTH} characters, or a user name with a control
+ * character, is a {@code 400}; the bootstrap token stays valid (NB05,
+ * since 00.85.00).
  */
 public final class BootstrapHandler {
 
@@ -42,6 +47,13 @@ public final class BootstrapHandler {
     if (token == null || username == null || password == null) {
       Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(), Json.encode(Map.of(
           "error", "token, username and password are required")));
+      return;
+    }
+    // NB05 (CWE-770, CWE-117): bounded user name, display name and e-mail address
+    if (!Json.boundedName(username) || !Json.boundedField(body.get("name"))
+        || !Json.boundedField(body.get("email"))) {
+      Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(), Json.encode(Map.of(
+          "error", "invalid username, name or email")));
       return;
     }
     InitialAdminCreationResult result = BootstrapWiring.instance().bootstrapService()

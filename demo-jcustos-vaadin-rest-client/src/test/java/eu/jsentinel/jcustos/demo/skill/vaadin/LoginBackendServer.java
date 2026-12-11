@@ -100,6 +100,7 @@ public final class LoginBackendServer implements AutoCloseable {
   private final AtomicReference<Answer> loginAnswer =
       new AtomicReference<>(Answer.status(HttpStatus.UNAUTHORIZED, "{\"error\":\"denied\"}"));
   private final AtomicInteger loginCalls = new AtomicInteger();
+  private final AtomicReference<String> lastLoginBody = new AtomicReference<>();
   private final AtomicInteger logoutCalls = new AtomicInteger();
   private final Set<String> liveTokens = ConcurrentHashMap.newKeySet();
   private final RecordingAuditSink audit = new RecordingAuditSink();
@@ -133,6 +134,11 @@ public final class LoginBackendServer implements AutoCloseable {
 
   public int loginCalls() {
     return loginCalls.get();
+  }
+
+  /** The body of the last request to {@code /api/auth/login}, decoded as UTF-8; null before any. */
+  public String lastLoginBody() {
+    return lastLoginBody.get();
   }
 
   /** How many requests reached {@code /api/auth/logout}. */
@@ -194,7 +200,7 @@ public final class LoginBackendServer implements AutoCloseable {
 
   private void login(HttpExchange exchange) throws IOException {
     loginCalls.incrementAndGet();
-    exchange.getRequestBody().readAllBytes();
+    lastLoginBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
     Answer answer = loginAnswer.get();
     if (answer.hanging()) {
       try {

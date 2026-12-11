@@ -1,7 +1,7 @@
 # jCustos V00.85.00 — low findings of 2 December 2026, licence stage-2 groundwork, HSM pepper and online backup
 
 **Theme:** close the 26 low findings of the security analysis of 2 December 2026 (SB66 to SB91), the follow-up
-items NB03, NB04 and RF06 that 00.84.30 carried over, and the demo follow-ups SB30-B, SB38-B and SB38-C; add three
+items NB03, NB04 and RF06 that 00.84.30 carried over, and the demo follow-ups SB30-B, SB38-B, SB38-C and NB05; add three
 planned features: the bootstrap extension point that feeds the licence check of the enterprise edition (SA12-2,
 decision SA12-2-D1), a pepper HMAC computed inside a PKCS#11 token (F26 follow-up) and an online backup and restore
 for the Eclipse-Store storages. Most low findings are protections that only seemed to work: a decision mapper that
@@ -472,6 +472,23 @@ take the named files again.
   `UserDirectory` gains `verifyCredentials` and `isCredentialVersionCurrent`; custom implementations replace their
   `findByCredentials` override with `verifyCredentials`; rendered applications take over `UserDirectory`,
   `VerifiedLogin`, `InMemoryUserDirectory` or `PersistentUserDirectory`, and `AuthHandler`.
+- **NB05 (CWE-674, CWE-400, CWE-770):** `Json.parseFlat` in the REST skill demos (`demo-jcustos-rest`,
+  `-persistence`, `-hardening`) and the `jcustos-rest` template, and `RestBackendClient.parseFlat` in
+  `demo-jcustos-vaadin-rest-client` and its template, read strings character by character instead of with a
+  regular expression with a recursive alternation. Until this release a JSON string of some 4 000 characters threw
+  `StackOverflowError`, and the connection closed without an answer. A body that is not one flat JSON object
+  (duplicate key, unknown escape, raw control character, trailing content) gives an empty map; members with a
+  number, boolean, `null`, object or array value are skipped, and the strings inside nested values are no longer
+  read into the map. The handlers bound user names, display names and - at `/api/setup` - e-mail addresses to
+  `Json.MAX_FIELD_LENGTH` (256) characters and refuse a user name with a control character, with 400, as `demo-rest`
+  does (SB74); a refused `/api/setup` does not consume the bootstrap token. Passwords stay bounded by the 64-KiB
+  body. Because both readers refuse raw control characters, both writers escape them: `Json.encode` writes every
+  character below U+0020 as `\n`, `\r`, `\t` or `\u00XX` (a display name may hold one, and `/api/whoami` stays
+  readable for the REST client), and `RestBackendClient` does the same in the login body (a password with a tab is
+  read, not refused with 400 and counted as a failed attempt). **Migration:** rendered applications take over
+  `Json`, `AuthHandler`, `UsersHandler`, `BootstrapHandler` and `RestBackendClient.parseFlat` and `escape`;
+  clients that sent nested objects to be read as flat members send them flat, and clients that sent raw control
+  characters inside strings escape them.
 - **SB80:** the four standalone CLIs prompt up to three times per start; see "Login throttling".
 
 ## Skills and documentation
@@ -479,7 +496,8 @@ take the named files again.
 The skill sources under `docs/skills/claude` changed in this release for twelve of the thirteen `jcustos-*` skills
 (all but `jcustos-migration`) — among them SB75 (pointer to the sealed login result in
 `jcustos-vaadin-rest-client`), SB78 (`jcustos-rest`, `jcustos-rest-persistence`,
-`jcustos-rest-hardening`), SB79 (`jcustos-vaadin-rest-client`), and SB38-C, SB77, SB80, SB82, SB83, SB84, SB91,
+`jcustos-rest-hardening`), SB79 (`jcustos-vaadin-rest-client`), NB05 (`jcustos-rest`, `jcustos-rest-persistence`,
+`jcustos-rest-hardening`, `jcustos-vaadin-rest-client`), and SB38-C, SB77, SB80, SB82, SB83, SB84, SB91,
 SB70, SB67, RF02, RF07, RF01 and the backup sections of the three persistence skills. Every `SKILL.md` carries
 `metadata.jcustos-version: "00.85.00"`. Installed copies are updated by the maintainer with
 `scripts/install-skills.sh` from a checkout at the release tag; `--check` reports drift.
@@ -599,8 +617,6 @@ NB04-1 (b) a full reset-token store answers `Blocked` and is audited as `CAPACIT
 
 - **Licence stage 2:** the code ships, the switch does not; `LicenseEnforcementStage` stays at stage 1 until the
   maintainer issues licences and switches it (enterprise).
-- **NB05:** `Json.parseFlat` in the REST skill demos (`demo-jcustos-rest-persistence`, `demo-jcustos-rest-hardening`
-  and the `jcustos-rest` templates) can throw `StackOverflowError` for long strings; recorded for a later release.
 - **SBK283:** the `reopen`/`processScoped()` pattern of SB90 is not yet applied to the other store contracts, so
   their restart behaviour is not pinned.
 - **SB66 retention sweep:** a built-in scheduled purge for the in-memory audit store is not part of this release;
@@ -658,5 +674,5 @@ this release only with a later monthly deploy. Before deploying, check:
   the enterprise release notes for the licence and for SB81 (issuing licences only from the signed release tag).
 - **Demos and skills:** callers of `demo-rest` `/api/auth/token/issue` sign in first, and tests read reset tokens
   from the notification channel (SB73/NB03); bodies over 64 KiB get 413 and fields over 256 characters 400 (SB74,
-  SB78); re-render the files named under "Demos and skill templates" (SB38-B, SB38-C, SB72, SB75, SB77, SB78, SB79,
-  RF07); reinstall the skills with `scripts/install-skills.sh` from the release tag.
+  SB78, NB05); re-render the files named under "Demos and skill templates" (SB38-B, SB38-C, SB72, SB75, SB77, SB78,
+  SB79, RF07, NB05); reinstall the skills with `scripts/install-skills.sh` from the release tag.

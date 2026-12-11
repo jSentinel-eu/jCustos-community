@@ -49,6 +49,10 @@ import java.util.Optional;
  * {@code 500}; a retry runs it again (SB77). A deletion that fails that
  * way still ends the account's open tokens: the administrator meant to
  * remove the account, so it does not keep its access until the retry.
+ *
+ * <p>{@code create} answers {@code 400} for a user name or a name longer
+ * than {@link Json#MAX_FIELD_LENGTH} characters and for a user name with a
+ * control character (NB05, since 00.85.00).
  */
 public final class UsersHandler {
 
@@ -77,6 +81,12 @@ public final class UsersHandler {
     if (username == null || password == null) {
       Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(),
           Json.encode(Map.of("error", "username and password required")));
+      return;
+    }
+    // NB05 (CWE-770, CWE-117): bounded user and display names
+    if (!Json.boundedName(username) || !Json.boundedField(name)) {
+      Router.respondJson(exchange, HttpStatus.BAD_REQUEST.code(),
+          Json.encode(Map.of("error", "invalid username or name")));
       return;
     }
     AuthorizationRole role;

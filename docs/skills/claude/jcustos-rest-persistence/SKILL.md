@@ -182,6 +182,18 @@ stored (SB77); `UserCreated` and `PasswordChanged` are audited once the
 lock is released. Applications rendered from an earlier 00.85.00
 snapshot take over `PersistentUserDirectory`.
 
+## Long field values (NB05)
+
+`BootstrapHandler` reads the body with the layer-1 `Json.parseFlat`,
+which reads strings character by character since 00.85.00 (until
+00.84.30 a value of some 4 000 characters overflowed the stack and the
+connection closed without an answer). `POST /api/setup` answers 400
+for a user name, name or e-mail address longer than
+`Json.MAX_FIELD_LENGTH` (256) characters and for a user name with a
+control character; the bootstrap token is not consumed and stays
+valid. Applications rendered before 00.85.00 take over `Json`
+(layer 1) and `BootstrapHandler`.
+
 ## Account uniqueness across restarts (SB38)
 
 `PersistentUserDirectory` follows the layer-1 contract of

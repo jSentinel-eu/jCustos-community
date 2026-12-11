@@ -20,11 +20,11 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Set;
 
 /**
  * Thin HTTP client wrapping the {@code jcustos-rest} backend. Used
@@ -98,9 +98,6 @@ public final class RestBackendClient {
   private static final HttpClient CLIENT = HttpClient.newBuilder()
       .connectTimeout(Duration.ofSeconds(5))
       .build();
-
-  private static final Pattern KV = Pattern.compile(
-      "\"([^\"]+)\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
 
   private RestBackendClient() {
   }
@@ -300,21 +297,184 @@ public final class RestBackendClient {
 
   // ── Minimal JSON helpers (avoid Jackson dep for the demo) ──────
 
+  /**
+   * The string members of a flat JSON object such as the backend's
+   * {@code {"token":"…"}} or the {@code whoami} answer; members with a number,
+   * {@code true}, {@code false}, {@code null}, an object or an array as value
+   * are skipped. An empty map when the body is not one JSON object.
+   *
+   * <p>NB05 (CWE-674, CWE-400), since 00.85.00: a plain reader that walks the
+   * body once, character by character, without recursion. Until 00.84.30 a
+   * regular expression with a recursive alternation read the strings, and a
+   * value of some 4 000 characters overflowed the stack of the UI thread.
+   */
   public static Map<String, String> parseFlat(String body) {
-    Map<String, String> out = new LinkedHashMap<>();
-    if (body == null) return out;
-    Matcher m = KV.matcher(body);
-    while (m.find()) {
-      out.put(m.group(1), unescape(m.group(2)));
+    if (body == null) return new LinkedHashMap<>();
+    try {
+      return new FlatObjectReader(body).read();
+    } catch (MalformedJsonException malformed) {
+      return new LinkedHashMap<>();
     }
-    return out;
   }
 
+  /**
+   * Escapes {@code s} for a JSON string: quote, backslash and every control character
+   * below U+0020, which the backend's strict reader refuses raw (NB05).
+   */
   private static String escape(String s) {
-    return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    StringBuilder sb = new StringBuilder(s.length() + 8);
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      switch (c) {
+        case '"' -> sb.append("\\\"");
+        case '\\' -> sb.append("\\\\");
+        default -> {
+          if (c < 0x20) {
+            sb.append("\\u00").append(HEX[c >> 4]).append(HEX[c & 0xF]);
+          } else {
+            sb.append(c);
+          }
+        }
+      }
+    }
+    return sb.toString();
   }
 
-  private static String unescape(String s) {
-    return s.replace("\\\"", "\"").replace("\\\\", "\\");
+  private static final char[] HEX = "0123456789abcdef".toCharArray();
+
+  /** Reads one flat JSON object in a single pass; nested values are skipped iteratively (NB05). */
+  private static final class FlatObjectReader {
+    private final String text;
+    private int pos;
+
+    FlatObjectReader(String text) {
+      this.text = text;
+    }
+
+    Map<String, String> read() {
+      Map<String, String> members = new LinkedHashMap<>();
+      Set<String> keys = new HashSet<>();
+      skipWhitespace();
+      expect('{');
+      skipWhitespace();
+      if (peek() == '}') {
+        pos++;
+      } else {
+        while (true) {
+          skipWhitespace();
+          String key = readString();
+          if (!keys.add(key)) throw new MalformedJsonException();
+          skipWhitespace();
+          expect(':');
+          skipWhitespace();
+          if (peek() == '"') {
+            members.put(key, readString());
+          } else {
+            skipValue();
+          }
+          skipWhitespace();
+          char next = next();
+          if (next == '}') break;
+          if (next != ',') throw new MalformedJsonException();
+        }
+      }
+      skipWhitespace();
+      if (pos != text.length()) throw new MalformedJsonException();
+      return members;
+    }
+
+    private String readString() {
+      expect('"');
+      StringBuilder value = new StringBuilder();
+      while (true) {
+        char c = next();
+        if (c == '"') return value.toString();
+        if (c == '\\') {
+          value.append(readEscape());
+        } else if (c < 0x20) {
+          throw new MalformedJsonException();
+        } else {
+          value.append(c);
+        }
+      }
+    }
+
+    private char readEscape() {
+      char c = next();
+      return switch (c) {
+        case '"', '\\', '/' -> c;
+        case 'b' -> '\b';
+        case 'f' -> '\f';
+        case 'n' -> '\n';
+        case 'r' -> '\r';
+        case 't' -> '\t';
+        case 'u' -> {
+          int code = 0;
+          for (int i = 0; i < 4; i++) {
+            int digit = Character.digit(next(), 16);
+            if (digit < 0) throw new MalformedJsonException();
+            code = code * 16 + digit;
+          }
+          yield (char) code;
+        }
+        default -> throw new MalformedJsonException();
+      };
+    }
+
+    /** Skips a scalar or a nested object or array, with an explicit stack of closing brackets. */
+    private void skipValue() {
+      char first = peek();
+      if (first != '{' && first != '[') {
+        int start = pos;
+        while (pos < text.length() && ",}] \t\r\n".indexOf(text.charAt(pos)) < 0) pos++;
+        if (pos == start) throw new MalformedJsonException();
+        return;
+      }
+      StringBuilder closers = new StringBuilder();
+      do {
+        char c = peek();
+        switch (c) {
+          case '"' -> readString();
+          case '{', '[' -> {
+            pos++;
+            closers.append(c == '{' ? '}' : ']');
+          }
+          case '}', ']' -> {
+            pos++;
+            if (closers.charAt(closers.length() - 1) != c) throw new MalformedJsonException();
+            closers.setLength(closers.length() - 1);
+          }
+          default -> pos++;
+        }
+      } while (!closers.isEmpty());
+    }
+
+    private void skipWhitespace() {
+      while (pos < text.length() && " \t\r\n".indexOf(text.charAt(pos)) >= 0) pos++;
+    }
+
+    private void expect(char expected) {
+      if (next() != expected) throw new MalformedJsonException();
+    }
+
+    private char peek() {
+      if (pos >= text.length()) throw new MalformedJsonException();
+      return text.charAt(pos);
+    }
+
+    private char next() {
+      char c = peek();
+      pos++;
+      return c;
+    }
+  }
+
+  /** A body {@link FlatObjectReader} cannot read; no stack trace, it never leaves this class. */
+  private static final class MalformedJsonException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    MalformedJsonException() {
+      super(null, null, false, false);
+    }
   }
 }
