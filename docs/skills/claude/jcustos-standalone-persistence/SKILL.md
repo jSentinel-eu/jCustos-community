@@ -1,6 +1,6 @@
 ---
 name: jcustos-standalone-persistence
-description: Layer-2 follow-up to the `jcustos-standalone` skill — swaps the in-memory stores for Eclipse-Store + replaces the plaintext admin/admin seed with the token-based first-admin bootstrap. The CLI gets a new "setup" command that prompts for the bootstrap token + admin credentials when `bootstrapRequired()` is true; the regular login command is blocked until then. User-directory persistence is **pluggable** — the default `EclipseStoreUserDirectoryPersistence` runs in its own `EmbeddedStorageManager` under `{{STORAGE_DIR}}/users`, independent of the framework storage; swap for JDBC / LDAP by implementing `UserDirectoryPersistence`. **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `Main`'s bootstrap; persistence ships a `PersistenceBootstrapExtension` picked up by `BootstrapBuilder.apply(...)`. Prerequisite: a project that already ran `jcustos-standalone`. Adds 1 dependency (`jCustos-persistence-eclipsestore`), 9 templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `PersistentUserDirectory`, `Main` delta, `StoredUser`, `UserDirectoryPersistence`, `EclipseStoreUserDirectoryPersistence`, `InMemoryUserDirectoryPersistence`).
+description: Layer-2 follow-up to the `jcustos-standalone` skill — swaps the in-memory stores for Eclipse-Store + replaces the plaintext admin/admin seed with the token-based first-admin bootstrap. The CLI gets a new "setup" command that prompts for the bootstrap token + admin credentials when `bootstrapRequired()` is true; the regular login command is blocked until then. User-directory persistence is **pluggable** — the default `EclipseStoreUserDirectoryPersistence` keeps its root in the pair's app half (`JCustosStorageProvider.app()`), covered by a pair backup; swap for JDBC / LDAP by implementing `UserDirectoryPersistence`. **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `Main`'s bootstrap; persistence ships a `PersistenceBootstrapExtension` picked up by `BootstrapBuilder.apply(...)`. Prerequisite: a project that already ran `jcustos-standalone`. Adds 1 dependency (`jCustos-persistence-eclipsestore`), 9 templates (`JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `PersistentUserDirectory`, `Main` delta, `StoredUser`, `UserDirectoryPersistence`, `EclipseStoreUserDirectoryPersistence`, `InMemoryUserDirectoryPersistence`).
 metadata:
   jcustos-version: "00.85.00"
 ---
@@ -155,6 +155,36 @@ commit fails, so `load()` in the same process returns the stored state.
 Projects generated from an earlier version: take
 `PersistentUserDirectory.java.tmpl` and
 `EclipseStoreUserDirectoryPersistence.java.tmpl` again.
+
+## Backup and restore (00.85.00)
+
+The users this skill stores live in the application half of the storage
+pair (`JCustosStorageProvider.app()`, below `{{STORAGE_DIR}}/app-store`),
+the roles, sessions and token hashes in the framework half. Back up the
+pair, not only the framework storage:
+
+```java
+Path written = JCustosStorageProvider.pair()
+    .backupTo(Path.of("/var/backups/myapp/" + timestamp));
+```
+
+`backupTo` writes a consistent online backup of both halves in the
+layout of the pair; the target must be new or empty, owned by the
+process user, and lie outside `{{STORAGE_DIR}}` - a target inside it is
+refused with `persistence/backup-target-in-storage`. Restore is opening
+the backup: stop the application, copy the backup to `{{STORAGE_DIR}}`
+with owner and modes preserved (or point `-Dapp.storage.dir` at it), and
+start again. Offline, a copy of the stopped `{{STORAGE_DIR}}` is a
+backup as well. A restore takes back what was written since - revocations
+included; see `docs/operations/backup-and-restore.md` of jCustos.
+
+A pair backup that throws (`persistence/storage-pair-backup-incomplete`
+or any other exception) may have written one half only: discard that
+target and repeat into a new directory. A project generated before
+00.74.20 may still start its user directory in an `EmbeddedStorageManager`
+of its own (`EmbeddedStorage.start(...)`, for instance under
+`{{STORAGE_DIR}}/users`); `backupTo` does not cover that storage - back it
+up separately, or move the user directory onto `JCustosStorageProvider.app()`.
 
 ## First administrator (JS-SEC-134)
 

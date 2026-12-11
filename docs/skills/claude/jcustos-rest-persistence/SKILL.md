@@ -1,6 +1,6 @@
 ---
 name: jcustos-rest-persistence
-description: Layer-2 follow-up to the `jcustos-rest` skill — swaps the in-memory stores (audit ring buffer, session store) for the Eclipse-Store-backed persistence module and replaces the in-memory admin/admin seed with the V00.70 first-admin bootstrap flow (`InitialAdminBootstrapService` + `BootstrapStateService` + `POST /api/setup` endpoint). User-directory persistence is **pluggable** — the default `EclipseStoreUserDirectoryPersistence` runs in its own `EmbeddedStorageManager` under `{{STORAGE_DIR}}/users`, independent of the framework storage; swap for JDBC / LDAP / IAM by implementing `UserDirectoryPersistence`. **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `RestServer.java`'s bootstrap; the persistence layer ships a `PersistenceBootstrapExtension` that gets picked up by `BootstrapBuilder.apply(...)` alongside any other layer's contributions. Order is therefore irrelevant. Prerequisite: a project that already ran `jcustos-rest`. Use PROACTIVELY when the user mentions persistent REST stores, eclipse-store REST, "REST users survive restart", "audit log persistence REST", token-based first-admin bootstrap for REST, `InitialAdminBootstrapService`, `BootstrapStateService`, `/api/setup`, `BootstrapWiring`, `PERSISTENT_FILE` mode, "remove the plaintext admin seed from my REST API". Adds 1 new dependency (`jCustos-persistence-eclipsestore`), 9 new templates (`AppStoragePaths`, `JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `BootstrapHandler`, `StoredUser`, `UserDirectoryPersistence`, `EclipseStoreUserDirectoryPersistence`, `InMemoryUserDirectoryPersistence`) and replacement templates (`InMemoryUserDirectory` becomes `PersistentUserDirectory`, `SessionStoreProvider` returns the storage's session store, `UserDirectoryProvider` becomes IODH-lazy via `AppStoragePaths`). Surefire-`<systemPropertyVariables>` block in `pom-snippet.xml.tmpl` redirects test runs to `target/test-data`. Plus 1 META-INF/services file (`BootstrapExtension`) — append-safe. Does NOT cover modern crypto, HIBP, drift detection — those are `jcustos-rest-hardening`.
+description: Layer-2 follow-up to the `jcustos-rest` skill — swaps the in-memory stores (audit ring buffer, session store) for the Eclipse-Store-backed persistence module and replaces the in-memory admin/admin seed with the V00.70 first-admin bootstrap flow (`InitialAdminBootstrapService` + `BootstrapStateService` + `POST /api/setup` endpoint). User-directory persistence is **pluggable** — the default `EclipseStoreUserDirectoryPersistence` keeps its root in the pair's app half (`JCustosStorageProvider.app()`), covered by a pair backup; swap for JDBC / LDAP / IAM by implementing `UserDirectoryPersistence`. **Additive via the layer-1 `BootstrapExtension` SPI** — no overwrite of `RestServer.java`'s bootstrap; the persistence layer ships a `PersistenceBootstrapExtension` that gets picked up by `BootstrapBuilder.apply(...)` alongside any other layer's contributions. Order is therefore irrelevant. Prerequisite: a project that already ran `jcustos-rest`. Use PROACTIVELY when the user mentions persistent REST stores, eclipse-store REST, "REST users survive restart", "audit log persistence REST", token-based first-admin bootstrap for REST, `InitialAdminBootstrapService`, `BootstrapStateService`, `/api/setup`, `BootstrapWiring`, `PERSISTENT_FILE` mode, "remove the plaintext admin seed from my REST API". Adds 1 new dependency (`jCustos-persistence-eclipsestore`), 9 new templates (`AppStoragePaths`, `JCustosStorageProvider`, `AdministratorAccountStoreImpl`, `BootstrapWiring`, `BootstrapHandler`, `StoredUser`, `UserDirectoryPersistence`, `EclipseStoreUserDirectoryPersistence`, `InMemoryUserDirectoryPersistence`) and replacement templates (`InMemoryUserDirectory` becomes `PersistentUserDirectory`, `SessionStoreProvider` returns the storage's session store, `UserDirectoryProvider` becomes IODH-lazy via `AppStoragePaths`). Surefire-`<systemPropertyVariables>` block in `pom-snippet.xml.tmpl` redirects test runs to `target/test-data`. Plus 1 META-INF/services file (`BootstrapExtension`) — append-safe. Does NOT cover modern crypto, HIBP, drift detection — those are `jcustos-rest-hardening`.
 metadata:
   jcustos-version: "00.85.00"
 ---
@@ -205,6 +205,36 @@ account. Projects generated from an earlier version: take
 `PersistentUserDirectory.java.tmpl` and
 `EclipseStoreUserDirectoryPersistence.java.tmpl` again, together with
 `UsersHandler.java.tmpl` of `jcustos-rest` (or of `jcustos-rest-hardening`).
+
+## Backup and restore (00.85.00)
+
+The users this skill stores live in the application half of the storage
+pair (`JCustosStorageProvider.app()`, below `{{STORAGE_DIR}}/app-store`),
+the roles, sessions and token hashes in the framework half. Back up the
+pair, not only the framework storage:
+
+```java
+Path written = JCustosStorageProvider.pair()
+    .backupTo(Path.of("/var/backups/myapp/" + timestamp));
+```
+
+`backupTo` writes a consistent online backup of both halves in the
+layout of the pair; the target must be new or empty, owned by the
+process user, and lie outside `{{STORAGE_DIR}}` - a target inside it is
+refused with `persistence/backup-target-in-storage`. Restore is opening
+the backup: stop the application, copy the backup to `{{STORAGE_DIR}}`
+with owner and modes preserved (or point `-Dapp.storage.dir` at it), and
+start again. Offline, a copy of the stopped `{{STORAGE_DIR}}` is a
+backup as well. A restore takes back what was written since - revocations
+included; see `docs/operations/backup-and-restore.md` of jCustos.
+
+A pair backup that throws (`persistence/storage-pair-backup-incomplete`
+or any other exception) may have written one half only: discard that
+target and repeat into a new directory. A project generated before
+00.74.20 may still start its user directory in an `EmbeddedStorageManager`
+of its own (`EmbeddedStorage.start(...)`, for instance under
+`{{STORAGE_DIR}}/users`); `backupTo` does not cover that storage - back it
+up separately, or move the user directory onto `JCustosStorageProvider.app()`.
 
 ## First administrator (JS-SEC-134)
 

@@ -108,9 +108,9 @@ import java.util.function.Function;
  * vanished before the export let it write into a directory of another user. The package-private
  * steps {@code requireOwnedDirectory} (link, type and owner, no change, real path),
  * {@code restrictOwnedDirectory} ({@code 0700} on the checked real path) and
- * {@code requireStillOwnerOnly} (the check after the export) let
- * {@link EclipseStoreJCustosStorage#issueFullBackup} check first and decide on the content
- * afterwards.</p>
+ * {@code requireStillOwnerOnly} (the check after the export) let {@link StorageBackup} - the
+ * backup of every jCustos storage since 00.85.00, {@link EclipseStoreJCustosStorage#backupTo}
+ * among them - check first and decide on the content afterwards.</p>
  *
  * <p>On a filesystem without POSIX attributes all of this is a no-op: owner-only permissions
  * cannot be enforced there and the directory relies on its ACLs (JS-SEC-016).</p>

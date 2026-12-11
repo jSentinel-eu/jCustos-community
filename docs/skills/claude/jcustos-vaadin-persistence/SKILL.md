@@ -299,6 +299,36 @@ With a persistent store the *amount* of data grows — substring
 filtering across 100k events is slow. For production-scale audit,
 extend `AuditEventStore` with a substring-capable query method.
 
+## Backup and restore (00.85.00)
+
+The users this skill stores live in the application half of the storage
+pair (`JCustosStorageProvider.app()`, below `{{STORAGE_DIR}}/app-store`),
+the roles, sessions and token hashes in the framework half. Back up the
+pair, not only the framework storage:
+
+```java
+Path written = JCustosStorageProvider.pair()
+    .backupTo(Path.of("/var/backups/myapp/" + timestamp));
+```
+
+`backupTo` writes a consistent online backup of both halves in the
+layout of the pair; the target must be new or empty, owned by the
+process user, and lie outside `{{STORAGE_DIR}}` - a target inside it is
+refused with `persistence/backup-target-in-storage`. Restore is opening
+the backup: stop the application, copy the backup to `{{STORAGE_DIR}}`
+with owner and modes preserved (or point `-Dapp.storage.dir` at it), and
+start again. Offline, a copy of the stopped `{{STORAGE_DIR}}` is a
+backup as well. A restore takes back what was written since - revocations
+included; see `docs/operations/backup-and-restore.md` of jCustos.
+
+A pair backup that throws (`persistence/storage-pair-backup-incomplete`
+or any other exception) may have written one half only: discard that
+target and repeat into a new directory. A project generated before
+00.74.20 may still start its user directory in an `EmbeddedStorageManager`
+of its own (`EmbeddedStorage.start(...)`, for instance under
+`{{STORAGE_DIR}}/users`); `backupTo` does not cover that storage - back it
+up separately, or move the user directory onto `JCustosStorageProvider.app()`.
+
 ## What this skill deliberately does NOT cover
 
 - **Token-rotation UI** — beyond the initial bootstrap, the skill

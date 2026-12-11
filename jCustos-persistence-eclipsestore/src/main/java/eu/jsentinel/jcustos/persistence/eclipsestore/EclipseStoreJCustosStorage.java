@@ -35,16 +35,12 @@ import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.util.CapacityBound;
-import org.eclipse.serializer.afs.types.ADirectory;
 import org.eclipse.serializer.persistence.types.Storer;
-import org.eclipse.store.afs.nio.types.NioFileSystem;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 import org.eclipse.store.storage.exceptions.StorageExceptionBackupFullBackupTargetNotEmpty;
 import org.eclipse.store.storage.exceptions.StorageExceptionIoWriting;
 
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Clock;
@@ -59,7 +55,6 @@ import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Stream;
 
 import static java.util.Objects.requireNonNull;
 
@@ -462,54 +457,79 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   }
 
   /**
-   * Exports a consistent full backup of the live storage into
-   * {@code targetDirectory}: every channel data file, the transaction
-   * logs and the persistence type dictionary — the result is a bootable
-   * storage directory that {@code EmbeddedStorage.start(...)} can open
-   * directly. The storage keeps serving while the export runs; Eclipse
-   * Store guarantees the exported file set is consistent.
+   * Writes a consistent full backup of the live storage into
+   * {@code targetDirectory} and returns the real path it was written to:
+   * every channel data file, the transaction logs and the persistence type
+   * dictionary. The result is a complete storage directory; the storage keeps
+   * serving while the export runs, and Eclipse Store guarantees that the
+   * exported file set is consistent. Reads go on during the export, writes
+   * wait until it has finished.
    *
-   * <p>The target directory must be empty (or absent — it is created);
-   * a non-empty target fails with Eclipse Store's
-   * {@link StorageExceptionBackupFullBackupTargetNotEmpty} and is left as it
-   * is - its permissions and its entries are not touched.
+   * <p><strong>Restore</strong> is opening the backup: {@link #openAt(Path)}
+   * on the returned path, or on the storage directory after the backup was
+   * copied there while the application was stopped. The opened storage takes
+   * a lock of its own, so a backup can be opened while the storage it was
+   * taken from keeps running.</p>
+   *
+   * <p>The target must be absent (it is created owner-only) or empty, and it
+   * must lie outside the storage directory: a target inside it - or one that
+   * contains it - is refused with
+   * {@value StorageBackup#BACKUP_TARGET_IN_STORAGE_CODE} before anything is
+   * created. A backup of the framework half of a {@link JCustosStoragePair}
+   * must lie outside the app directory as well.</p>
    *
    * <p>JS-SEC-136 (CWE-276, CWE-530): the backup holds what the live store
    * holds — session handles, role assignments, login-attempt records and
    * token hashes. On POSIX the target is therefore created owner-only
    * ({@code 0700}), an existing empty target is restricted to its owner, and
    * the exported directories and files lose every right for group and
-   * others; until 00.84.00 the copy was written with the process umask and
-   * was usually readable for every local user. On a filesystem without POSIX
-   * attributes owner-only permissions cannot be enforced (JS-SEC-016) —
-   * export into a directory whose ACL is restricted.</p>
+   * others. On a filesystem without POSIX attributes owner-only permissions
+   * cannot be enforced (JS-SEC-016) — export into a directory whose ACL is
+   * restricted.</p>
    *
    * <p>SB57 (CWE-367, CWE-276, CWE-530): a target that is a symbolic link, is
    * not a directory or belongs to another user is always refused, whether it
-   * is empty or not. Up to 00.84.20 a target that held an entry was not
-   * checked at all and left to the export to refuse; an entry that vanished
-   * between the two looks let the export write the whole store into a
-   * directory another user controlled. The target is now resolved once to
-   * its real path after the check; the emptiness is judged there, the
-   * directory is restricted there, and the export writes there - the
-   * configured path is not resolved again. After the export the target is
-   * verified to be still the process user's own owner-only directory.
-   * Choose a target below a directory that only the process user can write:
-   * a directory above it that someone else can write lets that user replace
-   * the target, which is reported with a warning.</p>
+   * is empty or not. The target is resolved once to its real path after the
+   * check; the emptiness is judged there, the directory is restricted there,
+   * and the export writes there. After the export the target is verified to
+   * be still the process user's own owner-only directory. Choose a target
+   * below a directory that only the process user can write: a directory above
+   * it that someone else can write lets that user replace the target, which
+   * is reported with a warning.</p>
    *
-   * @param targetDirectory directory the backup is exported into
-   * @throws IllegalStateException when the storage is already closed, or
+   * @param targetDirectory directory the backup is written into
+   * @return the real path of the backup - the path to open it at
+   * @throws IllegalStateException when the storage is already closed,
+   *     {@value StorageBackup#BACKUP_TARGET_IN_STORAGE_CODE} when the target
+   *     lies inside the storage directory or contains it, or
    *     {@code persistence/backup-permissions} when the target is a symbolic
    *     link, not a directory, belongs to another user, cannot be restricted
    *     to its owner, or is no longer owner-only after the export - the
    *     backup must not be trusted then
    * @throws StorageExceptionBackupFullBackupTargetNotEmpty when the target
-   *     is the process user's own directory and already holds an entry
+   *     is the process user's own directory and already holds an entry; it is
+   *     left as it is
+   * @since 00.85.00
+   */
+  public Path backupTo(Path targetDirectory) {
+    return backupTo(targetDirectory, StorageTreeHardening::processUser, () -> { });
+  }
+
+  /**
+   * Exports a consistent full backup of the live storage into
+   * {@code targetDirectory}; the same as {@link #backupTo(Path)}, which also
+   * returns the path of the backup and carries the full description of the
+   * checks of the target. Since 00.85.00 a target inside the storage
+   * directory, or one that contains it, is refused with
+   * {@value StorageBackup#BACKUP_TARGET_IN_STORAGE_CODE}.
+   *
+   * @param targetDirectory directory the backup is exported into
+   * @throws IllegalStateException as {@link #backupTo(Path)}
+   * @throws StorageExceptionBackupFullBackupTargetNotEmpty as {@link #backupTo(Path)}
    * @since 00.82.00
    */
   public void issueFullBackup(Path targetDirectory) {
-    issueFullBackup(targetDirectory, StorageTreeHardening::processUser, () -> { });
+    backupTo(targetDirectory);
   }
 
   /**
@@ -519,46 +539,31 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    */
   void issueFullBackup(Path targetDirectory, Function<Path, Optional<UserPrincipal>> whoAmI,
                        Runnable afterCheck) {
+    backupTo(targetDirectory, whoAmI, afterCheck);
+  }
+
+  /** Test seam of {@link #backupTo(Path)}; see {@link #issueFullBackup(Path, Function, Runnable)}. */
+  Path backupTo(Path targetDirectory, Function<Path, Optional<UserPrincipal>> whoAmI,
+                Runnable afterCheck) {
     requireNonNull(targetDirectory, "targetDirectory must not be null");
     lock.readLock().lock();
     try {
       if (closed) {
         throw new IllegalStateException("storage is closed — no backup possible");
       }
-      // SB57 (CWE-367): judge link, type and owner first, whatever the target holds, and work on
-      // the real directory the check resolved from here on. Nothing is changed yet.
-      Path checked = StorageTreeHardening.requireOwnedDirectory(targetDirectory,
-          BACKUP_PERMISSIONS_CODE, BACKUP_DESCRIPTION, whoAmI);
-      ADirectory target = NioFileSystem.New().ensureDirectory(checked);
-      if (holdsEntries(checked)) {
-        // our own directory that already holds something: refused as the export would refuse
-        // it, without asking the export - and left exactly as it is
-        throw new StorageExceptionBackupFullBackupTargetNotEmpty(target);
-      }
-      // empty: restrict it before anything is written, so that nobody else can add or remove
-      // entries any more between this look and the look the export takes
-      StorageTreeHardening.restrictOwnedDirectory(checked, BACKUP_PERMISSIONS_CODE,
-          BACKUP_DESCRIPTION, whoAmI);
-      afterCheck.run();
-      manager.issueFullBackup(target);
-      StorageTreeHardening.restrictStorageFiles(checked, BACKUP_PERMISSIONS_CODE);
-      StorageTreeHardening.requireStillOwnerOnly(checked, BACKUP_PERMISSIONS_CODE,
-          "the backup that was just written into it must not be trusted",
-          whoAmI);
+      return StorageBackup.fullBackup(manager, storageDirectories(), targetDirectory,
+          BACKUP_PERMISSIONS_CODE, BACKUP_DESCRIPTION, whoAmI, afterCheck);
     } finally {
       lock.readLock().unlock();
     }
   }
 
-  private static boolean holdsEntries(Path directory) {
-    if (!Files.isDirectory(directory)) {
-      return false;
-    }
-    try (Stream<Path> entries = Files.list(directory)) {
-      return entries.findAny().isPresent();
-    } catch (IOException unreadable) {
-      return false; // the restriction and the export judge it next
-    }
+  /**
+   * @return the real paths of the directories this storage holds locked - its own and, for the
+   *     framework half of a pair, the app directory
+   */
+  List<Path> storageDirectories() {
+    return directoryLocks.stream().map(StorageDirectoryLock::directory).toList();
   }
 
   // ── package-private accessors used by every store ────────────────

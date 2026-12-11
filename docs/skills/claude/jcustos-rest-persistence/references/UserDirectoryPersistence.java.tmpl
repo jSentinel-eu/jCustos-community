@@ -14,11 +14,11 @@ import java.util.Map;
  *
  * <ul>
  *   <li>{@link EclipseStoreUserDirectoryPersistence} — default,
- *       persistent, uses its own
- *       {@code EmbeddedStorageManager} under
- *       {@code {{STORAGE_DIR}}/users}. Independent of the framework
- *       storage, so a framework-storage corruption doesn't take the
- *       app storage with it.</li>
+ *       persistent, keeps its root in the application half of the
+ *       storage pair ({@code JCustosStorageProvider.app()}, below
+ *       {@code {{STORAGE_DIR}}/app-store}), apart from the framework
+ *       storage's root. A backup of the pair ({@code backupTo})
+ *       therefore includes the users.</li>
  *   <li>{@link InMemoryUserDirectoryPersistence} — test seam, no
  *       disk side-effect. Used by unit tests + by consumers who
  *       want a transient setup.</li>
