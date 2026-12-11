@@ -33,7 +33,12 @@ import java.util.Optional;
  * to {@link #findByHash(String)} so the auth flow can distinguish
  * "known but rejected" from "unknown".
  *
- * <p>Implementations must be thread-safe.
+ * <p>Implementations must be thread-safe, and the mutating methods must be
+ * atomic with respect to each other on the same key: in particular,
+ * {@link #markUsed(String, Instant)} must never undo a
+ * {@link #revoke(String, Instant)} that ran before or at the same time (SB87).
+ * {@code ApiKeyStoreContract} in {@code jCustos-persistence-testkit} checks
+ * this sequentially and with concurrent calls.
  */
 @ExperimentalJCustosApi
 public interface ApiKeyStore {
@@ -69,6 +74,20 @@ public interface ApiKeyStore {
    * Updates the {@link ApiKeyRecord#lastUsedAt()} timestamp of the
    * record for {@code keyHash}.
    *
+   * <p>Changes only {@code lastUsedAt}; every other field, in particular
+   * {@link ApiKeyRecord#revokedAt()}, stays as it is in the store at the
+   * moment of the update. The update must be atomic with respect to
+   * {@link #revoke(String, Instant)}: a whole-record read-modify-write
+   * without a lock or a version check is not a valid implementation, because
+   * a revocation that arrives between its read and its write would be
+   * silently overwritten and the revoked key would authenticate again (SB87).
+   * Use a lock shared with {@code revoke}, a column update such as
+   * {@code UPDATE api_keys SET last_used_at = ? WHERE key_hash = ?}, or
+   * optimistic locking with a retry. The caller,
+   * {@link ApiKeyAuthenticationService}, calls this method on every
+   * successful authentication, so a key in steady use nearly always has a
+   * call in flight.</p>
+   *
    * @param keyHash key hash; must not be {@code null} or blank
    * @param at      instant of use; must not be {@code null}
    * @return {@code true} if the record existed and was updated,
@@ -79,6 +98,11 @@ public interface ApiKeyStore {
   /**
    * Marks the record for {@code keyHash} revoked at {@code at}.
    * No-op on an already-revoked record.
+   *
+   * <p>A revocation that returned {@code true} is permanent: no later or
+   * concurrent {@link #markUsed(String, Instant)} may clear or replace
+   * {@link ApiKeyRecord#revokedAt()} (SB87). Only {@link #save(ApiKeyRecord)}
+   * with a new record or {@link #deleteByHash(String)} replace it.</p>
    *
    * @param keyHash key hash; must not be {@code null} or blank
    * @param at      instant of revocation; must not be {@code null}

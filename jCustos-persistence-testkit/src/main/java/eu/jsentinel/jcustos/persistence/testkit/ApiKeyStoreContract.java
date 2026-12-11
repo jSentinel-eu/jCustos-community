@@ -25,9 +25,15 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -36,6 +42,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Contract every {@link ApiKeyStore} implementation must satisfy.
+ *
+ * <p>The tests whose name starts with {@code SB87} cover the interplay of
+ * {@link ApiKeyStore#markUsed(String, Instant)} and
+ * {@link ApiKeyStore#revoke(String, Instant)} on the same key, sequentially
+ * and concurrently. A store whose {@code markUsed} reads the whole record and
+ * writes it back without a lock, a column update or a version check passes
+ * every other test, but a revocation that arrives between its read and its
+ * write is silently undone and the revoked key authenticates again. Such a
+ * store fails {@link #revocationSurvivesConcurrentUse()}; a store that
+ * rebuilds the record from a subset of its fields fails
+ * {@link #markUsedKeepsRevocation()} or
+ * {@link #markUsedDoesNotTouchOtherFields()}. There is no opt-out: a store
+ * that fails them can lose a revocation.</p>
  */
 @DisplayName("ApiKeyStore — contract")
 public interface ApiKeyStoreContract {
@@ -111,6 +130,122 @@ public interface ApiKeyStoreContract {
     assertEquals(Optional.of(T0.plusSeconds(60)),
         store.findByHash("h1").orElseThrow().lastUsedAt());
     assertFalse(store.markUsed("ghost", T0.plusSeconds(60)));
+  }
+
+  @Test
+  @DisplayName("SB87: markUsed on a revoked key keeps the revocation")
+  default void markUsedKeepsRevocation() {
+    ApiKeyStore store = newStore();
+    store.save(key("h1", ALICE, "ci"));
+    assertTrue(store.revoke("h1", T0.plusSeconds(60)));
+    assertTrue(store.markUsed("h1", T0.plusSeconds(120)));
+
+    ApiKeyRecord stored = store.findByHash("h1").orElseThrow();
+    assertTrue(stored.isRevoked(), "markUsed must not undo a revocation");
+    assertEquals(Optional.of(T0.plusSeconds(60)), stored.revokedAt());
+    assertEquals(Optional.of(T0.plusSeconds(120)), stored.lastUsedAt());
+  }
+
+  @Test
+  @DisplayName("SB87: markUsed changes lastUsedAt only")
+  default void markUsedDoesNotTouchOtherFields() {
+    ApiKeyStore store = newStore();
+    ApiKeyRecord original = new ApiKeyRecord(
+        "h1", new TenantId("acme"), ALICE, "deploy",
+        Set.of(new PermissionName("doc:read"), new PermissionName("doc:write")),
+        T0, Optional.of(EXPIRY), Optional.of(T0.plusSeconds(10)), Optional.empty());
+    store.save(original);
+    Instant at = T0.plusSeconds(60);
+
+    assertTrue(store.markUsed("h1", at));
+
+    assertEquals(Optional.of(original.withLastUsedAt(at)), store.findByHash("h1"),
+        "tenant, subject, name, scopes, creation, expiry and revocation must stay as stored");
+  }
+
+  /**
+   * Plays 200 rounds; each saves a fresh key, lets eight threads mark it used
+   * and revokes it once while they do. A {@code markUsed} that writes back a
+   * copy read before the revocation clears {@code revokedAt} again and fails
+   * the round. Every wait is bounded, so a store that hangs fails the test
+   * instead of blocking the run.
+   *
+   * @throws Exception when a thread of the round fails or times out
+   */
+  @Test
+  @DisplayName("SB87: a revocation survives markUsed calls running at the same time")
+  default void revocationSurvivesConcurrentUse() throws Exception {
+    ApiKeyStore store = newStore();
+    int users = 8;
+    int rounds = 200;
+    int maxCallsPerUser = 32;
+    ExecutorService pool = Executors.newFixedThreadPool(users + 1);
+    try {
+      for (int round = 0; round < rounds; round++) {
+        String hash = "race-" + round;
+        store.save(key(hash, ALICE, "race"));
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch inUse = new CountDownLatch(users);
+        CountDownLatch revocationDone = new CountDownLatch(1);
+        Instant usedAt = T0.plusSeconds(1);
+        List<Future<Integer>> uses = new ArrayList<>();
+        for (int u = 0; u < users; u++) {
+          uses.add(pool.submit(() -> {
+            start.await();
+            int calls = 0;
+            try {
+              store.markUsed(hash, usedAt);
+              calls++;
+            } finally {
+              inUse.countDown();
+            }
+            // keep using the key until the revocation is through, bounded so
+            // that a lock which lets the users barge cannot starve revoke
+            while (revocationDone.getCount() > 0 && calls < maxCallsPerUser
+                && !Thread.currentThread().isInterrupted()) {
+              store.markUsed(hash, usedAt);
+              calls++;
+            }
+            // and use it once more after the revocation
+            if (!revocationDone.await(30, TimeUnit.SECONDS)) {
+              throw new IllegalStateException("the revocation did not finish");
+            }
+            store.markUsed(hash, usedAt);
+            return calls + 1;
+          }));
+        }
+        Future<Boolean> revocation = pool.submit(() -> {
+          try {
+            start.await();
+            // revoke while every user thread is inside its markUsed loop
+            if (!inUse.await(30, TimeUnit.SECONDS)) {
+              throw new IllegalStateException("the markUsed threads did not start");
+            }
+            return store.revoke(hash, T0.plusSeconds(2));
+          } finally {
+            revocationDone.countDown();
+          }
+        });
+        start.countDown();
+
+        assertTrue(revocation.get(30, TimeUnit.SECONDS),
+            "round " + round + ": revoke of an active key must return true");
+        for (Future<Integer> use : uses) {
+          use.get(30, TimeUnit.SECONDS);
+        }
+        ApiKeyRecord stored = store.findByHash(hash).orElseThrow();
+        assertTrue(stored.isRevoked(),
+            "round " + round + ": a markUsed running at the same time undid the revocation");
+        assertEquals(Optional.of(T0.plusSeconds(2)), stored.revokedAt(),
+            "round " + round + ": revokedAt must be the instant of the one revocation");
+        assertFalse(store.revoke(hash, T0.plusSeconds(3)),
+            "round " + round + ": the key must stay revoked");
+      }
+    } finally {
+      pool.shutdownNow();
+      // bounded, so a store that hangs cannot block the test run
+      pool.awaitTermination(30, TimeUnit.SECONDS);
+    }
   }
 
   @Test
