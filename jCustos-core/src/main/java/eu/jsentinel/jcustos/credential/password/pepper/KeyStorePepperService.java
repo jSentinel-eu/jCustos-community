@@ -84,8 +84,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@link Builder#load()} fails closed: it throws when a named alias is not in the store with
  * exactly this spelling, is not a secret-key entry, cannot be recovered with the password, is
  * not extractable (copy mode), cannot compute HMAC-SHA-256 in the store (store mode) or holds
- * less than {@link PepperReference#MIN_KEY_BYTES} bytes (copy mode), and in store mode when the
- * operator has not confirmed the key length — so an
+ * less than {@link PepperReference#MIN_KEY_BYTES} bytes (copy mode, and store mode for a key the
+ * store releases), and in store mode when the operator has not confirmed the key length — so an
  * application never starts with part of its keys. Aliases are compared character for
  * character with what {@link KeyStore#aliases()} lists, never through the store's
  * case-insensitive lookup (CWE-178, as {@code JdkKeyStoreKeyManagement} since JS-SEC-101);
@@ -116,13 +116,22 @@ import java.util.concurrent.atomic.AtomicLong;
  * the token protects the key at rest, not in use. A key that does not leave the token is
  * refused at load in this mode.</p>
  *
- * <p><strong>Store mode</strong> ({@link Builder#computeInStore()}, since 00.85.00): this class
- * reads no key byte. The service keeps the store's key handles and lets the store's JCA provider
- * compute every tag — with {@code SunPKCS11} the token computes {@code CKM_SHA256_HMAC}, so a key
- * with {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} works and never reaches the
- * JVM. Because no key byte is read, the key length cannot be checked: the operator confirms it
- * with {@link Builder#confirmKeyLength(int)}, and without that confirmation {@link Builder#load()}
- * fails (decision F26-3, option c). A token that cannot compute a tag at runtime (removed,
+ * <p><strong>Store mode</strong> ({@link Builder#computeInStore()}, since 00.85.00): the service
+ * keeps the store's key handles and lets the store's JCA provider compute every tag — with
+ * {@code SunPKCS11} the token computes {@code CKM_SHA256_HMAC}, so a key with
+ * {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} works and never reaches the JVM.
+ * The length of such a key cannot be read, so the operator confirms it with
+ * {@link Builder#confirmKeyLength(int)}, and without that confirmation {@link Builder#load()}
+ * fails (decision F26-3, option c). A key the store does release — every key of a software key
+ * store such as PKCS12, JCEKS, BCFKS or BKS, an extractable PKCS#11 key — is read once at load to
+ * check its length, as in copy mode, and refused when it is shorter than
+ * {@link PepperReference#MIN_KEY_BYTES} bytes (RF08). The value is read from a second key object
+ * fetched from the store for this check alone, never from the handle the service keeps: the
+ * JDK's {@code SunPKCS11} caches the value of an extractable key in the key object that was asked
+ * for it and never clears that cache. The copy handed to jCustos is zeroed at once; the
+ * provider's cache in the dropped key object cannot be zeroed and stays on the heap until the
+ * garbage collector reclaims it, as with every load in copy mode. The confirmation does not
+ * override that check. A token that cannot compute a tag at runtime (removed,
  * unreachable, logged out) yields {@link PepperMacFailure#UNAVAILABLE}: verification answers
  * {@code TEMPORARILY_UNAVAILABLE}, hashing throws {@link PepperUnavailableException} — fail
  * closed, never a wrong-password answer and never a hash without the pepper.</p>
@@ -333,7 +342,8 @@ public final class KeyStorePepperService implements PepperService {
   /**
    * Store mode: the key handles of the named aliases and, per alias, the provider that computed
    * the trial HMAC at load and computes every later tag. A handle is an opaque reference (on a
-   * PKCS#11 token an object handle); this class never asks it for its encoding.
+   * PKCS#11 token an object handle); this class never asks it for its encoding. The length check
+   * at load (RF08) measures a second key object of the same entry, which is dropped afterwards.
    */
   private static final class StoreKeys implements HasLogger {
 
@@ -396,7 +406,8 @@ public final class KeyStorePepperService implements PepperService {
   /**
    * {@code HMAC-SHA-256(handle, input)} computed by {@code provider}, the provider pinned at load
    * for this key. Never calls {@code getEncoded()} itself; a provider of the JVM does (see
-   * {@link #computesInStore()}).
+   * {@link #computesInStore()}). Only the length check at load reads a released key, from a key
+   * object of its own (RF08).
    */
   private static byte[] computeMac(Provider provider, SecretKey handle, byte[] input)
       throws GeneralSecurityException {
@@ -462,9 +473,9 @@ public final class KeyStorePepperService implements PepperService {
     /**
      * Keeps the keys in the store and lets the store compute every pepper tag (since
      * 00.85.00; the default of {@link KeyStorePepperService#fromKeyStore(KeyStore, char[])}).
-     * This class reads no key byte, so a PKCS#11 key generated or imported with
-     * {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} can be used and never reaches
-     * the JVM. Store mode requires {@link #confirmKeyLength(int)}.
+     * A PKCS#11 key generated or imported with {@code CKA_EXTRACTABLE=false} and
+     * {@code CKA_SENSITIVE=true} can be used and never reaches the JVM. Store mode requires
+     * {@link #confirmKeyLength(int)}.
      *
      * <p>{@link #load()} then keeps the key handles and computes one trial HMAC with every
      * named key, through the key store's own provider when it offers {@code HmacSHA256} (as
@@ -479,10 +490,14 @@ public final class KeyStorePepperService implements PepperService {
      * {@code false}; with {@link #requireStoreComputation()} the load fails instead. Only a key
      * store of type {@code PKCS11} whose {@code SunPKCS11} provider computed every trial HMAC,
      * or a key store whose own provider is named with {@link #trustTokenProvider(String)},
-     * counts as computing in the store. The key length cannot be checked without reading the
-     * key; generate pepper keys on the token with at least
+     * counts as computing in the store. The length of a key that never leaves its token cannot
+     * be checked; generate pepper keys on the token with at least
      * {@value KeyStorePepperService#MIN_KEY_BITS} bits and confirm that with
-     * {@link #confirmKeyLength(int)}.</p>
+     * {@link #confirmKeyLength(int)}. A key the store releases ({@code getEncoded()} answers with
+     * its {@code RAW} value) is read once at load, from a second key object fetched for that
+     * check and then dropped, never from the handle that is kept; it is refused when it is
+     * shorter than {@link PepperReference#MIN_KEY_BYTES} bytes, whatever length was confirmed,
+     * and the copy is zeroed (RF08).</p>
      *
      * <p>At runtime a store that cannot compute a tag fails closed: verification answers
      * {@code TEMPORARILY_UNAVAILABLE}, {@code hash(...)} throws
@@ -520,12 +535,14 @@ public final class KeyStorePepperService implements PepperService {
 
     /**
      * The operator's confirmation that every named key in the store has at least
-     * {@code keyBits} bits (since 00.85.00, decision F26-3, option c). Store mode reads no key
-     * byte, and the JCA offers no portable way to ask a PKCS#11 token for the length of a key it
-     * does not release, so the check that copy mode makes cannot be made; without this
-     * confirmation {@link #load()} fails in store mode. The value is not verified against the
-     * token: it records a decision of the operator, who provisioned the key (for example with
-     * {@code CKA_VALUE_LEN=32}). Copy mode checks the length itself and ignores the value.
+     * {@code keyBits} bits (since 00.85.00, decision F26-3, option c). The JCA offers no portable
+     * way to ask a PKCS#11 token for the length of a key it does not release, so for such a key
+     * the check that copy mode makes cannot be made; without this confirmation {@link #load()}
+     * fails in store mode. The value is not verified against the token: it records a decision of
+     * the operator, who provisioned the key (for example with {@code CKA_VALUE_LEN=32}). It
+     * replaces the check only for a key that does not release its value: a key the store
+     * releases is measured at load and a short one is refused despite the confirmation (RF08).
+     * Copy mode checks the length itself and ignores the value.
      *
      * @param keyBits the key length the operator vouches for, at least
      *                {@value KeyStorePepperService#MIN_KEY_BITS}
@@ -596,7 +613,8 @@ public final class KeyStorePepperService implements PepperService {
      * @throws IllegalStateException when no active alias is set, an alias is named twice,
      *                               the file is refused or cannot be opened with the
      *                               password, or a named entry is missing, of another kind,
-     *                               not extractable or too short (copy mode), or when in store
+     *                               not extractable (copy mode) or too short (copy mode, and in
+     *                               store mode a key the store releases), or when in store
      *                               mode the key length was not confirmed
      *                               ({@link #confirmKeyLength(int)}), a key cannot compute
      *                               HMAC-SHA-256 in the store, or the HMAC would be computed in
@@ -633,8 +651,8 @@ public final class KeyStorePepperService implements PepperService {
           throw new IllegalStateException(CODE + ": no active alias was set");
         }
         if (computeInStore && confirmedKeyBits == 0) {
-          throw new IllegalStateException(CODE + ": store mode reads no key byte and cannot"
-              + " check the key length; confirm that every named key has at least "
+          throw new IllegalStateException(CODE + ": store mode cannot check the length of a key"
+              + " that never leaves its token; confirm that every named key has at least "
               + MIN_KEY_BITS + " bits with confirmKeyLength(" + MIN_KEY_BITS + "), or copy the"
               + " keys into the JVM with copyKeys()");
         }
@@ -686,14 +704,15 @@ public final class KeyStorePepperService implements PepperService {
     }
 
     /**
-     * Store mode: keeps the handles of the named keys after a trial HMAC with each, pins the
-     * provider that computed it, and decides whether the tag is computed in a token: only when
-     * the store is a {@code PKCS11} key store of the JDK's {@code SunPKCS11}, or its own provider
-     * is trusted with {@link #trustTokenProvider(String)}, and that provider computed every trial
-     * HMAC (RF05-2). A software key store whose own provider offers {@code HmacSHA256} (JCEKS
-     * with {@code SunJCE}, BCFKS or BKS with Bouncy Castle) computes in the JVM all the same.
-     * With {@link #requireStoreComputation()} anything but a computation in the token fails the
-     * load (RF05-1).
+     * Store mode: checks the length of every key the store releases (RF08), keeps the handles of
+     * the named keys after a trial HMAC with each, pins the provider that computed it, and decides
+     * whether the tag is computed in a token: only when the store is a {@code PKCS11} key store
+     * of the JDK's {@code SunPKCS11}, or its own provider is trusted with
+     * {@link #trustTokenProvider(String)}, and that provider computed every trial HMAC (RF05-2).
+     * A software key store whose own provider offers {@code HmacSHA256} (JCEKS with
+     * {@code SunJCE}, BCFKS or BKS with Bouncy Castle) computes in the JVM all the same. With
+     * {@link #requireStoreComputation()} anything but a computation in the token fails the load
+     * (RF05-1).
      */
     private KeyStorePepperService loadHandles(KeyStore store,
                                               KeyStore.ProtectionParameter protection,
@@ -710,8 +729,19 @@ public final class KeyStorePepperService implements PepperService {
       Map<String, Provider> pinned = new LinkedHashMap<>();
       Set<String> macProviders = new LinkedHashSet<>();
       boolean inStore = true;
+      int lengthsChecked = 0;
       for (String alias : ids) {
         SecretKey handle = secretKeyEntry(store, protection, alias, listed, source);
+        // RF08: a key the store releases is measured here, as copy mode measures it; only a key
+        // that never leaves its token rests on the operator's confirmation (F26-3). The value is
+        // read from a key object fetched for this check alone and dropped afterwards: SunPKCS11
+        // hands out a new key object for every lookup and caches an extractable key's value in
+        // the object that was asked for it, for that object's whole life. The kept handle is
+        // never asked, so its cache stays empty while the token computes the tags.
+        if (checkReleasedKeyLength(secretKeyEntry(store, protection, alias, listed, source),
+            alias, source)) {
+          lengthsChecked++;
+        }
         byte[] probe = null;
         Provider computedBy;
         try {
@@ -755,12 +785,13 @@ public final class KeyStorePepperService implements PepperService {
       }
       KeyStorePepperService service = new KeyStorePepperService(source, ids, null,
           new StoreKeys(handles, pinned, activeAlias, source, inStore, macProviders));
+      String lengthNote = lengthNote(lengthsChecked, ids.size());
       if (inStore) {
         logger().info("pepper/keys-loaded: {} key handle(s) from {}, active key id {}; the HMAC"
-                + " is computed in the store by {}{}, no key byte is read (key length of at least"
-                + " {} bits confirmed by the operator, not checked)",
+                + " is computed in the store by {}{}{}",
             ids.size(), source, activeAlias, String.join(", ", macProviders),
-            sunPkcs11Store ? "" : " (a provider trusted by the operator)", confirmedKeyBits);
+            sunPkcs11Store ? "" : " (a provider trusted by the operator)",
+            lengthsChecked == 0 ? ", no key byte is read " + lengthNote : " " + lengthNote);
       } else {
         logger().warn("{}: the pepper HMAC of {} key handle(s) from {} is computed in the JVM by"
                 + " {}, because {}; that provider reads the key value for every tag, so the key"
@@ -770,11 +801,72 @@ public final class KeyStorePepperService implements PepperService {
                 + " CKA_EXTRACTABLE=false",
             HMAC_IN_JVM_CODE, ids.size(), source, String.join(", ", macProviders), reason);
         logger().info("pepper/keys-loaded: {} key handle(s) from {}, active key id {}; the HMAC"
-                + " is computed in the JVM by {}, not in the store (key length of at least {} bits"
-                + " confirmed by the operator, not checked)",
-            ids.size(), source, activeAlias, String.join(", ", macProviders), confirmedKeyBits);
+                + " is computed in the JVM by {}, not in the store {}",
+            ids.size(), source, activeAlias, String.join(", ", macProviders), lengthNote);
       }
       return service;
+    }
+
+    /**
+     * The part of the store-mode {@code pepper/keys-loaded} line that says how the key length was
+     * established: read and checked at load for the keys the store released, confirmed by the
+     * operator for the others.
+     */
+    private String lengthNote(int lengthsChecked, int keys) {
+      if (lengthsChecked == keys) {
+        return "(key length read once at load and checked: at least " + MIN_KEY_BITS
+            + " bits)";
+      }
+      String confirmed = "key length of at least " + confirmedKeyBits
+          + " bits confirmed by the operator, not checked";
+      return lengthsChecked == 0
+          ? "(" + confirmed + ")"
+          : "(key length read once at load and checked for " + lengthsChecked + " of " + keys
+              + " key(s); for the others " + confirmed + ")";
+    }
+
+    /**
+     * RF08: store mode checks the length of a key the store releases, as copy mode does. A key
+     * whose format is {@code RAW} and whose {@link SecretKey#getEncoded()} answers with its value
+     * — a software key store (PKCS12, JCEKS, BCFKS, BKS), an extractable PKCS#11 key — is read
+     * once here, refused when it is shorter than {@link PepperReference#MIN_KEY_BYTES} bytes, and
+     * the copy is zeroed. A key that does not release its value (a sensitive or non-extractable
+     * token key: {@code null}, another format, or a provider that refuses with a runtime
+     * exception) is not read; for it the operator's {@link #confirmKeyLength(int)} stands.
+     *
+     * <p>{@code probe} must be a key object fetched for this check alone, never the handle the
+     * service keeps: {@code SunPKCS11} caches an extractable key's value in the key object whose
+     * {@code getEncoded()} was called and never clears it. The caller drops {@code probe}; that
+     * cache cannot be zeroed and becomes garbage with it.</p>
+     *
+     * @param probe a key object of the entry, fetched for the check and dropped afterwards
+     * @return {@code true} when the length was read and checked
+     * @throws IllegalStateException when the released key is too short
+     */
+    private static boolean checkReleasedKeyLength(SecretKey probe, String alias, String source) {
+      byte[] encoded;
+      try {
+        encoded = RAW_FORMAT.equalsIgnoreCase(probe.getFormat()) ? probe.getEncoded() : null;
+      } catch (RuntimeException notReleased) {
+        // a token provider may refuse instead of answering null; the trial HMAC that follows
+        // decides whether the key can be used at all
+        return false;
+      }
+      if (encoded == null) {
+        return false;
+      }
+      int length = encoded.length;
+      Arrays.fill(encoded, (byte) 0);
+      if (length < PepperReference.MIN_KEY_BYTES) {
+        throw tooShort(alias, source, length);
+      }
+      return true;
+    }
+
+    private static IllegalStateException tooShort(String alias, String source, int length) {
+      return new IllegalStateException(CODE + ": the key '" + alias + "' in " + source
+          + " has " + length + " bytes; a pepper key needs at least "
+          + PepperReference.MIN_KEY_BYTES);
     }
 
     /**
@@ -877,9 +969,7 @@ public final class KeyStorePepperService implements PepperService {
       if (encoded.length < PepperReference.MIN_KEY_BYTES) {
         int length = encoded.length;
         Arrays.fill(encoded, (byte) 0);
-        throw new IllegalStateException(CODE + ": the key '" + alias + "' in " + source
-            + " has " + length + " bytes; a pepper key needs at least "
-            + PepperReference.MIN_KEY_BYTES);
+        throw tooShort(alias, source, length);
       }
       return encoded;
     }

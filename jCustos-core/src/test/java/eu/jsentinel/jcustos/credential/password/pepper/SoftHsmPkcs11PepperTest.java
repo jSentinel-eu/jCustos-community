@@ -61,7 +61,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * key length (F26-3); {@code requireStoreComputation()} accepts the token because its own
  * {@code SunPKCS11} provider computes {@code CKM_SHA256_HMAC} (RF05-1, RF05-2); copy mode refuses
  * the key; hashes match those of an exportable key of the same value, and a logged-out token
- * yields {@code TEMPORARILY_UNAVAILABLE}.
+ * yields {@code TEMPORARILY_UNAVAILABLE}. An extractable key (RF08) is measured at load and a
+ * short one refused despite the confirmation, and the handle the service keeps caches no key
+ * value.
  *
  * <p><strong>Skipped</strong> unless a PKCS#11 library is configured. To run it with SoftHSM
  * (macOS, Homebrew; on Linux the library is usually
@@ -114,7 +116,7 @@ class SoftHsmPkcs11PepperTest {
     pin = pinValue.toCharArray();
     String slotIndex = setting("jcustos.test.pkcs11.slotIndex", "JCUSTOS_TEST_PKCS11_SLOT_INDEX",
         "0");
-    // every secret key the test imports is sensitive and not extractable
+    // every secret key imported through this provider is sensitive and not extractable
     String config = "--name=jcustos-f26\n"
         + "library=" + library + "\n"
         + "slotListIndex=" + Integer.parseInt(slotIndex) + "\n"
@@ -154,7 +156,8 @@ class SoftHsmPkcs11PepperTest {
     assertInstanceOf(SecretKey.class, onToken);
     assertNull(onToken.getEncoded(), "the token key must not be extractable");
 
-    // F26-3: store mode is the default of fromKeyStore and cannot check the key length
+    // F26-3: store mode is the default of fromKeyStore and cannot check the length of a key that
+    // never leaves the token
     IllegalStateException unconfirmed = assertThrows(IllegalStateException.class,
         () -> KeyStorePepperService.fromKeyStore(token, null).activeAlias(ACTIVE).load());
     assertTrue(unconfirmed.getMessage().contains("confirmKeyLength(256)"),
@@ -202,5 +205,107 @@ class SoftHsmPkcs11PepperTest {
     assertEquals(InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE,
         failed.internalAuditEventType());
     assertTrue(failed.temporarilyUnavailable());
+  }
+
+  @Test
+  @DisplayName("RF08: an extractable token key is measured on a key object of its own; the kept handle caches no key value")
+  void extractableTokenKeyIsMeasuredWithoutFillingTheKeptHandle() throws Exception {
+    // a second SunPKCS11 instance on the same slot that imports secret keys extractable and not
+    // sensitive (CKA_EXTRACTABLE=true, CKA_SENSITIVE=false)
+    String config = "--name=jcustos-f26-extractable\n"
+        + "library=" + setting("jcustos.test.pkcs11.library", "JCUSTOS_TEST_PKCS11_LIBRARY", null)
+        + "\n"
+        + "slotListIndex=" + Integer.parseInt(setting("jcustos.test.pkcs11.slotIndex",
+            "JCUSTOS_TEST_PKCS11_SLOT_INDEX", "0")) + "\n"
+        + "attributes(*,CKO_SECRET_KEY,*) = {\n"
+        + "  CKA_SENSITIVE = false\n"
+        + "  CKA_EXTRACTABLE = true\n"
+        + "}\n";
+    Provider extractableP11 = Security.getProvider("SunPKCS11").configure(config);
+    KeyStore extractable = KeyStore.getInstance("PKCS11", extractableP11);
+    extractable.load(null, pin);
+    String shortAlias = "jcustos-f26-extractable-short";
+    String alias = "jcustos-f26-extractable";
+    try {
+      extractable.setEntry(shortAlias,
+          new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "HmacSHA256")), null);
+      byte[] material = new byte[32];
+      new SecureRandom().nextBytes(material);
+      extractable.setEntry(alias,
+          new KeyStore.SecretKeyEntry(new SecretKeySpec(material, "HmacSHA256")), null);
+
+      // positive control: SunPKCS11 hands out a new key object per lookup and caches the value
+      // in the one that was asked for it
+      Key asked = extractable.getKey(alias, null);
+      assertArrayEquals(material, asked.getEncoded(), "the token key must be extractable");
+      assertArrayEquals(material, (byte[]) cachedEncoding(asked),
+          "SunPKCS11 caches the value of an extractable key in the key object asked for it");
+      Key fresh = extractable.getKey(alias, null);
+      assertFalse(fresh == asked, "a new key object for every lookup");
+      // assertTrue rather than assertNull: a failure must not print the key value
+      assertTrue(cachedEncoding(fresh) == null, "a key object that was not asked caches nothing");
+
+      // a short extractable key is measured and refused despite the confirmation
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> KeyStorePepperService.fromKeyStore(extractable, null).activeAlias(shortAlias)
+              .confirmKeyLength(256).load());
+      assertEquals(KeyStorePepperService.CODE + ": the key '" + shortAlias + "' in PKCS11 key"
+          + " store has 16 bytes; a pepper key needs at least 32", refused.getMessage());
+
+      RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+      KeyStorePepperService pepper = KeyStorePepperService.fromKeyStore(extractable, null)
+          .activeAlias(alias).confirmKeyLength(256).requireStoreComputation().logTo(log).load();
+      assertTrue(pepper.computesInStore(), "SunPKCS11 computes CKM_SHA256_HMAC on the token");
+      assertTrue(log.messages.get(0).contains("computed in the store by "
+          + extractableP11.getName() + " (key length read once at load and checked: at least 256"
+          + " bits)"), log.messages.get(0));
+      byte[] input = "kdf-output".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+      assertArrayEquals(InMemoryPepperService.withActiveKey(alias, material).mac(alias, input)
+          .getOrThrow(), pepper.mac(alias, input).getOrThrow());
+
+      // CWE-316: the handle the service keeps was never asked for its encoding, so its cache is
+      // empty after the load and after a tag computed by the token
+      SecretKey kept = keptHandle(pepper, alias);
+      assertInstanceOf(Key.class, kept);
+      assertTrue(cachedEncoding(kept) == null, "the kept handle holds no copy of the key value");
+    } finally {
+      extractable.load(null, pin);
+      for (String created : java.util.List.of(shortAlias, alias)) {
+        if (extractable.containsAlias(created)) {
+          extractable.deleteEntry(created);
+        }
+      }
+      if (extractableP11 instanceof AuthProvider auth) {
+        auth.logout();
+      }
+    }
+  }
+
+  /** The handle a store-mode service keeps for {@code keyId}, read from its private state. */
+  private static SecretKey keptHandle(KeyStorePepperService service, String keyId)
+      throws ReflectiveOperationException {
+    java.lang.reflect.Field storeKeys =
+        KeyStorePepperService.class.getDeclaredField("storeKeys");
+    storeKeys.setAccessible(true);
+    Object keys = storeKeys.get(service);
+    java.lang.reflect.Field handles = keys.getClass().getDeclaredField("handles");
+    handles.setAccessible(true);
+    return (SecretKey) ((java.util.Map<?, ?>) handles.get(keys)).get(keyId);
+  }
+
+  /**
+   * The value cached in the field {@code encoded} of the JDK's {@code P11Key.P11SecretKey}, which
+   * {@code getEncoded()} fills and nothing clears. The package {@code sun.security.pkcs11} is not
+   * open, so the field is read through {@code jdk.internal.misc.Unsafe}, which the surefire
+   * configuration exports to the tests ({@code --add-exports=java.base/jdk.internal.misc}).
+   */
+  private static Object cachedEncoding(Key p11Key) throws ReflectiveOperationException {
+    java.lang.reflect.Field encoded = p11Key.getClass().getDeclaredField("encoded");
+    Class<?> unsafeType = Class.forName("jdk.internal.misc.Unsafe");
+    Object unsafe = unsafeType.getMethod("getUnsafe").invoke(null);
+    long offset = (long) unsafeType.getMethod("objectFieldOffset", java.lang.reflect.Field.class)
+        .invoke(unsafe, encoded);
+    return unsafeType.getMethod("getReferenceVolatile", Object.class, long.class)
+        .invoke(unsafe, p11Key, offset);
   }
 }

@@ -222,9 +222,16 @@ Until 00.84.x `PepperService` handed out key bytes (`resolve(keyId)`) and the HM
   `SunPKCS11` the token itself (`CKM_SHA256_HMAC`). The new `Builder.copyKeys()` restores the copy mode of 00.84;
   `computeInStore()` names store mode explicitly. `fromPkcs12(..)` stays in copy mode, because the JDK's PKCS12 key
   store holds its keys on the heap anyway.
-- **F26-3 (c), fail closed:** store mode cannot read the key length. The operator confirms it with
-  `Builder.confirmKeyLength(bits)` (at least 256, `KeyStorePepperService.MIN_KEY_BITS`); without it `load()` fails
-  in store mode before the store is read. The value is recorded in the `pepper/keys-loaded` line, not verified.
+- **F26-3 (c), fail closed:** store mode cannot read the length of a key that never leaves its token. The operator
+  confirms it with `Builder.confirmKeyLength(bits)` (at least 256, `KeyStorePepperService.MIN_KEY_BITS`); without it
+  `load()` fails in store mode before the store is read. The value is recorded in the `pepper/keys-loaded` line, not
+  verified. It replaces the length check only for such a key (RF08): a key the store releases — every key of a
+  software key store (PKCS12, JCEKS, BCFKS, BKS), an extractable PKCS#11 key — is read once at `load()` and refused
+  when it is shorter than 32 bytes, whatever length was confirmed, as in copy mode and in 00.84. The value is read
+  from a second key object fetched for the check and then dropped, never from the handle the service keeps:
+  `SunPKCS11` caches an extractable key's value in the key object that was asked for it and never clears it, so the
+  kept handle holds no copy while the token computes the tags (CWE-316). The cache in the dropped object cannot be
+  zeroed and stays on the heap until it is collected, as with every load in copy mode.
 - **RF05-1 (b):** the opt-in `Builder.requireStoreComputation()` (off by default) makes `load()` fail when the tag
   would be computed in the JVM instead of logging WARN `pepper/keystore-hmac-in-jvm`.
 - **RF05-2 (c):** `computesInStore()` answers true only for a `PKCS11` key store whose own provider is the JDK's
@@ -243,7 +250,8 @@ password change is refused — never "wrong password" and never a hash without p
 **Acceptance:** `SoftHsmPkcs11PepperTest` ran against SoftHSM 2.7.0 through `SunPKCS11` on 11 December 2026 (not
 skipped): store mode by default, the refused load without length confirmation, copy mode refusing the
 non-extractable key, `requireStoreComputation()` accepting the token, tags equal to the JVM HMAC, and
-`TEMPORARILY_UNAVAILABLE` after a logout. It still skips without `-Djcustos.test.pkcs11.library` and
+`TEMPORARILY_UNAVAILABLE` after a logout; since RF08 also an extractable token key, a short one refused despite
+`confirmKeyLength(256)` and a kept handle that caches no key value. It still skips without `-Djcustos.test.pkcs11.library` and
 `-Djcustos.test.pkcs11.pin` (or `JCUSTOS_TEST_PKCS11_LIBRARY`/`_PIN`). Guide:
 `docs/security/credentials/standards/pkcs11-hsm-pepper-key.md`.
 
@@ -259,9 +267,10 @@ non-extractable key, `requireStoreComputation()` accepting the token, tags equal
   `new PepperReference(keyId, mac)`; record patterns have the two components `keyId` and `mac`.
 - `KeyStorePepperService.fromKeyStore(..)` without `computeInStore()`: either add `.copyKeys()` to keep the copy
   mode of 00.84 (extractable keys only), or add `.confirmKeyLength(256)` (or the provisioned length) to adopt store
-  mode; without one of them `load()` fails with `pepper/keystore-rejected: store mode reads no key byte and cannot
-  check the key length; …`. Users of `computeInStore()` add `.confirmKeyLength(256)`. `fromPkcs12(..)` needs no
-  change.
+  mode; without one of them `load()` fails with `pepper/keystore-rejected: store mode cannot check the length of a
+  key that never leaves its token; …`. A key shorter than 32 bytes that the store releases stays refused in store
+  mode, as it was in the copy mode of 00.84 (RF08). Users of `computeInStore()` add `.confirmKeyLength(256)`.
+  `fromPkcs12(..)` needs no change.
 - Store mode over a key store that is not a `SunPKCS11` token now logs WARN `pepper/keystore-hmac-in-jvm`; add
   `.copyKeys()` where copy mode was intended, or `.trustTokenProvider(name)` for a vendor HSM provider.
 - Exhaustive switches over `InternalAuditEventType` need `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`.

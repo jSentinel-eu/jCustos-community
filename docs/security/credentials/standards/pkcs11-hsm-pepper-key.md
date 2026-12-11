@@ -42,7 +42,7 @@ removed in 00.85.00 — see the migration note in `RELEASE-NOTES-00.85.00.md`.
 | Source | Use | Notes |
 |---|---|---|
 | `KeyStorePepperService.fromPkcs12(path, password)` | a PKCS12 file | Secret-key entries, key id = alias (compared exactly; PKCS12 stores aliases in lower case). The file must belong to the process user, carry no group or other permissions and must not be a symbolic link. |
-| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | Store mode (the default since 00.85.00, decision F26-2): no key byte is read; the token computes `CKM_SHA256_HMAC`. Needs `.confirmKeyLength(256)`. See "PKCS#11 with a non-extractable key". |
+| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | Store mode (the default since 00.85.00, decision F26-2): a key that never leaves the token is not read; the token computes `CKM_SHA256_HMAC`. Needs `.confirmKeyLength(256)`; a key the store releases is measured as in copy mode (RF08). See "PKCS#11 with a non-extractable key". |
 | `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)…copyKeys()` | the same, as until 00.84 | Copy mode: the key must be **extractable** (`CKA_SENSITIVE=false`, `CKA_EXTRACTABLE=true`); a key that never leaves the token is refused at `load()` with "not extractable". |
 | `FilePepperService.fromDirectory(dir)` | one Base64 file per key id, e.g. `/run/secrets` | Same file checks as the PKCS12 source, plus the key-directory rules below. Kubernetes secret volumes (symbolic links, root-owned, group-readable) are refused; see "Key files in containers". |
 | `InMemoryPepperService` | tests, or keys the application obtained itself | Heap only. |
@@ -152,8 +152,10 @@ PepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
 ```
 
 Store mode is the default of `fromKeyStore` since 00.85.00;
-`.computeInStore()` names it explicitly. In store mode the service keeps the key handles and never calls
-`getEncoded()` itself. Every tag is computed by the key store's own
+`.computeInStore()` names it explicitly. In store mode the service keeps the key handles and never
+calls `getEncoded()` on them. Only to check the length of a key the store releases (RF08, see "Key
+length") does `load()` fetch a second key object of the entry, call `getEncoded()` on that one once and
+drop it; a sensitive token key answers with nothing and is never read. Every tag is computed by the key store's own
 provider when it offers `HmacSHA256` — `SunPKCS11` does for a token that
 supports `CKM_SHA256_HMAC` — and otherwise through the JCA's provider
 selection. The JDK's software providers cannot read a key marked
@@ -237,17 +239,38 @@ mode and the other way round.
 when the token cannot.
 
 **Key length** (decision F26-3, option c). Store mode cannot check the
-key length without reading the key, and the JCA offers no portable way
-to ask a token for it. The operator therefore confirms it:
+length of a key that never leaves the token (`CKA_SENSITIVE=true` or
+`CKA_EXTRACTABLE=false`), and the JCA offers no portable way to ask a
+token for it. The operator therefore confirms it:
 `.confirmKeyLength(256)` states that every named key has at least that
 many bits (values below 256 are refused). Without the confirmation
 `load()` fails in store mode, before the store is read:
-`pepper/keystore-rejected: store mode reads no key byte and cannot check
-the key length; confirm … with confirmKeyLength(256), or copy the keys
-into the JVM with copyKeys()`. The confirmation is not verified against
-the token; the `pepper/keys-loaded` line records it ("key length of at
-least 256 bits confirmed by the operator, not checked"). Copy mode
-checks the length itself and ignores the value.
+`pepper/keystore-rejected: store mode cannot check the length of a key
+that never leaves its token; confirm … with confirmKeyLength(256), or
+copy the keys into the JVM with copyKeys()`. The confirmation is not
+verified against the token; the `pepper/keys-loaded` line records it
+("key length of at least 256 bits confirmed by the operator, not
+checked").
+
+The confirmation stands in only where the length cannot be read (RF08).
+A key the store releases — every key of a software key store (PKCS12,
+JCEKS, BCFKS, BKS), an extractable PKCS#11 key — is read once at
+`load()`, refused with `pepper/keystore-rejected: the key '…' in … has
+16 bytes; a pepper key needs at least 32` when it is shorter than
+32 bytes, whatever length was confirmed, and the copy is zeroed at once.
+The `pepper/keys-loaded` line then reads "key length read once at load
+and checked". Copy mode checks the length itself and ignores the value.
+
+The value is read from a second key object fetched for the check, never
+from the handle the service keeps. `SunPKCS11` hands out a new key object
+for every lookup and caches an extractable key's `CKA_VALUE` in the
+object whose `getEncoded()` was called, for that object's whole life;
+measuring the kept handle would leave the key value on the heap until
+shutdown, although the token computes every tag (CWE-316). The dropped
+object's cache cannot be zeroed by jCustos and stays on the heap until
+the garbage collector reclaims it — the same exposure copy mode accepts
+at every load. A key provisioned as recommended (`CKA_SENSITIVE=true`,
+`CKA_EXTRACTABLE=false`) releases nothing and is not affected.
 
 **Token unreachable.** When the token cannot compute a tag at runtime —
 removed, network HSM unreachable, session lost, user logged out — the
@@ -295,7 +318,11 @@ key store whose keys only the JDK's HMAC engine may read
 `SoftHsmPkcs11PepperTest`, passed against SoftHSM 2.7.0 on 11 December
 2026: store mode by default, the length confirmation,
 `requireStoreComputation()` with `SunPKCS11`, copy mode refusing the
-non-extractable key, and `TEMPORARILY_UNAVAILABLE` after a logout. It is
+non-extractable key, and `TEMPORARILY_UNAVAILABLE` after a logout. Since
+RF08 it also imports an extractable key through a second `SunPKCS11`
+instance: a 16-byte key is refused despite `confirmKeyLength(256)`, and
+the handle kept for a 32-byte key caches no key value after the load and
+a tag. It is
 skipped unless a PKCS#11 library is configured; run it after
 `brew install softhsm` as described in its Javadoc
 (`-Djcustos.test.pkcs11.library=… -Djcustos.test.pkcs11.pin=…`).
@@ -305,7 +332,8 @@ skipped unless a PKCS#11 library is configured; run it after
 - Vendor-specific HSM adapters; a vendor JCA provider is wired the same
   way as `SunPKCS11` above, and declared with `trustTokenProvider(...)`.
 - A key length check for keys that never leave the token; the operator
-  confirms the length instead (`confirmKeyLength`).
+  confirms the length instead (`confirmKeyLength`). Keys the store
+  releases are measured at `load()` in store mode as well (RF08).
 - A reload of the key handles at runtime. After a token was removed and
   re-inserted, or the provider was re-initialised, the application must
   be restarted (see "Token unreachable" above).

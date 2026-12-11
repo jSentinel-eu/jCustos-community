@@ -72,6 +72,12 @@ class KeyStorePepperServiceStoreModeTest {
   private static final char[] PASSWORD = "correct horse battery".toCharArray();
   private static final char[] WRONG = "correct horse battery!".toCharArray();
   private static final byte[] INPUT = "kdf-output".getBytes(StandardCharsets.US_ASCII);
+  /**
+   * RF08: the one foreign read of a single-key {@link SoftwareToken} - the length check at load,
+   * which the token answers with {@code null}, as a sensitive PKCS#11 key does.
+   */
+  private static final java.util.List<String> LENGTH_PROBE =
+      java.util.List.of(KeyStorePepperService.Builder.class.getName());
 
   private static byte[] key() {
     byte[] key = new byte[32];
@@ -150,8 +156,8 @@ class KeyStorePepperServiceStoreModeTest {
         wrong.internalAuditEventType());
 
     assertTrue(token.engineRead(), "the HMAC engine computed the tags");
-    assertEquals(java.util.List.of(), token.foreignReads(),
-        "no code path but the HMAC engine asked a token key for its bytes");
+    assertEquals(LENGTH_PROBE, token.foreignReads(),
+        "only the length check at load (RF08) asked a token key for its bytes, and got none");
     assertTrue(onToken.toString().contains("storeMode=true, computedInStore=false"),
         onToken.toString());
   }
@@ -292,7 +298,7 @@ class KeyStorePepperServiceStoreModeTest {
       service.needsRehash(hash);
       assertTrue(pepper.macCalls.get() >= 3, "every hash and verify asked the source for the tag");
     }
-    assertEquals(java.util.List.of(), token.foreignReads());
+    assertEquals(LENGTH_PROBE, token.foreignReads(), "nothing but the length check at load");
     // the SPI offers no way to obtain key bytes (decision F26-1, option c)
     assertEquals(java.util.Set.of("activeKeyId", "containsKey", "mac"),
         java.util.Arrays.stream(PepperService.class.getMethods())
@@ -361,7 +367,7 @@ class KeyStorePepperServiceStoreModeTest {
     token.plugIn();
     assertInstanceOf(CredentialVerificationResult.Verified.class, service.verify(PASSWORD, hash),
         "back to normal once the token answers again");
-    assertEquals(java.util.List.of(), token.foreignReads());
+    assertEquals(LENGTH_PROBE, token.foreignReads(), "nothing but the length check at load");
   }
 
   @Test
@@ -465,8 +471,8 @@ class KeyStorePepperServiceStoreModeTest {
             .computeInStore())) {
       IllegalStateException refused = assertThrows(IllegalStateException.class,
           unconfirmed::load);
-      assertEquals(KeyStorePepperService.CODE + ": store mode reads no key byte and cannot check"
-              + " the key length; confirm that every named key has at least 256 bits with"
+      assertEquals(KeyStorePepperService.CODE + ": store mode cannot check the length of a key"
+              + " that never leaves its token; confirm that every named key has at least 256 bits with"
               + " confirmKeyLength(256), or copy the keys into the JVM with copyKeys()",
           refused.getMessage());
     }
@@ -500,6 +506,133 @@ class KeyStorePepperServiceStoreModeTest {
             .activeAlias("pepper-short").copyKeys().confirmKeyLength(256).load(),
         "a confirmation does not override the check copy mode can make");
     assertTrue(refused.getMessage().contains("has 16 bytes"), refused.getMessage());
+  }
+
+  @Test
+  @DisplayName("RF08: store mode refuses a short key the store releases (JCEKS, PKCS12), despite confirmKeyLength")
+  void storeModeRefusesAShortReleasedKey() throws Exception {
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+    for (String type : java.util.List.of("JCEKS", "PKCS12")) {
+      KeyStore store = KeyStore.getInstance(type);
+      store.load(null, null);
+      store.setEntry("pepper-short",
+          new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "HmacSHA256")),
+          new KeyStore.PasswordProtection(entryPassword));
+      RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          () -> KeyStorePepperService.fromKeyStore(store, entryPassword)
+              .activeAlias("pepper-short").confirmKeyLength(256).logTo(log).load(),
+          type + ": the confirmation does not override a check the load can make");
+      assertEquals(KeyStorePepperService.CODE + ": the key 'pepper-short' in " + type
+          + " key store has 16 bytes; a pepper key needs at least 32", refused.getMessage());
+      assertEquals(java.util.List.of(), log.messages, type + ": no keys-loaded line");
+
+      // a short retired key is refused as well, and the explicit computeInStore() changes nothing
+      store.setEntry("pepper-2026",
+          new KeyStore.SecretKeyEntry(new SecretKeySpec(key(), "HmacSHA256")),
+          new KeyStore.PasswordProtection(entryPassword));
+      IllegalStateException retired = assertThrows(IllegalStateException.class,
+          () -> KeyStorePepperService.fromKeyStore(store, entryPassword)
+              .activeAlias("pepper-2026").retiredAlias("pepper-short").computeInStore()
+              .confirmKeyLength(256).logTo(log).load());
+      assertTrue(retired.getMessage().contains("'pepper-short'")
+          && retired.getMessage().contains("needs at least 32"), retired.getMessage());
+      assertEquals(java.util.List.of(), log.messages, type + ": no keys-loaded line");
+
+      // a key of the required length loads, and the line says that its length was checked
+      KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(store, entryPassword)
+          .activeAlias("pepper-2026").confirmKeyLength(256).logTo(log).load();
+      assertTrue(loaded.containsKey("pepper-2026"));
+      String loadedLine = log.messages.get(log.messages.size() - 1);
+      assertTrue(loadedLine.contains("(key length read once at load and checked: at least 256"
+          + " bits)"), loadedLine);
+      assertFalse(loadedLine.contains("not checked"), loadedLine);
+    }
+  }
+
+  @Test
+  @DisplayName("RF08: a released key is measured even when a trusted provider computes in the store")
+  void releasedKeyIsMeasuredWhenComputedInTheStore() throws Exception {
+    // JCEKS under SunJCE, trusted by the operator: counts as computing in the store, but the
+    // key is readable, so its length is checked all the same
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+    KeyStore jceks = KeyStore.getInstance("JCEKS");
+    jceks.load(null, null);
+    jceks.setEntry("pepper-short",
+        new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "HmacSHA256")),
+        new KeyStore.PasswordProtection(entryPassword));
+    jceks.setEntry("pepper-2026",
+        new KeyStore.SecretKeyEntry(new SecretKeySpec(key(), "HmacSHA256")),
+        new KeyStore.PasswordProtection(entryPassword));
+
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+            .activeAlias("pepper-short").confirmKeyLength(256).trustTokenProvider("SunJCE")
+            .requireStoreComputation().load());
+    assertTrue(refused.getMessage().contains("has 16 bytes; a pepper key needs at least 32"),
+        refused.getMessage());
+
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService trusted = KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+        .activeAlias("pepper-2026").confirmKeyLength(256).trustTokenProvider("SunJCE")
+        .logTo(log).load();
+    assertTrue(trusted.computesInStore());
+    assertEquals(java.util.List.of(Level.INFO), log.levels, log.messages.toString());
+    assertTrue(log.messages.get(0).contains("computed in the store by SunJCE (a provider trusted"
+        + " by the operator) (key length read once at load and checked: at least 256 bits)"),
+        "no dangling comma before the length note: " + log.messages.get(0));
+    assertFalse(log.messages.get(0).contains("no key byte is read"), log.messages.get(0));
+  }
+
+  @Test
+  @DisplayName("RF08: a key that does not release its value still loads on the confirmation alone")
+  void unreleasedKeyLoadsOnTheConfirmation() throws Exception {
+    // the SoftwareToken answers getEncoded() with null outside the HMAC engine, like a sensitive
+    // PKCS#11 key; a 16-byte key there cannot be measured - the operator's word stands (F26-3)
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", new byte[16]);
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).logTo(log).load();
+    assertTrue(loaded.containsKey("pepper-2026"));
+    assertEquals(LENGTH_PROBE, token.foreignReads(), "asked once, answered with nothing");
+    assertTrue(log.messages.get(1).contains("(key length of at least 256 bits confirmed by the"
+        + " operator, not checked)"), log.messages.toString());
+  }
+
+  @Test
+  @DisplayName("RF08: an extractable token key is measured on a key object of its own; the kept handle is never asked for its encoding")
+  void extractableTokenKeyIsMeasuredOnAKeyObjectOfItsOwn() throws Exception {
+    // an extractable, non-sensitive token key releases its value, so a short one is refused
+    // despite the confirmation, as copy mode refuses it
+    SoftwareToken shortKey = new SoftwareToken().importExtractableKey("pepper-short", new byte[16]);
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(shortKey.keyStore(), null)
+            .activeAlias("pepper-short").confirmKeyLength(256).load());
+    assertEquals(KeyStorePepperService.CODE + ": the key 'pepper-short' in SOFTWARE-TOKEN key"
+        + " store has 16 bytes; a pepper key needs at least 32", refused.getMessage());
+
+    // SunPKCS11 caches the value in the key object that was asked for it and never clears it:
+    // the handle the service keeps must not be the measured one (CWE-316)
+    SoftwareToken token = new SoftwareToken().importExtractableKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).logTo(log).load();
+    assertEquals(LENGTH_PROBE, token.foreignReads(), "measured once, by the length check");
+    java.util.List<Integer> measured = token.foreignReadHandles();
+    assertEquals(1, measured.size(), measured.toString());
+    assertTrue(log.messages.get(1).contains("(key length read once at load and checked: at least"
+        + " 256 bits)"), log.messages.toString());
+
+    assertTrue(loaded.mac("pepper-2026", INPUT).isSuccess());
+    java.util.List<Integer> engineReads = token.engineReadHandles();
+    int kept = engineReads.get(engineReads.size() - 1);
+    assertFalse(measured.contains(kept),
+        "the kept handle " + kept + " is not the measured key object " + measured);
+    assertEquals(java.util.List.of(kept), engineReads.stream().distinct().toList(),
+        "the trial HMAC and every tag use the kept handle");
+    assertEquals(measured, token.foreignReadHandles(),
+        "nothing but the length check asked any key object for its encoding");
   }
 
   @Test

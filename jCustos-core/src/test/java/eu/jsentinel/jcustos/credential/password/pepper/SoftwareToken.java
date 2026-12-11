@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A software token for the store-mode tests (F26): a working, in-memory {@link KeyStore} whose
@@ -53,6 +54,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * selection, as documented. Since RF05 the service reports that fallback truthfully: the load
  * logs {@code pepper/keystore-hmac-in-jvm} at WARN and {@code computesInStore()} answers
  * {@code false}, because {@code SunJCE} reads the key value for every tag.</p>
+ *
+ * <p>Like the JDK's {@code P11KeyStore}, the token hands out a new key object for every lookup,
+ * each with its own serial number, and records per key object who asked it for its encoding.
+ * That matters for RF08: {@code SunPKCS11} caches an extractable key's value in the key object
+ * that was asked for it, so the handle a service keeps must never be the one that was measured.
+ * {@link #importExtractableKey(String, byte[])} models such an extractable key
+ * ({@code CKA_EXTRACTABLE=true}, {@code CKA_SENSITIVE=false}), which releases its value to every
+ * caller.</p>
  */
 final class SoftwareToken {
 
@@ -61,14 +70,26 @@ final class SoftwareToken {
   private static final StackWalker WALKER =
       StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
-  private final Map<String, TokenKey> keys = new LinkedHashMap<>();
+  private final Map<String, StoredKey> keys = new LinkedHashMap<>();
   private final AtomicBoolean plugged = new AtomicBoolean(true);
   private final List<String> foreignReads = new CopyOnWriteArrayList<>();
+  private final List<Integer> foreignReadHandles = new CopyOnWriteArrayList<>();
+  private final List<Integer> engineReadHandles = new CopyOnWriteArrayList<>();
   private final AtomicBoolean engineRead = new AtomicBoolean();
+  private final AtomicInteger handleSerial = new AtomicInteger();
 
   /** Imports {@code material} as a non-extractable key under {@code alias}. */
   SoftwareToken importKey(String alias, byte[] material) {
-    keys.put(alias, new TokenKey(material.clone()));
+    keys.put(alias, new StoredKey(material.clone(), false));
+    return this;
+  }
+
+  /**
+   * Imports {@code material} as an extractable, non-sensitive key under {@code alias}: its key
+   * objects release the value to every caller, and every such read is still recorded.
+   */
+  SoftwareToken importExtractableKey(String alias, byte[] material) {
+    keys.put(alias, new StoredKey(material.clone(), true));
     return this;
   }
 
@@ -109,13 +130,31 @@ final class SoftwareToken {
     return engineRead.get();
   }
 
-  /** An opaque key handle. */
+  /**
+   * @return the serial numbers of the key objects that a caller other than the HMAC engine asked
+   *     for their encoding, in the order of the calls
+   */
+  List<Integer> foreignReadHandles() {
+    return List.copyOf(foreignReadHandles);
+  }
+
+  /** @return the serial numbers of the key objects the HMAC engine read, in the order of reads */
+  List<Integer> engineReadHandles() {
+    return List.copyOf(engineReadHandles);
+  }
+
+  /** A key on the token: its value and whether it may leave the token. */
+  private record StoredKey(byte[] material, boolean extractable) { }
+
+  /** A key object for one lookup of a stored key, as {@code P11KeyStore} hands them out. */
   private final class TokenKey implements SecretKey {
 
-    private final byte[] material;
+    private final StoredKey stored;
+    private final int serial;
 
-    private TokenKey(byte[] material) {
-      this.material = material;
+    private TokenKey(StoredKey stored) {
+      this.stored = stored;
+      this.serial = handleSerial.incrementAndGet();
     }
 
     @Override public String getAlgorithm() {
@@ -132,27 +171,35 @@ final class SoftwareToken {
 
     @Override public byte[] getEncoded() {
       Class<?> caller = WALKER.getCallerClass();
-      if (!caller.getName().startsWith(ENGINE_PACKAGE)) {
+      boolean engine = caller.getName().startsWith(ENGINE_PACKAGE);
+      if (!engine) {
         foreignReads.add(caller.getName());
-        return null;
+        foreignReadHandles.add(serial);
+        if (!stored.extractable()) {
+          return null;
+        }
       }
       if (!plugged.get()) {
         throw new ProviderException("token removed");
       }
-      engineRead.set(true);
-      return material.clone();
+      if (engine) {
+        engineRead.set(true);
+        engineReadHandles.add(serial);
+      }
+      return stored.material().clone();
     }
   }
 
   private final class Spi extends KeyStoreSpi {
 
     @Override public Key engineGetKey(String alias, char[] password) {
-      return keys.get(alias);
+      StoredKey stored = keys.get(alias);
+      return stored == null ? null : new TokenKey(stored);
     }
 
     @Override public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter p) {
-      TokenKey key = keys.get(alias);
-      return key == null ? null : new KeyStore.SecretKeyEntry(key);
+      StoredKey stored = keys.get(alias);
+      return stored == null ? null : new KeyStore.SecretKeyEntry(new TokenKey(stored));
     }
 
     @Override public boolean engineEntryInstanceOf(String alias,
