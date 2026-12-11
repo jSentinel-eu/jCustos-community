@@ -22,15 +22,19 @@
  */
 package eu.jsentinel.jcustos.credential.password.pepper;
 
+import com.svenruppert.functional.result.Result;
+
+import java.util.Objects;
 import java.util.Optional;
 
 /**
  * The {@link PepperService} that peppers nothing.
  *
  * <p>This implementation deliberately performs no pepper protection. It
- * publishes no active key id, and a lookup of any non-empty
- * {@code keyId} resolves to {@link Optional#empty()}. The verification
- * pipeline interprets that as
+ * publishes no active key id, holds no key
+ * ({@link #containsKey(String)} is {@code false}) and answers every
+ * {@link #mac(String, byte[])} with {@link PepperMacFailure#UNKNOWN_KEY}. The
+ * verification pipeline interprets that as
  * {@code VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY} so an envelope that
  * was peppered cannot be silently downgraded.</p>
  *
@@ -48,7 +52,15 @@ public final class NoOpPepperService implements PepperService {
   }
 
   @Override
-  public Optional<byte[]> resolve(String keyId) {
-    return Optional.empty();
+  public boolean containsKey(String keyId) {
+    Objects.requireNonNull(keyId, "keyId");
+    return false;
+  }
+
+  @Override
+  public Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
+    Objects.requireNonNull(keyId, "keyId");
+    Objects.requireNonNull(input, "input");
+    return Result.failure(PepperMacFailure.UNKNOWN_KEY);
   }
 }

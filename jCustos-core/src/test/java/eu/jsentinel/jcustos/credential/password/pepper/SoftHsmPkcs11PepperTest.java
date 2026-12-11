@@ -46,17 +46,22 @@ import java.security.Security;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * F26 acceptance on a real PKCS#11 token through the JDK's {@code SunPKCS11} provider: a pepper
  * key imported with {@code CKA_EXTRACTABLE=false} and {@code CKA_SENSITIVE=true} loads in store
- * mode, the token computes {@code CKM_SHA256_HMAC}, hashes match those of an exportable key of
- * the same value, and a logged-out token yields {@code TEMPORARILY_UNAVAILABLE}.
+ * mode, which {@code fromKeyStore} uses by default (F26-2), once the operator has confirmed the
+ * key length (F26-3); {@code requireStoreComputation()} accepts the token because its own
+ * {@code SunPKCS11} provider computes {@code CKM_SHA256_HMAC} (RF05-1, RF05-2); copy mode refuses
+ * the key; hashes match those of an exportable key of the same value, and a logged-out token
+ * yields {@code TEMPORARILY_UNAVAILABLE}.
  *
  * <p><strong>Skipped</strong> unless a PKCS#11 library is configured. To run it with SoftHSM
  * (macOS, Homebrew; on Linux the library is usually
@@ -149,15 +154,32 @@ class SoftHsmPkcs11PepperTest {
     assertInstanceOf(SecretKey.class, onToken);
     assertNull(onToken.getEncoded(), "the token key must not be extractable");
 
+    // F26-3: store mode is the default of fromKeyStore and cannot check the key length
+    IllegalStateException unconfirmed = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(token, null).activeAlias(ACTIVE).load());
+    assertTrue(unconfirmed.getMessage().contains("confirmKeyLength(256)"),
+        unconfirmed.getMessage());
+    // copy mode needs the key bytes, which the token does not release
+    IllegalStateException copy = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(token, null).activeAlias(ACTIVE).copyKeys()
+            .load());
+    assertTrue(copy.getMessage().contains("not extractable"), copy.getMessage());
+
     RecordingSlf4jLogger log = new RecordingSlf4jLogger();
     KeyStorePepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
         .activeAlias(ACTIVE)
-        .computeInStore()
+        .confirmKeyLength(256)
+        .requireStoreComputation()
         .logTo(log)
         .load();
     assertTrue(pepper.computesInStore(), "SunPKCS11 computes CKM_SHA256_HMAC on the token");
     assertEquals(java.util.List.of(Level.INFO), log.levels,
         "no " + KeyStorePepperService.HMAC_IN_JVM_CODE + " warning: " + log.messages);
+    String loaded = log.messages.get(0);
+    assertTrue(loaded.contains("computed in the store by " + p11.getName() + ", no key byte is"
+        + " read (key length of at least 256 bits confirmed by the operator, not checked)"),
+        loaded);
+    assertFalse(loaded.contains("trusted by the operator"), "SunPKCS11 needs no trust: " + loaded);
     InMemoryPepperService exportable = InMemoryPepperService.withActiveKey(ACTIVE, material);
     byte[] input = "kdf-output".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     assertArrayEquals(exportable.mac(ACTIVE, input).getOrThrow(),

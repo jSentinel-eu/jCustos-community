@@ -27,9 +27,9 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 /**
  * Computes the pepper tag {@code HMAC-SHA-256(key, input)} for one key, wherever that key is
- * kept. A {@link PepperReference} made with {@link PepperReference#computedBy(String, PepperMac)}
- * carries one instead of key bytes, and {@link PepperApplicator} calls it; the key never has to
- * leave its source, for example a PKCS#11 token that computes {@code CKM_SHA256_HMAC} itself.
+ * kept. A {@link PepperReference} carries one instead of key bytes, and {@link PepperApplicator}
+ * calls it; the key never leaves its source, for example a PKCS#11 token that computes
+ * {@code CKM_SHA256_HMAC} itself.
  *
  * <p>Implementations must be safe for concurrent use, must not retain or log {@code input},
  * and return a fresh array that the caller owns and zeroes.</p>

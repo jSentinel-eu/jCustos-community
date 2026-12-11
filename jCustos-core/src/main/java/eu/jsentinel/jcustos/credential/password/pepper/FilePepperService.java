@@ -67,9 +67,10 @@ import java.util.Set;
  * <p>The content is standard Base64 ({@code A-Z a-z 0-9 + /}, padded); white space and line
  * breaks anywhere in the file are ignored, so {@code openssl rand -base64 32 > pepper-2026}
  * produces a valid file. The keys are held on the heap after loading, as copies that
- * {@link #wipe()} zeroes; {@link #resolve(String)} hands out a fresh copy and never touches
- * the filesystem. To rotate, add the new file, make it active, name the previous key as
- * retired and restart; remove a retired key id once no stored hash names it.</p>
+ * {@link #wipe()} zeroes; {@link #mac(String, byte[])} computes the HMAC with them in the JVM,
+ * hands out no key byte and never touches the filesystem. To rotate, add the new file, make it
+ * active, name the previous key as retired and restart; remove a retired key id once no stored
+ * hash names it.</p>
  *
  * <p>Key ids are 1 to 64 characters from {@code [A-Za-z0-9._-]} and do not start with a
  * dot. Neither the key material nor the content of a key file appears in a message, a log
@@ -115,11 +116,6 @@ public final class FilePepperService implements PepperService {
   }
 
   @Override
-  public Optional<byte[]> resolve(String keyId) {
-    return keys.resolve(keyId);
-  }
-
-  @Override
   public boolean containsKey(String keyId) {
     return keys.containsKey(keyId);
   }
@@ -137,7 +133,7 @@ public final class FilePepperService implements PepperService {
   }
 
   /**
-   * Zeroes every held key. Afterwards the service resolves no key id, and hashing through a
+   * Zeroes every held key. Afterwards the service holds no key id, and hashing through a
    * pipeline that uses it fails.
    */
   public void wipe() {

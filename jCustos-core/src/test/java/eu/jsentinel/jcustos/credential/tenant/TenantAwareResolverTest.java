@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.tenant;
 
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2ParameterNames;
+import eu.jsentinel.jcustos.credential.password.pepper.InMemoryPepperService;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
@@ -67,7 +68,8 @@ class TenantAwareResolverTest {
     for (int i = 0; i < key.length; i++) {
       key[i] = (byte) i;
     }
-    return new PepperReference(id, key);
+    InMemoryPepperService keys = InMemoryPepperService.withActiveKey(id, key);
+    return new PepperReference(id, input -> keys.mac(id, input));
   }
 
   @Test

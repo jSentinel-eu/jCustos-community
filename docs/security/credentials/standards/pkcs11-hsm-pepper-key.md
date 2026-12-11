@@ -1,6 +1,7 @@
 # PKCS#11 / HSM as Pepper Key Source
 
-Status: current — V00.85.00 (HMAC on the token since V00.85.00, F26)
+Status: current — V00.85.00 (HMAC on the token since V00.85.00, F26;
+decisions F26-1, F26-2, F26-3, RF05-1, RF05-2 of 11 December 2026)
 CWE: CWE-320 (Key Management Errors), CWE-522 (Insufficiently
 Protected Credentials)
 
@@ -14,42 +15,46 @@ database and its backups — see `../playbooks/pepper-compromise.md`.
 
 ## The SPI
 
-`PepperService` (jCustos-core) has these methods:
+`PepperService` (jCustos-core) has three methods, all abstract:
 
 - `activeKeyId()` — the key id new hashes are peppered with;
-- `resolve(keyId)` — the key bytes for a key id, as a copy;
-- `containsKey(keyId)` (since 00.85.00) — whether the source holds a
-  usable key under that id;
-- `mac(keyId, input)` (since 00.85.00) — the tag
-  `HMAC-SHA-256(key, input)` as `Result<byte[], PepperMacFailure>`.
+- `containsKey(keyId)` — whether the source holds a usable key under
+  that id;
+- `mac(keyId, input)` — the tag `HMAC-SHA-256(key, input)` as
+  `Result<byte[], PepperMacFailure>`, computed where the key is kept.
 
-Since 00.85.00 the hashing pipeline never asks for key bytes. It asks
-`containsKey` before the KDF (an unknown key id takes the dummy path, as
-before) and hands the provider a `PepperReference.computedBy(keyId, mac)`
-that holds no key; `PepperApplicator` lets the source compute the tag.
-The defaults of `containsKey` and `mac` call `resolve` and compute the
-HMAC in the JVM, so a source that only implements `activeKeyId` and
-`resolve` keeps working unchanged. A source that keeps its keys elsewhere
-overrides both and may return nothing from `resolve`.
+No method hands out key bytes (decision F26-1, option c). The hashing
+pipeline asks `containsKey` before the KDF (an unknown key id takes the
+dummy path, as before) and hands the provider a `PepperReference(keyId,
+mac)` that holds no key; `PepperApplicator` lets the source compute the
+tag. A source that keeps its keys on the heap computes the HMAC there; a
+custom source that obtains key bytes elsewhere (a secret manager, say)
+loads them into an `InMemoryPepperService` and delegates both methods to
+it.
 
-Until 00.84.x the HMAC was always computed inside the JVM, and every
-source handed key bytes to it.
+Until 00.84.x the interface had `resolve(keyId)`, which returned a copy
+of the key, and the HMAC was always computed inside the JVM;
+`PepperReference` was `(keyId, byte[] key)` with `copyKey()`. Both were
+removed in 00.85.00 — see the migration note in `RELEASE-NOTES-00.85.00.md`.
 
 ## Key sources shipped since 00.84.00
 
 | Source | Use | Notes |
 |---|---|---|
 | `KeyStorePepperService.fromPkcs12(path, password)` | a PKCS12 file | Secret-key entries, key id = alias (compared exactly; PKCS12 stores aliases in lower case). The file must belong to the process user, carry no group or other permissions and must not be a symbolic link. |
-| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | Copy mode (the default): the key must be **extractable** (`CKA_SENSITIVE=false`, `CKA_EXTRACTABLE=true`); a key that never leaves the token is refused at `load()` with "not extractable". |
-| `KeyStorePepperService.fromKeyStore(keyStore, null)…computeInStore()` (since 00.85.00) | a PKCS#11 token whose key never leaves it | Store mode: no key byte is read; the token computes `CKM_SHA256_HMAC`. See "PKCS#11 with a non-extractable key". |
+| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)` | a key store the application loaded, e.g. a PKCS#11 token through `SunPKCS11` | Store mode (the default since 00.85.00, decision F26-2): no key byte is read; the token computes `CKM_SHA256_HMAC`. Needs `.confirmKeyLength(256)`. See "PKCS#11 with a non-extractable key". |
+| `KeyStorePepperService.fromKeyStore(keyStore, entryPassword)…copyKeys()` | the same, as until 00.84 | Copy mode: the key must be **extractable** (`CKA_SENSITIVE=false`, `CKA_EXTRACTABLE=true`); a key that never leaves the token is refused at `load()` with "not extractable". |
 | `FilePepperService.fromDirectory(dir)` | one Base64 file per key id, e.g. `/run/secrets` | Same file checks as the PKCS12 source, plus the key-directory rules below. Kubernetes secret volumes (symbolic links, root-owned, group-readable) are refused; see "Key files in containers". |
 | `InMemoryPepperService` | tests, or keys the application obtained itself | Heap only. |
 
+`fromPkcs12` stays in copy mode: the JDK's PKCS12 key store holds its
+keys on the heap anyway, so store mode would bring nothing.
+
 All sources load only the key ids that are named (one active, any
-number retired), refuse keys shorter than 32 bytes (except store mode,
-which cannot see the key), fail closed at
-`load()` and never put key material, file content or a password into a
-message, a log line or `toString()`.
+number retired), refuse keys shorter than 32 bytes (store mode, which
+cannot see the key, instead requires the operator's confirmation), fail
+closed at `load()` and never put key material, file content or a password
+into a message, a log line or `toString()`.
 
 ## Key files in containers
 
@@ -123,6 +128,7 @@ KeyStore token = KeyStore.getInstance("PKCS11", p11);
 token.load(null, pin);
 PepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
     .activeAlias("pepper-2026")
+    .copyKeys()                           // copy mode; store mode is the default
     .load();
 ```
 
@@ -140,11 +146,13 @@ token.load(null, pin);
 PepperService pepper = KeyStorePepperService.fromKeyStore(token, null)
     .activeAlias("pepper-2026")
     .retiredAlias("pepper-2025")          // optional, rotation as below
-    .computeInStore()
+    .confirmKeyLength(256)                // required in store mode (F26-3)
+    .requireStoreComputation()            // optional: no fallback to the JVM (RF05-1)
     .load();
 ```
 
-In store mode the service keeps the key handles and never calls
+Store mode is the default of `fromKeyStore` since 00.85.00;
+`.computeInStore()` names it explicitly. In store mode the service keeps the key handles and never calls
 `getEncoded()` itself. Every tag is computed by the key store's own
 provider when it offers `HmacSHA256` — `SunPKCS11` does for a token that
 supports `CKM_SHA256_HMAC` — and otherwise through the JCA's provider
@@ -160,14 +168,17 @@ computes the tag. If the PKCS#11 module does not support
 sensitive, a software provider of the JVM (for example `SunJCE`)
 computes the tag and reads the key value from the store for every tag:
 the key leaves the store and is on the heap while a tag is computed,
-and a heap dump can reveal it. The same holds for `computeInStore()`
+and a heap dump can reveal it. The same holds for store mode
 over a software key store — PKCS12, JCEKS, BCFKS, BKS or UBER — even
 when the store's own provider offers `HmacSHA256` (as `SunJCE` does for
 JCEKS): such a store keeps its keys on the heap, and its provider reads
 the key value for every tag. `load()` therefore counts a tag as
 computed in the store only for a key store of type `PKCS11` whose own
-provider (`SunPKCS11`) computed the trial HMAC with every named key, and
-reports everything else truthfully:
+provider is the JDK's `SunPKCS11` (its class from the module
+`jdk.crypto.cryptoki`, not merely a provider of that name) and computed
+the trial HMAC with every named key, or for a key store whose own
+provider the operator trusted with `trustTokenProvider(name)` (see
+below), and reports everything else truthfully:
 
 - it logs `pepper/keystore-hmac-in-jvm` at WARN, naming the providers
   that computed the tag and the reason (the key store's provider offers
@@ -180,17 +191,28 @@ reports everything else truthfully:
 
 The provider that computed a key's trial HMAC is pinned and computes
 every later tag with that key, so the report cannot drift from the
-runtime when the JVM's provider list changes after the load. An HSM
-vendor's own JCA provider with its own key store type (not `PKCS11`)
-is reported as computing in the JVM as well; whether such providers
-should count as computing in the store is open (decision RF05-2 of
-V00.85.00).
+runtime when the JVM's provider list changes after the load.
 
-The fallback is not refused: the load still succeeds, and the hashes are
-the same. Monitor the WARN line or `computesInStore()` when the key must
-not leave the token, and provision it as below; a key provisioned that
-way makes the fallback impossible, because the software provider cannot
-read it and the load fails closed.
+**Vendor providers** (decision RF05-2, option c). An HSM vendor's own JCA
+provider with its own key store type is reported as computing in the JVM
+unless the operator declares it a token provider:
+`.trustTokenProvider("LunaProvider")` (the exact `Provider.getName()`;
+may be called more than once). A key store whose own provider has that
+name and computed every trial HMAC then counts as computing in the store,
+and the `pepper/keys-loaded` line adds "(a provider trusted by the
+operator)". jCustos cannot verify where a vendor's provider computes; the
+statement rests with the operator.
+
+**Refusing the fallback** (decision RF05-1, option b). By default the
+fallback is not refused: the load succeeds with the WARN line, and the
+hashes are the same. With `.requireStoreComputation()` the load fails
+closed instead (`pepper/keystore-rejected: requireStoreComputation() is
+set, but the pepper HMAC … would be computed in the JVM by …`).
+Together with `copyKeys()` it fails as well. Without the switch, monitor
+the WARN line or `computesInStore()` when the key must not leave the
+token, and provision it as below; a key provisioned that way makes the
+fallback impossible, because the software provider cannot read it and
+the load fails closed.
 
 Provision the key on the token with `CKA_TOKEN=true`,
 `CKA_SENSITIVE=true`, `CKA_EXTRACTABLE=false`, of type
@@ -212,8 +234,20 @@ is the same HMAC as in the JVM: hashes made in copy mode verify in store
 mode and the other way round.
 
 `load()` computes one trial HMAC with every named key and fails closed
-when the token cannot. It cannot check the key length without reading
-the key; that check stays with whoever provisions the token.
+when the token cannot.
+
+**Key length** (decision F26-3, option c). Store mode cannot check the
+key length without reading the key, and the JCA offers no portable way
+to ask a token for it. The operator therefore confirms it:
+`.confirmKeyLength(256)` states that every named key has at least that
+many bits (values below 256 are refused). Without the confirmation
+`load()` fails in store mode, before the store is read:
+`pepper/keystore-rejected: store mode reads no key byte and cannot check
+the key length; confirm … with confirmKeyLength(256), or copy the keys
+into the JVM with copyKeys()`. The confirmation is not verified against
+the token; the `pepper/keys-loaded` line records it ("key length of at
+least 256 bits confirmed by the operator, not checked"). Copy mode
+checks the length itself and ignores the value.
 
 **Token unreachable.** When the token cannot compute a tag at runtime —
 removed, network HSM unreachable, session lost, user logged out — the
@@ -258,15 +292,20 @@ Whether the outage ends by itself depends on its cause:
 **Acceptance status.** The logic is covered by tests against a software
 key store whose keys only the JDK's HMAC engine may read
 (`KeyStorePepperServiceStoreModeTest`). The run against a real token,
-`SoftHsmPkcs11PepperTest`, is skipped unless a PKCS#11 library is
-configured; run it after `brew install softhsm` as described in its
-Javadoc (`-Djcustos.test.pkcs11.library=… -Djcustos.test.pkcs11.pin=…`).
+`SoftHsmPkcs11PepperTest`, passed against SoftHSM 2.7.0 on 11 December
+2026: store mode by default, the length confirmation,
+`requireStoreComputation()` with `SunPKCS11`, copy mode refusing the
+non-extractable key, and `TEMPORARILY_UNAVAILABLE` after a logout. It is
+skipped unless a PKCS#11 library is configured; run it after
+`brew install softhsm` as described in its Javadoc
+(`-Djcustos.test.pkcs11.library=… -Djcustos.test.pkcs11.pin=…`).
 
 ## What 00.85.00 does **not** offer
 
 - Vendor-specific HSM adapters; a vendor JCA provider is wired the same
-  way as `SunPKCS11` above.
-- A key length check for keys that never leave the token.
+  way as `SunPKCS11` above, and declared with `trustTokenProvider(...)`.
+- A key length check for keys that never leave the token; the operator
+  confirms the length instead (`confirmKeyLength`).
 - A reload of the key handles at runtime. After a token was removed and
   re-inserted, or the provider was re-initialised, the application must
   be restarted (see "Token unreachable" above).
@@ -289,7 +328,7 @@ both keys stay on the token.
 
 - Key bytes are never logged, persisted by the framework, included in
   `toString()` or accepted as input to `AuditEvent` types.
-- Since 00.85.00 the hashing pipeline never asks a pepper source for key
-  bytes; a source in store mode never reads them.
+- Since 00.85.00 no pepper source hands out key bytes (`PepperService`
+  has no such method); a source in store mode never reads them.
 - An unknown key id in a stored envelope is answered like a wrong
   password, after a dummy KDF run at real cost.

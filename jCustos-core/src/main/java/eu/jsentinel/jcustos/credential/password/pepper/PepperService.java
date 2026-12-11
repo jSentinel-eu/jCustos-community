@@ -25,44 +25,40 @@ package eu.jsentinel.jcustos.credential.password.pepper;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
-import java.util.Arrays;
-import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Supplies the pepper keys of the credential pipeline: the secret that
- * {@link PepperApplicator} mixes into every new password hash after the KDF
- * ({@code HMAC-SHA-256(key, kdfOutput)}), and the keys that verify hashes peppered
- * earlier. A stolen password database is of no use for offline guessing without the
- * pepper, which therefore must never be stored next to it (CWE-916, CWE-522).
+ * Supplies the pepper of the credential pipeline: the secret keys with which
+ * {@link PepperApplicator} tags every new password hash after the KDF
+ * ({@code HMAC-SHA-256(key, kdfOutput)}), and with which hashes peppered earlier are verified.
+ * A stolen password database is of no use for offline guessing without the pepper, which
+ * therefore must never be stored next to it (CWE-916, CWE-522).
  *
- * <p>The envelope of a peppered hash records the key id, never the key. The pipeline
- * asks {@link #activeKeyId()} which key peppers a new hash, {@link #containsKey(String)}
- * whether the key a stored hash names is there, and {@link #mac(String, byte[])} for the tag
- * itself (since 00.85.00; until then it asked {@link #resolve(String)} for the key bytes and
- * computed the HMAC in the JVM). A key id the source does not hold fails the verification
- * through the pipeline's dummy path, at the cost and with the public answer of a wrong
- * password ({@code VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY} internally, CWE-203); a hash
- * whose key id is not the active one still verifies, and {@code needsRehash} reports
- * {@code RehashReason.PEPPER_KEY_ROTATED} for it. A source that cannot compute the tag at
- * the moment ({@link PepperMacFailure#UNAVAILABLE}) fails closed: verification answers
+ * <p><strong>The key never leaves its source</strong> (since 00.85.00). The source computes
+ * the tag itself ({@link #mac(String, byte[])}); there is no method that hands out key bytes.
+ * Until 00.84 the interface had {@code resolve(String)}, which returned a copy of the key so
+ * that the pipeline computed the HMAC in the JVM; it was removed in 00.85.00 (decision F26-1,
+ * option c). A source that keeps its keys on the heap computes the HMAC there; a source that
+ * keeps them in a PKCS#11 token or a remote HSM lets the key holder compute it, so that no key
+ * byte reaches the JVM.</p>
+ *
+ * <p>The envelope of a peppered hash records the key id, never the key. The pipeline asks
+ * {@link #activeKeyId()} which key peppers a new hash, {@link #containsKey(String)} whether the
+ * key a stored hash names is there, and {@link #mac(String, byte[])} for the tag itself. A key
+ * id the source does not hold fails the verification through the pipeline's dummy path, at the
+ * cost and with the public answer of a wrong password
+ * ({@code VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY} internally, CWE-203); a hash whose key id is
+ * not the active one still verifies, and {@code needsRehash} reports
+ * {@code RehashReason.PEPPER_KEY_ROTATED} for it. A source that cannot compute the tag at the
+ * moment ({@link PepperMacFailure#UNAVAILABLE}) fails closed: verification answers
  * {@code TEMPORARILY_UNAVAILABLE}, hashing throws {@link PepperUnavailableException}.</p>
- *
- * <p><strong>Keys that never leave their source</strong> (since 00.85.00): a source that
- * overrides {@link #containsKey(String)} and {@link #mac(String, byte[])} computes the tag
- * itself, and its {@link #resolve(String)} may hand out nothing at all.
- * {@link KeyStorePepperService} does this in the mode
- * {@link KeyStorePepperService.Builder#computeInStore()}, where a PKCS#11 token computes
- * {@code CKM_SHA256_HMAC} with a key marked {@code CKA_EXTRACTABLE=false}. A source that only
- * implements {@link #activeKeyId()} and {@link #resolve(String)} keeps working unchanged
- * through the default methods, which compute the HMAC in the JVM as before.</p>
  *
  * <p>Shipped implementations:</p>
  * <ul>
  *   <li>{@link KeyStorePepperService} — secret-key entries of a JDK {@code KeyStore}: a
- *       PKCS12 file or a PKCS#11 token (since 00.84.00); with
- *       {@link KeyStorePepperService.Builder#computeInStore()} the token computes the tag and
- *       the key never leaves it (since 00.85.00);</li>
+ *       PKCS#11 token, whose provider computes the tag with a key that never leaves the token
+ *       (the default of {@link KeyStorePepperService#fromKeyStore} since 00.85.00), or a PKCS12
+ *       file (since 00.84.00);</li>
  *   <li>{@link FilePepperService} — one Base64 file per key id, for example container
  *       secrets under {@code /run/secrets} (since 00.84.00);</li>
  *   <li>{@link InMemoryPepperService} — keys handed over in code, for tests and demos;</li>
@@ -75,13 +71,13 @@ import java.util.Optional;
  * bootstrap {@code .credentials(c -> c.modern().pepper(pepper))}.</p>
  *
  * <p>Contract for implementations: {@link #containsKey(String)} and
- * {@link #mac(String, byte[])} (and, through their defaults, {@link #resolve(String)}) are
- * called on every verification, so they must not block on I/O longer than a token operation
- * takes — load the keys up front; {@link #resolve(String)} hands out a fresh copy that the
- * caller zeroes; a key has at least
- * {@link PepperReference#MIN_KEY_BYTES} bytes; an unknown key id is
- * {@link Optional#empty()}, never an exception; neither key material nor anything
- * derived from it appears in a log line, an exception message or {@code toString()}.</p>
+ * {@link #mac(String, byte[])} are called on every hash and verification, so they must not
+ * block on I/O longer than a token operation takes — load the keys or key handles up front; a
+ * key has at least {@link PepperReference#MIN_KEY_BYTES} bytes; an unknown key id is
+ * {@code false} and {@link PepperMacFailure#UNKNOWN_KEY}, never an exception; neither key
+ * material nor anything derived from it appears in a log line, an exception message or
+ * {@code toString()}. A source that holds the key bytes on the heap can delegate both methods
+ * to an {@link InMemoryPepperService}, as {@link FilePepperService} does.</p>
  */
 public interface PepperService {
 
@@ -93,52 +89,25 @@ public interface PepperService {
   Optional<String> activeKeyId();
 
   /**
-   * Resolves the pepper material for a previously stored hash.
-   *
-   * <p>Since 00.85.00 the pipeline no longer calls this method itself; the default
-   * implementations of {@link #containsKey(String)} and {@link #mac(String, byte[])} do. A
-   * source whose keys do not leave it returns {@link Optional#empty()} here and overrides
-   * both of them.</p>
-   *
-   * @return the pepper bytes, or {@link Optional#empty()} when no
-   *         pepper service knows about this key id or its keys never leave it
-   */
-  Optional<byte[]> resolve(String keyId);
-
-  /**
    * Whether this source holds a usable key under {@code keyId}: known, and at least
-   * {@link PepperReference#MIN_KEY_BYTES} bytes long. The verification pipeline asks it before
-   * the KDF runs, so an unknown key id takes the dummy path.
-   *
-   * <p>The default resolves the key, checks its length and zeroes the copy at once. A source
-   * whose keys do not leave it overrides this without touching key material.</p>
+   * {@link PepperReference#MIN_KEY_BYTES} bytes long (or, for a key that never leaves its
+   * token, confirmed as such by the operator). The verification pipeline asks it before the
+   * KDF runs, so an unknown key id takes the dummy path. It must not touch key material.
    *
    * @param keyId the key id of a stored envelope or the active key id
    * @return {@code true} when {@link #mac(String, byte[])} can be expected to compute a tag
    * @since 00.85.00
    */
   @ExperimentalJCustosApi
-  default boolean containsKey(String keyId) {
-    Objects.requireNonNull(keyId, "keyId");
-    Optional<byte[]> resolved = resolve(keyId);
-    if (resolved == null || resolved.isEmpty()) {
-      return false;
-    }
-    byte[] key = resolved.get();
-    try {
-      return key.length >= PepperReference.MIN_KEY_BYTES;
-    } finally {
-      Arrays.fill(key, (byte) 0);
-    }
-  }
+  boolean containsKey(String keyId);
 
   /**
-   * Computes the pepper tag {@code HMAC-SHA-256(key(keyId), input)}.
+   * Computes the pepper tag {@code HMAC-SHA-256(key(keyId), input)} where the key is kept.
    *
-   * <p>The default resolves the key through {@link #resolve(String)}, computes the HMAC in the
-   * JVM and zeroes the key copy, which is what the pipeline did before 00.85.00. A source that
-   * keeps its keys elsewhere — a PKCS#11 token, a remote HSM — overrides this method and lets
-   * the key holder compute the tag, so that no key byte reaches the JVM.</p>
+   * <p>Replaces {@code resolve(String)} of 00.84 (since 00.85.00): the key bytes no longer
+   * leave the source. A source that keeps its keys on the heap computes the HMAC with them in
+   * the JVM; a source that keeps them in a PKCS#11 token or a remote HSM lets the key holder
+   * compute it.</p>
    *
    * @param keyId the key id
    * @param input the KDF output; not modified and not retained
@@ -149,21 +118,5 @@ public interface PepperService {
    * @since 00.85.00
    */
   @ExperimentalJCustosApi
-  default Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
-    Objects.requireNonNull(keyId, "keyId");
-    Objects.requireNonNull(input, "input");
-    Optional<byte[]> resolved = resolve(keyId);
-    if (resolved == null || resolved.isEmpty()) {
-      return Result.failure(PepperMacFailure.UNKNOWN_KEY);
-    }
-    byte[] key = resolved.get();
-    try {
-      if (key.length < PepperReference.MIN_KEY_BYTES) {
-        return Result.failure(PepperMacFailure.UNKNOWN_KEY);
-      }
-      return PepperApplicator.hmac(key, input);
-    } finally {
-      Arrays.fill(key, (byte) 0);
-    }
-  }
+  Result<byte[], PepperMacFailure> mac(String keyId, byte[] input);
 }

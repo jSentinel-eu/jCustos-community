@@ -83,7 +83,8 @@ import java.util.Optional;
  *       being silently downgraded. Since 00.85.00 the provider receives a
  *       {@link PepperReference} without key bytes, and the tag is computed
  *       by {@link PepperService#mac(String, byte[])} &mdash; on a PKCS#11
- *       token in store mode by the token itself;</li>
+ *       token in store mode by the token itself; no key byte leaves the
+ *       pepper source;</li>
  *   <li><strong>verify</strong> &mdash; delegate the constant-time
  *       comparison to the provider;</li>
  *   <li><strong>rehashDecision</strong> &mdash; on success, compute
@@ -920,7 +921,7 @@ public final class DefaultPasswordHashingService
     }
 
     PepperReference reference() {
-      return PepperReference.computedBy(keyId, this);
+      return new PepperReference(keyId, this);
     }
 
     PepperMacFailure failure() {

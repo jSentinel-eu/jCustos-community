@@ -48,28 +48,33 @@ class InMemoryPepperServiceTest {
     InMemoryPepperService svc = InMemoryPepperService.withActiveKey(
         "k1", key32((byte) 0x11));
     assertEquals("k1", svc.activeKeyId().orElseThrow());
-    assertTrue(svc.resolve("k1").isPresent());
+    assertTrue(svc.containsKey("k1"));
+    assertArrayEquals(ExpectedTags.tag(key32((byte) 0x11)), ExpectedTags.tagOf(svc, "k1"));
   }
 
   @Test
-  @DisplayName("resolve returns a defensive copy each call")
-  void resolveDefensiveCopy() {
-    InMemoryPepperService svc = InMemoryPepperService.withActiveKey(
-        "k1", key32((byte) 0x11));
-    byte[] a = svc.resolve("k1").orElseThrow();
-    byte[] b = svc.resolve("k1").orElseThrow();
-    assertNotSame(a, b);
-    assertArrayEquals(a, b);
-    a[0] = (byte) 0xFF;
-    assertEquals((byte) 0x11, svc.resolve("k1").orElseThrow()[0]);
+  @DisplayName("the service holds a copy of the key: zeroing the caller's array changes no tag")
+  void holdsDefensiveCopy() {
+    byte[] key = key32((byte) 0x11);
+    InMemoryPepperService svc = InMemoryPepperService.withActiveKey("k1", key);
+    byte[] expected = ExpectedTags.tag(key);
+    Arrays.fill(key, (byte) 0);
+    byte[] a = ExpectedTags.tagOf(svc, "k1");
+    byte[] b = ExpectedTags.tagOf(svc, "k1");
+    assertNotSame(a, b, "every tag is a fresh array the caller owns");
+    assertArrayEquals(expected, a);
+    a[0] = (byte) ~a[0];
+    assertArrayEquals(expected, ExpectedTags.tagOf(svc, "k1"));
   }
 
   @Test
-  @DisplayName("resolve returns empty for unknown key ids")
-  void resolveUnknown() {
+  @DisplayName("an unknown key id is not held: containsKey false, mac UNKNOWN_KEY")
+  void unknownKeyId() {
     InMemoryPepperService svc = InMemoryPepperService.withActiveKey(
         "k1", key32((byte) 0x11));
-    assertFalse(svc.resolve("k2").isPresent());
+    assertFalse(svc.containsKey("k2"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(svc.mac("k2", ExpectedTags.INPUT)));
   }
 
   @Test
@@ -88,8 +93,8 @@ class InMemoryPepperServiceTest {
         .activeKeyId("active")
         .build();
     assertEquals("active", svc.activeKeyId().orElseThrow());
-    assertTrue(svc.resolve("retired").isPresent());
-    assertTrue(svc.resolve("active").isPresent());
+    assertArrayEquals(ExpectedTags.tag(key32((byte) 0x22)), ExpectedTags.tagOf(svc, "retired"));
+    assertArrayEquals(ExpectedTags.tag(key32((byte) 0x33)), ExpectedTags.tagOf(svc, "active"));
     assertEquals(2, svc.knownKeyCount());
   }
 
@@ -118,6 +123,8 @@ class InMemoryPepperServiceTest {
         "k1", key32((byte) 0x11));
     svc.wipe();
     assertEquals(0, svc.knownKeyCount());
-    assertFalse(svc.resolve("k1").isPresent());
+    assertFalse(svc.containsKey("k1"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(svc.mac("k1", ExpectedTags.INPUT)));
   }
 }

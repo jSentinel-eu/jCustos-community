@@ -94,23 +94,27 @@ class FilePepperServiceTest {
         .load();
 
     assertEquals(Optional.of("pepper-2026"), service.activeKeyId());
-    assertArrayEquals(active, service.resolve("pepper-2026").orElseThrow());
-    assertArrayEquals(retired, service.resolve("pepper-2025").orElseThrow());
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"));
+    assertArrayEquals(ExpectedTags.tag(retired), ExpectedTags.tagOf(service, "pepper-2025"));
     assertEquals(List.of("pepper-2026", "pepper-2025"), List.copyOf(service.keyIds()));
 
-    byte[] handedOut = service.resolve("pepper-2026").orElseThrow();
+    byte[] handedOut = ExpectedTags.tagOf(service, "pepper-2026");
     handedOut[0] ^= 0x7f;
-    assertArrayEquals(active, service.resolve("pepper-2026").orElseThrow(),
-        "resolve hands out a copy; changing it does not change the held key");
-    assertEquals(Optional.empty(), service.resolve("pepper-2024"),
-        "an unknown key id is empty, not an exception");
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"),
+        "mac hands out a fresh tag; changing it does not change the held key");
+    assertFalse(service.containsKey("pepper-2024"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(service.mac("pepper-2024", ExpectedTags.INPUT)),
+        "an unknown key id is UNKNOWN_KEY, not an exception");
     String text = service.toString();
     assertTrue(text.contains("pepper-2026"), text);
     assertFalse(text.contains(Base64.getEncoder().encodeToString(active)),
         "toString never shows key material");
 
     service.wipe();
-    assertEquals(Optional.empty(), service.resolve("pepper-2026"));
+    assertFalse(service.containsKey("pepper-2026"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(service.mac("pepper-2026", ExpectedTags.INPUT)));
   }
 
   @Test
@@ -125,7 +129,7 @@ class FilePepperServiceTest {
 
     FilePepperService service = FilePepperService.fromDirectory(dir).activeKeyId("wrapped").load();
 
-    assertArrayEquals(key, service.resolve("wrapped").orElseThrow());
+    assertArrayEquals(ExpectedTags.tag(key), ExpectedTags.tagOf(service, "wrapped"));
   }
 
   @Test
@@ -206,7 +210,7 @@ class FilePepperServiceTest {
     FilePepperService service =
         FilePepperService.fromDirectory(dir).activeKeyId("pepper-2026").load(keys);
 
-    assertArrayEquals(active, service.resolve("pepper-2026").orElseThrow());
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"));
   }
 
   @Test

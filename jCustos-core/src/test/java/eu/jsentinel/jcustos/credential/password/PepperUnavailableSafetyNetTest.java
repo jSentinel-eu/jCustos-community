@@ -52,7 +52,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -144,27 +143,6 @@ class PepperUnavailableSafetyNetTest {
     assertThrows(PepperUnavailableException.class, () -> service.hash(PASSWORD));
   }
 
-  @Test
-  @DisplayName("a resolve-only source that fails between containsKey and mac is an outage, not a wrong password")
-  void resolveOnlySourceFailingAfterContainsKeyStaysAnOutage() {
-    byte[] key = new byte[32];
-    new SecureRandom().nextBytes(key);
-    FlakyResolveOnlyPepperService pepper =
-        new FlakyResolveOnlyPepperService(InMemoryPepperService.withActiveKey("pepper-2026", key));
-    PasswordHashingService service = pipeline(new SwallowingProvider(), pepper);
-    String hash = service.hash(PASSWORD).encodedHash();
-    assertInstanceOf(CredentialVerificationResult.Verified.class, service.verify(PASSWORD, hash));
-
-    // containsKey (the first resolve) still succeeds, the default mac (the second) fails
-    pepper.failFromCall = pepper.calls.get() + 2;
-
-    CredentialVerificationResult.Failed failed = assertInstanceOf(
-        CredentialVerificationResult.Failed.class, service.verify(PASSWORD, hash));
-    assertEquals(PublicFailureType.TEMPORARILY_UNAVAILABLE, failed.publicFailureType());
-    assertEquals(InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE,
-        failed.internalAuditEventType());
-  }
-
   /** PBKDF2 behind a wrapper that turns every exception into a provider error. */
   private static final class SwallowingProvider implements PasswordHashProvider {
 
@@ -213,10 +191,6 @@ class PepperUnavailableSafetyNetTest {
       return keys.activeKeyId();
     }
 
-    @Override public Optional<byte[]> resolve(String keyId) {
-      return Optional.empty();
-    }
-
     @Override public boolean containsKey(String keyId) {
       return keys.containsKey(keyId);
     }
@@ -226,32 +200,6 @@ class PepperUnavailableSafetyNetTest {
         throw new IllegalStateException("connection to the key holder lost");
       }
       return keys.mac(keyId, input);
-    }
-  }
-
-  /**
-   * A source written before 00.85.00: only resolve(), so containsKey and mac run through the
-   * defaults. From a given call on, resolve() throws.
-   */
-  private static final class FlakyResolveOnlyPepperService implements PepperService {
-
-    private final InMemoryPepperService keys;
-    private final AtomicInteger calls = new AtomicInteger();
-    private volatile int failFromCall = Integer.MAX_VALUE;
-
-    private FlakyResolveOnlyPepperService(InMemoryPepperService keys) {
-      this.keys = keys;
-    }
-
-    @Override public Optional<String> activeKeyId() {
-      return keys.activeKeyId();
-    }
-
-    @Override public Optional<byte[]> resolve(String keyId) {
-      if (calls.incrementAndGet() >= failFromCall) {
-        throw new IllegalStateException("key file no longer readable");
-      }
-      return keys.resolve(keyId);
     }
   }
 
@@ -267,10 +215,6 @@ class PepperUnavailableSafetyNetTest {
 
     @Override public Optional<String> activeKeyId() {
       return keys.activeKeyId();
-    }
-
-    @Override public Optional<byte[]> resolve(String keyId) {
-      return Optional.empty();
     }
 
     @Override public boolean containsKey(String keyId) {

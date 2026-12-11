@@ -35,11 +35,13 @@ import java.util.Optional;
  * application; this is the default for single-tenant deployments
  * that have opted out of pepper.</p>
  *
- * <p>An implementation backed by a PKCS#11 / HSM resolves the
- * tenant to a key handle internally and returns a
- * {@link PepperReference} that wraps only the {@code keyId}
- * (with empty key bytes), so the hot pepper key material never
- * leaves the secure element — see
+ * <p>A {@link PepperReference} carries no key bytes (since 00.85.00),
+ * only the {@code keyId} and the {@code PepperMac} that computes the tag
+ * where the key is kept. An implementation backed by a PKCS#11 / HSM
+ * resolves the tenant to a key handle internally, for example through a
+ * {@code KeyStorePepperService} in store mode
+ * ({@code new PepperReference(keyId, input -> pepper.mac(keyId, input))}),
+ * so the hot pepper key material never leaves the secure element — see
  * {@code docs/security/credentials/standards/pkcs11-hsm-pepper-key.md}.</p>
  *
  * <p>The resolver must not throw on unknown tenants; an unknown

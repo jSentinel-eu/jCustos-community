@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.dx.bootstrap;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authentication.Pbkdf2PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -22,6 +23,7 @@ import eu.jsentinel.jcustos.credential.password.bouncycastle.BouncyCastleHashing
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
 import eu.jsentinel.jcustos.credential.password.pepper.InMemoryPepperService;
 import eu.jsentinel.jcustos.credential.password.pepper.NoOpPepperService;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperMacFailure;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperService;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
@@ -290,8 +292,12 @@ class CredentialBootstrapTest {
         return Optional.of("pepper-gone");
       }
 
-      @Override public Optional<byte[]> resolve(String keyId) {
-        return Optional.empty();
+      @Override public boolean containsKey(String keyId) {
+        return false;
+      }
+
+      @Override public Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
+        return Result.failure(PepperMacFailure.UNKNOWN_KEY);
       }
     };
     JCustosRuntime lenient = new TestBootstrap()

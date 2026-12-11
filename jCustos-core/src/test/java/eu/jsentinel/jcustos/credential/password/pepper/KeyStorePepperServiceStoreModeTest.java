@@ -57,8 +57,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * F26: {@link KeyStorePepperService.Builder#computeInStore()} - the pepper key stays in its key
- * store, which computes every tag; the pipeline never asks for key bytes. The token is the
+ * F26: store mode ({@link KeyStorePepperService.Builder#computeInStore()}, the default of
+ * {@code fromKeyStore} since decision F26-2) - the pepper key stays in its key store, which
+ * computes every tag; no pepper source hands out key bytes (F26-1). Also the decisions F26-3 (the
+ * operator confirms the key length), RF05-1 ({@code requireStoreComputation()}) and RF05-2 (only
+ * {@code SunPKCS11} or a provider named with {@code trustTokenProvider}). The token is the
  * {@link SoftwareToken}, a working key store whose keys only the JDK's HMAC engine may read; a
  * real PKCS#11 token is exercised by {@link SoftHsmPkcs11PepperTest} where one is configured.
  */
@@ -109,7 +112,7 @@ class KeyStorePepperServiceStoreModeTest {
     for (String alias : retired) {
       builder.retiredAlias(alias);
     }
-    return builder.computeInStore().load();
+    return builder.computeInStore().confirmKeyLength(KeyStorePepperService.MIN_KEY_BITS).load();
   }
 
   @Test
@@ -124,8 +127,6 @@ class KeyStorePepperServiceStoreModeTest {
     assertFalse(onToken.computesInStore(),
         "the software token offers no Mac service: SunJCE computes the tag in the JVM (RF05)");
     assertEquals(Optional.of("pepper-2026"), onToken.activeKeyId());
-    assertEquals(Optional.empty(), onToken.resolve("pepper-2026"),
-        "the key never leaves the store, not even through resolve");
     assertTrue(onToken.containsKey("pepper-2026"));
     assertFalse(onToken.containsKey("pepper-2025"));
     assertArrayEquals(exportable.mac("pepper-2026", INPUT).getOrThrow(),
@@ -165,11 +166,10 @@ class KeyStorePepperServiceStoreModeTest {
 
     KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
         .activeAlias("pepper-2026").retiredAlias("pepper-2025").computeInStore()
-        .logTo(log).load();
+        .confirmKeyLength(256).logTo(log).load();
 
     assertFalse(loaded.computesInStore(), "the tag is not computed in the store");
     assertTrue(loaded.containsKey("pepper-2026"), "store mode still keeps the handles");
-    assertEquals(Optional.empty(), loaded.resolve("pepper-2026"));
     assertTrue(loaded.toString().contains("hmacProvider=[SunJCE]"), loaded.toString());
     assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
     String warning = log.messages.get(0);
@@ -201,7 +201,7 @@ class KeyStorePepperServiceStoreModeTest {
     RecordingSlf4jLogger log = new RecordingSlf4jLogger();
 
     KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(jceks, entryPassword)
-        .activeAlias("pepper-2026").computeInStore().logTo(log).load();
+        .activeAlias("pepper-2026").computeInStore().confirmKeyLength(256).logTo(log).load();
 
     assertFalse(loaded.computesInStore(), "SunJCE reads the key value of a JCEKS entry");
     assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
@@ -210,6 +210,7 @@ class KeyStorePepperServiceStoreModeTest {
     assertTrue(warning.contains("computed in the JVM by SunJCE"), warning);
     assertTrue(warning.contains("of type JCEKS, a software key store whose provider SunJCE"),
         warning);
+    assertTrue(warning.contains("nor a provider trusted with trustTokenProvider(...)"), warning);
     assertTrue(warning.contains("the key leaves the store"), warning);
     String loadedLine = log.messages.get(1);
     assertTrue(loadedLine.contains("computed in the JVM by SunJCE"), loadedLine);
@@ -226,7 +227,8 @@ class KeyStorePepperServiceStoreModeTest {
     byte[] material = key();
     SoftwareToken token = new SoftwareToken().importKey("pepper-2026", material);
     KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
-        .activeAlias("pepper-2026").computeInStore().logTo(new RecordingSlf4jLogger()).load();
+        .activeAlias("pepper-2026").computeInStore().confirmKeyLength(256)
+        .logTo(new RecordingSlf4jLogger()).load();
     byte[] expected = InMemoryPepperService.withActiveKey("pepper-2026", material)
         .mac("pepper-2026", INPUT).getOrThrow();
 
@@ -252,7 +254,7 @@ class KeyStorePepperServiceStoreModeTest {
         .importKey("pepper-2026", key());
     KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
         .activeAlias("pepper-2026").retiredAlias("pepper-2025").retiredAlias("pepper-2024")
-        .computeInStore().logTo(new RecordingSlf4jLogger()).load();
+        .computeInStore().confirmKeyLength(256).logTo(new RecordingSlf4jLogger()).load();
     assertTrue(loaded.toString().endsWith("keyIds=[pepper-2026, pepper-2025, pepper-2024],"
         + " storeMode=true, computedInStore=false, hmacProvider=[SunJCE]]"), loaded.toString());
   }
@@ -267,31 +269,40 @@ class KeyStorePepperServiceStoreModeTest {
         new KeyStore.SecretKeyEntry(new SecretKeySpec(key(), "HmacSHA256")),
         new KeyStore.PasswordProtection(entryPassword));
     KeyStorePepperService copied = KeyStorePepperService.fromKeyStore(pkcs12, entryPassword)
-        .activeAlias("pepper-2026").load();
+        .activeAlias("pepper-2026").copyKeys().load();
     assertFalse(copied.computesInStore());
     assertFalse(copied.toString().contains("storeMode"), copied.toString());
   }
 
   @Test
-  @DisplayName("the pipeline never calls resolve - neither with a token nor with a key held in memory")
-  void pipelineNeverResolvesKeyBytes() throws Exception {
+  @DisplayName("F26-1: the pipeline asks the source for every tag - neither with a token nor with a key held in memory does a key byte leave it")
+  void pipelineAsksTheSourceForEveryTag() throws Exception {
     SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
-    ResolveCountingPepperService onToken =
-        new ResolveCountingPepperService(storeMode(token.keyStore(), "pepper-2026"));
-    ResolveCountingPepperService inMemory = new ResolveCountingPepperService(
+    MacCountingPepperService onToken =
+        new MacCountingPepperService(storeMode(token.keyStore(), "pepper-2026"));
+    MacCountingPepperService inMemory = new MacCountingPepperService(
         InMemoryPepperService.withActiveKey("pepper-2026", key()));
 
-    for (ResolveCountingPepperService pepper : java.util.List.of(onToken, inMemory)) {
+    for (MacCountingPepperService pepper : java.util.List.of(onToken, inMemory)) {
       PasswordHashingService service = pipeline(pepper);
       String hash = service.hash(PASSWORD).encodedHash();
       assertInstanceOf(CredentialVerificationResult.Verified.class,
           service.verify(PASSWORD, hash));
       assertInstanceOf(CredentialVerificationResult.Failed.class, service.verify(WRONG, hash));
       service.needsRehash(hash);
-      assertEquals(0, pepper.resolveCalls.get(), pepper.delegate.toString());
       assertTrue(pepper.macCalls.get() >= 3, "every hash and verify asked the source for the tag");
     }
     assertEquals(java.util.List.of(), token.foreignReads());
+    // the SPI offers no way to obtain key bytes (decision F26-1, option c)
+    assertEquals(java.util.Set.of("activeKeyId", "containsKey", "mac"),
+        java.util.Arrays.stream(PepperService.class.getMethods())
+            .map(java.lang.reflect.Method::getName)
+            .collect(java.util.stream.Collectors.toSet()),
+        "PepperService has no method that hands out key bytes");
+    assertEquals(java.util.List.of("keyId", "mac"),
+        java.util.Arrays.stream(PepperReference.class.getRecordComponents())
+            .map(java.lang.reflect.RecordComponent::getName).toList(),
+        "a pepper reference carries no key bytes");
   }
 
   @Test
@@ -394,7 +405,7 @@ class KeyStorePepperServiceStoreModeTest {
     SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
     IllegalStateException refused = assertThrows(IllegalStateException.class,
         () -> KeyStorePepperService.fromKeyStore(token.keyStore(), null)
-            .activeAlias("pepper-2026").load());
+            .activeAlias("pepper-2026").copyKeys().load());
     assertTrue(refused.getMessage().contains("not extractable"), refused.getMessage());
     assertTrue(refused.getMessage().contains("computeInStore()"), refused.getMessage());
   }
@@ -411,9 +422,9 @@ class KeyStorePepperServiceStoreModeTest {
         new KeyStore.PasswordProtection(entryPassword));
 
     KeyStorePepperService inStore = KeyStorePepperService.fromKeyStore(pkcs12, entryPassword)
-        .activeAlias("pepper-2026").computeInStore().load();
+        .activeAlias("pepper-2026").confirmKeyLength(256).load();
     KeyStorePepperService copied = KeyStorePepperService.fromKeyStore(pkcs12, entryPassword)
-        .activeAlias("pepper-2026").load();
+        .activeAlias("pepper-2026").copyKeys().load();
 
     assertArrayEquals(copied.mac("pepper-2026", INPUT).getOrThrow(),
         inStore.mac("pepper-2026", INPUT).getOrThrow());
@@ -442,24 +453,164 @@ class KeyStorePepperServiceStoreModeTest {
         failed.internalAuditEventType());
   }
 
-  /** Delegates to a real source and counts how often key bytes were asked for. */
-  private static final class ResolveCountingPepperService implements PepperService {
+  @Test
+  @DisplayName("F26-3: store mode without the operator's length confirmation fails closed before the store is read")
+  void storeModeNeedsTheLengthConfirmation() throws Exception {
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
+    KeyStore store = token.keyStore();
+
+    for (KeyStorePepperService.Builder unconfirmed : java.util.List.of(
+        KeyStorePepperService.fromKeyStore(store, null).activeAlias("pepper-2026"),
+        KeyStorePepperService.fromKeyStore(store, null).activeAlias("pepper-2026")
+            .computeInStore())) {
+      IllegalStateException refused = assertThrows(IllegalStateException.class,
+          unconfirmed::load);
+      assertEquals(KeyStorePepperService.CODE + ": store mode reads no key byte and cannot check"
+              + " the key length; confirm that every named key has at least 256 bits with"
+              + " confirmKeyLength(256), or copy the keys into the JVM with copyKeys()",
+          refused.getMessage());
+    }
+    assertFalse(token.engineRead(), "the load stopped before a trial HMAC");
+
+    KeyStorePepperService.Builder builder =
+        KeyStorePepperService.fromKeyStore(store, null).activeAlias("pepper-2026");
+    for (int tooShort : new int[] {0, 128, 255, -256}) {
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> builder.confirmKeyLength(tooShort), "confirmKeyLength(" + tooShort + ")");
+      assertTrue(refused.getMessage().contains("at least 256 bits"), refused.getMessage());
+    }
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService confirmed = builder.confirmKeyLength(384).logTo(log).load();
+    assertTrue(confirmed.containsKey("pepper-2026"));
+    assertTrue(log.messages.get(1).contains("key length of at least 384 bits confirmed by the"
+        + " operator, not checked"), log.messages.toString());
+  }
+
+  @Test
+  @DisplayName("F26-3: copy mode checks the length itself and needs no confirmation")
+  void copyModeNeedsNoConfirmation() throws Exception {
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+    KeyStore jceks = KeyStore.getInstance("JCEKS");
+    jceks.load(null, null);
+    jceks.setEntry("pepper-short",
+        new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "HmacSHA256")),
+        new KeyStore.PasswordProtection(entryPassword));
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+            .activeAlias("pepper-short").copyKeys().confirmKeyLength(256).load(),
+        "a confirmation does not override the check copy mode can make");
+    assertTrue(refused.getMessage().contains("has 16 bytes"), refused.getMessage());
+  }
+
+  @Test
+  @DisplayName("RF05-1: requireStoreComputation() refuses to load when the JVM would compute the HMAC")
+  void requireStoreComputationRefusesTheJvmFallback() throws Exception {
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    IllegalStateException noMac = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+            .activeAlias("pepper-2026").confirmKeyLength(256).requireStoreComputation()
+            .logTo(log).load());
+    assertTrue(noMac.getMessage().startsWith(KeyStorePepperService.CODE
+        + ": requireStoreComputation() is set, but the pepper HMAC of 1 key handle(s) from"
+        + " SOFTWARE-TOKEN key store would be computed in the JVM by SunJCE, because the key"
+        + " store's provider SoftwareToken offers no HmacSHA256"), noMac.getMessage());
+    assertEquals(java.util.List.of(), log.messages, "no key-loaded line for a refused load");
+
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+    KeyStore jceks = KeyStore.getInstance("JCEKS");
+    jceks.load(null, null);
+    jceks.setEntry("pepper-2026",
+        new KeyStore.SecretKeyEntry(new SecretKeySpec(key(), "HmacSHA256")),
+        new KeyStore.PasswordProtection(entryPassword));
+    IllegalStateException software = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+            .activeAlias("pepper-2026").confirmKeyLength(256).requireStoreComputation().load());
+    assertTrue(software.getMessage().contains("of type JCEKS, a software key store"),
+        software.getMessage());
+
+    IllegalStateException copy = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+            .activeAlias("pepper-2026").copyKeys().requireStoreComputation().load());
+    assertEquals(KeyStorePepperService.CODE + ": requireStoreComputation() needs store mode,"
+        + " but copyKeys() copies the keys into the JVM", copy.getMessage());
+
+    KeyStorePepperService lenient = KeyStorePepperService.fromKeyStore(jceks, entryPassword)
+        .activeAlias("pepper-2026").confirmKeyLength(256).logTo(new RecordingSlf4jLogger())
+        .load();
+    assertFalse(lenient.computesInStore(), "off by default: the fallback loads with a WARN");
+  }
+
+  @Test
+  @DisplayName("RF05-2: a PKCS11-typed store counts as a token only with the JDK's SunPKCS11 provider")
+  void pkcs11TypeAloneIsNotEnough() throws Exception {
+    // a store that calls itself PKCS11 and whose own provider computes the HMAC - in the JVM
+    // (SunJCE reads the key value). Before RF05-2 the type and the provider identity sufficed.
+    java.security.Provider sunJce = java.security.Security.getProvider("SunJCE");
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService loaded = KeyStorePepperService
+        .fromKeyStore(token.keyStore(sunJce, "PKCS11"), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).logTo(log).load();
+
+    assertFalse(loaded.computesInStore(), "SunJCE is not SunPKCS11, whatever the store type");
+    assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
+    assertTrue(log.messages.get(0).contains("of type PKCS11, a software key store whose provider"
+        + " SunJCE"), log.messages.get(0));
+    assertThrows(IllegalStateException.class, () -> KeyStorePepperService
+        .fromKeyStore(token.keyStore(sunJce, "PKCS11"), null).activeAlias("pepper-2026")
+        .confirmKeyLength(256).requireStoreComputation().load());
+  }
+
+  @Test
+  @DisplayName("RF05-2: trustTokenProvider(name) lets an operator declare a vendor provider a token provider")
+  void trustTokenProviderDeclaresAVendorProvider() throws Exception {
+    // SunJCE stands in for a vendor's HSM provider with its own key store type: the switch rests
+    // on the operator's word, which jCustos cannot verify - here it would be a false claim
+    java.security.Provider vendor = java.security.Security.getProvider("SunJCE");
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService trusted = KeyStorePepperService
+        .fromKeyStore(token.keyStore(vendor, "VENDOR-HSM"), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256)
+        .trustTokenProvider("SunJCE").requireStoreComputation()
+        .logTo(log).load();
+
+    assertTrue(trusted.computesInStore(), "the operator trusted the store's own provider");
+    assertEquals(java.util.List.of(Level.INFO), log.levels, log.messages.toString());
+    assertTrue(log.messages.get(0).contains("computed in the store by SunJCE (a provider trusted"
+        + " by the operator)"), log.messages.get(0));
+
+    KeyStorePepperService otherName = KeyStorePepperService
+        .fromKeyStore(token.keyStore(vendor, "VENDOR-HSM"), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).trustTokenProvider("SunJCE2")
+        .logTo(new RecordingSlf4jLogger()).load();
+    assertFalse(otherName.computesInStore(), "the name must match exactly");
+
+    // trusting a provider that does not compute the HMAC itself changes nothing
+    KeyStorePepperService noMac = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).trustTokenProvider("SoftwareToken")
+        .logTo(new RecordingSlf4jLogger()).load();
+    assertFalse(noMac.computesInStore());
+
+    KeyStorePepperService.Builder builder = KeyStorePepperService.fromKeyStore(
+        token.keyStore(), null);
+    assertThrows(IllegalArgumentException.class, () -> builder.trustTokenProvider(" "));
+    assertThrows(NullPointerException.class, () -> builder.trustTokenProvider(null));
+  }
+
+  /** Delegates to a real source and counts how often a tag was asked for. */
+  private static final class MacCountingPepperService implements PepperService {
 
     private final PepperService delegate;
-    private final AtomicInteger resolveCalls = new AtomicInteger();
     private final AtomicInteger macCalls = new AtomicInteger();
 
-    private ResolveCountingPepperService(PepperService delegate) {
+    private MacCountingPepperService(PepperService delegate) {
       this.delegate = delegate;
     }
 
     @Override public Optional<String> activeKeyId() {
       return delegate.activeKeyId();
-    }
-
-    @Override public Optional<byte[]> resolve(String keyId) {
-      resolveCalls.incrementAndGet();
-      return delegate.resolve(keyId);
     }
 
     @Override public boolean containsKey(String keyId) {
@@ -484,10 +635,6 @@ class KeyStorePepperServiceStoreModeTest {
 
     @Override public Optional<String> activeKeyId() {
       return keys.activeKeyId();
-    }
-
-    @Override public Optional<byte[]> resolve(String keyId) {
-      return Optional.empty();
     }
 
     @Override public boolean containsKey(String keyId) {

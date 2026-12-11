@@ -14,11 +14,9 @@ Where a finding left a design choice open, this release implements the recommend
 Those decisions remain open for the maintainer and are listed under "Open decisions"; a later release may change
 the behaviour where one of them is decided differently. Four behaviour changes were decided by the maintainer
 before implementation (E1 for SB69, E2 for SB82, E3 for SB66, E4 for SB38-C); they are intended and carry
-migration notes.
-
-**F26 is partial.** The pepper HMAC inside a PKCS#11 token ships, but its acceptance run against SoftHSM has not
-been done: `softhsm2` is not installed on the build machine, so `SoftHsmPkcs11PepperTest` skips. See the F26
-section and "Known limitations".
+migration notes. Five pepper decisions of 11 December 2026 (F26-1, F26-2, F26-3, RF05-1, RF05-2) change the
+pepper SPI incompatibly and make store mode the default of `KeyStorePepperService.fromKeyStore`; see the F26
+section and "Upgrading".
 
 Community and enterprise are released together as 00.85.00. The release appears on `repo.jsentinel.eu` on the day
 it is made and reaches Maven Central only with a later monthly deploy.
@@ -195,34 +193,66 @@ validated. A response with fewer than `DEFAULT_MIN_RANGE_ENTRIES` (100) entries 
 shows the body. **Consumers:** API compatible. Wire unpadded mirrors with `usingJdkHttpClient(endpoint, timeout, 1)`;
 range API test stubs must send padded bodies.
 
-### The pepper HMAC can be computed inside a PKCS#11 token (F26 follow-up) — partial
+### The pepper HMAC is computed where the key is kept; no key byte leaves a pepper source (F26 follow-up, DE04)
 
-Until 00.84.x `PepperService` handed out key bytes and the HMAC ran in the JVM, so `KeyStorePepperService` refused
-keys created with `CKA_EXTRACTABLE=false`. `PepperService` gains the default methods `containsKey(keyId)` and
-`mac(keyId, input)` (returning `Result<byte[], PepperMacFailure>`), and `KeyStorePepperService.Builder` the opt-in
-`computeInStore()`: the service keeps provider handles, computes a trial HMAC per key at `load()` and lets the
-key store's provider compute every tag (decisions F26-1, F26-2). `PepperReference` gains a third component `mac`
-(`PepperMac`) and the factory `computedBy(keyId, mac)`; the pipeline (`PepperApplicator`,
-`DefaultPasswordHashingService`, the Argon2id and scrypt providers, `PasswordChangeService`,
-`PasswordHistoryCheck`) no longer asks for key bytes. PKCS12, file and in-memory sources keep working unchanged,
-and hashes of both modes are interchangeable. A token that cannot compute a tag fails closed: verification answers
-`TEMPORARILY_UNAVAILABLE` with the new `InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE`, `hash(..)`
-throws `PepperUnavailableException`, a password change is refused — never "wrong password" and never a hash
-without pepper. Handles are taken once at `load()`; after a token is re-inserted the application must restart.
-The length of a key that never leaves the token cannot be checked (decision F26-3). Exit review RF05:
-`computesInStore()` answers true only for a `PKCS11` key store whose own `SunPKCS11` provider computed every trial
-HMAC; every other case (no `HmacSHA256` in the store's provider, or a software key store) logs WARN
-`pepper/keystore-hmac-in-jvm` and is reported as computed in the JVM (decisions RF05-1, RF05-2). The provider that
-computed a key's trial HMAC is pinned for every later tag.
+Until 00.84.x `PepperService` handed out key bytes (`resolve(keyId)`) and the HMAC ran in the JVM, so
+`KeyStorePepperService` refused keys created with `CKA_EXTRACTABLE=false`. The maintainer decided on 11 December
+2026:
 
-**Partial:** the acceptance run against SoftHSM is outstanding. `SoftHsmPkcs11PepperTest` runs against a real
-SunPKCS11 provider only when `-Djcustos.test.pkcs11.library` and `-Djcustos.test.pkcs11.pin` (or
-`JCUSTOS_TEST_PKCS11_LIBRARY`/`_PIN`) are set, and was skipped in this build because `softhsm2` is not installed.
-The store mode is tested against a real JCA key store (`SoftwareToken`) only. Guide:
+- **F26-1 (c), breaking:** `PepperService` has the three abstract methods `activeKeyId()`, `containsKey(keyId)`
+  and `mac(keyId, input)` (returning `Result<byte[], PepperMacFailure>`); `resolve(keyId)` is removed. A
+  `PepperReference` is the record `(keyId, PepperMac mac)`: the constructor `PepperReference(String, byte[])`,
+  the accessor `key()`, `copyKey()`, the factory `computedBy(..)` and `computedBySource()` are removed. The
+  pipeline (`PepperApplicator`, `DefaultPasswordHashingService`, the PBKDF2, Argon2id, bcrypt and scrypt
+  providers, `PasswordChangeService`, `PasswordHistoryCheck`) asks the source for the tag only.
+- **F26-2 (c), changed default:** `KeyStorePepperService.fromKeyStore(..)` starts in store mode: the service keeps
+  key handles, computes a trial HMAC per key at `load()` and lets the key store's provider compute every tag — with
+  `SunPKCS11` the token itself (`CKM_SHA256_HMAC`). The new `Builder.copyKeys()` restores the copy mode of 00.84;
+  `computeInStore()` names store mode explicitly. `fromPkcs12(..)` stays in copy mode, because the JDK's PKCS12 key
+  store holds its keys on the heap anyway.
+- **F26-3 (c), fail closed:** store mode cannot read the key length. The operator confirms it with
+  `Builder.confirmKeyLength(bits)` (at least 256, `KeyStorePepperService.MIN_KEY_BITS`); without it `load()` fails
+  in store mode before the store is read. The value is recorded in the `pepper/keys-loaded` line, not verified.
+- **RF05-1 (b):** the opt-in `Builder.requireStoreComputation()` (off by default) makes `load()` fail when the tag
+  would be computed in the JVM instead of logging WARN `pepper/keystore-hmac-in-jvm`.
+- **RF05-2 (c):** `computesInStore()` answers true only for a `PKCS11` key store whose own provider is the JDK's
+  `SunPKCS11` (its class from `jdk.crypto.cryptoki`, not merely a provider of that name) and computed every trial
+  HMAC, or for a key store whose own provider the operator declared with `Builder.trustTokenProvider(name)` — a
+  vendor's HSM provider. Every other case (no `HmacSHA256` in the store's provider, a software key store, a
+  provider that only calls its store `PKCS11`) logs WARN `pepper/keystore-hmac-in-jvm` and is reported as computed
+  in the JVM. The provider that computed a key's trial HMAC is pinned for every later tag.
+
+Hashes are unchanged: the tag is the same HMAC-SHA-256 as in 00.84, so stored hashes verify in either mode. A token
+that cannot compute a tag fails closed: verification answers `TEMPORARILY_UNAVAILABLE` with the new
+`InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE`, `hash(..)` throws `PepperUnavailableException`, a
+password change is refused — never "wrong password" and never a hash without pepper. Handles are taken once at
+`load()`; after a token is re-inserted the application must restart.
+
+**Acceptance:** `SoftHsmPkcs11PepperTest` ran against SoftHSM 2.7.0 through `SunPKCS11` on 11 December 2026 (not
+skipped): store mode by default, the refused load without length confirmation, copy mode refusing the
+non-extractable key, `requireStoreComputation()` accepting the token, tags equal to the JVM HMAC, and
+`TEMPORARILY_UNAVAILABLE` after a logout. It still skips without `-Djcustos.test.pkcs11.library` and
+`-Djcustos.test.pkcs11.pin` (or `JCUSTOS_TEST_PKCS11_LIBRARY`/`_PIN`). Guide:
 `docs/security/credentials/standards/pkcs11-hsm-pepper-key.md`.
 
-**Consumers:** a record pattern over `PepperReference` needs the third component; exhaustive switches over
-`InternalAuditEventType` need the new constant. Existing pepper sources need no change.
+**Consumers — migration:**
+
+- A custom `PepperService` that implemented `resolve(keyId)`: implement `containsKey(keyId)` and
+  `mac(keyId, input)` instead. A source that holds key bytes loads them into an `InMemoryPepperService`
+  (`withActiveKey(..)` or `builder()`) and delegates both methods to it; `FilePepperService` does exactly that.
+- Callers of `PepperService.resolve(..)`: there is no replacement that returns key bytes; use
+  `containsKey(keyId)` to test for a key and `mac(keyId, input)` for the tag.
+- `new PepperReference(keyId, keyBytes)`: build `new PepperReference(keyId, input -> source.mac(keyId, input))`
+  over a source that holds the key. `PepperReference.computedBy(keyId, mac)` becomes
+  `new PepperReference(keyId, mac)`; record patterns have the two components `keyId` and `mac`.
+- `KeyStorePepperService.fromKeyStore(..)` without `computeInStore()`: either add `.copyKeys()` to keep the copy
+  mode of 00.84 (extractable keys only), or add `.confirmKeyLength(256)` (or the provisioned length) to adopt store
+  mode; without one of them `load()` fails with `pepper/keystore-rejected: store mode reads no key byte and cannot
+  check the key length; …`. Users of `computeInStore()` add `.confirmKeyLength(256)`. `fromPkcs12(..)` needs no
+  change.
+- Store mode over a key store that is not a `SunPKCS11` token now logs WARN `pepper/keystore-hmac-in-jvm`; add
+  `.copyKeys()` where copy mode was intended, or `.trustTokenProvider(name)` for a vendor HSM provider.
+- Exhaustive switches over `InternalAuditEventType` need `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`.
 
 ## Audit
 
@@ -522,7 +552,9 @@ The enterprise modules are reported in the enterprise release notes.
 Full clean builds before the finalize commit: the community reactor runs 7512 tests, 51 of them skipped — among
 them the SoftHSM tests, which skip without `softhsm2` installed; the enterprise reactor runs 900 tests. None fails.
 The PIT01 follow-up after the finalize commit adds five tests to `jCustos-oauth2-vaadin` (16 → 21, all passing),
-which brings the community count to 7517.
+which brings the community count to 7517. The DE04 follow-up (the pepper decisions of 11 December 2026) rewrites
+the pepper tests; after it `jCustos-core` runs 2802 tests (2 skipped), `jCustos-crypto-bc` 122 (1 skipped) and
+`jCustos-dx` 263, none failing, and `SoftHsmPkcs11PepperTest` passed against SoftHSM 2.7.0.
 Counted as `<testcase>` elements of the Surefire reports. New regression tests use real stores, servers and
 storages; no mocking framework is used.
 
@@ -544,18 +576,15 @@ Each of these decision items is open for the maintainer; the release implements 
 | SB87-3 | Should `ApiKeyAuthenticationService` re-read the record after `markUsed`? | (a) No; the contract and the SPI Javadoc suffice |
 | SB89 (`9b7c90cd`) | How does a contract binding declare its store's bound? | (b) A default that fails the capacity tests with a named message; source-compatible |
 | SB90-3 | `recordIssued` for a revoked family id: restart or permanent block? | (a) The family starts afresh; old hashes stay invalid |
-| RF05-2 | Which key stores count as computing in the store for `computesInStore()`? | (a) Only a `PKCS11` key store whose own `SunPKCS11` provider computed the HMAC |
-| RF05-1 | Should the pepper store mode refuse a fallback to a JVM HMAC? | (a) Fallback allowed, reported by WARN and `computesInStore()` |
-| F26-1 | Form of the SPI for a pepper source that computes the tag? | (a) Default methods on `PepperService` and a keyless `PepperReference` |
-| F26-2 | How is the store mode chosen? | (a) Builder option `computeInStore()`, default unchanged |
-| F26-3 | How is the minimum length of a key that never leaves the token checked? | (a) Not checked; documented and logged at load |
 | SB76 | How does `demo-vaadin-rest-client` react to an unreachable backend on revalidation? | (a) Refuse the navigation, keep the session |
 | Backup-1 | Does jCustos need a backup service over all storages? | (a) No service; `backupTo` per storage and pair |
 
+Decided on 11 December 2026 and implemented as decided (see the F26 section): F26-1 (c) `resolve` replaced by
+`mac`, F26-2 (c) store mode as the default of `fromKeyStore`, F26-3 (c) the operator confirms the key length,
+RF05-1 (b) opt-in `requireStoreComputation()`, RF05-2 (c) only `SunPKCS11` plus `trustTokenProvider(name)`.
+
 ## Known limitations / not in this release
 
-- **F26 acceptance run:** the PKCS#11 store mode has not been run against SoftHSM; the tests skip without
-  `softhsm2`. The run is outstanding.
 - **Licence stage 2:** the code ships, the switch does not; `LicenseEnforcementStage` stays at stage 1 until the
   maintainer issues licences and switches it (enterprise).
 - **NB05:** `Json.parseFlat` in the REST skill demos (`demo-jcustos-rest-persistence`, `demo-jcustos-rest-hardening`
@@ -600,8 +629,11 @@ this release only with a later monthly deploy. Before deploying, check:
   `VersionEnforcement.markRegistered(service)` or use the starter.
 - **Reset tokens (NB04):** custom `ResetTokenStore`s override `replaceOpenTokens` atomically and run
   `ResetTokenStoreContract`; the capacity exception message is now the bare code.
-- **Pepper (F26):** record patterns over `PepperReference` need the third component `mac`; exhaustive switches over
-  `InternalAuditEventType` need `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`. The store mode is opt-in.
+- **Pepper (F26, breaking):** `PepperService.resolve(keyId)` is replaced by `containsKey(keyId)` and
+  `mac(keyId, input)`; `PepperReference` is `(keyId, PepperMac mac)` without key bytes. `fromKeyStore(..)` defaults
+  to store mode and needs `.confirmKeyLength(256)`, or `.copyKeys()` for the copy mode of 00.84. Exhaustive switches
+  over `InternalAuditEventType` need `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`. Details under "Consumers —
+  migration" in the F26 section.
 - **Store contracts (SB87 to SB90):** third-party `ApiKeyStore`s make `markUsed` touch only `lastUsedAt`, atomically
   with `revoke`; `CredentialStore`s use a version guard or column updates; bindings of
   `AtomicLoginAttemptStoreContract`, `SessionStoreContract` and block-keeping `RateLimitStoreContract` override

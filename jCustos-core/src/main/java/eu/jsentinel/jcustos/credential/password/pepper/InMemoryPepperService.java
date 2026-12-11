@@ -36,10 +36,12 @@ import java.util.Optional;
  * deployments.
  *
  * <p>Keys are kept on the heap; the service holds defensive copies so
- * the caller can zero the original bytes. This is <strong>not</strong>
- * an HSM (see CWE-321 / CWE-798) — the operator must still keep the
- * pepper material out of source control, off the password database and
- * out of audit logs.</p>
+ * the caller can zero the original bytes, and computes the pepper HMAC with them in the JVM —
+ * no key byte is handed out (since 00.85.00). A custom {@link PepperService} that obtains key
+ * bytes from elsewhere, a secret manager for instance, can load them into an instance of this
+ * class and delegate {@link #containsKey(String)} and {@link #mac(String, byte[])} to it. This
+ * is <strong>not</strong> an HSM (see CWE-321 / CWE-798) — the operator must still keep the
+ * pepper material out of source control, off the password database and out of audit logs.</p>
  *
  * <p>For a production deployment, load the keys from where they are kept
  * instead: {@link KeyStorePepperService} (PKCS12 file, PKCS#11 token) or
@@ -86,15 +88,9 @@ public final class InMemoryPepperService implements PepperService {
     return activeKeyId;
   }
 
-  // R013: resolve()/wipe()/knownKeyCount() are synchronized on this — wipe()
+  // R013: containsKey()/mac()/wipe()/knownKeyCount() are synchronized on this — wipe()
   // zeroes the key bytes in place and then clears the map, so an unsynchronized
-  // concurrent resolve() could clone a half-zeroed key or hit the map mid-clear.
-  @Override
-  public synchronized Optional<byte[]> resolve(String keyId) {
-    Objects.requireNonNull(keyId, "keyId");
-    byte[] key = keysById.get(keyId);
-    return Optional.ofNullable(key == null ? null : key.clone());
-  }
+  // concurrent mac() could compute with a half-zeroed key or hit the map mid-clear.
 
   /**
    * Answers from the held keys without copying one (since 00.85.00).
@@ -107,7 +103,8 @@ public final class InMemoryPepperService implements PepperService {
   }
 
   /**
-   * Computes the HMAC with the held key directly, without handing out a copy (since 00.85.00).
+   * Computes the HMAC with the held key in the JVM, without handing out a copy (since
+   * 00.85.00; replaces {@code resolve(String)}).
    */
   @Override
   public synchronized Result<byte[], PepperMacFailure> mac(String keyId, byte[] input) {
@@ -121,9 +118,9 @@ public final class InMemoryPepperService implements PepperService {
   }
 
   /**
-   * Zeroes every held key and forgets all key ids. After this call the
-   * service has no active key and {@link #resolve(String)} returns
-   * {@link Optional#empty()} for every input.
+   * Zeroes every held key and forgets all key ids. After this call
+   * {@link #containsKey(String)} is {@code false} and {@link #mac(String, byte[])} answers
+   * {@link PepperMacFailure#UNKNOWN_KEY} for every key id.
    */
   public synchronized void wipe() {
     for (byte[] key : keysById.values()) {

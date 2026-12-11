@@ -35,6 +35,7 @@ import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2ParameterNames;
 import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2ParameterValidator;
 import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.pepper.NoOpPepperService;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperMacFailure;
 import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashValidator;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashParameterValidatorRegistry;
@@ -50,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -329,10 +331,12 @@ class DefaultPasswordHashingServiceTest {
   }
 
   @Test
-  @DisplayName("Phase-1a NoOpPepperService never resolves a key and never publishes one")
+  @DisplayName("Phase-1a NoOpPepperService holds no key, computes no tag and never publishes a key id")
   void noOpPepperServiceContract() {
     assertEquals(Optional.empty(), NoOpPepperService.INSTANCE.activeKeyId());
-    assertEquals(Optional.empty(), NoOpPepperService.INSTANCE.resolve("anything"));
+    assertFalse(NoOpPepperService.INSTANCE.containsKey("anything"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY, NoOpPepperService.INSTANCE
+        .mac("anything", new byte[32]).fold(tag -> null, failure -> failure));
     assertSame(NoOpPepperService.INSTANCE, NoOpPepperService.INSTANCE);
   }
 }

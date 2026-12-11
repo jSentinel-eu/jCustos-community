@@ -27,8 +27,9 @@ operator-supplied HSM-backed implementation must (see
 
 - Remove the suspected pepper key from the key source (PKCS12 file,
   key store or key file directory) and restart with a new active key.
-  From this point `PepperService.resolve(keyId)` no longer returns the
-  old key: verifications of hashes peppered with it fall back to the
+  From this point `PepperService.containsKey(keyId)` no longer reports
+  the old key (until 00.84: `resolve(keyId)` no longer returned it):
+  verifications of hashes peppered with it fall back to the
   dummy KDF, are answered like a wrong password and are audited as
   `CredentialVerificationFailed` with the internal type
   `VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY`; the pipeline also logs each

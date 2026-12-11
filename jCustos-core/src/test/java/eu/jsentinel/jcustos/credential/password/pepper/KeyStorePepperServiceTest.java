@@ -113,7 +113,7 @@ class KeyStorePepperServiceTest {
   }
 
   @Test
-  @DisplayName("PKCS12: loads the named aliases; the active one peppers, a retired one resolves")
+  @DisplayName("PKCS12: loads the named aliases in copy mode; the active one peppers, a retired one verifies")
   void pkcs12ActiveAndRetired() throws Exception {
     byte[] active = key(32);
     byte[] retired = key(32);
@@ -129,23 +129,27 @@ class KeyStorePepperServiceTest {
             .load();
 
     assertEquals(Optional.of("pepper-2026"), service.activeKeyId());
-    assertArrayEquals(active, service.resolve("pepper-2026").orElseThrow());
-    assertArrayEquals(retired, service.resolve("pepper-2025").orElseThrow());
-    assertEquals(Optional.empty(), service.resolve("unrelated-aes"),
+    assertFalse(service.computesInStore(), "fromPkcs12 stays in copy mode");
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"));
+    assertArrayEquals(ExpectedTags.tag(retired), ExpectedTags.tagOf(service, "pepper-2025"));
+    assertFalse(service.containsKey("unrelated-aes"),
         "an entry that is not named is never loaded, not even a short one");
     assertEquals(List.of("pepper-2026", "pepper-2025"), List.copyOf(service.keyIds()));
-    byte[] handedOut = service.resolve("pepper-2026").orElseThrow();
+    byte[] handedOut = ExpectedTags.tagOf(service, "pepper-2026");
     handedOut[0] ^= 0x55;
-    assertArrayEquals(active, service.resolve("pepper-2026").orElseThrow(),
-        "resolve hands out a copy");
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"),
+        "mac hands out a fresh tag");
     assertFalse(service.toString().contains(STORE_PASSWORD), service.toString());
+    assertFalse(service.toString().contains("storeMode"), service.toString());
 
     service.wipe();
-    assertEquals(Optional.empty(), service.resolve("pepper-2026"));
+    assertFalse(service.containsKey("pepper-2026"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(service.mac("pepper-2026", ExpectedTags.INPUT)));
   }
 
   @Test
-  @DisplayName("an already loaded key store (the PKCS#11 path) is read the same way")
+  @DisplayName("an already loaded key store (the PKCS#11 path) is read the same way with copyKeys()")
   void loadedKeyStore() throws Exception {
     byte[] active = key(40);
     KeyStore store = pkcs12(keys("pepper-2026", active));
@@ -153,9 +157,38 @@ class KeyStorePepperServiceTest {
     KeyStorePepperService service =
         KeyStorePepperService.fromKeyStore(store, STORE_PASSWORD.toCharArray())
             .activeAlias("pepper-2026")
+            .copyKeys()
             .load();
 
-    assertArrayEquals(active, service.resolve("pepper-2026").orElseThrow());
+    assertFalse(service.computesInStore());
+    assertFalse(service.toString().contains("storeMode"), service.toString());
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"));
+  }
+
+  @Test
+  @DisplayName("F26-2: fromKeyStore starts in store mode - without the length confirmation the load fails, with it no key is copied")
+  void fromKeyStoreDefaultsToStoreMode() throws Exception {
+    byte[] active = key(32);
+    KeyStore store = pkcs12(keys("pepper-2026", active));
+
+    IllegalStateException unconfirmed = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(store, STORE_PASSWORD.toCharArray())
+            .activeAlias("pepper-2026").load(),
+        "store mode is the default of fromKeyStore and needs the operator's confirmation");
+    assertTrue(unconfirmed.getMessage().startsWith(KeyStorePepperService.CODE + ": store mode"),
+        unconfirmed.getMessage());
+    assertTrue(unconfirmed.getMessage().contains("confirmKeyLength(256)"),
+        unconfirmed.getMessage());
+    assertTrue(unconfirmed.getMessage().contains("copyKeys()"), unconfirmed.getMessage());
+
+    KeyStorePepperService service =
+        KeyStorePepperService.fromKeyStore(store, STORE_PASSWORD.toCharArray())
+            .activeAlias("pepper-2026")
+            .confirmKeyLength(256)
+            .logTo(new eu.jsentinel.jcustos.audit.RecordingSlf4jLogger())
+            .load();
+    assertTrue(service.toString().contains("storeMode=true"), service.toString());
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"));
   }
 
   @Test
@@ -183,7 +216,7 @@ class KeyStorePepperServiceTest {
 
     KeyStorePepperService lowerCase = KeyStorePepperService.fromPkcs12(file,
         STORE_PASSWORD.toCharArray()).activeAlias("pepper-2026").load();
-    assertTrue(lowerCase.resolve("pepper-2026").isPresent());
+    assertTrue(lowerCase.containsKey("pepper-2026"));
   }
 
   @Test
@@ -219,7 +252,7 @@ class KeyStorePepperServiceTest {
 
     assertThrows(IllegalStateException.class,
         () -> KeyStorePepperService.fromKeyStore(store, STORE_PASSWORD.toCharArray())
-            .activeAlias("pepper-2026").retiredAlias("pepper-2025").load(keys));
+            .activeAlias("pepper-2026").retiredAlias("pepper-2025").copyKeys().load(keys));
 
     assertEquals(List.of(), keys.heldCopies(), "the builder forgot its copies");
     for (byte[] copy : copies) {
@@ -254,7 +287,8 @@ class KeyStorePepperServiceTest {
     token.load(null, null);
 
     IllegalStateException refused = assertThrows(IllegalStateException.class,
-        () -> KeyStorePepperService.fromKeyStore(token, null).activeAlias("pepper-2026").load());
+        () -> KeyStorePepperService.fromKeyStore(token, null).activeAlias("pepper-2026")
+            .copyKeys().load());
 
     assertTrue(refused.getMessage().contains("not extractable"), refused.getMessage());
   }

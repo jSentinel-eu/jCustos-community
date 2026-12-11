@@ -80,6 +80,17 @@ final class SoftwareToken {
     return store;
   }
 
+  /**
+   * The token as a loaded key store of {@code type} that names {@code provider} as its own, for
+   * the tests of what counts as computing in the store (RF05-2): with the JDK's {@code SunJCE}
+   * the store's own provider computes the HMAC, in the JVM.
+   */
+  KeyStore keyStore(Provider provider, String type) throws Exception {
+    KeyStore store = new KeyStore(new Spi(), provider, type) { };
+    store.load(null, null);
+    return store;
+  }
+
   void pull() {
     plugged.set(false);
   }

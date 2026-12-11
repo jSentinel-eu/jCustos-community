@@ -53,10 +53,10 @@ import java.util.Optional;
  *
  * <p>The pepper is threaded through as an {@link Optional}
  * {@link PepperReference}; {@link Optional#empty()} when peppering is off.
- * Since 00.85.00 the pipeline hands out references without key bytes
- * ({@link PepperReference#computedBy}): a provider applies the pepper only
- * through {@code PepperApplicator.apply(...)} and never calls
- * {@link PepperReference#copyKey()}. {@code PepperApplicator} throws
+ * Since 00.85.00 a reference carries no key bytes, only the
+ * {@link PepperReference#mac()} that computes the tag where the key is
+ * kept: a provider applies the pepper through
+ * {@code PepperApplicator.apply(...)}. {@code PepperApplicator} throws
  * {@code PepperUnavailableException} when the pepper source (a PKCS#11
  * token, say) cannot compute the tag at the moment; a provider must let it
  * pass rather than turn it into a provider error.</p>

@@ -29,7 +29,6 @@ import javax.crypto.spec.SecretKeySpec;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -45,11 +44,9 @@ import java.util.Optional;
  * is returned verbatim — the pepper application is a pure no-op so the
  * envelope shape stays the same.</p>
  *
- * <p>Since 00.85.00 a reference may carry no key bytes but a {@link PepperMac}
- * ({@link PepperReference#computedBy(String, PepperMac)}); the tag is then computed where the
- * key is kept — a PKCS#11 token, for instance — and this class never sees the key. The
- * verification pipeline hands out only such references; the tag is the same as with the key
- * bytes, so hashes made either way verify either way.</p>
+ * <p>Since 00.85.00 a reference carries no key bytes but a {@link PepperMac}; the tag is
+ * computed where the key is kept — a PKCS#11 token, for instance — and this class never sees
+ * the key. The tag is the same HMAC as before, so hashes made with 00.84 verify unchanged.</p>
  */
 public final class PepperApplicator {
 
@@ -59,15 +56,14 @@ public final class PepperApplicator {
   }
 
   /**
-   * Returns {@code HMAC-SHA-256(pepper.key, kdfOutput)} when
-   * {@code pepper} is present, otherwise a copy of the KDF output.
+   * Returns {@code HMAC-SHA-256(key, kdfOutput)}, computed by {@link PepperReference#mac()}
+   * where the key is kept, when {@code pepper} is present, otherwise a copy of the KDF output.
    *
    * <p>The supplied {@code kdfOutput} array is <em>not</em> zeroed
    * here; the caller still owns it.</p>
    *
-   * @throws PepperUnavailableException when the source of a
-   *         {@linkplain PepperReference#computedBySource() computed} reference cannot compute
-   *         the tag at the moment (since 00.85.00); a provider lets it pass
+   * @throws PepperUnavailableException when the source cannot compute the tag at the moment
+   *         (since 00.85.00); a provider lets it pass
    * @throws PepperApplicationException when the key is unknown to its source or refused by the
    *         HMAC engine
    */
@@ -77,18 +73,8 @@ public final class PepperApplicator {
     if (pepper.isEmpty()) {
       return kdfOutput.clone();
     }
-    PepperReference ref = pepper.get();
-    Result<byte[], PepperMacFailure> tag;
-    if (ref.computedBySource()) {
-      tag = Objects.requireNonNull(ref.mac().mac(kdfOutput), "mac result");
-    } else {
-      byte[] keyBytes = ref.copyKey();
-      try {
-        tag = hmac(keyBytes, kdfOutput);
-      } finally {
-        Arrays.fill(keyBytes, (byte) 0);
-      }
-    }
+    Result<byte[], PepperMacFailure> tag =
+        Objects.requireNonNull(pepper.get().mac().mac(kdfOutput), "mac result");
     if (tag.isSuccess()) {
       return tag.getOrThrow();
     }
@@ -102,8 +88,8 @@ public final class PepperApplicator {
   }
 
   /**
-   * {@code HMAC-SHA-256(key, input)} in the JVM; the default of
-   * {@link PepperService#mac(String, byte[])}. The caller owns and zeroes {@code key}.
+   * {@code HMAC-SHA-256(key, input)} in the JVM, for the sources that hold their keys on the
+   * heap ({@link InMemoryPepperService}). The caller owns and zeroes {@code key}.
    */
   static Result<byte[], PepperMacFailure> hmac(byte[] key, byte[] input) {
     Mac mac;

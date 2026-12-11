@@ -33,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -46,78 +46,46 @@ class PepperReferenceTest {
   }
 
   @Test
-  @DisplayName("Constructor defensively copies the key bytes")
-  void defensiveCopyOnConstruction() {
-    byte[] source = key32();
-    PepperReference ref = new PepperReference("k1", source);
-    source[0] = (byte) 0xFF;
-    assertEquals((byte) 0x11, ref.copyKey()[0]);
-  }
-
-  @Test
-  @DisplayName("copyKey returns a fresh array each call")
-  void copyKeyIsFresh() {
-    PepperReference ref = new PepperReference("k1", key32());
-    byte[] a = ref.copyKey();
-    byte[] b = ref.copyKey();
-    assertNotSame(a, b);
-    assertArrayEquals(a, b);
-  }
-
-  @Test
-  @DisplayName("toString redacts the key material (CWE-209 / CWE-522)")
-  void toStringRedactsKey() {
-    PepperReference ref = new PepperReference("pepper-2026-04", key32());
-    String text = ref.toString();
-    assertTrue(text.contains("pepper-2026-04"));
-    assertTrue(text.contains("keyLength=32"));
-    assertTrue(text.contains("<redacted>"));
-    assertFalse(text.contains("0x11"));
-  }
-
-  @Test
-  @DisplayName("Constructor rejects short keys, null keyId, null key and blank keyId")
-  void invariants() {
-    assertThrows(NullPointerException.class,
-        () -> new PepperReference(null, key32()));
-    assertThrows(IllegalArgumentException.class,
-        () -> new PepperReference(" ", key32()));
-    assertThrows(NullPointerException.class,
-        () -> new PepperReference("k1", null));
-    assertThrows(IllegalArgumentException.class,
-        () -> new PepperReference("k1", new byte[31]));
-  }
-
-  @Test
-  @DisplayName("equals / hashCode consider keyId and bytes together")
-  void equalsAndHashCode() {
-    PepperReference a = new PepperReference("k1", key32());
-    PepperReference b = new PepperReference("k1", key32());
-    PepperReference c = new PepperReference("k2", key32());
-    byte[] otherBytes = new byte[PepperReference.MIN_KEY_BYTES];
-    Arrays.fill(otherBytes, (byte) 0x22);
-    PepperReference d = new PepperReference("k1", otherBytes);
-    assertEquals(a, b);
-    assertEquals(a.hashCode(), b.hashCode());
-    assertNotEquals(a, c);
-    assertNotEquals(a, d);
-  }
-
-  @Test
-  @DisplayName("F26: a reference computed by its source holds no key bytes and never hands any out")
-  void computedReferenceHoldsNoKey() {
+  @DisplayName("F26-1: a reference carries the key id and the mac of its source, never key bytes")
+  void referenceCarriesNoKeyBytes() {
     PepperMac mac = input -> Result.success(new byte[32]);
-    PepperReference ref = PepperReference.computedBy("pepper-hsm", mac);
-    assertTrue(ref.computedBySource());
-    assertEquals(null, ref.key());
-    assertThrows(IllegalStateException.class, ref::copyKey);
-    assertTrue(ref.toString().contains("computed by its source"), ref.toString());
-    assertEquals(ref, PepperReference.computedBy("pepper-hsm", mac));
-    assertNotEquals(ref, PepperReference.computedBy("pepper-hsm", input -> Result.success(new byte[32])));
-    assertFalse(new PepperReference("k1", key32()).computedBySource());
-    assertThrows(NullPointerException.class, () -> PepperReference.computedBy("k1", null));
-    assertThrows(IllegalArgumentException.class,
-        () -> new PepperReference("k1", key32(), mac), "either key bytes or a mac, not both");
+    PepperReference ref = new PepperReference("pepper-hsm", mac);
+    assertEquals("pepper-hsm", ref.keyId());
+    assertSame(mac, ref.mac());
+    assertEquals(java.util.List.of(String.class, PepperMac.class),
+        Arrays.stream(PepperReference.class.getRecordComponents())
+            .map(java.lang.reflect.RecordComponent::getType).toList(),
+        "no byte[] component: the key-bytes form of 00.84 is gone");
+  }
+
+  @Test
+  @DisplayName("toString names the key id only (CWE-209 / CWE-522)")
+  void toStringNamesTheKeyIdOnly() {
+    InMemoryPepperService keys = InMemoryPepperService.withActiveKey("pepper-2026-04", key32());
+    PepperReference ref =
+        new PepperReference("pepper-2026-04", input -> keys.mac("pepper-2026-04", input));
+    String text = ref.toString();
+    assertEquals("PepperReference[keyId=pepper-2026-04, key=<kept by its source>]", text);
+  }
+
+  @Test
+  @DisplayName("Constructor rejects a null or blank keyId and a null mac")
+  void invariants() {
+    PepperMac mac = input -> Result.success(new byte[32]);
+    assertThrows(NullPointerException.class, () -> new PepperReference(null, mac));
+    assertThrows(IllegalArgumentException.class, () -> new PepperReference(" ", mac));
+    assertThrows(NullPointerException.class, () -> new PepperReference("k1", null));
+  }
+
+  @Test
+  @DisplayName("equals / hashCode consider the keyId and the identity of the mac")
+  void equalsAndHashCode() {
+    PepperMac mac = input -> Result.success(new byte[32]);
+    PepperReference a = new PepperReference("k1", mac);
+    assertEquals(a, new PepperReference("k1", mac));
+    assertEquals(a.hashCode(), new PepperReference("k1", mac).hashCode());
+    assertNotEquals(a, new PepperReference("k2", mac));
+    assertNotEquals(a, new PepperReference("k1", input -> Result.success(new byte[32])));
   }
 
   @Test
@@ -126,48 +94,34 @@ class PepperReferenceTest {
     byte[] kdfOutput = {1, 2, 3};
     InMemoryPepperService keys = InMemoryPepperService.withActiveKey("k1", key32());
     byte[] viaSource = PepperApplicator.apply(kdfOutput, Optional.of(
-        PepperReference.computedBy("k1", input -> keys.mac("k1", input))));
-    byte[] viaBytes = PepperApplicator.apply(kdfOutput,
-        Optional.of(new PepperReference("k1", key32())));
-    assertArrayEquals(viaBytes, viaSource, "the same HMAC whichever form the reference has");
+        new PepperReference("k1", input -> keys.mac("k1", input))));
+    assertArrayEquals(ExpectedTags.tag(key32(), kdfOutput), viaSource,
+        "the HMAC-SHA-256 of 00.84, so stored hashes keep verifying");
+    assertArrayEquals(new byte[] {1, 2, 3}, kdfOutput, "the KDF output is not modified");
+    assertArrayEquals(kdfOutput, PepperApplicator.apply(kdfOutput, Optional.empty()));
 
     assertThrows(PepperUnavailableException.class, () -> PepperApplicator.apply(kdfOutput,
-        Optional.of(PepperReference.computedBy("k1",
+        Optional.of(new PepperReference("k1",
             input -> Result.failure(PepperMacFailure.UNAVAILABLE)))));
     assertThrows(PepperApplicator.PepperApplicationException.class,
-        () -> PepperApplicator.apply(kdfOutput, Optional.of(PepperReference.computedBy("k1",
+        () -> PepperApplicator.apply(kdfOutput, Optional.of(new PepperReference("k1",
             input -> Result.failure(PepperMacFailure.UNKNOWN_KEY)))));
     assertThrows(PepperApplicator.PepperApplicationException.class,
-        () -> PepperApplicator.apply(kdfOutput, Optional.of(PepperReference.computedBy("k1",
+        () -> PepperApplicator.apply(kdfOutput, Optional.of(new PepperReference("k1",
             input -> Result.failure(PepperMacFailure.KEY_REJECTED)))));
   }
 
   @Test
-  @DisplayName("F26: the default methods keep a resolve-only source working, short keys count as unknown")
-  void defaultMethodsForResolveOnlySources() {
-    byte[] key = key32();
-    PepperService resolveOnly = new PepperService() {
-      @Override public Optional<String> activeKeyId() {
-        return Optional.of("k1");
-      }
-
-      @Override public Optional<byte[]> resolve(String keyId) {
-        return switch (keyId) {
-          case "k1" -> Optional.of(key.clone());
-          case "short" -> Optional.of(new byte[16]);
-          default -> Optional.empty();
-        };
-      }
-    };
-    assertTrue(resolveOnly.containsKey("k1"));
-    assertFalse(resolveOnly.containsKey("short"));
-    assertFalse(resolveOnly.containsKey("other"));
-    assertArrayEquals(InMemoryPepperService.withActiveKey("k1", key).mac("k1", key).getOrThrow(),
-        resolveOnly.mac("k1", key).getOrThrow());
+  @DisplayName("F26-1: the shipped sources answer without key bytes; NoOp holds nothing")
+  void shippedSourcesAnswerWithoutKeyBytes() {
+    InMemoryPepperService keys = InMemoryPepperService.withActiveKey("k1", key32());
+    assertTrue(keys.containsKey("k1"));
+    assertFalse(keys.containsKey("other"));
     assertEquals(PepperMacFailure.UNKNOWN_KEY,
-        resolveOnly.mac("short", key).fold(tag -> null, failure -> failure));
-    assertEquals(PepperMacFailure.UNKNOWN_KEY,
-        resolveOnly.mac("other", key).fold(tag -> null, failure -> failure));
+        ExpectedTags.failureOf(keys.mac("other", ExpectedTags.INPUT)));
     assertFalse(NoOpPepperService.INSTANCE.containsKey("k1"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(NoOpPepperService.INSTANCE.mac("k1", ExpectedTags.INPUT)));
+    assertEquals(Optional.empty(), NoOpPepperService.INSTANCE.activeKeyId());
   }
 }

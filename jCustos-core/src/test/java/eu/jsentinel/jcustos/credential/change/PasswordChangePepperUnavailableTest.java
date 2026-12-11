@@ -117,10 +117,6 @@ class PasswordChangePepperUnavailableTest {
       return keys.activeKeyId();
     }
 
-    @Override public Optional<byte[]> resolve(String keyId) {
-      return Optional.empty();
-    }
-
     @Override public boolean containsKey(String keyId) {
       return keys.containsKey(keyId);
     }

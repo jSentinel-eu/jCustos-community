@@ -103,7 +103,7 @@ class FilePepperServiceKubernetesRecipeTest {
         .activeKeyId(KEY_ID).load();
 
     assertEquals(Optional.of(KEY_ID), pepper.activeKeyId());
-    assertArrayEquals(key, pepper.resolve(KEY_ID).orElseThrow());
+    assertArrayEquals(ExpectedTags.tag(key), ExpectedTags.tagOf(pepper, KEY_ID));
     assertEquals(EMPTY_DIR_PERMISSIONS,
         PosixFilePermissions.toString(Files.getPosixFilePermissions(emptyDir)),
         "the parent stayed writable for everybody: the directories above are not checked");
@@ -152,8 +152,8 @@ class FilePepperServiceKubernetesRecipeTest {
     Path keyDirectory = Files.createDirectory(emptyDir.resolve("pepper"));
     Files.setPosixFilePermissions(keyDirectory, PosixFilePermissions.fromString("rwx------"));
     Files.move(keyFile, keyDirectory.resolve(KEY_ID));
-    assertArrayEquals(key, FilePepperService.fromDirectory(keyDirectory).activeKeyId(KEY_ID).load()
-        .resolve(KEY_ID).orElseThrow());
+    assertArrayEquals(ExpectedTags.tag(key), ExpectedTags.tagOf(
+        FilePepperService.fromDirectory(keyDirectory).activeKeyId(KEY_ID).load(), KEY_ID));
   }
 
   @Test

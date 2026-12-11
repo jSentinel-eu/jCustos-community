@@ -131,7 +131,8 @@ class StoreModePepperModernProfileTest {
         new KeyStore.SecretKeyEntry(new SecretKeySpec(material, "HmacSHA256")),
         new KeyStore.PasswordProtection(entryPassword));
     KeyStorePepperService inStore = KeyStorePepperService.fromKeyStore(pkcs12, entryPassword)
-        .activeAlias("pepper-2026").computeInStore().load();
+        .activeAlias("pepper-2026").computeInStore()
+        .confirmKeyLength(KeyStorePepperService.MIN_KEY_BITS).load();
 
     PasswordHashingService storePipeline = BouncyCastleHashingServices.modern(
         fastArgon2idPolicy(), NoLimitKdfExecutionLimiter.INSTANCE, inStore);
@@ -165,9 +166,9 @@ class StoreModePepperModernProfileTest {
   @Test
   @DisplayName("Argon2id and scrypt providers let PepperUnavailableException pass instead of reporting a provider error")
   void providersLetTheOutagePass() {
-    PepperReference available = PepperReference.computedBy("pepper-2026",
+    PepperReference available = new PepperReference("pepper-2026",
         input -> Result.success(new byte[32]));
-    PepperReference offline = PepperReference.computedBy("pepper-2026",
+    PepperReference offline = new PepperReference("pepper-2026",
         input -> Result.failure(PepperMacFailure.UNAVAILABLE));
     PasswordHashCodec codec = PasswordHashCodec.DEFAULT;
     for (Map.Entry<PasswordHashProvider, PasswordHashPolicy> provider : List.of(
@@ -195,10 +196,6 @@ class StoreModePepperModernProfileTest {
 
     @Override public Optional<String> activeKeyId() {
       return keys.activeKeyId();
-    }
-
-    @Override public Optional<byte[]> resolve(String keyId) {
-      return Optional.empty();
     }
 
     @Override public boolean containsKey(String keyId) {
