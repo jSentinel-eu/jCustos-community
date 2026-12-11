@@ -170,6 +170,15 @@ public record JCustosRuntime(
    * </ul>
    * INFO findings are intentionally non-degrading — they are
    * diagnostic-only.
+   * <p>
+   * The classification is a snapshot of the bootstrap: {@link #warnings()}
+   * were collected once, at {@code install()}, and nothing is checked again
+   * here. A finding that arises later — the warning ahead of a licence
+   * expiry once its period begins, say — does not appear, and one that has
+   * been resolved since (a renewed licence) stays until the next bootstrap.
+   * For a status judged anew on every probe use a health check that runs its
+   * indicators each time, such as the enterprise monitoring module's
+   * {@code JCustosHealthCheck}.
    *
    * @return non-null health status snapshot
    * @since 00.74.10

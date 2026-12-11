@@ -210,6 +210,13 @@ public final class HealthHandler implements RestHandler {
 }
 ```
 
+The status is a snapshot of the bootstrap: `healthCheck()` classifies the
+findings collected at `install()` and checks nothing again on later
+requests. A finding that arises while the service runs — with the
+enterprise edition, the warning 30 days before a licence expires — appears
+only after the next start; the enterprise monitoring module's
+`JCustosHealthCheck` judges its indicators and the licence on every probe.
+
 `runtime.summary()` is the single-line companion for boot banners;
 `runtime.toMap()` returns the same data as `toJson()` but as an
 unmodifiable, insertion-ordered `Map<String, Object>` so you can route
