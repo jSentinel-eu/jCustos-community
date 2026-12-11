@@ -33,14 +33,26 @@ import java.util.List;
  * <p>Extends {@link AbstractLogger}, which routes every level overload through
  * {@link #handleNormalizedLoggingCall}, so only that one method plus the
  * level predicates need an implementation.
+ *
+ * <p>SB67: {@link #infoEnabled} switches the {@code INFO} level (and with it
+ * {@code DEBUG} and {@code TRACE}) at run time, the way a Logback {@code scan}
+ * or a JMX call does; {@link AbstractLogger} then drops {@code info(...)} calls
+ * exactly like a real backend. {@code WARN} and {@code ERROR} stay enabled.
  */
 public class RecordingSlf4jLogger extends AbstractLogger {
 
   public final List<String> messages = new ArrayList<>();
   public final List<Level> levels = new ArrayList<>();
 
+  /** SB67: whether {@code INFO} (and the finer levels) are enabled. */
+  public volatile boolean infoEnabled = true;
+
   public RecordingSlf4jLogger() {
-    this.name = "recording";
+    this("recording");
+  }
+
+  public RecordingSlf4jLogger(String name) {
+    this.name = name;
   }
 
   @Override
@@ -65,12 +77,12 @@ public class RecordingSlf4jLogger extends AbstractLogger {
     return messages.get(0);
   }
 
-  @Override public boolean isTraceEnabled() { return true; }
-  @Override public boolean isTraceEnabled(Marker marker) { return true; }
-  @Override public boolean isDebugEnabled() { return true; }
-  @Override public boolean isDebugEnabled(Marker marker) { return true; }
-  @Override public boolean isInfoEnabled() { return true; }
-  @Override public boolean isInfoEnabled(Marker marker) { return true; }
+  @Override public boolean isTraceEnabled() { return infoEnabled; }
+  @Override public boolean isTraceEnabled(Marker marker) { return infoEnabled; }
+  @Override public boolean isDebugEnabled() { return infoEnabled; }
+  @Override public boolean isDebugEnabled(Marker marker) { return infoEnabled; }
+  @Override public boolean isInfoEnabled() { return infoEnabled; }
+  @Override public boolean isInfoEnabled(Marker marker) { return infoEnabled; }
   @Override public boolean isWarnEnabled() { return true; }
   @Override public boolean isWarnEnabled(Marker marker) { return true; }
   @Override public boolean isErrorEnabled() { return true; }

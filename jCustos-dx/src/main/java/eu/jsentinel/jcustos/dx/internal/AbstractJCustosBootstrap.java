@@ -13,6 +13,7 @@ package eu.jsentinel.jcustos.dx.internal;
 import eu.jsentinel.jcustos.audit.AuditSink;
 import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
+import eu.jsentinel.jcustos.audit.DefaultCompositeAuditService;
 import eu.jsentinel.jcustos.audit.LoggingAuditSink;
 import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -369,6 +370,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * {@code .audit(a -> a.storeBacked(...))}.
    */
   static final String AUDIT_IN_MEMORY_STORE_UNBOUNDED = "audit/in-memory-store-unbounded";
+
+  /**
+   * SB67: code of the finding for a {@code LoggingAuditSink} whose logger has
+   * {@code INFO} disabled, so the audit stream writes nothing.
+   */
+  static final String AUDIT_LOGGING_SINK_DISABLED = "audit/logging-sink-disabled";
 
   /**
    * SB42: code of the finding for a pre-built {@code .validator(...)} recorded together with
@@ -998,6 +1005,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * a publisher registered earlier is cleared, so it never keeps writing into an
    * audit service an earlier bootstrap configured.</p>
    *
+   * <p>SB67 (since 00.85.00): a logging sink whose logger has {@code INFO}
+   * disabled - composed by {@code .logging()}, or inside a
+   * {@link DefaultCompositeAuditService} passed to {@code .securityAuditService(...)}
+   * or registered elsewhere (also when {@code .audit(...)} only sets
+   * {@code .credentialEvents(...)}) - is reported as {@code audit/logging-sink-disabled}.
+   * A {@code CompositeAuditService} or a custom service holding a
+   * {@link LoggingAuditSink} is not recognised here; the sink's own throttled
+   * framework warning still reports it.</p>
+   *
    * <p>Called by each adapter's {@code install()} immediately after
    * authn/authz wiring so the audit service is in place before any
    * other dependent setup.
@@ -1017,6 +1033,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             "Call .audit(a -> a.logging()) (or .ringBuffer(n), .storeBacked(...)) or register a "
                 + "JCustosAuditService via META-INF/services."));
       }
+      // SB67 (CWE-778): a DefaultCompositeAuditService from META-INF/services whose
+      // logging sink writes nothing keeps events in the ring buffer only.
+      if (registered.orElse(null) instanceof DefaultCompositeAuditService composite) {
+        reportIneffectiveLoggingSink(composite.loggingSink(), false, warnings);
+      }
       // SB19 (CWE-778): credential events are on by default for an audit service from
       // META-INF/services or JCustosServiceResolver.setJCustosAuditService as well, not
       // only for one built by .audit(...).
@@ -1034,6 +1055,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         && !audit.hasCompositionInputs()) {
       Optional<JCustosAuditService> registered = JCustosServiceResolver.findJCustosAuditService();
       if (registered.isPresent()) {
+        // SB67: the registered service stays in effect, so its logging sink is diagnosed
+        // exactly as in the branch without .audit(...).
+        if (registered.get() instanceof DefaultCompositeAuditService composite) {
+          reportIneffectiveLoggingSink(composite.loggingSink(), false, warnings);
+        }
         applyCredentialEvents(registered.get(), credentialEvents, services);
         return;
       }
@@ -1087,9 +1113,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (audit.directService() != null) {
       finalService = audit.directService();
       source = "bootstrap-explicit";
+      if (finalService instanceof DefaultCompositeAuditService composite) {
+        reportIneffectiveLoggingSink(composite.loggingSink(), false, warnings);
+      }
     } else {
-      finalService = buildComposedAuditService(audit);
+      LoggingAuditSink loggingSink = audit.loggingEnabled() ? new LoggingAuditSink() : null;
+      finalService = buildComposedAuditService(audit, loggingSink);
       source = "bootstrap-composed";
+      reportIneffectiveLoggingSink(loggingSink, audit.storeBackedRequested(), warnings);
     }
 
     JCustosServiceResolver.setJCustosAuditService(finalService);
@@ -1132,6 +1163,42 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   /**
+   * SB67 (CWE-778): a {@link LoggingAuditSink} whose logger has {@code INFO}
+   * disabled writes nothing, and in the default composition it is the only
+   * durable channel next to the in-memory ring buffer. Reported as
+   * {@code audit/logging-sink-disabled}: without a store-backed service an ERROR
+   * in {@code STRICT} and a WARNING otherwise; with {@code .storeBacked(...)} a
+   * WARNING in every mode, because the store keeps a durable record. The finding
+   * does not stop the registration; {@code STRICT} fails at the error gate.
+   *
+   * @param loggingSink the logging sink in effect, or {@code null} for none
+   * @param storeBacked whether a store-backed audit service records the events too
+   * @param warnings    the running finding list to append to
+   */
+  private void reportIneffectiveLoggingSink(LoggingAuditSink loggingSink, boolean storeBacked,
+                                            List<JCustosBootstrapWarning> warnings) {
+    if (loggingSink == null || loggingSink.isEffective()) {
+      return;
+    }
+    Severity severity = !storeBacked && state.mode() == JCustosBootstrapMode.STRICT
+        ? Severity.ERROR
+        : Severity.WARNING;
+    String message = storeBacked
+        ? "Audit logging sink is configured but INFO is disabled for logger '"
+            + LoggingAuditSink.AUDIT_LOGGER_NAME
+            + "'; only the audit store and the in-memory ring buffer record events."
+        : "Audit logging sink is configured but INFO is disabled for logger '"
+            + LoggingAuditSink.AUDIT_LOGGER_NAME
+            + "'; only the in-memory ring buffer records events.";
+    warnings.add(new JCustosBootstrapWarning(
+        severity,
+        AUDIT_LOGGING_SINK_DISABLED,
+        message,
+        "Enable INFO for " + LoggingAuditSink.AUDIT_LOGGER_NAME
+            + " (dedicated appender recommended) or add .storeBacked(...)."));
+  }
+
+  /**
    * SB19 (CWE-778, CWE-684): registers a {@link CredentialAuditPublisher} over
    * {@code auditService} when {@code enabled}, listed as
    * {@code CredentialAuditPublisher} / {@code bootstrap-composed}; otherwise, or
@@ -1156,10 +1223,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         "bootstrap-composed", false));
   }
 
-  private static JCustosAuditService buildComposedAuditService(AuditState audit) {
+  private static JCustosAuditService buildComposedAuditService(AuditState audit,
+                                                               LoggingAuditSink loggingSink) {
     boolean store = audit.storeBackedRequested();
     boolean ring = audit.ringBufferEnabled();
-    boolean logging = audit.loggingEnabled();
+    boolean logging = loggingSink != null;
 
     JCustosAuditService storeService = store
         ? new StoreBackedJCustosAuditService(audit.storeBackedStore())
@@ -1167,7 +1235,6 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     RingBufferAuditSink ringSink = ring
         ? new RingBufferAuditSink(audit.ringBufferCapacity())
         : null;
-    LoggingAuditSink loggingSink = logging ? new LoggingAuditSink() : null;
 
     // store-only
     if (store && !ring && !logging) {

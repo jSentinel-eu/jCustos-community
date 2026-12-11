@@ -175,7 +175,12 @@ sub-builder validation code (`audit/missing-service`,
 Since 00.84.00 it also refuses to boot without `.denyByDefault(true)`
 (`authorization/allow-by-omission`), without an audit service
 (`audit/noop-fallback`) and without a `LogoutService`
-(`logout/missing-service`). Services registered through
+(`logout/missing-service`). Since 00.85.00 it also refuses an audit trail
+that writes nothing: `.audit(a -> a.logging())` while INFO is disabled for
+the logger `eu.jsentinel.jcustos.audit` and no `.storeBacked(...)` is set
+(`audit/logging-sink-disabled`, a WARNING in the other modes). Keep INFO on
+for that logger, ideally on its own appender:
+`<logger name="eu.jsentinel.jcustos.audit" level="INFO" additivity="false"><appender-ref ref="AUDIT"/></logger>`. Services registered through
 `META-INF/services` count: the bootstrap lists them as
 `spi-registered` instead of reporting `missing-authentication-service`.
 

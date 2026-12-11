@@ -393,7 +393,9 @@ three V00.72-to-V00.73 promoted codes
 service), `logout/missing-service` and `vaadin/login-route-unresolved`, since
 00.84.30 on `vaadin/error-view-restricted`, and since 00.85.00 on
 `audit/in-memory-store-unbounded` (`.storeBacked(new InMemoryAuditEventStore())`
-without a capacity; a WARNING in PRODUCTION) —
+without a capacity; a WARNING in PRODUCTION) and `audit/logging-sink-disabled`
+(`.audit(a -> a.logging())` while INFO is off for `eu.jsentinel.jcustos.audit` and no
+`.storeBacked(...)`; a WARNING in the other modes) —
 clean those up before flipping the mode.
 
 Since 00.84.00 the session-management route also needs an access

@@ -213,6 +213,30 @@ and on the next request everywhere else.
 
 ## Pitfalls
 
+### The audit logger needs INFO (SB67)
+
+Production logging configurations often raise the root logger or
+`eu.jsentinel` to WARN. The audit stream of `.audit(a -> a.logging())` and
+of `DefaultCompositeAuditService` writes at INFO to the logger
+`eu.jsentinel.jcustos.audit`, and next to the in-memory ring buffer it is
+the only durable record unless `.storeBacked(...)` is set. Keep INFO on
+for that logger and give it its own appender, so a root threshold does not
+reach it, for example in Logback:
+
+```xml
+<logger name="eu.jsentinel.jcustos.audit" level="INFO" additivity="false">
+  <appender-ref ref="AUDIT"/>
+</logger>
+```
+
+Since 00.85.00 the sink notices a disabled INFO level (SB67, CWE-778): it
+counts the dropped events, logs `audit/logging-sink-disabled` at WARN at
+most once a minute and, when INFO comes back, writes one
+`audit/logging-sink-enabled` line with the size of the gap into the audit
+stream. The bootstrap reports the state as `audit/logging-sink-disabled` -
+without `.storeBacked(...)` an ERROR in STRICT, which refuses the start,
+otherwise a WARNING.
+
 ### Drift detection requires BOTH SPIs
 
 `JCustosVersionStore` + `SubjectIdResolver` must BOTH be SPI-registered

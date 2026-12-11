@@ -62,7 +62,17 @@ public interface AuditBootstrap {
    */
   AuditBootstrap storeBacked(AuditEventStore store);
 
-  /** Adds a {@code LoggingAuditSink}. */
+  /**
+   * Adds a {@code LoggingAuditSink}, which writes one line per event at
+   * {@code INFO} to the SLF4J logger {@code eu.jsentinel.jcustos.audit}.
+   *
+   * <p>{@code INFO} must be enabled for that logger, ideally on a dedicated
+   * appender with {@code additivity="false"}. With a {@code WARN} threshold the
+   * sink writes nothing, and the bootstrap reports
+   * {@code audit/logging-sink-disabled}: without {@code .storeBacked(...)} an
+   * ERROR in {@code STRICT} (which refuses the start) and a WARNING otherwise,
+   * with {@code .storeBacked(...)} a WARNING (SB67, since 00.85.00).</p>
+   */
   AuditBootstrap logging();
 
   /** Adds a {@code RingBufferAuditSink} with the given capacity. */

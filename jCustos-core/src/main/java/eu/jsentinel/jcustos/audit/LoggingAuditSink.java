@@ -17,10 +17,14 @@
 package eu.jsentinel.jcustos.audit;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * {@link AuditSink} that writes a single {@link Logger SLF4J Logger} line per
@@ -38,28 +42,122 @@ import java.util.Objects;
  * {@code corr=<correlation id>} ({@link AuditCorrelation#current()}), scrubbed
  * like every other field, so it can be matched with the reverse proxy's log
  * line for the same request. Outside a request the field is absent.
+ * <p>
+ * SB67 (CWE-778): the sink only records anything while {@code INFO} is enabled
+ * for its logger. In the default composition ({@link DefaultCompositeAuditService},
+ * the DX bootstrap's {@code .audit(a -> a.logging())}) it is the only durable
+ * channel next to an in-memory ring buffer, so a logging configuration that sets
+ * the root logger, {@code eu.jsentinel} or {@link #AUDIT_LOGGER_NAME} to
+ * {@code WARN} would otherwise drop every audit line without a trace. The sink
+ * therefore checks the level:
+ * <ul>
+ *   <li>on construction and, because levels can change at run time (JMX,
+ *       Logback {@code scan}), again on every event. While {@code INFO} is off
+ *       the line is not formatted, the event is counted
+ *       ({@link #suppressedEvents()}) and the framework logger reports
+ *       {@code audit/logging-sink-disabled} at {@code WARN} - at most once a
+ *       minute, with the number of events suppressed so far;</li>
+ *   <li>when {@code INFO} comes back, the audit logger itself writes one
+ *       {@code audit/logging-sink-enabled} line at {@code WARN} naming the
+ *       number of events that were not written, so the gap is documented in
+ *       the audit trail.</li>
+ * </ul>
+ * {@link #isEffective()} reports the current state; the DX bootstrap turns an
+ * ineffective sink without a store-backed audit service into the finding
+ * {@code audit/logging-sink-disabled}. Recommended configuration: a dedicated
+ * appender with {@code additivity="false"}, so a {@code WARN} threshold on the
+ * root logger does not reach the audit stream, for example in Logback
+ * {@code <logger name="eu.jsentinel.jcustos.audit" level="INFO" additivity="false">
+ * <appender-ref ref="AUDIT"/></logger>}.
  */
 public final class LoggingAuditSink implements AuditSink {
 
-  /** Audit stream name; route this to a dedicated appender in logback/simplelogger. */
+  /**
+   * Audit stream name; route this to a dedicated appender in logback/simplelogger.
+   * {@code INFO} must be enabled for it (SB67): with a {@code WARN} threshold the
+   * sink records nothing and reports {@code audit/logging-sink-disabled} instead.
+   */
   public static final String AUDIT_LOGGER_NAME = "eu.jsentinel.jcustos.audit";
+
+  /** Shortest interval between two {@code audit/logging-sink-disabled} warnings (SB67). */
+  static final Duration DISABLED_WARNING_INTERVAL = Duration.ofMinutes(1);
+
+  private static final long NO_WARNING_YET = Long.MIN_VALUE;
 
   private static final Logger DEFAULT_LOGGER = LoggerFactory.getLogger(AUDIT_LOGGER_NAME);
 
   private final Logger logger;
+  private final Clock clock;
+  /** SB67: every event dropped because INFO was off, since construction. */
+  private final AtomicLong suppressedEvents = new AtomicLong();
+  /** SB67: events dropped since the audit logger last wrote a line. */
+  private final AtomicLong suppressedSinceLastLine = new AtomicLong();
+  /** SB67: clock millis of the last {@code audit/logging-sink-disabled} warning. */
+  private final AtomicLong lastDisabledWarning = new AtomicLong(NO_WARNING_YET);
 
   public LoggingAuditSink() {
     this(DEFAULT_LOGGER);
   }
 
   public LoggingAuditSink(Logger logger) {
+    this(logger, Clock.systemUTC());
+  }
+
+  /**
+   * Test seam (SB67): the clock that throttles the
+   * {@code audit/logging-sink-disabled} warning.
+   */
+  LoggingAuditSink(Logger logger, Clock clock) {
     this.logger = Objects.requireNonNull(logger, "logger");
+    this.clock = Objects.requireNonNull(clock, "clock");
+    if (!logger.isInfoEnabled()) {
+      lastDisabledWarning.set(clock.millis());
+      warnDisabled(0L);
+    }
+  }
+
+  /**
+   * Whether the sink currently writes audit lines, that is whether {@code INFO}
+   * is enabled for its logger (SB67). Asked anew on every call, so it follows a
+   * level changed at run time.
+   *
+   * @return {@code true} while {@code INFO} is enabled for the audit logger
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public boolean isEffective() {
+    return logger.isInfoEnabled();
+  }
+
+  /**
+   * Number of events this sink dropped because {@code INFO} was disabled for
+   * its logger (SB67), counted since construction; it is not reset when the
+   * level comes back.
+   *
+   * @return the number of suppressed audit events, {@code 0} if none
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public long suppressedEvents() {
+    return suppressedEvents.get();
   }
 
   @Override
   public void accept(AuditEvent event) {
     if (event == null) return;
     try {
+      if (!logger.isInfoEnabled()) {
+        suppress();
+        return;
+      }
+      long gap = suppressedSinceLastLine.getAndSet(0L);
+      if (gap > 0L) {
+        // SB67: document the gap in the audit trail itself, at WARN so it
+        // also passes a filter that keeps only the more severe audit lines
+        lastDisabledWarning.set(NO_WARNING_YET);
+        logger.warn("audit/logging-sink-enabled: INFO is enabled again for logger '{}'; "
+            + "{} audit event(s) were not written while it was disabled", logger.getName(), gap);
+      }
       logger.info(format(event));
     } catch (RuntimeException ex) {
       // R036: sinks must never throw, but a failing audit sink is a
@@ -70,6 +168,32 @@ public final class LoggingAuditSink implements AuditSink {
           "audit/sink-failure: dropped a {} audit line because the audit logger threw",
           event.getClass().getSimpleName(), ex);
     }
+  }
+
+  /**
+   * SB67: counts the dropped event and reports {@code audit/logging-sink-disabled}
+   * at most once per {@link #DISABLED_WARNING_INTERVAL}.
+   */
+  private void suppress() {
+    long total = suppressedEvents.incrementAndGet();
+    suppressedSinceLastLine.incrementAndGet();
+    long now = clock.millis();
+    long last = lastDisabledWarning.get();
+    if ((last == NO_WARNING_YET || now - last >= DISABLED_WARNING_INTERVAL.toMillis())
+        && lastDisabledWarning.compareAndSet(last, now)) {
+      warnDisabled(total);
+    }
+  }
+
+  /**
+   * SB67: through the framework logger, a different logger name than the audit
+   * stream, so the warning passes the WARN threshold that silenced the stream.
+   */
+  private void warnDisabled(long suppressed) {
+    HasLogger.staticLogger().warn(
+        "audit/logging-sink-disabled: INFO is disabled for logger '{}'; audit events reach "
+            + "no durable channel through this sink ({} event(s) suppressed so far)",
+        logger.getName(), suppressed);
   }
 
   private static String format(AuditEvent event) {
