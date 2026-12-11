@@ -390,8 +390,10 @@ three V00.72-to-V00.73 promoted codes
 `security-version-without-subject-id-resolver`) and, since 00.84.00, on
 `authorization/allow-by-omission` (no `.denyByDefault(true)`),
 `audit/noop-fallback` (no `.audit(...)` and no registered audit
-service), `logout/missing-service` and `vaadin/login-route-unresolved`, and since
-00.84.30 on `vaadin/error-view-restricted` —
+service), `logout/missing-service` and `vaadin/login-route-unresolved`, since
+00.84.30 on `vaadin/error-view-restricted`, and since 00.85.00 on
+`audit/in-memory-store-unbounded` (`.storeBacked(new InMemoryAuditEventStore())`
+without a capacity; a WARNING in PRODUCTION) —
 clean those up before flipping the mode.
 
 Since 00.84.00 the session-management route also needs an access

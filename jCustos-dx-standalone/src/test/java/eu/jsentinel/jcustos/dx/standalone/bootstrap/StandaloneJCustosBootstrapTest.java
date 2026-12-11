@@ -17,7 +17,10 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
+import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
+import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
+import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
@@ -35,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StandaloneJCustosBootstrapTest {
@@ -159,6 +163,45 @@ class StandaloneJCustosBootstrapTest {
         .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
         .install();
     assertFalse(storeBacked.log().contains("bruteforce/in-memory-standalone"), storeBacked.log());
+  }
+
+  @Test
+  void unboundedInMemoryAuditStoreRefusesStrictAndWarnsInProduction() {
+    // SB66 (CWE-770): an unbounded InMemoryAuditEventStore keeps every audit event, many of them
+    // triggered without a login, on the heap; STRICT refuses the start, PRODUCTION warns and boots
+    JCustosServiceResolver.resetAll();
+    JCustosBootstrapException strict = assertThrows(JCustosBootstrapException.class,
+        () -> hardenedBootstrap(JCustosBootstrapMode.STRICT)
+            .audit(a -> a.storeBacked(new InMemoryAuditEventStore()))
+            .install());
+    assertTrue(strict.warnings().stream().anyMatch(w -> "audit/in-memory-store-unbounded".equals(w.code())
+        && w.severity() == Severity.ERROR), strict.warnings().toString());
+
+    JCustosServiceResolver.resetAll();
+    SubjectStores.reset();
+    JCustosRuntime production = hardenedBootstrap(JCustosBootstrapMode.PRODUCTION)
+        .audit(a -> a.storeBacked(new InMemoryAuditEventStore()))
+        .install();
+    assertTrue(production.warnings().stream().anyMatch(w -> "audit/in-memory-store-unbounded".equals(w.code())
+        && w.severity() == Severity.WARNING), production.log());
+
+    // with an explicit capacity STRICT boots without the finding
+    JCustosServiceResolver.resetAll();
+    SubjectStores.reset();
+    JCustosRuntime bounded = hardenedBootstrap(JCustosBootstrapMode.STRICT)
+        .audit(a -> a.storeBacked(new InMemoryAuditEventStore(1000)))
+        .install();
+    assertFalse(bounded.log().contains("audit/in-memory-store-unbounded"), bounded.log());
+  }
+
+  private static StandaloneJCustosBootstrap hardenedBootstrap(JCustosBootstrapMode mode) {
+    return StandaloneSecurity.bootstrap()
+        .mode(mode)
+        .denyByDefault(true)
+        .authentication(FakeAuthenticationService.forType(String.class))
+        .authorization(new FakeAuthorizationService<String>())
+        .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
+        .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()));
   }
 
   // ── V00.74 A2.3 threadPropagation / interactiveLogin ───────────

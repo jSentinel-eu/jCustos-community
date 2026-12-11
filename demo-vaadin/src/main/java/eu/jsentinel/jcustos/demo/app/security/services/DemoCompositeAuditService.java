@@ -42,11 +42,14 @@ import java.util.List;
  *       of the framework default.</li>
  * </ul>
  *
- * <p>Unlike {@code DefaultCompositeAuditService}, this service does
- * <em>not</em> drop oldest events under load: the
- * {@link InMemoryAuditEventStore} keeps every event for the JVM
- * lifetime. Apps that need bounded retention would instead inject a
- * persistent store with its own {@code purgeOlderThan(...)} schedule.
+ * <p>The default constructor bounds the {@link InMemoryAuditEventStore}
+ * to {@value #DEMO_CAPACITY} envelopes (SB66): many audit events can be
+ * triggered without a login, and an unbounded in-memory store would keep
+ * every one of them on the heap. When the bound is reached the store
+ * evicts the oldest envelope, counts it and logs
+ * {@code audit/in-memory-store-evicting}. Applications that copy this
+ * class and need a complete trail inject a persistent store (e.g.
+ * Eclipse-Store) and schedule its {@code purgeOlderThan(...)}.
  *
  * <p>Registered via {@code META-INF/services/eu.jsentinel.jcustos.audit.JCustosAuditService}.
  */
@@ -56,8 +59,11 @@ public final class DemoCompositeAuditService implements JCustosAuditService {
   private final LoggingAuditSink loggingSink;
   private final AuditEventStore store;
 
+  /** Capacity of the in-memory store the default constructor builds (SB66). */
+  public static final int DEMO_CAPACITY = 10_000;
+
   public DemoCompositeAuditService() {
-    this(new InMemoryAuditEventStore());
+    this(new InMemoryAuditEventStore(DEMO_CAPACITY));
   }
 
   public DemoCompositeAuditService(AuditEventStore store) {

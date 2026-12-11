@@ -111,7 +111,8 @@ public class AuditView extends Composite<VerticalLayout> {
     root.add(new Paragraph(
         "In-memory snapshot from the V00.70 AuditEventStore SPI (this "
             + "demo wires StoreBackedJCustosAuditService over an "
-            + "InMemoryAuditEventStore — production deployments swap in "
+            + "InMemoryAuditEventStore bounded to the newest 10,000 events — "
+            + "production deployments swap in "
             + "a persistent store with retention). Visible to subjects "
             + "with the audit:read permission."));
 

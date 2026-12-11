@@ -57,6 +57,12 @@ import static java.util.Objects.requireNonNull;
  * <p>R5 (JS-SEC-066, CWE-778): every event is appended with the correlation id
  * of the request it was recorded in ({@link AuditCorrelation#current()}), or
  * without one outside a request.
+ *
+ * <p>Retention (SB66): this service appends every event on the calling thread
+ * and never removes one, and many events can be triggered by unauthenticated
+ * requests. The supplied store therefore needs a retention: the application
+ * schedules {@link AuditEventStore#purgeOlderThan(java.time.Instant)}, or uses a
+ * store with an explicit bound such as {@link InMemoryAuditEventStore#InMemoryAuditEventStore(int)}.
  */
 @ExperimentalJCustosApi
 public final class StoreBackedJCustosAuditService implements JCustosAuditService {

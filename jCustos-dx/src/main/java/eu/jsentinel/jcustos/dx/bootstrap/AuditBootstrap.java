@@ -27,7 +27,8 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
  *       directly; mixing it with any other selection in the same
  *       lambda yields {@code audit/conflicting-direct-service}.</li>
  *   <li>{@code .storeBacked(store)} — installs a
- *       {@code StoreBackedJCustosAuditService(store)}.</li>
+ *       {@code StoreBackedJCustosAuditService(store)}; the store needs a
+ *       retention (see {@link #storeBacked(AuditEventStore)}).</li>
  *   <li>{@code .logging()} / {@code .ringBuffer(n)} — contribute
  *       sinks. A sinks-only setup builds a small DX-internal
  *       sink-forwarding service; combined with {@code .storeBacked(...)}
@@ -47,7 +48,18 @@ public interface AuditBootstrap {
    */
   AuditBootstrap securityAuditService(JCustosAuditService service);
 
-  /** Backs the audit pipeline by a {@link AuditEventStore}-based service. */
+  /**
+   * Backs the audit pipeline by a {@link AuditEventStore}-based service.
+   *
+   * <p>The store needs a retention: the service appends every event, many of
+   * them triggered by unauthenticated requests, and removes none. Schedule
+   * {@code store.purgeOlderThan(...)}, or pass a store with an explicit bound.
+   * An unbounded {@code InMemoryAuditEventStore} (no-argument constructor) is
+   * reported as {@code audit/in-memory-store-unbounded}: a WARNING in
+   * {@code PRODUCTION}, an ERROR in {@code STRICT} (which refuses the start),
+   * nothing in the other modes (SB66, since 00.85.00). An
+   * {@code InMemoryAuditEventStore(int maxEntries)} is not reported.</p>
+   */
   AuditBootstrap storeBacked(AuditEventStore store);
 
   /** Adds a {@code LoggingAuditSink}. */

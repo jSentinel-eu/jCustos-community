@@ -97,4 +97,13 @@ class DemoCompositeAuditServiceTest {
 
     assertEquals(0, store.query(TenantId.DEFAULT, AuditQuery.all()).size());
   }
+
+  @Test
+  @DisplayName("SB66: the default constructor bounds the in-memory store to DEMO_CAPACITY")
+  void defaultConstructorBoundsTheStore() {
+    DemoCompositeAuditService service = new DemoCompositeAuditService();
+    InMemoryAuditEventStore store = assertInstanceOf(InMemoryAuditEventStore.class, service.store());
+
+    assertEquals(DemoCompositeAuditService.DEMO_CAPACITY, store.capacity().orElseThrow());
+  }
 }

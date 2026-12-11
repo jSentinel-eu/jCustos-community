@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.dx.internal;
 
 import eu.jsentinel.jcustos.audit.AuditSink;
+import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
 import eu.jsentinel.jcustos.audit.LoggingAuditSink;
 import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
@@ -362,6 +363,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * {@code SessionPolicy.evaluate(SessionMetadata)} and therefore enforces no lifetime.
    */
   static final String SESSION_POLICY_WITHOUT_EVALUATE = "sessions/policy-without-evaluate";
+
+  /**
+   * SB66: code of the finding for an unbounded {@code InMemoryAuditEventStore} behind
+   * {@code .audit(a -> a.storeBacked(...))}.
+   */
+  static final String AUDIT_IN_MEMORY_STORE_UNBOUNDED = "audit/in-memory-store-unbounded";
 
   /**
    * SB42: code of the finding for a pre-built {@code .validator(...)} recorded together with
@@ -1063,6 +1070,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       return;
     }
 
+    reportUnboundedInMemoryAuditStore(audit, warnings);
+
     if (audit.ringBufferEnabled() && audit.ringBufferCapacityProvided()
         && audit.ringBufferCapacity() <= 0) {
       warnings.add(new JCustosBootstrapWarning(
@@ -1088,6 +1097,38 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         JCustosAuditService.class, finalService.getClass(), source, false));
 
     applyCredentialEvents(finalService, credentialEvents, services);
+  }
+
+  /**
+   * SB66 (CWE-770, CWE-400): an unbounded {@link InMemoryAuditEventStore} behind
+   * {@code .storeBacked(...)} keeps every audit event on the heap until the
+   * application purges it, and many events can be triggered without a login.
+   * Reported as {@code audit/in-memory-store-unbounded} - a WARNING in
+   * {@code PRODUCTION}, an ERROR in {@code STRICT}, nothing in the other modes.
+   * The finding does not stop the registration; {@code STRICT} fails at the
+   * error gate. A store built with an explicit capacity is not reported.
+   */
+  private void reportUnboundedInMemoryAuditStore(AuditState audit,
+                                                 List<JCustosBootstrapWarning> warnings) {
+    if (!audit.storeBackedRequested()
+        || !(audit.storeBackedStore() instanceof InMemoryAuditEventStore inMemory)
+        || inMemory.capacity().isPresent()) {
+      return;
+    }
+    Severity severity = switch (state.mode()) {
+      case STRICT -> Severity.ERROR;
+      case PRODUCTION -> Severity.WARNING;
+      default -> null;
+    };
+    if (severity != null) {
+      warnings.add(new JCustosBootstrapWarning(
+          severity,
+          AUDIT_IN_MEMORY_STORE_UNBOUNDED,
+          "The audit store keeps every event on the heap; without a scheduled purgeOlderThan "
+              + "an unauthenticated client can exhaust memory.",
+          "Use a persistent AuditEventStore with a scheduled purgeOlderThan, or construct "
+              + "InMemoryAuditEventStore with an explicit capacity."));
+    }
   }
 
   /**
