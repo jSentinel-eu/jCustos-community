@@ -57,6 +57,17 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!--
+      RF02 (00.85.00): the login-throttle findings must stay quiet for a
+      StoreBackedLoginAttemptPolicy over a really persistent store; the test
+      opens the Eclipse-Store adapter in a temporary directory. Test scope only.
+    -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-persistence-eclipsestore</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

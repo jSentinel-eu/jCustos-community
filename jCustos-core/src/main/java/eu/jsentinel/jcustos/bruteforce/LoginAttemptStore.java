@@ -131,9 +131,40 @@ import java.util.Optional;
  * two new methods have defaults, so an existing store keeps compiling; with
  * the defaults an unlock clears the account key only and the overview is
  * empty.
+ *
+ * <h2>Process-scoped stores (since 00.85.00)</h2>
+ *
+ * <p>{@link #isProcessScoped()} tells the bootstrap diagnostics whether the
+ * counters end with the process (exit review RF02, CWE-307). A
+ * {@link StoreBackedLoginAttemptPolicy} over such a store throttles no better
+ * than an {@code InMemoryLoginAttemptPolicy}: a CLI started once per guess
+ * never reaches the threshold, and every node of a cluster counts on its own.
+ * The default answers {@code false}; {@link InMemoryLoginAttemptStore}
+ * answers {@code true}.
  */
 @ExperimentalJCustosApi
 public interface LoginAttemptStore {
+
+  /**
+   * Whether this store keeps its counters in the memory of the running process only, so that
+   * they end with the process and are not shared with other nodes (exit review RF02, CWE-307).
+   * The bootstrap diagnostics {@code bruteforce/in-memory-standalone} and
+   * {@code bruteforce/in-memory-with-shared-sessions} treat a
+   * {@link StoreBackedLoginAttemptPolicy} over such a store like an
+   * {@code InMemoryLoginAttemptPolicy}.
+   *
+   * <p>The default answers {@code false}, so an existing store is not reported. A store that
+   * keeps its state on the heap and nowhere else - or a decorator around one - answers
+   * {@code true}; {@link InMemoryLoginAttemptStore} does. The answer is advisory and changes no
+   * throttling behaviour.
+   *
+   * @return {@code true} when the counters do not outlive the process
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  default boolean isProcessScoped() {
+    return false;
+  }
 
   /**
    * Increments the failure counter for {@code key} by one and updates

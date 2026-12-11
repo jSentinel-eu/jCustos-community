@@ -73,7 +73,10 @@ that lockouts last as long as the process. The bootstrap reports that as
 extension to `.bruteForce(...)`. A layer whose accounts outlive the
 process — `jcustos-standalone-persistence` — contributes a policy over a
 persistent `LoginAttemptStore` there. A CLI started once per guess is
-otherwise never locked out.
+otherwise never locked out. Wrapping an `InMemoryLoginAttemptStore` in a
+`StoreBackedLoginAttemptPolicy` does not help: the counters stay on the
+heap, and since 00.85.00 (RF02) the bootstrap reports that policy with the
+same finding (`LoginAttemptStore.isProcessScoped()`).
 
 Since 00.84.30 (SB13) the method-level checks are audited: every call
 through `SecuredProxy.wrap(...)`, a generated `@Secured` wrapper or

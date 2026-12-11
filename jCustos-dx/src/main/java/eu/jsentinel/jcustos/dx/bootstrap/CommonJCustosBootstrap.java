@@ -152,7 +152,10 @@ public interface CommonJCustosBootstrap<B extends CommonJCustosBootstrap<B>> {
    * process, so a CLI started once per login never locks; {@code install()}
    * reports {@code bruteforce/in-memory-standalone} (WARNING in PRODUCTION and
    * STRICT, INFO otherwise). Pass a {@code StoreBackedLoginAttemptPolicy} over
-   * a persistent {@code LoginAttemptStore} instead.
+   * a persistent {@code LoginAttemptStore} instead. Since 00.85.00 (exit review
+   * RF02) both findings also cover a {@code StoreBackedLoginAttemptPolicy} over
+   * a process-scoped store ({@code LoginAttemptStore.isProcessScoped()}), such
+   * as {@code new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore())}.
    *
    * @param policy non-null login-attempt policy
    * @return this builder

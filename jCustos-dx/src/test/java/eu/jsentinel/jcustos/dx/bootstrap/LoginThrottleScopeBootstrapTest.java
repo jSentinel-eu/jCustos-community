@@ -13,6 +13,7 @@ import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
+import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
@@ -20,7 +21,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -36,6 +39,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * bruteforce/address-limit-without-resolver} (JS-SEC-062, CWE-307, CWE-348) and {@code
  * bruteforce/in-memory-standalone} (SB80, CWE-307). The test bootstrap
  * runs the shared configuration pass of the three adapters, {@code applyCommonConfiguration}.
+ *
+ * <p>Exit review RF02 (CWE-307): a {@link StoreBackedLoginAttemptPolicy} over an
+ * {@link InMemoryLoginAttemptStore} keeps its counters on the heap as well and is reported like
+ * an {@link InMemoryLoginAttemptPolicy}; a policy over the Eclipse-Store adapter, opened in a
+ * temporary directory, stays quiet.
  */
 @DisplayName("JS-SEC-166 / JS-SEC-062 / SB80: findings about the scope of the login throttle")
 class LoginThrottleScopeBootstrapTest {
@@ -46,6 +54,9 @@ class LoginThrottleScopeBootstrapTest {
   private static final LoginAttemptLimits ADDRESS_LIMITED = LoginAttemptLimits.defaults()
       .withAddressLimit(new LoginAttemptLimits.AddressLimit(20, Duration.ofHours(1),
           Duration.ofMinutes(30), Duration.ofHours(2)));
+
+  @TempDir
+  Path storageDirectory;
 
   @BeforeEach
   @AfterEach
@@ -96,11 +107,36 @@ class LoginThrottleScopeBootstrapTest {
   }
 
   @Test
-  @DisplayName("not reported: a store-backed policy, sessions without a store, the development modes, the no-op, the standalone adapter")
+  @DisplayName("RF02: a StoreBackedLoginAttemptPolicy over an InMemoryLoginAttemptStore is reported like the in-memory policy, on REST and Vaadin")
+  void storeBackedSessionsWithAProcessScopedStore() {
+    for (String adapter : List.of("REST", "VAADIN")) {
+      for (JCustosBootstrapMode mode
+          : List.of(JCustosBootstrapMode.PRODUCTION, JCustosBootstrapMode.STRICT)) {
+        JCustosServiceResolver.resetAll();
+        List<JCustosBootstrapWarning> found = findings(storeBackedSessions(
+            new TestBootstrap(adapter).mode(mode).bruteForce(
+                new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))).apply(),
+            SHARED_SESSIONS);
+        assertEquals(1, found.size(), adapter + " / " + mode);
+        assertEquals(Severity.WARNING, found.getFirst().severity(), adapter + " / " + mode);
+        assertTrue(found.getFirst().message().contains("InMemoryLoginAttemptStore"),
+            found.getFirst().message());
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("not reported: a policy over a persistent store, sessions without a store, the development modes, the no-op, the standalone adapter")
   void sharedSessionsFindingStaysQuietWhereItDoesNotApply() {
-    assertTrue(findings(storeBackedSessions(rest(JCustosBootstrapMode.PRODUCTION).bruteForce(
-            new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))).apply(),
-        SHARED_SESSIONS).isEmpty(), "a store-backed login policy");
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      for (String adapter : List.of("REST", "VAADIN")) {
+        JCustosServiceResolver.resetAll();
+        assertTrue(findings(storeBackedSessions(new TestBootstrap(adapter)
+                .mode(JCustosBootstrapMode.STRICT).bruteForce(
+                    new StoreBackedLoginAttemptPolicy(storage.loginAttemptStore()))).apply(),
+            SHARED_SESSIONS).isEmpty(), adapter + ": a policy over a persistent store");
+      }
+    }
 
     JCustosServiceResolver.resetAll();
     assertTrue(findings(rest(JCustosBootstrapMode.PRODUCTION).apply(), SHARED_SESSIONS).isEmpty(),
@@ -213,12 +249,34 @@ class LoginThrottleScopeBootstrapTest {
   }
 
   @Test
-  @DisplayName("SB80: not reported: a store-backed policy, the no-op, the REST and Vaadin adapters")
+  @DisplayName("RF02: a StoreBackedLoginAttemptPolicy over an InMemoryLoginAttemptStore is reported on the standalone adapter - INFO in the development modes, WARNING in PRODUCTION and STRICT")
+  void standaloneWithAProcessScopedStore() {
+    for (JCustosBootstrapMode mode : JCustosBootstrapMode.values()) {
+      JCustosServiceResolver.resetAll();
+      List<JCustosBootstrapWarning> found = findings(new TestBootstrap("STANDALONE").mode(mode)
+          .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
+          .apply(), IN_MEMORY_STANDALONE);
+      assertEquals(1, found.size(), mode.name());
+      Severity expected = mode == JCustosBootstrapMode.PRODUCTION
+          || mode == JCustosBootstrapMode.STRICT ? Severity.WARNING : Severity.INFO;
+      assertEquals(expected, found.getFirst().severity(), mode.name());
+      assertTrue(found.getFirst().suggestedFix().contains("not an InMemoryLoginAttemptStore"),
+          found.getFirst().suggestedFix());
+    }
+  }
+
+  @Test
+  @DisplayName("SB80: not reported: a policy over a persistent store, the no-op, the REST and Vaadin adapters")
   void standaloneFindingStaysQuietWhereItDoesNotApply() {
-    assertTrue(findings(new TestBootstrap("STANDALONE").mode(JCustosBootstrapMode.STRICT)
-            .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
-            .apply(), IN_MEMORY_STANDALONE).isEmpty(),
-        "a store-backed login policy");
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      for (JCustosBootstrapMode mode : JCustosBootstrapMode.values()) {
+        JCustosServiceResolver.resetAll();
+        assertTrue(findings(new TestBootstrap("STANDALONE").mode(mode)
+                .bruteForce(new StoreBackedLoginAttemptPolicy(storage.loginAttemptStore()))
+                .apply(), IN_MEMORY_STANDALONE).isEmpty(),
+            mode + ": a policy over a persistent store");
+      }
+    }
 
     JCustosServiceResolver.resetAll();
     List<JCustosBootstrapWarning> noop = new TestBootstrap("STANDALONE")

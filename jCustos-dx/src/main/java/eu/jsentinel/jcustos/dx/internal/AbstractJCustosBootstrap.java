@@ -1961,7 +1961,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       store-backed ({@code .sessions(s -> s.storeBacked(...))}), so they are meant to
    *       outlive the process or to be shared between nodes, but the effective
    *       {@link LoginAttemptPolicy} is an {@link InMemoryLoginAttemptPolicy}, also the resolver
-   *       default. Every node then counts failed logins on its own: an attacker who spreads the
+   *       default, or - since 00.85.00 (exit review RF02) - a {@link StoreBackedLoginAttemptPolicy}
+   *       whose store is {@linkplain StoreBackedLoginAttemptPolicy#isStoreProcessScoped()
+   *       process-scoped}, such as one over an {@code InMemoryLoginAttemptStore}. Every node then counts failed logins on its own: an attacker who spreads the
    *       guesses over the nodes multiplies the threshold by their number, and a restart forgets
    *       every lockout. A WARNING in PRODUCTION and STRICT; not reported in the development
    *       modes, which run on one node.</li>
@@ -1982,7 +1984,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       every adapter.</li>
    *   <li>{@code bruteforce/in-memory-standalone} (SB80, CWE-307) - the adapter is
    *       {@link AdapterKind#STANDALONE} and the effective policy is an
-   *       {@link InMemoryLoginAttemptPolicy}, also the resolver default. Its counters end with
+   *       {@link InMemoryLoginAttemptPolicy}, also the resolver default, or a
+   *       {@link StoreBackedLoginAttemptPolicy} over a process-scoped store (exit review RF02):
+   *       {@code new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore())} keeps its
+   *       counters on the heap as well. Its counters end with
    *       the process: a CLI started once per guess never reaches the threshold, and a restart
    *       forgets every lockout. A WARNING in PRODUCTION and STRICT, INFO in the development
    *       modes; STRICT still boots. A long-running standalone process whose accounts end with
@@ -1990,7 +1995,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * </ul>
    *
    * <p>A policy of another type than the two shipped ones is not inspected, and the no-op is
-   * left to {@code bruteforce/noop-policy}.
+   * left to {@code bruteforce/noop-policy}. A {@link StoreBackedLoginAttemptPolicy} counts as
+   * in-memory only when its store says so through
+   * {@code LoginAttemptStore.isProcessScoped()}; a third-party store that keeps the default
+   * {@code false} is not reported.
    *
    * @param adapter  the adapter kind
    * @param warnings findings, appended to
@@ -2014,9 +2022,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         : loginAttemptLimits(JCustosServiceResolver.loginAttemptPolicy());
     registered.ifPresent(policy -> reportIgnoredConfigKeys(policy, warnings));
     // without a registration the resolver default applies: an InMemoryLoginAttemptPolicy with
-    // the limits of the login-throttle keys, or the default thresholds without them
+    // the limits of the login-throttle keys, or the default thresholds without them.
+    // RF02: a StoreBackedLoginAttemptPolicy over a process-scoped store (InMemoryLoginAttemptStore)
+    // keeps its counters on the heap just the same
     boolean inMemory = registered.isEmpty()
-        || registered.get() instanceof InMemoryLoginAttemptPolicy;
+        || registered.get() instanceof InMemoryLoginAttemptPolicy
+        || registered.get() instanceof StoreBackedLoginAttemptPolicy storeBacked
+            && storeBacked.isStoreProcessScoped();
     boolean production = state.mode() == JCustosBootstrapMode.PRODUCTION
         || state.mode() == JCustosBootstrapMode.STRICT;
     if (adapter == AdapterKind.STANDALONE) {
@@ -2025,12 +2037,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         warnings.add(new JCustosBootstrapWarning(
             production ? Severity.WARNING : Severity.INFO,
             "bruteforce/in-memory-standalone",
-            "The login throttle of this standalone application is an InMemoryLoginAttemptPolicy: "
-                + "its counters end with the process, so a CLI started once per login never "
-                + "locks an account, and a restart forgets every lockout.",
+            "The login throttle of this standalone application keeps its counters in process "
+                + "memory (an InMemoryLoginAttemptPolicy, or a StoreBackedLoginAttemptPolicy over "
+                + "a process-scoped store such as InMemoryLoginAttemptStore): they end with the "
+                + "process, so a CLI started once per login never locks an account, and a "
+                + "restart forgets every lockout.",
             "Pass .bruteForce(new StoreBackedLoginAttemptPolicy(store)) with a persistent "
-                + "LoginAttemptStore (for example EclipseStoreJCustosStorage.loginAttemptStore()); "
-                + "a long-running process whose accounts end with it can ignore this finding."));
+                + "LoginAttemptStore (for example EclipseStoreJCustosStorage.loginAttemptStore()), "
+                + "not an InMemoryLoginAttemptStore; a long-running process whose accounts end "
+                + "with it can ignore this finding."));
       }
       return;
     }
@@ -2040,11 +2055,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       warnings.add(new JCustosBootstrapWarning(
           Severity.WARNING,
           "bruteforce/in-memory-with-shared-sessions",
-          "Sessions are store-backed, but the login throttle is an InMemoryLoginAttemptPolicy: "
-              + "every node counts failed logins on its own, and a restart forgets every lockout.",
+          "Sessions are store-backed, but the login throttle keeps its counters in process "
+              + "memory (an InMemoryLoginAttemptPolicy, or a StoreBackedLoginAttemptPolicy over "
+              + "a process-scoped store such as InMemoryLoginAttemptStore): every node counts "
+              + "failed logins on its own, and a restart forgets every lockout.",
           "Pass .bruteForce(new StoreBackedLoginAttemptPolicy(store, ...)) with a "
-              + "LoginAttemptStore that every node shares (docs/security/deployment/cluster.md); "
-              + "a single node that may lose its lockouts on restart can ignore this finding."));
+              + "LoginAttemptStore that every node shares (docs/security/deployment/cluster.md), "
+              + "not an InMemoryLoginAttemptStore; a single node that may lose its lockouts on "
+              + "restart can ignore this finding."));
     }
     boolean addressLimit = effectiveLimits.flatMap(LoginAttemptLimits::perAddress).isPresent();
     if (addressLimit && state.clientAddressResolver() == null && !clientAddressResolverRegistered()) {

@@ -174,6 +174,21 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     }
   }
 
+  /**
+   * Always {@code true}: the counters live on the heap and end with the process (exit review
+   * RF02, CWE-307). A {@link StoreBackedLoginAttemptPolicy} over this store is therefore reported
+   * by the bootstrap like an {@code InMemoryLoginAttemptPolicy}. An adapter that keeps this store
+   * as its working state and mirrors it elsewhere, such as the Eclipse-Store adapter, is a
+   * {@link LoginAttemptStore} of its own and answers for itself.
+   *
+   * @return {@code true}
+   * @since 00.85.00
+   */
+  @Override
+  public boolean isProcessScoped() {
+    return true;
+  }
+
   // ── atomic attempt operations (JS-SEC-122, JS-SEC-123) ─────────────
 
   @Override

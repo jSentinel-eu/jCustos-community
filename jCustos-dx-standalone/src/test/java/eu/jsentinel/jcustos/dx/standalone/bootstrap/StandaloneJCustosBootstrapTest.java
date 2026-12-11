@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
+import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
@@ -31,7 +32,9 @@ import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -42,6 +45,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StandaloneJCustosBootstrapTest {
+
+  @TempDir
+  Path storageDirectory;
 
   @BeforeEach
   @AfterEach
@@ -116,19 +122,22 @@ class StandaloneJCustosBootstrapTest {
 
   @Test
   void warningsEmptyOnHappyPath() {
-    JCustosRuntime runtime = StandaloneSecurity.bootstrap()
-        .authentication(FakeAuthenticationService.forType(String.class))
-        .authorization(new FakeAuthorizationService<String>())
-        .audit(a -> a.logging()) // JS-SEC-080: without an audit trail the bootstrap now reports audit/noop-fallback
-        // JS-SEC-124: without a LogoutService the bootstrap now reports logout/missing-service
-        .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
-        // SB80: with the in-memory default the bootstrap reports bruteforce/in-memory-standalone;
-        // an application passes a persistent LoginAttemptStore here
-        .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
-        .install();
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      JCustosRuntime runtime = StandaloneSecurity.bootstrap()
+          .authentication(FakeAuthenticationService.forType(String.class))
+          .authorization(new FakeAuthorizationService<String>())
+          .audit(a -> a.logging()) // JS-SEC-080: without an audit trail the bootstrap now reports audit/noop-fallback
+          // JS-SEC-124: without a LogoutService the bootstrap now reports logout/missing-service
+          .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
+          // SB80: with the in-memory default the bootstrap reports bruteforce/in-memory-standalone;
+          // an application passes a persistent LoginAttemptStore here (RF02: an
+          // InMemoryLoginAttemptStore is reported as well)
+          .bruteForce(new StoreBackedLoginAttemptPolicy(storage.loginAttemptStore()))
+          .install();
 
-    assertNotNull(runtime);
-    assertTrue(runtime.warnings().isEmpty(), runtime.warnings().toString());
+      assertNotNull(runtime);
+      assertTrue(runtime.warnings().isEmpty(), runtime.warnings().toString());
+    }
   }
 
   @Test
@@ -151,9 +160,11 @@ class StandaloneJCustosBootstrapTest {
           mode + ": " + runtime.log());
     }
 
+    // RF02 (CWE-307): a store-backed policy over an InMemoryLoginAttemptStore keeps its counters
+    // on the heap as well - reported in STRICT (WARNING, still boots)
     JCustosServiceResolver.resetAll();
     SubjectStores.reset();
-    JCustosRuntime storeBacked = StandaloneSecurity.bootstrap()
+    JCustosRuntime processScoped = StandaloneSecurity.bootstrap()
         .mode(JCustosBootstrapMode.STRICT)
         .denyByDefault(true)
         .authentication(FakeAuthenticationService.forType(String.class))
@@ -162,7 +173,26 @@ class StandaloneJCustosBootstrapTest {
         .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
         .bruteForce(new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()))
         .install();
-    assertFalse(storeBacked.log().contains("bruteforce/in-memory-standalone"), storeBacked.log());
+    assertEquals(1, processScoped.warnings().stream()
+        .filter(w -> "bruteforce/in-memory-standalone".equals(w.code())
+            && w.severity() == Severity.WARNING)
+        .count(), processScoped.log());
+
+    // a policy over a persistent store - the Eclipse-Store adapter - stays quiet
+    JCustosServiceResolver.resetAll();
+    SubjectStores.reset();
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      JCustosRuntime persistent = StandaloneSecurity.bootstrap()
+          .mode(JCustosBootstrapMode.STRICT)
+          .denyByDefault(true)
+          .authentication(FakeAuthenticationService.forType(String.class))
+          .authorization(new FakeAuthorizationService<String>())
+          .audit(a -> a.logging())
+          .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), String.class))
+          .bruteForce(new StoreBackedLoginAttemptPolicy(storage.loginAttemptStore()))
+          .install();
+      assertFalse(persistent.log().contains("bruteforce/in-memory-standalone"), persistent.log());
+    }
   }
 
   @Test

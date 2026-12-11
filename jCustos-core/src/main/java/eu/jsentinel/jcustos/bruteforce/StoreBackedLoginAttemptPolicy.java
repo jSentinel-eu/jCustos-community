@@ -320,6 +320,21 @@ public final class StoreBackedLoginAttemptPolicy
   }
 
   /**
+   * Whether the store of this policy keeps its counters in the memory of the running process
+   * only - {@link LoginAttemptStore#isProcessScoped()} of the store it was built with (exit review
+   * RF02, CWE-307). The bootstrap diagnostics treat such a policy like an
+   * {@code InMemoryLoginAttemptPolicy}: its lockouts end with the process and are not shared
+   * between nodes.
+   *
+   * @return {@code true} when the store's counters do not outlive the process
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public boolean isStoreProcessScoped() {
+    return store.isProcessScoped();
+  }
+
+  /**
    * The gate of this policy's {@link LoginAttemptLimits}; the same instance on every call.
    *
    * @return the gate
