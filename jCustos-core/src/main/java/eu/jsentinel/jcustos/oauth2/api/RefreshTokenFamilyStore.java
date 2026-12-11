@@ -57,7 +57,20 @@ import java.util.Objects;
  * before 00.84.10 correct — a caller then falls back to the revoke-on-anything
  * behaviour. <strong>A store should override it</strong>; the
  * {@code RefreshTokenFamilyStoreContract} of {@code jCustos-persistence-testkit}
- * proves the override, including across a restart.
+ * proves the override, the issued-hash history and the revocation across a restart,
+ * and that an unknown family is refused.
+ *
+ * <h2>Revocation and unknown families (00.85.00, SB90)</h2>
+ *
+ * <p>A revocation — by {@link #revokeFamily}, or by {@link #detectReuse} and
+ * {@link #consumeAndRotate} on a hash that is not current — belongs in the store as
+ * durably as the current hash: a store backed by durable storage keeps it there, not in
+ * a cache or in memory beside it, so that a family revoked for reuse stays revoked after
+ * a restart or a deployment. A family the store has never recorded is answered like a
+ * replay: {@link #detectReuse} and {@link #consumeAndRotate} return
+ * {@link RotationResult#REUSE_DETECTED}, and neither of them creates the family ("no
+ * row" is never "nothing speaks against the token"). The contract tests both, the
+ * revocation across a restart through its {@code reopen} hook.
  *
  * @since 00.77.00
  */
@@ -84,7 +97,21 @@ public interface RefreshTokenFamilyStore {
   @ExperimentalJCustosApi
   int ISSUED_HASH_HISTORY = 16;
 
-  /** Records a freshly-issued family with its first refresh-token hash. */
+  /**
+   * Records a freshly-issued family with its first refresh-token hash.
+   *
+   * <p>Recording a family id that the store holds already — also a revoked one — starts
+   * that family afresh (00.85.00, SB90): {@code tokenHash} becomes its only current hash,
+   * and no hash from before is ever {@link PresentedHash#CURRENT} again; presented to
+   * {@link #detectReuse} or {@link #consumeAndRotate} it is reuse. A caller therefore
+   * calls this method only for a refresh token it has just obtained from a fresh
+   * authentication or issued itself, never for a token a client presented; where the
+   * family id is visible to others (an authorisation server whose refresh tokens carry
+   * it) the caller draws a fresh, unguessable id for every new family.</p>
+   *
+   * @param familyId  the token-family identifier
+   * @param tokenHash the hash of the family's first refresh token
+   */
   void recordIssued(String familyId, String tokenHash);
 
   /**

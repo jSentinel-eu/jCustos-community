@@ -28,7 +28,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -69,9 +71,21 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@link PresentedHash#UNDETERMINED}. Otherwise a thief who rotates a stolen token past
  * the history would make the victim's copy look made up and keep the family.</p>
  *
- * <p>A store backed by durable storage also overrides {@link #reopen}: the restart
- * test then proves that the history survives a restart, which is the point of
- * keeping it in the store.</p>
+ * <p>The tests whose name starts with {@code SB90} (00.85.00) cover what the SPI demands
+ * of revocation beyond a single process: a family revoked by reuse or by
+ * {@link RefreshTokenFamilyStore#revokeFamily} stays revoked across a restart, a family
+ * the store never recorded is refused ({@link RotationResult#REUSE_DETECTED}) and never
+ * created by {@code detectReuse} or {@code consumeAndRotate}, and
+ * {@link RefreshTokenFamilyStore#recordIssued} after a revocation starts the family afresh
+ * without bringing back a hash from before the revocation.</p>
+ *
+ * <p>Every binding says what a restart means for its store (since 00.85.00, SB90): a
+ * store backed by durable storage overrides {@link #reopen} and returns a new instance
+ * over the same storage, a store that lives as long as its process overrides
+ * {@link #processScoped()} to return {@code true}. The restart tests then prove that the
+ * issued-hash history and every revocation survive a restart, which is the point of
+ * keeping them in the store. A binding that does neither fails the restart tests with a
+ * message naming both hooks.</p>
  *
  * @since 00.84.10
  */
@@ -94,14 +108,31 @@ public interface RefreshTokenFamilyStoreContract {
 
   /**
    * Simulates a restart. A store backed by durable storage closes {@code store} and
-   * returns a new instance over the same storage. The default returns {@code store}
-   * itself, which only covers a store that lives as long as its process.
+   * returns a new instance over the same storage; the restart tests then read the
+   * issued-hash history and the revocations from that instance. The default returns
+   * {@code store} itself, which is only right for a store that lives as long as its
+   * process: a binding that keeps the default must also override
+   * {@link #processScoped()}, otherwise the restart tests fail (since 00.85.00, SB90).
    *
    * @param store the store the test wrote to
    * @return the store to read from after the "restart"
    */
   default RefreshTokenFamilyStore reopen(RefreshTokenFamilyStore store) {
     return store;
+  }
+
+  /**
+   * Declares that the store under test lives as long as its process, so a restart has
+   * nothing to prove and {@link #reopen} may return the store itself. The default
+   * {@code false} makes a restart test fail when {@link #reopen} returns the store
+   * itself: a durable store overrides {@link #reopen} instead, so that its restart is
+   * really tested.
+   *
+   * @return {@code true} for a store without durable storage, such as an in-memory store
+   * @since 00.85.00
+   */
+  default boolean processScoped() {
+    return false;
   }
 
   String FAMILY = "family-a";
@@ -120,6 +151,17 @@ public interface RefreshTokenFamilyStoreContract {
     } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException("SHA-256 unavailable", e);
     }
+  }
+
+  /**
+   * The store a restart test reads from: {@link #reopen} of {@code before}, which must be
+   * a new instance unless the binding declared its store {@link #processScoped()} (SB90).
+   *
+   * @param before the store the test wrote to
+   * @return the store after the "restart"
+   */
+  private RefreshTokenFamilyStore restarted(RefreshTokenFamilyStore before) {
+    return StoreRestart.requireRestarted(before, reopen(before), processScoped());
   }
 
   /**
@@ -344,7 +386,7 @@ public interface RefreshTokenFamilyStoreContract {
     assertNotEquals(PresentedHash.UNKNOWN, before.classify(FAMILY, hash("t0")));
     assertBeyondTheHistory(before, this, rotations);
 
-    RefreshTokenFamilyStore after = reopen(before);
+    RefreshTokenFamilyStore after = restarted(before);
     assertNotEquals(PresentedHash.UNKNOWN, after.classify(FAMILY, hash("t0")));
     assertBeyondTheHistory(after, this, rotations);
     assertEquals(RotationResult.REUSE_DETECTED, after.detectReuse(FAMILY, hash("t0")),
@@ -400,12 +442,101 @@ public interface RefreshTokenFamilyStoreContract {
     issueAndRotate(before, 3);
     before.recordIssued(OTHER_FAMILY, hash("o0"));
 
-    RefreshTokenFamilyStore after = reopen(before);
+    RefreshTokenFamilyStore after = restarted(before);
     assertEquals(PresentedHash.CURRENT, after.classify(FAMILY, hash("t3")));
     assertEquals(PresentedHash.PREVIOUSLY_ISSUED, after.classify(FAMILY, hash("t1")));
     assertEquals(PresentedHash.UNKNOWN, after.classify(FAMILY, hash("made-up")));
     assertEquals(PresentedHash.CURRENT, after.classify(OTHER_FAMILY, hash("o0")));
     assertEquals(RotationResult.ROTATED, after.consumeAndRotate(FAMILY, hash("t3"), hash("t4")));
     assertEquals(PresentedHash.PREVIOUSLY_ISSUED, after.classify(FAMILY, hash("t3")));
+  }
+  // ── SB90: revocation across a restart, unknown and re-recorded families (00.85.00) ──
+
+  @Test
+  @DisplayName("SB90: after a restart a family revoked by reuse or by revokeFamily stays revoked, a live one still rotates")
+  default void revocationSurvivesARestart() {
+    RefreshTokenFamilyStore before = newStore();
+    issueAndRotate(before, 2);
+    assertEquals(RotationResult.REUSE_DETECTED, before.detectReuse(FAMILY, hash("t0")),
+        "replaying t0 revokes the family");
+    before.recordIssued(OTHER_FAMILY, hash("o0"));
+    before.revokeFamily(OTHER_FAMILY);
+    String liveFamily = "family-c";
+    before.recordIssued(liveFamily, hash("c0"));
+
+    RefreshTokenFamilyStore after = restarted(before);
+    // The hash that was current at the revocation comes first: a store that re-revokes on
+    // an earlier hash must not hide a revocation it lost.
+    Map<String, List<String>> revoked = new LinkedHashMap<>();
+    revoked.put(FAMILY, List.of("t2", "t1", "t0"));
+    revoked.put(OTHER_FAMILY, List.of("o0"));
+    if (implementsIssuedHashHistory()) {
+      revoked.forEach((family, tokens) -> tokens.forEach(token ->
+          assertNotEquals(PresentedHash.CURRENT, after.classify(family, hash(token)),
+              family + " with " + token + " after a restart: a revoked family has no current hash")));
+    }
+    revoked.forEach((family, tokens) -> {
+      for (String token : tokens) {
+        String what = family + " with " + token + " after a restart";
+        assertEquals(RotationResult.REUSE_DETECTED, after.detectReuse(family, hash(token)),
+            what + ": the revocation must be durable");
+        assertEquals(RotationResult.REUSE_DETECTED,
+            after.consumeAndRotate(family, hash(token), hash("n")),
+            what + ": the revocation must be durable");
+      }
+    });
+
+    if (implementsIssuedHashHistory()) {
+      assertEquals(PresentedHash.CURRENT, after.classify(liveFamily, hash("c0")));
+    }
+    assertEquals(RotationResult.ROTATED, after.consumeAndRotate(liveFamily, hash("c0"), hash("c1")),
+        "a family that was not revoked still rotates after a restart");
+    assertEquals(RotationResult.ROTATED, after.detectReuse(liveFamily, hash("c1")));
+  }
+
+  @Test
+  @DisplayName("SB90: a family the store never recorded is refused, and refusing it does not create it")
+  default void unknownFamilyIsRefused() {
+    RefreshTokenFamilyStore store = newStore();
+    assertEquals(RotationResult.REUSE_DETECTED, store.detectReuse("never-recorded", hash("x")),
+        "detectReuse: an unknown token is reuse");
+    assertEquals(RotationResult.REUSE_DETECTED,
+        store.consumeAndRotate("never-recorded-2", hash("x"), hash("y")),
+        "consumeAndRotate: an unknown family must not be created on the fly");
+    if (implementsIssuedHashHistory()) {
+      assertEquals(PresentedHash.UNKNOWN, store.classify("never-recorded-2", hash("y")),
+          "the refused rotation must not have recorded the new hash");
+    }
+    assertEquals(RotationResult.REUSE_DETECTED, store.detectReuse("never-recorded-2", hash("y")),
+        "the refused rotation must not have created the family");
+  }
+
+  @Test
+  @DisplayName("SB90: recordIssued after a revocation starts the family afresh, its old hashes stay refused")
+  default void recordIssuedAfterRevocationStartsAfresh() {
+    RefreshTokenFamilyStore store = newStore();
+    issueAndRotate(store, 1);
+    store.revokeFamily(FAMILY);
+    store.recordIssued(FAMILY, hash("r0"));
+    if (implementsIssuedHashHistory()) {
+      assertEquals(PresentedHash.CURRENT, store.classify(FAMILY, hash("r0")));
+      for (String token : List.of("t0", "t1")) {
+        assertNotEquals(PresentedHash.CURRENT, store.classify(FAMILY, hash(token)),
+            token + " from before the revocation");
+      }
+    }
+    assertEquals(RotationResult.ROTATED, store.consumeAndRotate(FAMILY, hash("r0"), hash("r1")),
+        "the family recorded afresh rotates");
+    assertEquals(RotationResult.REUSE_DETECTED,
+        store.consumeAndRotate(FAMILY, hash("t1"), hash("x")),
+        "the current hash from before the revocation is reuse, not current");
+    assertEquals(RotationResult.REUSE_DETECTED, store.detectReuse(FAMILY, hash("r1")),
+        "the reuse revoked the family recorded afresh");
+
+    store.recordIssued(OTHER_FAMILY, hash("o0"));
+    assertEquals(RotationResult.REUSE_DETECTED, store.detectReuse(OTHER_FAMILY, hash("made-up")));
+    store.recordIssued(OTHER_FAMILY, hash("p0"));
+    assertEquals(RotationResult.REUSE_DETECTED, store.detectReuse(OTHER_FAMILY, hash("o0")),
+        "after a revocation by reuse the old current hash stays refused");
   }
 }

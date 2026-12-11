@@ -36,7 +36,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * {@link RefreshTokenFamilyStore#classify} from the SPI default. It opts out of the
  * issued-hash history tests ({@link #implementsIssuedHashHistory()}), which proves
  * that the base contract does not demand more than the default delivers and that the
- * opt-out skips exactly the R9 tests.
+ * opt-out skips exactly the R9 tests. The store is in memory, so the binding declares it
+ * {@link #processScoped()} (SB90).
  */
 class DefaultsOnlyRefreshTokenFamilyStoreContractTest implements RefreshTokenFamilyStoreContract {
 
@@ -48,6 +49,11 @@ class DefaultsOnlyRefreshTokenFamilyStoreContractTest implements RefreshTokenFam
   @Override
   public boolean implementsIssuedHashHistory() {
     return false;
+  }
+
+  @Override
+  public boolean processScoped() {
+    return true;
   }
 
   @Test

@@ -44,11 +44,20 @@ package eu.jsentinel.jcustos.oauth2;
 import eu.jsentinel.jcustos.oauth2.api.RefreshTokenFamilyStore;
 import eu.jsentinel.jcustos.persistence.testkit.RefreshTokenFamilyStoreContract;
 
-/** Runs {@link RefreshTokenFamilyStoreContract} against the in-memory family store (R9). */
+/**
+ * Runs {@link RefreshTokenFamilyStoreContract} against the in-memory family store (R9).
+ * The store lives as long as its process, so the binding declares it
+ * {@link #processScoped()} instead of overriding {@code reopen} (SB90).
+ */
 class InMemoryRefreshTokenFamilyStoreContractTest implements RefreshTokenFamilyStoreContract {
 
   @Override
   public RefreshTokenFamilyStore newStore() {
     return new InMemoryRefreshTokenFamilyStore();
+  }
+
+  @Override
+  public boolean processScoped() {
+    return true;
   }
 }
