@@ -103,6 +103,7 @@ Do this before anything else, and stop when it fails:
 | `MyRestSubjectResolver.java.tmpl` | `{{BASE_PATH}}/security/{{SUBJECT_PREFIX}}RestSubjectResolver.java` |
 | `Json.java.tmpl` | `{{BASE_PATH}}/Json.java` |
 | `Router.java.tmpl` | `{{BASE_PATH}}/Router.java` |
+| `RequestDeadline.java.tmpl` | `{{BASE_PATH}}/RequestDeadline.java` |
 | `AuthHandler.java.tmpl` | `{{BASE_PATH}}/handlers/AuthHandler.java` |
 | `AuditHandler.java.tmpl` | `{{BASE_PATH}}/handlers/AuditHandler.java` |
 | `SessionsHandler.java.tmpl` | `{{BASE_PATH}}/handlers/SessionsHandler.java` |
@@ -114,6 +115,34 @@ Do this before anything else, and stop when it fails:
 - **JDK `HttpServer` only.** No Jetty / Spring / JAX-RS to keep the
   surface tiny. Real deployments swap the server, but the
   `RestSubjectResolver` + handlers stay.
+- **One slow client stops nobody (SB78, 00.85.00).** The JDK
+  `HttpServer` runs every handler on its single dispatcher thread
+  unless an executor is set, and the JDK sets no time limit for
+  reading a request (`sun.net.httpserver.maxReqTime` defaults to
+  unlimited). With both defaults, one connection that announces a
+  login body and holds it back blocks login, revocation, user
+  management and the audit query for every client. So `RestServer`
+  runs every exchange on a virtual thread of its own
+  (`server.setExecutor(...)`), binds to the loopback interface only,
+  and gives every blocking step of a handler on its connection -
+  reading the body, writing the answer, the drain on close - a total
+  budget of `RestServer.REQUEST_DEADLINE` (10 s; `RequestDeadline`
+  interrupts the handler thread and the connection closes, however
+  steadily bytes trickle in). `main` also sets
+  `-Dsun.net.httpserver.maxReqTime=10` unless the operator set it; the
+  property is read once per JVM and applies to every JDK HTTP server
+  in it. `Router.readBody` reads at most `Router.MAX_BODY_BYTES`
+  (64 KiB): a declared `Content-Length` above it is answered with 413
+  before a body byte is read, a chunked body past it with 413 as well,
+  and a malformed or contradictory `Content-Length` with 400; these
+  answers close the connection. Handlers now run in parallel: the user
+  directory decides every check-and-change under its own lock (SB38),
+  and the `Router` keeps the request's state in exchange attributes,
+  which the JDK keeps per exchange - `RestServer.start` refuses
+  `-Djdk.httpserver.attributes=context`, which would share them.
+  Applications rendered before 00.85.00 take over `RestServer`,
+  `Router` and the new `RequestDeadline` from this version, or set an
+  executor, a request time limit and a body limit in their own server.
 - **Bearer-token sessions.** Login returns 32 random bytes as hex;
   the `TokenStore` keeps only the token's SHA-256 → user **id**,
   security-version snapshot, creation and last-activity time. The

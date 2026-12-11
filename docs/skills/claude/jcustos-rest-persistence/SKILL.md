@@ -151,6 +151,24 @@ behind a proxy every client then shares the proxy's address and one
 login bucket. An invalid entry refuses the start. The same applies to
 the hardening layer, which keeps this `RestServer`.
 
+## Slow and oversized requests (SB78)
+
+The replaced `RestServer.java.tmpl` keeps the layer-1 protection
+against slow clients (00.85.00): every exchange runs on a virtual
+thread of its own (`server.setExecutor(...)` - the JDK default runs
+every handler on the single dispatcher thread), every blocking step on
+the connection has the budget `RestServer.REQUEST_DEADLINE` (10 s,
+`RequestDeadline` from layer 1), `main` sets
+`-Dsun.net.httpserver.maxReqTime=10` unless it is set (the JDK has no
+request time limit by default), and the layer-1 `Router` reads at most
+64 KiB of body. The bootstrap guard writes its `503` within the same
+budget. Without this, one `POST /api/setup` or `POST /api/auth/login`
+that announced a body and held it back blocked every other request,
+the setup of the first administrator included. The server binds to the
+loopback interface only. The same applies to the hardening layer,
+which keeps this `RestServer`. Applications rendered before 00.85.00
+take over `RestServer`, the layer-1 `Router` and `RequestDeadline`.
+
 ## Account uniqueness across restarts (SB38)
 
 `PersistentUserDirectory` follows the layer-1 contract of

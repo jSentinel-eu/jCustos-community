@@ -1251,6 +1251,44 @@ erzeugte Anwendungen übernehmen `UserDirectory`, `VerifiedLogin`, `InMemoryUser
 Anmeldedaten-Stand wird nicht gespeichert, weil die Token, die er schützt, einen Neustart
 ebenfalls nicht überdauern.
 
+### REST-Skill-Demos: eine langsame oder übergroße Anfrage hält den Server nicht an (seit V00.85.00)
+
+Seit **V00.85.00** (SB78, CWE-400, CWE-770) hält in den REST-Skill-Demos (`demo-jcustos-rest`,
+`-persistence`, `-hardening`) und in den Vorlagen der Skills `jcustos-rest` und
+`jcustos-rest-persistence` eine einzelne Verbindung, die einen Rumpf ankündigt und zurückhält,
+den Server nicht mehr an. Bis V00.84.30 setzten die Demos keinen Executor: Der JDK-`HttpServer`
+führte jeden Handler auf seinem einzigen Dispatcher-Thread aus, das JDK setzt standardmäßig
+keine Frist für das Lesen einer Anfrage, und `Router.readBody` las mit `readAllBytes()` ohne
+Obergrenze. Ein anonymes `POST /api/auth/login` (oder `POST /api/setup`, solange die
+Erstinstallation aussteht) mit `Content-Length: 100` und einem einzigen Byte blockierte damit
+Anmeldung, Sitzungswiderruf, Benutzerverwaltung und Audit-Abfrage für alle Clients. Dasselbe
+Muster in `demo-rest` hat SB74 behoben.
+
+- Jeder Austausch läuft auf einem eigenen virtuellen Thread (`HttpServer.setExecutor`);
+  `RestServer.stop()` beendet die Threads und den Fristen-Timer mit dem Server.
+- Jeder blockierende Schritt eines Handlers auf seiner Verbindung (Rumpf lesen, Antwort
+  schreiben, ungelesenen Rumpf beim Schließen verwerfen) hat ein Gesamtbudget von 10 Sekunden
+  (`RestServer.REQUEST_DEADLINE`, neue Klasse `RequestDeadline`). Nach Ablauf wird die
+  Verbindung geschlossen, auch wenn laufend Bytes eintreffen. Der `503`-Wächter der
+  Erstinstallation schreibt innerhalb desselben Budgets. `RestServer.main` setzt zusätzlich die
+  JDK-Systemeigenschaft `sun.net.httpserver.maxReqTime=10`, sofern sie nicht gesetzt ist; sie
+  begrenzt auch das Lesen der Kopfzeilen und gilt JVM-weit.
+- `Router.readBody` liest höchstens `Router.MAX_BODY_BYTES` (64 KiB). Ein angekündigter
+  `Content-Length` darüber ergibt `413`, bevor ein Rumpf-Byte gelesen wird, ein
+  `chunked`-Rumpf darüber ebenfalls `413` (`Router.RequestBodyTooLargeException`), ein
+  fehlerhafter oder widersprüchlicher `Content-Length` `400`; diese Antworten schließen die
+  Verbindung (`Connection: close`). Eine unbekannte Route liest keinen Rumpf.
+- Handler laufen nun parallel. Die Prüf-und-Änderungs-Abläufe des Benutzerverzeichnisses
+  (Vergabe der Id, letzter Administrator, Namenskollision) laufen bereits seit SB38 unter
+  dessen Sperre. Der `Router` hält den Zustand einer Anfrage in Austausch-Attributen, die das
+  JDK je Austausch führt; `RestServer.start` verweigert deshalb den Start mit
+  `-Djdk.httpserver.attributes=context`, der sie zwischen parallelen Anfragen teilen würde.
+
+Migration: keine Bibliotheks-API betroffen; `RestServer.start(int)` und `stop()` behalten ihre
+Signatur. Aus einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `RestServer`,
+`Router` und `RequestDeadline` neu oder setzen im eigenen Server einen Executor, eine
+Anfragefrist und eine Rumpf-Obergrenze. Clients mit Rümpfen über 64 KiB erhalten `413`.
+
 ### `demo-vaadin-rest-client`: ein Widerruf am Backend erreicht die Vaadin-Schicht (seit V00.85.00)
 
 Seit **V00.85.00** (SB76, CWE-613, CWE-672, CWE-863) behandelt `demo-vaadin-rest-client` den

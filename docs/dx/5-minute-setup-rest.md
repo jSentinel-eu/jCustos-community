@@ -104,6 +104,12 @@ handler writes — a failed login, say — should go through
 - **Deny-by-default.** `.denyByDefault(true)` and `@PublicRoute` on the
   public handlers; `STRICT` requires it, and a `LogoutService`
   (`.logout(...)`).
+- **Server threads and limits (SB78).** On a JDK `HttpServer`, set an
+  executor (`server.setExecutor(...)`): the default runs every handler
+  on the single dispatcher thread, so one client that holds back an
+  announced body blocks every other request. The JDK also sets no time
+  limit for reading a request; bound every read and write on the
+  connection and cap the body size (413 above the limit).
 
 `demo-jcustos-rest` (and the `jcustos-rest` skill) shows all of it on a
 JDK `HttpServer`.

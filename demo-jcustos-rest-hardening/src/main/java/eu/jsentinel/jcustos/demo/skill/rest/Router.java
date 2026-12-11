@@ -3,7 +3,9 @@ package eu.jsentinel.jcustos.demo.skill.rest;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
@@ -86,6 +88,29 @@ import java.util.Set;
  * {@code @PublicRoute}, …). Route keys must be unique:
  * {@link Builder#build()} fails at start-up on a duplicate.
  *
+ * <p>SB78 (CWE-400, CWE-770), since 00.85.00: one slow or oversized
+ * request no longer holds up the others. The router relies on a handler
+ * executor of its own - {@link RestServer} runs every exchange on a virtual
+ * thread, because the JDK default executor runs every handler on the
+ * server's single dispatcher thread. On top of that:
+ * <ul>
+ *   <li>No body is read before the route is known; an unknown route reads
+ *       none at all.</li>
+ *   <li>A declared {@code Content-Length} above {@link #MAX_BODY_BYTES} is
+ *       answered with {@code 413} before a body byte is read, a malformed or
+ *       contradictory one with {@code 400}; {@link #readBody} refuses a
+ *       chunked body past the limit with {@code 413} as well. These answers
+ *       close the connection, whose rest of the body stays unread.</li>
+ *   <li>Every blocking step on the connection - reading the body, writing
+ *       the answer, closing the exchange - runs within the time budget of a
+ *       {@link RequestDeadline}, so a client that trickles its body is cut
+ *       off after the budget even though bytes keep arriving.</li>
+ * </ul>
+ * Handlers run in parallel: the per-request state (the {@link RestRequest},
+ * the path variables, the deadline) lives in exchange attributes, which the
+ * JDK keeps per exchange unless {@code -Djdk.httpserver.attributes=context}
+ * is set - {@link RestServer} refuses to start then.
+ *
  * <p>Demo-level routing — production swaps for any
  * Jersey/Spring/Vert.x router and keeps the filters.
  */
@@ -97,14 +122,40 @@ public final class Router implements HttpHandler, HasLogger {
   /** Exchange attribute holding the path variables of the matched route. */
   public static final String PATH_VARIABLES_ATTRIBUTE = "jcustos.pathVariables";
 
+  /**
+   * Largest request body the router reads (SB78, CWE-770): {@value} bytes.
+   * A larger one is answered with {@code 413}.
+   *
+   * @since 00.85.00
+   */
+  public static final int MAX_BODY_BYTES = 64 * 1024;
+
   private static final BearerTokenExtractor BEARER = new BearerTokenExtractor();
+  private static final String CONTENT_LENGTH = "Content-Length";
+  private static final String CONNECTION = "Connection";
+  private static final String CONNECTION_CLOSE = "close";
 
   private final RestSubjectResolver resolver;
   private final List<Route> routes;
   private final RestAuthorizationFilter authorization;
   private final RestJCustosVersionFilter versionFilter;
+  private final RequestDeadline deadline;
 
+  /**
+   * A router without a time budget for the steps on the connection;
+   * {@link RestServer} builds its router with one (SB78).
+   */
   public Router(RestSubjectResolver resolver, List<Route> routes) {
+    this(resolver, routes, RequestDeadline.UNBOUNDED);
+  }
+
+  /**
+   * @param deadline the time budget of every blocking step on the connection
+   *                 (SB78); only for a server whose handler executor is not
+   *                 the JDK dispatcher thread
+   */
+  Router(RestSubjectResolver resolver, List<Route> routes, RequestDeadline deadline) {
+    this.deadline = Objects.requireNonNull(deadline, "deadline");
     this.resolver = Objects.requireNonNull(resolver, "resolver");
     this.routes = List.copyOf(routes);
     this.authorization = new RestAuthorizationFilter(resolver);
@@ -117,6 +168,8 @@ public final class Router implements HttpHandler, HasLogger {
 
   @Override
   public void handle(HttpExchange exchange) throws IOException {
+    // SB78: the static helpers the handlers call find the step budget on the exchange
+    deadline.attachTo(exchange);
     try {
       BufferedResponse response = new BufferedResponse();
       Map<String, List<String>> headerLines = exchange.getRequestHeaders();
@@ -131,6 +184,12 @@ public final class Router implements HttpHandler, HasLogger {
         respond(exchange, HttpStatus.NOT_FOUND.code(), HttpStatus.NOT_FOUND.reason());
         return;
       }
+      // SB78 (CWE-770): an announced body above the limit is refused before a byte is read
+      Result<Long, HttpStatus> declared = declaredBodyLength(exchange);
+      if (declared.isFailure()) {
+        refuseBody(exchange, declared.fold(length -> HttpStatus.BAD_REQUEST, status -> status));
+        return;
+      }
       Route route = match.get().route();
       RestRequest request = restRequestFrom(exchange, headerLines);
       exchange.setAttribute(REST_REQUEST_ATTRIBUTE, request);
@@ -142,13 +201,64 @@ public final class Router implements HttpHandler, HasLogger {
       if (refused) {
         response.writeTo(exchange);
       }
+    } catch (UncheckedIOException failure) {
+      if (failure.getCause() instanceof RequestBodyTooLargeException) {
+        refuseBody(exchange, HttpStatus.CONTENT_TOO_LARGE);
+      } else {
+        // SB78: the connection failed or ran out of its budget - nobody is left to answer
+        logger().debug("Connection failed: {}", failure.getCause().getClass().getName());
+      }
     } catch (RuntimeException failure) {
       logger().warn("Request failed: {}", failure.getClass().getName());
       respond(exchange, HttpStatus.INTERNAL_SERVER_ERROR.code(),
           HttpStatus.INTERNAL_SERVER_ERROR.reason());
     } finally {
-      exchange.close();
+      try {
+        // SB78: closing drains an unread body - a blocking read, so it is bounded as well
+        deadline.runVoid(exchange::close);
+      } catch (IOException connectionGone) {
+        // the connection is closed already; nothing left to answer
+      }
     }
+  }
+
+  /**
+   * The {@code Content-Length} the request declares (SB78, CWE-770).
+   *
+   * @return the declared length, {@code -1} when none is declared; or
+   *         {@code 413} when it is above {@link #MAX_BODY_BYTES}, {@code 400}
+   *         when the lines are malformed or disagree
+   */
+  static Result<Long, HttpStatus> declaredBodyLength(HttpExchange exchange) {
+    List<String> lines = exchange.getRequestHeaders().get(CONTENT_LENGTH);
+    long length = -1;
+    if (lines == null) {
+      return Result.success(length);
+    }
+    for (String line : lines) {
+      long value;
+      try {
+        value = Long.parseLong(line.trim());
+      } catch (NumberFormatException malformed) {
+        return Result.failure(HttpStatus.BAD_REQUEST);
+      }
+      if (value < 0 || (length >= 0 && value != length)) {
+        return Result.failure(HttpStatus.BAD_REQUEST);
+      }
+      length = value;
+    }
+    return length > MAX_BODY_BYTES
+        ? Result.failure(HttpStatus.CONTENT_TOO_LARGE)
+        : Result.success(length);
+  }
+
+  /**
+   * Refuses the body and ends the connection (SB78): the rest of the body is
+   * never read, so the connection cannot carry a further request.
+   */
+  private static void refuseBody(HttpExchange exchange, HttpStatus status) throws IOException {
+    exchange.getResponseHeaders().set(CONNECTION, CONNECTION_CLOSE);
+    respond(exchange, status.code(), status.reason());
   }
 
   /**
@@ -474,30 +584,72 @@ public final class Router implements HttpHandler, HasLogger {
     response.writeTo(exchange);
   }
 
-  /** Writes a plain-text body with the given status. */
+  /**
+   * Writes a plain-text body with the given status, within the step budget
+   * of the exchange (SB78).
+   */
   public static void respond(HttpExchange exchange, int status, String body) throws IOException {
     byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
     exchange.getResponseHeaders().set("Content-Type", MediaType.TEXT_PLAIN.withCharsetUtf8());
-    exchange.sendResponseHeaders(status, bytes.length == 0 ? -1 : bytes.length);
-    if (bytes.length > 0) {
-      try (OutputStream os = exchange.getResponseBody()) {
-        os.write(bytes);
+    RequestDeadline.attachedTo(exchange).runVoid(() -> {
+      exchange.sendResponseHeaders(status, bytes.length == 0 ? -1 : bytes.length);
+      if (bytes.length > 0) {
+        try (OutputStream os = exchange.getResponseBody()) {
+          os.write(bytes);
+        }
       }
-    }
+    });
   }
 
-  /** Writes a JSON body with the given status. */
+  /**
+   * Writes a JSON body with the given status, within the step budget of the
+   * exchange (SB78).
+   */
   public static void respondJson(HttpExchange exchange, int status, String json) throws IOException {
     byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
     exchange.getResponseHeaders().set("Content-Type", MediaType.APPLICATION_JSON.withCharsetUtf8());
-    exchange.sendResponseHeaders(status, bytes.length);
-    try (OutputStream os = exchange.getResponseBody()) {
-      os.write(bytes);
-    }
+    RequestDeadline.attachedTo(exchange).runVoid(() -> {
+      exchange.sendResponseHeaders(status, bytes.length);
+      try (OutputStream os = exchange.getResponseBody()) {
+        os.write(bytes);
+      }
+    });
   }
 
-  /** Reads the request body as a UTF-8 string. */
+  /**
+   * Reads the request body as a UTF-8 string - at most
+   * {@link #MAX_BODY_BYTES} bytes, within the step budget of the exchange
+   * (SB78, CWE-400, CWE-770). Until 00.84.30 it read with
+   * {@code readAllBytes()}, without a limit and without a deadline.
+   *
+   * @throws RequestBodyTooLargeException when the body is larger than
+   *         {@link #MAX_BODY_BYTES}; the router answers {@code 413}
+   * @throws java.io.InterruptedIOException when the body did not arrive
+   *         within the budget; the connection has been closed
+   */
   public static String readBody(HttpExchange exchange) throws IOException {
-    return new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+    // One byte past the limit is enough to know the body is too large. The stream is left
+    // open - closing it would drain the rest of an oversized body before the 413 is written.
+    byte[] body = RequestDeadline.attachedTo(exchange)
+        .run(() -> exchange.getRequestBody().readNBytes(MAX_BODY_BYTES + 1));
+    if (body.length > MAX_BODY_BYTES) {
+      throw new RequestBodyTooLargeException();
+    }
+    return new String(body, StandardCharsets.UTF_8);
+  }
+
+  /**
+   * The request body is larger than {@link #MAX_BODY_BYTES} (SB78); the
+   * router answers {@code 413} and closes the connection.
+   *
+   * @since 00.85.00
+   */
+  @ExperimentalJCustosApi
+  public static final class RequestBodyTooLargeException extends IOException {
+    private static final long serialVersionUID = 1L;
+
+    RequestBodyTooLargeException() {
+      super("request body larger than " + MAX_BODY_BYTES + " bytes");
+    }
   }
 }

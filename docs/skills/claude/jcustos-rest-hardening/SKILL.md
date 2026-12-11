@@ -162,6 +162,18 @@ The bound is global: a client that refreshes in a tight loop fills it with
 its own anchors and then pushes out other users' tokens, so put a rate
 limit on the refresh endpoint as well.
 
+## Parallel requests (SB78)
+
+Since 00.85.00 the `RestServer` of layers 1 and 2, which this layer
+keeps, runs every exchange on a virtual thread of its own and bounds
+every blocking step on the connection (`RestServer.REQUEST_DEADLINE`,
+10 s) and every body (64 KiB). Until then the JDK default executor ran
+all handlers on one dispatcher thread: one held-back login body blocked
+every other request, and every Argon2id derivation and every HIBP lookup
+of `PasswordPreflight` held up all other requests while it ran. Logins
+now run in parallel, so the KDF limiter below and the login-attempt policy's
+credential-check gate decide how many derivations run at once.
+
 ## Heap for Argon2id (SB21)
 
 Argon2id also needs memory: 64 MiB per derivation, weighed as 80 MiB

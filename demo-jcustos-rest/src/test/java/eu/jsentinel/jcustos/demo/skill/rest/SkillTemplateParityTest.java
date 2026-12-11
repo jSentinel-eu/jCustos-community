@@ -18,6 +18,8 @@ import java.util.TreeSet;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SB35: the security tests of this module ({@code RestSkillDemoSecurityTest}: loopback binding,
@@ -59,6 +61,7 @@ class SkillTemplateParityTest {
     Map<String, Path> targets = new LinkedHashMap<>();
     java("TokenStore", "security/TokenStore", targets);
     java("Router", "Router", targets);
+    java("RequestDeadline", "RequestDeadline", targets);
     java("RestServer", "RestServer", targets);
     java("SessionsHandler", "handlers/SessionsHandler", targets);
     java("UsersHandler", "handlers/UsersHandler", targets);
@@ -113,6 +116,38 @@ class SkillTemplateParityTest {
     }
     shipped.remove("Subject.java.tmpl");
     assertEquals(shipped, new TreeSet<>(TARGETS.keySet()));
+  }
+
+  /**
+   * SB78 (CWE-400, CWE-770): the server templates of both REST skills run the
+   * handlers on an executor of their own and bind to the loopback interface;
+   * the router template bounds the body and the steps on the connection.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("serverTemplates")
+  @DisplayName("SB78 — the RestServer templates set an executor and bind to loopback")
+  void serverTemplatesSetAnExecutorAndBindToLoopback(String skill) {
+    String template = read(SkillSources.skillsDirectory().resolve(skill).resolve("references")
+        .resolve("RestServer.java.tmpl"));
+    assertTrue(template.contains("server.setExecutor("), skill + ": no handler executor");
+    assertTrue(template.contains("new InetSocketAddress(InetAddress.getLoopbackAddress(), port)"),
+        skill + ": not bound to loopback");
+    assertTrue(template.contains("RequestDeadline.of("), skill + ": no step budget");
+    assertTrue(template.contains("defaultJdkRequestTimeLimit(System.getProperties())"),
+        skill + ": no JDK request time limit");
+  }
+
+  static Stream<String> serverTemplates() {
+    return Stream.of("jcustos-rest", "jcustos-rest-persistence");
+  }
+
+  @Test
+  @DisplayName("SB78 — the Router template reads at most MAX_BODY_BYTES within the step budget")
+  void routerTemplateBoundsTheBody() {
+    String template = read(SkillSources.skillsDirectory().resolve("jcustos-rest")
+        .resolve("references").resolve("Router.java.tmpl"));
+    assertTrue(template.contains("readNBytes(MAX_BODY_BYTES + 1)"), "unbounded body read");
+    assertFalse(template.contains("getRequestBody().readAllBytes()"), "the unbounded read is back");
   }
 
   /**

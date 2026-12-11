@@ -19,8 +19,14 @@ import {{BASE_PACKAGE}}.security.services.{{SUBJECT_PREFIX}}AuthorizationService
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 
 /**
  * Standalone REST server (JDK {@link HttpServer}, no servlet
@@ -35,6 +41,40 @@ import java.util.List;
  * proxy's address and shares one login bucket; the start logs a warning.
  * Deny-by-default is on: every handler carries a restriction or
  * {@code @PublicRoute}.
+ *
+ * <p>SB78 (CWE-400, CWE-770), since 00.85.00: one slow client no longer
+ * stops the server. The JDK {@link HttpServer} runs every handler on its
+ * single dispatcher thread unless an executor is set, and the JDK sets no
+ * time limit for reading a request - so one connection that announced a
+ * body and held it back blocked login, revocation, user management and the
+ * audit query for every client.
+ * <ul>
+ *   <li>Every exchange runs on a virtual thread of its own
+ *       ({@link HttpServer#setExecutor}).</li>
+ *   <li>Every blocking step of a handler on its connection - reading the
+ *       body, writing the answer, the drain of an unread body - has a total
+ *       budget of {@link #REQUEST_DEADLINE} (10 seconds); the connection is
+ *       closed when it runs out, however steadily bytes trickle in
+ *       ({@link RequestDeadline}).</li>
+ *   <li>{@link #main} also sets the JDK system property
+ *       {@value #JDK_MAX_REQUEST_TIME_PROPERTY} to 10 (seconds) unless it is
+ *       set already. It bounds the time from the first header byte until the
+ *       body is read and so covers the request header, which the JDK reads
+ *       before the handler runs. The property is read once per JVM, when the
+ *       first {@link HttpServer} is created, and applies to every JDK HTTP
+ *       server in that JVM; an embedding application decides it for
+ *       itself.</li>
+ *   <li>Bodies are read only by a handler, at most
+ *       {@link Router#MAX_BODY_BYTES} (64 KiB); a declared
+ *       {@code Content-Length} above that is answered with {@code 413}
+ *       before the body is read ({@link Router}).</li>
+ * </ul>
+ * Handlers run in parallel; the user directory decides every
+ * check-and-change under its own lock (SB38). The router keeps the state of
+ * a request in exchange attributes, so {@link #start(int)} refuses
+ * {@code -D}{@value #JDK_ATTRIBUTE_SCOPE_PROPERTY}{@code =context}, which
+ * would share them between parallel requests. {@link #stop()} ends the
+ * handler threads and the deadline timer with the server.
  *
  * <p>Start with {@code mvn exec:java} or {@code java -cp ... RestServer}.
  * The user directory starts empty; for a local try-out start with
@@ -68,15 +108,67 @@ public final class RestServer implements HasLogger {
       + TRUSTED_PROXIES_PROPERTY + "): the per-address login limit and the audit trail use the "
       + "connection peer; behind a reverse proxy all clients share one bucket.";
 
+  /**
+   * Budget of each blocking step a handler takes on its connection (SB78):
+   * 10 seconds. A body that has not arrived within it, or an answer the
+   * client does not take within it, ends the connection.
+   *
+   * @since 00.85.00
+   */
+  public static final Duration REQUEST_DEADLINE = Duration.ofSeconds(10);
+
+  /**
+   * JDK system property bounding, in seconds, the time from the first byte of
+   * a request until its body is read (SB78): {@value}. Read once per JVM;
+   * {@link #main} sets it when unset.
+   *
+   * @since 00.85.00
+   */
+  public static final String JDK_MAX_REQUEST_TIME_PROPERTY = "sun.net.httpserver.maxReqTime";
+
+  /**
+   * JDK system property choosing the scope of exchange attributes (SB78):
+   * {@value}. Its value {@code context} shares them between all requests,
+   * which parallel handlers cannot allow; {@link #start(int)} refuses it.
+   *
+   * @since 00.85.00
+   */
+  public static final String JDK_ATTRIBUTE_SCOPE_PROPERTY = "jdk.httpserver.attributes";
+
   private final HttpServer http;
   private final int port;
+  private final ExecutorService requestThreads;
+  private final ScheduledExecutorService deadlineTimer;
 
-  private RestServer(HttpServer http, int port) {
+  private RestServer(HttpServer http, int port, ExecutorService requestThreads,
+                     ScheduledExecutorService deadlineTimer) {
     this.http = http;
     this.port = port;
+    this.requestThreads = requestThreads;
+    this.deadlineTimer = deadlineTimer;
   }
 
+  /**
+   * Starts the server on the loopback interface.
+   *
+   * @param port the port, {@code 0} for any free one
+   * @return the running server
+   * @throws IllegalStateException when {@value #JDK_ATTRIBUTE_SCOPE_PROPERTY}
+   *                               is {@code context} (SB78)
+   */
   public static RestServer start(int port) throws IOException {
+    return start(port, REQUEST_DEADLINE);
+  }
+
+  /**
+   * Starts the server with the budget of each blocking step on a connection
+   * (SB78) - tests pass a short one.
+   *
+   * @param requestDeadline budget of each blocking step a handler takes on
+   *                        its connection; positive
+   */
+  static RestServer start(int port, Duration requestDeadline) throws IOException {
+    requirePerExchangeAttributes(System.getProperties());
     if (InMemoryUserDirectory.insecureSeedAccountsRequested()
         && MODE != JCustosBootstrapMode.DEVELOPMENT) {
       throw new IllegalStateException(InMemoryUserDirectory.INSECURE_SEED_ACCOUNTS_PROPERTY
@@ -97,13 +189,66 @@ public final class RestServer implements HasLogger {
     ).install();
     HasLogger.staticLogger().info("{}", runtime.log());
 
-    Router router = new Router(resolver, routes());
+    // SB78 (CWE-400, CWE-770): a budget for every blocking step of a handler on its connection
+    ScheduledExecutorService deadlineTimer = deadlineTimer();
+    Router router = new Router(resolver, routes(),
+        RequestDeadline.of(deadlineTimer, requestDeadline));
 
     HttpServer server = HttpServer.create(
         new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+    // SB78: a virtual thread per exchange - the JDK default executor runs every handler on
+    // the single dispatcher thread, where one held-back body blocks every other request
+    ExecutorService requestThreads = Executors.newThreadPerTaskExecutor(
+        Thread.ofVirtual().name("rest-request-", 0).factory());
+    server.setExecutor(requestThreads);
     server.createContext("/api", router);
     server.start();
-    return new RestServer(server, server.getAddress().getPort());
+    return new RestServer(server, server.getAddress().getPort(), requestThreads, deadlineTimer);
+  }
+
+  /** SB78: one daemon thread that fires the step deadlines; a finished step's task is removed. */
+  private static ScheduledExecutorService deadlineTimer() {
+    ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, runnable -> {
+      Thread thread = new Thread(runnable, "rest-request-deadline");
+      thread.setDaemon(true);
+      return thread;
+    });
+    timer.setRemoveOnCancelPolicy(true);
+    return timer;
+  }
+
+  /**
+   * SB78: sets {@value #JDK_MAX_REQUEST_TIME_PROPERTY} to the seconds of
+   * {@link #REQUEST_DEADLINE} unless a value is set already - an operator's
+   * choice stands. {@link #main} calls it with the system properties before
+   * the first server is created.
+   *
+   * @param properties the properties to complete
+   * @return {@code true} when the default was set
+   */
+  static boolean defaultJdkRequestTimeLimit(Properties properties) {
+    if (properties.getProperty(JDK_MAX_REQUEST_TIME_PROPERTY) != null) {
+      return false;
+    }
+    properties.setProperty(JDK_MAX_REQUEST_TIME_PROPERTY,
+        Long.toString(REQUEST_DEADLINE.toSeconds()));
+    return true;
+  }
+
+  /**
+   * SB78: the router keeps the state of a request - its {@code RestRequest},
+   * its path variables - in exchange attributes. With
+   * {@value #JDK_ATTRIBUTE_SCOPE_PROPERTY}{@code =context} the JDK shares
+   * them between all requests, and parallel handlers would read each other's
+   * path variables.
+   *
+   * @throws IllegalStateException when the property is {@code context}
+   */
+  static void requirePerExchangeAttributes(Properties properties) {
+    if ("context".equals(properties.getProperty(JDK_ATTRIBUTE_SCOPE_PROPERTY))) {
+      throw new IllegalStateException("-D" + JDK_ATTRIBUTE_SCOPE_PROPERTY
+          + "=context shares exchange attributes between parallel requests; remove it");
+    }
   }
 
   /**
@@ -158,12 +303,25 @@ public final class RestServer implements HasLogger {
     return http.getAddress();
   }
 
+  /** Stops the server, the handler threads and the deadline timer (SB78). */
   public void stop() {
     http.stop(0);
+    requestThreads.shutdownNow();
+    deadlineTimer.shutdownNow();
+  }
+
+  /**
+   * @return {@code true} once the handler threads and the deadline timer
+   *         have been shut down by {@link #stop()} (SB78)
+   */
+  boolean requestThreadsStopped() {
+    return requestThreads.isShutdown() && deadlineTimer.isShutdown();
   }
 
   public static void main(String[] args) throws IOException {
     int port = args.length > 0 ? Integer.parseInt(args[0]) : DEFAULT_PORT;
+    // SB78: bound the request header too - before the first HttpServer reads the property
+    defaultJdkRequestTimeLimit(System.getProperties());
     RestServer server = start(port);
     String base = "http://" + server.address().getHostString() + ":" + server.port();
     System.out.println("REST server listening on " + base + " (loopback only)");
