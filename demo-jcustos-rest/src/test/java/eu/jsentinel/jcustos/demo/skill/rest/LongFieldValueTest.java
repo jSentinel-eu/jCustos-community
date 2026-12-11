@@ -174,4 +174,23 @@ class LongFieldValueTest {
     assertEquals(CREATED.code(), accepted.status(), accepted.body());
     assertFalse(http.login(longest, PASSWORD).isEmpty());
   }
+
+  @Test
+  @DisplayName("RF11: a unicode escape takes ASCII hex digits only, as RFC 8259 demands")
+  void unicodeEscapeTakesAsciiHexDigitsOnly() {
+    // backslash-u and ARABIC-INDIC DIGIT ZERO, ZERO, SIX, ONE: Character.digit read it as "a"
+    assertTrue(Json.parseFlat("{\"v\":\"\\u\u0660\u0660\u0666\u0661\"}").isEmpty(),
+        "arabic-indic digits");
+    assertTrue(Json.parseFlat(
+            "{\"username\":\"ad\\u\u0660\u0660\u0666\u0661\",\"password\":\"x\"}").isEmpty(),
+        "no 'ada' that a reader following the RFC never sees");
+    // backslash-u and FULLWIDTH DIGIT ZERO, ZERO, FOUR, ONE: Character.digit read "Admin"
+    assertTrue(Json.parseFlat("{\"v\":\"\\u\uFF10\uFF10\uFF14\uFF11dmin\"}").isEmpty(),
+        "fullwidth digits");
+    // FULLWIDTH LATIN SMALL LETTER A as the last digit: Character.digit read "J"
+    assertTrue(Json.parseFlat("{\"v\":\"\\u\uFF10\uFF10\uFF14\uFF41\"}").isEmpty(),
+        "fullwidth letter");
+    assertEquals(Map.of("v", "\u00e9"), Json.parseFlat("{\"v\":\"\\u00e9\"}"));
+    assertEquals(Map.of("v", "\u00e9A"), Json.parseFlat("{\"v\":\"\\u00E9\\u0041\"}"));
+  }
 }

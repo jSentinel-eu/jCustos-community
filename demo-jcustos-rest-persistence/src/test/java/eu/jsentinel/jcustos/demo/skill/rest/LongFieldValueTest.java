@@ -22,12 +22,14 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.svenruppert.dependencies.core.net.HttpStatus.BAD_REQUEST;
 import static com.svenruppert.dependencies.core.net.HttpStatus.CREATED;
 import static com.svenruppert.dependencies.core.net.HttpStatus.UNAUTHORIZED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * NB05 (CWE-674, CWE-400, CWE-770): a long JSON string no longer drops the
@@ -142,5 +144,24 @@ class LongFieldValueTest {
     DemoHttp.Response accepted = http.post("/api/users", "{\"username\":\"nb05-short\""
         + ",\"password\":\"" + PASSWORD + "\",\"role\":\"USER\"}", admin);
     assertEquals(CREATED.code(), accepted.status(), accepted.body());
+  }
+
+  @Test
+  @DisplayName("RF11: a unicode escape takes ASCII hex digits only, as RFC 8259 demands")
+  void unicodeEscapeTakesAsciiHexDigitsOnly() {
+    // backslash-u and ARABIC-INDIC DIGIT ZERO, ZERO, SIX, ONE: Character.digit read it as "a"
+    assertTrue(Json.parseFlat("{\"v\":\"\\u\u0660\u0660\u0666\u0661\"}").isEmpty(),
+        "arabic-indic digits");
+    assertTrue(Json.parseFlat(
+            "{\"username\":\"ad\\u\u0660\u0660\u0666\u0661\",\"password\":\"x\"}").isEmpty(),
+        "no 'ada' that a reader following the RFC never sees");
+    // backslash-u and FULLWIDTH DIGIT ZERO, ZERO, FOUR, ONE: Character.digit read "Admin"
+    assertTrue(Json.parseFlat("{\"v\":\"\\u\uFF10\uFF10\uFF14\uFF11dmin\"}").isEmpty(),
+        "fullwidth digits");
+    // FULLWIDTH LATIN SMALL LETTER A as the last digit: Character.digit read "J"
+    assertTrue(Json.parseFlat("{\"v\":\"\\u\uFF10\uFF10\uFF14\uFF41\"}").isEmpty(),
+        "fullwidth letter");
+    assertEquals(Map.of("v", "\u00e9"), Json.parseFlat("{\"v\":\"\\u00e9\"}"));
+    assertEquals(Map.of("v", "\u00e9A"), Json.parseFlat("{\"v\":\"\\u00E9\\u0041\"}"));
   }
 }

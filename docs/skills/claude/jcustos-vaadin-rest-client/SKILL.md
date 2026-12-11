@@ -126,7 +126,9 @@ regular expression with a recursive alternation read the strings, and a
 value of some 4 000 characters threw `StackOverflowError` in the UI
 thread. An answer that is not one JSON object gives an empty map; like
 the backend's reader it refuses raw control characters, and the backend's
-`Json.encode` writes them escaped. In the other direction the login body
+`Json.encode` writes them escaped. A `\u` escape takes ASCII hex digits
+only (RF11, 00.85.00); fullwidth or other Unicode digits make the answer
+malformed. In the other direction the login body
 escapes quote, backslash and every character below U+0020 as `\u00XX`, so
 a password with a tab or a line break reaches the backend's strict reader
 as valid JSON instead of a 400 that `login` would count as a failed

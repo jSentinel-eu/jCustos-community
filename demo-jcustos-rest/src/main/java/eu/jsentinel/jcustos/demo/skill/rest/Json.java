@@ -76,8 +76,10 @@ public final class Json {
    * <p>Members whose value is a number, {@code true}, {@code false},
    * {@code null}, an object or an array are skipped; their content is not
    * read into the map. A body that is not one JSON object, a key that
-   * occurs twice, a raw control character inside a string or an unknown
-   * escape is a parse failure.
+   * occurs twice, a raw control character inside a string, an unknown
+   * escape or a <code>&#92;uXXXX</code> escape whose four digits are not ASCII hex
+   * digits ({@code 0-9}, {@code a-f}, {@code A-F}, RFC 8259; RF11 since
+   * 00.85.00) is a parse failure.
    *
    * <p>NB05 (CWE-674, CWE-400), since 00.85.00: a plain reader that walks
    * the body once, character by character, without recursion - a value of
@@ -227,7 +229,7 @@ public final class Json {
         case 'u' -> {
           int code = 0;
           for (int i = 0; i < 4; i++) {
-            int digit = Character.digit(next(), 16);
+            int digit = hexDigit(next());
             if (digit < 0) {
               throw new MalformedJsonException("bad unicode escape");
             }
@@ -237,6 +239,28 @@ public final class Json {
         }
         default -> throw new MalformedJsonException("unknown escape");
       };
+    }
+
+    /**
+     * The value of an RFC 8259 {@code HEXDIG}: ASCII {@code 0-9}, {@code a-f},
+     * {@code A-F}. RF11, since 00.85.00: the first NB05 reader used
+     * {@code Character.digit(c, 16)}, which also accepts the fullwidth and the
+     * other Unicode decimal digits that parsers following the RFC refuse, so a
+     * gateway or proxy on the same path read a different string (CWE-436).
+     *
+     * @return the value, or {@code -1} for any other character
+     */
+    private static int hexDigit(char c) {
+      if (c >= '0' && c <= '9') {
+        return c - '0';
+      }
+      if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+      }
+      if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+      }
+      return -1;
     }
 
     /** Skips a number, {@code true}, {@code false}, {@code null}, an object or an array. */

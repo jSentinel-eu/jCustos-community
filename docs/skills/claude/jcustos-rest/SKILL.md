@@ -159,7 +159,12 @@ Do this before anything else, and stop when it fails:
   threw `StackOverflowError` in the request thread - the connection
   closed without an answer. A body that is not one flat JSON object
   (duplicate key, unknown escape, raw control character, trailing
-  content) gives an empty map, which the handlers answer with 400. The
+  content) gives an empty map, which the handlers answer with 400. A
+  `\u` escape takes ASCII hex digits only, as RFC 8259 demands (RF11,
+  00.85.00): `Character.digit`, which the first NB05 reader used, also
+  reads fullwidth and other Unicode digits, so
+  `"ad\u<U+0660><U+0660><U+0666><U+0661>"` became `ada` there while a
+  gateway following the RFC saw a malformed string. The
   handlers bound user names and display names to
   `Json.MAX_FIELD_LENGTH` (256) characters and refuse a user name with
   a control character (400), as `demo-rest` does (SB74): at login
