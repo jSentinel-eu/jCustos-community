@@ -212,6 +212,65 @@ class PasswordResetRejectionAuditTest {
   }
 
   @Test
+  @DisplayName("NB04-1: a full reset-token store answers Blocked, publishes CAPACITY_EXCEEDED and throws nothing")
+  void issueFullStoreIsBlockedAndAudited() {
+    Fixture f = new Fixture();
+    f.register("alice", CredentialStatus.ACTIVE);
+    f.register("bob", CredentialStatus.ACTIVE);
+    f.register("carol", CredentialStatus.ACTIVE);
+    InMemoryResetTokenStore full = new InMemoryResetTokenStore(2, f.clock);
+    PasswordResetService service = new PasswordResetService(f.credentials, full,
+        new TokenDigestService(), f.hashingService, new PasswordInputValidator(),
+        PasswordInputPolicy.defaults(), f.lifecycle, f.clock, f.audit);
+    SelectorVerifierToken bobsLink = issued(service.issue("bob", TTL));
+    issued(service.issue("carol", TTL));
+
+    // Until 00.85.00 this threw IllegalStateException("credential/reset-token-store-capacity-exceeded").
+    ResetTokenCreationResult refused = service.issue("ALICE", TTL, "203.0.113.7");
+
+    assertSame(ResetTokenCreationResult.Blocked.INSTANCE, refused,
+        "the same answer as a throttled or disabled request (CWE-203)");
+    PasswordResetRejected rejected = f.onlyRejection();
+    assertEquals(PasswordResetRejected.Reason.CAPACITY_EXCEEDED, rejected.reason());
+    assertEquals("alice", rejected.subjectId(), "the account as the store names it");
+    assertEquals("", rejected.selector());
+    assertEquals(1, rejected.refusals());
+    assertTrue(full.findByUsername("alice").isEmpty(), "no link was stored for alice");
+    assertEquals(ResetTokenStatus.ISSUED,
+        full.findBySelector(bobsLink.selector()).orElseThrow().status(),
+        "the links of the other accounts stay valid");
+  }
+
+  @Test
+  @DisplayName("NB04-1: with the throttle, a full store is Blocked and counts as a failed attempt")
+  void issueFullStoreWithThrottleCountsAsFailure() {
+    Fixture f = new Fixture();
+    f.register("alice", CredentialStatus.ACTIVE);
+    f.register("bob", CredentialStatus.ACTIVE);
+    InMemoryResetTokenStore full = new InMemoryResetTokenStore(1, f.clock);
+    InMemoryAbuseDetectionService throttle =
+        new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), f.audit);
+    PasswordResetService service = new PasswordResetService(f.credentials, full,
+        new TokenDigestService(), f.hashingService, new PasswordInputValidator(),
+        PasswordInputPolicy.defaults(), f.lifecycle, f.clock, f.audit)
+        .withAbuseDetection(throttle);
+    issued(service.issue("bob", TTL, "198.51.100.1"));
+
+    List<ResetTokenCreationResult> results = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      results.add(service.issue("alice", TTL, "203.0.113.7"));
+    }
+
+    assertTrue(results.stream().allMatch(ResetTokenCreationResult.Blocked.INSTANCE::equals),
+        "every answer is Blocked, whether full or throttled: " + results);
+    List<PasswordResetRejected.Reason> reasons = f.rejections().stream()
+        .map(PasswordResetRejected::reason).distinct().toList();
+    assertTrue(reasons.contains(PasswordResetRejected.Reason.CAPACITY_EXCEEDED), reasons::toString);
+    assertTrue(reasons.contains(PasswordResetRejected.Reason.THROTTLED),
+        "the refused requests counted against the throttle: " + reasons);
+  }
+
+  @Test
   @DisplayName("SB23: consume() with a wrong verifier, an expired link and a spent link publishes VERIFIER_MISMATCH, EXPIRED, NOT_ISSUED")
   void consumeFailures() {
     Fixture f = new Fixture();

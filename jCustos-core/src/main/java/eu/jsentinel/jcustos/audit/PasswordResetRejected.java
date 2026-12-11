@@ -103,7 +103,16 @@ public record PasswordResetRejected(
     /** A concurrent consume claimed the link first. */
     CLAIM_LOST,
     /** The compare-and-swap on the stored hash lost against a concurrent change. */
-    UPDATE_CONFLICT
+    UPDATE_CONFLICT,
+    /**
+     * The reset-token store is full of other open links and the account holds none it could
+     * give up, so no link was issued (NB04-1, CWE-770). Until 00.85.00 the request failed with
+     * an {@link IllegalStateException} carrying the store's capacity-exceeded code instead; the
+     * caller now receives the same answer as for every other refusal (CWE-203).
+     *
+     * @since 00.85.00
+     */
+    CAPACITY_EXCEEDED
   }
 
   /** Validates the record components. */

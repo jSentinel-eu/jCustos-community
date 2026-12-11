@@ -141,7 +141,11 @@ reset refusals are bundled to at most one event a second per reason,
 account and selector: schedule `publishDueRefusalAudit()` once a minute and
 call `flushRefusalAudit()` on shutdown, or the last held-back counts are
 lost. Keep answering every refusal with the same generic response - the
-reason belongs in the audit trail, not in the HTTP answer.
+reason belongs in the audit trail, not in the HTTP answer. Since 00.85.00
+(NB04-1) a full reset-token store is such a refusal too: `issue` returns
+`Blocked` and audits the reason `CAPACITY_EXCEEDED` instead of throwing
+`IllegalStateException`, so drop any `catch` that turned that exception
+into a server error.
 
 ## Refresh-token store size (SB05)
 

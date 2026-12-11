@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.reset;
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.PasswordResetRejected;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
@@ -42,7 +43,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -156,7 +157,7 @@ class ResetIssueConcurrentSiblingsTest {
   }
 
   @Test
-  @DisplayName("a full store refuses the request and keeps the links of the other accounts")
+  @DisplayName("a full store answers Blocked (NB04-1) and keeps the links of the other accounts")
   void fullStoreRefusesWithoutRetiringAnything() {
     CredentialTestKit kit = new CredentialTestKit();
     kit.register("alice", "correct horse battery", CredentialStatus.ACTIVE);
@@ -167,10 +168,12 @@ class ResetIssueConcurrentSiblingsTest {
     assertInstanceOf(ResetTokenCreationResult.Created.class, reset.issue("bob", TTL));
     assertInstanceOf(ResetTokenCreationResult.Created.class, reset.issue("carol", TTL));
 
-    IllegalStateException full = assertThrows(IllegalStateException.class,
-        () -> reset.issue("alice", TTL));
-    assertEquals(InMemoryResetTokenStore.CAPACITY_NAMESPACE + "-capacity-exceeded",
-        full.getMessage());
+    // NB04-1 (CWE-203): Blocked like every other refusal, no IllegalStateException.
+    assertSame(ResetTokenCreationResult.Blocked.INSTANCE, reset.issue("alice", TTL));
+    assertTrue(kit.audit.events.stream()
+        .filter(PasswordResetRejected.class::isInstance).map(PasswordResetRejected.class::cast)
+        .anyMatch(event -> event.reason() == PasswordResetRejected.Reason.CAPACITY_EXCEEDED
+            && event.subjectId().equals("alice")), "the refusal is audited");
     assertEquals(1, openLinks(store, "bob"));
     assertEquals(1, openLinks(store, "carol"));
     assertTrue(store.findByUsername("alice").isEmpty());

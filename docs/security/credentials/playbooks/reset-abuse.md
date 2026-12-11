@@ -78,6 +78,16 @@ from that version on.
   tracked counters and an empty `subjectId`, and logged as a warning.
   It points to a spray across many names or addresses; legitimate
   users may have been refused during the phase.
+- A `PasswordResetRejected` with the reason `CAPACITY_EXCEEDED`
+  (since V00.85.00, NB04-1) means the reset-token store of
+  `credential.reset.PasswordResetService` was full of other open links
+  and refused a link to an account that held none; the caller received
+  the same `Blocked` answer as for every other refusal. Until V00.85.00
+  `issue` threw an `IllegalStateException` with the code
+  `credential/reset-token-store-capacity-exceeded` instead, which
+  adapters typically answered with a server error. A run of these
+  events points to a flood of requests across many accounts; legitimate
+  users are refused until open links expire or are consumed.
 - Confirm the cardinality and time window. A burst of 5 requests
   for the same account within 60 minutes is the default
   threshold; deployments may have tightened it.

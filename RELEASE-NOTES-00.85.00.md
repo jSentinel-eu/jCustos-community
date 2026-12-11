@@ -175,12 +175,24 @@ event is the address as counted. Counting is stricter, never looser; no migratio
 calls, so parallel requests left several links open. The new `ResetTokenStore.replaceOpenTokens(ResetTokenRecord)`
 (returns `Result<Integer, ResetTokenCapacityExceeded>`; experimental record) makes the new record the account's only
 `ISSUED` token and checks capacity in the same step. `InMemoryResetTokenStore` implements it under one lock; the
-default method for third-party stores saves first and then expires the others, so at most one link stays open. A
-full store still makes `issue` throw `IllegalStateException` (decision NB04-1), now before anything is retired and
-with the bare code as message. The new `ResetTokenStoreContract` in the persistence testkit checks the semantics,
-including 16 real threads. **Consumers:** custom stores override `replaceOpenTokens` atomically and run the
-contract; code that matched the full message `credential/reset-token-store-capacity-exceeded: <n>` now receives the
-code only (`startsWith` checks still match).
+default method for third-party stores saves first and then expires the others, so at most one link stays open. The
+new `ResetTokenStoreContract` in the persistence testkit checks the semantics, including 16 real threads.
+
+**A full store answers `Blocked` (decision NB04-1, option b, CWE-203, CWE-770).** Until this release a full store
+made `issue` throw `IllegalStateException` with the code `credential/reset-token-store-capacity-exceeded`; adapters
+typically answered it with a server error, which told the caller that the account exists and held no open link.
+`issue` now returns `ResetTokenCreationResult.Blocked`, the same variant as a throttled request or a disabled
+account, retires nothing and audits `PasswordResetRejected` with the new reason `CAPACITY_EXCEEDED` (bundled like
+every other reason). With a throttle the request still counts as a failed attempt.
+
+**Consumers - migration:** custom stores override `replaceOpenTokens` atomically and run the contract. Callers of
+`credential.reset.PasswordResetService.issue` remove any `catch (IllegalStateException)` that matched the capacity
+code - the exception is no longer thrown for a full store - and answer `Blocked` with their generic response, as
+they already do for the other variants. An exhaustive `switch` over `PasswordResetRejected.Reason` needs a branch
+for `CAPACITY_EXCEEDED`; audit dashboards that alert on a full store watch that reason instead of the exception.
+`ResetTokenCreationResult` gains no variant. The `accountlifecycle.PasswordResetService` path, which `demo-rest`
+uses, already answered a full store with `TokenRequestRefusal.CapacityExceeded` and is unchanged; no demo or skill
+template caught the exception, so none needs re-rendering.
 
 ### HIBP accepts only well-formed range responses (SB70, CWE-636, CWE-754, CWE-20)
 
@@ -565,7 +577,6 @@ Each of these decision items is open for the maintainer; the release implements 
 | Item | Question | Implemented option |
 |---|---|---|
 | SB68-1 | How should the keys `security.bootstrap.attempts.*` take effect? | (a) Documented: they are read only through `LoginAttemptConfigurationLoader.forBootstrap()`; `bootstrapKeysSet()` prepares a later finding |
-| NB04-1 | Full reset-token store: keep the exception or answer `Blocked`? | (a) `IllegalStateException` with the capacity code kept, to be unified with ER07-B in 00.86.00 |
 | SB73-NB03 | Should `demo-rest` still return the reset token behind a development switch? | (a) Switch kept, off by default, with a start-up warning |
 | SA12-2-D2 | Stage 2: do enterprise modules started after the bootstrap refuse to start? | (a) Report only; `activate` never throws (enterprise) |
 | SA12-2-D3 | Stage 2: how does DEVELOPMENT behave without a licence? | (a) DEVELOPMENT stays a warning (enterprise) |
@@ -581,7 +592,8 @@ Each of these decision items is open for the maintainer; the release implements 
 
 Decided on 11 December 2026 and implemented as decided (see the F26 section): F26-1 (c) `resolve` replaced by
 `mac`, F26-2 (c) store mode as the default of `fromKeyStore`, F26-3 (c) the operator confirms the key length,
-RF05-1 (b) opt-in `requireStoreComputation()`, RF05-2 (c) only `SunPKCS11` plus `trustTokenProvider(name)`.
+RF05-1 (b) opt-in `requireStoreComputation()`, RF05-2 (c) only `SunPKCS11` plus `trustTokenProvider(name)`;
+NB04-1 (b) a full reset-token store answers `Blocked` and is audited as `CAPACITY_EXCEEDED` (see the NB04 section).
 
 ## Known limitations / not in this release
 
@@ -627,8 +639,10 @@ this release only with a later monthly deploy. Before deploying, check:
 - **Sessions (SB71, SB91):** `SweepingSessionStore` no longer idle-expires records — use `withRecordIdleExpiry(..)`
   if you maintain `lastActivityAt`; hand-wired Vaadin version enforcers call
   `VersionEnforcement.markRegistered(service)` or use the starter.
-- **Reset tokens (NB04):** custom `ResetTokenStore`s override `replaceOpenTokens` atomically and run
-  `ResetTokenStoreContract`; the capacity exception message is now the bare code.
+- **Reset tokens (NB04, NB04-1):** custom `ResetTokenStore`s override `replaceOpenTokens` atomically and run
+  `ResetTokenStoreContract`. A full store no longer makes `credential.reset.PasswordResetService.issue` throw
+  `IllegalStateException`; it returns `Blocked` and audits `PasswordResetRejected` with `CAPACITY_EXCEEDED`. Remove
+  catches of the capacity code and add the reason to exhaustive switches.
 - **Pepper (F26, breaking):** `PepperService.resolve(keyId)` is replaced by `containsKey(keyId)` and
   `mac(keyId, input)`; `PepperReference` is `(keyId, PepperMac mac)` without key bytes. `fromKeyStore(..)` defaults
   to store mode and needs `.confirmKeyLength(256)`, or `.copyKeys()` for the copy mode of 00.84. Exhaustive switches

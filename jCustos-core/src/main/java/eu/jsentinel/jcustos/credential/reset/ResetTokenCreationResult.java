@@ -59,6 +59,12 @@ public sealed interface ResetTokenCreationResult
    * ({@link PasswordResetService#withAbuseDetection}) — the request was
    * refused by it (JS-SEC-121, CWE-799). A throttled request yields this
    * variant for unknown usernames as well, and it retires no open link.
+   *
+   * <p>Since 00.85.00 (NB04-1, CWE-203, CWE-770) a reset-token store that is
+   * full of other open links also yields this variant instead of an
+   * {@link IllegalStateException}; nothing is retired and the refusal is
+   * audited with the reason {@code CAPACITY_EXCEEDED}. An exhaustive
+   * {@code switch} over the result needs no new branch.</p>
    */
   record Blocked() implements ResetTokenCreationResult {
     public static final Blocked INSTANCE = new Blocked();

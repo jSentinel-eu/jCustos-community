@@ -92,10 +92,14 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@link ResetTokenStore#replaceOpenTokens(ResetTokenRecord)}. Before, they
  * were two steps without a common lock, so concurrent requests for one account
  * that the throttle admitted could each leave their link open. A store full of
- * other open links now refuses before anything is retired, and the request
- * fails with an {@link IllegalStateException} carrying the store's
- * capacity-exceeded code, as it did before; the link the owner already holds
- * stays valid.</p>
+ * other open links now refuses before anything is retired; the link the owner
+ * already holds stays valid. Since 00.85.00 (NB04-1, CWE-203, CWE-770) such a
+ * request is answered with {@link ResetTokenCreationResult.Blocked} and audited
+ * as {@link PasswordResetRejected} with
+ * {@link PasswordResetRejected.Reason#CAPACITY_EXCEEDED}; until then it failed
+ * with an {@link IllegalStateException} carrying the store's capacity-exceeded
+ * code, which adapters typically turned into a server error that differed from
+ * the generic answer of every other refusal.</p>
  *
  * <p>A reset request is unauthenticated, so it must not take anything away
  * from the account's owner (JS-SEC-121, CWE-645, CWE-640). Since 00.84.00 the
@@ -467,6 +471,17 @@ public final class PasswordResetService implements HasLogger {
    * way back from {@code RESET_PENDING} to {@code COMPROMISED} keeps its link
    * as before.</p>
    *
+   * <p>A reset-token store that is full of other open links refuses to store
+   * the link of an account that holds none (NB04): the result is
+   * {@link ResetTokenCreationResult.Blocked}, nothing is retired, and
+   * {@link PasswordResetRejected} with
+   * {@link PasswordResetRejected.Reason#CAPACITY_EXCEEDED} is audited. Since
+   * 00.85.00 (NB04-1, CWE-203) this replaces the
+   * {@link IllegalStateException} with the store's capacity-exceeded code, so
+   * a full store is no longer visible to the caller as a different answer.
+   * With a throttle the request counts as a failed attempt, as it did when it
+   * threw.</p>
+   *
    * @param username      the credential's username; non-null
    * @param ttl           lifetime of the link; positive
    * @param clientAddress resolved client address for the per-address
@@ -581,8 +596,12 @@ public final class PasswordResetService implements HasLogger {
     // retired the siblings they saw and then stored their own link, so several
     // links stayed open. A full store refuses without retiring anything.
     Result<Integer, ResetTokenCapacityExceeded> stored = resetStore.replaceOpenTokens(record);
-    if (stored instanceof Result.Failure<Integer, ResetTokenCapacityExceeded> full) {
-      throw new IllegalStateException(full.error().code());
+    if (stored.isFailure()) {
+      // NB04-1 (CWE-203, CWE-770): the same Blocked as every other refusal - an
+      // exception here surfaced as a server error that told the caller that the
+      // account exists and held no open link. The reason goes to the audit.
+      refused(now, account, null, PasswordResetRejected.Reason.CAPACITY_EXCEEDED);
+      return ResetTokenCreationResult.Blocked.INSTANCE;
     }
 
     // The status is read again after the token is stored. JS-SEC-121: a
