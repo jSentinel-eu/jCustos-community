@@ -16,12 +16,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * applications rendered from the {@code jcustos-rest-persistence} skill only if its
  * {@code RestServer.java.tmpl}, rendered with the demo's slot values, equals the demo source
  * byte for byte.
+ *
+ * <p>RF07: likewise {@code KeyDerivationOutsideTheLockTest} speaks for the rendered
+ * {@code PersistentUserDirectory.java.tmpl} only if it equals the demo's directory.
  */
-@DisplayName("SB37 — the jcustos-rest-persistence RestServer template renders to the tested demo source")
+@DisplayName("SB37, RF07 — the jcustos-rest-persistence templates render to the tested demo sources")
 class PersistenceSkillTemplateParityTest {
 
   private static final Path SOURCE = Path.of("src", "main", "java", "eu", "jsentinel", "jcustos",
       "demo", "skill", "rest", "RestServer.java");
+  private static final Path DIRECTORY_SOURCE = Path.of("src", "main", "java", "eu", "jsentinel",
+      "jcustos", "demo", "skill", "rest", "security", "model", "PersistentUserDirectory.java");
 
   @Test
   void restServerTemplateRendersToTheDemoSource() throws IOException {
@@ -33,6 +38,17 @@ class PersistenceSkillTemplateParityTest {
         .replace("{{BOOTSTRAP_PROFILE}}", "DEVELOPMENT");
     assertEquals(rendered, Files.readString(SOURCE),
         "RestServer.java.tmpl and the demo's RestServer.java differ - regenerate the template from the demo");
+  }
+
+  @Test
+  void persistentUserDirectoryTemplateRendersToTheDemoSource() throws IOException {
+    String rendered = Files.readString(skillsDirectory().resolve("jcustos-rest-persistence")
+            .resolve("references").resolve("PersistentUserDirectory.java.tmpl"))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.rest")
+        .replace("{{SUBJECT_TYPE}}", "User");
+    assertEquals(rendered, Files.readString(DIRECTORY_SOURCE),
+        "PersistentUserDirectory.java.tmpl and the demo's PersistentUserDirectory.java differ"
+            + " - regenerate the template from the demo");
   }
 
   /**

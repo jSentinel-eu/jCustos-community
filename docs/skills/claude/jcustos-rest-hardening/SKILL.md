@@ -172,7 +172,10 @@ all handlers on one dispatcher thread: one held-back login body blocked
 every other request, and every Argon2id derivation and every HIBP lookup
 of `PasswordPreflight` held up all other requests while it ran. Logins
 now run in parallel, so the KDF limiter below and the login-attempt policy's
-credential-check gate decide how many derivations run at once.
+credential-check gate decide how many derivations run at once. The
+`PersistentUserDirectory` of layer 2 derives no key under its lock (RF07),
+so a user creation, a password change or a rehash on login does not make
+other logins wait.
 
 ## Audit log level (SB67)
 

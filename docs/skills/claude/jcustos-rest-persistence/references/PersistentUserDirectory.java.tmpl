@@ -67,6 +67,18 @@ import java.util.stream.Stream;
  * {@link #isCredentialVersionCurrent(VerifiedLogin)} lets a login find out
  * whether either changed while the key derivation was running.
  *
+ * <p>No key derivation runs under the directory's lock (RF07, CWE-400),
+ * since 00.85.00: the REST server runs its handlers in parallel, and every
+ * login reads its account under that lock. {@link #addUser},
+ * {@link #createUser} and {@link #changePassword} check the name or id under
+ * the lock, derive the hash outside it and check again before they save it.
+ * A password change is saved only for the account it was asked for: not
+ * when that account was deleted meanwhile, nor when another account was
+ * added under its id. An outdated hash is derived outside the lock and saved
+ * only over the hash that was verified. Saving a change still happens under
+ * the lock, so what is in effect is what is stored (SB77); the audit events
+ * of these calls are published once the lock is released.
+ *
  * <p>Compared to the previous {@code users.ser}-based design this
  * avoids Java serialization entirely — neither {@link {{SUBJECT_TYPE}}}
  * nor {@link StoredUser} needs to implement
@@ -93,6 +105,13 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
   private final Map<Long, Long> credentialVersions = new HashMap<>();
   /** The last credential version handed out. Guarded by {@code this}. */
   private long credentialSequence;
+  /**
+   * The generation of each account (RF07): the credential version it got
+   * when it was loaded or added. Password and role changes keep it, a saved
+   * deletion drops it, so an account added again under the same id never
+   * has the generation of the one before. Guarded by {@code this}.
+   */
+  private final Map<Long, Long> generations = new HashMap<>();
 
   /** Hashes through the pipeline the bootstrap configured. */
   public PersistentUserDirectory(UserDirectoryPersistence persistence) {
@@ -115,6 +134,7 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
       byUsername.put(entry.getKey(), entry.getValue());
       byId.put(entry.getValue().user().id(), entry.getValue().user());
       credentialVersions.put(entry.getValue().user().id(), ++credentialSequence);
+      generations.put(entry.getValue().user().id(), credentialSequence);
       highest = Math.max(highest, entry.getValue().user().id());
     }
     this.highestIssuedId = highest;
@@ -203,17 +223,24 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
    * new parameters (bcrypt: longer than 71 bytes or containing U+0000,
    * JS-SEC-133) — such a user has to choose a new password. A new hash that
    * cannot be saved is not put in place either, so memory and storage keep
-   * the same hash (SB77).
+   * the same hash (SB77). RF07: the new hash is derived outside the lock and
+   * saved only when the account still holds the hash that was verified.
    */
-  private synchronized void rehash(String username, StoredUser stored, char[] raw,
-                                   PasswordHashingService service,
-                                   CredentialVerificationResult.Verified verified,
-                                   RehashDecision.Required required) {
+  private void rehash(String username, StoredUser stored, char[] raw,
+                      PasswordHashingService service,
+                      CredentialVerificationResult.Verified verified,
+                      RehashDecision.Required required) {
     try {
       PasswordHashResult fresh = service.hash(raw);
-      if (byUsername.get(username) == stored) {
-        commit(next -> next.put(username, new StoredUser(stored.user(), fresh.encodedHash())),
-            highestIssuedId);
+      boolean replaced;
+      synchronized (this) {
+        replaced = byUsername.get(username) == stored;
+        if (replaced) {
+          commit(next -> next.put(username, new StoredUser(stored.user(), fresh.encodedHash())),
+              highestIssuedId);
+        }
+      }
+      if (replaced) {
         auditRehash(username, verified, required, fresh);
       }
     } catch (RuntimeException failure) {
@@ -238,42 +265,66 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
         .anyMatch(stored -> stored.user().roles().contains(AuthorizationRole.ADMIN));
   }
 
+  /**
+   * SB38: refuses a taken name; the id is drawn from the highest id ever held
+   * when the account is saved. RF07: the hash is derived outside the lock,
+   * and {@code UserCreated} is audited once the lock is released.
+   */
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> createUser(String username,
-                                                                 String plaintextPassword,
-                                                                 String name,
-                                                                 Set<AuthorizationRole> roles) {
+  public Result<{{SUBJECT_TYPE}}, UserDirectoryError> createUser(String username,
+                                                     String plaintextPassword,
+                                                     String name,
+                                                     Set<AuthorizationRole> roles) {
+    Objects.requireNonNull(username);
+    Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(name, "name");
     Objects.requireNonNull(roles, "roles");
     EnumSet<AuthorizationRole> roleSet = EnumSet.noneOf(AuthorizationRole.class);
     roleSet.addAll(roles);
-    return addUser(username, plaintextPassword, new {{SUBJECT_TYPE}}(highestIssuedId + 1, name, roleSet));
+    synchronized (this) {
+      if (byUsername.containsKey(username)) {
+        return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+      }
+    }
+    String hash = hashOf(plaintextPassword);
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> stored;
+    Instant at;
+    synchronized (this) {
+      stored = store(username, hash, new {{SUBJECT_TYPE}}(highestIssuedId + 1, name, roleSet));
+      at = Instant.now(Clock.systemUTC());
+    }
+    return auditCreated(stored, username, at);
   }
 
   /**
    * SB38: refuses a taken name or id before hashing; an existing account,
-   * its hash and its tokens are never replaced.
+   * its hash and its tokens are never replaced. RF07: the hash is derived
+   * outside the lock, and the name and id are checked again before the
+   * account is saved, in case a parallel request took them meanwhile;
+   * {@code UserCreated} is audited once the lock is released.
    */
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> addUser(String username,
-                                                              String plaintextPassword,
-                                                              {{SUBJECT_TYPE}} user) {
+  public Result<{{SUBJECT_TYPE}}, UserDirectoryError> addUser(String username,
+                                                  String plaintextPassword,
+                                                  {{SUBJECT_TYPE}} user) {
     Objects.requireNonNull(username);
     Objects.requireNonNull(plaintextPassword);
     Objects.requireNonNull(user);
     Objects.requireNonNull(user.id(), "user.id");
-    if (byUsername.containsKey(username)) {
-      return Result.failure(UserDirectoryError.USERNAME_TAKEN);
+    synchronized (this) {
+      Optional<UserDirectoryError> taken = takenBy(username, user.id());
+      if (taken.isPresent()) {
+        return Result.failure(taken.get());
+      }
     }
-    if (byId.containsKey(user.id())) {
-      return Result.failure(UserDirectoryError.ID_TAKEN);
+    String hash = hashOf(plaintextPassword);
+    Result<{{SUBJECT_TYPE}}, UserDirectoryError> stored;
+    Instant at;
+    synchronized (this) {
+      stored = store(username, hash, user);
+      at = Instant.now(Clock.systemUTC());
     }
-    String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
-    commit(next -> next.put(username, new StoredUser(user, hash)),
-        Math.max(highestIssuedId, user.id()));
-    credentialVersions.put(user.id(), ++credentialSequence);
-    audit(new UserCreated(Instant.now(Clock.systemUTC()), username, firstRoleOf(user), null));
-    return Result.success(user);
+    return auditCreated(stored, username, at);
   }
 
   @Override
@@ -287,21 +338,44 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     commit(next -> next.put(username, new StoredUser(user, passwordHash)),
         Math.max(highestIssuedId, user.id()));
     credentialVersions.put(user.id(), ++credentialSequence);
+    generations.put(user.id(), credentialSequence);
   }
 
+  /**
+   * RF07: the hash is derived outside the lock; the change is saved only
+   * when the account it was asked for still exists - not deleted meanwhile,
+   * and not replaced by another account added under the same id - otherwise
+   * it is refused with {@link UserDirectoryError#UNKNOWN_USER}. A role change
+   * meanwhile does not refuse it. {@code PasswordChanged} is audited once the
+   * lock is released.
+   */
   @Override
-  public synchronized Result<{{SUBJECT_TYPE}}, UserDirectoryError> changePassword(Long id, String plaintextPassword) {
+  public Result<{{SUBJECT_TYPE}}, UserDirectoryError> changePassword(Long id, String plaintextPassword) {
     Objects.requireNonNull(plaintextPassword, "plaintextPassword");
-    Optional<String> username = usernameOf(id);
-    if (username.isEmpty()) {
+    Long generation;
+    synchronized (this) {
+      generation = usernameOf(id).isPresent() ? generations.get(id) : null;
+    }
+    if (generation == null) {
       return Result.failure(UserDirectoryError.UNKNOWN_USER);
     }
-    {{SUBJECT_TYPE}} user = byId.get(id);
-    String hash = hashing.get().hash(plaintextPassword.toCharArray()).encodedHash();
-    commit(next -> next.put(username.get(), new StoredUser(user, hash)), highestIssuedId);
-    // SB38-C: a login that checked the old password hands out no token
-    credentialVersions.put(id, ++credentialSequence);
-    audit(new PasswordChanged(Instant.now(Clock.systemUTC()), username.get()));
+    String hash = hashOf(plaintextPassword);
+    String username;
+    {{SUBJECT_TYPE}} user;
+    Instant at;
+    synchronized (this) {
+      Optional<String> current = usernameOf(id);
+      if (current.isEmpty() || !generation.equals(generations.get(id))) {
+        return Result.failure(UserDirectoryError.UNKNOWN_USER);
+      }
+      username = current.get();
+      user = byId.get(id);
+      commit(next -> next.put(username, new StoredUser(user, hash)), highestIssuedId);
+      // SB38-C: a login that checked the old password hands out no token
+      credentialVersions.put(id, ++credentialSequence);
+      at = Instant.now(Clock.systemUTC());
+    }
+    audit(new PasswordChanged(at, username));
     return Result.success(user);
   }
 
@@ -318,6 +392,8 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     commit(next -> next.values().removeIf(stored -> stored.user().equals(current)), highestIssuedId);
     // SB38-C: a login that checked the password meanwhile hands out no token
     credentialVersions.remove(id);
+    // RF07: a password change that read this account is not applied to a successor
+    generations.remove(id);
     username.ifPresent(name -> audit(new UserDeleted(Instant.now(Clock.systemUTC()), name, null)));
     return Result.success(current);
   }
@@ -420,6 +496,59 @@ public final class PersistentUserDirectory implements UserDirectory, HasLogger {
     byUsername.keySet().retainAll(next.keySet());
     byId.putAll(nextById);
     byId.keySet().retainAll(nextById.keySet());
+  }
+
+  /**
+   * Derives the hash of {@code plaintextPassword} - the key derivation the
+   * callers run outside the lock (RF07) - and clears the copy of the password.
+   */
+  private String hashOf(String plaintextPassword) {
+    char[] raw = plaintextPassword.toCharArray();
+    try {
+      return hashing.get().hash(raw).encodedHash();
+    } finally {
+      Arrays.fill(raw, '\0');
+    }
+  }
+
+  /** The reason {@code username} or {@code id} cannot be added (SB38), or empty. The caller holds the lock. */
+  private Optional<UserDirectoryError> takenBy(String username, Long id) {
+    if (byUsername.containsKey(username)) {
+      return Optional.of(UserDirectoryError.USERNAME_TAKEN);
+    }
+    if (byId.containsKey(id)) {
+      return Optional.of(UserDirectoryError.ID_TAKEN);
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Saves an account whose hash was derived outside the lock, unless its
+   * name or id was taken meanwhile (SB38, RF07). The caller holds the lock
+   * and audits the creation through {@link #auditCreated} once it is released.
+   */
+  private Result<{{SUBJECT_TYPE}}, UserDirectoryError> store(String username, String hash, {{SUBJECT_TYPE}} user) {
+    Optional<UserDirectoryError> taken = takenBy(username, user.id());
+    if (taken.isPresent()) {
+      return Result.failure(taken.get());
+    }
+    commit(next -> next.put(username, new StoredUser(user, hash)),
+        Math.max(highestIssuedId, user.id()));
+    credentialVersions.put(user.id(), ++credentialSequence);
+    generations.put(user.id(), credentialSequence);
+    return Result.success(user);
+  }
+
+  /**
+   * Audits a saved account as {@code UserCreated}, stamped with {@code at} -
+   * the time it was saved - outside the lock (RF07), and returns {@code stored}.
+   */
+  private static Result<{{SUBJECT_TYPE}}, UserDirectoryError> auditCreated(Result<{{SUBJECT_TYPE}}, UserDirectoryError> stored,
+                                                               String username, Instant at) {
+    if (stored.isSuccess()) {
+      audit(new UserCreated(at, username, firstRoleOf(stored.getOrThrow()), null));
+    }
+    return stored;
   }
 
   private static void replace(Map<String, StoredUser> accounts, {{SUBJECT_TYPE}} oldUser, {{SUBJECT_TYPE}} newUser) {

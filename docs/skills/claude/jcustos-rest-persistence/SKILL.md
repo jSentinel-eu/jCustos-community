@@ -169,6 +169,19 @@ loopback interface only. The same applies to the hardening layer,
 which keeps this `RestServer`. Applications rendered before 00.85.00
 take over `RestServer`, the layer-1 `Router` and `RequestDeadline`.
 
+With parallel handlers, `PersistentUserDirectory` derives no key while
+holding its lock (RF07, 00.85.00): `addUser`, `createUser` and
+`changePassword` check the name or id under the lock, hash outside it
+and check again before they save. A password change is saved only for
+the account it was asked for: one deleted meanwhile, or deleted and
+added again under the same id, answers 404 and is neither revived nor
+given the new password. A login that replaces an outdated hash derives
+it outside the lock and saves it only over the hash it verified. Only
+the save itself runs under the lock, so what is in effect is what is
+stored (SB77); `UserCreated` and `PasswordChanged` are audited once the
+lock is released. Applications rendered from an earlier 00.85.00
+snapshot take over `PersistentUserDirectory`.
+
 ## Account uniqueness across restarts (SB38)
 
 `PersistentUserDirectory` follows the layer-1 contract of

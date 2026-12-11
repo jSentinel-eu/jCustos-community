@@ -137,9 +137,17 @@ Do this before anything else, and stop when it fails:
   and a malformed or contradictory `Content-Length` with 400; these
   answers close the connection. Handlers now run in parallel: the user
   directory decides every check-and-change under its own lock (SB38),
-  and the `Router` keeps the request's state in exchange attributes,
-  which the JDK keeps per exchange - `RestServer.start` refuses
-  `-Djdk.httpserver.attributes=context`, which would share them.
+  but derives no key while holding it (RF07, 00.85.00) - `addUser`,
+  `createUser` and `changePassword` check the name or id under the lock,
+  hash outside it and check again before they store, so a user creation
+  or password change does not hold up every login for a KDF run. A
+  password change is stored only for the account it was asked for: one
+  deleted meanwhile, or deleted and added again under the same id,
+  answers 404. Applications rendered from an earlier 00.85.00 snapshot
+  take over `InMemoryUserDirectory`. The `Router` keeps the request's
+  state in exchange attributes, which the JDK keeps per exchange -
+  `RestServer.start` refuses `-Djdk.httpserver.attributes=context`,
+  which would share them.
   Applications rendered before 00.85.00 take over `RestServer`,
   `Router` and the new `RequestDeadline` from this version, or set an
   executor, a request time limit and a body limit in their own server.

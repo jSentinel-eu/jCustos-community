@@ -1294,11 +1294,26 @@ Muster in `demo-rest` hat SB74 behoben.
   dessen Sperre. Der `Router` hält den Zustand einer Anfrage in Austausch-Attributen, die das
   JDK je Austausch führt; `RestServer.start` verweigert deshalb den Start mit
   `-Djdk.httpserver.attributes=context`, der sie zwischen parallelen Anfragen teilen würde.
+- Unter der Sperre des Benutzerverzeichnisses läuft keine Schlüsselableitung mehr (RF07,
+  CWE-400). `addUser`, `createUser` und `changePassword` von `InMemoryUserDirectory` und
+  `PersistentUserDirectory` prüfen Name bzw. Id unter der Sperre, berechnen den Hash außerhalb
+  und prüfen vor dem Speichern erneut (bei zwischenzeitlicher Änderung `USERNAME_TAKEN`,
+  `ID_TAKEN` bzw. `UNKNOWN_USER`). Eine Passwortänderung gilt nur dem Konto, für das sie
+  angefordert wurde: Wird es währenddessen gelöscht oder gelöscht und unter derselben Id neu
+  angelegt, antwortet `PUT /api/users/{id}/password` mit `404`, ohne das Konto
+  wiederherzustellen oder das Passwort des neuen Kontos zu ändern; eine Rollenänderung in der
+  Zwischenzeit verhindert sie nicht. Das Ersetzen eines veralteten Hashes bei der Anmeldung
+  berechnet ihn in `PersistentUserDirectory` ebenfalls außerhalb und speichert ihn nur über dem
+  geprüften Hash. Die Audit-Ereignisse `UserCreated` und `PasswordChanged` werden nach dem
+  Freigeben der Sperre veröffentlicht. Zuvor wartete jede Anmeldung, die ihr Konto seit SB38-C
+  unter dieser Sperre liest, auf die Schlüsselableitung (und den Speichervorgang) einer
+  parallelen Benutzeranlage, Passwortänderung oder Hash-Erneuerung.
 
 Migration: keine Bibliotheks-API betroffen; `RestServer.start(int)` und `stop()` behalten ihre
 Signatur. Aus einer älteren Skill-Vorlage erzeugte Anwendungen übernehmen `RestServer`,
-`Router` und `RequestDeadline` neu oder setzen im eigenen Server einen Executor, eine
-Anfragefrist und eine Rumpf-Obergrenze. Clients mit Rümpfen über 64 KiB erhalten `413`.
+`Router`, `RequestDeadline` und `InMemoryUserDirectory` bzw. `PersistentUserDirectory` neu
+oder setzen im eigenen Server einen Executor, eine Anfragefrist und eine Rumpf-Obergrenze.
+Clients mit Rümpfen über 64 KiB erhalten `413`.
 
 ### `demo-vaadin-rest-client`: ein Widerruf am Backend erreicht die Vaadin-Schicht (seit V00.85.00)
 
