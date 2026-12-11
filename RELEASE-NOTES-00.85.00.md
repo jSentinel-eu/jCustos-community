@@ -10,13 +10,17 @@ login throttle that a restart reset, a range check that took any HTML page for a
 passed stores which lose revocations. SB81 concerns the enterprise licence-issuing script only, and the stage-2
 licence enforcement lives in the enterprise edition; both are described in the enterprise release notes.
 
-Where a finding left a design choice open, this release implements the recommended backward-compatible option.
-Those decisions remain open for the maintainer and are listed under "Open decisions"; a later release may change
-the behaviour where one of them is decided differently. Four behaviour changes were decided by the maintainer
-before implementation (E1 for SB69, E2 for SB82, E3 for SB66, E4 for SB38-C); they are intended and carry
-migration notes. Five pepper decisions of 11 December 2026 (F26-1, F26-2, F26-3, RF05-1, RF05-2) change the
-pepper SPI incompatibly and make store mode the default of `KeyStorePepperService.fromKeyStore`; see the F26
-section and "Upgrading".
+Four behaviour changes were decided by the maintainer before implementation (E1 for SB69, E2 for SB82, E3 for
+SB66, E4 for SB38-C); they are intended and carry migration notes. Where a finding left a further design choice
+open, the release first implemented the recommended option. On 11 December 2026 the maintainer decided nineteen of
+these decisions (see "Open decisions"), and the follow-up items DE01 to DE04 implement those that differ from what
+had been built: five pepper decisions (F26-1, F26-2, F26-3, RF05-1, RF05-2) change the pepper SPI incompatibly and
+make store mode the default of `KeyStorePepperService.fromKeyStore` (DE04); a full reset-token store answers
+`Blocked` (NB04-1, DE01); and in the enterprise edition modules that come up after the bootstrap are refused in
+stage 2 (SA12-2-D2, DE02) and a licence is reported 30 days before it expires (SA12-2-D4, DE03). Backup-1 moves a
+backup service over all storages to 00.87.00. A second exit review over this follow-up delta found seven further
+points (RF08 to RF14), all fixed in this release. Four decisions remain open; the release implements their
+recommended option. See the sections named and "Upgrading".
 
 Community and enterprise are released together as 00.85.00. The release appears on `repo.jsentinel.eu` on the day
 it is made and reaches Maven Central only with a later monthly deploy.
@@ -178,21 +182,28 @@ calls, so parallel requests left several links open. The new `ResetTokenStore.re
 default method for third-party stores saves first and then expires the others, so at most one link stays open. The
 new `ResetTokenStoreContract` in the persistence testkit checks the semantics, including 16 real threads.
 
-**A full store answers `Blocked` (decision NB04-1, option b, CWE-203, CWE-770).** Until this release a full store
-made `issue` throw `IllegalStateException` with the code `credential/reset-token-store-capacity-exceeded`; adapters
-typically answered it with a server error, which told the caller that the account exists and held no open link.
-`issue` now returns `ResetTokenCreationResult.Blocked`, the same variant as a throttled request or a disabled
-account, retires nothing and audits `PasswordResetRejected` with the new reason `CAPACITY_EXCEEDED` (bundled like
-every other reason). With a throttle the request still counts as a failed attempt.
+**Consumers:** custom stores override `replaceOpenTokens` atomically and run the contract.
 
-**Consumers - migration:** custom stores override `replaceOpenTokens` atomically and run the contract. Callers of
-`credential.reset.PasswordResetService.issue` remove any `catch (IllegalStateException)` that matched the capacity
-code - the exception is no longer thrown for a full store - and answer `Blocked` with their generic response, as
-they already do for the other variants. An exhaustive `switch` over `PasswordResetRejected.Reason` needs a branch
-for `CAPACITY_EXCEEDED`; audit dashboards that alert on a full store watch that reason instead of the exception.
-`ResetTokenCreationResult` gains no variant. The `accountlifecycle.PasswordResetService` path, which `demo-rest`
-uses, already answered a full store with `TokenRequestRefusal.CapacityExceeded` and is unchanged; no demo or skill
-template caught the exception, so none needs re-rendering.
+### A full reset-token store answers `Blocked` and is audited (DE01, decision NB04-1 option b, CWE-203, CWE-770)
+
+When `ResetTokenStore.replaceOpenTokens` refused with `ResetTokenCapacityExceeded`,
+`credential.reset.PasswordResetService.issue` threw `IllegalStateException` with the code
+`credential/reset-token-store-capacity-exceeded`. Adapters typically answered it with a server error, which differed
+from the generic answer to every other refusal and told the caller that the account exists and held no open link.
+Decided on 11 December 2026 (option b): `issue` now returns `ResetTokenCreationResult.Blocked.INSTANCE`, the same
+variant as a throttled request or a disabled account, retires nothing and audits `PasswordResetRejected` with the
+new reason `CAPACITY_EXCEEDED` (appended at the end of the enum, `@since 00.85.00`). The event is bundled per reason,
+account and selector like every other reason. With a throttle configured the request still counts as a failed
+attempt, as it did when it threw. `ResetTokenCreationResult` gains no variant.
+
+**Consumers - migration:** callers of `credential.reset.PasswordResetService.issue` remove any
+`catch (IllegalStateException)` that matched the capacity code - the exception is no longer thrown for a full
+store - and answer `Blocked` with their generic response, as they already do for the other variants. An exhaustive
+`switch` over `PasswordResetRejected.Reason` needs a branch for `CAPACITY_EXCEEDED`; alerting on a full store
+watches that audit reason instead of the exception. The `accountlifecycle.PasswordResetService` path, which
+`demo-rest` uses, already answered a full store with `TokenRequestRefusal.CapacityExceeded` and is unchanged; no
+demo or skill template caught the exception, so none needs re-rendering. The reset-abuse playbook and the
+audit-review checklist name the new reason.
 
 ### HIBP accepts only well-formed range responses (SB70, CWE-636, CWE-754, CWE-20)
 
@@ -225,13 +236,8 @@ Until 00.84.x `PepperService` handed out key bytes (`resolve(keyId)`) and the HM
 - **F26-3 (c), fail closed:** store mode cannot read the length of a key that never leaves its token. The operator
   confirms it with `Builder.confirmKeyLength(bits)` (at least 256, `KeyStorePepperService.MIN_KEY_BITS`); without it
   `load()` fails in store mode before the store is read. The value is recorded in the `pepper/keys-loaded` line, not
-  verified. It replaces the length check only for such a key (RF08): a key the store releases — every key of a
-  software key store (PKCS12, JCEKS, BCFKS, BKS), an extractable PKCS#11 key — is read once at `load()` and refused
-  when it is shorter than 32 bytes, whatever length was confirmed, as in copy mode and in 00.84. The value is read
-  from a second key object fetched for the check and then dropped, never from the handle the service keeps:
-  `SunPKCS11` caches an extractable key's value in the key object that was asked for it and never clears it, so the
-  kept handle holds no copy while the token computes the tags (CWE-316). The cache in the dropped object cannot be
-  zeroed and stays on the heap until it is collected, as with every load in copy mode.
+  verified. It replaces the length check only for a key that never leaves its token; a key the store releases is
+  still measured (RF08, see below). Copy mode keeps its own length check.
 - **RF05-1 (b):** the opt-in `Builder.requireStoreComputation()` (off by default) makes `load()` fail when the tag
   would be computed in the JVM instead of logging WARN `pepper/keystore-hmac-in-jvm`.
 - **RF05-2 (c):** `computesInStore()` answers true only for a `PKCS11` key store whose own provider is the JDK's
@@ -245,15 +251,8 @@ Hashes are unchanged: the tag is the same HMAC-SHA-256 as in 00.84, so stored ha
 that cannot compute a tag fails closed: verification answers `TEMPORARILY_UNAVAILABLE` with the new
 `InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE`, `hash(..)` throws `PepperUnavailableException`, a
 password change is refused — never "wrong password" and never a hash without pepper. Handles are taken once at
-`load()`; after a token is re-inserted the application must restart.
-
-Since the pipeline no longer computes the tag itself, it checks the length of the tag a source answers with
-(exit review RF09): `PepperApplicator` accepts a successful `mac` only as exactly `PepperApplicator.TAG_BYTES`
-(32) bytes and zeroes and refuses a shorter or longer one; `DefaultPasswordHashingService` records it as
-`PepperMacFailure.KEY_REJECTED`, so `hash(..)` throws `IllegalStateException` and verification answers
-`VERIFICATION_FAILED_PROVIDER_ERROR`, never a match. Without the check a custom source that answered with a
-truncated tag (one byte, a hex prefix) let one wrong password in 256 verify. The shipped sources always answer with
-32 bytes.
+`load()`; after a token is re-inserted the application must restart. New public members are
+`@ExperimentalJCustosApi` with `@since 00.85.00`.
 
 **Acceptance:** `SoftHsmPkcs11PepperTest` ran against SoftHSM 2.7.0 through `SunPKCS11` on 11 December 2026 (not
 skipped): store mode by default, the refused load without length confirmation, copy mode refusing the
@@ -278,10 +277,61 @@ non-extractable key, `requireStoreComputation()` accepting the token, tags equal
   mode; without one of them `load()` fails with `pepper/keystore-rejected: store mode cannot check the length of a
   key that never leaves its token; …`. A key shorter than 32 bytes that the store releases stays refused in store
   mode, as it was in the copy mode of 00.84 (RF08). Users of `computeInStore()` add `.confirmKeyLength(256)`.
-  `fromPkcs12(..)` needs no change.
+  `fromPkcs12(..)` needs no change; it stays in copy mode.
 - Store mode over a key store that is not a `SunPKCS11` token now logs WARN `pepper/keystore-hmac-in-jvm`; add
-  `.copyKeys()` where copy mode was intended, or `.trustTokenProvider(name)` for a vendor HSM provider.
+  `.copyKeys()` where copy mode was intended, or `.trustTokenProvider(name)` for a vendor HSM provider. Add
+  `.requireStoreComputation()` to make `load()` refuse any computation of the tag in the JVM.
 - Exhaustive switches over `InternalAuditEventType` need `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`.
+
+### Store mode measures the pepper keys a key store releases (RF08, CWE-316)
+
+With store mode as the default of `fromKeyStore`, the operator's `confirmKeyLength` had become the only length check,
+also for keys the JVM can read anyway. A 16-byte key that 00.84 refused in copy mode loaded once
+`.confirmKeyLength(256)` was added, which relaxed an existing check. `Builder.load()` now checks the length of
+every named key before the trial HMAC. A key the store releases — every key of a software key store (JCEKS, PKCS12,
+BCFKS, BKS) and an extractable PKCS#11 key — is read once (format `RAW`, value from `getEncoded()`), its copy zeroed
+at once, and refused when it is shorter than `PepperReference.MIN_KEY_BYTES` (32) with the copy-mode message
+(`has N bytes; a pepper key needs at least 32`), whatever length was confirmed. A key that releases nothing
+(`getEncoded()` returns `null`, another format, or the provider throws) is not read, and `confirmKeyLength` stays
+its only length statement (F26-3 unchanged).
+
+The value is read from a second key object fetched for the check and then dropped, never from the handle the
+service keeps: `SunPKCS11` creates a new key object per lookup and caches an extractable key's value in the object
+that was asked for it, without ever clearing it. Measuring the kept handle would have left the value on the heap
+until shutdown while the token computes every tag (CWE-316); a SoftHSM run reproduced this before the fix. The
+cache in the dropped object cannot be zeroed and stays on the heap until it is collected, as with every load in copy
+mode. The `pepper/keys-loaded` line now says how each length was established ("key length read once at load and
+checked", "confirmed by the operator, not checked", or a mix), and says "no key byte is read" only when none was.
+The refusal without confirmation reads `store mode cannot check the length of a key that never leaves its token; …`.
+
+**Consumers:** no API change. Store-mode loads over key stores whose keys the JVM can read refuse keys shorter
+than 32 bytes, as copy mode and 00.84 did. Only the wording of the refusal for a missing length confirmation and of
+the store-mode `pepper/keys-loaded` line changed; log filters that match the old text adapt. A store-mode load fetches
+each named entry twice (one extra `getEntry` per key, which decrypts a software-store entry again).
+
+### The pipeline refuses a pepper tag of the wrong length (RF09)
+
+Since a `PepperService` computes the tag itself (F26-1), the pipeline no longer got the 32 bytes of HMAC-SHA-256 for
+free: a custom source that answered with a truncated tag (one byte, a hex prefix) produced hashes against which one
+wrong password in 256 verified. `PepperApplicator` gains the public constant `TAG_BYTES` (32, experimental,
+`@since 00.85.00`) and accepts a successful `mac` only at exactly that length; any other tag is zeroed and refused
+with `PepperApplicationException("pepper tag has the wrong length")`. `DefaultPasswordHashingService` records such a
+tag as `PepperMacFailure.KEY_REJECTED` (DEBUG `credential/pepper-tag-wrong-length`, scrubbed key id only): `hash(..)`
+throws `IllegalStateException`, and verification answers `Failed`/`INVALID_CREDENTIALS` with
+`VERIFICATION_FAILED_PROVIDER_ERROR`, never a match and never a mismatch, also behind a provider that reports errors
+as `NotMatched`. The shipped sources always answer with 32 bytes; the Javadoc of `PepperMac` and `PepperService`
+states the length.
+
+**Consumers:** API compatible (one added constant). A custom `PepperService` returns exactly 32 bytes from `mac`.
+`hash(..)` with an unknown or refused active pepper key, or a tag of the wrong length, now throws
+`IllegalStateException` (the provider's exception as its cause) instead of the provider's own exception (for PBKDF2
+the package-private `Pbkdf2ProviderException`); callers that catch `RuntimeException` are unaffected.
+
+### A stale catch comment in `TrackedPepperMac` (RF10)
+
+The comment in `DefaultPasswordHashingService.TrackedPepperMac.mac` still named resolve-only sources, which F26-1
+removed. It now describes a source that throws instead of answering `UNAVAILABLE`. Comment only; behaviour, API and
+documentation are unchanged.
 
 ## Audit
 
@@ -360,7 +410,8 @@ backup written by the same user passes the SB84 checks. Exit review RF04: a pair
 `persistence/storage-pair-backup-incomplete`; every jCustos storage open refuses a directory that holds the marker.
 Guide: `docs/operations/backup-and-restore.md` (online and offline backup, restore, the incomplete pair backup, a
 user directory kept in a storage of its own). A service that backs up all storages in one call is not part of this
-release (decision Backup-1).
+release: decision Backup-1 (option c) plans it as a feature for 00.87.00, designed together with encryption and
+retention of the backups.
 
 **Consumers:** `issueFullBackup(Path)` now refuses a target inside the storage directory or containing it. Discard a
 target left by a failed backup and repeat into a new directory; do not close the pair while a backup runs.
@@ -422,7 +473,19 @@ switches the stage. With the enterprise licence module on the class path and no 
 `JCustosRuntime.healthCheck()` now reports DEGRADED and `summary()` counts one more warning. The stage-2 behaviour
 and its release-note text are in `jCustos-enterprise/docs/operations/licence-enforcement.md` and the enterprise
 release notes. SB81 (`issue-licence.sh` builds the issuing tool only from the signed release tag, CWE-427, CWE-829)
-is an operator note in the enterprise release notes.
+is an operator note in the enterprise release notes. The follow-up items DE02 (enterprise modules that come up after
+the bootstrap are refused in stage 2, decision SA12-2-D2 option b), DE03 (a warning from 30 days before a licence
+expires, decision SA12-2-D4 options a and c), RF12, RF13 and RF14 change only the enterprise edition and are
+described in its release notes.
+
+### `JCustosRuntime.healthCheck()` is a snapshot of `install()` (RF14)
+
+The Javadoc of `JCustosRuntime.healthCheck()` now states what it always did: the classification comes from the
+findings collected once at `install()` and is not checked again. A finding that arises later, such as the warning
+ahead of a licence expiry once its period begins, does not appear, and one resolved since (a renewed licence) stays
+until the next bootstrap. A status judged anew on every probe needs a health check that runs its indicators each
+time, such as `JCustosHealthCheck` of the enterprise monitoring module. The REST 5-minute setup says the same about
+`/health`. Javadoc and documentation only; behaviour is unchanged.
 
 ## Demos and skill templates
 
@@ -489,24 +552,51 @@ take the named files again.
   `UserDirectory` gains `verifyCredentials` and `isCredentialVersionCurrent`; custom implementations replace their
   `findByCredentials` override with `verifyCredentials`; rendered applications take over `UserDirectory`,
   `VerifiedLogin`, `InMemoryUserDirectory` or `PersistentUserDirectory`, and `AuthHandler`.
-- **NB05 (CWE-674, CWE-400, CWE-770):** `Json.parseFlat` in the REST skill demos (`demo-jcustos-rest`,
-  `-persistence`, `-hardening`) and the `jcustos-rest` template, and `RestBackendClient.parseFlat` in
-  `demo-jcustos-vaadin-rest-client` and its template, read strings character by character instead of with a
-  regular expression with a recursive alternation. Until this release a JSON string of some 4 000 characters threw
-  `StackOverflowError`, and the connection closed without an answer. A body that is not one flat JSON object
-  (duplicate key, unknown escape, raw control character, trailing content) gives an empty map; members with a
-  number, boolean, `null`, object or array value are skipped, and the strings inside nested values are no longer
-  read into the map. The handlers bound user names, display names and - at `/api/setup` - e-mail addresses to
-  `Json.MAX_FIELD_LENGTH` (256) characters and refuse a user name with a control character, with 400, as `demo-rest`
-  does (SB74); a refused `/api/setup` does not consume the bootstrap token. Passwords stay bounded by the 64-KiB
-  body. Because both readers refuse raw control characters, both writers escape them: `Json.encode` writes every
-  character below U+0020 as `\n`, `\r`, `\t` or `\u00XX` (a display name may hold one, and `/api/whoami` stays
-  readable for the REST client), and `RestBackendClient` does the same in the login body (a password with a tab is
-  read, not refused with 400 and counted as a failed attempt). **Migration:** rendered applications take over
-  `Json`, `AuthHandler`, `UsersHandler`, `BootstrapHandler` and `RestBackendClient.parseFlat` and `escape`;
-  clients that sent nested objects to be read as flat members send them flat, and clients that sent raw control
-  characters inside strings escape them.
+- **NB05 and RF11:** the JSON readers of the REST skill demos; see the two sections below.
 - **SB80:** the four standalone CLIs prompt up to three times per start; see "Login throttling".
+
+### The REST skill demos read JSON strings without a regular expression (NB05, CWE-674, CWE-400, CWE-770)
+
+`Json.parseFlat` in the REST skill demos (`demo-jcustos-rest`, `-persistence`, `-hardening`, identical
+to the template apart from the package line) and the `jcustos-rest` template, and `RestBackendClient.parseFlat` in
+`demo-jcustos-vaadin-rest-client` and its template, used a regular expression with a recursive alternation. A JSON
+string of some 4 000 characters threw `StackOverflowError` in the request thread; the `Router` catches only
+`RuntimeException`, so the JDK `HttpServer` closed the connection without an answer. Both readers now read the body
+in one pass, character by character, without recursion; nested objects and arrays are skipped with an explicit
+bracket stack, and escapes, `\uXXXX` included, are decoded. `Json.parseFlat` gives an empty map, answered with 400,
+for a body that is not one flat JSON object (duplicate key, unknown escape, raw control character, trailing
+content, not an object); members with a number, boolean, `null`, object or array value are skipped, and strings
+inside nested values are no longer read into the map. `RestBackendClient.parseFlat` is lenient on scalars, skips
+lists and gives an empty map on malformed input.
+
+The handlers bound user names, display names and - at `/api/setup` - e-mail addresses to the new
+`Json.MAX_FIELD_LENGTH` (256) characters (`boundedName`, `boundedField`, `@since 00.85.00`) and refuse a user name with
+a control character, with 400, as `demo-rest` does (SB74), before the login-attempt policy, `PasswordPreflight` or the
+bootstrap token see them; a refused `/api/setup` does not consume the bootstrap token. Passwords stay bounded by the
+64-KiB body. Because both readers refuse raw control characters, both writers escape them: `Json.encode` writes every
+character below U+0020 as `\n`, `\r`, `\t` or `\u00XX` (a display name may hold one, and `/api/whoami` stays
+readable for the REST client), and `RestBackendClient.escape` does the same in the login body (a password with a tab
+is read, not refused with 400 and counted as a failed attempt).
+
+**Migration (demo and template code only, no library API change):** applications rendered from older templates
+take over `Json`, `AuthHandler`, `UsersHandler`, `BootstrapHandler` and `RestBackendClient.parseFlat` and `escape`.
+Clients that sent nested objects to be read as flat members send them flat; a duplicate key makes the body invalid;
+user names and display names over 256 characters and user names with control characters get 400; clients escape
+control characters inside JSON strings.
+
+### The REST skill demos accept only ASCII hex digits in `\u` escapes (RF11, CWE-20, CWE-436)
+
+The NB05 readers decoded `\uXXXX` with `Character.digit(c, 16)`, which also accepts Unicode decimal digits and
+fullwidth letters: `ad\u` followed by the Arabic-Indic digits U+0660 U+0660 U+0666 U+0661 was read as `ada`, and
+`\u` followed by the fullwidth digits U+FF10 U+FF10 U+FF14 U+FF11 and then `dmin` as `Admin`. A reader that
+follows RFC 8259 in front of the demo, such as a gateway, a WAF or a logging proxy, would see a different string.
+All six readers (the `Json.java.tmpl` template and its three rendered demo copies, the `RestBackendClient.java.tmpl`
+template and the `demo-jcustos-vaadin-rest-client` copy) now take a private `hexDigit(char)` that accepts ASCII
+`0-9`, `a-f` and `A-F` only; anything else makes the body malformed, so `parseFlat` returns an empty map.
+`BoundedJson` in `jCustos-core` received the same fix earlier (RF26).
+
+**Migration:** no API change. Applications rendered from the skills take over `hexDigit` and `readEscape` from the
+templates, together with the NB05 reader.
 
 ## Skills and documentation
 
@@ -514,7 +604,8 @@ The skill sources under `docs/skills/claude` changed in this release for twelve 
 (all but `jcustos-migration`) — among them SB75 (pointer to the sealed login result in
 `jcustos-vaadin-rest-client`), SB78 (`jcustos-rest`, `jcustos-rest-persistence`,
 `jcustos-rest-hardening`), SB79 (`jcustos-vaadin-rest-client`), NB05 (`jcustos-rest`, `jcustos-rest-persistence`,
-`jcustos-rest-hardening`, `jcustos-vaadin-rest-client`), and SB38-C, SB77, SB80, SB82, SB83, SB84, SB91,
+`jcustos-rest-hardening`, `jcustos-vaadin-rest-client`), RF11 (`jcustos-rest`, `jcustos-vaadin-rest-client`), DE01
+(`jcustos-rest-hardening`), and SB38-C, SB77, SB80, SB82, SB83, SB84, SB91,
 SB70, SB67, RF02, RF07, RF01 and the backup sections of the three persistence skills. Every `SKILL.md` carries
 `metadata.jcustos-version: "00.85.00"`. Installed copies are updated by the maintainer with
 `scripts/install-skills.sh` from a checkout at the release tag; `--check` reports drift.
@@ -522,7 +613,8 @@ SB70, SB67, RF02, RF07, RF01 and the backup sections of the three persistence sk
 Updated guides: `docs/operations/backup-and-restore.md` (new),
 `docs/security/credentials/standards/pkcs11-hsm-pepper-key.md`, `docs/security/deployment/cluster.md`,
 `docs/editions/migrating-to-the-enterprise-edition.md`, the 5-minute setups, `rollback-boundaries.md`, README and
-FEATURES.
+FEATURES; with the follow-up items also `docs/security/credentials/standards/gaps.md` and the playbooks
+`pepper-compromise.md`, `reset-abuse.md` and `audit-review-checklist.md`.
 
 ## Release gates
 
@@ -547,6 +639,37 @@ and all fixed in this cycle:
 
 The earlier commit d355aa54 is the planned item RF06 from 00.84.30 (abuse-detection key bounds), unrelated to the
 exit-review RF06 of this release.
+
+**Follow-up standards pass.** The Java sources changed by the follow-up items (49 community and 30 enterprise files)
+were checked against the same standing rules. HasLogger, HttpStatus, MediaType and the named-constants rule were
+already met; Vaadin i18n does not apply. The `Result` rule led to two changes in the enterprise edition, SP07 and
+SP08 (commit `45e3420`): a private and a package-private method of the licence check return `Optional` instead of
+`null`. The community edition needed no change. Behaviour and public API are unchanged.
+
+**Second exit review (follow-up delta).** Reviewers read the delta of the follow-up items DE01 to DE04 and NB05 in
+both editions; a second reviewer tried to refute each finding. Of 11 raw findings, 4 were refuted and 7 confirmed
+(RF08 to RF14, none critical), all fixed in this cycle; none was moved to 00.86.00:
+
+- RF08 (db277cda): store mode measures the pepper keys a key store releases (DE04).
+- RF09 (4ea91757): the pipeline refuses a pepper tag of the wrong length (DE04).
+- RF10 (e2714e17): a stale catch comment in `TrackedPepperMac` (DE04).
+- RF11 (53ac663b): the REST skill demos accept only ASCII hex digits in `\u` escapes (NB05).
+- RF12 (enterprise `7479969`): a module whose first activation races a bootstrap is checked in that bootstrap's
+  mode (DE02).
+- RF13 (enterprise `2694575`): a module refused after the bootstrap carries the expiry warning (DE03).
+- RF14 (enterprise `1d4cfbc`, community 0b66e549): the health probes carry the licence expiry findings;
+  `JCustosRuntime.healthCheck()` is documented as a snapshot of `install()` (DE03).
+
+Refuted, with the reason:
+
+- A full reset-token store is visible only as a bundled audit event: the intended consequence of decision NB04-1
+  (option b); the reset-abuse playbook and the audit-review checklist were adapted.
+- The release notes promise that `issue` never throws for a full store: the statement is qualified in the text,
+  and the behaviour is pinned by the store contract in the persistence testkit.
+- A module whose check after the bootstrap gave no coverage verdict (an expired licence, a failed check) counts as
+  having come up for good: the decided behaviour (SA12-2-D4), not a way around the check.
+- The webhook publisher leaves the `HttpClient` it has already built unclosed when stage 2 refuses it: not
+  reachable in stage 1; hardening it belongs to the switch to stage 2.
 
 ## Mutation coverage
 
@@ -594,46 +717,86 @@ from this window's changes:
 assertions only a faulty store can kill, so the low score at 98 % line coverage is structural and not a baseline.
 The enterprise modules are reported in the enterprise release notes.
 
+**Follow-up items.** A scoped run with the same tools and options (2 threads) measured the production code the
+follow-up items DE01, DE04 and RF08 to RF10 changed in `jCustos-core`, with the tests of `credential.*`; a
+cross-check with the whole `jCustos-core` test set gave identical numbers.
+
+| Scope (`jCustos-core`) | Follow-up (killed/generated) | Line coverage |
+|---|---:|---:|
+| `credential.password.pepper.*` | 78 % (226/289) | 86 % (552/645) |
+| `credential.reset.*` | 75 % (173/230) | 92 % (431/466) |
+| `credential.password.DefaultPasswordHashingService` | 89 % (81/91) | 91 % (239/264) |
+| `audit.PasswordResetRejected` | no mutants | — |
+| **Total** | **79 % (480/610)** | **89 % (1222/1375)** |
+| Mutants on lines the follow-up added or changed | 89 % (55/62) | — |
+
+There is no earlier value for these packages; the module value of 83 % above covers a different scope and is not a
+baseline. The seven mutants on follow-up lines that were not killed all sit on the PKCS#11 token path of
+`KeyStorePepperService` (the `SunPKCS11` check, the store-mode condition in `loadHandles`, the measurement of a
+released key and the zeroing of its copy, which no test can observe). Only `SoftHsmPkcs11PepperTest` exercises
+that path, and it skips without a configured PKCS#11 library; the SoftHSM acceptance run itself passed (see F26).
+The lower-scoring classes `PepperSourceFiles`, `InMemoryResetTokenStore` and `ResetTokenStore` were not changed by the
+follow-up. `jCustos-dx` was not measured again, because its follow-up change is Javadoc only; NB05 and RF11 change
+demo and template code, which is not measured.
+
 ## Tests
 
-Full clean builds before the finalize commit: the community reactor runs 7512 tests, 51 of them skipped — among
-them the SoftHSM tests, which skip without `softhsm2` installed; the enterprise reactor runs 900 tests. None fails.
-The PIT01 follow-up after the finalize commit adds five tests to `jCustos-oauth2-vaadin` (16 → 21, all passing),
-which brings the community count to 7517. The DE04 follow-up (the pepper decisions of 11 December 2026) rewrites
-the pepper tests; after it `jCustos-core` runs 2802 tests (2 skipped), `jCustos-crypto-bc` 122 (1 skipped) and
-`jCustos-dx` 263, none failing, and `SoftHsmPkcs11PepperTest` passed against SoftHSM 2.7.0.
-Counted as `<testcase>` elements of the Surefire reports. New regression tests use real stores, servers and
-storages; no mocking framework is used.
+Full clean builds of the final state, the follow-up items included: the community reactor runs 7562 tests, 52 of
+them skipped — among them the SoftHSM tests, which skip without a configured PKCS#11 library — and none fails.
+`SoftHsmPkcs11PepperTest` passed separately against SoftHSM 2.7.0 on 11 December 2026 (not skipped). The enterprise
+reactor runs 928 tests; the only failure, `IssuingClasspathPinsTest.pinsMatchTheBuild`, compares the issuing pins
+with the `jCustos-core` jar of the current build and passes once the pins are regenerated in the release step after
+the community deploy (SB81, see the enterprise release notes). Before the finalize commit the counts were 7512
+(51 skipped) and 900. Counted as `<testcase>` elements of the Surefire reports. New regression tests use real
+stores, servers, storages and key stores; no mocking framework is used.
 
 ## Open decisions
 
-Each of these decision items is open for the maintainer; the release implements the option named.
+The maintainer decided the following nineteen decision items on 11 December 2026. Each is implemented as decided;
+where the decision differed from the option first implemented, a follow-up item (DE01 to DE04) changed the code.
+
+| Item | Question | Decided option |
+|---|---|---|
+| SB68-1 | How should the keys `security.bootstrap.attempts.*` take effect? | (a) Read only through `LoginAttemptConfigurationLoader.forBootstrap()`, documented; `bootstrapKeysSet()` prepares a later finding |
+| NB04-1 | Full reset-token store: keep the exception or answer `Blocked`? | (b) `issue` answers `Blocked` and audits `PasswordResetRejected` with `CAPACITY_EXCEEDED` (DE01) |
+| SB73-NB03 | Should `demo-rest` still return the reset token behind a development switch? | (a) Switch kept, off by default, with a start-up warning |
+| SB74-1 | Which deadline and thread mechanism bounds slow requests in `demo-rest`? | (a) Own budget per blocking step plus a virtual thread per exchange; `maxReqTime` preset in `main()` only |
+| SB78-A | Should the REST skill demos limit concurrent connections or requests? | (a) No limit; deadlines and body limit only |
+| SB85 | How large are the chunks of the Eclipse-Store rate-limit events? | (a) 64 events per chunk |
+| SB87-3 | Should `ApiKeyAuthenticationService` re-read the record after `markUsed` and refuse a key revoked meanwhile? | (a) No; the contract and the SPI Javadoc suffice |
+| SB89 (`9b7c90cd`) | How does a contract binding declare its store's bound: abstract hook or failing default? | (b) A default that fails the capacity tests with a named message; source-compatible |
+| SB90-3 | `recordIssued` for a revoked family id: restart of the family or permanent block? | (a) The family starts afresh; old hashes stay invalid |
+| SB76 | How does `demo-vaadin-rest-client` react to an unreachable backend on revalidation? | (a) Refuse the navigation, keep the session |
+| Backup-1 | Does jCustos need a backup service over all storages and a finding for the backup target? | (c) A feature item for 00.87.00, designed together with encryption and retention; until then `backupTo` per storage and pair as shipped |
+| SA12-2-D2 | Stage 2: do enterprise modules that come up after the bootstrap refuse to start? | (b) Yes: after a bootstrap, a module the licence does not cover is refused only in the enforcing stage 2, outside DEVELOPMENT; stage 1 and DEVELOPMENT keep the warning (DE02, enterprise) |
+| SA12-2-D3 | Stage 2: how does DEVELOPMENT behave without a licence? | (a) DEVELOPMENT stays a warning (enterprise) |
+| SA12-2-D4 | Stage 2: is there a grace period after a licence expires? | (a) and (c): no grace period, and a warning from 30 days before the expiry (DE03, enterprise) |
+| RF05-1 | Should the pepper store mode refuse a fallback to an HMAC in the JVM? | (b) Opt-in `Builder.requireStoreComputation()`, off by default |
+| RF05-2 | Which key stores count as computing the tag in the store (`computesInStore()`)? | (c) A `PKCS11` key store of the JDK's `SunPKCS11`, and a key store whose provider the operator names with `Builder.trustTokenProvider(name)` |
+| F26-1 | Which form does the new pepper SPI take? | (c) `containsKey(keyId)` and `mac(keyId, input)` replace `resolve(keyId)`; no key byte leaves a pepper source (breaking, DE04) |
+| F26-2 | How is the pepper store mode chosen? | (c) Store mode is the default of `fromKeyStore(..)`, `copyKeys()` restores copy mode; `fromPkcs12(..)` stays in copy mode (DE04) |
+| F26-3 | How is the minimum length of a key that never leaves its token checked? | (c) The operator confirms it with `Builder.confirmKeyLength(bits)` (at least 256); without it store mode fails closed (DE04) |
+
+Still open for the maintainer; the release implements the recommended option named. All four concern the
+enterprise edition:
 
 | Item | Question | Implemented option |
 |---|---|---|
-| SB68-1 | How should the keys `security.bootstrap.attempts.*` take effect? | (a) Documented: they are read only through `LoginAttemptConfigurationLoader.forBootstrap()`; `bootstrapKeysSet()` prepares a later finding |
-| SB73-NB03 | Should `demo-rest` still return the reset token behind a development switch? | (a) Switch kept, off by default, with a start-up warning |
-| SA12-2-D2 | Stage 2: do enterprise modules started after the bootstrap refuse to start? | (a) Report only; `activate` never throws (enterprise) |
-| SA12-2-D3 | Stage 2: how does DEVELOPMENT behave without a licence? | (a) DEVELOPMENT stays a warning (enterprise) |
-| SA12-2-D4 | Stage 2: is there a grace period after a licence expires? | (a) No grace period (enterprise) |
-| SB74-1 | Which deadline and thread mechanism bounds slow requests in `demo-rest`? | (a) Own budget per blocking step plus a virtual thread per exchange; `maxReqTime` preset in `main()` only |
-| SB78-A | Should the REST skill demos limit concurrent connections or requests? | (a) No limit, deadlines and body limit only |
-| SB85 | Chunk size of the Eclipse-Store rate-limit events? | (a) 64 events per chunk |
-| SB87-3 | Should `ApiKeyAuthenticationService` re-read the record after `markUsed`? | (a) No; the contract and the SPI Javadoc suffice |
-| SB89 (`9b7c90cd`) | How does a contract binding declare its store's bound? | (b) A default that fails the capacity tests with a named message; source-compatible |
-| SB90-3 | `recordIssued` for a revoked family id: restart or permanent block? | (a) The family starts afresh; old hashes stay invalid |
-| SB76 | How does `demo-vaadin-rest-client` react to an unreachable backend on revalidation? | (a) Refuse the navigation, keep the session |
-| Backup-1 | Does jCustos need a backup service over all storages? | (a) No service; `backupTo` per storage and pair |
-
-Decided on 11 December 2026 and implemented as decided (see the F26 section): F26-1 (c) `resolve` replaced by
-`mac`, F26-2 (c) store mode as the default of `fromKeyStore`, F26-3 (c) the operator confirms the key length,
-RF05-1 (b) opt-in `requireStoreComputation()`, RF05-2 (c) only `SunPKCS11` plus `trustTokenProvider(name)`;
-NB04-1 (b) a full reset-token store answers `Blocked` and is audited as `CAPACITY_EXCEEDED` (see the NB04 section).
+| DE02-1 | Stage 2: is the mode of a bootstrap the licence check refused remembered for later modules? | (a) No; only a bootstrap the check let start is remembered |
+| DE02-2 | Stage 2: may the health check fail over the licence? | (a) No; `JCustosHealthCheck` reports a licence refusal as a warning finding (DEGRADED) and never throws |
+| DE03-1 | Does the warning ahead of a licence expiry count as a WARNING (health DEGRADED for 30 days) or as INFO? | (a) WARNING |
+| RF14-1 (`f7d2f11d`) | Which licence findings does `JCustosHealthCheck` carry itself on every probe? | (a) `enterprise/license-expiring` and `enterprise/license-expired`; the other licence findings stay with `DiagnosticsHealthIndicator` |
 
 ## Known limitations / not in this release
 
 - **Licence stage 2:** the code ships, the switch does not; `LicenseEnforcementStage` stays at stage 1 until the
-  maintainer issues licences and switches it (enterprise).
+  maintainer issues licences and switches it (enterprise). The refusal of uncovered modules after the bootstrap
+  (DE02) is part of that stage and therefore not active in 00.85.00.
+- **`KeyStorePepperService.fromPkcs12(..)` stays in copy mode:** decision F26-2 (option c) makes store mode the
+  default of `fromKeyStore(..)` only. The JDK's PKCS12 key store holds its keys on the heap anyway, so store mode
+  would protect nothing there.
+- **Backup service:** a service that backs up all storages in one call is planned as a feature for 00.87.00
+  (decision Backup-1, option c); until then each storage and pair is backed up with `backupTo(Path)`.
 - **SBK283:** the `reopen`/`processScoped()` pattern of SB90 is not yet applied to the other store contracts, so
   their restart behaviour is not pinned.
 - **SB66 retention sweep:** a built-in scheduled purge for the in-memory audit store is not part of this release;
@@ -672,24 +835,51 @@ this release only with a later monthly deploy. Before deploying, check:
 - **Sessions (SB71, SB91):** `SweepingSessionStore` no longer idle-expires records — use `withRecordIdleExpiry(..)`
   if you maintain `lastActivityAt`; hand-wired Vaadin version enforcers call
   `VersionEnforcement.markRegistered(service)` or use the starter.
-- **Reset tokens (NB04, NB04-1):** custom `ResetTokenStore`s override `replaceOpenTokens` atomically and run
-  `ResetTokenStoreContract`. A full store no longer makes `credential.reset.PasswordResetService.issue` throw
-  `IllegalStateException`; it returns `Blocked` and audits `PasswordResetRejected` with `CAPACITY_EXCEEDED`. Remove
-  catches of the capacity code and add the reason to exhaustive switches.
-- **Pepper (F26, breaking):** `PepperService.resolve(keyId)` is replaced by `containsKey(keyId)` and
-  `mac(keyId, input)`; `PepperReference` is `(keyId, PepperMac mac)` without key bytes. `fromKeyStore(..)` defaults
-  to store mode and needs `.confirmKeyLength(256)`, or `.copyKeys()` for the copy mode of 00.84. Exhaustive switches
-  over `InternalAuditEventType` need `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`. Details under "Consumers —
-  migration" in the F26 section.
+- **Reset tokens (NB04; DE01, decision NB04-1):** custom `ResetTokenStore`s override `replaceOpenTokens`
+  atomically and run `ResetTokenStoreContract`. A full store no longer makes
+  `credential.reset.PasswordResetService.issue` throw `IllegalStateException`; it returns `Blocked` and audits
+  `PasswordResetRejected` with `CAPACITY_EXCEEDED`. Remove catches of the capacity code, answer `Blocked` with the
+  generic response, add the reason to exhaustive switches and let alerting on a full store watch that audit reason.
+- **Pepper SPI (F26-1, DE04, breaking):** `PepperService.resolve(keyId)` is removed; custom sources implement
+  `containsKey(keyId)` and `mac(keyId, input)` (a source that holds key bytes delegates to an
+  `InMemoryPepperService`, as `FilePepperService` does), and callers of `resolve` use `containsKey` and `mac`; no
+  replacement returns key bytes. `PepperReference` is the record `(keyId, PepperMac mac)`: the constructor
+  `PepperReference(String, byte[])`, `key()`, `copyKey()`, `computedBy(..)` and `computedBySource()` are removed;
+  build `new PepperReference(keyId, input -> source.mac(keyId, input))`, and `computedBy(keyId, mac)` becomes
+  `new PepperReference(keyId, mac)`. Exhaustive switches over `InternalAuditEventType` need
+  `VERIFICATION_FAILED_PEPPER_UNAVAILABLE`.
+- **Pepper key stores (F26-2, F26-3, RF05-1, RF05-2, DE04):** `KeyStorePepperService.fromKeyStore(..)` starts in
+  store mode. Add `.confirmKeyLength(256)` (or the provisioned length, at least `MIN_KEY_BITS`) to adopt it, or
+  `.copyKeys()` to keep the copy mode of 00.84; without either, `load()` fails. Users of `computeInStore()` add
+  `.confirmKeyLength(256)`; `fromPkcs12(..)` needs no change. Over a key store that is not a `SunPKCS11` token,
+  store mode logs WARN `pepper/keystore-hmac-in-jvm`: name a vendor HSM provider with `.trustTokenProvider(name)`,
+  and add `.requireStoreComputation()` to refuse any computation in the JVM (combined with `.copyKeys()`, `load()`
+  fails).
+- **Pepper key length in store mode (RF08):** a key the store releases (software key stores, extractable PKCS#11
+  keys) and that is shorter than 32 bytes is refused despite `confirmKeyLength`, as in copy mode. The refusal for a
+  missing confirmation and the store-mode `pepper/keys-loaded` line are worded differently; each named entry is
+  fetched twice at `load()`.
+- **Pepper tag length (RF09):** a custom `PepperService` answers `mac` with exactly 32 bytes
+  (`PepperApplicator.TAG_BYTES`); any other length is refused, `hash(..)` throws `IllegalStateException` and
+  verification answers `VERIFICATION_FAILED_PROVIDER_ERROR`. `hash(..)` with an unknown or refused active pepper key
+  now throws `IllegalStateException` instead of the provider's own exception (for PBKDF2 the package-private
+  `Pbkdf2ProviderException`); callers that catch `RuntimeException` are unaffected.
 - **Store contracts (SB87 to SB90):** third-party `ApiKeyStore`s make `markUsed` touch only `lastUsedAt`, atomically
   with `revoke`; `CredentialStore`s use a version guard or column updates; bindings of
   `AtomicLoginAttemptStoreContract`, `SessionStoreContract` and block-keeping `RateLimitStoreContract` override
   `newBoundedStore(int)`; bindings of `RefreshTokenFamilyStoreContract` override `reopen` or `processScoped()`.
 - **Abuse detection (RF06 from 00.84.30):** client addresses differing only in case or whitespace share a counter.
 - **Bootstrap extensions (SA12-2):** with the enterprise licence module present and no licence installed, the
-  runtime reports DEGRADED and one more warning; tests asserting an empty runtime warning list account for it. See
-  the enterprise release notes for the licence and for SB81 (issuing licences only from the signed release tag).
+  runtime reports DEGRADED and one more warning; tests asserting an empty runtime warning list account for it.
+  `JCustosRuntime.healthCheck()` is a snapshot of `install()` (RF14); probe with a health check that runs its
+  indicators each time. See the enterprise release notes for the licence (DE02: refusal of uncovered modules after
+  the bootstrap, only in stage 2; DE03: the expiry warning from 30 days ahead; RF14: the health probes carry it) and
+  for SB81 (issuing licences only from the signed release tag).
 - **Demos and skills:** callers of `demo-rest` `/api/auth/token/issue` sign in first, and tests read reset tokens
   from the notification channel (SB73/NB03); bodies over 64 KiB get 413 and fields over 256 characters 400 (SB74,
   SB78, NB05); re-render the files named under "Demos and skill templates" (SB38-B, SB38-C, SB72, SB75, SB77, SB78,
-  SB79, RF07, NB05); reinstall the skills with `scripts/install-skills.sh` from the release tag.
+  SB79, RF07, NB05, RF11); reinstall the skills with `scripts/install-skills.sh` from the release tag.
+- **Skill demo JSON (NB05, RF11):** the readers of the REST skill demos no longer lift strings out of nested values,
+  refuse a duplicate key, a raw control character and a `\u` escape with other than ASCII hex digits (empty map,
+  400), and refuse user names with control characters; clients send flat members and escape control characters
+  inside JSON strings.
