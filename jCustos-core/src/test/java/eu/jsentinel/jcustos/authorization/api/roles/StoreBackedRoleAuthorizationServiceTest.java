@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.authorization.api.roles;
 
+import eu.jsentinel.jcustos.audit.RecordingSlf4jLogger;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
@@ -23,9 +24,11 @@ import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -114,6 +117,46 @@ class StoreBackedRoleAuthorizationServiceTest {
     assertEquals(Set.of(ADMIN),
         new HashSet<>(explicitDefault.rolesFor(new DemoUser("admin", "ignored")).roleNames()),
         "a resolver that names DEFAULT explicitly is looked up under DEFAULT");
+  }
+
+  @Test
+  @DisplayName("RF03: roles/tenant-unresolved is written once per interval, with the count of the lines not logged")
+  void tenantUnresolvedWarningIsRateLimited() {
+    InMemoryRoleAssignmentStore store = new InMemoryRoleAssignmentStore();
+    store.assignRole(new RoleAssignmentKey(null, new SubjectId("admin")), ADMIN);
+    RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
+    AtomicLong clock = new AtomicLong(1_000L);
+    StoreBackedRoleAuthorizationService<DemoUser> service =
+        new StoreBackedRoleAuthorizationService<>(store, SUBJECT_RESOLVER, u -> null,
+            logger, clock::get);
+
+    long step = StoreBackedRoleAuthorizationService.TENANT_UNRESOLVED_WARNING_INTERVAL
+        .toNanos() / 2_000;
+    for (int i = 0; i < 1_000; i++) {
+      assertTrue(service.rolesFor(new DemoUser("admin", "ignored")).roleNames().isEmpty(),
+          "an unresolved tenant yields no roles on every call");
+      clock.addAndGet(step);
+    }
+    assertEquals(1, logger.messages.size(),
+        "1 000 lookups within one interval write one line, not one per lookup: "
+            + logger.messages);
+    assertTrue(logger.messages.get(0).startsWith("roles/tenant-unresolved: "),
+        logger.messages.get(0));
+    assertFalse(logger.messages.get(0).contains("not logged"), logger.messages.get(0));
+
+    clock.addAndGet(StoreBackedRoleAuthorizationService.TENANT_UNRESOLVED_WARNING_INTERVAL
+        .toNanos());
+    assertTrue(service.rolesFor(new DemoUser("admin", "ignored")).roleNames().isEmpty());
+    assertEquals(2, logger.messages.size(), logger.messages.toString());
+    String second = logger.messages.get(1);
+    assertTrue(second.startsWith("roles/tenant-unresolved: "), second);
+    assertTrue(second.contains("999 further occurrences within PT1M were not logged"), second);
+    assertTrue(logger.levels.stream().allMatch(org.slf4j.event.Level.WARN::equals),
+        logger.levels.toString());
+
+    assertTrue(service.rolesFor(new DemoUser("admin", "ignored")).roleNames().isEmpty());
+    assertEquals(2, logger.messages.size(),
+        "the second line starts a new interval: " + logger.messages);
   }
 
   @Test

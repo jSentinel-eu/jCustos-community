@@ -1207,7 +1207,7 @@ method the index lists as guarded.
 
 | Type | Module / package | Purpose |
 |---|---|---|
-| `RoleAssignmentStore`, `RoleAssignmentKey`, `StoreBackedRoleAuthorizationService<U>` | `jCustos-core/.../authorization/api/roles` | Phase 2b + 4b. Persistent role assignments + generic `AuthorizationService<U>` reading from the store. Since 00.85.00 (SB69) a tenant resolver returning `null` yields no roles instead of the `DEFAULT` assignments. |
+| `RoleAssignmentStore`, `RoleAssignmentKey`, `StoreBackedRoleAuthorizationService<U>` | `jCustos-core/.../authorization/api/roles` | Phase 2b + 4b. Persistent role assignments + generic `AuthorizationService<U>` reading from the store. Since 00.85.00 (SB69) a tenant resolver returning `null` yields no roles instead of the `DEFAULT` assignments; the `roles/tenant-unresolved` WARN line is rate-limited to one per minute and names the occurrences not logged in between (RF03, CWE-779). |
 | `RoleHierarchy` + `StaticRoleHierarchy`, `NoopRoleHierarchy` | `jCustos-core/.../authorization/api/roles` | Role-inheritance SPI; honoured by `RequiresRoleEvaluator` and `RolePermissionResolver`. |
 | `ActionAuthorizationService<U>`, `ActionPermission`, `StaticActionAuthorizationService` | `jCustos-core/.../action` | Stable SPI for `isAllowed`/`requireAllowed` action checks with `ACTION_DENIED` audit on denial. |
 | `StaticRolePermissionMapping`, `RolePermissionResolver` | `…/api/permissions` | Immutable role → permissions map with a builder; hierarchy-aware permission merge. |
