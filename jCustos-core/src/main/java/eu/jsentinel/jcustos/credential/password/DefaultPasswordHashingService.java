@@ -921,8 +921,8 @@ public final class DefaultPasswordHashingService
       try {
         tag = Objects.requireNonNull(service.mac(keyId, input), "PepperService.mac returned null");
       } catch (RuntimeException sourceFailure) {
-        // a source that throws instead of answering UNAVAILABLE (or a resolve-only source
-        // whose resolve() fails between containsKey and mac) is an outage, not a wrong
+        // a source that throws instead of answering UNAVAILABLE (or whose backend fails
+        // between containsKey and mac) is an outage, not a wrong
         // password: recorded here, so no provider can fold it into a provider error. The
         // throttled WARN of the verification outcome reports it; only the class is logged.
         HasLogger.staticLogger().debug(
