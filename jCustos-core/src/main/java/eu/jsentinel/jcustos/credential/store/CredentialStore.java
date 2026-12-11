@@ -42,6 +42,28 @@ import java.util.Optional;
  * (CWE-362 / CWE-367 / CWE-667). Blind overwrites are not supported —
  * callers must re-read, decide and retry.</p>
  *
+ * <h2>Each operation writes only its own columns (SB88, CWE-362)</h2>
+ * <p>An operation changes only its own components of the stored record and
+ * leaves every other component as it is stored <em>at the moment of the
+ * write</em>, not as it was when the operation read the row. The hash
+ * operations own {@code encodedHash}, {@code version} and {@code updatedAt};
+ * {@link #replaceSecretIfCurrent} also owns {@code secretChangedAt} and
+ * {@code compromisedSince}. The status operations own {@code status},
+ * {@code version}, {@code updatedAt} and {@code compromisedSince}. A status
+ * change and a hash write that overlap on the same row therefore either both
+ * take effect - the row holds the new status and the new hash - or one of them
+ * reports {@link CredentialUpdateResult.Stale} and leaves no trace.</p>
+ *
+ * <p>A write that sends back a whole row computed from an earlier read - a
+ * hand-written {@code UPDATE credentials SET <all columns> WHERE username = ?
+ * AND encoded_hash = ?}, an ORM {@code merge} - keeps this promise only when
+ * it is guarded by the version column ({@code WHERE version = ?}) or the
+ * ORM's optimistic locking ({@code @Version}). Without the guard, a password
+ * change that read the row before an administrator set it to
+ * {@link CredentialStatus#COMPROMISED} writes the old status back, together
+ * with an empty compromise marker, and the account is active again with the
+ * new password.</p>
+ *
  * <h2>Rotation proof (JS-SEC-161, CWE-284, CWE-620)</h2>
  * <p>{@link CredentialRecord} carries {@code secretChangedAt} and
  * {@code compromisedSince} since 00.84.00, and
@@ -53,8 +75,14 @@ import java.util.Optional;
  * {@link #recordsSecretRotation()}. The three operations are default methods
  * so that an existing store still compiles; the defaults record nothing,
  * and the lifecycle service then keeps a compromised credential on the way
- * through a reset - see {@link #recordsSecretRotation()}. The testkit's
- * {@code CredentialStoreContract} checks a store against all of this.</p>
+ * through a reset - see {@link #recordsSecretRotation()}.</p>
+ *
+ * <p>The testkit's {@code CredentialStoreContract} checks a store against
+ * this: the compare-and-swap of every operation, sequentially and with 16
+ * concurrent callers over one witness, the rotation proof, and - since
+ * 00.85.00 (SB88) - a status change racing a rehash and a new secret on the
+ * same row. A race shows a fault only when the writes overlap; the contract
+ * repeats it in many rounds, but cannot prove a store correct.</p>
  */
 public interface CredentialStore {
 
@@ -66,7 +94,10 @@ public interface CredentialStore {
 
   /**
    * Atomically replaces the stored hash if it still matches
-   * {@code expectedEncodedHash}.
+   * {@code expectedEncodedHash}. Writes {@code encodedHash}, {@code version}
+   * and {@code updatedAt} only; the status, {@code secretChangedAt} and
+   * {@code compromisedSince} stay as they are stored at the moment of the
+   * write (SB88).
    *
    * @param username             credential identifier
    * @param expectedEncodedHash  witness; usually the {@code encodedHash}
@@ -84,7 +115,11 @@ public interface CredentialStore {
 
   /**
    * Atomically replaces the stored status if it still matches
-   * {@code expectedStatus}.
+   * {@code expectedStatus}. Writes {@code status}, {@code version},
+   * {@code updatedAt} and {@code compromisedSince} only, as
+   * {@link CredentialRecord#withStatus} does; the hash and
+   * {@code secretChangedAt} stay as they are stored at the moment of the
+   * write (SB88).
    */
   CredentialUpdateResult updateStatusIfCurrent(
       String username,
@@ -98,7 +133,9 @@ public interface CredentialStore {
    * password change or a consumed reset, not a rehash (JS-SEC-161). In the
    * same step the record's {@link CredentialRecord#secretChangedAt()} becomes
    * {@code when} and its compromise marker is cleared, as
-   * {@link CredentialRecord#withNewSecret} does.
+   * {@link CredentialRecord#withNewSecret} does. The status stays as it is
+   * stored at the moment of the write; a concurrent status change is not
+   * undone (SB88).
    *
    * <p>The caller guarantees that {@code newEncodedHash} encodes a different
    * secret than the witness (SB22, CWE-620). The store cannot check it: a fresh
@@ -135,7 +172,8 @@ public interface CredentialStore {
    * the change - is a rotation still outstanding? - is sure that the record it
    * judged is the one it changes; a status that went away and came back in
    * between ({@code DISABLED -> COMPROMISED -> DISABLED}) refuses the update
-   * as {@link CredentialUpdateResult.Stale}.
+   * as {@link CredentialUpdateResult.Stale}. Writes the same components as
+   * {@link #updateStatusIfCurrent}.
    *
    * <p>The default compares the status only, through
    * {@link #updateStatusIfCurrent}; with it, such an interleaving is not

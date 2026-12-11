@@ -25,18 +25,14 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
+import java.util.function.IntFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -62,6 +58,26 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * inherits the SPI defaults overrides {@link #implementsRotationProof()} to
  * return {@code false} until it has caught up, which skips these tests and
  * documents the gap in its own test class.</p>
+ *
+ * <h2>Concurrent writes (SB88, CWE-362)</h2>
+ * <p>Since 00.85.00 the contract also races the writes against each other.
+ * Every compare-and-swap operation is run by 16 threads with one witness in
+ * several rounds, and exactly one of them must win. A status change and a
+ * concurrent hash write on the same row
+ * ({@link #statusAndHashWritesDoNotOverwriteEachOther()},
+ * {@link #statusAndNewSecretWritesDoNotOverwriteEachOther()}) must each keep
+ * the other's columns: when both report
+ * {@link CredentialUpdateResult.Updated}, the row holds the new status
+ * <em>and</em> the new hash. A store that compares the witness atomically but
+ * writes back a whole row it computed from an earlier read - a hand-written
+ * {@code UPDATE ... SET <all columns> WHERE username = ? AND encoded_hash = ?},
+ * an ORM {@code merge} without {@code @Version} - passed the contract until
+ * 00.84.10 and silently undid a concurrent {@code COMPROMISED} or
+ * {@code LOCKED}. Such a store now fails; the remedy is a version guard
+ * ({@code WHERE version = ?}) or column updates that set only the columns the
+ * operation owns. A race cannot prove the absence of a fault, so the rounds
+ * raise the chance of catching one; a store whose writes overlap only in a
+ * rare window may still pass.</p>
  *
  * @since 00.84.00
  */
@@ -136,37 +152,176 @@ public interface CredentialStoreContract {
     assertEquals(CredentialStatus.LOCKED, store.findByUsername("alice").orElseThrow().status());
   }
 
+  /**
+   * Runs {@code threads} calls at once, each on a thread of its own, behind
+   * one shared start signal, and returns their results in call order. The
+   * pool is shut down in every case; a call may take 30 seconds.
+   *
+   * @param threads number of concurrent calls; at least one
+   * @param call    builds call {@code i} for {@code i} in {@code [0, threads)}
+   * @param <T>     result type of the calls
+   * @return the results, in the order of {@code i}
+   * @throws Exception when a call failed or did not finish in time
+   * @since 00.85.00
+   */
+  default <T> List<T> race(int threads, IntFunction<Callable<T>> call) throws Exception {
+    return ContractRace.run(threads, call);
+  }
+
   @Test
-  @DisplayName("of 16 concurrent hash swaps with one witness exactly one wins")
+  @DisplayName("of 16 concurrent hash swaps with one witness exactly one wins, in 50 rounds")
   default void hashSwapIsAtomic() throws Exception {
-    CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
-    int threads = 16;
-    ExecutorService pool = Executors.newFixedThreadPool(threads);
-    try {
-      CountDownLatch ready = new CountDownLatch(threads);
-      CountDownLatch start = new CountDownLatch(1);
-      List<Future<CredentialUpdateResult>> outcomes = new ArrayList<>();
-      for (int i = 0; i < threads; i++) {
-        String next = "encoded-alice-" + i;
-        Callable<CredentialUpdateResult> swap = () -> {
-          ready.countDown();
-          start.await();
-          return store.updateHashIfCurrent("alice", "encoded-alice-v0", next, T1);
-        };
-        outcomes.add(pool.submit(swap));
-      }
-      assertTrue(ready.await(10, TimeUnit.SECONDS), "callers did not start");
-      start.countDown();
-      int winners = 0;
-      for (Future<CredentialUpdateResult> outcome : outcomes) {
-        if (outcome.get(30, TimeUnit.SECONDS) instanceof CredentialUpdateResult.Updated) {
-          winners++;
-        }
-      }
-      assertEquals(1, winners);
-    } finally {
-      pool.shutdownNow();
+    for (int round = 0; round < 50; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      List<CredentialUpdateResult> outcomes = this.<CredentialUpdateResult>race(16, i -> () ->
+          store.updateHashIfCurrent("alice", "encoded-alice-v0", "encoded-alice-" + i, T1));
+      assertOneWinner(store, outcomes, "updateHashIfCurrent", round);
     }
+  }
+
+  // ── SB88: concurrent writes ─────────────────────────────────────────
+
+  @Test
+  @DisplayName("SB88: of 16 concurrent status swaps with one expected status exactly one wins, in 50 rounds")
+  default void statusSwapIsAtomic() throws Exception {
+    for (int round = 0; round < 50; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      List<CredentialUpdateResult> outcomes = this.<CredentialUpdateResult>race(16, i -> () ->
+          store.updateStatusIfCurrent("alice", CredentialStatus.ACTIVE, CredentialStatus.LOCKED,
+              T1.plusMillis(i)));
+      assertOneWinner(store, outcomes, "updateStatusIfCurrent", round);
+    }
+  }
+
+  @Test
+  @DisplayName("SB88: of 16 concurrent new secrets over one witness exactly one wins, in 50 rounds")
+  default void newSecretSwapIsAtomic() throws Exception {
+    for (int round = 0; round < 50; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      List<CredentialUpdateResult> outcomes = this.<CredentialUpdateResult>race(16, i -> () ->
+          store.replaceSecretIfCurrent("alice", "encoded-alice-v0", "encoded-alice-new-" + i, T1));
+      assertOneWinner(store, outcomes, "replaceSecretIfCurrent", round);
+    }
+  }
+
+  @Test
+  @DisplayName("SB88: of 16 concurrent status changes over one judged record exactly one wins, in 50 rounds")
+  default void unchangedStatusSwapIsAtomic() throws Exception {
+    for (int round = 0; round < 50; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      CredentialRecord judged = store.findByUsername("alice").orElseThrow();
+      List<CredentialUpdateResult> outcomes = this.<CredentialUpdateResult>race(16, i -> () ->
+          store.updateStatusIfUnchanged(judged, CredentialStatus.LOCKED, T1.plusMillis(i)));
+      assertOneWinner(store, outcomes, "updateStatusIfUnchanged", round);
+    }
+  }
+
+  @Test
+  @DisplayName("SB88: a status change and a concurrent rehash keep each other's columns, in 200 rounds")
+  default void statusAndHashWritesDoNotOverwriteEachOther() throws Exception {
+    for (int round = 0; round < 200; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      Callable<CredentialUpdateResult> compromise = () -> store.updateStatusIfCurrent(
+          "alice", CredentialStatus.ACTIVE, CredentialStatus.COMPROMISED, T1);
+      Callable<CredentialUpdateResult> rehash = () -> store.updateHashIfCurrent(
+          "alice", "encoded-alice-v0", "encoded-alice-v1", T2);
+      List<CredentialUpdateResult> outcomes =
+          this.<CredentialUpdateResult>race(2, i -> i == 0 ? compromise : rehash);
+      CredentialRecord stored = store.findByUsername("alice").orElseThrow();
+
+      if (bothUpdated(outcomes)) {
+        int r = round;
+        assertEquals(CredentialStatus.COMPROMISED, stored.status(),
+            () -> "a hash write undid the concurrent status change (round " + r + ")");
+        assertEquals("encoded-alice-v1", stored.encodedHash(),
+            () -> "a status change undid the concurrent hash write (round " + r + ")");
+        if (implementsRotationProof()) {
+          assertEquals(T1, stored.compromisedSince(),
+              () -> "a hash write undid the concurrent compromise marker (round " + r + ")");
+        }
+        assertWrittenByOneOf(stored, outcomes, round);
+      } else {
+        assertOnlyTheWinnerStored(stored, outcomes, round);
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("SB88 / JS-SEC-161: a status change and a concurrent new secret keep each other's columns, in 200 rounds")
+  default void statusAndNewSecretWritesDoNotOverwriteEachOther() throws Exception {
+    assumeTrue(implementsRotationProof());
+    for (int round = 0; round < 200; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      Callable<CredentialUpdateResult> compromise = () -> store.updateStatusIfCurrent(
+          "alice", CredentialStatus.ACTIVE, CredentialStatus.COMPROMISED, T1);
+      Callable<CredentialUpdateResult> newSecret = () -> store.replaceSecretIfCurrent(
+          "alice", "encoded-alice-v0", "encoded-alice-v1", T2);
+      List<CredentialUpdateResult> outcomes =
+          this.<CredentialUpdateResult>race(2, i -> i == 0 ? compromise : newSecret);
+      CredentialRecord stored = store.findByUsername("alice").orElseThrow();
+
+      if (bothUpdated(outcomes)) {
+        int r = round;
+        // Either order is fine: status first leaves COMPROMISED with the marker
+        // set again at T2 by CredentialRecord, secret first leaves the marker at T1.
+        assertEquals(CredentialStatus.COMPROMISED, stored.status(),
+            () -> "a new secret undid the concurrent status change (round " + r + ")");
+        assertEquals("encoded-alice-v1", stored.encodedHash(),
+            () -> "a status change undid the concurrent new secret (round " + r + ")");
+        assertEquals(T2, stored.secretChangedAt(),
+            () -> "a status change undid the recorded rotation (round " + r + ")");
+        assertNotNull(stored.compromisedSince(),
+            () -> "a new secret undid the concurrent compromise marker (round " + r + ")");
+        assertTrue(stored.secretRotationRequired());
+        assertWrittenByOneOf(stored, outcomes, round);
+      } else {
+        assertOnlyTheWinnerStored(stored, outcomes, round);
+      }
+    }
+  }
+
+  private static boolean bothUpdated(List<CredentialUpdateResult> outcomes) {
+    return outcomes.stream().allMatch(CredentialUpdateResult.Updated.class::isInstance);
+  }
+
+  private static List<CredentialRecord> winners(List<CredentialUpdateResult> outcomes) {
+    return outcomes.stream()
+        .filter(CredentialUpdateResult.Updated.class::isInstance)
+        .map(outcome -> ((CredentialUpdateResult.Updated) outcome).newRecord())
+        .toList();
+  }
+
+  /** Exactly one call won, the others are Stale, and the row is the winner's record. */
+  private static void assertOneWinner(CredentialStore store, List<CredentialUpdateResult> outcomes,
+                                      String operation, int round) {
+    List<CredentialRecord> winners = winners(outcomes);
+    assertEquals(1, winners.size(), () -> operation + ": " + winners.size() + " of "
+        + outcomes.size() + " calls with one witness won (round " + round + ")");
+    long stale = outcomes.stream().filter(CredentialUpdateResult.Stale.class::isInstance).count();
+    assertEquals(outcomes.size() - 1L, stale,
+        () -> operation + ": every losing call must be Stale (round " + round + ")");
+    assertEquals(winners.getFirst(), store.findByUsername("alice").orElseThrow(),
+        () -> operation + ": the stored row is not the winner's record (round " + round + ")");
+  }
+
+  /** Both calls won: the row is the record the later of them reported. */
+  private static void assertWrittenByOneOf(CredentialRecord stored,
+                                           List<CredentialUpdateResult> outcomes, int round) {
+    assertTrue(winners(outcomes).contains(stored),
+        () -> "the stored row is neither write's reported record (round " + round + ")");
+  }
+
+  /** One call was refused: the row shows the winner's write and nothing of the other. */
+  private static void assertOnlyTheWinnerStored(CredentialRecord stored,
+                                                List<CredentialUpdateResult> outcomes,
+                                                int round) {
+    List<CredentialRecord> winners = winners(outcomes);
+    assertEquals(1, winners.size(),
+        () -> "two writes over matching witnesses, and neither won (round " + round + ")");
+    assertTrue(outcomes.stream().noneMatch(CredentialUpdateResult.NotFound.class::isInstance),
+        () -> "the row went missing during the race (round " + round + ")");
+    assertEquals(winners.getFirst(), stored,
+        () -> "the stored row mixes both writes although one was refused (round " + round + ")");
   }
 
   // ── JS-SEC-161: rotation proof ──────────────────────────────────────
