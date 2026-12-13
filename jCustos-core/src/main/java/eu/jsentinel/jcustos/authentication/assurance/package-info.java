@@ -1,0 +1,33 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+/**
+ * Authentication assurance: how strongly a session is authenticated (00.86.00, B1).
+ * <p>
+ * A session collects one {@link eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof}
+ * per completed method (password, security key, TOTP, recovery code, enrolment link, federated
+ * login). An {@link eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary} rates them:
+ * {@code amr} values after RFC 8176, an
+ * {@link eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel} and the {@code acr} value of
+ * that level, in both directions for the OIDC bridge.
+ * {@link eu.jsentinel.jcustos.authentication.assurance.AuthenticationContext} is the immutable view
+ * derived from the proofs, for access policies and issued tokens.
+ * {@link eu.jsentinel.jcustos.authentication.assurance.DefaultAssuranceVocabulary} documents the
+ * standard mapping.
+ *
+ * @since 00.86.00
+ */
+package eu.jsentinel.jcustos.authentication.assurance;
