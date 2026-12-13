@@ -354,6 +354,12 @@ factor again; it never grants a withheld role. A periodic `purgeUpdatedBefore` n
 older than the longest session lifetime, because session activity does not refresh an
 assurance.
 
+The TOTP credentials (00.86.00, T2) have `TotpCredentialStoreContract`. They must be shared by
+every node: the last accepted step is the replay barrier, and only a store whose
+`advanceLastStep` is a compare-and-set across all nodes lets exactly one of two concurrent checks
+of the same code succeed. Every node needs the same keys of the `TotpSecretCipher`, and a key
+rotation reaches all nodes before the first secret is re-sealed with the new key.
+
 Since 00.85.00 (SB89) every binding also declares the bound of its store through
 `newBoundedStore(int)`: return a fresh store of the kind under test that holds at most the given
 number of keys (or records), or `Optional.empty()` for a store without a bound. The capacity tests

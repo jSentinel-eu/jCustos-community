@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenRecord;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenStore;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
 import eu.jsentinel.jcustos.bootstrap.BootstrapStateStore;
@@ -520,6 +521,31 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     if (tables.resetStatusBeforeReset != null) {
       tables.resetStatusBeforeReset.attach(this::markChanged, null);
     }
+    // T2: null until createTotpTable() creates it
+    if (tables.totpCredentials != null) {
+      tables.totpCredentials.attach(this::markChanged, null);
+    }
+  }
+
+  /**
+   * T2: creates the table of the TOTP credentials in a storage that has none - one written
+   * before 00.86.00, or a fresh one. An empty table of a type the earlier releases know, so this
+   * alone does not keep V00.85.00 from opening the storage; the first stored credential does.
+   */
+  void createTotpTable() {
+    Tables tables = root.tables;
+    if (tables.totpCredentials != null) {
+      return;
+    }
+    update(() -> {
+      if (tables.totpCredentials == null) {
+        StoredTable<EclipseStoreJCustosRoot.TotpAccountKey, StoredTotpCredential> credentials =
+            new StoredTable<>();
+        credentials.attach(this::markChanged, null);
+        tables.totpCredentials = credentials;
+        markChanged(tables); // a new field value: the tables object itself is written again
+      }
+    });
   }
 
   // ── single-use tokens (ER07-B.3) ─────────────────────────────────
@@ -1206,6 +1232,30 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    */
   public ResetTokenStore resetTokenStore() {
     return new EclipseStoreResetTokenStore(this);
+  }
+
+  /**
+   * Returns the Eclipse-Store-backed {@link TotpCredentialStore} (T2): the active TOTP credential
+   * of each account, its secret only in the sealed form the {@code TotpSecretCipher} produced.
+   *
+   * <p>{@code activate}, {@code advanceLastStep} and {@code reseal} run under the write lock and
+   * store what they changed in one transaction, so of concurrent checks of the same code exactly
+   * one stores its step, also across a restart. Bounded like the other stores by the bound of
+   * {@link #openAt(Path, int)}: a full store refuses a new account with
+   * {@code persistence/totp-credential-store-capacity-exceeded}, while an account that has a
+   * credential can always replace it. A credential is written as a slot of its own, so a check
+   * writes a constant amount (JS-SEC-125).</p>
+   *
+   * <p>The first call creates the empty table, which V00.85.00 can still open; the first stored
+   * credential adds a type that V00.85.00 does not know, after which it refuses the storage
+   * (rollback boundary, see {@code rollback-boundaries.md}).</p>
+   *
+   * @return TOTP credential store
+   * @since 00.86.00
+   */
+  public TotpCredentialStore totpCredentialStore() {
+    createTotpTable();
+    return new EclipseStoreTotpCredentialStore(this);
   }
 
   /**

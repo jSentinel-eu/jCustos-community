@@ -34,7 +34,7 @@ no downstream operation has consumed the new state.
 | Token (reset / API key) bulk invalidation | Until the new token issuance has been published. Once a user has obtained a new token, the old digest cannot be restored without re-issuance. |
 | Framework downgrade from V00.84.00 | Until V00.84.00 writes the first bcrypt hash — a rehash at login, a new or changed password: its envelope carries `term=1`, which no earlier release can verify (JS-SEC-133), and until the Eclipse-Store storage is first opened and converted to the 00.84.00 layout (`persistence/storage-layout-migrated`), which no earlier release can open (JS-SEC-125). Back up the storage directory before the upgrade. |
 | Framework downgrade from V00.85.00 | Until the Eclipse-Store storage is first opened by V00.85.00 while it holds rate-limit buckets: they are converted to the layout of chunks (`persistence/rate-limit-layout-migrated`, SB85), which no earlier release can read. Back up the storage directory before the upgrade. |
-| Framework downgrade from V00.86.00 | Until the Eclipse-Store storage holds a table of single-use tokens (ER07-B.3). Opening the storage with V00.86.00 and using it through the deprecated account-lifecycle stores does not create one; the storage stays readable for V00.85.00. A table is created by the first use of the new stores: when `singleUseTokenStore(...)` first works on the purpose of open password-reset or e-mail verification links of the account lifecycle (it moves them out of the earlier table, `persistence/single-use-tokens-adopted`), when it issues a token, or when `resetTokenStore()` issues a reset link. From then on V00.85.00 refuses to open the storage ("Missing runtime type"), because it lacks the stored types; the moved links are no longer in the earlier table either. Back up the storage directory before switching to the new stores. |
+| Framework downgrade from V00.86.00 | Until the Eclipse-Store storage holds a table of single-use tokens (ER07-B.3). Opening the storage with V00.86.00 and using it through the deprecated account-lifecycle stores does not create one; the storage stays readable for V00.85.00. A table is created by the first use of the new stores: when `singleUseTokenStore(...)` first works on the purpose of open password-reset or e-mail verification links of the account lifecycle (it moves them out of the earlier table, `persistence/single-use-tokens-adopted`), when it issues a token, or when `resetTokenStore()` issues a reset link. From then on V00.85.00 refuses to open the storage ("Missing runtime type"), because it lacks the stored types; the moved links are no longer in the earlier table either. Back up the storage directory before switching to the new stores. The same holds for TOTP credentials (T2): the first call of `totpCredentialStore()` creates only an empty table, which V00.85.00 still opens; the first credential stored through it adds a type V00.85.00 does not know, and from then on V00.85.00 refuses the storage. |
 
 ## One-way (no rollback)
 
@@ -48,6 +48,13 @@ executing them.
 - **Credential hash deletion** (admin force-reset that overwrites
   the stored envelope). The previous envelope is gone; the user
   must re-enrol through the reset flow.
+- **TOTP key destruction** (since V00.86.00). The TOTP secrets are
+  stored only sealed with AES-256-GCM (`AesGcmTotpSecretCipher`).
+  Once the key a secret was sealed with is destroyed, that secret
+  cannot be opened again (`totp/cipher-unknown-key`) and the account
+  has to enrol in TOTP again. Rotate by adding a new active key and
+  keeping the old one as retired until every secret has been
+  re-sealed (`needsReseal`, `TotpCredentialStore.reseal`).
 - **Audit log retention purge.** Once an audit retention boundary
   has dropped events, they cannot be recovered. Time-bounded
   incident review must complete before purge.

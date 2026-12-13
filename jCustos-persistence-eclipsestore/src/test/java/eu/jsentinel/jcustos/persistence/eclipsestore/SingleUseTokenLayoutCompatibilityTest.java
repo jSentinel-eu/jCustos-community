@@ -310,7 +310,7 @@ class SingleUseTokenLayoutCompatibilityTest {
    * {@value #RELEASE}, and every other entry of the running class path except the jCustos
    * classes under test.
    */
-  private static String releaseClassPath() throws URISyntaxException {
+  static String releaseClassPath() throws URISyntaxException {
     Path released = Path.of(System.getProperty("basedir", "."), "target", "released-" + RELEASE);
     Path core = released.resolve("jCustos-core-" + RELEASE + ".jar");
     Path persistence = released.resolve("jCustos-persistence-eclipsestore-" + RELEASE + ".jar");

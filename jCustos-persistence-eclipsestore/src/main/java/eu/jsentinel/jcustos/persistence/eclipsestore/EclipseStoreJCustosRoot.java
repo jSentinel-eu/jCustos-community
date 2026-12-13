@@ -236,8 +236,26 @@ final class EclipseStoreJCustosRoot {
      */
     StoredTable<String, CredentialStatus> resetStatusBeforeReset;
 
+    /**
+     * (tenant, subject) → the account's active TOTP credential, its secret sealed (T2). Added in
+     * 00.86.00 and, like {@link #singleUseTokens}, without an initialiser: {@code null} in a
+     * storage written before and in a fresh root until {@link EclipseStoreJCustosStorage} creates
+     * it on the first call of {@code totpCredentialStore()}. Hence not {@code final}.
+     */
+    StoredTable<TotpAccountKey, StoredTotpCredential> totpCredentials;
+
     Tables() {
     }
+  }
+
+  /**
+   * Key of {@link Tables#totpCredentials}: the account within its tenant. Kept here because it
+   * is an implementation detail of how this module stores the credentials.
+   *
+   * @param tenant    tenant value
+   * @param subjectId subject identifier value
+   */
+  record TotpAccountKey(String tenant, String subjectId) {
   }
 
   /**

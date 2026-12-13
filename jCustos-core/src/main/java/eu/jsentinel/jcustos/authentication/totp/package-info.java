@@ -15,7 +15,7 @@
  * limitations under the Licence.
  */
 /**
- * Time-based one-time passwords after RFC 6238 as a second factor (00.86.00, T1).
+ * Time-based one-time passwords after RFC 6238 as a second factor (00.86.00, T1 and T2).
  * <p>
  * The algorithm runs on the HMAC of the JCA ({@link javax.crypto.Mac}); there is no third-party
  * library. {@link eu.jsentinel.jcustos.authentication.totp.TotpParameters} fixes the algorithm
@@ -28,9 +28,15 @@
  * {@link eu.jsentinel.jcustos.authentication.totp.TotpSecrets} generates secrets and renders
  * them in Base32 for the {@code otpauth} URI.
  * <p>
- * The package holds no state. Storing the secret (encrypted) and the last accepted step with a
- * compare-and-set on the record is the job of the credential store (T2); enrolment, sign-in and
- * the failure limit are the job of the TOTP service (T3).
+ * The algorithm holds no state. Since T2 the package also holds the storage of a credential:
+ * {@link eu.jsentinel.jcustos.authentication.totp.TotpSecretCipher} seals the secret with
+ * authenticated encryption bound to tenant, account and enrolment
+ * ({@link eu.jsentinel.jcustos.authentication.totp.AesGcmTotpSecretCipher}: AES-256-GCM, keys
+ * from a key directory or the environment like the pepper, decision TOTP-3 a);
+ * {@link eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore} keeps the
+ * {@link eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord} of each account and stores
+ * the last accepted step by compare-and-set, so that of two concurrent checks of the same code
+ * exactly one wins. Enrolment, sign-in and the failure limit are the job of the TOTP service (T3).
  *
  * @since 00.86.00
  */
