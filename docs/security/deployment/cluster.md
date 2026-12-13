@@ -356,7 +356,11 @@ application supplies shared implementations of `SingleUseTokenStore<CeremonyReco
 `AuthenticationAssuranceStore` (open point 14 of the 00.86.00 architecture). A node that does
 not hold the assurance of a session reads it fail-closed - no proof, every role with a
 security-key requirement withheld - so a failover without affinity asks the user to prove the
-factor again; it never grants a withheld role. A periodic `purgeUpdatedBefore` needs a cutoff
+factor again; it never grants a withheld role. `jCustos-persistence-eclipsestore` has adapters for all of
+these stores since S7 (`webAuthnCredentialStore()`, `securityKeyAccountStateStore()`,
+`authenticationAssuranceStore()`, `webAuthnCeremonyStore(Clock)`, `enrolmentLinkStore(Clock)`),
+but Eclipse Store is a store of one process (see above): they make the data survive a restart,
+they do not share it between nodes. A periodic `purgeUpdatedBefore` needs a cutoff
 older than the longest session lifetime, because session activity does not refresh an
 assurance.
 

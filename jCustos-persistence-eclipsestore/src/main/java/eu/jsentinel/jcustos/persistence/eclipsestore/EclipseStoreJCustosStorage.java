@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenRecord;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenStore;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
@@ -33,12 +34,20 @@ import eu.jsentinel.jcustos.bootstrap.BootstrapStateStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
+import eu.jsentinel.jcustos.credential.token.TokenDigestService;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseState;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
+import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
+import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
+import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCeremonyStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
 import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosRoot.RateLimitBucket;
 import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosRoot.Tables;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitStore;
@@ -54,6 +63,7 @@ import org.eclipse.store.storage.exceptions.StorageExceptionIoWriting;
 import java.lang.reflect.Modifier;
 import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -64,6 +74,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -134,6 +145,16 @@ import static java.util.Objects.requireNonNull;
  * before 00.86.00 can no longer open the storage: they lack the stored types
  * and refuse to start with "Missing runtime type". Opening alone does not
  * cross that line. Take a backup before the update.</p>
+ *
+ * <h2>Security keys and session assurance (S7, since 00.86.00)</h2>
+ * <p>{@link #webAuthnCredentialStore(int)}, {@link #securityKeyAccountStateStore()} and
+ * {@link #authenticationAssuranceStore()} keep their entries in tables of their own, created by
+ * the first call of the accessor; a storage written before 00.86.00 has none of them, and
+ * opening it creates none. The indexes these stores read by - the keys of an account, the
+ * account of a user handle - are working state, rebuilt from the tables when the storage is
+ * opened. An empty table does not keep V00.85.00 from opening the storage; the first stored
+ * entry does ("Missing runtime type"). {@link #webAuthnCeremonyStore(Clock)} and
+ * {@link #enrolmentLinkStore(Clock)} keep theirs in the single-use tables above.</p>
  *
  * <h2>Foreign content (JS-SEC-136)</h2>
  * <p>A storage directory whose root object is not a jCustos security root
@@ -525,6 +546,74 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     if (tables.totpCredentials != null) {
       tables.totpCredentials.attach(this::markChanged, null);
     }
+    // S7: null until the accessor of the store creates them; the indexes are working state
+    if (tables.webAuthnCredentials != null) {
+      tables.webAuthnCredentials.attach(this::markChanged, null);
+      EclipseStoreWebAuthnCredentialStore.rebuildIndex(root);
+    }
+    if (tables.securityKeyAccountStates != null) {
+      tables.securityKeyAccountStates.attach(this::markChanged, null);
+      EclipseStoreSecurityKeyAccountStateStore.rebuildIndex(root);
+    }
+    if (tables.authenticationAssurances != null) {
+      tables.authenticationAssurances.attach(this::markChanged, null);
+    }
+  }
+
+  /**
+   * S7: creates a table of the security-key or assurance stores in a storage that has none -
+   * one written before 00.86.00, or a fresh one - and builds its index. An empty table of a type
+   * the earlier releases know, so this alone does not keep V00.85.00 from opening the storage;
+   * the first stored entry does.
+   *
+   * @param present   whether the table exists already
+   * @param install   stores the new table in its field of {@link Tables}
+   * @param afterwards builds the working state of the new table; runs under the write lock
+   */
+  private void createTable(Supplier<Boolean> present, Consumer<StoredTable<?, ?>> install,
+                           Runnable afterwards) {
+    if (present.get()) {
+      return;
+    }
+    update(() -> {
+      if (!present.get()) {
+        StoredTable<?, ?> table = new StoredTable<>();
+        table.attach(this::markChanged, null);
+        install.accept(table);
+        markChanged(root.tables); // a new field value: the tables object itself is written again
+        afterwards.run();
+      }
+    });
+  }
+
+  /** S7: creates {@code Tables.webAuthnCredentials} and its per-account index when missing. */
+  @SuppressWarnings("unchecked")
+  void createWebAuthnCredentialTable() {
+    Tables tables = root.tables;
+    createTable(() -> tables.webAuthnCredentials != null,
+        table -> tables.webAuthnCredentials = (StoredTable<
+            EclipseStoreJCustosRoot.WebAuthnCredentialKey, StoredWebAuthnCredential>) table,
+        () -> EclipseStoreWebAuthnCredentialStore.rebuildIndex(root));
+  }
+
+  /** S7: creates {@code Tables.securityKeyAccountStates} and its user-handle index when missing. */
+  @SuppressWarnings("unchecked")
+  void createSecurityKeyAccountStateTable() {
+    Tables tables = root.tables;
+    createTable(() -> tables.securityKeyAccountStates != null,
+        table -> tables.securityKeyAccountStates = (StoredTable<
+            EclipseStoreJCustosRoot.SecurityKeyAccountKey, StoredSecurityKeyAccountState>) table,
+        () -> EclipseStoreSecurityKeyAccountStateStore.rebuildIndex(root));
+  }
+
+  /** S7: creates {@code Tables.authenticationAssurances} when missing. */
+  @SuppressWarnings("unchecked")
+  void createAuthenticationAssuranceTable() {
+    Tables tables = root.tables;
+    createTable(() -> tables.authenticationAssurances != null,
+        table -> tables.authenticationAssurances =
+            (StoredTable<String, StoredAuthenticationAssurance>) table,
+        () -> { });
   }
 
   /**
@@ -1256,6 +1345,135 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   public TotpCredentialStore totpCredentialStore() {
     createTotpTable();
     return new EclipseStoreTotpCredentialStore(this);
+  }
+
+  /**
+   * Returns the Eclipse-Store-backed {@link WebAuthnCredentialStore} (S7): the registered
+   * security keys and passkeys, at most
+   * {@value InMemoryWebAuthnCredentialStore#DEFAULT_MAX_KEYS_PER_ACCOUNT} per account and RP ID.
+   *
+   * @return security-key store
+   * @see #webAuthnCredentialStore(int)
+   * @since 00.86.00
+   */
+  public WebAuthnCredentialStore webAuthnCredentialStore() {
+    return webAuthnCredentialStore(InMemoryWebAuthnCredentialStore.DEFAULT_MAX_KEYS_PER_ACCOUNT);
+  }
+
+  /**
+   * Returns the Eclipse-Store-backed {@link WebAuthnCredentialStore} (S7) with a bound of its
+   * own on the keys of one account at one RP ID.
+   *
+   * <p>A credential id is unique per RP ID across tenants; {@code add}, the compare-and-set of
+   * {@code update} and the count-and-remove of {@code remove} run under the write lock and store
+   * what they changed in one transaction, also across a restart. Bounded by the bound of
+   * {@link #openAt(Path, int)} in total: a full store refuses a new key with
+   * {@code persistence/webauthn-credential-store-capacity-exceeded}, a full account with
+   * {@code persistence/webauthn-credential-store-account-capacity-exceeded}; nothing is
+   * displaced. A key is a slot of its own, so a sign-in that moves the counter writes a constant
+   * amount (JS-SEC-125). Every view of a storage works on the same table; the bound per account
+   * belongs to the view.</p>
+   *
+   * <p>The first call creates the empty table, which V00.85.00 can still open; the first stored
+   * key adds a type that V00.85.00 does not know, after which it refuses the storage (rollback
+   * boundary, see {@code rollback-boundaries.md}).</p>
+   *
+   * @param maxKeysPerAccount upper bound on the keys of one account at one RP ID; at least 1
+   * @return security-key store
+   * @throws IllegalArgumentException when the bound is not positive
+   * @since 00.86.00
+   */
+  public WebAuthnCredentialStore webAuthnCredentialStore(int maxKeysPerAccount) {
+    CapacityBound.requirePositiveCapacity(maxKeysPerAccount);
+    createWebAuthnCredentialTable();
+    return new EclipseStoreWebAuthnCredentialStore(this, maxKeysPerAccount);
+  }
+
+  /**
+   * Returns the Eclipse-Store-backed {@link SecurityKeyAccountStateStore} (S7): per account and
+   * RP ID the fixed user handle, the holder's mode, the switched-off password sign-in, the
+   * requirement with its enrolment deadline and the generation of the recovery codes.
+   *
+   * <p>{@code createIfAbsent} and the compare-and-set of {@code update} run under the write lock
+   * and store what they changed in one transaction, so an account never gets two user handles
+   * and a user handle never names two accounts, also across a restart. Bounded by the bound of
+   * {@link #openAt(Path, int)}: a full store refuses a new account with
+   * {@code persistence/security-key-account-state-store-capacity-exceeded}. The first call
+   * creates the empty table; the first stored state is the rollback boundary as for
+   * {@link #webAuthnCredentialStore(int)}.</p>
+   *
+   * @return account-state store
+   * @since 00.86.00
+   */
+  public SecurityKeyAccountStateStore securityKeyAccountStateStore() {
+    createSecurityKeyAccountStateTable();
+    return new EclipseStoreSecurityKeyAccountStateStore(this);
+  }
+
+  /**
+   * Returns the Eclipse-Store-backed {@link AuthenticationAssuranceStore} (S7): the proofs and
+   * the withheld roles of each session.
+   *
+   * <p>The assurance is session data. The default of jCustos keeps it in memory, per node
+   * (open point 14 of 00.86.00); a restart then drops it and the consumers treat the surviving
+   * sessions fail-closed. This store is for deployments whose sessions survive a restart
+   * ({@link #sessionStore()}): the assurance survives with them. Pair it with that session
+   * store, and remove the assurance where the session ends ({@code remove},
+   * {@code removeAllFor}, a periodic {@code purgeUpdatedBefore}).</p>
+   *
+   * <p>Every change runs under the write lock and is stored in one transaction. The table is
+   * keyed by a SHA-256 of the session id and holds no session id. Bounded by the bound of
+   * {@link #openAt(Path, int)}: a full store refuses a new session with
+   * {@code persistence/assurance-store-capacity-exceeded} and displaces nothing. The first call
+   * creates the empty table; the first stored assurance is the rollback boundary as for
+   * {@link #webAuthnCredentialStore(int)}.</p>
+   *
+   * @return assurance store
+   * @since 00.86.00
+   */
+  public AuthenticationAssuranceStore authenticationAssuranceStore() {
+    createAuthenticationAssuranceTable();
+    return new EclipseStoreAuthenticationAssuranceStore(this);
+  }
+
+  /**
+   * Returns a {@link WebAuthnCeremonyStore} whose pending ceremonies are kept in this storage
+   * (S7): {@link #singleUseTokenStore(Class, int)} of {@link CeremonyRecord} with
+   * {@value WebAuthnCeremonyStore#DEFAULT_MAX_PENDING_PER_BINDING} pending ceremonies per
+   * binding, {@link WebAuthnCeremonyStore#DEFAULT_TTL} and a {@link SecureRandom}.
+   *
+   * <p>Challenges live two minutes; the default of jCustos keeps them in memory
+   * ({@link WebAuthnCeremonyStore#inMemory(Clock)}). Use this store only where a ceremony has to
+   * survive a restart; every ceremony writes when it opens and when it is consumed. Like every
+   * store of this facade it belongs to one process and is no store for several nodes.</p>
+   *
+   * @param clock the time source; non-null
+   * @return ceremony store
+   * @since 00.86.00
+   */
+  public WebAuthnCeremonyStore webAuthnCeremonyStore(Clock clock) {
+    return new WebAuthnCeremonyStore(
+        singleUseTokenStore(CeremonyRecord.class,
+            WebAuthnCeremonyStore.DEFAULT_MAX_PENDING_PER_BINDING),
+        WebAuthnCeremonyStore.DEFAULT_TTL, requireNonNull(clock, "clock must not be null"),
+        new SecureRandom());
+  }
+
+  /**
+   * Returns an {@link EnrolmentLinkStore} whose links are kept in this storage (S7):
+   * {@link #singleUseTokenStore(Class)} of {@link EnrolmentLinkRecord} behind the service of
+   * {@link EnrolmentLinkStore#service}, without audit and throttle like
+   * {@link EnrolmentLinkStore#inMemory(Clock)}. An enrolment link lives for hours, so unlike a
+   * challenge it should survive a restart.
+   *
+   * @param clock the time source; non-null
+   * @return enrolment-link store
+   * @since 00.86.00
+   */
+  public EnrolmentLinkStore enrolmentLinkStore(Clock clock) {
+    return new EnrolmentLinkStore(EnrolmentLinkStore.service(
+        singleUseTokenStore(EnrolmentLinkRecord.class), new TokenDigestService(),
+        requireNonNull(clock, "clock must not be null")));
   }
 
   /**

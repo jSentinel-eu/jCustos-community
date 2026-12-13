@@ -52,7 +52,7 @@ SPI-Datei unter `META-INF/services/`.
 | `jCustos-test` | `jCustos-test` | Wiederverwendbare Test-Fixtures: `FakeAuthenticationService`, `FakeAuthorizationService`, `InMemorySubjectStore`, `RecordingAuditSink`, JUnit-5-`JCustosTestExtension`. Test-Scope-Dependency. |
 | `jCustos-processor` | `jCustos-processor` | Compile-Time-Annotation-Processor: erzeugt `<Type>Secured`-Subklassen für `@Secured`-annotierte konkrete Klassen. Wird als `<annotationProcessorPath>` eingebunden. Basiert auf `com.svenruppert:proxybuilder:00.11.01` + `proxybuilder-annotations:00.11.01` (seit **V00.84**; 00.11.00 der Annotations wurde nie veröffentlicht, JS-SEC-141). |
 | `jCustos-persistence-testkit` | `jCustos-persistence-testkit` | ⚠️ Contract-Test-Suites für jede Persistence-Store-SPI: `@Test default`-Methoden-Interfaces, die ein eigener Store-Adapter implementiert, um automatisch gegen den Library-Persistence-Kontrakt verifiziert zu werden. Persistence-Tech-agnostisch. |
-| `jCustos-persistence-eclipsestore` | `jCustos-persistence-eclipsestore` | ⚠️ Eclipse-Store (`org.eclipse.store:storage-embedded:4.1.0`) Referenz-Impl jeder Persistence-Store-SPI; besteht dieselbe 95+ Contract-Suite wie die In-Memory-Defaults. Drop-in für durable Persistence. Seit 00.85.00 Online-Sicherung über `backupTo(Path)` (Framework-Speicher und `JCustosStoragePair`, owner-only, Ziel außerhalb des Speicherverzeichnisses); Wiederherstellen = `openAt` auf der Sicherung, siehe `docs/operations/backup-and-restore.md`; eine abgebrochene Paar-Sicherung meldet jeden Fehler nach Schreibbeginn als `persistence/storage-pair-backup-incomplete` und behält die Markierung `.jcustos-backup-in-progress`, an der `openAt` das Ziel abweist (RF04). Seit 00.86.00 (ER07-B.3) `singleUseTokenStore(Class)` (eine Tabelle je Token-Zweck, atomar) und `resetTokenStore()` (erster persistenter Store für `credential.reset`); offene Tokens der alten Kontoverwaltungs-Tabellen werden beim ersten Öffnen einmalig übernommen. Since 00.86.00 (T2) `totpCredentialStore()` (TOTP credentials, sealed secret only, compare-and-set on the last accepted step). |
+| `jCustos-persistence-eclipsestore` | `jCustos-persistence-eclipsestore` | ⚠️ Eclipse-Store (`org.eclipse.store:storage-embedded:4.1.0`) Referenz-Impl jeder Persistence-Store-SPI; besteht dieselbe 95+ Contract-Suite wie die In-Memory-Defaults. Drop-in für durable Persistence. Seit 00.85.00 Online-Sicherung über `backupTo(Path)` (Framework-Speicher und `JCustosStoragePair`, owner-only, Ziel außerhalb des Speicherverzeichnisses); Wiederherstellen = `openAt` auf der Sicherung, siehe `docs/operations/backup-and-restore.md`; eine abgebrochene Paar-Sicherung meldet jeden Fehler nach Schreibbeginn als `persistence/storage-pair-backup-incomplete` und behält die Markierung `.jcustos-backup-in-progress`, an der `openAt` das Ziel abweist (RF04). Seit 00.86.00 (ER07-B.3) `singleUseTokenStore(Class)` (eine Tabelle je Token-Zweck, atomar) und `resetTokenStore()` (erster persistenter Store für `credential.reset`); offene Tokens der alten Kontoverwaltungs-Tabellen werden beim ersten Öffnen einmalig übernommen. Since 00.86.00 (T2) `totpCredentialStore()` (TOTP credentials, sealed secret only, compare-and-set on the last accepted step). Since 00.86.00 (S7) `webAuthnCredentialStore()`, `securityKeyAccountStateStore()`, `authenticationAssuranceStore()`, `webAuthnCeremonyStore(Clock)` and `enrolmentLinkStore(Clock)` (security keys, account state, session assurance, ceremonies and enrolment links; contracts incl. restart and a storage written by 00.85.00). |
 | `demo-rest-shared` | `demo-rest-shared` | Transport-Konstanten + JSON-Helper für REST-Demos |
 | `demo-vaadin` | `demo-vaadin` | Vollständige Vaadin-Demo mit lokaler User-Verwaltung |
 | `demo-rest` | `demo-rest` | JDK-`HttpServer` + interaktive CLI |
@@ -1765,8 +1765,8 @@ later version adds to the group break only the second form. An exhaustive `switc
 The storage of 00.86.00 for security keys, passkeys and session assurance, and the ceremony
 SPI the adapters will call (all ⚠️ `@ExperimentalJCustosApi`, `@since 00.86.00`). Fallible
 writes answer with `Result<…, refusal>`; a refusal changes nothing. The in-memory stores live as
-long as the process; the Eclipse Store adapters follow in S7, the ceremony service
-implementation in `jCustos-webauthn` with the adapters (S4b, S10a).
+long as the process; the Eclipse Store adapters came with S7 (next section), the
+ceremony service implementation in `jCustos-webauthn` with the adapters (S4b, S10a).
 
 | Type | Purpose |
 |---|---|
@@ -1796,6 +1796,44 @@ Architecture 3.5 (ER07-B concept 3.1, selector/verifier); `RegistrationRequest` 
 `CeremonyKind` or `CeremonyError` needs the new constants and variants. `CredentialId.toString()`
 now prints `CredentialId[kref-…]` instead of a prefix of the id. The spike's
 `AuthenticationStart` refuses `STEP_UP` and `ENROLMENT` until it is wired to the ceremony SPI.
+
+### Eclipse Store adapters for the security-key and assurance stores (S7)
+
+Persistent implementations of the S2b store SPIs in `jCustos-persistence-eclipsestore` (⚠️
+accessors on the `@ExperimentalJCustosApi` facade `EclipseStoreJCustosStorage`, `@since
+00.86.00`), each run against its contract from `jCustos-persistence-testkit` with real threads
+and a real restart (the storage is closed and opened again at the same directory). All writes
+run under the storage's write lock and are stored in one transaction; a full store refuses and
+displaces nothing (CWE-770). Entries are stored as plain components (`StoredWebAuthnCredential`,
+`StoredSecurityKeyAccountState`, `StoredAuthenticationAssurance`: enums by name, absent values as
+`null`), one slot per entry, so a change writes a constant amount (JS-SEC-125).
+
+| Accessor | Store |
+|---|---|
+| `webAuthnCredentialStore()`, `webAuthnCredentialStore(int maxKeysPerAccount)` | `WebAuthnCredentialStore` in `Tables.webAuthnCredentials`, keyed by RP ID and credential id (unique across tenants). The keys of an account are found through an index that is rebuilt from the table when the storage is opened and never stored; it keeps the registration order. Bound of `openAt(Path, int)` in total (`persistence/webauthn-credential-store-capacity-exceeded`) and 32 per account unless the view says otherwise (`persistence/webauthn-credential-store-account-capacity-exceeded`); every view shares one table, the bound per account belongs to the view. 2 000 sign-ins with one key among 2 000 write well under 3 MB |
+| `securityKeyAccountStateStore()` | `SecurityKeyAccountStateStore` in `Tables.securityKeyAccountStates`; the user-handle index is rebuilt when the storage is opened, so a user handle stays unique per RP ID across a restart (`persistence/security-key-account-state-store-capacity-exceeded`) |
+| `authenticationAssuranceStore()` | `AuthenticationAssuranceStore` in `Tables.authenticationAssurances`, for deployments whose sessions survive a restart (`sessionStore()`); the default of jCustos stays in memory (open point 14). Keyed by a domain-separated SHA-256 of the session id, the value holds no session id either, so the storage files carry none (checked by a test that scans them). `persistence/assurance-store-capacity-exceeded` |
+| `webAuthnCeremonyStore(Clock)` | `WebAuthnCeremonyStore` over `singleUseTokenStore(CeremonyRecord.class, 8)`: for ceremonies that have to survive a restart; the default stays `WebAuthnCeremonyStore.inMemory(clock)` |
+| `enrolmentLinkStore(Clock)` | `EnrolmentLinkStore` over `singleUseTokenStore(EnrolmentLinkRecord.class)`, without audit and throttle like `EnrolmentLinkStore.inMemory(clock)`; a link of 24 hours survives a restart |
+
+Contracts run against Eclipse Store: `WebAuthnCredentialStoreContract`,
+`SecurityKeyAccountStateStoreContract`, `AuthenticationAssuranceStoreContract`,
+`WebAuthnCeremonyStoreContract`, `EnrolmentLinkStoreContract` and `SingleUseTokenStoreContract`
+with `CeremonyRecord` and `EnrolmentLinkRecord`. `AuthenticationAssuranceStoreContract` gains the
+restart hooks `reopen(store)` and `processScoped()` and the case "proofs, withheld roles and the
+version survive a restart"; a binding of a volatile store declares `processScoped()`
+(`InMemoryAuthenticationAssuranceStore` does).
+
+**Storage written by 00.85.00 (gap G12):** opening it creates none of the new tables; the first
+call of each accessor creates its empty table, which V00.85.00 can still open. The first stored
+key, account state or assurance adds a type V00.85.00 does not know, after which it refuses the
+storage ("Missing runtime type", `rollback-boundaries.md`). Tested with a storage written by the
+released 00.85.00 artefacts in a child JVM and read back with them. The role decorator of G12
+(`VersionBumpingRoleAssignmentStore` around `EclipseStoreRoleAssignmentStore`) came with S5c.
+
+**Migration:** none for existing code, all additive. A binding of
+`AuthenticationAssuranceStoreContract` for a store that lives as long as its process overrides
+`processScoped()` to return `true`; a durable one overrides `reopen(store)`.
 
 ### Assurance and step-up (S5a)
 

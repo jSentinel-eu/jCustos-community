@@ -28,8 +28,9 @@
     store (AuditEvent, Session, LoginAttempt, RoleAssignment,
     BootstrapState, RememberMe / PasswordReset / EmailVerification
     tokens, ApiKey, RefreshToken, RateLimit) and, since 00.86.00, of the
-    single-use token core (one table per token purpose) and of the
-    credential-store reset tokens. Each implementation is
+    single-use token core (one table per token purpose), of the
+    credential-store reset tokens, of the TOTP credentials and of the
+    security-key, account-state and session-assurance stores. Each implementation is
     verified bit-for-bit against the contract shipped by
     jCustos-persistence-testkit. The runtime root object
     (EclipseStoreJCustosRoot) is package-private — applications

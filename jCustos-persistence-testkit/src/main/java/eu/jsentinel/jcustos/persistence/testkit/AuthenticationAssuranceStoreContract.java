@@ -37,9 +37,11 @@ import static org.junit.jupiter.api.Assertions.fail;
  * rotation moves and never merges; removal per session, per subject and by age; a bound that
  * refuses new sessions and changes nothing.
  *
- * <p>The assurance is volatile session data (open point 14), so the contract has no restart
- * test. A binding implements {@link #newStore()} and declares its bound
- * ({@link #newBoundedStore(int)}, SB89).</p>
+ * <p>The assurance is session data (open point 14): the default store lives as long as its
+ * process, a persistent store (since S7, the Eclipse Store one) keeps it across a restart
+ * together with the sessions. A binding implements {@link #newStore()}, declares its bound
+ * ({@link #newBoundedStore(int)}, SB89) and its restart ({@link #reopen} for a durable store,
+ * {@link #processScoped()} for one that lives as long as its process, SB90).</p>
  *
  * @since 00.86.00
  */
@@ -74,6 +76,22 @@ public interface AuthenticationAssuranceStoreContract {
    */
   default Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries) {
     return StoreBound.undeclared();
+  }
+
+  /**
+   * The store after a restart; see {@link StoreRestart}. Added in 00.86.00 (S7) for the
+   * persistent stores.
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   */
+  default AuthenticationAssuranceStore reopen(AuthenticationAssuranceStore store) {
+    return store;
+  }
+
+  /** @return {@code true} for a store that lives as long as its process */
+  default boolean processScoped() {
+    return false;
   }
 
   // ---------------------------------------------------------------- helpers
@@ -331,5 +349,41 @@ public interface AuthenticationAssuranceStoreContract {
     AuthenticationAssurance second = recorded(store, SESSION,
         proof(ProofMethod.SECURITY_KEY, T0.plusSeconds(1)));
     assertEquals(2, second.proofs().size(), "the stored session still takes proofs");
+  }
+
+  // ---------------------------------------------------------------- restart
+
+  /**
+   * Proofs, withheld roles and the version survive a restart, and so do the rules: another
+   * subject is still refused, a rotation still moves and never merges.
+   */
+  @Test
+  @DisplayName("proofs, withheld roles and the version survive a restart")
+  default void assurancesSurviveRestart() {
+    AuthenticationAssuranceStore store = newStore();
+    recorded(store, SESSION, proof(ProofMethod.PASSWORD, T0));
+    recorded(store, SESSION, proof(ProofMethod.SECURITY_KEY, T0.plusSeconds(1)));
+    AuthenticationAssurance before = store.withholdRoles(SESSION, Set.of(new RoleName("admin")),
+        T0.plusSeconds(2)).getOrThrow();
+    store.recordProof(OTHER_SESSION, OTHER_TENANT, BOB, federated("https://idp.example.org", T0),
+        T0).getOrThrow();
+
+    AuthenticationAssuranceStore restarted =
+        StoreRestart.requireRestarted(store, reopen(store), processScoped());
+    assertEquals(Optional.of(before), restarted.find(SESSION));
+    AuthenticationAssurance federatedAfter = restarted.find(OTHER_SESSION).orElseThrow();
+    assertEquals("https://idp.example.org", federatedAfter.proof(ProofMethod.FEDERATED)
+        .flatMap(AuthenticationProof::upstream).orElseThrow().issuer());
+    refusal(restarted.recordProof(SESSION, TenantId.DEFAULT, BOB,
+        proof(ProofMethod.TOTP, T0.plusSeconds(3)), T0.plusSeconds(3)),
+        AssuranceStoreRefusal.SubjectMismatch.class);
+    refusal(restarted.recordProof(OTHER_SESSION, OTHER_TENANT, BOB,
+        federated("https://other-idp.example.org", T0.plusSeconds(3)), T0.plusSeconds(3)),
+        AssuranceStoreRefusal.SubjectMismatch.class);
+    refusal(restarted.rekey(SESSION, OTHER_SESSION), AssuranceStoreRefusal.TargetOccupied.class);
+    AuthenticationAssurance next = recorded(restarted, SESSION,
+        proof(ProofMethod.TOTP, T0.plusSeconds(4)));
+    assertEquals(before.version() + 1, next.version());
+    assertEquals(Set.of(new RoleName("admin")), next.withheldRoles());
   }
 }

@@ -244,8 +244,71 @@ final class EclipseStoreJCustosRoot {
      */
     StoredTable<TotpAccountKey, StoredTotpCredential> totpCredentials;
 
+    /**
+     * (RP ID, credential id) → registered security key or passkey (S7). Added in 00.86.00 and,
+     * like {@link #totpCredentials}, without an initialiser: {@code null} in a storage written
+     * before and in a fresh root until {@link EclipseStoreJCustosStorage} creates it on the
+     * first call of {@code webAuthnCredentialStore()}. Hence not {@code final}.
+     */
+    StoredTable<WebAuthnCredentialKey, StoredWebAuthnCredential> webAuthnCredentials;
+
+    /**
+     * (tenant, subject, RP ID) → security-key state of the account (S7). Added in 00.86.00 and
+     * created like {@link #webAuthnCredentials}, by {@code securityKeyAccountStateStore()}.
+     */
+    StoredTable<SecurityKeyAccountKey, StoredSecurityKeyAccountState> securityKeyAccountStates;
+
+    /**
+     * SHA-256 of the session id → assurance of the session (S7). Added in 00.86.00 and created
+     * like {@link #webAuthnCredentials}, by {@code authenticationAssuranceStore()}.
+     */
+    StoredTable<String, StoredAuthenticationAssurance> authenticationAssurances;
+
     Tables() {
     }
+  }
+
+  /**
+   * S7: the keys of each account in {@link Tables#webAuthnCredentials}, in registration order.
+   * Working state, not persisted: {@code null} until the table exists, rebuilt from the table
+   * when a storage is opened. Guarded by the storage's write lock; read under its read lock.
+   */
+  transient Map<SecurityKeyAccountKey, LinkedHashSet<WebAuthnCredentialKey>>
+      webAuthnKeysByAccount;
+
+  /**
+   * S7: user handle → account, the index of {@link Tables#securityKeyAccountStates} that makes
+   * a user handle unique per RP ID. Working state like {@link #webAuthnKeysByAccount}.
+   */
+  transient Map<UserHandleKey, SecurityKeyAccountKey> securityKeyAccountsByHandle;
+
+  /**
+   * Key of {@link Tables#webAuthnCredentials}: a credential id, unique per RP ID across tenants.
+   *
+   * @param rpId         the RP ID
+   * @param credentialId the credential id, unpadded base64url
+   */
+  record WebAuthnCredentialKey(String rpId, String credentialId) {
+  }
+
+  /**
+   * Key of {@link Tables#securityKeyAccountStates} and of the per-account index of the keys:
+   * one account at one RP ID.
+   *
+   * @param tenant    tenant value
+   * @param subjectId subject identifier value
+   * @param rpId      the RP ID
+   */
+  record SecurityKeyAccountKey(String tenant, String subjectId, String rpId) {
+  }
+
+  /**
+   * Key of the transient user-handle index; not stored.
+   *
+   * @param rpId       the RP ID
+   * @param userHandle the user handle, unpadded base64url
+   */
+  record UserHandleKey(String rpId, String userHandle) {
   }
 
   /**

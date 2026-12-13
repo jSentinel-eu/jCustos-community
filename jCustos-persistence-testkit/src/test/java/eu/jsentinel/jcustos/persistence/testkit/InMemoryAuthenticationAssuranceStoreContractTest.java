@@ -37,4 +37,10 @@ class InMemoryAuthenticationAssuranceStoreContractTest
   public Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries) {
     return Optional.of(new InMemoryAuthenticationAssuranceStore(maxEntries));
   }
+
+  /** The in-memory store lives as long as its process. */
+  @Override
+  public boolean processScoped() {
+    return true;
+  }
 }
