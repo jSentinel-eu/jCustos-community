@@ -63,7 +63,13 @@ public record SecurityKeyRequirementUnmet(
     /** The rule does not allow the sign-in mode used, for example a passwordless sign-in. */
     MODE_NOT_ALLOWED,
     /** The rules of the account's roles cannot be merged; the sign-in fails closed. */
-    POLICY_CONFLICT
+    POLICY_CONFLICT,
+    /**
+     * The account holds what the rule demands, but the session has not proved it - for example
+     * a session that signed in with the password before the keys were registered. The role stays
+     * withheld until a step-up or a new sign-in with an accepted factor (Architecture 5.5).
+     */
+    PROOF_MISSING
   }
 
   /** Validates the record components. */

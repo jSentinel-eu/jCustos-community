@@ -279,6 +279,12 @@ this release; their limits therefore add up across the nodes.
   version from the shared `JCustosVersionStore` and end a drifted session at its next request (the
   per-request check of `JCustosVersionEnforcerListener`). Proactive delivery to every node would need
   a message bus between the nodes; this release ships none.
+- **Role changes raise the version** (`VersionBumpingRoleAssignmentStore`, 00.86.00, S5c). Every
+  node must change roles through the decorator, and the decorator must raise the shared
+  `JCustosVersionStore`; a role changed directly on the role store of one node raises nothing,
+  and a granted role would then reach the running sessions on every node. The listeners of the
+  decorator (the enrolment deadline of `SecurityKeyRequirementTracker`) run on the node that made
+  the change and write into the shared `SecurityKeyAccountStateStore`.
 
 ## What a store for several nodes has to guarantee
 
