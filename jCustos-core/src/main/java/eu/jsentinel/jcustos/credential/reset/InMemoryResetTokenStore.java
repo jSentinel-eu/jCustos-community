@@ -144,6 +144,33 @@ public final class InMemoryResetTokenStore implements ResetTokenStore {
     return Result.success(retired);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Atomic (ER07-B, CWE-362/CWE-640): under the store's lock - the lock of
+   * {@link #replaceOpenTokens} - the link is claimed and the account's other open links are
+   * marked {@link ResetTokenStatus#EXPIRED} in one step. Of two links of one account redeemed
+   * at the same time exactly one is consumed and the other is found retired; an issue for the
+   * account runs wholly before or wholly after the redemption.</p>
+   */
+  @Override
+  public synchronized Optional<ResetTokenClaim> consumeRetiringOpenTokens(String selector) {
+    Objects.requireNonNull(selector, "selector");
+    if (!(transition(selector, ResetTokenStatus.ISSUED, ResetTokenStatus.CONSUMED)
+        instanceof ResetTokenUpdateResult.Updated claimed)) {
+      return Optional.empty();
+    }
+    ResetTokenRecord consumed = claimed.newRecord();
+    int retired = 0;
+    for (ResetTokenRecord sibling : openTokensOf(consumed.username())) {
+      if (transition(sibling.selector(), ResetTokenStatus.ISSUED, ResetTokenStatus.EXPIRED)
+          instanceof ResetTokenUpdateResult.Updated) {
+        retired++;
+      }
+    }
+    return Optional.of(new ResetTokenClaim(consumed, retired));
+  }
+
   /** Still-ISSUED records of {@code username}. Caller holds the lock. */
   private List<ResetTokenRecord> openTokensOf(String username) {
     List<ResetTokenRecord> open = new ArrayList<>();

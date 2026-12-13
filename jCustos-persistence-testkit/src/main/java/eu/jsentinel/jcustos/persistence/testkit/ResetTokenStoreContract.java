@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.persistence.testkit;
 
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenCapacityExceeded;
+import eu.jsentinel.jcustos.credential.reset.ResetTokenClaim;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenRecord;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStatus;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +44,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * for {@link ResetTokenStore#replaceOpenTokens(ResetTokenRecord)} (NB04, JS-SEC-074, CWE-362,
  * CWE-640): the new record is the account's only open token, overlapping calls for one account
  * leave exactly one open token, and a full store refuses without retiring anything.
+ *
+ * <p>Since 00.86.00 (ER07-B) also for {@link ResetTokenStore#consumeRetiringOpenTokens(String)}:
+ * the link is consumed and the account's other open links retired in one step, a link that is
+ * not open is left alone, overlapping redemptions of siblings consume exactly one, and
+ * redemptions overlapping with new requests never consume two links. A store that keeps the
+ * interface's two-step default fails the race cases.</p>
  *
  * @since 00.85.00
  */
@@ -194,5 +202,112 @@ public interface ResetTokenStoreContract {
     assertNotEquals(ResetTokenStatus.ISSUED, statusOf(store, "a1"),
         "the older link is retired or purged");
     assertEquals(ResetTokenStatus.ISSUED, statusOf(store, "b1"), "another account's token stays");
+  }
+
+  /** Number of threads of the redemption races (ER07-B). */
+  int REDEMPTION_THREADS = 16;
+
+  @Test
+  @DisplayName("consumeRetiringOpenTokens consumes the link and retires the account's other open"
+      + " links in one step (ER07-B)")
+  default void consumeRetiresTheAccountsOpenTokens() {
+    ResetTokenStore store = newStore(ROOMY);
+    store.save(token("a1", "alice", ResetTokenStatus.ISSUED));
+    store.save(token("a2", "alice", ResetTokenStatus.ISSUED));
+    store.save(token("a3", "alice", ResetTokenStatus.ISSUED));
+    store.save(token("a4", "alice", ResetTokenStatus.CONSUMED));
+    store.save(token("b1", "bob", ResetTokenStatus.ISSUED));
+
+    ResetTokenClaim claim = store.consumeRetiringOpenTokens("a2").orElseThrow();
+
+    assertEquals("a2", claim.consumed().selector());
+    assertEquals(ResetTokenStatus.CONSUMED, claim.consumed().status());
+    assertEquals(2, claim.retiredSiblings());
+    assertEquals(ResetTokenStatus.EXPIRED, statusOf(store, "a1"));
+    assertEquals(ResetTokenStatus.CONSUMED, statusOf(store, "a2"));
+    assertEquals(ResetTokenStatus.EXPIRED, statusOf(store, "a3"));
+    assertEquals(ResetTokenStatus.CONSUMED, statusOf(store, "a4"), "a consumed token stays consumed");
+    assertEquals(ResetTokenStatus.ISSUED, statusOf(store, "b1"), "another account's token stays");
+  }
+
+  @Test
+  @DisplayName("consumeRetiringOpenTokens leaves a link that is not open alone (ER07-B)")
+  default void consumeRefusesALinkThatIsNotOpen() {
+    ResetTokenStore store = newStore(ROOMY);
+    store.save(token("used", "alice", ResetTokenStatus.CONSUMED));
+    store.save(token("retired", "alice", ResetTokenStatus.EXPIRED));
+    store.save(token("revoked", "alice", ResetTokenStatus.REVOKED));
+    store.save(token("open", "alice", ResetTokenStatus.ISSUED));
+
+    assertThrows(NullPointerException.class, () -> store.consumeRetiringOpenTokens(null));
+    assertTrue(store.consumeRetiringOpenTokens("nobody-issued-this").isEmpty());
+    for (String selector : List.of("used", "retired", "revoked")) {
+      ResetTokenStatus before = statusOf(store, selector);
+      assertTrue(store.consumeRetiringOpenTokens(selector).isEmpty(), selector);
+      assertEquals(before, statusOf(store, selector), selector + " is unchanged");
+    }
+    assertEquals(ResetTokenStatus.ISSUED, statusOf(store, "open"),
+        "a refused redemption retires nothing");
+    assertTrue(store.consumeRetiringOpenTokens("open").isPresent());
+    assertTrue(store.consumeRetiringOpenTokens("open").isEmpty(), "a link is consumed once");
+  }
+
+  @Test
+  @DisplayName("overlapping redemptions of one account's open links consume exactly one (ER07-B)")
+  default void concurrentRedemptionsOfSiblingsConsumeOnce() throws Exception {
+    for (int run = 0; run < 25; run++) {
+      ResetTokenStore store = newStore(ROOMY);
+      String prefix = "r" + run + "-s";
+      for (int i = 0; i < REDEMPTION_THREADS; i++) {
+        store.save(token(prefix + i, "alice", ResetTokenStatus.ISSUED));
+      }
+      List<Optional<ResetTokenClaim>> claims = ContractRace.run(REDEMPTION_THREADS,
+          i -> () -> store.consumeRetiringOpenTokens(prefix + i));
+      long consumed = claims.stream().filter(Optional::isPresent).count();
+      assertEquals(1, consumed, "run " + run + ": exactly one sibling is redeemed");
+      ResetTokenClaim winner = claims.stream().flatMap(Optional::stream).findFirst().orElseThrow();
+      assertEquals(REDEMPTION_THREADS - 1, winner.retiredSiblings(),
+          "run " + run + ": the redemption retired every other link");
+      for (ResetTokenRecord record : store.findByUsername("alice")) {
+        assertNotEquals(ResetTokenStatus.ISSUED, record.status(),
+            "run " + run + ": no link stays open");
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("redemptions overlapping with new requests never consume two links (ER07-B)")
+  default void concurrentRedemptionsAndRequestsConsumeAtMostOne() throws Exception {
+    // Three of four callers redeem an open link of the account, every fourth requests a new one.
+    int requests = REDEMPTION_THREADS / 4;
+    int siblings = REDEMPTION_THREADS - requests;
+    for (int run = 0; run < 25; run++) {
+      ResetTokenStore store = newStore(ROOMY);
+      String prefix = "r" + run + "-";
+      for (int i = 0; i < siblings; i++) {
+        store.save(token(prefix + "s" + i, "alice", ResetTokenStatus.ISSUED));
+      }
+      List<Boolean> consumed = ContractRace.run(REDEMPTION_THREADS, i -> () -> {
+        if (i < siblings) {
+          return store.consumeRetiringOpenTokens(prefix + "s" + i).isPresent();
+        }
+        store.replaceOpenTokens(token(prefix + "n" + i, "alice", ResetTokenStatus.ISSUED))
+            .getOrThrow();
+        return false;
+      });
+      assertTrue(consumed.stream().filter(Boolean::booleanValue).count() <= 1,
+          "run " + run + ": at most one link is redeemed, was " + consumed);
+      List<ResetTokenRecord> tokens = store.findByUsername("alice");
+      assertEquals(REDEMPTION_THREADS, tokens.size(),
+          "run " + run + ": every request stored its link");
+      long open = tokens.stream().filter(t -> t.status() == ResetTokenStatus.ISSUED).count();
+      assertTrue(open <= 1, "run " + run + ": at most one link stays open, was " + open);
+      if (consumed.contains(Boolean.TRUE)) {
+        for (int i = 0; i < siblings; i++) {
+          assertNotEquals(ResetTokenStatus.ISSUED, statusOf(store, prefix + "s" + i),
+              "run " + run + ": a redemption leaves no older link open");
+        }
+      }
+    }
   }
 }

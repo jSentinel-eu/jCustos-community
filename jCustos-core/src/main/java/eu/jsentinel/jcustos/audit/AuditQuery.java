@@ -128,6 +128,7 @@ public record AuditQuery(
       case PasswordChangeRejected e -> e.subjectId();
       case EmailVerificationRequested e -> e.subjectId();
       case EmailVerified e -> e.subjectId();
+      case EmailVerificationRejected e -> e.subjectId();
       case ApiKeyUsed e -> e.subjectId();
       case ApiKeyDenied e -> e.subjectId();
       case TokenRotated e -> e.subjectId();

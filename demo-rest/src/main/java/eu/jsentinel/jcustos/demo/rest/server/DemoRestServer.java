@@ -17,7 +17,6 @@
 package eu.jsentinel.jcustos.demo.rest.server;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
-import eu.jsentinel.jcustos.accountlifecycle.InMemoryPasswordResetTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
 import eu.jsentinel.jcustos.authentication.ApiKeyAuthenticationService;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
@@ -35,6 +34,8 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.dx.rest.bootstrap.RestSecurity;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
@@ -446,11 +447,15 @@ public final class DemoRestServer {
     // SB17 (CWE-799): the request endpoint is unauthenticated, so the service
     // asks a throttle (RESET_REQUEST per subject and per client address)
     // before it retires the link a subject already holds.
+    // ER07-B: the links live on the single-use token core - issuing and redeeming are atomic,
+    // and a displaced link stays stored as retired, so it is refused and audited as such.
     PasswordResetService passwordResetService = new PasswordResetService(
-        new InMemoryPasswordResetTokenStore(),
+        new InMemorySingleUseTokenStore<>(),
         new Sha256TokenHasher(),
         JCustosServiceResolver.securityAuditService(),
-        notificationOutbox)
+        notificationOutbox,
+        TenantId.DEFAULT,
+        Clock.systemUTC())
         .withAbuseDetection(new InMemoryAbuseDetectionService(
             AbuseLimitsPolicy.defaults(), JCustosServiceResolver.securityAuditService()));
     // V00.70 Phase-7c per-IP login rate limiting — 200 attempts per minute.

@@ -233,6 +233,18 @@ class LoggingAuditSinkAllVariantsTest {
   }
 
   @Test
+  @DisplayName("ER07-B: EmailVerificationRejected line carries subject + tokenHash + reason + refusals")
+  void emailVerificationRejected() {
+    String line = log(new EmailVerificationRejected(
+        T0, "alice", "h:abc", EmailVerificationRejected.Reason.RETIRED, 4));
+    assertTrue(line.contains("type=EmailVerificationRejected"));
+    assertTrue(line.contains("subject=alice"));
+    assertTrue(line.contains("tokenHash=h:abc"));
+    assertTrue(line.contains("reason=RETIRED"));
+    assertTrue(line.contains("refusals=4"));
+  }
+
+  @Test
   @DisplayName("ApiKeyUsed line carries subject + keyName + keyHash")
   void apiKeyUsed() {
     String line = log(new ApiKeyUsed(T0, "alice", "my-key", "h:abc"));

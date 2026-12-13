@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.reset;
 
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
+import eu.jsentinel.jcustos.audit.PasswordResetRejected;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
@@ -40,6 +41,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -209,6 +211,51 @@ class ResetRequestLockoutTest {
         reset.consume(link, secret("a brand new password")));
 
     assertEquals(CredentialStatus.COMPROMISED, kit.status("alice"));
+  }
+
+  @Test
+  @DisplayName("ER07-B: the lapsed link with a wrong verifier releases the credential too, audited as VERIFIER_MISMATCH")
+  void lapsedLinkWithAWrongVerifierReleases() {
+    CredentialTestKit kit = new CredentialTestKit();
+    kit.register("alice", "leaked password 1", CredentialStatus.COMPROMISED);
+    PasswordResetService reset = service(kit);
+    String selector = assertInstanceOf(ResetTokenCreationResult.Created.class,
+        reset.issue("alice", TTL)).token().selector();
+
+    kit.clock.advance(TTL.plusSeconds(1));
+    assertInstanceOf(PasswordResetConsumeResult.Failed.class,
+        reset.consume(selector + ".not-the-verifier", secret("a brand new password")));
+
+    assertEquals(CredentialStatus.COMPROMISED, kit.status("alice"),
+        "the lapse check of JS-SEC-121 runs whatever the verifier");
+    assertEquals(ResetTokenStatus.EXPIRED,
+        kit.resetTokens.findBySelector(selector).orElseThrow().status());
+    assertEquals(List.of(PasswordResetRejected.Reason.VERIFIER_MISMATCH),
+        kit.audit.events.stream()
+            .filter(PasswordResetRejected.class::isInstance)
+            .map(PasswordResetRejected.class::cast)
+            .map(PasswordResetRejected::reason).toList(),
+        "the audit does not tell a wrong verifier on a lapsed link from one on an open link");
+  }
+
+  @Test
+  @DisplayName("ER07-B: a wrong verifier on an open link leaves the credential RESET_PENDING and the link open")
+  void wrongVerifierOnAnOpenLinkChangesNothing() {
+    CredentialTestKit kit = new CredentialTestKit();
+    kit.register("alice", "leaked password 1", CredentialStatus.COMPROMISED);
+    PasswordResetService reset = service(kit);
+    ResetTokenCreationResult.Created created = assertInstanceOf(
+        ResetTokenCreationResult.Created.class, reset.issue("alice", TTL));
+    String selector = created.token().selector();
+
+    assertInstanceOf(PasswordResetConsumeResult.Failed.class,
+        reset.consume(selector + ".not-the-verifier", secret("a brand new password")));
+
+    assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"));
+    assertEquals(ResetTokenStatus.ISSUED,
+        kit.resetTokens.findBySelector(selector).orElseThrow().status());
+    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+        reset.consume(created.token().encode(), secret("a brand new password")));
   }
 
   @Test

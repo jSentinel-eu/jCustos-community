@@ -176,6 +176,20 @@ from that version on.
   method atomically and pass `ResetTokenStoreContract` from
   `jCustos-persistence-testkit`; the default stores first and
   retires afterwards, which leaves at most one link open.
+  Since V00.86.00 (ER07-B) redeeming a link is one store operation
+  as well, `ResetTokenStore.consumeRetiringOpenTokens(selector)`: the
+  link is consumed and every other open link of the account retired
+  in the same step, and a displaced link presented later is audited
+  as `RETIRED`. A custom store should override this method
+  atomically as well and pass the redemption cases of
+  `ResetTokenStoreContract` (overlapping redemptions of two links of
+  one account consume exactly one; the default claims first and
+  retires afterwards, so both can be claimed).
+  `ResetTokenStores.isAtomic(store)` tells whether a custom store
+  still relies on a non-atomic default; such a store is reported once
+  as `credential/legacy-reset-store-not-atomic`. A presented link with
+  a wrong verifier is audited as `VERIFIER_MISMATCH` whatever its
+  state, and still runs the JS-SEC-121 lapse check.
 - The block is timed (`retryAfter`). The framework does not
   surface this to end users beyond a generic message — that is
   the consuming application's responsibility. **Do not** add a
@@ -201,8 +215,9 @@ from that version on.
   `VERIFICATION_REQUEST`, which has a budget of its own (same default
   limits: 3 / 6 per account and 10 / 30 per client address and hour).
   A refused request (`TokenRequestRefusal.Throttled`) changes nothing:
-  no token, no audit event, no notification, and the open link stays
-  valid.
+  no token, no notification, and the open link stays valid. Since
+  V00.86.00 (ER07-B) the refusal is audited (`PasswordResetRejected`
+  or `EmailVerificationRejected` with the reason `THROTTLED`).
 - The token stores replace a subject's link atomically
   (`replaceForSubject`): a store full of other open links answers
   `TokenRequestRefusal.CapacityExceeded` for a subject without a link
@@ -216,6 +231,20 @@ from that version on.
   same way for every outcome (CWE-203). For "forgot password" over a
   credential store, `credential.reset.PasswordResetService` remains
   the preferred service.
+- Since V00.86.00 (ER07-B) both services keep their links on the
+  single-use token core: over a `SingleUseTokenStore` (for example
+  `InMemorySingleUseTokenStore`) issuing and redeeming are each one
+  atomic store step that retires the subject's other open links, and
+  a displaced link stays stored as retired, so it is refused and
+  audited as `RETIRED`. Every refused redemption is audited
+  (`PasswordResetRejected` / `EmailVerificationRejected`), bounded to
+  one event per reason, subject and token a second; schedule
+  `publishDueRefusalAudit()` and call `flushRefusalAudit()` on
+  shutdown. The account-lifecycle reset service is deprecated in
+  favour of `credential.reset.PasswordResetService` (no removal
+  scheduled). The old store interfaces keep working through
+  `AccountLifecycleTokenStores.asSingleUse(...)`; over them a
+  displaced link is still deleted and refused as unknown.
 
 ### 3. What a reset request does to the account
 

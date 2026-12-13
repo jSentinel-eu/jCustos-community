@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.accountlifecycle;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.PasswordResetCompleted;
+import eu.jsentinel.jcustos.audit.PasswordResetRejected;
 import eu.jsentinel.jcustos.audit.PasswordResetRequested;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.PasswordHasher;
@@ -278,9 +279,12 @@ class PasswordResetServiceTest {
     Optional<PasswordResetTokenRecord> second = service.consume(plain);
     assertTrue(second.isEmpty(), "second consume must yield empty (single-use)");
 
-    // 1 Requested + 1 Completed
-    assertEquals(2, audit.published.size());
+    // 1 Requested + 1 Completed + (ER07-B, CWE-778, since 00.86.00) 1 Rejected for the replay
+    assertEquals(3, audit.published.size());
     assertTrue(audit.published.get(1) instanceof PasswordResetCompleted);
+    PasswordResetRejected replay = (PasswordResetRejected) audit.published.get(2);
+    assertEquals(PasswordResetRejected.Reason.NOT_ISSUED, replay.reason());
+    assertEquals("alice", replay.subjectId());
     PasswordResetCompleted completed = (PasswordResetCompleted) audit.published.get(1);
     assertEquals("alice", completed.subjectId());
 

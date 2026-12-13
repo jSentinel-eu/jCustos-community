@@ -38,6 +38,15 @@ import java.util.Optional;
  * supports CAS transitions on the {@link ResetTokenStatus} field so
  * tokens are guaranteed to be single-use even under concurrent
  * consume attempts (CWE-362, CWE-640).</p>
+ *
+ * <p>Since 00.86.00 (ER07-B) the reset service keeps its links through the single-use token
+ * core ({@link eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore}); a
+ * {@code ResetTokenStore} is put onto that core by {@link ResetTokenStores#asSingleUse}. Issuing
+ * runs through {@link #replaceOpenTokens(ResetTokenRecord)}, redeeming through
+ * {@link #consumeRetiringOpenTokens(String)}. A store that keeps the default of either method is
+ * not atomic in that step; the adapter reports this once with the diagnostic
+ * {@code credential/legacy-reset-store-not-atomic}. New stores implement both methods
+ * atomically.</p>
  */
 public interface ResetTokenStore {
 
@@ -166,6 +175,55 @@ public interface ResetTokenStore {
       }
     }
     return Result.success(retired);
+  }
+
+  /**
+   * Redeems the link with {@code selector}: marks it {@link ResetTokenStatus#CONSUMED} if it is
+   * still {@link ResetTokenStatus#ISSUED} and, in the same step, marks every other
+   * still-{@code ISSUED} link of its account {@link ResetTokenStatus#EXPIRED} (ER07-B,
+   * JS-SEC-074, CWE-640: once one link was used, no other link of the account may reset the
+   * password a second time). The reset service redeems every link through this method.
+   *
+   * <p>Implementations make the step atomic with respect to concurrent redemptions and to
+   * {@link #replaceOpenTokens} (CWE-362): of two open links of one account redeemed at the same
+   * time exactly one is consumed, and the other is found retired. The bundled
+   * {@link InMemoryResetTokenStore} does this under its lock; the
+   * {@code ResetTokenStoreContract} of {@code jCustos-persistence-testkit} checks it with
+   * concurrent redemptions. The expiry is not checked here; the caller checks it first.</p>
+   *
+   * <p>The default implementation is not atomic: it claims the link with
+   * {@link #markConsumedIfCurrent} and only then retires the siblings through
+   * {@link #markExpiredIfCurrent}, as the reset service did up to 00.85.00. Two links of one
+   * account redeemed at the same time can then both be claimed. The reset service still lets
+   * only one of them write a password - the compare-and-swap on the stored hash refuses the
+   * other with {@code UPDATE_CONFLICT} - but both links are spent.
+   * {@code ResetTokenStores.isAtomic(ResetTokenStore)} reports whether a store relies on a
+   * default.</p>
+   *
+   * @param selector the selector of the link; non-null
+   * @return the consumed record and the number of retired siblings, or empty when no link with
+   *     the selector is {@code ISSUED} - unknown, or claimed, retired or expired meanwhile
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<ResetTokenClaim> consumeRetiringOpenTokens(String selector) {
+    Objects.requireNonNull(selector, "selector");
+    if (!(markConsumedIfCurrent(selector, ResetTokenStatus.ISSUED)
+        instanceof ResetTokenUpdateResult.Updated claimed)) {
+      return Optional.empty();
+    }
+    ResetTokenRecord consumed = claimed.newRecord();
+    int retired = 0;
+    for (ResetTokenRecord sibling : findByUsername(consumed.username())) {
+      if (sibling.status() != ResetTokenStatus.ISSUED || sibling.selector().equals(selector)) {
+        continue;
+      }
+      if (markExpiredIfCurrent(sibling.selector(), ResetTokenStatus.ISSUED)
+          instanceof ResetTokenUpdateResult.Updated) {
+        retired++;
+      }
+    }
+    return Optional.of(new ResetTokenClaim(consumed, retired));
   }
 
   /**

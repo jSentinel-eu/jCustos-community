@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.accountlifecycle;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.EmailVerificationRejected;
 import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
 import eu.jsentinel.jcustos.audit.EmailVerified;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -233,8 +234,12 @@ class EmailVerificationServiceTest {
     Optional<EmailVerificationTokenRecord> second = service.consume(plain);
     assertTrue(second.isEmpty(), "second consume must yield empty");
 
-    assertEquals(2, audit.published.size());
+    // ER07-B (CWE-778): since 00.86.00 the refused second consume is audited as well.
+    assertEquals(3, audit.published.size());
     EmailVerified verified = (EmailVerified) audit.published.get(1);
+    EmailVerificationRejected replay = (EmailVerificationRejected) audit.published.get(2);
+    assertEquals(EmailVerificationRejected.Reason.ALREADY_USED, replay.reason());
+    assertEquals("alice", replay.subjectId());
     assertEquals("alice", verified.subjectId());
     assertEquals(ALICE_EMAIL, verified.email());
 

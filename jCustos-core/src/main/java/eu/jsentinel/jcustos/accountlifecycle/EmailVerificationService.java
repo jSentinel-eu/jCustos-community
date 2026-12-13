@@ -18,26 +18,33 @@ package eu.jsentinel.jcustos.accountlifecycle;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.EmailVerificationRejected;
 import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
 import eu.jsentinel.jcustos.audit.EmailVerified;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
-import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
-import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenHashers;
+import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
+import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
+import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenService;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenFormat;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
-import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Base64;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -45,8 +52,7 @@ import java.util.function.Supplier;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Email-verification workflow over an
- * {@link EmailVerificationTokenStore}.
+ * Email-verification workflow of the account lifecycle.
  * <p>
  * Mirrors {@link PasswordResetService} but carries the verified
  * email address on the record (a password-reset record has no such
@@ -54,20 +60,41 @@ import static java.util.Objects.requireNonNull;
  * <ol>
  *   <li>{@link #request(SubjectId, String, Duration, String) request(subject, email, ttl, clientAddress)}
  *       — asks the throttle, if one is configured, generates a plain
- *       token, persists only its hash with the email it confirms as the
- *       subject's only token (JS-SEC-074, CWE-640; the earlier tokens go
- *       only once the new one is stored), emits
+ *       token, stores only its hash with the email it confirms as the
+ *       subject's only open token (JS-SEC-074, CWE-640; the earlier tokens
+ *       are retired only once the new one is stored), emits
  *       {@link EmailVerificationRequested}, hands the plain token
  *       to the {@link JCustosNotificationSender}.</li>
  *   <li>{@link #validate(String) validate(plain)} — looks the
  *       token up; returns the record only when live, in this
- *       tenant, not consumed, not expired.</li>
+ *       tenant, neither consumed nor retired, not expired.</li>
  *   <li>{@link #consume(String) consume(plain)} — marks the token
  *       consumed exactly once, retires every other token of the
  *       subject and emits {@link EmailVerified}.</li>
  * </ol>
  *
  * <p>Bound to one {@link TenantId} at construction.
+ *
+ * <h2>Single-use token core (ER07-B)</h2>
+ * <p>Since 00.86.00 the service keeps its links through {@link SingleUseTokenService} in a
+ * {@link SingleUseTokenStore} of the purpose {@link TokenPurpose#EMAIL_VERIFICATION} with
+ * {@link EmailVerificationToken} records, for example an
+ * {@link eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore}
+ * ({@link #EmailVerificationService(SingleUseTokenStore, TokenHasher, JCustosAuditService,
+ * JCustosNotificationSender, TenantId, Clock)}). Over such a store, issuing and verifying are
+ * each one atomic step that retires the subject's other open links
+ * ({@link SiblingRule#RETIRE_ON_ISSUE_AND_CLAIM}); a displaced link stays stored as retired and
+ * is refused as such. The constructors that take an {@link EmailVerificationTokenStore} reach
+ * it through {@link AccountLifecycleTokenStores#asSingleUse(EmailVerificationTokenStore)} and
+ * keep its behaviour.</p>
+ *
+ * <h2>Audit</h2>
+ * <p>An issued link publishes {@link EmailVerificationRequested}, a verification
+ * {@link EmailVerified}. Since 00.86.00 (ER07-B, CWE-778) a refused request and every refused
+ * verification publish {@link EmailVerificationRejected} with the reason, throttled per reason,
+ * subject and token hash to one event a second (CWE-779) - see {@link PasswordResetService} for
+ * when held-back counts are published, and {@link #publishDueRefusalAudit()} and
+ * {@link #flushRefusalAudit()}.</p>
  *
  * <h2>What the adapter owes (SB17)</h2>
  * <p>Every accepted request retires the link the subject holds. A "send the
@@ -89,17 +116,18 @@ import static java.util.Objects.requireNonNull;
 public final class EmailVerificationService implements HasLogger {
 
   /** Default token entropy in bytes (256 bits). */
-  public static final int DEFAULT_TOKEN_BYTES = 32;
+  public static final int DEFAULT_TOKEN_BYTES = SuppliedTokenFormat.TOKEN_BYTES;
 
-  private final EmailVerificationTokenStore store;
-  private final TokenHasher hasher;
+  private final SingleUseTokenStore<EmailVerificationToken> store;
+  private final TokenFormat format;
   private final JCustosAuditService auditService;
   private final JCustosNotificationSender notificationSender;
   private final TenantId tenant;
   private final Clock clock;
-  private final Supplier<String> tokenSource;
-  /** Throttle asked before a token is issued (SB17); {@code null} when none is configured. */
-  private final AbuseDetectionService abuseDetection;
+  /** ER07-B: issuing and verifying; carries the throttle when one is configured (SB17). */
+  private final SingleUseTokenService<EmailVerificationToken> links;
+  /** ER07-B (CWE-778, CWE-779): the throttled refusal audit of this instance. */
+  private final LifecycleRefusalAudit<EmailVerificationRejected.Reason> refusalAudit;
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -109,17 +137,23 @@ public final class EmailVerificationService implements HasLogger {
    * @param hasher             deterministic token hasher; non-null
    * @param auditService       audit sink; non-null
    * @param notificationSender notification dispatcher; non-null
+   * @deprecated since 00.86.00 - the store reaches the single-use core through
+   *     {@link AccountLifecycleTokenStores#asSingleUse(EmailVerificationTokenStore)}; pass a
+   *     {@link SingleUseTokenStore} to
+   *     {@link #EmailVerificationService(SingleUseTokenStore, TokenHasher, JCustosAuditService,
+   *     JCustosNotificationSender, TenantId, Clock)} instead.
    */
+  @Deprecated(since = "00.86.00")
   public EmailVerificationService(EmailVerificationTokenStore store,
                                   TokenHasher hasher,
                                   JCustosAuditService auditService,
                                   JCustosNotificationSender notificationSender) {
     this(store, hasher, auditService, notificationSender,
-        TenantId.DEFAULT, Clock.systemUTC(), defaultTokenSource());
+        TenantId.DEFAULT, Clock.systemUTC(), SuppliedTokenFormat.secureSource());
   }
 
   /**
-   * Full constructor.
+   * Full constructor over a token store of the old interface.
    *
    * @param store              backing token store; non-null
    * @param hasher             deterministic token hasher used to hash tokens;
@@ -130,7 +164,11 @@ public final class EmailVerificationService implements HasLogger {
    *                           {@link TenantId#DEFAULT}
    * @param clock              time source; non-null
    * @param tokenSource        plain-token supplier; non-null, non-blank
+   * @deprecated since 00.86.00 - see
+   *     {@link #EmailVerificationService(EmailVerificationTokenStore, TokenHasher,
+   *     JCustosAuditService, JCustosNotificationSender)}.
    */
+  @Deprecated(since = "00.86.00")
   public EmailVerificationService(EmailVerificationTokenStore store,
                                   TokenHasher hasher,
                                   JCustosAuditService auditService,
@@ -138,26 +176,57 @@ public final class EmailVerificationService implements HasLogger {
                                   TenantId tenant,
                                   Clock clock,
                                   Supplier<String> tokenSource) {
-    this(store, hasher, auditService, notificationSender, tenant, clock, tokenSource, null);
+    this(AccountLifecycleTokenStores.asSingleUse(store),
+        new SuppliedTokenFormat(hasher, tokenSource), auditService, notificationSender,
+        tenant, clock, null);
   }
 
-  private EmailVerificationService(EmailVerificationTokenStore store,
-                                   TokenHasher hasher,
+  /**
+   * Constructor over the single-use token core (ER07-B): issuing and verifying are atomic in
+   * {@code store}, and a displaced link stays stored as retired. Tokens are 256 bits from
+   * {@link java.security.SecureRandom}.
+   *
+   * @param store              token store of the purpose
+   *                           {@link TokenPurpose#EMAIL_VERIFICATION}; non-null
+   * @param hasher             deterministic token hasher; non-null
+   * @param auditService       audit sink; non-null
+   * @param notificationSender notification dispatcher; non-null
+   * @param tenant             tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
+   * @param clock              time source; non-null
+   * @since 00.86.00
+   */
+  public EmailVerificationService(SingleUseTokenStore<EmailVerificationToken> store,
+                                  TokenHasher hasher,
+                                  JCustosAuditService auditService,
+                                  JCustosNotificationSender notificationSender,
+                                  TenantId tenant,
+                                  Clock clock) {
+    this(store, new SuppliedTokenFormat(hasher, SuppliedTokenFormat.secureSource()),
+        auditService, notificationSender, tenant, clock, null);
+  }
+
+  private EmailVerificationService(SingleUseTokenStore<EmailVerificationToken> store,
+                                   TokenFormat format,
                                    JCustosAuditService auditService,
                                    JCustosNotificationSender notificationSender,
                                    TenantId tenant,
                                    Clock clock,
-                                   Supplier<String> tokenSource,
                                    AbuseDetectionService abuseDetection) {
     this.store = requireNonNull(store, "store must not be null");
-    this.hasher = requireNonNull(hasher, "hasher must not be null");
+    this.format = requireNonNull(format, "format must not be null");
     this.auditService = requireNonNull(auditService, "auditService must not be null");
     this.notificationSender = requireNonNull(notificationSender,
         "notificationSender must not be null");
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
-    this.tokenSource = requireNonNull(tokenSource, "tokenSource must not be null");
-    this.abuseDetection = abuseDetection;
+    SingleUseTokenService<EmailVerificationToken> base = new SingleUseTokenService<>(store,
+        TokenPurpose.EMAIL_VERIFICATION, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM, format, clock);
+    this.links = abuseDetection == null ? base
+        : base.withAbuseDetection(abuseDetection, AbuseAttemptType.VERIFICATION_REQUEST);
+    this.refusalAudit = new LifecycleRefusalAudit<>(EmailVerificationRejected.Reason.class,
+        (at, reason, subjectId, tokenHash, refusals) ->
+            new EmailVerificationRejected(at, subjectId, tokenHash, reason, refusals),
+        auditService);
   }
 
   /**
@@ -215,7 +284,8 @@ public final class EmailVerificationService implements HasLogger {
    * tenant, <em>before</em> the store is touched. {@link AbuseDecision.Block}
    * and {@link AbuseDecision.RequireAdditionalCheck} refuse the request with
    * {@link TokenRequestRefusal.Throttled}: no token is minted, the subject's
-   * open link stays valid, nothing is audited and nothing is sent.
+   * open link stays valid and nothing is sent; since 00.86.00 the refusal is
+   * audited ({@link EmailVerificationRejected.Reason#THROTTLED}).
    * {@link AbuseDecision.Delay} lets the request pass; the pause is the
    * adapter's to apply. The service reports every admitted request back
    * through {@link AbuseDetectionService#complete} (or
@@ -228,8 +298,8 @@ public final class EmailVerificationService implements HasLogger {
    */
   @ExperimentalJCustosApi
   public EmailVerificationService withAbuseDetection(AbuseDetectionService abuseDetection) {
-    return new EmailVerificationService(store, hasher, auditService, notificationSender, tenant,
-        clock, tokenSource, requireNonNull(abuseDetection, "abuseDetection must not be null"));
+    return new EmailVerificationService(store, format, auditService, notificationSender, tenant,
+        clock, requireNonNull(abuseDetection, "abuseDetection must not be null"));
   }
 
   /**
@@ -247,7 +317,7 @@ public final class EmailVerificationService implements HasLogger {
    * @return issued token (plain value + persisted record)
    * @throws IllegalStateException when the request is refused; the message
    *     starts with {@link TokenRequestRefusal#code()}, for a full store
-   *     {@code accountlifecycle/email-verification-token-store-capacity-exceeded}
+   *     the store's capacity-exceeded code
    */
   public IssuedToken request(SubjectId subjectId, String email, Duration ttl) {
     return request(subjectId, email, ttl, null).getOrElse(refusal -> {
@@ -263,12 +333,12 @@ public final class EmailVerificationService implements HasLogger {
    * ({@link #withAbuseDetection(AbuseDetectionService)}), it is asked before
    * anything is touched; a refusal is
    * {@link TokenRequestRefusal.Throttled}. The token is then stored as the
-   * subject's only token through
-   * {@link EmailVerificationTokenStore#replaceForSubject}: the earlier tokens
-   * go only once the new one is stored, and a store full of other open links
-   * answers {@link TokenRequestRefusal.CapacityExceeded} instead of throwing.
-   * A refused request changes nothing: no token, no audit event, no
-   * notification, and the subject's open link stays valid.</p>
+   * subject's only open token in one store step: the earlier tokens are
+   * retired only once the new one is stored, and a store full of other open
+   * links answers {@link TokenRequestRefusal.CapacityExceeded} instead of
+   * throwing. A refused request changes nothing - no token, no notification,
+   * and the subject's open link stays valid - and is audited as
+   * {@link EmailVerificationRejected} (since 00.86.00).</p>
    *
    * @param subjectId     subject whose email is being verified, resolved
    *                      from an existing account; non-null
@@ -290,56 +360,22 @@ public final class EmailVerificationService implements HasLogger {
     if (ttl.isZero() || ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must be strictly positive");
     }
-    if (abuseDetection == null) {
-      return issue(subjectId, email, ttl);
+    refusalAudit.sweepIfDue(clock.instant());
+    // SB17 (CWE-799, CWE-640): the throttle of the single-use service is asked before anything
+    // is touched; JS-SEC-074: the new link and the retirement of the subject's open ones are
+    // one store step (ER07-B).
+    Result<SingleUseTokenService.IssuedToken<EmailVerificationToken>, IssueRefusal> issued =
+        links.issue(new TokenOwner(tenant, subjectId.value()), ttl, clientAddress,
+            material -> EmailVerificationToken.of(material, email));
+    if (issued instanceof Result.Failure<SingleUseTokenService.IssuedToken<EmailVerificationToken>,
+        IssueRefusal> refused) {
+      return Result.failure(refuseRequest(subjectId, refused.error()));
     }
-    // SB17 (CWE-799, CWE-640): ask the throttle before anything is touched. A
-    // refused request must neither mint a token nor retire the link the
-    // subject holds. admit decides and counts in one step (SB02).
-    AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.VERIFICATION_REQUEST,
-        Optional.of(subjectId.value()), Optional.ofNullable(clientAddress), tenant,
-        clock.instant());
-    AbuseDecision decision = abuseDetection.admit(attempt);
-    if (decision instanceof AbuseDecision.Block) {
-      return Result.failure(new TokenRequestRefusal.Throttled());
-    }
-    if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
-      // The service cannot run a step-up: refused, and the admission given back.
-      abandonAttempt(attempt);
-      return Result.failure(new TokenRequestRefusal.Throttled());
-    }
-    // An exception between admission and outcome counts as a failure.
-    AttemptOutcome outcome = AttemptOutcome.FAILURE;
-    try {
-      Result<IssuedToken, TokenRequestRefusal> result = issue(subjectId, email, ttl);
-      if (result.isSuccess()) {
-        outcome = AttemptOutcome.SUCCESS;
-      }
-      return result;
-    } finally {
-      completeAttempt(attempt, outcome);
-    }
-  }
-
-  /** Mints, stores, audits and announces the token of an admitted request. */
-  private Result<IssuedToken, TokenRequestRefusal> issue(SubjectId subjectId, String email,
-                                                         Duration ttl) {
-    String plain = tokenSource.get();
-    if (plain == null || plain.isBlank()) {
-      throw new IllegalStateException("tokenSource produced a blank token");
-    }
-    Instant now = clock.instant();
-    String hash = hasher.hash(plain.toCharArray());
-    EmailVerificationTokenRecord record = new EmailVerificationTokenRecord(
-        hash, tenant, subjectId, email, now, now.plus(ttl), Optional.empty());
-    // JS-SEC-074 (CWE-640): only the newest link may work - an older
-    // intercepted link dies the moment the subject asks again. SB17: it dies
-    // only once the new one is stored; a full store refuses and keeps it.
-    Result<Integer, TokenRequestRefusal.CapacityExceeded> stored = store.replaceForSubject(record);
-    if (stored instanceof Result.Failure<Integer, TokenRequestRefusal.CapacityExceeded> refused) {
-      return Result.failure(refused.error());
-    }
-    publishRequested(now, subjectId, email, hash);
+    SingleUseTokenService.IssuedToken<EmailVerificationToken> token = issued.getOrThrow();
+    String plain = reveal(token.token());
+    EmailVerificationTokenRecord record = legacy(token.record(), null);
+    Instant now = record.createdAt();
+    publishRequested(now, subjectId, email, record.tokenHash());
     notify(JCustosNotification.Kind.EMAIL_VERIFICATION_REQUESTED,
         subjectId, now,
         Map.of(
@@ -349,30 +385,26 @@ public final class EmailVerificationService implements HasLogger {
     return Result.success(new IssuedToken(plain, record));
   }
 
-  /** Reports the outcome of an admitted request to the throttle (SB02, SB17). */
-  private void completeAttempt(AbuseAttemptContext attempt, AttemptOutcome outcome) {
-    try {
-      abuseDetection.complete(attempt, outcome);
-    } catch (RuntimeException failure) {
-      // The request itself is decided; a counter that could not be updated
-      // must not turn an issued link into an error.
-      logger().warn("accountlifecycle/verification-throttle-record-failed: {}",
-          failure.toString());
-    }
-  }
-
-  /** Gives an admitted request that was refused after all back to the throttle (SB02, SB17). */
-  private void abandonAttempt(AbuseAttemptContext attempt) {
-    try {
-      abuseDetection.abandon(attempt);
-    } catch (RuntimeException failure) {
-      logger().warn("accountlifecycle/verification-throttle-abandon-failed: {}",
-          failure.toString());
-    }
+  /** Maps and audits the refusal of a request (ER07-B). */
+  private TokenRequestRefusal refuseRequest(SubjectId subjectId, IssueRefusal refusal) {
+    String subject = LogFieldScrubber.scrubAndBound(subjectId.value());
+    Instant now = clock.instant();
+    return switch (refusal) {
+      case IssueRefusal.Throttled throttled -> {
+        refusalAudit.refused(now, subject, null, EmailVerificationRejected.Reason.THROTTLED);
+        yield new TokenRequestRefusal.Throttled();
+      }
+      case IssueRefusal.CapacityExceeded full -> {
+        refusalAudit.refused(now, subject, null,
+            EmailVerificationRejected.Reason.CAPACITY_EXCEEDED);
+        yield new TokenRequestRefusal.CapacityExceeded(full.cause().code());
+      }
+    };
   }
 
   /**
-   * Validates a candidate plain token. Live records only.
+   * Validates a candidate plain token. Live records only; nothing is audited and nothing
+   * changes.
    *
    * @param plainToken plain token; null/blank yields empty
    * @return matching live record, if any
@@ -381,22 +413,10 @@ public final class EmailVerificationService implements HasLogger {
     if (plainToken == null || plainToken.isBlank()) {
       return Optional.empty();
     }
-    String hash = hasher.hash(plainToken.toCharArray());
-    Optional<EmailVerificationTokenRecord> match = store.findByHash(hash);
-    if (match.isEmpty()) {
-      return Optional.empty();
+    try (SecretValue presented = SecretValue.ofString(plainToken)) {
+      return links.validate(tenant, presented).fold(
+          record -> Optional.of(legacy(record, null)), refusal -> Optional.empty());
     }
-    EmailVerificationTokenRecord record = match.get();
-    if (!record.tenant().equals(tenant)) {
-      return Optional.empty();
-    }
-    if (record.isConsumed()) {
-      return Optional.empty();
-    }
-    if (record.isExpired(clock.instant())) {
-      return Optional.empty();
-    }
-    return Optional.of(record);
   }
 
   /**
@@ -404,51 +424,77 @@ public final class EmailVerificationService implements HasLogger {
    * and a {@link JCustosNotification.Kind#EMAIL_VERIFIED}
    * notification.
    *
+   * <p>Since 00.86.00 (ER07-B) the verification retires the subject's other open
+   * links in the same store step, and a refused token is audited as
+   * {@link EmailVerificationRejected}.</p>
+   *
    * @param plainToken plain token; null/blank yields empty
    * @return consumed record on the successful transition, empty
    *         otherwise
    */
   public Optional<EmailVerificationTokenRecord> consume(String plainToken) {
-    Optional<EmailVerificationTokenRecord> validated = validate(plainToken);
-    if (validated.isEmpty()) {
-      return Optional.empty();
-    }
-    EmailVerificationTokenRecord record = validated.get();
     Instant now = clock.instant();
-    if (!store.markConsumed(record.tokenHash(), now)) {
+    refusalAudit.sweepIfDue(now);
+    if (plainToken == null || plainToken.isBlank()) {
+      refusalAudit.refused(now, null, null, EmailVerificationRejected.Reason.MALFORMED_TOKEN);
       return Optional.empty();
     }
-    // JS-SEC-074 (CWE-640): verification is done; retire every other token of
-    // the subject but keep the consumed record as the single-use marker.
-    retireSiblings(record.withConsumedAt(now));
-    publishVerified(now, record.subjectId(), record.email(), record.tokenHash());
+    Result<EmailVerificationToken, RedeemRefusal<EmailVerificationToken>> redeemed;
+    try (SecretValue presented = SecretValue.ofString(plainToken)) {
+      redeemed = links.redeem(tenant, presented);
+    }
+    if (redeemed instanceof Result.Failure<EmailVerificationToken,
+        RedeemRefusal<EmailVerificationToken>> refused) {
+      auditRefusedVerification(refused.error(), now);
+      return Optional.empty();
+    }
+    // Over an old store the record keeps the time of the claim; the answer carries the same.
+    EmailVerificationToken consumed = redeemed.getOrThrow();
+    Instant at = LegacySubjectTokenStoreAdapter.storedConsumedAt(store, consumed.lookupKey())
+        .orElse(now);
+    EmailVerificationTokenRecord record = legacy(consumed, at);
+    publishVerified(at, record.subjectId(), record.email(), record.tokenHash());
     notify(JCustosNotification.Kind.EMAIL_VERIFIED,
-        record.subjectId(), now,
+        record.subjectId(), at,
         Map.of("email", record.email()));
-    return Optional.of(record.withConsumedAt(now));
+    return Optional.of(record);
+  }
+
+  /** Audits a refused verification with its reason (ER07-B, CWE-778). */
+  private void auditRefusedVerification(RedeemRefusal<EmailVerificationToken> refusal,
+                                        Instant now) {
+    EmailVerificationRejected.Reason reason = switch (refusal) {
+      case RedeemRefusal.Malformed<EmailVerificationToken> malformed ->
+          EmailVerificationRejected.Reason.MALFORMED_TOKEN;
+      case RedeemRefusal.Unknown<EmailVerificationToken> unknown ->
+          EmailVerificationRejected.Reason.UNKNOWN_TOKEN;
+      case RedeemRefusal.Mismatch<EmailVerificationToken> mismatch ->
+          EmailVerificationRejected.Reason.UNKNOWN_TOKEN;
+      case RedeemRefusal.CheckFailed<EmailVerificationToken> checkFailed ->
+          EmailVerificationRejected.Reason.ALREADY_USED;
+      case RedeemRefusal.AlreadyUsed<EmailVerificationToken> used ->
+          EmailVerificationRejected.Reason.ALREADY_USED;
+      case RedeemRefusal.Expired<EmailVerificationToken> expired ->
+          EmailVerificationRejected.Reason.EXPIRED;
+      case RedeemRefusal.Retired<EmailVerificationToken> retired ->
+          EmailVerificationRejected.Reason.RETIRED;
+    };
+    Optional<EmailVerificationToken> record = refusal.record();
+    refusalAudit.refused(now, record.map(r -> r.owner().key()).orElse(null),
+        record.map(EmailVerificationToken::lookupKey).orElse(null), reason);
   }
 
   /**
-   * Drops every token issued to {@code subjectId} in this service's
-   * tenant.
+   * Retires every open token of {@code subjectId} in this service's tenant.
+   * Over a store of the old interface the subject's tokens are deleted, consumed
+   * ones included, as before 00.86.00.
    *
    * @param subjectId subject; non-null
-   * @return number of tokens removed
+   * @return number of tokens retired (or, over a store of the old interface, removed)
    */
   public int revokeAll(SubjectId subjectId) {
     requireNonNull(subjectId, "subjectId must not be null");
-    return store.deleteBySubject(tenant, subjectId);
-  }
-
-  /**
-   * Removes every token of the consumed record's subject and re-saves the
-   * consumed record, so siblings are gone while the single-use marker stays.
-   */
-  private void retireSiblings(EmailVerificationTokenRecord consumed) {
-    // SB17: one atomic step; the consumed record is already stored, so a full
-    // store cannot refuse it.
-    store.replaceForSubject(consumed).peekFailure(refusal -> logger().warn(
-        "accountlifecycle/verification-retire-siblings-refused: {}", refusal.code()));
+    return links.retireOpen(new TokenOwner(tenant, subjectId.value()));
   }
 
   /**
@@ -458,7 +504,53 @@ public final class EmailVerificationService implements HasLogger {
    * @return number of records purged
    */
   public int purgeExpired() {
-    return store.purgeExpired(clock.instant());
+    return links.purgeExpired();
+  }
+
+  /**
+   * Publishes the counted refusals whose second is over, one {@link EmailVerificationRejected}
+   * per reason, subject and token (ER07-B); see {@link PasswordResetService#publishDueRefusalAudit()}.
+   *
+   * @return the number of events published
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public int publishDueRefusalAudit() {
+    return refusalAudit.publishDue(clock.instant());
+  }
+
+  /**
+   * Publishes every counted refusal, whether its second is over or not (ER07-B). The counts live
+   * in memory only: call this when the product shuts down.
+   *
+   * @return the number of events published
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public int flushRefusalAudit() {
+    return refusalAudit.flushAll(clock.instant());
+  }
+
+  /**
+   * The record in the form of the old interface; see the reset service for {@code consumedAt}.
+   */
+  private static EmailVerificationTokenRecord legacy(EmailVerificationToken record,
+                                                     Instant consumedAt) {
+    Optional<Instant> consumed = consumedAt == null ? Optional.empty()
+        : Optional.of(consumedAt.isAfter(record.issuedAt())
+            ? consumedAt : record.issuedAt().plusNanos(1));
+    return new EmailVerificationTokenRecord(record.lookupKey(), record.owner().tenant(),
+        new SubjectId(record.owner().key()), record.email(), record.issuedAt(),
+        record.expiresAt(), consumed);
+  }
+
+  /** The plain token, read once; the secret is destroyed (CWE-226). */
+  private static String reveal(SecretValue token) {
+    try {
+      return new String(token.asChars());
+    } finally {
+      token.destroy();
+    }
   }
 
   private void publishRequested(Instant at, SubjectId subjectId, String email, String hash) {
@@ -488,15 +580,6 @@ public final class EmailVerificationService implements HasLogger {
     } catch (RuntimeException e) {
       logger().warn("notification sender failed during {} dispatch", kind, e);
     }
-  }
-
-  private static Supplier<String> defaultTokenSource() {
-    SecureRandom rng = new SecureRandom();
-    return () -> {
-      byte[] bytes = new byte[DEFAULT_TOKEN_BYTES];
-      rng.nextBytes(bytes);
-      return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    };
   }
 
   /**

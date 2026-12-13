@@ -44,8 +44,17 @@ import static java.util.Objects.requireNonNull;
  * the store's lock and {@link #replaceForSubject} is atomic: a full store refuses a subject
  * without an open link and lets a subject with one replace it, and a refusal never costs a
  * subject the link it holds. Lookups stay lock-free.</p>
+ *
+ * @deprecated since 00.86.00 (ER07-B): the account-lifecycle services keep their links on the
+ *     single-use token core, which retires displaced links instead of deleting them and redeems
+ *     a link and retires its siblings in one atomic step. Use
+ *     an {@link eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore} of
+ *     {@link eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken}.
+ *     Existing implementations keep working through
+ *     {@link AccountLifecycleTokenStores}; no removal is scheduled.
  */
 @ExperimentalJCustosApi
+@Deprecated(since = "00.86.00")
 public final class InMemoryPasswordResetTokenStore implements PasswordResetTokenStore {
 
   /** Diagnostic namespace of the capacity-exceeded code (JS-SEC-074, CWE-770). */

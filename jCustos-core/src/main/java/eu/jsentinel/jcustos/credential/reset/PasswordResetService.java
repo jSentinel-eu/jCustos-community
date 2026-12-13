@@ -58,9 +58,15 @@ import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
 import eu.jsentinel.jcustos.credential.store.CredentialUpdateResult;
 import eu.jsentinel.jcustos.credential.token.SelectorVerifierToken;
-import eu.jsentinel.jcustos.credential.token.TokenDigestRecord;
 import eu.jsentinel.jcustos.credential.token.TokenDigestService;
-import eu.jsentinel.jcustos.credential.token.TokenVerificationResult;
+import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
+import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
+import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
+import eu.jsentinel.jcustos.credential.token.single.SelectorVerifierTokenFormat;
+import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenService;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -74,6 +80,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 /**
  * Password reset core service.
@@ -100,6 +107,20 @@ import java.util.concurrent.atomic.AtomicReference;
  * with an {@link IllegalStateException} carrying the store's capacity-exceeded
  * code, which adapters typically turned into a server error that differed from
  * the generic answer of every other refusal.</p>
+ *
+ * <h2>Single-use token core (ER07-B)</h2>
+ * <p>Since 00.86.00 the links are minted, issued and redeemed through
+ * {@link SingleUseTokenService} over {@link ResetTokenStores#asSingleUse} of the
+ * {@link ResetTokenStore}; the public API and the answers are unchanged. Redeeming a link is
+ * one store step that consumes it and retires every other open link of the account
+ * ({@link ResetTokenStore#consumeRetiringOpenTokens(String)}); up to 00.85.00 the siblings
+ * were retired one by one after the new password was written, so a second open link of the
+ * account could be claimed in that window and write a second password. A link that was displaced by a newer one or retired is audited as
+ * {@link PasswordResetRejected.Reason#RETIRED} (until 00.85.00 {@code NOT_ISSUED}). The
+ * precise reason of a refused link - expired, spent, retired - is recorded only once its
+ * verifier matched; a wrong verifier is {@code VERIFIER_MISMATCH} whatever state the link is
+ * in. A presented link with a wrong verifier still runs the lapse check of JS-SEC-121, as an
+ * expired link did up to 00.85.00.</p>
  *
  * <p>A reset request is unauthenticated, so it must not take anything away
  * from the account's owner (JS-SEC-121, CWE-645, CWE-640). Since 00.84.00 the
@@ -275,6 +296,12 @@ public final class PasswordResetService implements HasLogger {
   private final CredentialStore credentialStore;
   private final ResetTokenStore resetStore;
   private final TokenDigestService tokens;
+  /**
+   * ER07-B: the links of the service on the single-use token core, over
+   * {@link ResetTokenStores#asSingleUse} of {@link #resetStore}. Issuing and redeeming run
+   * through it; one instance is shared by the copies of the {@code with...} methods.
+   */
+  private final SingleUseTokenService<BasicSingleUseToken> links;
   private final PasswordHashingService hashingService;
   private final PasswordInputValidator inputValidator;
   private final PasswordInputPolicy inputPolicy;
@@ -319,15 +346,30 @@ public final class PasswordResetService implements HasLogger {
       CredentialLifecycleService lifecycleService,
       Clock clock,
       JCustosAuditService auditService) {
-    this(credentialStore, resetStore, tokens, hashingService, inputValidator,
-        inputPolicy, lifecycleService, clock, auditService,
+    this(credentialStore, resetStore, tokens, links(resetStore, tokens, clock), hashingService,
+        inputValidator, inputPolicy, lifecycleService, clock, auditService,
         null, CredentialChangeListener.noop(), CompromisedPasswordScreen.none());
+  }
+
+  /**
+   * ER07-B: the single-use service over {@code resetStore} - selector/verifier links of the
+   * purpose {@link TokenPurpose#PASSWORD_RESET}; issuing and redeeming a link retire the
+   * account's other open links ({@link SiblingRule#RETIRE_ON_ISSUE_AND_CLAIM}).
+   */
+  private static SingleUseTokenService<BasicSingleUseToken> links(
+      ResetTokenStore resetStore, TokenDigestService tokens, Clock clock) {
+    return new SingleUseTokenService<>(
+        ResetTokenStores.asSingleUse(Objects.requireNonNull(resetStore, "resetStore"),
+            Objects.requireNonNull(clock, "clock")),
+        TokenPurpose.PASSWORD_RESET, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM,
+        new SelectorVerifierTokenFormat(Objects.requireNonNull(tokens, "tokens")), clock);
   }
 
   private PasswordResetService(
       CredentialStore credentialStore,
       ResetTokenStore resetStore,
       TokenDigestService tokens,
+      SingleUseTokenService<BasicSingleUseToken> links,
       PasswordHashingService hashingService,
       PasswordInputValidator inputValidator,
       PasswordInputPolicy inputPolicy,
@@ -341,6 +383,7 @@ public final class PasswordResetService implements HasLogger {
     this.credentialStore = Objects.requireNonNull(credentialStore, "credentialStore");
     this.resetStore = Objects.requireNonNull(resetStore, "resetStore");
     this.tokens = Objects.requireNonNull(tokens, "tokens");
+    this.links = Objects.requireNonNull(links, "links");
     this.hashingService = Objects.requireNonNull(hashingService, "hashingService");
     this.inputValidator = Objects.requireNonNull(inputValidator, "inputValidator");
     this.inputPolicy = Objects.requireNonNull(inputPolicy, "inputPolicy");
@@ -380,7 +423,7 @@ public final class PasswordResetService implements HasLogger {
    */
   @ExperimentalJCustosApi
   public PasswordResetService withAbuseDetection(AbuseDetectionService abuseDetection) {
-    return new PasswordResetService(credentialStore, resetStore, tokens, hashingService,
+    return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
         Objects.requireNonNull(abuseDetection, "abuseDetection"), changeListener,
         compromisedScreen);
@@ -399,7 +442,7 @@ public final class PasswordResetService implements HasLogger {
    */
   @ExperimentalJCustosApi
   public PasswordResetService withCredentialChangeListener(CredentialChangeListener listener) {
-    return new PasswordResetService(credentialStore, resetStore, tokens, hashingService,
+    return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
         abuseDetection, Objects.requireNonNull(listener, "listener"), compromisedScreen);
   }
@@ -427,7 +470,7 @@ public final class PasswordResetService implements HasLogger {
   @ExperimentalJCustosApi
   public PasswordResetService withCompromisedPasswordCheck(
       CompromisedPasswordChecker checker, CompromisedPasswordPolicy policy) {
-    return new PasswordResetService(credentialStore, resetStore, tokens, hashingService,
+    return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
         abuseDetection, changeListener, new CompromisedPasswordScreen(checker, policy));
   }
@@ -581,13 +624,6 @@ public final class PasswordResetService implements HasLogger {
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
 
-    Instant expiresAt = now.plus(ttl);
-
-    SelectorVerifierToken token = tokens.generate();
-    TokenDigestRecord digest = tokens.digest(token);
-    ResetTokenRecord record = new ResetTokenRecord(
-        digest, account, now, expiresAt,
-        ResetTokenStatus.ISSUED, 1L);
     // JS-SEC-074 (CWE-640): only the newest link may work - an older
     // intercepted link dies the moment the user asks again. JS-SEC-121: this
     // point is only reached by a request that passed the throttle above.
@@ -595,7 +631,10 @@ public final class PasswordResetService implements HasLogger {
     // one store operation. As two steps, overlapping admitted requests each
     // retired the siblings they saw and then stored their own link, so several
     // links stayed open. A full store refuses without retiring anything.
-    Result<Integer, ResetTokenCapacityExceeded> stored = resetStore.replaceOpenTokens(record);
+    // ER07-B: the single-use core mints the link and issues it through
+    // ResetTokenStore.replaceOpenTokens.
+    Result<SingleUseTokenService.IssuedToken<BasicSingleUseToken>, IssueRefusal> stored =
+        links.issue(TokenOwner.of(account), ttl, null, BasicSingleUseToken::of);
     if (stored.isFailure()) {
       // NB04-1 (CWE-203, CWE-770): the same Blocked as every other refusal - an
       // exception here surfaced as a server error that told the caller that the
@@ -603,6 +642,7 @@ public final class PasswordResetService implements HasLogger {
       refused(now, account, null, PasswordResetRejected.Reason.CAPACITY_EXCEEDED);
       return ResetTokenCreationResult.Blocked.INSTANCE;
     }
+    SelectorVerifierToken token = wireToken(stored.getOrThrow().token());
 
     // The status is read again after the token is stored. JS-SEC-121: a
     // concurrent releaseLapsedReset which just returned the credential to
@@ -648,12 +688,28 @@ public final class PasswordResetService implements HasLogger {
   }
 
   /**
+   * The issued link as the token the caller hands out; the single-use secret is destroyed once
+   * it is read (CWE-226).
+   */
+  private SelectorVerifierToken wireToken(SecretValue issued) {
+    char[] wire = issued.asChars();
+    try {
+      return tokens.parse(new String(wire)).orElseThrow(() -> new IllegalStateException(
+          "the single-use core issued a link that is not a selector/verifier token"));
+    } finally {
+      java.util.Arrays.fill(wire, '\0');
+      issued.destroy();
+    }
+  }
+
+  /**
    * Returns a credential to the status it had before a reset moved it to
    * {@link CredentialStatus#RESET_PENDING}, once no open reset link is left
    * for it (JS-SEC-121, CWE-645).
    *
-   * <p>There is no timer in the core. The check runs when an expired link is
-   * presented to {@link #consume}, and adapters call this method where a
+   * <p>There is no timer in the core. The check runs when an expired link, or
+   * a stored link with a wrong verifier, is presented to {@link #consume}, and
+   * adapters call this method where a
    * {@code RESET_PENDING} credential shows up — typically in the login path
    * before the lifecycle decision is evaluated — or from a housekeeping job.
    * It is cheap and idempotent.</p>
@@ -726,89 +782,30 @@ public final class PasswordResetService implements HasLogger {
       return failed(now, null, LogFieldScrubber.scrubAndBound(token.selector()),
           PasswordResetRejected.Reason.UNKNOWN_SELECTOR);
     }
-    ResetTokenRecord record = stored.get();
-    final String account = record.username();
-    final String selector = record.selector();
+    final String account = stored.get().username();
+    final String selector = stored.get().selector();
 
-    if (record.isExpired(now)) {
-      // Lazy expiry CAS so audit timelines stay accurate; do not
-      // surface anything beyond Failed to the caller.
-      resetStore.markExpiredIfCurrent(token.selector(), record.status());
-      sameSecretRefusals.remove(token.selector());
-      // JS-SEC-121: the link lapsed unused. If it was the last open one of a
-      // credential on the path out of COMPROMISED, the credential goes back.
-      releaseIfLapsed(record.username(), now);
-      return failed(now, account, selector, PasswordResetRejected.Reason.EXPIRED);
+    // ER07-B: the single-use core verifies the verifier in constant time
+    // (TokenDigestService.verifyVerifier), runs the checks of the new password on the
+    // open link and only then claims it. The claim is ResetTokenStore.consumeRetiringOpenTokens:
+    // JS-SEC-128 (CWE-367, CWE-640) the token is claimed FIRST - hashing and writing the
+    // password happen only for the caller whose claim succeeded; in the order used before
+    // 00.84.00 (hash write first, claim second) one token could write two passwords.
+    // JS-SEC-074 (CWE-640): the same step retires every other open link of the account, so
+    // no other link may reset the password a second time. Until 00.85.00 the siblings were
+    // retired one by one after the write, so a sibling claimed in that window could write a
+    // second password.
+    ConsumeCheck check = new ConsumeCheck(newPassword, now);
+    Result<BasicSingleUseToken, RedeemRefusal<BasicSingleUseToken>> redeemed;
+    try (SecretValue presented = SecretValue.ofString(wireToken)) {
+      redeemed = links.redeem(TenantId.DEFAULT, presented, check);
     }
-    if (record.status() != ResetTokenStatus.ISSUED) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.NOT_ISSUED);
+    if (redeemed instanceof Result.Failure<BasicSingleUseToken,
+        RedeemRefusal<BasicSingleUseToken>> refused) {
+      return refusedConsume(refused.error(), check, account, selector, token.selector(), now);
     }
-
-    TokenVerificationResult verifyResult =
-        tokens.verifyVerifier(token, record.digest());
-    if (!(verifyResult instanceof TokenVerificationResult.Verified)) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.VERIFIER_MISMATCH);
-    }
-
-    PasswordInputValidationResult inputCheck =
-        inputValidator.validate(newPassword, inputPolicy);
-    if (inputCheck instanceof PasswordInputValidationResult.Rejected) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
-    }
-
-    Optional<CredentialRecord> credential =
-        credentialStore.findByUsername(record.username());
-    if (credential.isEmpty()) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.CREDENTIAL_MISSING);
-    }
-    CredentialRecord credentialRecord = credential.get();
-    if (credentialRecord.status() == CredentialStatus.DISABLED
-        || credentialRecord.status() == CredentialStatus.COMPROMISED) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.CREDENTIAL_STATE);
-    }
-
-    // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed new password is refused like
-    // a structurally invalid one - before the claim, so the link stays usable,
-    // and before the KDF. Asked only for a token that verified, so an
-    // unauthenticated request never reaches the online service.
-    CompromisedPasswordScreen.Outcome screened = compromisedScreen.screen(newPassword);
-    if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.COMPROMISED_PASSWORD);
-    }
-    if (screened != CompromisedPasswordScreen.Outcome.ACCEPTED) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.UNAVAILABLE);
-    }
-
-    // SB22 (CWE-620): replaceSecretIfCurrent records every write as a new secret
-    // and clears the compromise marker; a fresh salt hides that the password is
-    // the stored one. Writing the leaked password of a COMPROMISED credential
-    // again would return it to ACTIVE with the rotation proof erased, and the
-    // initial password would clear MUST_CHANGE. Checked before the claim, so the
-    // link stays usable for another password, and only for a verified link, so
-    // the KDF run is never spent on an unauthenticated request.
-    CredentialVerificationResult sameSecret =
-        hashingService.verify(newPassword, credentialRecord.encodedHash());
-    if (sameSecret.temporarilyUnavailable()) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.UNAVAILABLE);
-    }
-    if (sameSecret instanceof CredentialVerificationResult.Verified) {
-      refuseSameSecret(record, now);
-      return failed(now, account, selector, PasswordResetRejected.Reason.SAME_AS_CURRENT);
-    }
-
-    // JS-SEC-128 (CWE-367, CWE-640): claim the token FIRST. The CAS on the
-    // token status is the single-use guarantee; hashing and writing the
-    // password happen only for the caller whose claim succeeded. In the order
-    // used before 00.84.00 — hash write first, claim second — a second consume
-    // that ran in between read the already replaced hash as its witness, wrote
-    // its own password and took the claim, so one token wrote two passwords
-    // and the later caller's password stayed.
-    ResetTokenUpdateResult tokenUpdate = resetStore.markConsumedIfCurrent(
-        token.selector(), ResetTokenStatus.ISSUED);
-    if (!(tokenUpdate instanceof ResetTokenUpdateResult.Updated)) {
-      return failed(now, account, selector, PasswordResetRejected.Reason.CLAIM_LOST);
-    }
-    sameSecretRefusals.remove(token.selector());
+    CredentialRecord credentialRecord = check.credential;
+    sameSecretRefusals.remove(selector);
 
     // From here on the token is spent. If hashing throws or the compare-and-swap
     // loses against a concurrent credential change, the reset fails and the
@@ -817,7 +814,7 @@ public final class PasswordResetService implements HasLogger {
     // JS-SEC-161 (CWE-620): a new secret - the store records the change and
     // clears the compromise marker in the same step as the hash.
     CredentialUpdateResult credUpdate = credentialStore.replaceSecretIfCurrent(
-        record.username(),
+        account,
         credentialRecord.encodedHash(),
         newHash.encodedHash(),
         now);
@@ -825,10 +822,8 @@ public final class PasswordResetService implements HasLogger {
       return failed(now, account, selector, PasswordResetRejected.Reason.UPDATE_CONFLICT);
     }
 
-    // JS-SEC-074 (CWE-640): the reset is done; no other link issued for this
-    // credential may reset the password a second time.
-    retireOpenSiblings(record.username(), token.selector());
-    publish(new PasswordResetCompleted(now, record.username(), token.selector()));
+    // JS-SEC-074 (CWE-640): the claim above already retired the other open links.
+    publish(new PasswordResetCompleted(now, account, selector));
 
     // Move the credential back to ACTIVE. JS-SEC-161 (CWE-620): MUST_CHANGE is
     // cleared too - the reset wrote a secret only the owner of the recovery
@@ -841,7 +836,7 @@ public final class PasswordResetService implements HasLogger {
         || statusBefore == CredentialStatus.MUST_CHANGE)
         && lifecycleService.isAllowed(statusBefore, CredentialStatus.ACTIVE)) {
       try {
-        lifecycleService.transition(record.username(),
+        lifecycleService.transition(account,
             statusBefore, CredentialStatus.ACTIVE,
             "reset-consumed");
       } catch (InvalidStatusTransitionException refused) {
@@ -850,22 +845,22 @@ public final class PasswordResetService implements HasLogger {
         // password is replaced; the credential keeps its status.
         logger().warn("credential/rotation-not-recorded: the password of user '{}' was"
             + " reset, but the credential store did not record the new secret, so the"
-            + " credential stays {}: {}", LogFieldScrubber.scrub(record.username()),
+            + " credential stays {}: {}", LogFieldScrubber.scrub(account),
             statusBefore, refused.getMessage());
       }
     }
     // JS-SEC-121: the reset completed; there is no earlier status to return to.
-    resetStore.forgetStatusBeforeReset(record.username());
+    resetStore.forgetStatusBeforeReset(account);
 
     // JS-SEC-128 (CWE-613): whatever was obtained with the old password is
     // handed to the listener for revocation. The password is already replaced,
     // so a failing listener is logged and does not turn the reset into a failure.
     try {
-      changeListener.credentialChanged(record.username(),
+      changeListener.credentialChanged(account,
           CredentialChangeListener.Cause.PASSWORD_RESET, now);
     } catch (RuntimeException failure) {
       logger().warn("credential/reset-listener-failed: listener failed after the "
-          + "password reset of user '{}': {}", record.username(), failure.toString());
+          + "password reset of user '{}': {}", account, failure.toString());
     }
     return PasswordResetConsumeResult.Succeeded.INSTANCE;
   }
@@ -877,17 +872,18 @@ public final class PasswordResetService implements HasLogger {
    * oracle for the current password. A retired link of a credential on the path
    * out of {@code COMPROMISED} returns it there, as a lapsed link does.
    */
-  private void refuseSameSecret(ResetTokenRecord record, Instant now) {
-    String selector = record.selector();
+  private void refuseSameSecret(BasicSingleUseToken link, Instant now) {
+    String selector = link.lookupKey();
+    String account = link.owner().key();
     if (sameSecretRefusals.size() > SAME_SECRET_PRUNE_THRESHOLD) {
       sameSecretRefusals.values().removeIf(entry -> !entry.expiresAt().isAfter(now));
     }
     SameSecretRefusals counted = sameSecretRefusals.merge(selector,
-        new SameSecretRefusals(1, record.expiresAt()),
+        new SameSecretRefusals(1, link.expiresAt()),
         (earlier, one) -> new SameSecretRefusals(earlier.count() + 1, earlier.expiresAt()));
     logger().warn("credential/reset-same-secret-refused: a password reset of user '{}' was"
             + " refused because the new password is the stored one (refusal {} of {})",
-        LogFieldScrubber.scrub(record.username()), counted.count(), MAX_SAME_SECRET_REFUSALS);
+        LogFieldScrubber.scrub(account), counted.count(), MAX_SAME_SECRET_REFUSALS);
     if (counted.count() < MAX_SAME_SECRET_REFUSALS) {
       return;
     }
@@ -897,11 +893,11 @@ public final class PasswordResetService implements HasLogger {
     if (retired instanceof ResetTokenUpdateResult.Updated) {
       logger().warn("credential/reset-link-retired-same-secret: the password reset link of"
               + " user '{}' was retired after {} refusals of the stored password",
-          LogFieldScrubber.scrub(record.username()), MAX_SAME_SECRET_REFUSALS);
+          LogFieldScrubber.scrub(account), MAX_SAME_SECRET_REFUSALS);
     }
     // JS-SEC-121: like a lapsed link - the last open link of a credential on the
     // path out of COMPROMISED takes it back there.
-    releaseIfLapsed(record.username(), now);
+    releaseIfLapsed(account, now);
   }
 
   /** Refusals of the stored password for one link, and when the link lapses (SB22). */
@@ -1005,26 +1001,123 @@ public final class PasswordResetService implements HasLogger {
   }
 
   /**
-   * Marks every still-ISSUED token of {@code username} EXPIRED, except the
-   * token whose selector is {@code keepSelector}. Best-effort: a CAS that
-   * loses against a concurrent consume leaves that record alone.
-   *
-   * @return number of siblings retired
+   * ER07-B: the audit reason of a refused redemption. Every refusal is the same
+   * {@link PasswordResetConsumeResult.Failed} for the caller (CWE-203); the reason goes to the
+   * audit (SB23). A link whose checks passed but whose claim found it no longer open lost
+   * against a concurrent change ({@link PasswordResetRejected.Reason#CLAIM_LOST}).
    */
-  private int retireOpenSiblings(String username, String keepSelector) {
-    int retired = 0;
-    for (ResetTokenRecord sibling : resetStore.findByUsername(username)) {
-      if (sibling.status() != ResetTokenStatus.ISSUED
-          || sibling.selector().equals(keepSelector)) {
-        continue;
+  private PasswordResetConsumeResult refusedConsume(RedeemRefusal<BasicSingleUseToken> refusal,
+                                                    ConsumeCheck check, String account,
+                                                    String selector, String presentedSelector,
+                                                    Instant now) {
+    return switch (refusal) {
+      case RedeemRefusal.Malformed<BasicSingleUseToken> malformed ->
+          failed(now, null, null, PasswordResetRejected.Reason.MALFORMED_TOKEN);
+      case RedeemRefusal.Unknown<BasicSingleUseToken> unknown ->
+          // SB23 (CWE-117): the link was purged meanwhile - recorded like an unknown selector.
+          failed(now, null, LogFieldScrubber.scrubAndBound(presentedSelector),
+              PasswordResetRejected.Reason.UNKNOWN_SELECTOR);
+      case RedeemRefusal.Mismatch<BasicSingleUseToken> mismatch -> {
+        // JS-SEC-121: up to 00.85.00 an expired link released its credential whatever the
+        // verifier; the check stays here, without telling the caller or the audit whether the
+        // link was still open (no state oracle for a wrong verifier).
+        releaseIfLapsed(account, now);
+        yield failed(now, account, selector, PasswordResetRejected.Reason.VERIFIER_MISMATCH);
       }
-      ResetTokenUpdateResult result = resetStore.markExpiredIfCurrent(
-          sibling.selector(), ResetTokenStatus.ISSUED);
-      if (result instanceof ResetTokenUpdateResult.Updated) {
-        retired++;
+      case RedeemRefusal.CheckFailed<BasicSingleUseToken> checkFailed ->
+          failed(now, account, selector, check.refusal);
+      case RedeemRefusal.AlreadyUsed<BasicSingleUseToken> used ->
+          failed(now, account, selector, check.passed
+              ? PasswordResetRejected.Reason.CLAIM_LOST : PasswordResetRejected.Reason.NOT_ISSUED);
+      case RedeemRefusal.Retired<BasicSingleUseToken> retired ->
+          // ER07-B acceptance 1: a displaced or retired link is recorded as such.
+          failed(now, account, selector, check.passed
+              ? PasswordResetRejected.Reason.CLAIM_LOST : PasswordResetRejected.Reason.RETIRED);
+      case RedeemRefusal.Expired<BasicSingleUseToken> expired -> {
+        sameSecretRefusals.remove(selector);
+        // JS-SEC-121: the link lapsed unused. If it was the last open one of a
+        // credential on the path out of COMPROMISED, the credential goes back.
+        releaseIfLapsed(account, now);
+        yield failed(now, account, selector, check.passed
+            ? PasswordResetRejected.Reason.CLAIM_LOST : PasswordResetRejected.Reason.EXPIRED);
       }
+    };
+  }
+
+  /**
+   * The checks of a consume that run on the open link after its verifier matched and before it
+   * is claimed (ER07-B): the new password against the input policy, the credential, the
+   * compromised-password check and the stored password (SB22). A failed check leaves the link
+   * open, so the holder can choose another password with it; the reason is kept for the audit.
+   */
+  private final class ConsumeCheck implements Predicate<BasicSingleUseToken> {
+
+    private final SecretValue newPassword;
+    private final Instant now;
+    /** Why the check refused; {@code null} while it did not. */
+    private PasswordResetRejected.Reason refusal;
+    /** The credential the checks passed on; {@code null} until they did. */
+    private CredentialRecord credential;
+    /** Whether every check passed, so that a refused claim lost a race. */
+    private boolean passed;
+
+    private ConsumeCheck(SecretValue newPassword, Instant now) {
+      this.newPassword = newPassword;
+      this.now = now;
     }
-    return retired;
+
+    @Override
+    public boolean test(BasicSingleUseToken link) {
+      PasswordInputValidationResult inputCheck =
+          inputValidator.validate(newPassword, inputPolicy);
+      if (inputCheck instanceof PasswordInputValidationResult.Rejected) {
+        return refuse(PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
+      }
+      Optional<CredentialRecord> found = credentialStore.findByUsername(link.owner().key());
+      if (found.isEmpty()) {
+        return refuse(PasswordResetRejected.Reason.CREDENTIAL_MISSING);
+      }
+      CredentialRecord record = found.get();
+      if (record.status() == CredentialStatus.DISABLED
+          || record.status() == CredentialStatus.COMPROMISED) {
+        return refuse(PasswordResetRejected.Reason.CREDENTIAL_STATE);
+      }
+      // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed new password is refused like
+      // a structurally invalid one - before the claim, so the link stays usable,
+      // and before the KDF. Asked only for a token that verified, so an
+      // unauthenticated request never reaches the online service.
+      CompromisedPasswordScreen.Outcome screened = compromisedScreen.screen(newPassword);
+      if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
+        return refuse(PasswordResetRejected.Reason.COMPROMISED_PASSWORD);
+      }
+      if (screened != CompromisedPasswordScreen.Outcome.ACCEPTED) {
+        return refuse(PasswordResetRejected.Reason.UNAVAILABLE);
+      }
+      // SB22 (CWE-620): replaceSecretIfCurrent records every write as a new secret
+      // and clears the compromise marker; a fresh salt hides that the password is
+      // the stored one. Writing the leaked password of a COMPROMISED credential
+      // again would return it to ACTIVE with the rotation proof erased, and the
+      // initial password would clear MUST_CHANGE. Checked before the claim, so the
+      // link stays usable for another password, and only for a verified link, so
+      // the KDF run is never spent on an unauthenticated request.
+      CredentialVerificationResult sameSecret =
+          hashingService.verify(newPassword, record.encodedHash());
+      if (sameSecret.temporarilyUnavailable()) {
+        return refuse(PasswordResetRejected.Reason.UNAVAILABLE);
+      }
+      if (sameSecret instanceof CredentialVerificationResult.Verified) {
+        refuseSameSecret(link, now);
+        return refuse(PasswordResetRejected.Reason.SAME_AS_CURRENT);
+      }
+      credential = record;
+      passed = true;
+      return true;
+    }
+
+    private boolean refuse(PasswordResetRejected.Reason reason) {
+      refusal = reason;
+      return false;
+    }
   }
 
   /**

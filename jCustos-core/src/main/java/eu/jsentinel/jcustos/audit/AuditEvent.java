@@ -44,6 +44,7 @@ public sealed interface AuditEvent
             PasswordResetRejected,
             PasswordChanged, PasswordChangeRejected,
             EmailVerificationRequested, EmailVerified,
+            EmailVerificationRejected,
             ApiKeyUsed, ApiKeyDenied, TokenRotated,
             RateLimitExceeded,
             CredentialVerificationSucceeded,

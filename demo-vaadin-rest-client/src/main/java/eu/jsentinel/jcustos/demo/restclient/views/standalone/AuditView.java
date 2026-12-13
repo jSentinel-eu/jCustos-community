@@ -252,6 +252,7 @@ public class AuditView extends Composite<VerticalLayout> {
       case eu.jsentinel.jcustos.audit.PasswordChangeRejected e -> e.subjectId();
       case EmailVerificationRequested e -> e.subjectId();
       case EmailVerified e -> e.subjectId();
+      case eu.jsentinel.jcustos.audit.EmailVerificationRejected e -> e.subjectId();
       case ApiKeyUsed e -> e.subjectId();
       case ApiKeyDenied e -> nullToDash(e.subjectId());
       case TokenRotated e -> e.subjectId();
@@ -313,6 +314,9 @@ public class AuditView extends Composite<VerticalLayout> {
           + " tokenHash=" + e.tokenHash();
       case EmailVerified e -> "email=" + e.email()
           + " tokenHash=" + e.tokenHash();
+      case eu.jsentinel.jcustos.audit.EmailVerificationRejected e -> "reason=" + e.reason().name()
+          + " tokenHash=" + nullToDash(e.tokenHash().isEmpty() ? null : e.tokenHash())
+          + " refusals=" + e.refusals();
       case ApiKeyUsed e -> "key=" + e.keyName()
           + " keyHash=" + e.keyHash();
       case ApiKeyDenied e -> "keyHash=" + e.keyHash()

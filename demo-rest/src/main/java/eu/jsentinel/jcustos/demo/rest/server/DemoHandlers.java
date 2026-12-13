@@ -1864,6 +1864,12 @@ public final class DemoHandlers {
         map.put("email", e.email());
         map.put("tokenHash", e.tokenHash());
       }
+      case eu.jsentinel.jcustos.audit.EmailVerificationRejected e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("tokenHash", e.tokenHash());
+        map.put("reason", e.reason().name());
+        map.put("refusals", e.refusals());
+      }
       case eu.jsentinel.jcustos.audit.ApiKeyUsed e -> {
         map.put("subjectId", e.subjectId());
         map.put("keyName", e.keyName());

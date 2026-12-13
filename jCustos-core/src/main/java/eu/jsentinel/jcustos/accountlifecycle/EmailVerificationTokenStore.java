@@ -36,8 +36,17 @@ import java.util.Optional;
  * can distinguish "already consumed" from "never existed".
  *
  * <p>Implementations must be thread-safe.
+ *
+ * @deprecated since 00.86.00 (ER07-B): the account-lifecycle services keep their links on the
+ *     single-use token core, which retires displaced links instead of deleting them and redeems
+ *     a link and retires its siblings in one atomic step. Use
+ *     an {@link eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore} of
+ *     {@link EmailVerificationToken} with {@link EmailVerificationService}.
+ *     Existing implementations keep working through
+ *     {@link AccountLifecycleTokenStores}; no removal is scheduled.
  */
 @ExperimentalJCustosApi
+@Deprecated(since = "00.86.00")
 public interface EmailVerificationTokenStore {
 
   /**
