@@ -35,8 +35,6 @@ import org.slf4j.event.Level;
 
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.AuthProvider;
 import java.security.Key;
 import java.security.KeyStore;
@@ -65,66 +63,38 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * short one refused despite the confirmation, and the handle the service keeps caches no key
  * value.
  *
- * <p><strong>Skipped</strong> unless a PKCS#11 library is configured. To run it with SoftHSM
- * (macOS, Homebrew; on Linux the library is usually
- * {@code /usr/lib/softhsm/libsofthsm2.so}):</p>
- *
- * <pre>{@code
- * brew install softhsm
- * mkdir -p ~/.softhsm-jcustos/tokens
- * echo "directories.tokendir = $HOME/.softhsm-jcustos/tokens" > ~/.softhsm-jcustos/softhsm2.conf
- * export SOFTHSM2_CONF=~/.softhsm-jcustos/softhsm2.conf
- * softhsm2-util --init-token --free --label jcustos-test --pin 1234 --so-pin 5678
- * ./mvnw -pl jCustos-core test -Dtest=SoftHsmPkcs11PepperTest \
- *     -Djcustos.test.pkcs11.library=$(brew --prefix softhsm)/lib/softhsm/libsofthsm2.so \
- *     -Djcustos.test.pkcs11.pin=1234
- * }</pre>
- *
- * <p>Instead of the system properties the environment variables
- * {@code JCUSTOS_TEST_PKCS11_LIBRARY}, {@code JCUSTOS_TEST_PKCS11_PIN} and, optionally,
- * {@code JCUSTOS_TEST_PKCS11_SLOT_INDEX} (default {@code 0},
- * {@code jcustos.test.pkcs11.slotIndex}) work. The test imports its own keys under the aliases
- * {@code jcustos-f26-*} and deletes them afterwards; use a token that holds nothing else.</p>
+ * <p><strong>Where it runs</strong> (since 00.86.00, PIT85.1): wherever SoftHSM 2 is installed
+ * ({@code brew install softhsm}, {@code apt install softhsm2}, {@code dnf install softhsm}). The
+ * test then creates its own token in a temporary directory, with its own {@code softhsm2.conf}
+ * and a random PIN, and needs no configuration — also inside a PIT minion, so the PKCS#11 path
+ * of {@link KeyStorePepperService} is measured; see {@link SoftHsmToken}. A token of the
+ * operator's is used instead when {@code -Djcustos.test.pkcs11.library=...} and
+ * {@code -Djcustos.test.pkcs11.pin=...} (or {@code JCUSTOS_TEST_PKCS11_LIBRARY} and
+ * {@code JCUSTOS_TEST_PKCS11_PIN}, optionally {@code jcustos.test.pkcs11.slotIndex}) name it;
+ * the test imports its own keys there under the aliases {@code jcustos-f26-*} and deletes them
+ * afterwards, so use a token that holds nothing else. <strong>Skipped</strong> only when neither
+ * is available, or with {@code -Djcustos.test.pkcs11.provision=false}.</p>
  */
-@DisplayName("SoftHSM / PKCS#11 - the token computes the pepper HMAC (skipped without a library)")
+@DisplayName("SoftHSM / PKCS#11 - the token computes the pepper HMAC (skipped without SoftHSM)")
 class SoftHsmPkcs11PepperTest {
 
   private static final String ACTIVE = "jcustos-f26-active";
   private static final char[] PASSWORD = "correct horse battery".toCharArray();
 
+  private SoftHsmToken hsm;
   private Provider p11;
   private KeyStore token;
   private char[] pin;
 
-  private static String setting(String property, String environment, String fallback) {
-    String value = System.getProperty(property);
-    if (value == null || value.isBlank()) {
-      value = System.getenv(environment);
-    }
-    return value == null || value.isBlank() ? fallback : value;
-  }
-
   @BeforeEach
   void openToken() throws Exception {
-    String library = setting("jcustos.test.pkcs11.library", "JCUSTOS_TEST_PKCS11_LIBRARY", null);
-    assumeTrue(library != null,
-        "no PKCS#11 library configured (jcustos.test.pkcs11.library / JCUSTOS_TEST_PKCS11_LIBRARY)");
-    assumeTrue(Files.isRegularFile(Path.of(library)), "PKCS#11 library not found: " + library);
-    String pinValue = setting("jcustos.test.pkcs11.pin", "JCUSTOS_TEST_PKCS11_PIN", null);
-    assumeTrue(pinValue != null,
-        "no token PIN configured (jcustos.test.pkcs11.pin / JCUSTOS_TEST_PKCS11_PIN)");
-    pin = pinValue.toCharArray();
-    String slotIndex = setting("jcustos.test.pkcs11.slotIndex", "JCUSTOS_TEST_PKCS11_SLOT_INDEX",
-        "0");
+    hsm = SoftHsmToken.get();
+    hsm.requireNoFailure();
+    assumeTrue(hsm.available(), hsm.skipReason());
+    pin = hsm.pin();
     // every secret key imported through this provider is sensitive and not extractable
-    String config = "--name=jcustos-f26\n"
-        + "library=" + library + "\n"
-        + "slotListIndex=" + Integer.parseInt(slotIndex) + "\n"
-        + "attributes(*,CKO_SECRET_KEY,*) = {\n"
-        + "  CKA_SENSITIVE = true\n"
-        + "  CKA_EXTRACTABLE = false\n"
-        + "}\n";
-    p11 = Security.getProvider("SunPKCS11").configure(config);
+    p11 = Security.getProvider("SunPKCS11")
+        .configure(hsm.providerConfig("jcustos-f26", true, false));
     token = KeyStore.getInstance("PKCS11", p11);
     token.load(null, pin);
   }
@@ -175,7 +145,14 @@ class SoftHsmPkcs11PepperTest {
         .requireStoreComputation()
         .logTo(log)
         .load();
+    // PIT85.1: the premise of RF05-2 - the store's own provider is the JDK's SunPKCS11 class,
+    // defined by its module, and the store type is PKCS11 - so no trust is needed
+    assertEquals("sun.security.pkcs11.SunPKCS11", p11.getClass().getName());
+    assertEquals("jdk.crypto.cryptoki", p11.getClass().getModule().getName());
+    assertEquals("PKCS11", token.getType());
     assertTrue(pepper.computesInStore(), "SunPKCS11 computes CKM_SHA256_HMAC on the token");
+    assertTrue(pepper.toString().endsWith(", storeMode=true, computedInStore=true, hmacProvider=["
+        + p11.getName() + "]]"), pepper.toString());
     assertEquals(java.util.List.of(Level.INFO), log.levels,
         "no " + KeyStorePepperService.HMAC_IN_JVM_CODE + " warning: " + log.messages);
     String loaded = log.messages.get(0);
@@ -212,16 +189,8 @@ class SoftHsmPkcs11PepperTest {
   void extractableTokenKeyIsMeasuredWithoutFillingTheKeptHandle() throws Exception {
     // a second SunPKCS11 instance on the same slot that imports secret keys extractable and not
     // sensitive (CKA_EXTRACTABLE=true, CKA_SENSITIVE=false)
-    String config = "--name=jcustos-f26-extractable\n"
-        + "library=" + setting("jcustos.test.pkcs11.library", "JCUSTOS_TEST_PKCS11_LIBRARY", null)
-        + "\n"
-        + "slotListIndex=" + Integer.parseInt(setting("jcustos.test.pkcs11.slotIndex",
-            "JCUSTOS_TEST_PKCS11_SLOT_INDEX", "0")) + "\n"
-        + "attributes(*,CKO_SECRET_KEY,*) = {\n"
-        + "  CKA_SENSITIVE = false\n"
-        + "  CKA_EXTRACTABLE = true\n"
-        + "}\n";
-    Provider extractableP11 = Security.getProvider("SunPKCS11").configure(config);
+    Provider extractableP11 = Security.getProvider("SunPKCS11")
+        .configure(hsm.providerConfig("jcustos-f26-extractable", false, true));
     KeyStore extractable = KeyStore.getInstance("PKCS11", extractableP11);
     extractable.load(null, pin);
     String shortAlias = "jcustos-f26-extractable-short";

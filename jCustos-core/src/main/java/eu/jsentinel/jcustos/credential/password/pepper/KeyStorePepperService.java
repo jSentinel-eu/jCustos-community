@@ -720,8 +720,8 @@ public final class KeyStorePepperService implements PepperService {
                                               String source) {
       Provider storeProvider = store.getProvider();
       Provider provider = macProvider(store);
-      boolean sunPkcs11Store =
-          PKCS11.equalsIgnoreCase(store.getType()) && isSunPkcs11(storeProvider);
+      boolean sunPkcs11Store = storeProvider != null
+          && PKCS11.equalsIgnoreCase(store.getType()) && isSunPkcs11(storeProvider);
       boolean trustedStore = storeProvider != null
           && trustedTokenProviders.contains(storeProvider.getName());
       boolean tokenStore = sunPkcs11Store || trustedStore;
@@ -768,15 +768,19 @@ public final class KeyStorePepperService implements PepperService {
         pinned.put(alias, computedBy);
         handles.put(alias, handle);
       }
-      String storeProviderName = storeProvider != null ? storeProvider.getName() : "no provider";
-      String reason = provider == null
-          ? "the key store's provider " + storeProviderName + " offers no HmacSHA256"
-          : !tokenStore
-              ? "the key store is of type " + store.getType() + ", a software key store whose"
-                  + " provider " + storeProviderName + " holds the key on the heap, not a PKCS11"
-                  + " token of SunPKCS11 nor a provider trusted with trustTokenProvider(...)"
-              : "the key store's provider " + storeProviderName + " did not compute every trial"
-                  + " HMAC itself";
+      // a provider of the store's own is never null below the first branch: macProvider(store)
+      // answers null without one, and sunPkcs11Store and trustedStore both require one
+      String reason = storeProvider == null
+          ? "the key store has no provider of its own"
+          : provider == null
+              ? "the key store's provider " + storeProvider.getName() + " offers no HmacSHA256"
+              : !tokenStore
+                  ? "the key store is of type " + store.getType() + ", a software key store whose"
+                      + " provider " + storeProvider.getName() + " holds the key on the heap, not"
+                      + " a PKCS11 token of SunPKCS11 nor a provider trusted with"
+                      + " trustTokenProvider(...)"
+                  : "the key store's provider " + storeProvider.getName() + " did not compute"
+                      + " every trial HMAC itself";
       if (!inStore && requireStoreComputation) {
         throw new IllegalStateException(CODE + ": requireStoreComputation() is set, but the"
             + " pepper HMAC of " + ids.size() + " key handle(s) from " + source + " would be"
@@ -872,12 +876,12 @@ public final class KeyStorePepperService implements PepperService {
     /**
      * Whether {@code provider} is the JDK's own {@code SunPKCS11}: its class, defined by the
      * JDK module {@code jdk.crypto.cryptoki}. A provider that only borrows the name does not
-     * qualify.
+     * qualify. The caller has ruled out a key store without a provider, which never qualifies
+     * (PIT85.1: a second null check here could not be observed).
+     *
+     * @param provider the key store's own provider, not {@code null}
      */
     private static boolean isSunPkcs11(Provider provider) {
-      if (provider == null) {
-        return false;
-      }
       Class<?> type = provider.getClass();
       return SUN_PKCS11_CLASS.equals(type.getName())
           && SUN_PKCS11_MODULE.equals(type.getModule().getName());

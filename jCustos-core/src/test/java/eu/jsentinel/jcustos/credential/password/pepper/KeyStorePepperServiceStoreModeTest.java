@@ -63,7 +63,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * operator confirms the key length), RF05-1 ({@code requireStoreComputation()}) and RF05-2 (only
  * {@code SunPKCS11} or a provider named with {@code trustTokenProvider}). The token is the
  * {@link SoftwareToken}, a working key store whose keys only the JDK's HMAC engine may read; a
- * real PKCS#11 token is exercised by {@link SoftHsmPkcs11PepperTest} where one is configured.
+ * real PKCS#11 token is exercised by {@link SoftHsmPkcs11PepperTest} wherever SoftHSM is installed.
  */
 @DisplayName("KeyStorePepperService - store mode: the HMAC is computed where the key is kept")
 class KeyStorePepperServiceStoreModeTest {
@@ -611,6 +611,7 @@ class KeyStorePepperServiceStoreModeTest {
             .activeAlias("pepper-short").confirmKeyLength(256).load());
     assertEquals(KeyStorePepperService.CODE + ": the key 'pepper-short' in SOFTWARE-TOKEN key"
         + " store has 16 bytes; a pepper key needs at least 32", refused.getMessage());
+    assertReleasedCopiesZeroed(shortKey);
 
     // SunPKCS11 caches the value in the key object that was asked for it and never clears it:
     // the handle the service keeps must not be the measured one (CWE-316)
@@ -623,6 +624,8 @@ class KeyStorePepperServiceStoreModeTest {
     assertEquals(1, measured.size(), measured.toString());
     assertTrue(log.messages.get(1).contains("(key length read once at load and checked: at least"
         + " 256 bits)"), log.messages.toString());
+    // PIT85.1: the copy the length check received is zeroed at once
+    assertReleasedCopiesZeroed(token);
 
     assertTrue(loaded.mac("pepper-2026", INPUT).isSuccess());
     java.util.List<Integer> engineReads = token.engineReadHandles();
@@ -633,6 +636,121 @@ class KeyStorePepperServiceStoreModeTest {
         "the trial HMAC and every tag use the kept handle");
     assertEquals(measured, token.foreignReadHandles(),
         "nothing but the length check asked any key object for its encoding");
+  }
+
+  @Test
+  @DisplayName("PIT85.1: a key whose provider refuses getEncoded() with an exception is not measured; the confirmation stands")
+  void keyRefusingItsEncodingIsNotMeasured() throws Exception {
+    // a vendor provider may refuse the export with an exception instead of answering null; the
+    // key then counts as one that does not release its value, and the operator's word stands
+    SoftwareToken token = new SoftwareToken().importRefusingKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService loaded = KeyStorePepperService.fromKeyStore(token.keyStore(), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).logTo(log).load();
+
+    assertTrue(loaded.mac("pepper-2026", INPUT).isSuccess(), "the HMAC engine still reads it");
+    assertEquals(LENGTH_PROBE, token.foreignReads(), "asked once, refused");
+    assertEquals(java.util.List.of(), token.releasedCopies(), "nothing was released");
+    assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
+    assertTrue(log.messages.get(1).endsWith("not in the store (key length of at least 256 bits"
+        + " confirmed by the operator, not checked)"), log.messages.get(1));
+  }
+
+  @Test
+  @DisplayName("PIT85.1: a key store of type PKCS11 without a provider of its own is no SunPKCS11 token")
+  void pkcs11TypedStoreWithoutProviderIsNoToken() throws Exception {
+    SoftwareToken token = new SoftwareToken().importKey("pepper-2026", key());
+    RecordingSlf4jLogger log = new RecordingSlf4jLogger();
+    KeyStorePepperService loaded = KeyStorePepperService
+        .fromKeyStore(token.keyStore(null, "PKCS11"), null)
+        .activeAlias("pepper-2026").confirmKeyLength(256).logTo(log).load();
+
+    assertFalse(loaded.computesInStore(), "without a provider there is no SunPKCS11");
+    assertTrue(loaded.mac("pepper-2026", INPUT).isSuccess());
+    assertEquals(java.util.List.of(Level.WARN, Level.INFO), log.levels, log.messages.toString());
+    assertTrue(log.messages.get(0).contains("computed in the JVM by SunJCE, because the key store"
+        + " has no provider of its own;"), log.messages.get(0));
+    IllegalStateException required = assertThrows(IllegalStateException.class,
+        () -> KeyStorePepperService.fromKeyStore(token.keyStore(null, "PKCS11"), null)
+            .activeAlias("pepper-2026").confirmKeyLength(256).requireStoreComputation().load());
+    assertTrue(required.getMessage().endsWith("because the key store has no provider of its own"),
+        required.getMessage());
+  }
+
+  @Test
+  @DisplayName("PIT85.1: a load zeroes every key copy and its password copy and destroys the entry protection")
+  void loadCleansUpWhatItReceived() throws Exception {
+    char[] entryPassword = "synthetic-entry-password".toCharArray();
+
+    // copy mode: the copy each key was read into is zeroed once the service holds its own
+    SoftwareToken copied = new SoftwareToken().importExtractableKey("pepper-2026", key());
+    KeyStorePepperService.Builder copyBuilder = KeyStorePepperService
+        .fromKeyStore(copied.keyStore(), entryPassword).activeAlias("pepper-2026").copyKeys()
+        .logTo(new RecordingSlf4jLogger());
+    assertTrue(copyBuilder.load().mac("pepper-2026", INPUT).isSuccess());
+    assertReleasedCopiesZeroed(copied);
+    assertProtectionsDestroyed(copied);
+    assertPasswordCopyZeroed(copyBuilder);
+
+    // copy mode, a short key: its copy is zeroed before the refusal
+    byte[] shortMaterial = new byte[16];
+    RANDOM.nextBytes(shortMaterial);
+    SoftwareToken shortKey = new SoftwareToken().importExtractableKey("pepper-short",
+        shortMaterial);
+    KeyStorePepperService.Builder shortBuilder = KeyStorePepperService
+        .fromKeyStore(shortKey.keyStore(), entryPassword).activeAlias("pepper-short").copyKeys();
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        shortBuilder::load);
+    assertTrue(refused.getMessage().endsWith("has 16 bytes; a pepper key needs at least 32"),
+        refused.getMessage());
+    assertReleasedCopiesZeroed(shortKey);
+    assertProtectionsDestroyed(shortKey);
+    assertPasswordCopyZeroed(shortBuilder);
+
+    // store mode: the entries are read with the same protection, which is destroyed as well
+    SoftwareToken kept = new SoftwareToken().importKey("pepper-2026", key());
+    KeyStorePepperService.Builder storeBuilder = KeyStorePepperService
+        .fromKeyStore(kept.keyStore(), entryPassword).activeAlias("pepper-2026")
+        .confirmKeyLength(256).logTo(new RecordingSlf4jLogger());
+    assertTrue(storeBuilder.load().mac("pepper-2026", INPUT).isSuccess());
+    assertProtectionsDestroyed(kept);
+    assertPasswordCopyZeroed(storeBuilder);
+
+    assertArrayEquals("synthetic-entry-password".toCharArray(), entryPassword,
+        "the caller's array is left to the caller");
+  }
+
+  /** Every copy of a key value the token released to jCustos holds zeros only. */
+  private static void assertReleasedCopiesZeroed(SoftwareToken token) {
+    java.util.List<byte[]> copies = token.releasedCopies();
+    assertFalse(copies.isEmpty(), "the token released no copy, so nothing was checked");
+    for (byte[] copy : copies) {
+      // assertTrue rather than assertArrayEquals: a failure must not print the key value
+      assertTrue(java.util.Arrays.equals(new byte[copy.length], copy),
+          "a released copy of " + copy.length + " bytes was not zeroed");
+    }
+  }
+
+  /** Every entry of the token was read with a password protection that is destroyed now. */
+  private static void assertProtectionsDestroyed(SoftwareToken token) {
+    java.util.List<KeyStore.ProtectionParameter> protections = token.protections();
+    assertFalse(protections.isEmpty(), "no entry was read, so nothing was checked");
+    for (KeyStore.ProtectionParameter protection : protections) {
+      KeyStore.PasswordProtection password =
+          assertInstanceOf(KeyStore.PasswordProtection.class, protection);
+      assertTrue(password.isDestroyed(), "the entry protection still holds the password");
+    }
+  }
+
+  /** The copy of the entry password a builder took is zeroed after its load, whatever the outcome. */
+  private static void assertPasswordCopyZeroed(KeyStorePepperService.Builder builder)
+      throws ReflectiveOperationException {
+    java.lang.reflect.Field field =
+        KeyStorePepperService.Builder.class.getDeclaredField("password");
+    field.setAccessible(true);
+    char[] copy = (char[]) field.get(builder);
+    assertTrue(java.util.Arrays.equals(new char[copy.length], copy),
+        "the builder's copy of the entry password was not zeroed");
   }
 
   @Test

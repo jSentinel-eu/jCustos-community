@@ -62,6 +62,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@link #importExtractableKey(String, byte[])} models such an extractable key
  * ({@code CKA_EXTRACTABLE=true}, {@code CKA_SENSITIVE=false}), which releases its value to every
  * caller.</p>
+ *
+ * <p>For PIT85.1 the token also records what jCustos is expected to clean up after a load: every
+ * copy of a key value it released to a caller other than the HMAC engine
+ * ({@link #releasedCopies()}, which the caller must zero), and every protection parameter an
+ * entry was read with ({@link #protections()}, which the caller must destroy).
+ * {@link #importRefusingKey(String, byte[])} models a vendor provider that refuses
+ * {@code getEncoded()} with an exception instead of answering {@code null}.</p>
  */
 final class SoftwareToken {
 
@@ -75,12 +82,14 @@ final class SoftwareToken {
   private final List<String> foreignReads = new CopyOnWriteArrayList<>();
   private final List<Integer> foreignReadHandles = new CopyOnWriteArrayList<>();
   private final List<Integer> engineReadHandles = new CopyOnWriteArrayList<>();
+  private final List<byte[]> releasedCopies = new CopyOnWriteArrayList<>();
+  private final List<KeyStore.ProtectionParameter> protections = new CopyOnWriteArrayList<>();
   private final AtomicBoolean engineRead = new AtomicBoolean();
   private final AtomicInteger handleSerial = new AtomicInteger();
 
   /** Imports {@code material} as a non-extractable key under {@code alias}. */
   SoftwareToken importKey(String alias, byte[] material) {
-    keys.put(alias, new StoredKey(material.clone(), false));
+    keys.put(alias, new StoredKey(material.clone(), Release.NULL));
     return this;
   }
 
@@ -89,7 +98,17 @@ final class SoftwareToken {
    * objects release the value to every caller, and every such read is still recorded.
    */
   SoftwareToken importExtractableKey(String alias, byte[] material) {
-    keys.put(alias, new StoredKey(material.clone(), true));
+    keys.put(alias, new StoredKey(material.clone(), Release.VALUE));
+    return this;
+  }
+
+  /**
+   * Imports {@code material} as a non-extractable key under {@code alias} whose key objects
+   * refuse {@code getEncoded()} with a {@link ProviderException} outside the HMAC engine, as some
+   * vendor providers do, instead of answering {@code null}.
+   */
+  SoftwareToken importRefusingKey(String alias, byte[] material) {
+    keys.put(alias, new StoredKey(material.clone(), Release.EXCEPTION));
     return this;
   }
 
@@ -143,8 +162,32 @@ final class SoftwareToken {
     return List.copyOf(engineReadHandles);
   }
 
-  /** A key on the token: its value and whether it may leave the token. */
-  private record StoredKey(byte[] material, boolean extractable) { }
+  /**
+   * @return the very arrays the token handed to callers other than the HMAC engine, in the order
+   *     of the calls; each is a copy that belongs to the caller, so a caller that zeroes its copy
+   *     leaves zeros here
+   */
+  List<byte[]> releasedCopies() {
+    return List.copyOf(releasedCopies);
+  }
+
+  /** @return the protection parameters the entries were read with, {@code null} ones included */
+  List<KeyStore.ProtectionParameter> protections() {
+    return java.util.Collections.unmodifiableList(new java.util.ArrayList<>(protections));
+  }
+
+  /** How a key object answers {@code getEncoded()} to a caller other than the HMAC engine. */
+  private enum Release {
+    /** With {@code null}, as a sensitive or non-extractable PKCS#11 key of {@code SunPKCS11}. */
+    NULL,
+    /** With a copy of its value, as an extractable, non-sensitive PKCS#11 key. */
+    VALUE,
+    /** With a {@link ProviderException}, as a vendor provider that refuses the export. */
+    EXCEPTION
+  }
+
+  /** A key on the token: its value and how it answers a caller other than the HMAC engine. */
+  private record StoredKey(byte[] material, Release release) { }
 
   /** A key object for one lookup of a stored key, as {@code P11KeyStore} hands them out. */
   private final class TokenKey implements SecretKey {
@@ -175,18 +218,24 @@ final class SoftwareToken {
       if (!engine) {
         foreignReads.add(caller.getName());
         foreignReadHandles.add(serial);
-        if (!stored.extractable()) {
+        if (stored.release() == Release.NULL) {
           return null;
+        }
+        if (stored.release() == Release.EXCEPTION) {
+          throw new ProviderException("the key is not extractable");
         }
       }
       if (!plugged.get()) {
         throw new ProviderException("token removed");
       }
+      byte[] copy = stored.material().clone();
       if (engine) {
         engineRead.set(true);
         engineReadHandles.add(serial);
+      } else {
+        releasedCopies.add(copy);
       }
-      return stored.material().clone();
+      return copy;
     }
   }
 
@@ -198,6 +247,8 @@ final class SoftwareToken {
     }
 
     @Override public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter p) {
+      // CopyOnWriteArrayList accepts null; a store opened without an entry password passes it
+      protections.add(p);
       StoredKey stored = keys.get(alias);
       return stored == null ? null : new KeyStore.SecretKeyEntry(new TokenKey(stored));
     }

@@ -333,10 +333,15 @@ non-extractable key, and `TEMPORARILY_UNAVAILABLE` after a logout. Since
 RF08 it also imports an extractable key through a second `SunPKCS11`
 instance: a 16-byte key is refused despite `confirmKeyLength(256)`, and
 the handle kept for a 32-byte key caches no key value after the load and
-a tag. It is
-skipped unless a PKCS#11 library is configured; run it after
-`brew install softhsm` as described in its Javadoc
-(`-Djcustos.test.pkcs11.library=… -Djcustos.test.pkcs11.pin=…`).
+a tag. Since 00.86.00 (PIT85.1) the test needs no configuration where
+SoftHSM 2 is installed (`brew install softhsm`, `apt install softhsm2`,
+`dnf install softhsm`): it creates its own token in a temporary directory,
+with its own `softhsm2.conf` and a random PIN, and points `SOFTHSM2_CONF`
+at it, so it runs in every build and in the mutation run, where it
+covers the PKCS#11 path of `KeyStorePepperService`. A token of your own
+is used instead when `-Djcustos.test.pkcs11.library=…` and
+`-Djcustos.test.pkcs11.pin=…` name it; without SoftHSM, or with
+`-Djcustos.test.pkcs11.provision=false`, the test is skipped.
 
 ## What 00.85.00 does **not** offer
 
