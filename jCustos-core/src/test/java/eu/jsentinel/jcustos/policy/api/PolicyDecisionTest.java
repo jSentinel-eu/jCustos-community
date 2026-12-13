@@ -90,6 +90,36 @@ class PolicyDecisionTest {
         PolicyDecision.stepUpRequired("any", PolicyDecision.StepUpMethod.MFA)));
   }
 
+  @Test
+  @DisplayName("S5a: the two-argument StepUpRequired carries no requirement; its token is the method")
+  void stepUpWithoutRequirement() {
+    PolicyDecision.StepUpRequired stepUp =
+        new PolicyDecision.StepUpRequired("r", PolicyDecision.StepUpMethod.REAUTH);
+    assertEquals(java.util.Optional.empty(), stepUp.requirement());
+    assertEquals("REAUTH", stepUp.methodToken());
+    assertEquals(stepUp, new PolicyDecision.StepUpRequired("r",
+        PolicyDecision.StepUpMethod.REAUTH, null));
+  }
+
+  @Test
+  @DisplayName("S5a: freshProofRequired carries the requirement, method MFA and its token")
+  void freshProofRequired() {
+    eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement key =
+        eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement.securityKey(
+            java.time.Duration.ofMinutes(5), "delete");
+    PolicyDecision.StepUpRequired stepUp = assertInstanceOf(PolicyDecision.StepUpRequired.class,
+        PolicyDecision.freshProofRequired(key));
+    assertEquals("delete", stepUp.reason());
+    assertSame(PolicyDecision.StepUpMethod.MFA, stepUp.method());
+    assertEquals(java.util.Optional.of(key), stepUp.requirement());
+    assertEquals("HARDWARE", stepUp.methodToken());
+    assertEquals("MFA", assertInstanceOf(PolicyDecision.StepUpRequired.class,
+        PolicyDecision.freshProofRequired(
+            eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement.secondFactor(
+                java.time.Duration.ofMinutes(5)))).methodToken());
+    assertThrows(NullPointerException.class, () -> PolicyDecision.freshProofRequired(null));
+  }
+
   private static String describe(PolicyDecision decision) {
     return switch (decision) {
       case PolicyDecision.Allowed ignored -> "a";

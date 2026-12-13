@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -105,6 +106,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       {@link VaadinJCustosVersionContext}, with the reference of the session id, when a
  *       {@link JCustosVersionStore} and a {@link SubjectIdResolver} are registered.</li>
  * </ol>
+ *
+ * <p>S5a (00.86.00, Architecture 6.10, CWE-384): right after the id changed - before the
+ * policy, the audit and the hook - the session's authentication assurance follows the new id
+ * through {@link VaadinAuthenticationAssurance#afterRotation(String, String, boolean)}: moved
+ * when it belongs to the subject now bound, removed when it belongs to anybody else or the id
+ * did not rotate. Without a configured assurance store the step does nothing.</p>
  *
  * <p>SB82 (CWE-863): before these steps, the facts of an earlier federated login
  * ({@link VaadinFederatedLogin}) are removed from the session, so a login by any other method
@@ -280,6 +287,14 @@ public final class LoginSessionRotation {
     Detachment detachment = idChanged
         ? detachPreLoginUis(VaadinSession.getCurrent(), UI.getCurrent(), previousSessionId)
         : Detachment.NONE;
+    // S5a (CWE-384): the assurance follows the id before the hook can record under the new one
+    VaadinAuthenticationAssurance.RotationOutcome assurance =
+        VaadinAuthenticationAssurance.afterRotation(previousSessionId, currentSessionId, idChanged);
+    if (assurance == VaadinAuthenticationAssurance.RotationOutcome.DISCARDED_OTHER_SUBJECT
+        || assurance == VaadinAuthenticationAssurance.RotationOutcome.DISCARDED_TARGET_OCCUPIED) {
+      HasLogger.staticLogger().info("Login dropped the authentication assurance of the session: {}",
+          assurance);
+    }
     String reason = notifyPolicy();
     if (idChanged) {
       // XR09-2: audited and reported even when the policy failed

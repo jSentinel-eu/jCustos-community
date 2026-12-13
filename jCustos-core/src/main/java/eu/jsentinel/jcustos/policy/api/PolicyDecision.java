@@ -16,7 +16,10 @@
  */
 package eu.jsentinel.jcustos.policy.api;
 
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -66,13 +69,54 @@ public sealed interface PolicyDecision
    * Subject is authenticated but a step-up challenge is required before
    * access can be granted.
    *
-   * @param reason short, adapter-neutral diagnostic
-   * @param method requested step-up mechanism
+   * <p>Since 00.86.00 (S5a) the decision can carry the {@link StepUpRequirement} that a
+   * fresh-proof policy ({@code JCustosPolicies.requireFreshProof}) asks for: maximum age,
+   * accepted proof methods, user verification and minimum level. {@code method} stays
+   * {@link StepUpMethod#MFA} for such a decision - the enum keeps its two constants, so
+   * exhaustive {@code switch} statements over it do not break - and the finer token
+   * ({@code HARDWARE} or {@code MFA}) is {@link #methodToken()}, which the bridge to
+   * {@code AuthorizationDecision.StepUpRequired} uses.
+   *
+   * @param reason      short, adapter-neutral diagnostic
+   * @param method      requested step-up mechanism
+   * @param requirement the requirement of a fresh-proof policy; empty for every other step-up
    */
-  record StepUpRequired(String reason, StepUpMethod method) implements PolicyDecision {
+  record StepUpRequired(String reason, StepUpMethod method,
+                        Optional<StepUpRequirement> requirement) implements PolicyDecision {
+
+    /**
+     * Normalises the reason and validates the components.
+     *
+     * @param reason      short, adapter-neutral diagnostic; {@code null} becomes empty
+     * @param method      requested step-up mechanism; non-null
+     * @param requirement the requirement of a fresh-proof policy; {@code null} becomes empty
+     */
     public StepUpRequired {
       reason = reason == null ? "" : reason;
       method = requireNonNull(method, "method must not be null");
+      requirement = requirement == null ? Optional.empty() : requirement;
+    }
+
+    /**
+     * The step-up decision without a requirement - the shape before 00.86.00.
+     *
+     * @param reason short, adapter-neutral diagnostic
+     * @param method requested step-up mechanism
+     */
+    public StepUpRequired(String reason, StepUpMethod method) {
+      this(reason, method, Optional.empty());
+    }
+
+    /**
+     * The mechanism token for the adapters: the requirement's
+     * {@linkplain StepUpRequirement#stepUpMethod() token} ({@code HARDWARE} or {@code MFA})
+     * when the decision carries one, otherwise the name of {@link #method()}.
+     *
+     * @return the token; non-blank
+     * @since 00.86.00
+     */
+    public String methodToken() {
+      return requirement.map(StepUpRequirement::stepUpMethod).orElse(method.name());
     }
   }
 
@@ -115,5 +159,18 @@ public sealed interface PolicyDecision
    */
   static PolicyDecision stepUpRequired(String reason, StepUpMethod method) {
     return new StepUpRequired(reason, method);
+  }
+
+  /**
+   * Creates the {@link StepUpRequired} decision of a fresh-proof policy: method
+   * {@link StepUpMethod#MFA}, the requirement's reason and the requirement itself.
+   *
+   * @param requirement the requirement the session does not meet; non-null
+   * @return decision
+   * @since 00.86.00
+   */
+  static PolicyDecision freshProofRequired(StepUpRequirement requirement) {
+    requireNonNull(requirement, "requirement must not be null");
+    return new StepUpRequired(requirement.reason(), StepUpMethod.MFA, Optional.of(requirement));
   }
 }

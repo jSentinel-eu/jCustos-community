@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.policy.api;
 
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
@@ -45,6 +47,11 @@ import static java.util.Objects.requireNonNull;
  *       tenant under {@code JCustosPolicies.RESOURCE_TENANT_KEY} when the
  *       resolver declares one.</li>
  * </ul>
+ *
+ * <p>Since 00.86.00 (S5a) {@link #authenticationAssurance()} gives a policy the proofs of the
+ * current session - the hook of {@code JCustosPolicies.requireFreshProof}. It is resolved on
+ * demand through {@link AuthenticationAssuranceLookups}, so the record keeps its components and
+ * every adapter pipeline stays unchanged.
  *
  * <p>Wrapping (rather than extending) keeps the existing
  * {@code AuthorizationEvaluator} contract and all adapter pipelines
@@ -131,5 +138,24 @@ public record PolicyContext(
    */
   public Optional<JCustosSubject> subject() {
     return accessContext.subject();
+  }
+
+  /**
+   * The assurance of the session the request belongs to: the proofs it completed and the roles
+   * it withholds (00.86.00, S5a). Resolved through {@link AuthenticationAssuranceLookups}: an
+   * assurance handed over in the access attributes under
+   * {@link AuthenticationAssuranceLookups#ATTRIBUTE_KEY}, otherwise the registered
+   * {@link eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookup}. Either
+   * way the assurance counts only when it belongs to {@link #subject()} (CWE-384): an assurance
+   * of another subject or tenant reads as empty.
+   *
+   * <p>Empty means no proof - never "no restriction": a policy that needs a proof treats an
+   * empty answer as not met (fail closed).
+   *
+   * @return the assurance, or empty
+   * @since 00.86.00
+   */
+  public Optional<AuthenticationAssurance> authenticationAssurance() {
+    return AuthenticationAssuranceLookups.find(accessContext);
   }
 }

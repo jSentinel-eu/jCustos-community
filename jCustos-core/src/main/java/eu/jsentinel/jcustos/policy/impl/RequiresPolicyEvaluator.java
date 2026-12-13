@@ -231,7 +231,7 @@ public final class RequiresPolicyEvaluator
       case PolicyDecision.Allowed allowed -> allowed.reason();
       case PolicyDecision.Denied denied -> denied.reason();
       case PolicyDecision.StepUpRequired stepUp ->
-          stepUp.method().name() + (stepUp.reason().isEmpty() ? "" : ":" + stepUp.reason());
+          stepUp.methodToken() + (stepUp.reason().isEmpty() ? "" : ":" + stepUp.reason());
     };
   }
 }

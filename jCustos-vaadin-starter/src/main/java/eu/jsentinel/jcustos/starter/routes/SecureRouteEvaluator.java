@@ -90,13 +90,14 @@ public final class SecureRouteEvaluator implements AuthorizationEvaluator<Secure
     }
     if (decision instanceof PolicyDecision.StepUpRequired stepUp) {
       // SecureRoute does not declare a specific step-up method; use
-      // the policy's reason as the diagnostic.
+      // the policy's reason as the diagnostic. 00.86.00 (S5a, Architecture 4.3): the method
+      // token of a fresh-proof policy - HARDWARE for a key-only requirement - as on REST.
       String reason = stepUp.reason();
       return new AuthorizationDecision.StepUpRequired(
           reason == null || reason.isEmpty()
               ? "step-up required for policy \"" + policyName + "\""
               : reason,
-          stepUp.method().name());
+          stepUp.methodToken());
     }
     // Denied — fail closed
     String reason = decision instanceof PolicyDecision.Denied d

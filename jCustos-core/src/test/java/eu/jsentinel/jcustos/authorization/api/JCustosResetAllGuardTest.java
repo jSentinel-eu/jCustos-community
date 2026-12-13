@@ -90,7 +90,8 @@ class JCustosResetAllGuardTest {
   /** The classes whose static state {@link JCustosServiceResolver#resetAll()} clears. */
   private static final List<Class<?>> RESET_SCOPE = List.of(JCustosServiceResolver.class,
       JCustosContext.class, SubjectStores.class, CurrentSubject.class, AuditCorrelation.class,
-      OutboundHeaderContext.class);
+      OutboundHeaderContext.class,
+      eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups.class);
 
   private static final String WARN_ONCE_AUDIT = "JS-SEC-080 warn-once flag of the Noop audit "
       + "fallback and its counter: JVM-wide by design, not state of a context, re-armed only by "

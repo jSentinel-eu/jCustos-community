@@ -36,6 +36,16 @@
  * the default. The store is volatile; an authenticated session without a stored assurance is
  * read fail-closed - no proof, every requirement-bearing role withheld - and a periodic purge
  * keeps every assurance younger than the longest session lifetime.
+ * <p>
+ * Step-up (S5a): a {@link eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement} names
+ * the maximum age, the accepted methods, user verification and an optional minimum level of a
+ * fresh proof; a {@link eu.jsentinel.jcustos.authentication.assurance.StepUpService} answers with a
+ * {@link eu.jsentinel.jcustos.authentication.assurance.StepUpCheck} and records the proofs the
+ * ceremony adapters verified. Access policies reach the session's assurance through
+ * {@code PolicyContext.authenticationAssurance()}, which
+ * {@link eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups} resolves;
+ * {@code JCustosPolicies.requireFreshProof} is the policy built on it. An assurance counts only
+ * for the subject of the request (CWE-384): one of another subject or tenant reads as empty.
  *
  * @since 00.86.00
  */

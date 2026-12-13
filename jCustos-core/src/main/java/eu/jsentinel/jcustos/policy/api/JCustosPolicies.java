@@ -11,6 +11,8 @@
 package eu.jsentinel.jcustos.policy.api;
 
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
@@ -538,6 +540,58 @@ public final class JCustosPolicies {
     return requireStepUp(policyName,
         PolicyDecision.StepUpMethod.MFA,
         "Multi-factor authentication required");
+  }
+
+  /**
+   * Fresh-proof gate (00.86.00, S5a; Architecture 4.3): the request is allowed when the
+   * session holds a proof that meets {@code requirement} - a proof of an accepted method, no
+   * older than its maximum age, with user verification and minimum level where asked for.
+   * Otherwise the policy answers {@code StepUpRequired} with
+   * {@link PolicyDecision.StepUpMethod#MFA} and the requirement attached
+   * ({@link PolicyDecision.StepUpRequired#requirement()}); bridged to the adapters, its method
+   * token is {@code HARDWARE} when only a security key is accepted and {@code MFA} otherwise
+   * ({@link PolicyDecision.StepUpRequired#methodToken()}).
+   *
+   * <p>The session's proofs come from {@link PolicyContext#authenticationAssurance()}; a
+   * session without them is asked for the step-up (fail closed). Like every policy it is
+   * consulted only for an authenticated request. To demand a role as well, add the role check
+   * as a deny rule of one policy:
+   * <pre>
+   * Policy.named("account.delete")
+   *     .denyIf(SubjectPredicates.hasRole("ADMIN").negate())
+   *     .requireFreshProof(StepUpRequirement.securityKey(StepUpRequirement.DEFAULT_MAX_AGE))
+   *     .allowIf(ctx -&gt; true)
+   *     .build();
+   * </pre>
+   *
+   * @param policyName  non-blank policy name
+   * @param requirement the requirement; non-null
+   * @return the policy
+   * @since 00.86.00
+   */
+  public static Policy requireFreshProof(String policyName, StepUpRequirement requirement) {
+    return requireFreshProof(policyName, requirement, Clock.systemUTC(),
+        AssuranceVocabulary.standard());
+  }
+
+  /**
+   * {@link #requireFreshProof(String, StepUpRequirement)} with an explicit clock and
+   * vocabulary.
+   *
+   * @param policyName  non-blank policy name
+   * @param requirement the requirement; non-null
+   * @param clock       the clock that dates the check; non-null
+   * @param vocabulary  rates the fresh proofs for a minimum level; non-null
+   * @return the policy
+   * @since 00.86.00
+   */
+  public static Policy requireFreshProof(String policyName, StepUpRequirement requirement,
+                                         Clock clock, AssuranceVocabulary vocabulary) {
+    Objects.requireNonNull(policyName, "policyName");
+    return Policy.named(policyName)
+        .requireFreshProof(requirement, clock, vocabulary)
+        .allowIf(ctx -> true)
+        .build();
   }
 
   /**

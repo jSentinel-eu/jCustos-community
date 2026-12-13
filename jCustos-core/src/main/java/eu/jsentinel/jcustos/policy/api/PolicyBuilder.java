@@ -16,10 +16,15 @@
  */
 package eu.jsentinel.jcustos.policy.api;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Predicate;
 
 import static java.util.Objects.requireNonNull;
@@ -73,11 +78,22 @@ public final class PolicyBuilder {
   record StepUpRule(
       Predicate<PolicyContext> predicate,
       PolicyDecision.StepUpMethod method,
-      String reason) {
+      String reason,
+      Optional<StepUpRequirement> requirement) {
     StepUpRule {
       requireNonNull(predicate, "predicate must not be null");
       requireNonNull(method, "method must not be null");
       reason = reason == null ? "" : reason;
+      requireNonNull(requirement, "requirement must not be null");
+    }
+
+    StepUpRule(Predicate<PolicyContext> predicate, PolicyDecision.StepUpMethod method,
+               String reason) {
+      this(predicate, method, reason, Optional.empty());
+    }
+
+    PolicyDecision decision() {
+      return new PolicyDecision.StepUpRequired(reason, method, requirement);
     }
   }
 
@@ -175,6 +191,58 @@ public final class PolicyBuilder {
       String reason) {
     stepUpRules.add(new StepUpRule(predicate, method, reason));
     return this;
+  }
+
+  /**
+   * Adds a fresh-proof rule (00.86.00, S5a): the built policy returns
+   * {@code StepUpRequired} with the {@code requirement} attached
+   * ({@link PolicyDecision.StepUpRequired#requirement()}) unless the session's assurance
+   * ({@link PolicyContext#authenticationAssurance()}) meets it - a proof of an accepted method,
+   * no older than its maximum age, and the minimum level when one is set
+   * ({@link StepUpRequirement#satisfiedBy}). Like every step-up rule it is checked after the
+   * deny-predicates and before the allow-predicates; a session that meets it falls through to
+   * them, so a policy that guards nothing else adds {@code .allowIf(ctx -> true)}.
+   *
+   * <p>A session without an assurance, and every failure while the requirement is checked, ask
+   * for the step-up (fail closed).
+   *
+   * @param requirement the requirement; non-null
+   * @param clock       the clock that dates the check; non-null
+   * @param vocabulary  rates the fresh proofs for a minimum level; non-null
+   * @return this builder
+   * @since 00.86.00
+   */
+  public PolicyBuilder requireFreshProof(StepUpRequirement requirement, Clock clock,
+                                         AssuranceVocabulary vocabulary) {
+    requireNonNull(requirement, "requirement must not be null");
+    requireNonNull(clock, "clock must not be null");
+    requireNonNull(vocabulary, "vocabulary must not be null");
+    Predicate<PolicyContext> notMet = ctx -> {
+      try {
+        return ctx.authenticationAssurance()
+            .flatMap(assurance -> requirement.satisfiedBy(assurance, clock.instant(), vocabulary))
+            .isEmpty();
+      } catch (RuntimeException checkFailure) {
+        HasLogger.staticLogger().warn("Policy '{}': the fresh-proof check failed ({}); the "
+            + "step-up is required", name, checkFailure.getClass().getName());
+        return true;
+      }
+    };
+    stepUpRules.add(new StepUpRule(notMet, PolicyDecision.StepUpMethod.MFA,
+        requirement.reason(), Optional.of(requirement)));
+    return this;
+  }
+
+  /**
+   * {@link #requireFreshProof(StepUpRequirement, Clock, AssuranceVocabulary)} with the UTC
+   * system clock and the standard vocabulary.
+   *
+   * @param requirement the requirement; non-null
+   * @return this builder
+   * @since 00.86.00
+   */
+  public PolicyBuilder requireFreshProof(StepUpRequirement requirement) {
+    return requireFreshProof(requirement, Clock.systemUTC(), AssuranceVocabulary.standard());
   }
 
   /**

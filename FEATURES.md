@@ -1796,3 +1796,35 @@ Architecture 3.5 (ER07-B concept 3.1, selector/verifier); `RegistrationRequest` 
 `CeremonyKind` or `CeremonyError` needs the new constants and variants. `CredentialId.toString()`
 now prints `CredentialId[kref-…]` instead of a prefix of the id. The spike's
 `AuthenticationStart` refuses `STEP_UP` and `ENROLMENT` until it is wired to the ceremony SPI.
+
+### Assurance and step-up (S5a)
+
+The missing half of step-up (Architecture 4.3, 5.4, 6.10): a service that tells whether a
+session holds a fresh enough proof, a policy that asks for one, and the assurance following the
+session id when Vaadin rotates it after a login (all ⚠️ `@ExperimentalJCustosApi`,
+`@since 00.86.00`). The dialog in Vaadin and the REST endpoints follow in S5b and S10a.
+
+| Type | Purpose |
+|---|---|
+| `authentication.assurance.StepUpRequirement` | Maximum age (default 5 minutes, `DEFAULT_MAX_AGE`), accepted `ProofMethod`s (never `ENROLMENT_LINK`), user verification for a security key, optional `minimumLevel`, reason. A proof is fresh when it is at most `maxAge` old and not dated more than `MAX_FUTURE_SKEW` (1 minute) ahead; `satisfiedBy(assurance, now, vocabulary)` answers the newest fresh proof of an accepted method, and with a `minimumLevel` only when the fresh proofs together reach it - a password from the start of the session does not lift a fresh TOTP code to `MULTI_FACTOR`, and under user verification a security-key proof without the UV flag is left out of that rating, so it cannot lift a TOTP code to `PHISHING_RESISTANT`. `securityKey(maxAge)` (key only, UV, token `HARDWARE`), `secondFactor(maxAge)` (key or TOTP, token `MFA`), `withMinimumLevel(level)`, `stepUpMethod()`. |
+| `StepUpCheck` (`Satisfied(proof)`, `Required(requirement, available)`) | The answer of the service; `available` are the accepted methods the account can use, empty (`satisfiable() == false`) when it has none. |
+| `StepUpService`, `StoreBackedStepUpService` | `check(session, tenant, subject, requirement)`, `recordProof(...)`, `completeStepUp(..., requirement, route)` (records the verified proof, checks again and audits `StepUpSatisfied` with the method token). Fail closed: no assurance, an assurance of another tenant or subject (CWE-384), a failing store or a failing `AvailableProofMethods` answer `Required`. |
+| `AvailableProofMethods` | What an account can use for a step-up; `accepted()` (default) offers every factor the requirement accepts. Steers the challenge only, never the decision. |
+| `AuthenticationAssuranceLookup`, `AuthenticationAssuranceLookups` | The hook in the `PolicyContext`: `PolicyContext.authenticationAssurance()` answers an assurance handed over in the access attributes (`ATTRIBUTE_KEY`), otherwise the registered lookup, otherwise empty; a failing lookup reads as empty. Either way the assurance counts only for the subject of the request (CWE-384, CWE-863): another subject id - or, while that subject is bound in the `SubjectStore`, another tenant than `SubjectIdResolver.tenantFor` reports - reads as empty, as does a request without a subject. `RestAccessContextFactory` drops `ATTRIBUTE_KEY` from the attributes a caller hands in, as it drops the `oidc.*` keys (SB82). `JCustosServiceResolver.resetAll()` clears the lookup. |
+| `JCustosPolicies.requireFreshProof(name, requirement[, clock, vocabulary])`, `PolicyBuilder.requireFreshProof(...)` | Allowed when the session meets the requirement, otherwise `PolicyDecision.StepUpRequired` with `StepUpMethod.MFA` and the requirement attached. The builder step runs after the deny rules and before the allow rules, so a role check and a fresh proof go into one policy (`denyIf(hasRole("ADMIN").negate()).requireFreshProof(...).allowIf(ctx -> true)`); `allOf` keeps answering `Denied` for a child that asks for a step-up. A check that throws asks for the step-up. |
+| `PolicyDecision.StepUpRequired` | Gains the component `Optional<StepUpRequirement> requirement` and `methodToken()`: the requirement's token (`HARDWARE` when only a security key is accepted, otherwise `MFA`), or the name of `method()`. The bridge `PolicyDecisions.toAuthorizationDecision` and the `PolicyEvaluated` reason of `RequiresPolicyEvaluator` use it, so REST answers `WWW-Authenticate: StepUp method="HARDWARE"` for a key-only requirement; `@SecureRoute(policy = ...)` in `jCustos-vaadin-starter` bridges with the same token. `StepUpMethod` keeps its two constants. `PolicyDecision.freshProofRequired(requirement)`. |
+| `jCustos-vaadin`: `authentication.assurance.vaadin.VaadinAuthenticationAssurance` | `useStore(store)` publishes the store and registers the lookup; `recordProof(proof)` for the current session and subject; `current()` only with an assurance of the bound subject; `forgetCurrent()`; `install(service)` removes the assurance of a destroyed session. Keys are `SessionId.of(SessionRef.of(httpSessionId))`, never the cookie (JS-SEC-117). `LoginSessionRotation.afterLogin(...)` calls `afterRotation(...)` right after the id changed and before the hook: the assurance moves to the new id when it belongs to the subject now bound, and is removed when it belongs to anybody else, when the new id is already taken (nothing merged), when the id did not rotate (the login is undone), or when the store refuses the move for another reason or fails (`FAILED`). Without a store nothing changes. |
+
+Adapted working names of the architecture: `StepUpService.check` and `recordProof` take tenant
+and subject besides the session id, and the time comes from the service's clock;
+`completeStepUp` is added for the step-up ceremonies; `StepUpRequirement` carries
+`minimumLevel` as a fifth component (bridge concept 0.1) and keeps the four-component
+constructor of the sketch.
+
+**Migration:** a record pattern on `PolicyDecision.StepUpRequired` has three components now;
+the two-argument constructor, the accessors and `PolicyDecision.stepUpRequired(...)` are
+unchanged. An `AuthorizationDecision.StepUpRequired` bridged from a fresh-proof policy - through
+`@RequiresPolicy`, REST or `@SecureRoute(policy = ...)` - carries `HARDWARE` or `MFA` as its
+method. An adapter that hands an assurance over under `AuthenticationAssuranceLookups.ATTRIBUTE_KEY`
+must put the subject of that assurance into the `AccessContext`; REST callers cannot hand one over
+through the attribute map any more and register an `AuthenticationAssuranceLookup` instead.

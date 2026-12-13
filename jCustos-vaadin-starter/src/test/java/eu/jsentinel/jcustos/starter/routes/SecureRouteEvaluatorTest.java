@@ -10,13 +10,19 @@
  */
 package eu.jsentinel.jcustos.starter.routes;
 
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
+import eu.jsentinel.jcustos.policy.api.PolicyDecision;
+import eu.jsentinel.jcustos.policy.impl.InMemoryPolicyRegistry;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -101,6 +107,34 @@ class SecureRouteEvaluatorTest {
     assertInstanceOf(AuthorizationDecision.Forbidden.class, d);
     AuthorizationDecision.Forbidden f = (AuthorizationDecision.Forbidden) d;
     assertTrue(f.reason().contains("doc.owner-or-admin"));
+  }
+
+  @Test
+  void freshProofPolicy_bridgesTheMethodToken() {
+    // 00.86.00 (S5a, Architecture 4.3): the Vaadin route path carries the same HARDWARE/MFA
+    // token as REST - a key-only fresh-proof policy is HARDWARE, a second-factor one MFA, and a
+    // classic step-up policy keeps its enum name.
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    registry.register(JCustosPolicies.requireFreshProof("key-only",
+        StepUpRequirement.securityKey(Duration.ofMinutes(5))));
+    registry.register(JCustosPolicies.requireFreshProof("second-factor",
+        StepUpRequirement.secondFactor(Duration.ofMinutes(5))));
+    registry.register(JCustosPolicies.requireStepUp("classic",
+        PolicyDecision.StepUpMethod.MFA, "classic step-up"));
+    JCustosServiceResolver.setPolicyRegistry(registry);
+    try {
+      Optional<JCustosSubject> sub = Optional.of(subject(Set.of(), Set.of()));
+      assertEquals(new AuthorizationDecision.StepUpRequired(
+              StepUpRequirement.SECURITY_KEY_REASON, StepUpRequirement.METHOD_HARDWARE),
+          evaluator.evaluate(ctx(sub), ann(new String[]{}, new String[]{}, "key-only")));
+      assertEquals(new AuthorizationDecision.StepUpRequired(
+              StepUpRequirement.SECOND_FACTOR_REASON, StepUpRequirement.METHOD_MFA),
+          evaluator.evaluate(ctx(sub), ann(new String[]{}, new String[]{}, "second-factor")));
+      assertEquals(new AuthorizationDecision.StepUpRequired("classic step-up", "MFA"),
+          evaluator.evaluate(ctx(sub), ann(new String[]{}, new String[]{}, "classic")));
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
   }
 
   // --- helpers -----------------------------------------------------------

@@ -16,7 +16,13 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.net.ClientAddressResolver;
@@ -111,6 +117,24 @@ class RestAccessContextFactoryTest {
         factory.create(req(), Optional.empty(), "read", planted, Optional.of(facts));
     FederatedLoginFacts.ATTRIBUTE_KEYS.forEach(key ->
         assertFalse(anonymous.attributes().containsKey(key), key + " without a subject"));
+  }
+
+  @Test
+  @DisplayName("S5a: an assurance among the caller's attributes is removed")
+  void assuranceFromTheCaller_isRemoved() {
+    AuthenticationAssurance planted = AuthenticationAssurance.first(
+        SessionId.of("sref-0123456789abcdef"), TenantId.DEFAULT, SubjectId.of("alice"),
+        AuthenticationProof.deviceBoundKey(Instant.now(), true), Instant.now());
+    Map<String, Object> attributes = Map.of(
+        AuthenticationAssuranceLookups.ATTRIBUTE_KEY, planted, "tenant", "acme");
+
+    for (AccessContext ctx : List.of(
+        factory.create(req(), Optional.of(ALICE), "read", attributes),
+        factory.create(req(), Optional.of(ALICE), "read", attributes, Optional.empty()))) {
+      assertFalse(ctx.attributes().containsKey(AuthenticationAssuranceLookups.ATTRIBUTE_KEY),
+          "the proofs of a session come from the lookup, never from the caller");
+      assertEquals("acme", ctx.attributes().get("tenant"), "other attributes stay");
+    }
   }
 
   // ── client address (JS-SEC-061, CWE-348) ─────────────────────────

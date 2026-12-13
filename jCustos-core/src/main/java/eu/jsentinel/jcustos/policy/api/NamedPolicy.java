@@ -86,7 +86,7 @@ final class NamedPolicy implements Policy {
     }
     for (PolicyBuilder.StepUpRule rule : stepUpRules) {
       if (rule.predicate().test(context)) {
-        return PolicyDecision.stepUpRequired(rule.reason(), rule.method());
+        return rule.decision();
       }
     }
     for (Predicate<PolicyContext> allowPredicate : allowPredicates) {

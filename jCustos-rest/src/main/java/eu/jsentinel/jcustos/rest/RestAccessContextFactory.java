@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 
 import java.util.LinkedHashMap;
@@ -34,6 +35,10 @@ import java.util.Optional;
  * {@link RestSubjectResolver}'s answer for the request's session. Keys of that name in the
  * attributes a caller hands in (static registration attributes, for example) are removed, so
  * nobody can plant an issuer or an {@code acr} that {@code @OidcAuthenticated} would trust.
+ * <p>
+ * 00.86.00 (S5a, CWE-384/CWE-863): for the same reason the key
+ * {@link AuthenticationAssuranceLookups#ATTRIBUTE_KEY} is removed from the caller's attributes,
+ * so the proofs a fresh-proof policy trusts come from the registered assurance lookup only.
  */
 public final class RestAccessContextFactory {
 
@@ -70,7 +75,8 @@ public final class RestAccessContextFactory {
    * @param subject        authenticated subject
    * @param operation      operation name
    * @param attributes     additional attributes; any {@code oidc.*} key of
-   *                       {@link FederatedLoginFacts#ATTRIBUTE_KEYS} is dropped
+   *                       {@link FederatedLoginFacts#ATTRIBUTE_KEYS} and
+   *                       {@link AuthenticationAssuranceLookups#ATTRIBUTE_KEY} are dropped
    * @param federatedLogin the facts of the session's federated login; ignored when
    *                       {@code subject} is empty
    * @return access context
@@ -89,6 +95,8 @@ public final class RestAccessContextFactory {
     FederatedLoginFacts.applyTo(contextAttributes,
         subject != null && subject.isPresent() && federatedLogin != null
             ? federatedLogin : Optional.empty());
+    // S5a (CWE-384): a session's proofs come from the assurance lookup, never from a caller's map
+    contextAttributes.remove(AuthenticationAssuranceLookups.ATTRIBUTE_KEY);
     // JS-SEC-031 (CWE-117): the request path is attacker-controlled and flows into the
     // audit route (and any consumer of resourceName). Neutralize CR/LF/control chars AND the
     // space delimiter at the adapter boundary (JS-SEC-045: the shared LogFieldScrubber, so this

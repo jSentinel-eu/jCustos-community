@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.CorrelationIdResolver;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
 import eu.jsentinel.jcustos.logout.LogoutService;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.authentication.PasswordHasher;
@@ -946,6 +947,9 @@ public final class JCustosServiceResolver {
    * {@link OutboundHeaderContext} - so a test that leaves either behind does not
    * hand it to the next test on the same thread. Other threads are not touched.
    * <p>
+   * Since 00.86.00 (S5a) it also removes the registered
+   * {@link AuthenticationAssuranceLookups assurance lookup}.
+   * <p>
    * Registries of the adapter and DX modules keep their own {@code reset()}
    * methods and are not touched here; the JVM-wide warn-once flags of the
    * Noop fallbacks deliberately survive a reset.
@@ -956,6 +960,7 @@ public final class JCustosServiceResolver {
     CurrentSubject.resetResolverWarnings();
     AuditCorrelation.resetCurrentThread();
     OutboundHeaderContext.clear();
+    AuthenticationAssuranceLookups.reset();
   }
 
   static <S> S requireSingleService(Class<S> serviceType, Iterable<? extends S> services) {

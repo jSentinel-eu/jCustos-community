@@ -33,6 +33,12 @@ import static java.util.Objects.requireNonNull;
  *   <li>{@code PolicyDecision.StepUpRequired} → {@code AuthorizationDecision.StepUpRequired(reason, method)}</li>
  * </ul>
  *
+ * <p>The method of the bridged step-up is
+ * {@link PolicyDecision.StepUpRequired#methodToken()}: the name of the
+ * {@link PolicyDecision.StepUpMethod}, or - for a fresh-proof policy since 00.86.00 - the token
+ * of its {@code StepUpRequirement}, {@code HARDWARE} when only a security key is accepted,
+ * otherwise {@code MFA}.
+ *
  * <p>Before PR-9a the bridge collapsed {@code StepUpRequired} to
  * {@code Forbidden} with a {@link #STEP_UP_REASON_PREFIX}-prefixed
  * reason. Adapters that still rely on parsing that prefix can use the
@@ -71,7 +77,7 @@ public final class PolicyDecisions {
       case PolicyDecision.Allowed ignored -> AuthorizationDecision.granted();
       case PolicyDecision.Denied denied -> AuthorizationDecision.forbidden(denied.reason());
       case PolicyDecision.StepUpRequired stepUp ->
-          AuthorizationDecision.stepUpRequired(stepUp.reason(), stepUp.method().name());
+          AuthorizationDecision.stepUpRequired(stepUp.reason(), stepUp.methodToken());
     };
   }
 }
