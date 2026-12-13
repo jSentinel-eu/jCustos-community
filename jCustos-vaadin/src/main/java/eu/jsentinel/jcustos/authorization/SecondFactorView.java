@@ -27,6 +27,7 @@ import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.H2;
 import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.component.orderedlayout.FlexComponent;
 import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
@@ -38,6 +39,9 @@ import com.vaadin.flow.router.BeforeEnterObserver;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryRedemption;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 
 import java.io.Serial;
@@ -57,7 +61,9 @@ import java.util.Optional;
  * button. It verifies nothing itself: the factor adapters of 00.86.00 (the security key in
  * {@code jCustos-webauthn-vaadin}, TOTP and recovery codes) supply the components, verify the
  * factor and call {@link #completeLogin(AuthenticationProof)} - or
- * {@link #reportFailedFactor(ProofMethod, String)} after a failed attempt.
+ * {@link #reportFailedFactor(ProofMethod, String)} after a failed attempt. The recovery-code
+ * component ships with this module: {@link #recoveryCodeComponent(RecoveryCodeService,
+ * PendingSecondFactor)}.
  *
  * <p><strong>One login per view (CWE-287, CWE-367).</strong> The view keeps the
  * {@link PendingSecondFactor} it read on entering and hands exactly that state to
@@ -240,6 +246,46 @@ public abstract class SecondFactorView
    */
   protected Optional<Component> factorComponent(ProofMethod factor, PendingSecondFactor pending) {
     return Optional.empty();
+  }
+
+  /**
+   * The component of the recovery-code factor (S8): a field and a confirm button that redeem
+   * the code for the account of {@code pending} through {@code service}, complete the login with
+   * the {@link ProofMethod#RECOVERY_CODE} proof and report a refused code through
+   * {@link #reportFailedFactor(ProofMethod, String)}. Return it from
+   * {@link #factorComponent(ProofMethod, PendingSecondFactor)} for
+   * {@link ProofMethod#RECOVERY_CODE}:
+   *
+   * <pre>{@code
+   * case RECOVERY_CODE -> Optional.of(recoveryCodeComponent(recoveryCodes, pending));
+   * }</pre>
+   *
+   * @param service the recovery-code service; non-null
+   * @param pending the pending login {@code factorComponent} received; non-null
+   * @return the component
+   * @since 00.86.00
+   */
+  protected final Component recoveryCodeComponent(RecoveryCodeService service,
+                                                  PendingSecondFactor pending) {
+    return new RecoveryCodeSecondFactor(service, pending, this::completeLogin,
+        this::reportFailedFactor, this::onRecoveryCodeRedeemed);
+  }
+
+  /**
+   * Called after a recovery code was redeemed and before the login completes (Architecture
+   * 5.7) - for instance to remember that the application should lead the holder to the key
+   * management after {@link #navigateToApp()}. The default shows a notification when fewer than
+   * {@link RecoveryRedemption#LOW_THRESHOLD} codes are left
+   * ({@link RecoveryCodeSecondFactor#KEY_RUNNING_LOW}).
+   *
+   * @param redemption the redemption; non-null
+   * @since 00.86.00
+   */
+  protected void onRecoveryCodeRedeemed(RecoveryRedemption redemption) {
+    if (redemption.runningLow()) {
+      Notification.show(VaadinTranslations.tr(this, RecoveryCodeSecondFactor.KEY_RUNNING_LOW,
+          RecoveryCodeSecondFactor.FALLBACK_RUNNING_LOW, redemption.remaining()));
+    }
   }
 
   /**

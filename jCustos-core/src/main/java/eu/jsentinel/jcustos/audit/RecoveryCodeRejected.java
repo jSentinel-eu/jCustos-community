@@ -65,7 +65,13 @@ public record RecoveryCodeRejected(
     /** The rule of the account allows no recovery codes. */
     NOT_ALLOWED,
     /** The attempt limit of the recovery-code path refused the attempt. */
-    THROTTLED
+    THROTTLED,
+    /**
+     * The sign-in gate refused the account - unknown, or locked, disabled or compromised by an
+     * administrator. The code was not checked against a record, but the refusal cost the same
+     * single KDF run as a wrong code (Architecture 5.7, 6.7; CWE-204, CWE-208).
+     */
+    ACCOUNT_REFUSED
   }
 
   /** Validates the record components. */

@@ -412,6 +412,66 @@ and `navigateToApp()` is not called; the pending login expires after two minutes
 
 None takes a parameter; the keys are the constants `SecondFactorView.KEY_*`.
 
+#### Recovery codes (00.86.00, experimental)
+
+Recovery codes replace a lost security key or authenticator app once. One
+`DefaultRecoveryCodeService` (package `eu.jsentinel.jcustos.credential.webauthn.recovery`)
+serves both; accounts whose rule has a hardware requirement get none (decision WebAuthn-5):
+
+```java
+RecoveryCodeService recoveryCodes = new DefaultRecoveryCodeService(
+    new InMemorySingleUseTokenStore<>(),                       // or the Eclipse Store adapter
+    PasswordHashingServices.defaults(),                        // the codes are KDF-hashed
+    RecoveryCodeEligibility.byRoles(evaluator, roleAssignmentStore),
+    stepUpService,                                             // a new generation needs a fresh proof
+    signInPathPolicies);                                       // own counter: SignInPath.RECOVERY_CODE
+```
+
+The second-factor view offers the shipped component for the recovery-code factor; the account
+page embeds `RecoveryCodesPanel`, which creates a new generation (ten codes by default, shown
+exactly once; every older code becomes invalid):
+
+```java
+@Override
+protected Optional<Component> factorComponent(ProofMethod factor, PendingSecondFactor pending) {
+  return switch (factor) {
+    case RECOVERY_CODE -> Optional.of(recoveryCodeComponent(recoveryCodes, pending));
+    default -> Optional.empty();   // security key, TOTP: their adapters
+  };
+}
+
+// on the account page
+add(new RecoveryCodesPanel(recoveryCodes));
+```
+
+`onRecoveryCodeRedeemed(redemption)` runs before the login completes (default: a notification
+when fewer than three codes are left); `RecoveryCodesPanel.onFreshProofRequired(...)` is the
+place to open the step-up dialog. Until the holder clicks "Done" (or the panel is detached),
+the new codes sit as text in the session's server-side component tree; an application that
+persists or replicates sessions serialises them with the session, so it should keep that window
+short. The texts:
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.webauthn.recovery.title` | Recovery codes | Wiederherstellungscodes |
+| `jcustos.webauthn.recovery.remaining` | Unused recovery codes: {0} | Ungenutzte Wiederherstellungscodes: {0} |
+| `jcustos.webauthn.recovery.generate` | Create new recovery codes | Neue Wiederherstellungscodes erzeugen |
+| `jcustos.webauthn.recovery.shown-once` | Write these codes down now. They are shown only once. Creating new codes makes all older codes invalid. | Notieren Sie diese Codes jetzt. Sie werden nur einmal angezeigt. Neue Codes machen alle älteren ungültig. |
+| `jcustos.webauthn.recovery.done` | Done | Fertig |
+| `jcustos.webauthn.recovery.not-allowed` | Recovery codes are not available for this account. An administrator restores access if your keys are lost. | Für dieses Konto gibt es keine Wiederherstellungscodes. Bei Verlust der Schlüssel stellt ein Administrator den Zugang wieder her. |
+| `jcustos.webauthn.recovery.fresh-proof-required` | Confirm your sign-in with a second factor first, then create the codes. | Bestätigen Sie die Anmeldung zuerst mit einem zweiten Faktor und erzeugen Sie die Codes dann erneut. |
+| `jcustos.webauthn.recovery.unavailable` | Recovery codes cannot be managed at the moment. Please try again later. | Wiederherstellungscodes können derzeit nicht verwaltet werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.webauthn.recovery.not-signed-in` | Sign in to manage your recovery codes. | Melden Sie sich an, um Ihre Wiederherstellungscodes zu verwalten. |
+| `jcustos.webauthn.recovery.code` | Recovery code | Wiederherstellungscode |
+| `jcustos.webauthn.recovery.confirm` | Confirm | Bestätigen |
+| `jcustos.webauthn.recovery.rejected` | The recovery code was not accepted. | Der Wiederherstellungscode wurde nicht angenommen. |
+| `jcustos.webauthn.recovery.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
+| `jcustos.webauthn.recovery.check-unavailable` | The recovery code cannot be checked at the moment. Please try again later. | Der Wiederherstellungscode kann derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.webauthn.recovery.running-low` | Only {0} recovery codes are left. Create new ones on your account page. | Es sind nur noch {0} Wiederherstellungscodes übrig. Erzeugen Sie auf Ihrer Kontoseite neue. |
+
+`remaining` and `running-low` take the number as parameter `{0}`; the keys are the constants
+`RecoveryCodesPanel.KEY_*` and `RecoveryCodeSecondFactor.KEY_*`.
+
 ## 4. Guard a route
 
 ```java

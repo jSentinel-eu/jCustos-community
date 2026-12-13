@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -46,6 +47,22 @@ public interface SingleUseAuditMapper<R extends SingleUseTokenRecord<R>> {
    * @return the event to publish, or empty
    */
   default Optional<AuditEvent> issued(R record, int retiredSiblings, Instant at) {
+    return Optional.empty();
+  }
+
+  /**
+   * A generation of several tokens was issued at once
+   * ({@link SingleUseTokenService#issueGeneration}). Called once per generation, not once per
+   * token; {@link #issued} is not called for its records.
+   *
+   * @param records         the stored records, in the order of the tokens handed out
+   * @param retiredSiblings how many open siblings the issue retired
+   * @param at              the issue time
+   * @return the event to publish, or empty
+   * @since 00.86.00
+   */
+  default Optional<AuditEvent> generationIssued(List<R> records, int retiredSiblings,
+                                                Instant at) {
     return Optional.empty();
   }
 

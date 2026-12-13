@@ -40,7 +40,9 @@ import java.util.Optional;
  * </ul>
  * <p>Formats for low-entropy codes (a selector plus a salted KDF) implement
  * {@link #absorbUnknown(PresentedToken)} so that an unknown selector costs as much as a known
- * one.</p>
+ * one. A format whose lookup key is only unique per owner overrides
+ * {@link #mint(TokenOwner)} and {@link #read(TokenOwner, SecretValue)}; the recovery codes of
+ * {@code eu.jsentinel.jcustos.credential.webauthn.recovery} are such a format.</p>
  *
  * @since 00.86.00
  */
@@ -55,12 +57,43 @@ public interface TokenFormat {
   MintedToken mint();
 
   /**
+   * Mints a fresh token for {@code owner}. A format whose lookup key depends on the owner - the
+   * recovery codes, whose short selector is unique per account only - overrides it; the default
+   * ignores the owner and calls {@link #mint()}. {@link SingleUseTokenService} always mints
+   * through this method.
+   *
+   * @param owner whom the token will belong to; non-null
+   * @return the token for the holder and what the store keeps
+   * @since 00.86.00
+   */
+  default MintedToken mint(TokenOwner owner) {
+    Objects.requireNonNull(owner, "owner");
+    return mint();
+  }
+
+  /**
    * Reads a presented token.
    *
    * @param presented the token as the holder presented it; non-null
    * @return the lookup key and the part to check, or empty for malformed input
    */
   Optional<PresentedToken> read(SecretValue presented);
+
+  /**
+   * Reads a token that {@code owner} presented - the counterpart of {@link #mint(TokenOwner)}
+   * for formats whose lookup key depends on the owner. The default ignores the owner and calls
+   * {@link #read(SecretValue)}. {@link SingleUseTokenService#redeemFor} reads through this
+   * method.
+   *
+   * @param owner     who presents the token; non-null
+   * @param presented the token as the holder presented it; non-null
+   * @return the lookup key and the part to check, or empty for malformed input
+   * @since 00.86.00
+   */
+  default Optional<PresentedToken> read(TokenOwner owner, SecretValue presented) {
+    Objects.requireNonNull(owner, "owner");
+    return read(presented);
+  }
 
   /**
    * Checks a presented token against the digest the store keeps, in constant time where a

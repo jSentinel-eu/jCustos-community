@@ -32,10 +32,13 @@ import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -60,6 +63,10 @@ import java.util.function.Supplier;
  *       answers the client the same way for all of them (CWE-203).</li>
  *   <li>{@link #validate} does the same without claiming - for a page that shows the form behind
  *       a link before the holder submits it.</li>
+ *   <li>{@link #issueGeneration} issues several tokens in one atomic store call - a generation
+ *       of recovery codes ({@link SiblingRule#RETIRE_ON_ISSUE}, decision ER07-B.1-D1) - and
+ *       {@link #redeemFor} redeems a token for one owner only, for formats whose lookup key is
+ *       unique per owner.</li>
  * </ul>
  *
  * <p>Immutable; the {@code with…} methods return a configured copy.</p>
@@ -69,6 +76,20 @@ import java.util.function.Supplier;
  */
 @ExperimentalJCustosApi
 public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> implements HasLogger {
+
+  /**
+   * Upper bound on the size of one generation ({@link #issueGeneration}): {@value}.
+   *
+   * @since 00.86.00
+   */
+  public static final int MAX_GENERATION_SIZE = 100;
+
+  /**
+   * How often {@link #issueGeneration} mints again for one token whose lookup key collides with
+   * another token of the generation or with a stored record, before it gives up: {@value}.
+   * Only formats with short, owner-scoped lookup keys (recovery codes) ever collide.
+   */
+  static final int MAX_MINT_ATTEMPTS = 16;
 
   private final SingleUseTokenStore<R> store;
   private final TokenPurpose purpose;
@@ -163,9 +184,7 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
    * Issues a token for {@code owner}, or says why none was issued.
    *
    * <p>Stores exactly one record. A purpose that issues a generation of several tokens at once
-   * (recovery codes, {@link SiblingRule#RETIRE_ON_ISSUE}) calls
-   * {@link SingleUseTokenStore#issueReplacingOpen} with the whole generation until the service
-   * offers that itself.</p>
+   * (recovery codes, {@link SiblingRule#RETIRE_ON_ISSUE}) uses {@link #issueGeneration}.</p>
    *
    * @param owner         whom the token belongs to; non-null
    * @param ttl           lifetime; strictly positive
@@ -183,11 +202,65 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     Objects.requireNonNull(owner, "owner");
     Objects.requireNonNull(ttl, "ttl");
     Objects.requireNonNull(factory, "factory");
+    requirePositive(ttl);
+    return throttled(owner, clientAddress, () -> mintAndStore(owner, ttl, factory));
+  }
+
+  /**
+   * Issues a generation of {@code count} tokens for {@code owner} in one atomic store call
+   * (decision ER07-B.1-D1): every record is stored by the same
+   * {@link SingleUseTokenStore#issueReplacingOpen} call, so with
+   * {@link SiblingRule#RETIRE_ON_ISSUE} the new generation replaces the owner's open tokens of
+   * the purpose - all of them or none. The plain tokens are handed out exactly once.
+   *
+   * <p>The throttle, the factory check and the destruction of the plain tokens on every failure
+   * path are those of {@link #issue}. The tokens of one generation get distinct lookup keys, and
+   * none that is already stored: a colliding token is minted again (only formats with short,
+   * owner-scoped lookup keys ever collide). The audit mapper is asked once, through
+   * {@link SingleUseAuditMapper#generationIssued}.</p>
+   *
+   * @param owner         whom the tokens belong to; non-null
+   * @param count         how many tokens; 1 to {@value #MAX_GENERATION_SIZE}
+   * @param ttl           lifetime of every token; strictly positive
+   * @param clientAddress resolved client address for the throttle, or {@code null} when unknown
+   * @param factory       builds the {@link SingleUseState#OPEN} record of the purpose from the
+   *                      material of each token, keeping every component of it; non-null
+   * @return the plain tokens (exactly once) and the stored records, or the refusal
+   * @throws IllegalArgumentException when {@code ttl} is not positive or {@code count} out of
+   *                                  range
+   * @throws IllegalStateException    when the factory builds a record that does not match the
+   *                                  material, or no free lookup key could be minted
+   * @since 00.86.00
+   */
+  public Result<IssuedGeneration<R>, IssueRefusal> issueGeneration(
+      TokenOwner owner, int count, Duration ttl, String clientAddress,
+      Function<? super TokenMaterial, ? extends R> factory) {
+    Objects.requireNonNull(owner, "owner");
+    Objects.requireNonNull(ttl, "ttl");
+    Objects.requireNonNull(factory, "factory");
+    requirePositive(ttl);
+    if (count < 1 || count > MAX_GENERATION_SIZE) {
+      throw new IllegalArgumentException("count must be between 1 and " + MAX_GENERATION_SIZE
+          + ", was " + count);
+    }
+    return throttled(owner, clientAddress,
+        () -> mintAndStoreGeneration(owner, count, ttl, factory));
+  }
+
+  private static void requirePositive(Duration ttl) {
     if (ttl.isZero() || ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must be strictly positive");
     }
+  }
+
+  /**
+   * Runs an issue step behind the throttle, if one is configured, with the semantics of the
+   * reset services (SB17).
+   */
+  private <T> Result<T, IssueRefusal> throttled(TokenOwner owner, String clientAddress,
+                                                Supplier<Result<T, IssueRefusal>> step) {
     if (abuseDetection == null) {
-      return mintAndStore(owner, ttl, factory);
+      return step.get();
     }
     // SB17 (CWE-799, CWE-640): ask the throttle before anything is touched, so a refused
     // request neither mints a token nor retires the owner's open one.
@@ -204,7 +277,7 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     }
     AttemptOutcome outcome = AttemptOutcome.FAILURE;
     try {
-      Result<IssuedToken<R>, IssueRefusal> issued = mintAndStore(owner, ttl, factory);
+      Result<T, IssueRefusal> issued = step.get();
       if (issued.isSuccess()) {
         outcome = AttemptOutcome.SUCCESS;
       }
@@ -223,7 +296,7 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
    */
   private Result<IssuedToken<R>, IssueRefusal> mintAndStore(
       TokenOwner owner, Duration ttl, Function<? super TokenMaterial, ? extends R> factory) {
-    TokenFormat.MintedToken minted = format.mint();
+    TokenFormat.MintedToken minted = format.mint(owner);
     Instant now = clock.instant();
     R record;
     Result<Integer, TokenCapacityExceeded> stored;
@@ -245,8 +318,74 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     return Result.success(new IssuedToken<>(minted.token(), record, retired));
   }
 
-  private Result<IssuedToken<R>, IssueRefusal> refuseIssue(TokenOwner owner,
-                                                           IssueRefusal refusal) {
+  /**
+   * Mints, stores and audits the tokens of an admitted generation. As in
+   * {@link #mintAndStore}, the plain tokens leave this method only inside a successful result
+   * and are destroyed on every other path (CWE-226).
+   */
+  private Result<IssuedGeneration<R>, IssueRefusal> mintAndStoreGeneration(
+      TokenOwner owner, int count, Duration ttl,
+      Function<? super TokenMaterial, ? extends R> factory) {
+    List<TokenFormat.MintedToken> minted = new ArrayList<>(count);
+    Instant now = clock.instant();
+    List<R> records = new ArrayList<>(count);
+    Result<Integer, TokenCapacityExceeded> stored;
+    try {
+      Set<String> lookupKeys = new HashSet<>();
+      for (int i = 0; i < count; i++) {
+        TokenFormat.MintedToken token = mintFree(owner, lookupKeys);
+        minted.add(token);
+        TokenMaterial material = new TokenMaterial(purpose, owner, token.lookupKey(),
+            token.verifierDigest(), now, now.plus(ttl));
+        records.add(requireBuiltFrom(material, factory.apply(material)));
+      }
+      stored = store.issueReplacingOpen(owner, List.copyOf(records), now, siblings);
+    } catch (RuntimeException | Error failure) {
+      destroyAll(minted);
+      throw failure;
+    }
+    if (stored instanceof Result.Failure<Integer, TokenCapacityExceeded> refused) {
+      destroyAll(minted);
+      return refuseIssue(owner, new IssueRefusal.CapacityExceeded(refused.error()));
+    }
+    int retired = stored.getOrThrow();
+    List<R> issuedRecords = List.copyOf(records);
+    publish("generation-issued",
+        () -> auditMapper.generationIssued(issuedRecords, retired, now));
+    return Result.success(new IssuedGeneration<>(
+        minted.stream().map(TokenFormat.MintedToken::token).toList(), issuedRecords, retired));
+  }
+
+  /**
+   * Mints a token whose lookup key is neither among {@code taken} nor stored for the purpose,
+   * and adds its key to {@code taken}. A colliding token is destroyed and minted again.
+   */
+  private TokenFormat.MintedToken mintFree(TokenOwner owner, Set<String> taken) {
+    for (int attempt = 0; attempt < MAX_MINT_ATTEMPTS; attempt++) {
+      TokenFormat.MintedToken token = format.mint(owner);
+      boolean free;
+      try {
+        free = !taken.contains(token.lookupKey())
+            && store.find(purpose, token.lookupKey()).isEmpty();
+      } catch (RuntimeException | Error failure) {
+        token.token().destroy();
+        throw failure;
+      }
+      if (free) {
+        taken.add(token.lookupKey());
+        return token;
+      }
+      token.token().destroy();
+    }
+    throw new IllegalStateException("no free lookup key for purpose " + purpose.name()
+        + " after " + MAX_MINT_ATTEMPTS + " attempts");
+  }
+
+  private static void destroyAll(List<TokenFormat.MintedToken> minted) {
+    minted.forEach(token -> token.token().destroy());
+  }
+
+  private <T> Result<T, IssueRefusal> refuseIssue(TokenOwner owner, IssueRefusal refusal) {
     Instant at = clock.instant();
     publish("issue-refused", () -> auditMapper.issueRefused(owner, refusal, at));
     return Result.failure(refusal);
@@ -297,9 +436,36 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
    */
   public Result<R, RedeemRefusal<R>> redeem(TenantId tenant, SecretValue presented,
                                             Predicate<? super R> check) {
+    Objects.requireNonNull(tenant, "tenant");
     Objects.requireNonNull(check, "check");
+    return claimVerified(verified(presented, format::read,
+        record -> record.owner().tenant().equals(tenant)), check);
+  }
+
+  /**
+   * Redeems a token that {@code owner} presented: a token of any other owner - another subject
+   * of the same tenant included - counts as unknown and costs as much as one
+   * ({@link TokenFormat#absorbUnknown}). The token is read with
+   * {@link TokenFormat#read(TokenOwner, SecretValue)}, so a format whose lookup key is only
+   * unique per owner (recovery codes) finds it. Otherwise as
+   * {@link #redeem(TenantId, SecretValue)}.
+   *
+   * @param owner     who presents the token; non-null
+   * @param presented the token as the holder presented it; non-null. The service does not
+   *                  destroy it.
+   * @return the consumed record, or why the token was refused
+   * @since 00.86.00
+   */
+  public Result<R, RedeemRefusal<R>> redeemFor(TokenOwner owner, SecretValue presented) {
+    Objects.requireNonNull(owner, "owner");
+    return claimVerified(verified(presented, raw -> format.read(owner, raw),
+        record -> record.owner().equals(owner)), record -> true);
+  }
+
+  /** Runs the caller's check on a verified record and claims it. */
+  private Result<R, RedeemRefusal<R>> claimVerified(Result<R, RedeemRefusal<R>> verified,
+                                                    Predicate<? super R> check) {
     Instant now = clock.instant();
-    Result<R, RedeemRefusal<R>> verified = verified(tenant, presented);
     if (verified instanceof Result.Failure<R, RedeemRefusal<R>> refused) {
       return refuseRedeem(refused.error(), now);
     }
@@ -332,8 +498,10 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
    * @return the open, unexpired record, or why the token would be refused
    */
   public Result<R, RedeemRefusal<R>> validate(TenantId tenant, SecretValue presented) {
+    Objects.requireNonNull(tenant, "tenant");
     Instant now = clock.instant();
-    Result<R, RedeemRefusal<R>> verified = verified(tenant, presented);
+    Result<R, RedeemRefusal<R>> verified = verified(presented, format::read,
+        record -> record.owner().tenant().equals(tenant));
     if (verified.isFailure()) {
       return verified;
     }
@@ -370,18 +538,23 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     return store.find(purpose, redeemed.lookupKey()).filter(redeemed::equals).isPresent();
   }
 
-  /** Reads the token, finds its record in {@code tenant} and verifies the secret. */
-  private Result<R, RedeemRefusal<R>> verified(TenantId tenant, SecretValue presented) {
-    Objects.requireNonNull(tenant, "tenant");
+  /**
+   * Reads the token, finds its record, refuses a record {@code visible} does not accept as
+   * unknown (another tenant, another owner) and verifies the secret.
+   */
+  private Result<R, RedeemRefusal<R>> verified(
+      SecretValue presented,
+      Function<SecretValue, Optional<TokenFormat.PresentedToken>> reader,
+      Predicate<R> visible) {
     Objects.requireNonNull(presented, "presented");
-    Optional<TokenFormat.PresentedToken> read = format.read(presented);
+    Optional<TokenFormat.PresentedToken> read = reader.apply(presented);
     if (read.isEmpty()) {
       return Result.failure(new RedeemRefusal.Malformed<>());
     }
     TokenFormat.PresentedToken token = read.get();
     try {
       Optional<R> found = store.find(purpose, token.lookupKey());
-      if (found.isEmpty() || !found.get().owner().tenant().equals(tenant)) {
+      if (found.isEmpty() || !visible.test(found.get())) {
         format.absorbUnknown(token);
         return Result.failure(new RedeemRefusal.Unknown<>());
       }
@@ -482,6 +655,50 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     public String toString() {
       return "IssuedToken[token=***, record=" + record + ", retiredSiblings=" + retiredSiblings
           + "]";
+    }
+  }
+
+  /**
+   * An issued generation ({@link #issueGeneration}): the plain tokens, handed out exactly once,
+   * and the stored records in the same order.
+   *
+   * @param tokens          the plain tokens for the holder; the caller destroys them once they
+   *                        are delivered
+   * @param records         the stored records; {@code records.get(i)} belongs to
+   *                        {@code tokens.get(i)}
+   * @param retiredSiblings how many open siblings the issue retired
+   * @param <R>             the record type
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public record IssuedGeneration<R extends SingleUseTokenRecord<R>>(List<SecretValue> tokens,
+                                                                    List<R> records,
+                                                                    int retiredSiblings) {
+
+    /** Validates and copies the components. */
+    public IssuedGeneration {
+      tokens = List.copyOf(Objects.requireNonNull(tokens, "tokens"));
+      records = List.copyOf(Objects.requireNonNull(records, "records"));
+      if (tokens.isEmpty() || tokens.size() != records.size()) {
+        throw new IllegalArgumentException("a generation holds one record per token, and at "
+            + "least one");
+      }
+    }
+
+    /** Destroys every plain token - once they are delivered or when delivery failed. */
+    public void destroyTokens() {
+      tokens.forEach(SecretValue::destroy);
+    }
+
+    /**
+     * Masks the tokens (JS-SEC-127, CWE-532).
+     *
+     * @return a description without the tokens
+     */
+    @Override
+    public String toString() {
+      return "IssuedGeneration[tokens=" + tokens.size() + "x***, records=" + records
+          + ", retiredSiblings=" + retiredSiblings + "]";
     }
   }
 }
