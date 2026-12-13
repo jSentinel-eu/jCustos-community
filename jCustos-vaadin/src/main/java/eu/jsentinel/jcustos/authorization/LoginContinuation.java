@@ -1,0 +1,282 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.authorization;
+
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
+import com.vaadin.flow.component.Component;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.PolicyConflict;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
+import eu.jsentinel.jcustos.logout.SubjectId;
+
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * What {@link LoginView} does once the credentials were verified and the
+ * {@code LoginAttemptPolicy} confirmed the attempt (00.86.00, S4a; Architecture-WebAuthn 5.2,
+ * 7.1). The answer of {@link LoginView#afterCredentialsVerified()}:
+ * <ul>
+ *   <li>{@link Complete} - the login completes as it always did: session id rotation,
+ *       {@code SessionPolicy}, rotation audit, snapshot, {@code navigateToApp()}. The default,
+ *       so a view that does not override the hook behaves exactly as before.</li>
+ *   <li>{@link SecondFactorRequired} - the subject the credential check bound is taken out of
+ *       the session again, the login waits as a {@link PendingSecondFactor} and the view
+ *       navigates to the second-factor view. Nothing is rotated and nothing is bound until a
+ *       second factor completes the login through {@link SecondFactorLogin#complete}.</li>
+ *   <li>{@link Refused} - the login must not stand although the password was right, for
+ *       instance because the security-key rules of the account's roles cannot be merged
+ *       (Architecture 4.2: the sign-in fails closed). It is undone like a login the policy
+ *       refused afterwards.</li>
+ * </ul>
+ *
+ * <p>The type is neutral: {@code LoginView} knows nothing of security keys or TOTP. The helpers
+ * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, Class)} and
+ * {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
+ * SubjectId, Set, Class)} translate the security-key policy of 00.86.00 into an answer.</p>
+ *
+ * @since 00.86.00
+ */
+@ExperimentalJCustosApi
+public sealed interface LoginContinuation {
+
+  /**
+   * The proof methods a second factor can be: {@link ProofMethod#SECURITY_KEY},
+   * {@link ProofMethod#TOTP} and {@link ProofMethod#RECOVERY_CODE}.
+   */
+  Set<ProofMethod> SECOND_FACTORS = Collections.unmodifiableSet(
+      EnumSet.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE));
+
+  /**
+   * Code of {@link Refused} when the evaluator could not answer, or the inventory of the
+   * account could not be read: the login fails closed.
+   */
+  String SECOND_FACTOR_UNDECIDABLE = "second-factor/undecidable";
+
+  /**
+   * Code of {@link Refused} when {@link LoginView#afterCredentialsVerified()} threw or answered
+   * {@code null}.
+   */
+  String CONTINUATION_FAILED = "login/continuation-failed";
+
+  /**
+   * Code under which {@link LoginView} undoes a login whose second-factor view could not be
+   * shown ({@link LoginView#navigateToSecondFactor(SecondFactorRequired)} threw).
+   */
+  String SECOND_FACTOR_VIEW_FAILED = "second-factor/view-failed";
+
+  /**
+   * The login completes without a second factor - the behaviour of every release before
+   * 00.86.00.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  record Complete() implements LoginContinuation {
+  }
+
+  /**
+   * The login waits for a second factor.
+   *
+   * @param view    the route of the second-factor view, usually a subclass of
+   *                {@link SecondFactorView}; non-null
+   * @param factors the methods the user may complete the login with; a non-empty subset of
+   *                {@link #SECOND_FACTORS}, kept in the order of {@link ProofMethod}
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  record SecondFactorRequired(Class<? extends Component> view, Set<ProofMethod> factors)
+      implements LoginContinuation {
+
+    /**
+     * Validates the components and copies the factors.
+     *
+     * @throws IllegalArgumentException when no factor is given or one is not a second factor
+     */
+    public SecondFactorRequired {
+      Objects.requireNonNull(view, "view must not be null");
+      factors = secondFactorsOf(factors);
+    }
+  }
+
+  /**
+   * The login is refused although the credentials were right.
+   *
+   * @param code a stable code for the log and the audit, never a secret or a user name;
+   *             non-blank
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  record Refused(String code) implements LoginContinuation {
+
+    /** Validates the code. */
+    public Refused {
+      Objects.requireNonNull(code, "code must not be null");
+      if (code.isBlank()) {
+        throw new IllegalArgumentException("code must not be blank");
+      }
+    }
+  }
+
+  /**
+   * @return {@link Complete}
+   */
+  static LoginContinuation complete() {
+    return new Complete();
+  }
+
+  /**
+   * @param view    the route of the second-factor view; non-null
+   * @param factors the methods offered; see {@link SecondFactorRequired}
+   * @return {@link SecondFactorRequired}
+   */
+  static LoginContinuation secondFactor(Class<? extends Component> view,
+                                        Set<ProofMethod> factors) {
+    return new SecondFactorRequired(view, factors);
+  }
+
+  /**
+   * @param code see {@link Refused}
+   * @return {@link Refused}
+   */
+  static LoginContinuation refused(String code) {
+    return new Refused(code);
+  }
+
+  /**
+   * The answer for an account under the security-key policy of 00.86.00.
+   * <ul>
+   *   <li>A {@link eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement#DISABLED
+   *       DISABLED} rule: {@link Complete}.</li>
+   *   <li>Otherwise the factors the rule accepts after the password <em>and</em> the account
+   *       holds: {@link ProofMethod#SECURITY_KEY} with at least one compliant active key,
+   *       {@link ProofMethod#TOTP} with an active TOTP credential; when the rule allows
+   *       recovery codes, {@link ProofMethod#RECOVERY_CODE} as well. A rule that is only
+   *       {@code OPTIONAL} asks for a factor the account enrolled, too.</li>
+   *   <li>An account that holds none of the accepted factors completes with the password
+   *       ({@link Complete}): during the enrolment period it must be able to sign in and
+   *       enrol. The roles that brought a requirement stay withheld then
+   *       ({@code WithholdingAuthorizationService}, S5c), because the session holds no proof
+   *       of a second factor.</li>
+   * </ul>
+   *
+   * @param rule      the account's effective rule; non-null
+   * @param inventory what the account holds; non-null
+   * @param view      the route of the second-factor view; non-null
+   * @return the continuation; never {@code null}
+   */
+  static LoginContinuation forAccount(EffectiveSecurityKeyRule rule,
+                                      SecondFactorInventory inventory,
+                                      Class<? extends Component> view) {
+    Objects.requireNonNull(rule, "rule must not be null");
+    Objects.requireNonNull(inventory, "inventory must not be null");
+    Objects.requireNonNull(view, "view must not be null");
+    Set<ProofMethod> usable = EnumSet.noneOf(ProofMethod.class);
+    if (rule.acceptsSecondFactor(SecondFactorKind.SECURITY_KEY)
+        && inventory.compliantActiveKeys() > 0) {
+      usable.add(ProofMethod.SECURITY_KEY);
+    }
+    if (rule.acceptsSecondFactor(SecondFactorKind.TOTP) && inventory.totpActive()) {
+      usable.add(ProofMethod.TOTP);
+    }
+    if (usable.isEmpty()) {
+      return complete();
+    }
+    if (rule.recoveryCodesAllowed()) {
+      usable.add(ProofMethod.RECOVERY_CODE);
+    }
+    return secondFactor(view, usable);
+  }
+
+  /**
+   * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, Class)} with the rule
+   * merged from the account's roles and the inventory read from {@code inventory}. Fails
+   * closed: roles whose rules cannot be merged answer {@link Refused} with the conflict's code
+   * ({@code webauthn/policy-conflict} or {@code totp/policy-conflict}); an evaluator or an
+   * inventory source that throws answers {@link Refused} with
+   * {@value #SECOND_FACTOR_UNDECIDABLE} - an account that may have enrolled a factor must not
+   * sign in without it because its store failed.
+   *
+   * @param evaluator the evaluator of the policy; non-null
+   * @param inventory the source of what the account holds; non-null
+   * @param tenant    the account's tenant; non-null
+   * @param subject   the account; non-null
+   * @param roles     the account's roles; non-null
+   * @param view      the route of the second-factor view; non-null
+   * @return the continuation; never {@code null}
+   */
+  static LoginContinuation forAccount(SecurityKeyPolicyEvaluator evaluator,
+                                      SecondFactorInventorySource inventory,
+                                      TenantId tenant, SubjectId subject, Set<RoleName> roles,
+                                      Class<? extends Component> view) {
+    Objects.requireNonNull(evaluator, "evaluator must not be null");
+    Objects.requireNonNull(inventory, "inventory must not be null");
+    Objects.requireNonNull(tenant, "tenant must not be null");
+    Objects.requireNonNull(subject, "subject must not be null");
+    Objects.requireNonNull(roles, "roles must not be null");
+    Objects.requireNonNull(view, "view must not be null");
+    try {
+      Result<EffectiveSecurityKeyRule, PolicyConflict> rule = evaluator.effectiveRule(roles);
+      if (rule.isFailure()) {
+        return refused(rule.fold(ignored -> SECOND_FACTOR_UNDECIDABLE, PolicyConflict::code));
+      }
+      EffectiveSecurityKeyRule effective = rule.getOrThrow();
+      SecondFactorInventory held = inventory.inventoryOf(tenant, subject, effective);
+      if (held == null) {
+        return refused(SECOND_FACTOR_UNDECIDABLE);
+      }
+      return forAccount(effective, held, view);
+    } catch (RuntimeException undecidable) {
+      HasLogger.staticLogger().warn("The second factor of a login could not be decided ({}); the "
+          + "login is refused", undecidable.getClass().getName());
+      return refused(SECOND_FACTOR_UNDECIDABLE);
+    }
+  }
+
+  /**
+   * Validates and copies a set of second factors.
+   *
+   * @param factors the factors; non-null, not empty, every element in {@link #SECOND_FACTORS}
+   * @return an unmodifiable copy in the order of {@link ProofMethod}
+   * @throws IllegalArgumentException when the set is empty or holds another method
+   */
+  static Set<ProofMethod> secondFactorsOf(Set<ProofMethod> factors) {
+    Objects.requireNonNull(factors, "factors must not be null");
+    if (factors.isEmpty()) {
+      throw new IllegalArgumentException("at least one second factor is required");
+    }
+    EnumSet<ProofMethod> copy = EnumSet.noneOf(ProofMethod.class);
+    for (ProofMethod factor : factors) {
+      Objects.requireNonNull(factor, "factors must not contain null");
+      if (!SECOND_FACTORS.contains(factor)) {
+        throw new IllegalArgumentException(factor + " is not a second factor");
+      }
+      copy.add(factor);
+    }
+    return Collections.unmodifiableSet(copy);
+  }
+}

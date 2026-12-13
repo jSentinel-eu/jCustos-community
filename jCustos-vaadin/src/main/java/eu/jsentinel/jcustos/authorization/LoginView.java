@@ -17,7 +17,10 @@
 package eu.jsentinel.jcustos.authorization;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LoginFailed;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -35,6 +38,7 @@ import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.Composite;
+import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
@@ -128,6 +132,26 @@ import java.time.LocalDateTime;
  * continued on the pre-login id. A login sent over a WebSocket-only push channel
  * ({@code Transport.WEBSOCKET}) cannot rotate the id and is therefore refused; use
  * {@code Transport.WEBSOCKET_XHR}, the Vaadin default.
+ * <p>
+ * <strong>Second factor (00.86.00, S4a).</strong> Between the confirmed credential check and the
+ * rotation the view asks {@link #afterCredentialsVerified()} how the login goes on. The default
+ * answers {@link LoginContinuation.Complete}, and the login completes exactly as before. A view
+ * that answers {@link LoginContinuation.SecondFactorRequired} - typically from
+ * {@link LoginContinuation#forAccount(eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator,
+ * eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource,
+ * eu.jsentinel.jcustos.authorization.api.tenant.TenantId, eu.jsentinel.jcustos.logout.SubjectId,
+ * java.util.Set, Class)} - keeps the subject out of the session: {@link SecondFactorLogin} takes
+ * the subject the check bound (and a token credential) into a {@link PendingSecondFactor}, and
+ * the view navigates to the second-factor view ({@link #navigateToSecondFactor}). No session id
+ * is rotated, no {@code SessionPolicy} is told and {@link #navigateToApp()} is not called; all
+ * of that happens once the second factor completes the login. An answer
+ * {@link LoginContinuation.Refused}, a hook that throws or answers {@code null}, a pending
+ * login that cannot be set up, and a second-factor view that cannot be shown undo the login
+ * like a lockout found after the check: {@code LoginFailed} is audited, the session is ended and
+ * {@link #reactOnFailedLogin()} is called. An {@link Error} on that path undoes the login the
+ * same way before it propagates. After a completed login the view records
+ * the {@code PASSWORD} proof with {@link VaadinAuthenticationAssurance} - without a configured
+ * assurance store that does nothing.
  * <p>
  * <strong>A failing credential check (exit review XR09-6, CWE-755).</strong> Only
  * {@link CredentialVerificationUnavailableException} means "no verdict": the attempt is given
@@ -459,13 +483,15 @@ public abstract class LoginView
       try {
         confirmed = policy.confirmSuccess(attempt);
       } catch (RuntimeException policyFailure) {
-        undoLogin(attempt, "Login attempt policy failed while confirming the login");
+        undoLogin(attempt.username(), attempt.clientAddress(),
+            "Login attempt policy failed while confirming the login");
         throw policyFailure;
       }
       if (confirmed instanceof LoginAttemptDecision.LockedOut lockout) {
         logger().warn("Login was refused, the key was locked during the check .. {}",
             LocalDateTime.now());
-        undoLogin(attempt, "Locked out while the attempt was in flight");
+        undoLogin(attempt.username(), attempt.clientAddress(),
+            "Locked out while the attempt was in flight");
         try {
           reactOnLockedOut(lockout);
         } catch (RuntimeException reactionFailure) {
@@ -475,6 +501,22 @@ public abstract class LoginView
               reactionFailure.toString());
         }
         return;
+      }
+    }
+
+    // S4a (00.86.00): the neutral hook between the verified credentials and the binding
+    Instant passwordVerifiedAt = Instant.now();
+    switch (continuation()) {
+      case LoginContinuation.SecondFactorRequired required -> {
+        deferToSecondFactor(required);
+        return;
+      }
+      case LoginContinuation.Refused refused -> {
+        refuse(refused.code());
+        return;
+      }
+      case LoginContinuation.Complete ignored -> {
+        // the behaviour of every release before 00.86.00
       }
     }
 
@@ -500,7 +542,117 @@ public abstract class LoginView
       }
       return;
     }
+    recordPasswordProof(passwordVerifiedAt);
     navigateToApp();
+  }
+
+  /**
+   * Asks {@link #afterCredentialsVerified()}; fails closed on an exception or a {@code null}
+   * answer. An {@link Error} of the hook undoes the login before it propagates, so the subject
+   * the check bound never stays on the pre-login session id.
+   */
+  private LoginContinuation continuation() {
+    try {
+      LoginContinuation answer = afterCredentialsVerified();
+      if (answer != null) {
+        return answer;
+      }
+      logger().warn("afterCredentialsVerified answered null; the login is refused");
+    } catch (RuntimeException hookFailure) {
+      // the class only - the message may carry what the hook looked up
+      logger().warn("afterCredentialsVerified failed with {}; the login is refused",
+          hookFailure.getClass().getName());
+    } catch (Error hookError) {
+      undoBeforeRethrow(LoginContinuation.CONTINUATION_FAILED, hookError);
+      throw hookError;
+    }
+    return LoginContinuation.refused(LoginContinuation.CONTINUATION_FAILED);
+  }
+
+  /**
+   * Fail closed on an {@link Error} after the credential check: the login is undone (audited,
+   * session ended) before the error propagates. A failure of the undo itself is attached to
+   * {@code error} as suppressed and never replaces it.
+   */
+  private void undoBeforeRethrow(String code, Error error) {
+    try {
+      SecondFactorLogin.abandon();
+      undoLogin(username(), VaadinClientAddress.current().orElse(null),
+          "Login refused after the credential check: " + code);
+    } catch (Throwable undoFailure) {
+      error.addSuppressed(undoFailure);
+    }
+  }
+
+  /**
+   * S4a (CWE-287, CWE-384): moves the login into a {@link PendingSecondFactor} - the subject the
+   * check bound leaves the session again - and navigates to the second-factor view. A pending
+   * login that cannot be set up undoes the login.
+   */
+  private void deferToSecondFactor(LoginContinuation.SecondFactorRequired required) {
+    Result<PendingSecondFactor, String> pending;
+    try {
+      pending = SecondFactorLogin.begin(username(), required.factors(), secondFactorTimeout());
+    } catch (RuntimeException beginFailure) {
+      logger().warn("The login could not wait for its second factor: {}",
+          beginFailure.getClass().getName());
+      pending = Result.failure(LoginContinuation.CONTINUATION_FAILED);
+    } catch (Error beginError) {
+      undoBeforeRethrow(LoginContinuation.CONTINUATION_FAILED, beginError);
+      throw beginError;
+    }
+    if (pending.isFailure()) {
+      refuse(pending.fold(ignored -> LoginContinuation.CONTINUATION_FAILED, code -> code));
+      return;
+    }
+    logger().info("Login waits for its second factor .. {}", LocalDateTime.now());
+    try {
+      navigateToSecondFactor(required);
+    } catch (RuntimeException navigationFailure) {
+      // the pending login must not outlive a view that cannot be shown: dropped, audited as
+      // LoginFailed and the session ended, as for a refused login
+      SecondFactorLogin.abandon();
+      logger().warn("The second-factor view could not be shown: {}",
+          navigationFailure.getClass().getName());
+      refuse(LoginContinuation.SECOND_FACTOR_VIEW_FAILED);
+    } catch (Error navigationError) {
+      undoBeforeRethrow(LoginContinuation.SECOND_FACTOR_VIEW_FAILED, navigationError);
+      throw navigationError;
+    }
+  }
+
+  /** Undoes a login whose continuation refused it, and tells the user it failed. */
+  private void refuse(String code) {
+    logger().warn("Login was refused after the credential check: {}", code);
+    undoLogin(username(), VaadinClientAddress.current().orElse(null),
+        "Login refused after the credential check: " + code);
+    try {
+      reactOnFailedLogin();
+    } catch (RuntimeException reactionFailure) {
+      // the session of this UI has just been ended; a reaction that cannot render in it
+      // must not turn the refusal into an error page
+      logger().warn("reactOnFailedLogin failed after the login was undone: {}",
+          reactionFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * Records the verified password with {@link VaadinAuthenticationAssurance}; without a store,
+   * or without a bound subject, nothing is recorded.
+   */
+  private void recordPasswordProof(Instant verifiedAt) {
+    try {
+      String failure = VaadinAuthenticationAssurance
+          .recordProof(AuthenticationProof.password(verifiedAt))
+          .fold(ignored -> null, code -> code);
+      if (failure != null && !VaadinAuthenticationAssurance.NO_STORE.equals(failure)
+          && !VaadinAuthenticationAssurance.NO_SUBJECT.equals(failure)) {
+        logger().warn("The password proof of the login could not be recorded: {}", failure);
+      }
+    } catch (RuntimeException recordFailure) {
+      logger().warn("The password proof of the login could not be recorded: {}",
+          recordFailure.getClass().getName());
+    }
   }
 
   /** Runs the check and gives the permit back as soon as it has returned. */
@@ -529,7 +681,7 @@ public abstract class LoginView
 
   /**
    * Takes back what {@link #checkCredentials()} established for a login the policy refused
-   * afterwards. The view cannot know what a subclass or its {@code AuthenticationService}
+   * afterwards, or that {@link #afterCredentialsVerified()} refused. The view cannot know what a subclass or its {@code AuthenticationService}
    * put into the session, so with a Vaadin session it ends that session - subject,
    * security-version snapshot and token credential cleared, {@code SessionInvalidated}
    * audited, HTTP session invalidated. Without one (a view driven outside a request) the
@@ -538,11 +690,10 @@ public abstract class LoginView
    * {@code AuthenticationService} that audits {@code LoginSucceeded} itself has already
    * written that event when the policy answers.
    */
-  private void undoLogin(LoginAttemptContext attempt, String auditReason) {
+  private void undoLogin(String username, String clientAddress, String auditReason) {
     try {
       JCustosServiceResolver.securityAuditService().publish(new LoginFailed(
-          Instant.now(), attempt.username() == null ? "" : attempt.username(),
-          attempt.clientAddress(), auditReason));
+          Instant.now(), username == null ? "" : username, clientAddress, auditReason));
     } catch (RuntimeException auditFailure) {
       // never keep a refused login alive because the audit sink failed
     }
@@ -565,7 +716,62 @@ public abstract class LoginView
    */
   private static void clearBoundIdentity() {
     CurrentSubject.clear();
+    SecondFactorLogin.clear();
     JCustosServiceResolver.findTokenCredentialStore().ifPresent(TokenCredentialStore::clear);
+  }
+
+  /**
+   * How the login goes on after the credentials were verified (00.86.00, S4a; Architecture
+   * 7.1). Called once per login, after {@link #checkCredentials()} returned {@code true} and the
+   * {@link LoginAttemptPolicy} confirmed the attempt, and before the session id is rotated. The
+   * subject the check bound is still bound, so the method can read it with
+   * {@code CurrentSubject.current()} or {@link VaadinAuthenticationAssurance#boundSubject()}.
+   * It must not navigate.
+   * <ul>
+   *   <li>{@link LoginContinuation.Complete} (the default): the login completes as before.</li>
+   *   <li>{@link LoginContinuation.SecondFactorRequired}: the login waits for a second factor;
+   *       no subject stays bound, see the class comment.</li>
+   *   <li>{@link LoginContinuation.Refused}: the login is undone and
+   *       {@link #reactOnFailedLogin()} is called.</li>
+   * </ul>
+   * An exception or a {@code null} answer refuses the login (fail closed).
+   *
+   * @return the continuation; never {@code null}
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  protected LoginContinuation afterCredentialsVerified() {
+    return LoginContinuation.complete();
+  }
+
+  /**
+   * How long a login waits for its second factor. The default is
+   * {@link SecondFactorLogin#DEFAULT_TIMEOUT} (two minutes, the lifetime of a WebAuthn
+   * challenge); at most {@link SecondFactorLogin#MAX_TIMEOUT}. A value outside that range
+   * refuses the login.
+   *
+   * @return the timeout; positive
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  protected Duration secondFactorTimeout() {
+    return SecondFactorLogin.DEFAULT_TIMEOUT;
+  }
+
+  /**
+   * Shows the second-factor view once the login waits for its second factor. The default
+   * navigates the UI of this view to {@link LoginContinuation.SecondFactorRequired#view()}. If
+   * it throws, the pending login is dropped and the login is undone like a refused one:
+   * {@code LoginFailed} is audited with the code
+   * {@link LoginContinuation#SECOND_FACTOR_VIEW_FAILED}, the session is ended and
+   * {@link #reactOnFailedLogin()} is called.
+   *
+   * @param required what the hook answered; non-null
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  protected void navigateToSecondFactor(LoginContinuation.SecondFactorRequired required) {
+    getUI().orElseGet(UI::getCurrent).navigate(required.view());
   }
 
   /**

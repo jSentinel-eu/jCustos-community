@@ -1,0 +1,636 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.authorization;
+
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
+import com.vaadin.flow.server.VaadinSession;
+import com.vaadin.flow.server.WrappedSession;
+import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
+import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
+import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.SubjectStore;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
+import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+
+import java.io.Serial;
+import java.io.Serializable;
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.EnumSet;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * Keeps a login between its password and its second factor in the {@link VaadinSession}
+ * (00.86.00, S4a; Architecture-WebAuthn 5.2, 6.10, 7.1).
+ *
+ * <p><strong>Begin.</strong> {@link LoginView} calls {@link #begin(String, Set, Duration)} when
+ * {@link LoginView#afterCredentialsVerified()} answers
+ * {@link LoginContinuation.SecondFactorRequired}: the subject the credential check bound - and a
+ * token credential it bound - are moved out of the subject store into the pending state, and
+ * the session is anonymous again. No session id is rotated, no {@code SessionPolicy} observes
+ * a login, no security-version snapshot is taken and no proof is recorded. A form that does not
+ * extend {@code LoginView} calls the method the same way, with the subject still bound.
+ *
+ * <p><strong>Complete.</strong> The factor adapters (security key, TOTP, recovery code) verify
+ * the factor against the account of the {@link PendingSecondFactor} they were handed and call
+ * {@link #complete(PendingSecondFactor, AuthenticationProof, LoginSessionRotation.RotationHook)}
+ * with that same state: the state is taken (it is single-use), it must be the login the factor
+ * was verified for, the subject and the token credential are bound again,
+ * and {@link LoginSessionRotation#afterLogin(LoginSessionRotation.RotationHook)} runs the
+ * post-login sequence - the session id rotation and everything after it happen only now. A
+ * session id that cannot be rotated ends the session, as for a login without a second factor
+ * (XR09-2, CWE-384). After the rotation the proofs {@link ProofMethod#PASSWORD} (dated when the
+ * password was verified) and the second factor are recorded with
+ * {@link VaadinAuthenticationAssurance}, which does nothing without a configured store.
+ *
+ * <p><strong>One login per proof (CWE-287, CWE-367).</strong> A session holds at most one
+ * pending login; a second {@code begin} - another tab of the same session signing in with
+ * other credentials - replaces the first. Each pending login carries a random
+ * {@link PendingSecondFactor#loginId()}, and {@code complete} and {@code recordFailure} take the
+ * state the caller verified the factor for. When it is not the state the session holds now -
+ * another login replaced it meanwhile - the call is refused with {@value #PENDING_MISMATCH},
+ * the pending login of the session is dropped and nothing is bound: a factor proved for one
+ * account never completes the login of another. A ceremony that spans requests (a WebAuthn
+ * challenge and its assertion) therefore binds its challenge to the state it started with and
+ * passes that state on.
+ *
+ * <p><strong>Failed attempts.</strong>
+ * {@link #recordFailure(PendingSecondFactor, ProofMethod, String)} counts a failed factor and
+ * publishes {@link SecondFactorFailedAfterPassword} (Architecture 5.2, 6.9) - the adapters do not
+ * publish that event themselves. The count of {@link #MAX_FAILURES} belongs to one pending
+ * login and starts again with every correct password; it is no per-account bound. The bound
+ * that holds across logins is the login-attempt policy of the factor's sign-in path
+ * ({@code SignInPathPolicies}, Architecture 5.9, 6.6; TOTP concept A.5), which every factor
+ * adapter consults before it verifies a factor and informs after each attempt.
+ *
+ * <p><strong>Lifetime.</strong> The state is valid
+ * <ul>
+ *   <li>until it expires - {@link #DEFAULT_TIMEOUT} (two minutes, the challenge lifetime of
+ *       open point 6), at most {@link #MAX_TIMEOUT};</li>
+ *   <li>only under the session id it was created with: it records the reference of that id
+ *       ({@link SessionRef}, never the id itself), and a session whose id changed in between
+ *       holds no pending login any more (CWE-384);</li>
+ *   <li>for at most {@link #MAX_FAILURES} failed attempts
+ *       ({@link #recordFailure(PendingSecondFactor, ProofMethod, String)}); the factor paths
+ *       count their own failures across logins ({@code SignInPathPolicies});</li>
+ *   <li>until a login completes by any route - {@code LoginSessionRotation.afterLogin(...)}
+ *       removes it, the OAuth2 callback included - or the session's identity is torn down
+ *       ({@code undoLogin}, logout, idle timeout, revocation).</li>
+ * </ul>
+ * An invalid state found on a read is removed.
+ *
+ * <p>Failures are returned as stable codes ({@link Result}); the methods never throw for a
+ * missing session or state. Logs name exception classes only (CWE-532).
+ *
+ * @since 00.86.00
+ */
+@ExperimentalJCustosApi
+public final class SecondFactorLogin {
+
+  /** The {@link VaadinSession} attribute that holds the pending login. */
+  public static final String SESSION_ATTRIBUTE = SecondFactorLogin.class.getName() + ".pending";
+
+  /** How long a pending login waits for its second factor unless the view says otherwise. */
+  public static final Duration DEFAULT_TIMEOUT = Duration.ofMinutes(2);
+
+  /** The longest a pending login may wait. */
+  public static final Duration MAX_TIMEOUT = Duration.ofMinutes(10);
+
+  /** Failed second-factor attempts after which the pending login is dropped. */
+  public static final int MAX_FAILURES = 5;
+
+  /** Failure code: no {@link VaadinSession} is bound to the thread. */
+  public static final String NO_SESSION = "second-factor/no-session";
+
+  /** Failure code of {@link #begin}: no subject is bound, or its id cannot be established. */
+  public static final String NO_SUBJECT = "second-factor/no-subject";
+
+  /** Failure code of {@link #begin}: the subject could not be taken out of the subject store. */
+  public static final String SUBJECT_NOT_CLEARED = "second-factor/subject-not-cleared";
+
+  /**
+   * Failure code of {@link #begin}: the token credential could not be taken out of the token
+   * credential store.
+   */
+  public static final String CREDENTIAL_NOT_CLEARED = "second-factor/credential-not-cleared";
+
+  /** Failure code: there is no valid pending login (none, expired, another session id). */
+  public static final String NOT_PENDING = "second-factor/not-pending";
+
+  /**
+   * Failure code of {@link #complete} and {@link #recordFailure}: the session's pending login is
+   * not the one the caller verified the factor for - another login replaced it meanwhile. The
+   * pending login is dropped and nothing is bound.
+   */
+  public static final String PENDING_MISMATCH = "second-factor/pending-mismatch";
+
+  /** Failure code of {@link #complete}: the proof's method is not offered; the login is dropped. */
+  public static final String FACTOR_NOT_OFFERED = "second-factor/factor-not-offered";
+
+  /** Failure code of {@link #complete}: the subject could not be bound again. */
+  public static final String BINDING_FAILED = "second-factor/binding-failed";
+
+  /** Failure code of {@link #complete}: the session id did not rotate; the session is ended. */
+  public static final String ROTATION_FAILED = "second-factor/rotation-failed";
+
+  /** Failure code of {@link #recordFailure}: {@link #MAX_FAILURES} reached; the login is dropped. */
+  public static final String TOO_MANY_FAILURES = "second-factor/too-many-failures";
+
+  /** Bytes of randomness in a {@link PendingSecondFactor#loginId()}. */
+  private static final int LOGIN_ID_BYTES = 16;
+
+  private static final SecureRandom RANDOM = new SecureRandom();
+
+  private SecondFactorLogin() {
+    throw new AssertionError("no instances");
+  }
+
+  /**
+   * Moves the login of the subject bound right now into a pending state; see the class
+   * comment.
+   *
+   * @param username the user name as entered; non-null, may be empty
+   * @param factors  the methods that may complete the login; see
+   *                 {@link LoginContinuation.SecondFactorRequired}
+   * @param timeout  how long the state lives; positive, at most {@link #MAX_TIMEOUT}
+   * @return the pending state; on failure {@value #NO_SESSION}, {@value #NO_SUBJECT},
+   *         {@value #SUBJECT_NOT_CLEARED} or {@value #CREDENTIAL_NOT_CLEARED} - nothing is
+   *         pending then, and the caller undoes the login
+   */
+  public static Result<PendingSecondFactor, String> begin(String username,
+                                                          Set<ProofMethod> factors,
+                                                          Duration timeout) {
+    return begin(username, factors, timeout, Clock.systemUTC().instant());
+  }
+
+  static Result<PendingSecondFactor, String> begin(String username, Set<ProofMethod> factors,
+                                                   Duration timeout, Instant now) {
+    Objects.requireNonNull(username, "username must not be null");
+    Set<ProofMethod> offered = LoginContinuation.secondFactorsOf(factors);
+    Objects.requireNonNull(timeout, "timeout must not be null");
+    Objects.requireNonNull(now, "now must not be null");
+    if (timeout.isNegative() || timeout.isZero() || timeout.compareTo(MAX_TIMEOUT) > 0) {
+      throw new IllegalArgumentException("timeout must be positive and at most " + MAX_TIMEOUT
+          + ", was " + timeout);
+    }
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return Result.failure(NO_SESSION);
+    }
+    Optional<Object> subject = CurrentSubject.current();
+    Optional<VaadinAuthenticationAssurance.BoundSubject> bound =
+        VaadinAuthenticationAssurance.boundSubject();
+    if (subject.isEmpty() || bound.isEmpty()) {
+      return Result.failure(NO_SUBJECT);
+    }
+    PendingSecondFactor state = new PendingSecondFactor(newLoginId(), bound.get().tenant(),
+        bound.get().subject(), username, offered, now, now.plus(timeout), 0);
+    Held held = new Held(state, subject.get(), currentTokenCredential().orElse(null),
+        sessionRefOf(session));
+    // a pending login of another tab is replaced; its adapters are refused with
+    // PENDING_MISMATCH because they hold the replaced state
+    store(session, held);
+    // the session is anonymous again until the second factor completes the login
+    CurrentSubject.clear();
+    boolean credentialCleared = clearTokenCredential();
+    if (CurrentSubject.current().isPresent()) {
+      clear(session);
+      HasLogger.staticLogger().warn("The subject of a login that waits for its second factor "
+          + "could not be removed from the subject store; the login is refused");
+      return Result.failure(SUBJECT_NOT_CLEARED);
+    }
+    if (!credentialCleared) {
+      // fail closed: the token credential would stay usable in the anonymous session
+      clear(session);
+      HasLogger.staticLogger().warn("The token credential of a login that waits for its second "
+          + "factor could not be removed; the login is refused");
+      return Result.failure(CREDENTIAL_NOT_CLEARED);
+    }
+    return Result.success(state);
+  }
+
+  /**
+   * The pending login of the current session.
+   *
+   * @return the state, or empty - no session, nothing pending, expired, or created under
+   *         another session id (then removed)
+   */
+  public static Optional<PendingSecondFactor> pending() {
+    return pending(Clock.systemUTC().instant());
+  }
+
+  static Optional<PendingSecondFactor> pending(Instant now) {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return Optional.empty();
+    }
+    session.lock();
+    try {
+      return validHeld(session, now).map(Held::state);
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /**
+   * Counts a failed second-factor attempt against the pending login {@code expected} and
+   * publishes {@link SecondFactorFailedAfterPassword}; the {@value #MAX_FAILURES}th failure
+   * drops the login. The count belongs to this pending login only - see the class comment for
+   * the bound across logins.
+   *
+   * @param expected    the pending login the factor was tried for, as the caller was handed
+   *                    it; non-null
+   * @param factor      the factor that failed; non-null, one of
+   *                    {@link LoginContinuation#SECOND_FACTORS}
+   * @param failureCode the stable code of the refusal, such as
+   *                    {@code webauthn/signature-invalid}; non-null
+   * @return the state with the failure counted; {@value #NO_SESSION}, {@value #NOT_PENDING}
+   *         when nothing valid is pending, {@value #PENDING_MISMATCH} when another login
+   *         replaced {@code expected} (dropped), {@value #TOO_MANY_FAILURES} when the login was
+   *         dropped
+   * @throws IllegalArgumentException when {@code factor} is no second factor or
+   *                                  {@code failureCode} is no stable code
+   */
+  public static Result<PendingSecondFactor, String> recordFailure(PendingSecondFactor expected,
+                                                                  ProofMethod factor,
+                                                                  String failureCode) {
+    return recordFailure(expected, factor, failureCode, Clock.systemUTC().instant());
+  }
+
+  static Result<PendingSecondFactor, String> recordFailure(PendingSecondFactor expected,
+                                                           ProofMethod factor,
+                                                           String failureCode,
+                                                           Instant now) {
+    Objects.requireNonNull(expected, "expected must not be null");
+    Objects.requireNonNull(now, "now must not be null");
+    // validates factor and code before anything changes
+    SecondFactorFailedAfterPassword event = new SecondFactorFailedAfterPassword(now,
+        expected.subject().value(), factor, failureCode,
+        VaadinClientAddress.current().orElse(null), null);
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return Result.failure(NO_SESSION);
+    }
+    Result<PendingSecondFactor, String> outcome;
+    String sessionRef;
+    session.lock();
+    try {
+      Optional<Held> held = validHeld(session, now);
+      if (held.isEmpty()) {
+        return Result.failure(NOT_PENDING);
+      }
+      if (!held.get().state().isSameLoginAs(expected)) {
+        clear(session);
+        HasLogger.staticLogger().warn("A failed second factor was reported for a login that is "
+            + "no longer pending in this session; the pending login is dropped");
+        return Result.failure(PENDING_MISMATCH);
+      }
+      sessionRef = held.get().sessionRef();
+      PendingSecondFactor counted = held.get().state().withFailure();
+      if (counted.failures() >= MAX_FAILURES) {
+        clear(session);
+        outcome = Result.failure(TOO_MANY_FAILURES);
+      } else {
+        session.setAttribute(SESSION_ATTRIBUTE, held.get().withState(counted));
+        outcome = Result.success(counted);
+      }
+    } finally {
+      session.unlock();
+    }
+    publish(new SecondFactorFailedAfterPassword(event.timestamp(), event.subjectId(),
+        event.factor(), event.failureCode(), event.clientAddress(), sessionRef));
+    return outcome;
+  }
+
+  /**
+   * Completes the pending login with a verified second factor; see the class comment. The
+   * pending state is used up by every call that finds one, whatever the outcome.
+   *
+   * @param expected the pending login the factor was verified for, as the caller was handed it;
+   *                 non-null. When the session holds another login now, nothing is bound
+   * @param proof    the verified proof of the second factor; non-null, its method offered by
+   *                 the pending login
+   * @param hook     receives the old and the new session id after the rotation; may be
+   *                 {@code null}
+   * @return the completed state; on failure {@value #NO_SESSION}, {@value #NOT_PENDING},
+   *         {@value #PENDING_MISMATCH}, {@value #FACTOR_NOT_OFFERED}, {@value #BINDING_FAILED}
+   *         or {@value #ROTATION_FAILED} - no subject is bound then
+   */
+  public static Result<PendingSecondFactor, String> complete(
+      PendingSecondFactor expected, AuthenticationProof proof,
+      LoginSessionRotation.RotationHook hook) {
+    return complete(expected, proof, hook, Clock.systemUTC().instant());
+  }
+
+  static Result<PendingSecondFactor, String> complete(PendingSecondFactor expected,
+                                                      AuthenticationProof proof,
+                                                      LoginSessionRotation.RotationHook hook,
+                                                      Instant now) {
+    Objects.requireNonNull(expected, "expected must not be null");
+    Objects.requireNonNull(proof, "proof must not be null");
+    Objects.requireNonNull(now, "now must not be null");
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return Result.failure(NO_SESSION);
+    }
+    Optional<Held> taken;
+    session.lock();
+    try {
+      // single use: whatever happens below, this state is gone
+      taken = validHeld(session, now);
+      clear(session);
+    } finally {
+      session.unlock();
+    }
+    if (taken.isEmpty()) {
+      return Result.failure(NOT_PENDING);
+    }
+    Held held = taken.get();
+    if (!held.state().isSameLoginAs(expected)) {
+      // CWE-287 / CWE-367: the factor was verified for another login than the one pending now
+      HasLogger.staticLogger().warn("A second factor was presented for a login that is no longer "
+          + "pending in this session; the pending login is dropped");
+      return Result.failure(PENDING_MISMATCH);
+    }
+    if (!held.state().offers(proof.method())) {
+      HasLogger.staticLogger().warn("A second factor that the pending login does not offer was "
+          + "presented ({}); the pending login is dropped", proof.method());
+      return Result.failure(FACTOR_NOT_OFFERED);
+    }
+    if (!bind(held)) {
+      clearBoundIdentity();
+      return Result.failure(BINDING_FAILED);
+    }
+    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(hook);
+    if (rotation.previousSessionId() != null && !rotation.rotated()) {
+      // XR09-2 (CWE-384): as for a login without a second factor - fail closed
+      HasLogger.staticLogger().warn("Login refused after the second factor: the session id could "
+          + "not be rotated.");
+      VaadinSessionRevocation.endCurrentSession(LoginSessionRotation.REASON_ROTATION_FAILED);
+      return Result.failure(ROTATION_FAILED);
+    }
+    recordProof(AuthenticationProof.password(held.state().passwordVerifiedAt()));
+    recordProof(proof);
+    return Result.success(held.state());
+  }
+
+  /**
+   * Drops the pending login of the current session, for instance when the user cancels.
+   *
+   * @return {@code true} when a pending login was dropped
+   */
+  public static boolean abandon() {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return false;
+    }
+    session.lock();
+    try {
+      boolean present = session.getAttribute(SESSION_ATTRIBUTE) instanceof Held;
+      clear(session);
+      return present;
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /**
+   * Removes the pending login from {@code session}. Never throws.
+   *
+   * @param session the session; {@code null} is a no-op
+   */
+  public static void clear(VaadinSession session) {
+    if (session == null) {
+      return;
+    }
+    try {
+      session.lock();
+      try {
+        session.setAttribute(SESSION_ATTRIBUTE, null);
+      } finally {
+        session.unlock();
+      }
+    } catch (RuntimeException closedOrInvalidated) {
+      // nothing left to remove from
+    }
+  }
+
+  /** Removes the pending login from {@link VaadinSession#getCurrent()}. Never throws. */
+  public static void clear() {
+    clear(VaadinSession.getCurrent());
+  }
+
+  // ── internals ──
+
+  /** The held state when it is still valid; an invalid one is removed. Lock held by caller. */
+  private static Optional<Held> validHeld(VaadinSession session, Instant now) {
+    Object value;
+    try {
+      value = session.getAttribute(SESSION_ATTRIBUTE);
+    } catch (RuntimeException closedOrInvalidated) {
+      return Optional.empty();
+    }
+    if (!(value instanceof Held held)) {
+      return Optional.empty();
+    }
+    if (held.state().isExpiredAt(now)
+        || !Objects.equals(held.sessionRef(), sessionRefOf(session))) {
+      // CWE-384 / CWE-613: an expired state, or one from before a change of the session id
+      clear(session);
+      return Optional.empty();
+    }
+    return Optional.of(held);
+  }
+
+  private static void store(VaadinSession session, Held held) {
+    session.lock();
+    try {
+      session.setAttribute(SESSION_ATTRIBUTE, held);
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /** Binds the subject and the token credential again; {@code false} when that failed. */
+  private static boolean bind(Held held) {
+    try {
+      Optional<Class<?>> type = CurrentSubject.subjectType();
+      Optional<SubjectStore> store = SubjectStores.findSubjectStore();
+      if (type.isEmpty() || store.isEmpty() || !type.get().isInstance(held.subject())) {
+        return false;
+      }
+      @SuppressWarnings("unchecked")
+      Class<Object> subjectType = (Class<Object>) type.get();
+      store.get().setCurrentSubject(held.subject(), subjectType);
+      if (held.tokenCredential() != null) {
+        JCustosServiceResolver.findTokenCredentialStore()
+            .ifPresent(tokens -> tokens.bind(held.tokenCredential()));
+      }
+      return CurrentSubject.current().isPresent();
+    } catch (RuntimeException bindingFailure) {
+      HasLogger.staticLogger().warn("The subject of a login could not be bound after its second "
+          + "factor: {}", bindingFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  private static void clearBoundIdentity() {
+    CurrentSubject.clear();
+    clearTokenCredential();
+  }
+
+  private static Optional<TokenCredential> currentTokenCredential() {
+    try {
+      return JCustosServiceResolver.findTokenCredentialStore()
+          .flatMap(TokenCredentialStore::current);
+    } catch (RuntimeException unreadable) {
+      HasLogger.staticLogger().warn("The token credential of a login that waits for its second "
+          + "factor could not be read: {}", unreadable.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  /** Clears the token credential; {@code false} when the store failed to. */
+  private static boolean clearTokenCredential() {
+    try {
+      JCustosServiceResolver.findTokenCredentialStore().ifPresent(TokenCredentialStore::clear);
+      return true;
+    } catch (RuntimeException clearFailure) {
+      HasLogger.staticLogger().warn("The token credential could not be cleared: {}",
+          clearFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  private static String newLoginId() {
+    byte[] bytes = new byte[LOGIN_ID_BYTES];
+    RANDOM.nextBytes(bytes);
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+  }
+
+  /** Publishes an audit event; a failing sink never changes the outcome. */
+  private static void publish(SecondFactorFailedAfterPassword event) {
+    try {
+      JCustosServiceResolver.securityAuditService().publish(event);
+    } catch (RuntimeException auditFailure) {
+      HasLogger.staticLogger().warn("The failed second factor could not be audited: {}",
+          auditFailure.getClass().getName());
+    }
+  }
+
+  private static void recordProof(AuthenticationProof proof) {
+    Result<?, String> recorded = VaadinAuthenticationAssurance.recordProof(proof);
+    String failure = recorded.fold(ignored -> null, code -> code);
+    if (failure != null && !VaadinAuthenticationAssurance.NO_STORE.equals(failure)) {
+      // the session simply holds no proof of the method: step-up and role withholding read
+      // that as "not proved" (fail closed), so the login stands
+      HasLogger.staticLogger().warn("The {} proof of a login could not be recorded: {}",
+          proof.method(), failure);
+    }
+  }
+
+  /** The reference of the session's HTTP id; {@code null} when it has none. */
+  private static String sessionRefOf(VaadinSession session) {
+    try {
+      WrappedSession wrapped = session.getSession();
+      return wrapped == null ? null : SessionRef.ofNullable(wrapped.getId());
+    } catch (RuntimeException invalidated) {
+      return null;
+    }
+  }
+
+  /**
+   * What the session holds: the public state plus the subject object, the token credential
+   * and the reference of the session id the state was created under. Serializable like the
+   * subject store's attribute; the subject and the token credential serialise as they do in
+   * their own stores.
+   */
+  private static final class Held implements Serializable {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    private final String loginId;
+    private final String tenant;
+    private final String subjectId;
+    private final String username;
+    private final EnumSet<ProofMethod> factors;
+    private final Instant passwordVerifiedAt;
+    private final Instant expiresAt;
+    private final int failures;
+    private final Object subject;
+    private final TokenCredential tokenCredential;
+    private final String sessionRef;
+
+    Held(PendingSecondFactor state, Object subject, TokenCredential tokenCredential,
+         String sessionRef) {
+      this.loginId = state.loginId();
+      this.tenant = state.tenant().value();
+      this.subjectId = state.subject().value();
+      this.username = state.username();
+      this.factors = EnumSet.copyOf(state.factors());
+      this.passwordVerifiedAt = state.passwordVerifiedAt();
+      this.expiresAt = state.expiresAt();
+      this.failures = state.failures();
+      this.subject = Objects.requireNonNull(subject, "subject must not be null");
+      this.tokenCredential = tokenCredential;
+      this.sessionRef = sessionRef;
+    }
+
+    PendingSecondFactor state() {
+      return new PendingSecondFactor(loginId, new TenantId(tenant), SubjectId.of(subjectId),
+          username, factors, passwordVerifiedAt, expiresAt, failures);
+    }
+
+    Held withState(PendingSecondFactor state) {
+      return new Held(state, subject, tokenCredential, sessionRef);
+    }
+
+    Object subject() {
+      return subject;
+    }
+
+    TokenCredential tokenCredential() {
+      return tokenCredential;
+    }
+
+    String sessionRef() {
+      return sessionRef;
+    }
+
+    @Override
+    public String toString() {
+      return "SecondFactorLogin.Held[factors=" + factors + ", expiresAt=" + expiresAt + "]";
+    }
+  }
+}

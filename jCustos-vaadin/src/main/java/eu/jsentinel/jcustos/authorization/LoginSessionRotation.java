@@ -118,6 +118,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * never inherits them. An OAuth2 / OIDC callback records the facts of its own login after this
  * sequence returned with a rotated id.</p>
  *
+ * <p>S4a (00.86.00, CWE-384): before these steps, too, a login that waits for its second factor
+ * ({@link SecondFactorLogin}) is removed from the session, so a login that completes by any
+ * route - the OAuth2 callback, another tab - leaves no pending login behind that a second
+ * factor could still complete. {@code SecondFactorLogin.complete(...)} binds the subject only
+ * after the password and the second factor and calls this sequence then: the rotation of a
+ * two-factor login happens once, after the second factor.</p>
+ *
  * <p>Each step runs on its own (exit review XR09-2, CWE-384): the rotation comes first and
  * depends on nothing else - a {@link SessionPolicy} that cannot be resolved or whose
  * {@code onLogin} throws no longer prevents it, and the rotation audit and the hook run even
@@ -266,6 +273,9 @@ public final class LoginSessionRotation {
   public static Outcome afterLogin(RotationHook hook) {
     // SB82 (CWE-863): every login starts without the facts of an earlier federated login
     VaadinFederatedLogin.clear();
+    // S4a (CWE-384): a login that completes by any route ends a login waiting for its second
+    // factor; SecondFactorLogin.complete has taken its own state before it gets here
+    SecondFactorLogin.clear();
     Outcome outcome = rotateAndNotify(hook);
     captureJCustosVersionSnapshot();
     return outcome;

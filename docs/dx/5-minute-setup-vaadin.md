@@ -357,6 +357,61 @@ Keep an English bundle, even an empty one (`translations_en.properties`), when t
 locale of the server is not English: without it `ResourceBundle` falls back to the bundle of the
 JVM's default locale, and an English visitor on a German server would see German texts.
 
+### A second factor after the password (00.86.00, experimental)
+
+`LoginView` asks `afterCredentialsVerified()` once the password was verified and the attempt
+confirmed. The default completes the login as before. To ask for a second factor, answer from
+the security-key policy and name the route of a `SecondFactorView` subclass:
+
+```java
+@Route("login")
+public final class MyLoginView extends LoginView {
+
+  @Override
+  protected LoginContinuation afterCredentialsVerified() {
+    MyUser user = (MyUser) CurrentSubject.current().orElseThrow();
+    return LoginContinuation.forAccount(evaluator, inventorySource,
+        TenantId.DEFAULT, SubjectId.of(user.id()), user.roleNames(), MySecondFactorView.class);
+  }
+  // checkCredentials(), navigateToApp(), reactOnFailedLogin() as before
+}
+
+@PublicRoute   // only with deny-by-default; the view grants nothing
+@Route("second-factor")
+public final class MySecondFactorView extends SecondFactorView {
+
+  @Override protected Class<? extends Component> loginNavigationTarget() { return MyLoginView.class; }
+  @Override public void navigateToApp() { UI.getCurrent().navigate(DashboardView.class); }
+  // factorComponent(factor, pending): the components of the factor adapters
+}
+```
+
+A factor adapter verifies the factor against `pending.subject()` of the state it was handed
+and then calls `completeLogin(proof)`, or `reportFailedFactor(factor, failureCode)` after a
+failed attempt. The view passes that same state on to `SecondFactorLogin`: if another tab of the
+session has started a login for another account meanwhile, the factor is refused
+(`second-factor/pending-mismatch`) and nobody is signed in. `reportFailedFactor` publishes the
+audit event `SecondFactorFailedAfterPassword`; its count (five per pending login) starts again
+with each correct password, so the adapter also consults the `SignInPathPolicies` policy of its
+path before every attempt and informs it afterwards.
+
+Until the second factor completes the login no subject is bound, the session id is not rotated
+and `navigateToApp()` is not called; the pending login expires after two minutes
+(`secondFactorTimeout()`). The texts of the second-factor view:
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.webauthn.second-factor.title` | Second factor | Zweiter Faktor |
+| `jcustos.webauthn.second-factor.prompt` | Confirm your sign-in with a second factor. | Bestätigen Sie die Anmeldung mit einem zweiten Faktor. |
+| `jcustos.webauthn.second-factor.choice` | Method | Verfahren |
+| `jcustos.webauthn.second-factor.security-key` | Security key | Sicherheitsschlüssel |
+| `jcustos.webauthn.second-factor.totp` | Authenticator app (TOTP) | Authenticator-App (TOTP) |
+| `jcustos.webauthn.second-factor.use-recovery-code` | Use a recovery code | Wiederherstellungscode verwenden |
+| `jcustos.webauthn.second-factor.not-available` | This method is not available here. | Dieses Verfahren steht hier nicht zur Verfügung. |
+| `jcustos.webauthn.second-factor.cancel` | Cancel | Abbrechen |
+
+None takes a parameter; the keys are the constants `SecondFactorView.KEY_*`.
+
 ## 4. Guard a route
 
 ```java
