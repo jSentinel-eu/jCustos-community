@@ -1,0 +1,803 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.persistence.testkit;
+
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.token.single.ClaimOutcome;
+import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseState;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenCapacityExceeded;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+/**
+ * Contract every {@link SingleUseTokenStore} must satisfy (ER07-B, CWE-362, CWE-640, CWE-770):
+ * issuing retires open siblings as the {@link SiblingRule} says, a claim succeeds once and
+ * retires siblings as the rule says, overlapping issues leave the records of exactly one call
+ * open, overlapping claims of one token succeed exactly once, a full store refuses and changes
+ * nothing while an owner may still replace its own open token, overlapping issues of different
+ * owners never push a store past its bound, expiry, purge, restart and tenant separation.
+ *
+ * <p>A full store may purge records that are no longer open to make room, of any owner
+ * ({@link #newBoundedStore(int)}). A replayed or displaced token whose record was purged that
+ * way is then reported as {@link ClaimOutcome.Unknown} rather than as
+ * {@link ClaimOutcome.AlreadyUsed} or {@link ClaimOutcome.Retired} - the NB04-1 trade-off of
+ * the reset-token stores; a store with room keeps those records
+ * ({@code storeWithRoomKeepsClosedRecords}).</p>
+ *
+ * <p>A binding implements {@link #newStore()} and {@link #newRecord}, and declares its bounds and
+ * its restart:</p>
+ * <ul>
+ *   <li>{@link #newBoundedStore(int)} and {@link #newOwnerBoundedStore(int)} return a store with
+ *       the bound, or {@code Optional.empty()} for a store without one; the default fails the
+ *       capacity tests (SB89), so a bounded store cannot skip them by accident.</li>
+ *   <li>A durable store overrides {@link #reopen(SingleUseTokenStore)}; a store that lives as
+ *       long as its process overrides {@link #processScoped()} (SB90).</li>
+ * </ul>
+ *
+ * @param <R> the record type of the store
+ * @since 00.86.00
+ */
+@ExperimentalJCustosApi
+@DisplayName("SingleUseTokenStore contract (ER07-B)")
+public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> {
+
+  /** Number of threads of the race tests (acceptance criterion 2 of ER07-B). */
+  int RACE_THREADS = 32;
+
+  /** The failure of an owner-bound test whose binding kept the default of the hook. */
+  String OWNER_BOUND_UNDECLARED = "SB89: the binding does not say whether the store under test"
+      + " bounds the open records per owner - override newOwnerBoundedStore(int): return a store"
+      + " that lets one owner hold at most the given number of open records of a purpose, or"
+      + " Optional.empty() for a store without that bound";
+
+  /** Purpose of most tests. */
+  TokenPurpose PURPOSE = new TokenPurpose("contract-purpose");
+  /** A second purpose that must never be touched by operations on {@link #PURPOSE}. */
+  TokenPurpose OTHER_PURPOSE = new TokenPurpose("contract-other-purpose");
+  /** Second tenant for the separation tests. */
+  TenantId OTHER_TENANT = new TenantId("contract-other-tenant");
+  /** Owner of most tests. */
+  TokenOwner ALICE = TokenOwner.of("alice");
+  /** Another owner in the same tenant. */
+  TokenOwner BOB = TokenOwner.of("bob");
+  /** Third owner in the same tenant. */
+  TokenOwner CAROL = TokenOwner.of("carol");
+  /** An owner with the key of {@link #ALICE} in {@link #OTHER_TENANT}. */
+  TokenOwner ALICE_ELSEWHERE = new TokenOwner(OTHER_TENANT, "alice");
+  /** The issue time of the records; tests move forward from it. */
+  Instant T0 = Instant.parse("2026-12-13T10:00:00Z");
+  /** Lifetime of the records. */
+  Duration TTL = Duration.ofMinutes(15);
+
+  /** @return a fresh, empty store without a bound the tests could reach */
+  SingleUseTokenStore<R> newStore();
+
+  /**
+   * Builds an {@link SingleUseState#OPEN} record of the store's type.
+   *
+   * @param purpose   the purpose
+   * @param owner     the owner
+   * @param lookupKey the lookup key
+   * @param issuedAt  the issue time
+   * @param expiresAt the expiry
+   * @return the record
+   */
+  R newRecord(TokenPurpose purpose, TokenOwner owner, String lookupKey, Instant issuedAt,
+              Instant expiresAt);
+
+  /**
+   * A fresh store that holds at most {@code maxEntries} records and purges records that are no
+   * longer open or have expired when it is full, or {@code Optional.empty()} for a store without
+   * a bound. The default fails the capacity tests (SB89).
+   *
+   * @param maxEntries the bound
+   * @return the store, or empty
+   */
+  default Optional<SingleUseTokenStore<R>> newBoundedStore(int maxEntries) {
+    return StoreBound.undeclared();
+  }
+
+  /**
+   * A fresh store that lets one owner hold at most {@code maxOpenPerOwner} open, unexpired
+   * records of one purpose, or {@code Optional.empty()} for a store without that bound. The
+   * default fails the owner-bound tests (SB89).
+   *
+   * @param maxOpenPerOwner the bound
+   * @return the store, or empty
+   */
+  default Optional<SingleUseTokenStore<R>> newOwnerBoundedStore(int maxOpenPerOwner) {
+    return fail(OWNER_BOUND_UNDECLARED);
+  }
+
+  /**
+   * The store after a restart: a durable store closes {@code store} and returns a new instance
+   * over the same storage. The default returns {@code store} itself, which fails the restart
+   * test unless {@link #processScoped()} says the store lives as long as its process (SB90).
+   *
+   * @param store the store the test wrote to
+   * @return the restarted store
+   */
+  default SingleUseTokenStore<R> reopen(SingleUseTokenStore<R> store) {
+    return store;
+  }
+
+  /** @return {@code true} for a store that lives as long as its process */
+  default boolean processScoped() {
+    return false;
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  /**
+   * An open record of {@link #PURPOSE} issued at {@link #T0}.
+   *
+   * @param owner     the owner
+   * @param lookupKey the lookup key
+   * @return the record
+   */
+  default R open(TokenOwner owner, String lookupKey) {
+    return newRecord(PURPOSE, owner, lookupKey, T0, T0.plus(TTL));
+  }
+
+  /**
+   * Issues one record of {@link #PURPOSE} and fails the test if the store refuses.
+   *
+   * @param store     the store
+   * @param owner     the owner
+   * @param lookupKey the lookup key
+   * @param rule      the sibling rule
+   * @return the number of retired siblings
+   */
+  default int issue(SingleUseTokenStore<R> store, TokenOwner owner, String lookupKey,
+                    SiblingRule rule) {
+    return store.issueReplacingOpen(owner, List.of(open(owner, lookupKey)), T0, rule)
+        .getOrThrow();
+  }
+
+  /**
+   * @param store     the store
+   * @param lookupKey the lookup key in {@link #PURPOSE}
+   * @return the stored state, or {@code null} when nothing is stored
+   */
+  default SingleUseState stateOf(SingleUseTokenStore<R> store, String lookupKey) {
+    return store.find(PURPOSE, lookupKey).map(SingleUseTokenRecord::state).orElse(null);
+  }
+
+  /**
+   * The capacity refusal of {@code result}, or a failed test.
+   *
+   * @param result the result of an issue
+   * @return the refusal
+   */
+  default TokenCapacityExceeded refusal(Result<Integer, TokenCapacityExceeded> result) {
+    if (result instanceof Result.Failure<Integer, TokenCapacityExceeded> failure) {
+      assertTrue(failure.error().code().endsWith("-capacity-exceeded"), failure.error().code());
+      return failure.error();
+    }
+    return fail("the store must refuse, was " + result);
+  }
+
+  // ---------------------------------------------------------------- issue
+
+  @Test
+  @DisplayName("issue stores the records OPEN and lists them as open")
+  default void issueStoresTheRecordsOpen() {
+    SingleUseTokenStore<R> store = newStore();
+    assertEquals(0, issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    R stored = store.find(PURPOSE, "a1").orElseThrow();
+    assertEquals(SingleUseState.OPEN, stored.state());
+    assertEquals(ALICE, stored.owner());
+    assertEquals(List.of("a1"),
+        store.openFor(ALICE, PURPOSE, T0).stream().map(SingleUseTokenRecord::lookupKey).toList());
+    assertTrue(store.find(OTHER_PURPOSE, "a1").isEmpty(), "a lookup key is scoped to its purpose");
+  }
+
+  @Test
+  @DisplayName("issue retires the owner's open siblings of the purpose and nothing else")
+  default void issueRetiresOpenSiblingsOnly() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    issue(store, ALICE, "a3", SiblingRule.NONE);
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "a3", T0, SiblingRule.NONE));
+    issue(store, BOB, "b1", SiblingRule.NONE);
+    store.issueReplacingOpen(ALICE_ELSEWHERE, List.of(open(ALICE_ELSEWHERE, "x1")), T0,
+        SiblingRule.NONE).getOrThrow();
+    store.issueReplacingOpen(ALICE,
+        List.of(newRecord(OTHER_PURPOSE, ALICE, "o1", T0, T0.plus(TTL))), T0,
+        SiblingRule.NONE).getOrThrow();
+
+    assertEquals(2, issue(store, ALICE, "a4", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a2"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a3"), "a consumed record stays consumed");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a4"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"), "another owner's record stays open");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "x1"),
+        "the same key in another tenant is another owner");
+    assertEquals(SingleUseState.OPEN, store.find(OTHER_PURPOSE, "o1").orElseThrow().state(),
+        "a record of another purpose stays open");
+  }
+
+  @Test
+  @DisplayName("RETIRE_ON_ISSUE retires on issue as well")
+  default void retireOnIssueRetiresOnIssue() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE);
+    assertEquals(1, issue(store, ALICE, "a2", SiblingRule.RETIRE_ON_ISSUE));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a2"));
+  }
+
+  @Test
+  @DisplayName("issue marks expired open siblings EXPIRED and does not count them as retired")
+  default void issueMarksExpiredSiblingsExpired() {
+    SingleUseTokenStore<R> store = newStore();
+    store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "a1", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+
+    Instant later = T0.plusSeconds(10);
+    int retired = store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "a3", later, later.plus(TTL))), later,
+        SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM).getOrThrow();
+
+    assertEquals(1, retired, "only the unexpired sibling counts as retired");
+    assertEquals(SingleUseState.EXPIRED, stateOf(store, "a1"),
+        "a sibling that expired at the issue time is EXPIRED, not RETIRED");
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a2"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a3"));
+    assertInstanceOf(ClaimOutcome.Expired.class,
+        store.claim(PURPOSE, "a1", later, SiblingRule.NONE));
+  }
+
+  @Test
+  @DisplayName("NONE leaves the owner's open siblings open")
+  default void ruleNoneLeavesSiblingsOpen() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    assertEquals(0, issue(store, ALICE, "a2", SiblingRule.NONE));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a1"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a2"));
+    assertEquals(2, store.openFor(ALICE, PURPOSE, T0).size());
+  }
+
+  @Test
+  @DisplayName("a generation of several records is stored in one step and replaces the last one")
+  default void generationReplacesTheLastGeneration() {
+    SingleUseTokenStore<R> store = newStore();
+    store.issueReplacingOpen(ALICE, List.of(open(ALICE, "g1-1"), open(ALICE, "g1-2"),
+        open(ALICE, "g1-3")), T0, SiblingRule.RETIRE_ON_ISSUE).getOrThrow();
+    assertEquals(3, store.openFor(ALICE, PURPOSE, T0).size());
+
+    int retired = store.issueReplacingOpen(ALICE, List.of(open(ALICE, "g2-1"),
+        open(ALICE, "g2-2")), T0, SiblingRule.RETIRE_ON_ISSUE).getOrThrow();
+
+    assertEquals(3, retired);
+    assertEquals(List.of("g2-1", "g2-2"), store.openFor(ALICE, PURPOSE, T0).stream()
+        .map(SingleUseTokenRecord::lookupKey).sorted().toList());
+  }
+
+  @Test
+  @DisplayName("issue rejects malformed input and a stored lookup key, and changes nothing")
+  default void issueRejectsMalformedInput() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    SiblingRule rule = SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM;
+
+    assertThrows(NullPointerException.class,
+        () -> store.issueReplacingOpen(null, List.of(open(ALICE, "n1")), T0, rule));
+    assertThrows(NullPointerException.class,
+        () -> store.issueReplacingOpen(ALICE, null, T0, rule));
+    assertThrows(NullPointerException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "n2")), null, rule));
+    assertThrows(NullPointerException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "n3")), T0, null));
+    assertThrows(IllegalArgumentException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(), T0, rule));
+    assertThrows(IllegalArgumentException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(BOB, "n4")), T0, rule),
+        "a record of another owner");
+    assertThrows(IllegalArgumentException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "n5"),
+            newRecord(OTHER_PURPOSE, ALICE, "n6", T0, T0.plus(TTL))), T0, rule),
+        "records of two purposes");
+    assertThrows(IllegalArgumentException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "n7"), open(ALICE, "n7")), T0,
+            rule), "a lookup key twice");
+    assertThrows(IllegalArgumentException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "n8")), T0.plus(TTL), rule),
+        "a record expired at issue");
+    assertThrows(IllegalArgumentException.class,
+        () -> store.issueReplacingOpen(ALICE,
+            List.of(open(ALICE, "n9").withState(SingleUseState.CONSUMED, 1)), T0, rule),
+        "a record that is not open");
+    assertThrows(IllegalStateException.class,
+        () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "n10"), open(ALICE, "a1")), T0,
+            rule), "a lookup key that is already stored");
+
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a1"), "the stored record is kept open");
+    for (String key : List.of("n1", "n2", "n3", "n5", "n7", "n8", "n9", "n10")) {
+      assertTrue(store.find(PURPOSE, key).isEmpty(), key + " was not stored");
+    }
+  }
+
+  // ---------------------------------------------------------------- claim
+
+  @Test
+  @DisplayName("a claim succeeds once; the second is AlreadyUsed")
+  default void claimSucceedsOnce() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    ClaimOutcome<R> first = store.claim(PURPOSE, "a1", T0.plusSeconds(1),
+        SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    ClaimOutcome<R> second = store.claim(PURPOSE, "a1", T0.plusSeconds(2),
+        SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    ClaimOutcome.Claimed<R> claimed = assertInstanceOf(ClaimOutcome.Claimed.class, first);
+    assertEquals(SingleUseState.CONSUMED, claimed.record().state());
+    assertEquals("a1", claimed.record().lookupKey());
+    assertEquals(0, claimed.retiredSiblings());
+    ClaimOutcome.AlreadyUsed<R> used = assertInstanceOf(ClaimOutcome.AlreadyUsed.class, second);
+    assertEquals(SingleUseState.CONSUMED, used.record().state());
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a1"));
+    assertTrue(store.openFor(ALICE, PURPOSE, T0).isEmpty());
+  }
+
+  @Test
+  @DisplayName("a claim of an unknown key, or of the key in another purpose, is Unknown")
+  default void claimOfAnUnknownKeyIsUnknown() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    assertInstanceOf(ClaimOutcome.Unknown.class,
+        store.claim(PURPOSE, "nope", T0, SiblingRule.NONE));
+    assertInstanceOf(ClaimOutcome.Unknown.class,
+        store.claim(OTHER_PURPOSE, "a1", T0, SiblingRule.NONE));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a1"));
+  }
+
+  @Test
+  @DisplayName("ER07-B acceptance 1: after a second request the first token is refused as retired")
+  default void displacedTokenIsRetired() {
+    SingleUseTokenStore<R> store = newStore();
+    SiblingRule rule = SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM;
+    issue(store, ALICE, "t1", rule);
+    issue(store, ALICE, "t2", rule);
+
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "t2", T0, rule));
+    ClaimOutcome.Retired<R> retired =
+        assertInstanceOf(ClaimOutcome.Retired.class, store.claim(PURPOSE, "t1", T0, rule));
+    assertEquals(SingleUseState.RETIRED, retired.record().state());
+  }
+
+  @Test
+  @DisplayName("RETIRE_ON_ISSUE_AND_CLAIM: a claim retires the owner's other open records")
+  default void claimRetiresSiblings() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    issue(store, ALICE, "a3", SiblingRule.NONE);
+    issue(store, BOB, "b1", SiblingRule.NONE);
+
+    ClaimOutcome.Claimed<R> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
+        store.claim(PURPOSE, "a2", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+
+    assertEquals(2, claimed.retiredSiblings());
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a3"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"), "another owner's record stays open");
+    assertInstanceOf(ClaimOutcome.Retired.class,
+        store.claim(PURPOSE, "a3", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+  }
+
+  @Test
+  @DisplayName("RETIRE_ON_ISSUE and NONE: a claim leaves the other records of the generation open")
+  default void claimLeavesTheGenerationOpen() {
+    for (SiblingRule rule : List.of(SiblingRule.RETIRE_ON_ISSUE, SiblingRule.NONE)) {
+      SingleUseTokenStore<R> store = newStore();
+      store.issueReplacingOpen(ALICE, List.of(open(ALICE, "c1"), open(ALICE, "c2"),
+          open(ALICE, "c3")), T0, rule).getOrThrow();
+
+      ClaimOutcome.Claimed<R> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
+          store.claim(PURPOSE, "c2", T0, rule), rule.name());
+
+      assertEquals(0, claimed.retiredSiblings(), rule.name());
+      assertEquals(SingleUseState.OPEN, stateOf(store, "c1"), rule.name());
+      assertEquals(SingleUseState.OPEN, stateOf(store, "c3"), rule.name());
+      assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "c3", T0, rule),
+          rule.name());
+    }
+  }
+
+  @Test
+  @DisplayName("a claim at or after the expiry is Expired and marks the record EXPIRED")
+  default void claimAfterExpiryIsExpired() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    issue(store, BOB, "b1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    ClaimOutcome.Expired<R> atExpiry = assertInstanceOf(ClaimOutcome.Expired.class,
+        store.claim(PURPOSE, "a1", T0.plus(TTL), SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertEquals(SingleUseState.EXPIRED, atExpiry.record().state());
+    assertEquals(SingleUseState.EXPIRED, stateOf(store, "a1"));
+    assertInstanceOf(ClaimOutcome.Expired.class,
+        store.claim(PURPOSE, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
+        "an expired record stays expired, whatever the clock says");
+
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "b1",
+        T0.plus(TTL).minusMillis(1), SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
+        "a millisecond before the expiry the record still works");
+  }
+
+  @Test
+  @DisplayName("every state change increases the version by one")
+  default void stateChangesIncreaseTheVersion() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    long issued = store.find(PURPOSE, "a1").orElseThrow().version();
+
+    store.claim(PURPOSE, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    assertEquals(issued + 1, store.find(PURPOSE, "a1").orElseThrow().version());
+    assertEquals(issued + 1, store.find(PURPOSE, "a2").orElseThrow().version());
+  }
+
+  // ---------------------------------------------------------------- retire, open, purge
+
+  @Test
+  @DisplayName("retireOpen retires the owner's open records; expired ones become EXPIRED")
+  default void retireOpenRetiresOpenRecords() {
+    SingleUseTokenStore<R> store = newStore();
+    store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "short", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    store.claim(PURPOSE, "a2", T0, SiblingRule.NONE);
+    issue(store, BOB, "b1", SiblingRule.NONE);
+
+    assertEquals(1, store.retireOpen(ALICE, PURPOSE, T0.plusSeconds(10)));
+
+    assertEquals(SingleUseState.EXPIRED, stateOf(store, "short"));
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "a1"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "a2"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"));
+    assertEquals(0, store.retireOpen(ALICE, PURPOSE, T0), "nothing open is left");
+  }
+
+  @Test
+  @DisplayName("openFor lists the owner's open, unexpired records of the purpose only")
+  default void openForListsRedeemableRecords() {
+    SingleUseTokenStore<R> store = newStore();
+    store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "short", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+    store.claim(PURPOSE, "a2", T0, SiblingRule.NONE);
+    store.issueReplacingOpen(ALICE_ELSEWHERE, List.of(open(ALICE_ELSEWHERE, "x1")), T0,
+        SiblingRule.NONE).getOrThrow();
+
+    assertEquals(List.of("a1", "short"), store.openFor(ALICE, PURPOSE, T0.plusSeconds(9))
+        .stream().map(SingleUseTokenRecord::lookupKey).sorted().toList());
+    assertEquals(List.of("a1"), store.openFor(ALICE, PURPOSE, T0.plusSeconds(10)).stream()
+        .map(SingleUseTokenRecord::lookupKey).toList());
+    assertEquals(List.of("x1"), store.openFor(ALICE_ELSEWHERE, PURPOSE, T0).stream()
+        .map(SingleUseTokenRecord::lookupKey).toList());
+    assertTrue(store.openFor(ALICE, OTHER_PURPOSE, T0).isEmpty());
+    assertTrue(store.openFor(CAROL, PURPOSE, T0).isEmpty());
+  }
+
+  @Test
+  @DisplayName("purgeExpired removes the expired records of every state and keeps the others")
+  default void purgeExpiredRemovesExpiredRecords() {
+    SingleUseTokenStore<R> store = newStore();
+    store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "short-open", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    store.issueReplacingOpen(ALICE, List.of(
+        newRecord(PURPOSE, ALICE, "short-used", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    store.claim(PURPOSE, "short-used", T0, SiblingRule.NONE);
+    store.issueReplacingOpen(BOB, List.of(
+        newRecord(OTHER_PURPOSE, BOB, "short-other", T0, T0.plusSeconds(10))), T0,
+        SiblingRule.NONE).getOrThrow();
+    issue(store, ALICE, "long-open", SiblingRule.NONE);
+    issue(store, BOB, "long-used", SiblingRule.NONE);
+    store.claim(PURPOSE, "long-used", T0, SiblingRule.NONE);
+
+    assertEquals(0, store.purgeExpired(T0.plusSeconds(9)));
+    assertEquals(3, store.purgeExpired(T0.plusSeconds(10)));
+
+    assertTrue(store.find(PURPOSE, "short-open").isEmpty());
+    assertTrue(store.find(PURPOSE, "short-used").isEmpty());
+    assertTrue(store.find(OTHER_PURPOSE, "short-other").isEmpty());
+    assertEquals(SingleUseState.OPEN, stateOf(store, "long-open"));
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "long-used"),
+        "a consumed record is kept until it expires, so a replay is still recognised");
+    assertInstanceOf(ClaimOutcome.Unknown.class,
+        store.claim(PURPOSE, "short-open", T0, SiblingRule.NONE));
+  }
+
+  // ---------------------------------------------------------------- races
+
+  @Test
+  @DisplayName("ER07-B acceptance 2: 32 overlapping issues for one owner leave exactly one open")
+  default void concurrentIssuesLeaveExactlyOneOpen() throws Exception {
+    for (int run = 0; run < 10; run++) {
+      SingleUseTokenStore<R> store = newStore();
+      String prefix = "r" + run + "-t";
+      List<Integer> retired = ContractRace.run(RACE_THREADS, i -> () -> issue(store, ALICE,
+          prefix + i, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+      assertEquals(1, store.openFor(ALICE, PURPOSE, T0).size(),
+          "run " + run + ": exactly one record stays open");
+      assertEquals(RACE_THREADS - 1, retired.stream().mapToInt(Integer::intValue).sum(),
+          "run " + run + ": every record but one was retired exactly once");
+      for (int i = 0; i < RACE_THREADS; i++) {
+        assertTrue(store.find(PURPOSE, prefix + i).isPresent(), "every call stored its record");
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("ER07-B acceptance 2: 32 overlapping claims of one token succeed exactly once")
+  default void concurrentClaimsSucceedOnce() throws Exception {
+    for (int run = 0; run < 10; run++) {
+      SingleUseTokenStore<R> store = newStore();
+      String key = "r" + run;
+      issue(store, ALICE, key, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+      List<ClaimOutcome<R>> outcomes = ContractRace.run(RACE_THREADS, i -> () ->
+          store.claim(PURPOSE, key, T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+      long claimed = outcomes.stream().filter(o -> o instanceof ClaimOutcome.Claimed).count();
+      long used = outcomes.stream().filter(o -> o instanceof ClaimOutcome.AlreadyUsed).count();
+      assertEquals(1, claimed, "run " + run + ": exactly one claim succeeds");
+      assertEquals(RACE_THREADS - 1, used, "run " + run + ": every other claim sees a replay");
+    }
+  }
+
+  @Test
+  @DisplayName("overlapping claims of different siblings: one succeeds, the others are retired")
+  default void concurrentSiblingClaimsSucceedOnce() throws Exception {
+    for (int run = 0; run < 10; run++) {
+      SingleUseTokenStore<R> store = newStore();
+      String prefix = "r" + run + "-s";
+      for (int i = 0; i < RACE_THREADS; i++) {
+        issue(store, ALICE, prefix + i, SiblingRule.NONE);
+      }
+      List<ClaimOutcome<R>> outcomes = ContractRace.run(RACE_THREADS, i -> () ->
+          store.claim(PURPOSE, prefix + i, T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+      long claimed = outcomes.stream().filter(o -> o instanceof ClaimOutcome.Claimed).count();
+      long retired = outcomes.stream().filter(o -> o instanceof ClaimOutcome.Retired).count();
+      assertEquals(1, claimed, "run " + run + ": exactly one sibling is redeemed");
+      assertEquals(RACE_THREADS - 1, retired, "run " + run + ": the others were retired by it");
+      assertTrue(store.openFor(ALICE, PURPOSE, T0).isEmpty());
+    }
+  }
+
+  @Test
+  @DisplayName("overlapping issues of different owners into the last free slot: exactly one fits")
+  default void concurrentIssuesIntoTheLastSlotAdmitOne() throws Exception {
+    int bound = 4;
+    for (int run = 0; run < 10; run++) {
+      SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(bound));
+      for (int i = 0; i < bound - 1; i++) {
+        issue(store, TokenOwner.of("filler-" + i), "r" + run + "-f" + i,
+            SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+      }
+      String prefix = "r" + run + "-k";
+      List<Result<Integer, TokenCapacityExceeded>> results = ContractRace.run(RACE_THREADS,
+          i -> () -> {
+            TokenOwner owner = TokenOwner.of("racer-" + i);
+            return store.issueReplacingOpen(owner, List.of(open(owner, prefix + i)), T0,
+                SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+          });
+      long admitted = results.stream().filter(Result::isSuccess).count();
+      assertEquals(1, admitted, "run " + run + ": exactly one issue takes the last free slot");
+      for (Result<Integer, TokenCapacityExceeded> result : results) {
+        if (result.isFailure()) {
+          assertEquals(TokenCapacityExceeded.Scope.STORE, refusal(result).scope());
+        }
+      }
+      long stored = 0;
+      for (int i = 0; i < RACE_THREADS; i++) {
+        if (store.find(PURPOSE, prefix + i).isPresent()) {
+          stored++;
+        }
+      }
+      assertEquals(1, stored, "run " + run + ": the store never grows past its bound");
+      for (int i = 0; i < bound - 1; i++) {
+        assertEquals(SingleUseState.OPEN, stateOf(store, "r" + run + "-f" + i),
+            "run " + run + ": no foreign record was displaced");
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- capacity
+
+  @Test
+  @DisplayName("ER07-B acceptance 3: a full store refuses and changes nothing")
+  default void fullStoreRefusesAndChangesNothing() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(2));
+    issue(store, BOB, "b1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    issue(store, CAROL, "c1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    TokenCapacityExceeded refused = refusal(store.issueReplacingOpen(ALICE,
+        List.of(open(ALICE, "a1")), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+
+    assertEquals(TokenCapacityExceeded.Scope.STORE, refused.scope());
+    assertTrue(store.find(PURPOSE, "a1").isEmpty(), "nothing was stored");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"), "no foreign record was displaced");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "c1"), "no foreign record was displaced");
+  }
+
+  @Test
+  @DisplayName("ER07-B acceptance 3: a full store lets an owner replace its open token")
+  default void fullStoreLetsAnOwnerReplaceItsOpenToken() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(2));
+    issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    issue(store, BOB, "b1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    assertEquals(1, issue(store, ALICE, "a2", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a2"));
+    assertNotEquals(SingleUseState.OPEN, stateOf(store, "a1"), "the older token is retired or purged");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b1"), "another owner's token stays");
+  }
+
+  @Test
+  @DisplayName("a full store with an owner's open token refuses a rule that does not retire it")
+  default void fullStoreRefusesAnOwnerThatKeepsItsToken() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(2));
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, BOB, "b1", SiblingRule.NONE);
+
+    TokenCapacityExceeded refused = refusal(store.issueReplacingOpen(ALICE,
+        List.of(open(ALICE, "a2")), T0, SiblingRule.NONE));
+
+    assertEquals(TokenCapacityExceeded.Scope.STORE, refused.scope());
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a1"));
+    assertTrue(store.find(PURPOSE, "a2").isEmpty());
+  }
+
+  @Test
+  @DisplayName("a full store makes room by purging consumed, retired and expired records")
+  default void fullStorePurgesDeadRecords() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(3));
+    issue(store, BOB, "b1", SiblingRule.NONE);
+    store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+    store.issueReplacingOpen(CAROL, List.of(
+        newRecord(PURPOSE, CAROL, "c1", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
+        .getOrThrow();
+    issue(store, CAROL, "c2", SiblingRule.NONE);
+    store.retireOpen(CAROL, PURPOSE, T0);
+
+    Result<Integer, TokenCapacityExceeded> generation = store.issueReplacingOpen(ALICE,
+        List.of(newRecord(PURPOSE, ALICE, "a1", T0.plusSeconds(10), T0.plus(TTL)),
+            newRecord(PURPOSE, ALICE, "a2", T0.plusSeconds(10), T0.plus(TTL)),
+            newRecord(PURPOSE, ALICE, "a3", T0.plusSeconds(10), T0.plus(TTL))),
+        T0.plusSeconds(10), SiblingRule.RETIRE_ON_ISSUE);
+
+    assertTrue(generation.isSuccess(), () -> "dead records make room, was " + generation);
+    assertEquals(3, store.openFor(ALICE, PURPOSE, T0.plusSeconds(10)).size());
+  }
+
+  @Test
+  @DisplayName("a store with room keeps consumed and retired records")
+  default void storeWithRoomKeepsClosedRecords() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(3));
+    issue(store, BOB, "b1", SiblingRule.NONE);
+    store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+    issue(store, CAROL, "c1", SiblingRule.NONE);
+    store.retireOpen(CAROL, PURPOSE, T0);
+
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+
+    assertEquals(SingleUseState.CONSUMED, stateOf(store, "b1"), "a replay is still recognised");
+    assertEquals(SingleUseState.RETIRED, stateOf(store, "c1"), "a displaced link is still known");
+  }
+
+  @Test
+  @DisplayName("a generation larger than the free room is refused as a whole")
+  default void generationLargerThanTheRoomIsRefused() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(3));
+    issue(store, BOB, "b1", SiblingRule.NONE);
+
+    TokenCapacityExceeded refused = refusal(store.issueReplacingOpen(ALICE,
+        List.of(open(ALICE, "a1"), open(ALICE, "a2"), open(ALICE, "a3")), T0,
+        SiblingRule.RETIRE_ON_ISSUE));
+
+    assertEquals(TokenCapacityExceeded.Scope.STORE, refused.scope());
+    for (String key : List.of("a1", "a2", "a3")) {
+      assertTrue(store.find(PURPOSE, key).isEmpty(), key + " was not stored");
+    }
+    assertTrue(store.issueReplacingOpen(ALICE, List.of(open(ALICE, "a4"), open(ALICE, "a5")),
+        T0, SiblingRule.RETIRE_ON_ISSUE).isSuccess(), "a generation that fits is stored");
+  }
+
+  @Test
+  @DisplayName("a bound per owner refuses the owner, not the others, and frees up on redemption")
+  default void ownerBoundRefusesTheOwnerOnly() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newOwnerBoundedStore(2));
+    issue(store, ALICE, "a1", SiblingRule.NONE);
+    issue(store, ALICE, "a2", SiblingRule.NONE);
+
+    TokenCapacityExceeded refused = refusal(store.issueReplacingOpen(ALICE,
+        List.of(open(ALICE, "a3")), T0, SiblingRule.NONE));
+
+    assertEquals(TokenCapacityExceeded.Scope.OWNER, refused.scope());
+    assertTrue(store.find(PURPOSE, "a3").isEmpty());
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a1"));
+    assertEquals(SingleUseState.OPEN, stateOf(store, "a2"));
+    assertEquals(0, issue(store, BOB, "b1", SiblingRule.NONE), "another owner is admitted");
+    assertEquals(0, store.issueReplacingOpen(ALICE,
+        List.of(newRecord(OTHER_PURPOSE, ALICE, "o1", T0, T0.plus(TTL))), T0, SiblingRule.NONE)
+        .getOrThrow(), "the bound is per purpose");
+
+    store.claim(PURPOSE, "a1", T0, SiblingRule.NONE);
+    assertEquals(0, issue(store, ALICE, "a3", SiblingRule.NONE), "a redeemed record frees a slot");
+    assertEquals(2, issue(store, ALICE, "a4", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
+        "replacing the open records is within the bound");
+  }
+
+  // ---------------------------------------------------------------- restart
+
+  @Test
+  @DisplayName("open, consumed and retired records survive a restart")
+  default void recordsSurviveARestart() {
+    SingleUseTokenStore<R> store = newStore();
+    issue(store, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    issue(store, ALICE, "a2", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    issue(store, BOB, "b1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    store.claim(PURPOSE, "b1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+    SingleUseTokenStore<R> restarted =
+        StoreRestart.requireRestarted(store, reopen(store), processScoped());
+
+    assertInstanceOf(ClaimOutcome.Retired.class,
+        restarted.claim(PURPOSE, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
+        restarted.claim(PURPOSE, "b1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertInstanceOf(ClaimOutcome.Claimed.class,
+        restarted.claim(PURPOSE, "a2", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
+        restarted.claim(PURPOSE, "a2", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+  }
+}
