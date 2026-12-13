@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.webauthn;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
 import java.util.List;
 import java.util.Objects;
@@ -33,7 +34,8 @@ import java.util.Objects;
  * @param userHandle          the account's handle at this relying party
  * @param userName            account name shown by the authenticator (WebAuthn {@code user.name})
  * @param displayName         display name shown by the authenticator
- * @param acceptedKeys        which keys are accepted
+ * @param acceptedKeys        which keys are accepted; attested hardware that asks for the FIDO
+ *                            Metadata Service is refused until that check is implemented
  * @param userVerification    UV requirement
  * @param discoverable        whether a discoverable credential (resident key) is required, as
  *                            needed for passwordless sign-in; otherwise it is preferred
@@ -64,6 +66,13 @@ public record RegistrationStart(String bindingKey,
     }
     if (userName.isBlank()) {
       throw new IllegalArgumentException("userName must not be blank");
+    }
+    if (acceptedKeys instanceof AcceptedKeyClass.AttestedHardware hardware
+        && hardware.consultMetadataService()) {
+      // fail closed: the FIDO Metadata Service check is a later work package (open point 13);
+      // a rule that asks for it must not be served by a ceremony that silently skips it
+      throw new IllegalArgumentException("webauthn/mds-not-available: the key class asks for "
+          + "the FIDO Metadata Service, which this module does not consult yet");
     }
     existingCredentials = List.copyOf(existingCredentials);
   }

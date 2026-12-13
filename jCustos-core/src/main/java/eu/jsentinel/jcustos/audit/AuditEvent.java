@@ -28,6 +28,12 @@ import java.time.Instant;
  * <p>
  * Every variant carries a non-{@code null} {@link #timestamp() timestamp}
  * captured at the moment the event was created.
+ * <p>
+ * <strong>Implementers of an exhaustive {@code switch}:</strong> 00.86.00
+ * adds the sealed group {@link MultiFactorAuditEvent} (security keys, TOTP,
+ * recovery codes, enrolment links, emergency access, step-up, OIDC bridge).
+ * One case for the group or one case per record keeps the {@code switch}
+ * exhaustive.
  *
  * @see AuditSink
  */
@@ -50,7 +56,8 @@ public sealed interface AuditEvent
             CredentialVerificationSucceeded,
             CredentialVerificationFailed,
             CredentialRehashed,
-            CredentialStatusChanged {
+            CredentialStatusChanged,
+            MultiFactorAuditEvent {
 
   /** The UTC instant at which this event was created. Never {@code null}. */
   Instant timestamp();

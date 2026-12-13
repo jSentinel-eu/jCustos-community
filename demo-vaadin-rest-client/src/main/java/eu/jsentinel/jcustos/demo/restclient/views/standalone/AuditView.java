@@ -261,6 +261,8 @@ public class AuditView extends Composite<VerticalLayout> {
       case eu.jsentinel.jcustos.audit.CredentialVerificationFailed e -> e.username();
       case eu.jsentinel.jcustos.audit.CredentialRehashed e -> e.username();
       case eu.jsentinel.jcustos.audit.CredentialStatusChanged e -> e.username();
+      // 00.86.00: security keys, TOTP, recovery codes, enrolment links, step-up, bridge
+      case eu.jsentinel.jcustos.audit.MultiFactorAuditEvent e -> nullToDash(e.subjectId());
     };
   }
 
@@ -345,6 +347,12 @@ public class AuditView extends Composite<VerticalLayout> {
           "from=" + e.fromStatus().name()
               + " to=" + e.toStatus().name()
               + " reason=" + nullToDash(e.reason());
+      // 00.86.00: the records list their own fields; the subject is in its own column
+      case eu.jsentinel.jcustos.audit.MultiFactorAuditEvent e -> e.auditFields().entrySet()
+          .stream()
+          .filter(field -> !"subject".equals(field.getKey()))
+          .map(field -> field.getKey() + "=" + field.getValue())
+          .collect(java.util.stream.Collectors.joining(" "));
     };
   }
 

@@ -375,6 +375,10 @@ public final class LoggingAuditSink implements AuditSink {
         appendField(sb, "to", e.toStatus().name());
         appendField(sb, "reason", e.reason());
       }
+      // 00.86.00: every record of the group lists its own fields in a fixed order; the
+      // session is already a SessionRef and a key only a SecurityKeyRef
+      case MultiFactorAuditEvent e ->
+          e.auditFields().forEach((key, value) -> appendField(sb, key, value));
     }
     // R5 (JS-SEC-066): last, so the fields before it keep their positions
     appendField(sb, "corr", AuditCorrelation.current().orElse(null));

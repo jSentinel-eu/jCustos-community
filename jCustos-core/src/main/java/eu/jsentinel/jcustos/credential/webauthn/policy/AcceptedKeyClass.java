@@ -14,7 +14,7 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.webauthn;
+package eu.jsentinel.jcustos.credential.webauthn.policy;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
@@ -23,8 +23,13 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Which keys a registration accepts (Architecture 4.2, 6.4). Ordered by strictness:
- * {@link AttestedHardware} &gt; {@link DeviceBound} &gt; {@link AnyAuthenticator}.
+ * Which keys a role accepts (Architecture 4.2 and 6.4 of 00.86.00, decision WebAuthn-3 c).
+ * Ordered by strictness: {@link AttestedHardware} &gt; {@link DeviceBound} &gt;
+ * {@link AnyAuthenticator}; two {@link AttestedHardware} classes merge to the intersection of
+ * their allow lists.
+ *
+ * <p>Moved from the {@code jCustos-webauthn} spike (S1) to the core in S2a; the ceremonies use
+ * this type.</p>
  *
  * @since 00.86.00
  */
@@ -34,8 +39,7 @@ public sealed interface AcceptedKeyClass {
   /**
    * Any authenticator, synchronised passkeys included. The options ask for
    * {@code attestation=none} (data minimisation); an attestation that is sent anyway is
-   * checked for consistency but not for trust. A format the module cannot check
-   * ({@code android-safetynet}, unknown formats) is refused.
+   * checked for consistency but not for trust.
    */
   record AnyAuthenticator() implements AcceptedKeyClass {
   }
@@ -49,18 +53,17 @@ public sealed interface AcceptedKeyClass {
 
   /**
    * Hardware keys of known models: device-bound (BE = 0), attestation {@code direct} with a
-   * certificate chain ({@code packed} with x5c, {@code fido-u2f}, {@code tpm}) that ends in a
-   * trust anchor of {@link WebAuthnConfiguration#attestationTrustAnchors()}, and the AAGUID
-   * of the model on the allow list. Self attestation and {@code none} are refused.
+   * certificate chain that ends in a configured trust anchor, and the AAGUID of the model on
+   * the allow list. Self attestation and {@code none} are refused.
    *
-   * <p>{@code fido-u2f} authenticators report no AAGUID; with an AAGUID allow list they are
-   * therefore refused (decision S1-D3). Consulting the FIDO Metadata Service is a later work
-   * package.</p>
-   *
-   * @param aaguidAllowList the authenticator models accepted; not empty
+   * @param aaguidAllowList        the authenticator models accepted; not empty
+   * @param consultMetadataService whether the FIDO Metadata Service is consulted in addition
+   *                               (optional, open point 13)
    */
-  record AttestedHardware(Set<UUID> aaguidAllowList) implements AcceptedKeyClass {
+  record AttestedHardware(Set<UUID> aaguidAllowList, boolean consultMetadataService)
+      implements AcceptedKeyClass {
 
+    /** Validates the allow list and copies it. */
     public AttestedHardware {
       Objects.requireNonNull(aaguidAllowList, "aaguidAllowList must not be null");
       if (aaguidAllowList.isEmpty()) {
@@ -68,6 +71,15 @@ public sealed interface AcceptedKeyClass {
             + "attested hardware needs at least one AAGUID on the allow list");
       }
       aaguidAllowList = Set.copyOf(aaguidAllowList);
+    }
+
+    /**
+     * Attested hardware without the FIDO Metadata Service.
+     *
+     * @param aaguidAllowList the authenticator models accepted; not empty
+     */
+    public AttestedHardware(Set<UUID> aaguidAllowList) {
+      this(aaguidAllowList, false);
     }
   }
 
@@ -78,5 +90,19 @@ public sealed interface AcceptedKeyClass {
    */
   default boolean requiresDeviceBound() {
     return !(this instanceof AnyAuthenticator);
+  }
+
+  /**
+   * The rank used by the merge.
+   *
+   * @return 2 for {@link AttestedHardware}, 1 for {@link DeviceBound}, 0 for
+   *     {@link AnyAuthenticator}
+   */
+  default int strictness() {
+    return switch (this) {
+      case AttestedHardware ignored -> 2;
+      case DeviceBound ignored -> 1;
+      case AnyAuthenticator ignored -> 0;
+    };
   }
 }

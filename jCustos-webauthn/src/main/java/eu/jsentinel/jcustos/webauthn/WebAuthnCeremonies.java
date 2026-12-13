@@ -64,6 +64,8 @@ import com.webauthn4j.verifier.attestation.trustworthiness.certpath.DefaultCertP
 import com.webauthn4j.verifier.attestation.trustworthiness.certpath.NullCertPathTrustworthinessVerifier;
 import com.webauthn4j.verifier.attestation.trustworthiness.self.DefaultSelfAttestationTrustworthinessVerifier;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -382,7 +384,7 @@ public final class WebAuthnCeremonies implements HasLogger {
   }
 
   private WebAuthnManager managerFor(AcceptedKeyClass acceptedKeys) {
-    if (acceptedKeys instanceof AcceptedKeyClass.AttestedHardware(Set<UUID> allowList)) {
+    if (acceptedKeys instanceof AcceptedKeyClass.AttestedHardware(Set<UUID> allowList, boolean mds)) {
       return new WebAuthnManager(
           List.of(new PackedAttestationStatementVerifier(),
               new FIDOU2FAttestationStatementVerifier(),

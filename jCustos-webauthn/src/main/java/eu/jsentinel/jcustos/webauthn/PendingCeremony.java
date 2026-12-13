@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.webauthn;
 
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
+
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Objects;

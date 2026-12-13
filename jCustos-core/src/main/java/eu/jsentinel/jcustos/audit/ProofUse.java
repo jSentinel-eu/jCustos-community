@@ -14,26 +14,22 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.webauthn;
+package eu.jsentinel.jcustos.audit;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 /**
- * What the attestation of a key proved at registration (Architecture 3.1). Only the result is
- * kept, never the raw attestation (open point 12).
+ * What a security-key or TOTP proof was given for, as recorded by the
+ * {@link MultiFactorAuditEvent} records.
  *
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
-public enum AttestationTrust {
-  /** No attestation ({@code none}): nothing is known about the authenticator model. */
-  NONE,
-  /** Self attestation: signed with the credential key itself, no statement about the model. */
-  SELF,
-  /** A certificate chain was presented and its signature checked, but not against a trust anchor. */
-  UNVERIFIED_CHAIN,
-  /** The chain ends in a configured trust anchor and the AAGUID is on the allow list. */
-  TRUSTED_ANCHOR,
-  /** As {@link #TRUSTED_ANCHOR}, additionally confirmed by the FIDO Metadata Service (later work package). */
-  METADATA_VERIFIED
+public enum ProofUse {
+  /** After the password, as the second factor of a sign-in. */
+  SECOND_FACTOR,
+  /** As the only factor of a sign-in (discoverable credential); security keys only. */
+  PASSWORDLESS,
+  /** As a fresh proof in a running session (step-up). */
+  STEP_UP
 }

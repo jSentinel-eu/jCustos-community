@@ -1919,6 +1919,16 @@ public final class DemoHandlers {
         map.put("toStatus", e.toStatus().name());
         map.put("reason", e.reason());
       }
+      // 00.86.00: security keys, TOTP, recovery codes, enrolment links, step-up, bridge;
+      // the records list their own fields in a fixed order
+      case eu.jsentinel.jcustos.audit.MultiFactorAuditEvent e -> {
+        map.put("subjectId", e.subjectId());
+        e.auditFields().forEach((key, value) -> {
+          if (!"subject".equals(key)) {
+            map.put(key, value);
+          }
+        });
+      }
     }
     return map;
   }

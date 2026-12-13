@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.webauthn;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 
 import java.net.URI;

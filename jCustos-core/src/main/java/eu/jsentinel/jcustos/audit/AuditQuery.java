@@ -137,6 +137,7 @@ public record AuditQuery(
       case CredentialVerificationFailed e -> e.username();
       case CredentialRehashed e -> e.username();
       case CredentialStatusChanged e -> e.username();
+      case MultiFactorAuditEvent e -> e.subjectId();
     };
   }
 }

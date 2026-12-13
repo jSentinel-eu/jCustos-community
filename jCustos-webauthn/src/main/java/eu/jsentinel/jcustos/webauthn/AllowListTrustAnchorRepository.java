@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.webauthn;
 
 import com.webauthn4j.anchor.TrustAnchorRepository;
 import com.webauthn4j.data.attestation.authenticator.AAGUID;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
 import java.security.cert.TrustAnchor;
 import java.util.Set;

@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.webauthn;
 
 import com.webauthn4j.data.attestation.statement.AttestationCertificate;
 import com.webauthn4j.verifier.exception.CertificateException;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

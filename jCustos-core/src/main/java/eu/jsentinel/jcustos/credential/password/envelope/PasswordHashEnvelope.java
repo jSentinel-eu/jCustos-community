@@ -48,7 +48,9 @@ import java.util.Optional;
  * skeleton is printed.</p>
  *
  * @param formatVersion  envelope wire format
- * @param credentialType always {@link CredentialType#PASSWORD} in Phase 1a
+ * @param credentialType {@link CredentialType#PASSWORD}, or since 00.86.00
+ *                       {@link CredentialType#RECOVERY_CODE} for the hashes of
+ *                       recovery codes; never {@link CredentialType#WEBAUTHN}
  * @param algorithm      canonical algorithm identifier, e.g.
  *                       {@code "PBKDF2WithHmacSHA256"}
  * @param providerId     logical provider identifier, e.g.
@@ -75,6 +77,11 @@ public record PasswordHashEnvelope(
   public PasswordHashEnvelope {
     Objects.requireNonNull(formatVersion, "formatVersion");
     Objects.requireNonNull(credentialType, "credentialType");
+    if (credentialType == CredentialType.WEBAUTHN) {
+      // 00.86.00: the server keeps a public key, never a hash, for a WebAuthn credential;
+      // an envelope with this type is refused, as it was before the constant existed
+      throw new IllegalArgumentException("credentialType WEBAUTHN is never hashed");
+    }
     Objects.requireNonNull(algorithm, "algorithm");
     if (algorithm.isBlank()) {
       throw new IllegalArgumentException("algorithm must not be blank");

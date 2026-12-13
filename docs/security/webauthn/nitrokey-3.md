@@ -5,7 +5,8 @@ confirmed with a physical key: that is step 0 of the manual acceptance
 (architecture of 00.86.00, section 9).
 
 This page lists the identifiers a relying party needs to accept the Nitrokey 3
-under the key class `AcceptedKeyClass.AttestedHardware` of `jCustos-webauthn`:
+under the key class `AcceptedKeyClass.AttestedHardware` (package
+`eu.jsentinel.jcustos.credential.webauthn.policy` of `jCustos-core` since S2a):
 the AAGUIDs for the allow list and the certificates for the trust anchors.
 Nothing here is written from memory; every value names its source, and
 `NitrokeyThreeAttestationTest` in `jCustos-webauthn` checks the AAGUIDs and
@@ -102,6 +103,11 @@ AcceptedKeyClass nitrokey3 = new AcceptedKeyClass.AttestedHardware(Set.of(
     UUID.fromString("ec99db19-cd1f-4c06-a2a9-940f17a6a30b"),   // NK3 xN
     UUID.fromString("2cd2f727-f6ca-44da-8f48-5c2e5da000a2"))); // NK3 AM
 ```
+
+The role rule `RoleSecurityKeyRule.required(role, aaguids)` builds the same key class
+for a role with a hardware requirement. Asking for the FIDO Metadata Service
+(`new AcceptedKeyClass.AttestedHardware(aaguids, true)`) is refused by the ceremonies
+with `webauthn/mds-not-available` until that check exists.
 
 With this configuration a registration is accepted only if the key is
 device-bound (BE flag 0), the attestation is `packed` with a certificate that

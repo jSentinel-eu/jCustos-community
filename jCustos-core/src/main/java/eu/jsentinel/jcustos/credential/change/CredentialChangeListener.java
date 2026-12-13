@@ -54,7 +54,10 @@ import java.util.Optional;
  * <p><strong>Implementers:</strong> {@link Cause} gained values in 00.84.30. A
  * listener that switches over it exhaustively has to handle
  * {@link Cause#ACCOUNT_DISABLED}, {@link Cause#ACCOUNT_LOCKED} and
- * {@link Cause#ACCOUNT_COMPROMISED}.</p>
+ * {@link Cause#ACCOUNT_COMPROMISED}. 00.86.00 added
+ * {@link Cause#SECURITY_KEYS_RESET}, {@link Cause#SECURITY_KEY_REMOVED} and
+ * {@link Cause#TOTP_RESET} for the second factors: a lost or reset factor must
+ * not leave the sessions and tokens alive that were obtained with it.</p>
  *
  * @since 00.84.00
  */
@@ -88,7 +91,29 @@ public interface CredentialChangeListener {
      *
      * @since 00.84.30
      */
-    ACCOUNT_COMPROMISED;
+    ACCOUNT_COMPROMISED,
+    /**
+     * An administrator reset all security keys of the account (Architecture
+     * 5.8 of 00.86.00): every key is revoked and an enrolment link issued.
+     *
+     * @since 00.86.00
+     */
+    SECURITY_KEYS_RESET,
+    /**
+     * A security key was removed from the account, by its owner or by an
+     * administrator (Architecture 5.6 of 00.86.00), for example because it was
+     * lost.
+     *
+     * @since 00.86.00
+     */
+    SECURITY_KEY_REMOVED,
+    /**
+     * An administrator removed the TOTP credential of the account (TOTP
+     * concept A.5 of 00.86.00).
+     *
+     * @since 00.86.00
+     */
+    TOTP_RESET;
 
     /**
      * @param status the status an account was moved to; non-null

@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.webauthn;
 
+import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -141,6 +143,16 @@ class WebAuthnValueTypesTest {
     assertFalse(registration.toString().contains("secret-session-id"));
     assertThrows(IllegalArgumentException.class, () -> new RegistrationStart(" ", alice, "alice", "Alice",
         new AcceptedKeyClass.AnyAuthenticator(), UserVerification.PREFERRED, false, List.of()));
+    // S2a: the core key class can ask for the FIDO Metadata Service, which this module does not
+    // consult yet - the registration fails closed instead of skipping the check
+    IllegalArgumentException mds = assertThrows(IllegalArgumentException.class,
+        () -> new RegistrationStart("s", alice, "alice", "Alice",
+            new AcceptedKeyClass.AttestedHardware(Set.of(UUID.randomUUID()), true),
+            UserVerification.REQUIRED, false, List.of()));
+    assertTrue(mds.getMessage().startsWith("webauthn/mds-not-available"));
+    new RegistrationStart("s", alice, "alice", "Alice",
+        new AcceptedKeyClass.AttestedHardware(Set.of(UUID.randomUUID()), false),
+        UserVerification.REQUIRED, false, List.of());
   }
 
   @Test
