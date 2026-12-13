@@ -61,6 +61,19 @@ For the credential pipeline that includes:
 | `jCustos-crypto-bc`                | `org.bouncycastle:bcprov-jdk18on:1.86` |
 | `jCustos-credentials-hibp`         | none — JDK-only (`HttpClient`)         |
 | `jCustos-persistence-eclipsestore` | none crypto-relevant                   |
+| `jCustos-webauthn` (since 00.86.00) | `com.webauthn4j:webauthn4j-core:0.32.0.RELEASE` (Apache 2.0), which brings `tools.jackson.core:jackson-databind` and `tools.jackson.dataformat:jackson-dataformat-cbor` 3.2.4; `bcprov-jdk18on` stays optional and is not pulled |
+
+`jCustos-webauthn` verifies WebAuthn signatures and attestation chains through
+webauthn4j and the JCA of the JDK. It is the only library module that puts
+Jackson 3 on the class path outside Vaadin; the `ban-json-libraries` rules of
+`jCustos-core`, `jCustos-rest`, `jCustos-dx`, `jCustos-jwt`, `jCustos-oauth2`,
+`jCustos-events` and `jCustos-identity-oidc` refuse `tools.jackson.*` and
+`com.webauthn4j:*` outside test scope, and `ban-vulnerable-jackson` in the
+parent covers `tools.jackson.dataformat:*` as well as `tools.jackson.core:*`
+(both at 3.2.4 or later, pinned in `<dependencyManagement>`). webauthn4j is
+resolved from Maven Central; `repo.jsentinel.eu` carries only the project's own
+artefacts. The test-only `webauthn4j-test` (authenticator emulators) brings
+`bcpkix-jdk18on`, held on the managed 1.86, and does not appear in the SBOM.
 
 The SBOM does **not** describe the cryptographic content of the JDK
 itself — the JDK is not a Maven coordinate. JDK trust is documented

@@ -1586,3 +1586,30 @@ Alle Module grün.
 - `docs/dx/5-minute-setup-monitoring.md`
 - `docs/dx/5-minute-setup-event-exporters.md`
 - `docs/dx/5-minute-setup-audit-integrity.md`
+
+---
+
+## 19. V00.86.00 — WebAuthn/FIDO2 (in Arbeit, Delta zu §1–§18)
+
+> 00.86.00 liefert Hardware-Schlüssel und Passkeys mit rollenabhängiger Pflicht
+> (Architektur und Arbeitspakete im Umbrella-Repo unter `docs/v00.86.00/`). Dieser
+> Abschnitt wächst mit den Arbeitspaketen; bis zum Release ist alles ⚠️.
+
+### Neues Modul `jCustos-webauthn` (S1)
+
+| Modul | Zweck |
+|---|---|
+| `jCustos-webauthn` | ⚠️ Zeremonien für Registrierung und Anmeldung mit WebAuthn/FIDO2 auf Basis von webauthn4j 0.32.0 (Jackson 3). `WebAuthnCeremonies` mit `startRegistration`/`finishRegistration` und `startAuthentication`/`finishAuthentication` (zweiter Faktor, passwortlos): Optionen als JSON für den Browser, Antwort des Browsers als JSON-`String`, Ergebnis als `Result<…, CeremonyError>` mit stabilen Codes `webauthn/…`. Challenge mit 32 Byte, einmalig, gebunden an Zeremonieart, Sitzung bzw. Transaktion (SHA-256), Konto und UV-Anforderung, Ablauf nach `challengeTtl` (Standard 2 Minuten), Kapazität je Bindung und gesamt (Überlauf wird abgelehnt, nicht verdrängt). Prüfung von Origin (exakte Menge, kein `crossOrigin`), RP-ID, User Presence, User Verification am Flag, Signatur und Signaturzähler (Rücksprung = `webauthn/counter-regressed`, Zähler 0 = nicht unterstützt). Schlüsselklassen `AnyAuthenticator`, `DeviceBound` (BE = 0) und `AttestedHardware` (Attestation `direct`, Kette bis zu einem konfigurierten Trust-Anchor, AAGUID auf der Allowlist, keine Selbst-Attestation; `fido-u2f` meldet keine AAGUID und wird hier abgelehnt). Das Format `android-safetynet` lässt sich nicht prüfen und wird in jeder Schlüsselklasse abgelehnt. `WebAuthnConfiguration` prüft RP-ID und Origins beim Bau (`webauthn/rp-id-origin-mismatch`, `webauthn/insecure-origin` über `EndpointSecurity`). Die Schlüssel speichert der Aufrufer (`SecurityKeyCredential`, `CredentialLookup`), bis die Store-SPIs folgen. Keine webauthn4j- oder Jackson-Klasse in der öffentlichen API. |
+
+### Abhängigkeits- und Build-Regeln (S1)
+
+- `ban-json-libraries` in `jCustos-core`, `jCustos-rest` (neu), `jCustos-dx`, `jCustos-jwt`,
+  `jCustos-oauth2`, `jCustos-events`, `jCustos-identity-oidc`: zusätzlich `tools.jackson.*`
+  (Jackson 3) und `com.webauthn4j:*` außerhalb des Test-Scopes verboten.
+- `ban-vulnerable-jackson` im Parent deckt auch `tools.jackson.dataformat:*` ab;
+  `jackson-dataformat-cbor` ist in `<dependencyManagement>` auf `jackson3.version` gepinnt.
+- Architekturtest `WebAuthnModuleBoundaryTest`: kein Hauptquelltext eines anderen Moduls
+  importiert `com.webauthn4j` (Schutz für die Vaadin-Module, in denen Jackson 3 über Flow
+  ohnehin vorhanden ist).
+- Nitrokey 3: AAGUIDs, Zertifikate und empfohlene Trust-Anchors mit Quellen in
+  `docs/security/webauthn/nitrokey-3.md`.

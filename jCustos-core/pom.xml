@@ -58,6 +58,45 @@
           </execution>
         </executions>
       </plugin>
+      <!--
+        00.86.00 (S1, review finding G05, Architecture 2.1): no JSON library and no
+        webauthn4j on the compile/runtime class path of jCustos-core. webauthn4j brings
+        Jackson 3 (tools.jackson); it belongs in jCustos-webauthn only, and the
+        earlier rules of the reactor matched Jackson 2 only. Test scope stays
+        allowed, as in the other modules with this rule.
+      -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-enforcer-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>ban-json-libraries</id>
+            <goals>
+              <goal>enforce</goal>
+            </goals>
+            <configuration>
+              <rules>
+                <bannedDependencies>
+                  <excludes>
+                    <exclude>com.fasterxml.jackson.core:*</exclude>
+                    <exclude>com.fasterxml.jackson.databind:*</exclude>
+                    <exclude>com.google.code.gson:*</exclude>
+                    <exclude>org.json:json</exclude>
+                    <exclude>tools.jackson.*:*</exclude>
+                    <exclude>com.webauthn4j:*</exclude>
+                  </excludes>
+                  <includes>
+                    <include>com.fasterxml.jackson.core:*:*:*:test</include>
+                    <include>com.fasterxml.jackson.databind:*:*:*:test</include>
+                    <include>tools.jackson.*:*:*:*:test</include>
+                    <include>com.webauthn4j:*:*:*:test</include>
+                  </includes>
+                </bannedDependencies>
+              </rules>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
     </plugins>
   </build>
 

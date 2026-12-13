@@ -110,6 +110,7 @@
         <module>jCustos-identity-vendor-google</module>
         <module>jCustos-identity-vendor-github</module>
         <module>jCustos-dpop</module>
+        <module>jCustos-webauthn</module>
         <module>demo-rest-shared</module>
         <module>demo-vaadin</module>
         <module>demo-rest</module>
@@ -167,12 +168,27 @@
         <jetty.version>12.1.15</jetty.version>
         <slf4j-api.version>2.0.17</slf4j-api.version>
         <junit-jupiter.version>6.1.0</junit-jupiter.version>
-        <!-- Jackson 3 reaches the class path through Vaadin Flow only, Jackson 2
-             through test scope only. Both lines are pinned in
-             <dependencyManagement> and guarded by the enforcer execution
-             ban-vulnerable-jackson; raise the three places together. -->
+        <!-- Jackson 3 reaches the class path through Vaadin Flow and, since
+             00.86.00, through webauthn4j in jCustos-webauthn (databind and the
+             CBOR data format); Jackson 2 through test scope only. Both lines
+             are pinned in <dependencyManagement> and guarded by the enforcer
+             execution ban-vulnerable-jackson; raise the three places together.
+             The modules without Vaadin ban Jackson 3 outside test scope
+             (executions ban-json-libraries), so it cannot reach jCustos-core,
+             jCustos-rest or jCustos-dx through a later dependency. -->
         <jackson3.version>3.2.4</jackson3.version>
         <jackson2.version>2.22.4</jackson2.version>
+        <!-- 00.86.00 (S1): WebAuthn / FIDO2 ceremonies in jCustos-webauthn.
+             0.32.0.RELEASE (Maven Central, 2026-11-02) is the first line on
+             Jackson 3 (tools.jackson 3.2.4, equal to jackson3.version). The
+             newer 0.32.1.RELEASE (2026-11-30) was younger than two weeks at
+             the S0 review and is not taken without reviewing its changes. -->
+        <webauthn4j.version>0.32.0.RELEASE</webauthn4j.version>
+        <!-- Same value as bouncycastle.version in jCustos-crypto-bc, which
+             carries the advisory history of the pin. Managed here because
+             webauthn4j (bcprov, optional) and webauthn4j-test (bcpkix, test
+             scope) reach for the same line. Do not go below 1.85. -->
+        <bouncycastle.version>1.86</bouncycastle.version>
 
         <!-- Security analysis 2026-11-10, SA42: reproducible builds. With this
              property set, the archive plugins write entries in a fixed order
@@ -280,6 +296,17 @@
                 <artifactId>jackson-databind</artifactId>
                 <version>${jackson3.version}</version>
             </dependency>
+            <!--
+              00.86.00 (S1, review finding G06): webauthn4j-core brings the CBOR
+              data format of Jackson 3. Pinned to the same line as databind so
+              that no other dependency can move it below the patched version;
+              ban-vulnerable-jackson covers tools.jackson.dataformat as well.
+            -->
+            <dependency>
+                <groupId>tools.jackson.dataformat</groupId>
+                <artifactId>jackson-dataformat-cbor</artifactId>
+                <version>${jackson3.version}</version>
+            </dependency>
             <dependency>
                 <groupId>com.fasterxml.jackson.core</groupId>
                 <artifactId>jackson-core</artifactId>
@@ -301,6 +328,33 @@
                 <groupId>org.junit.jupiter</groupId>
                 <artifactId>junit-jupiter</artifactId>
                 <version>${junit-jupiter.version}</version>
+            </dependency>
+            <!--
+              00.86.00 (S1): WebAuthn library of jCustos-webauthn, and its
+              authenticator emulators for the tests of that module.
+              webauthn4j-test asks for junit-jupiter 6.1.3 and bcpkix-jdk18on;
+              the entries above and below keep both on the versions this
+              build manages.
+            -->
+            <dependency>
+                <groupId>com.webauthn4j</groupId>
+                <artifactId>webauthn4j-core</artifactId>
+                <version>${webauthn4j.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.webauthn4j</groupId>
+                <artifactId>webauthn4j-test</artifactId>
+                <version>${webauthn4j.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcprov-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcpkix-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>
@@ -434,7 +488,9 @@
                       Jackson 3 is fixed from 3.2.3 on the 3.2 line (the rule
                       asks for the pinned 3.2.4), Jackson 2 from 2.22.3.
                       jackson-annotations is versioned separately (2.22) and
-                      therefore not part of the Jackson 2 patterns.
+                      therefore not part of the Jackson 2 patterns. Since
+                      00.86.00 (S1, G06) the data formats of Jackson 3 are
+                      covered as well: webauthn4j brings the CBOR one.
                     -->
                     <execution>
                         <id>ban-vulnerable-jackson</id>
@@ -446,6 +502,7 @@
                                 <bannedDependencies>
                                     <excludes>
                                         <exclude>tools.jackson.core:*:(,3.2.4)</exclude>
+                                        <exclude>tools.jackson.dataformat:*:(,3.2.4)</exclude>
                                         <exclude>com.fasterxml.jackson.core:jackson-core:(,2.22.3)</exclude>
                                         <exclude>com.fasterxml.jackson.core:jackson-databind:(,2.22.3)</exclude>
                                     </excludes>

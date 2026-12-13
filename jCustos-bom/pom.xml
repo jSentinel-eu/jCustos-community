@@ -284,6 +284,11 @@
         <artifactId>jCustos-dpop</artifactId>
         <version>${project.version}</version>
       </dependency>
+      <dependency>
+        <groupId>eu.jsentinel</groupId>
+        <artifactId>jCustos-webauthn</artifactId>
+        <version>${project.version}</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
 
