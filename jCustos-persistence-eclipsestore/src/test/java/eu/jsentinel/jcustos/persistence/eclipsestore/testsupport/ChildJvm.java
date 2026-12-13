@@ -60,6 +60,21 @@ public final class ChildJvm implements AutoCloseable {
    * @throws IOException when the process cannot be started
    */
   public static ChildJvm start(Class<?> mainClass, String... args) throws IOException {
+    return start(System.getProperty("java.class.path"), mainClass, args);
+  }
+
+  /**
+   * Starts {@code mainClass} in a new JVM with a class path of the caller's choice - for a child
+   * that runs on released artefacts of an earlier version (ER07-B.3).
+   *
+   * @param classPath the class path of the child
+   * @param mainClass class with a {@code main(String[])} on that class path
+   * @param args      its arguments
+   * @return the running child
+   * @throws IOException when the process cannot be started
+   */
+  public static ChildJvm start(String classPath, Class<?> mainClass, String... args)
+      throws IOException {
     List<String> command = new ArrayList<>();
     command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
     for (String argument : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
@@ -69,7 +84,7 @@ public final class ChildJvm implements AutoCloseable {
       }
     }
     command.add("-cp");
-    command.add(System.getProperty("java.class.path"));
+    command.add(classPath);
     command.add(mainClass.getName());
     command.addAll(List.of(args));
     Process process = new ProcessBuilder(command).redirectErrorStream(true).start();

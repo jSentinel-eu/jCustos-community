@@ -22,6 +22,8 @@ import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.TokenRequestRefusal;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.util.CapacityBound;
 
@@ -48,8 +50,20 @@ import static java.util.Objects.requireNonNull;
  * capacity is checked with the subject's older records counted as free, the new record is
  * stored and only then are the older records removed. A full store refuses a subject without
  * an open link and lets a subject with one replace it; a refusal changes nothing.</p>
+ *
+ * <p>ER07-B.3 (CWE-613, CWE-640): the single-use store of
+ * {@link EclipseStoreJCustosStorage#singleUseTokenStore(Class)} keeps the purpose
+ * {@code PASSWORD_RESET_SUBJECT} in a table of its own and moves the open tokens of this table into it when it
+ * first works on that purpose. So that a link is never redeemable once through each store,
+ * this store writes through, in the same transaction: {@link #replaceForSubject} and
+ * {@link #deleteBySubject} close the subject's other open records there, {@link #markConsumed}
+ * closes the record with the same hash, and a stored open token is flagged for the next move.
+ * Nothing is written there while the single-use table of the purpose does not exist.</p>
  */
 final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenStore {
+
+  /** The purpose of the single-use table this store writes through to (ER07-B.3). */
+  private static final TokenPurpose PURPOSE = TokenPurpose.PASSWORD_RESET_SUBJECT;
 
   private final EclipseStoreJCustosStorage storage;
 
@@ -76,6 +90,9 @@ final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenSto
         }
       }
       tokens.put(record.tokenHash(), record);
+      if (!record.isConsumed()) {
+        storage.noteEarlierTokenStored(PURPOSE);
+      }
     });
   }
 
@@ -96,6 +113,12 @@ final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenSto
       tokens.put(record.tokenHash(), record);
       for (String hash : older) {
         tokens.remove(hash);
+      }
+      // ER07-B.3: what this link supersedes is superseded in the single-use table, too
+      storage.closeSingleUseOpen(PURPOSE, ownerOf(record.tenant(), record.subjectId()),
+          record.tokenHash());
+      if (!record.isConsumed()) {
+        storage.noteEarlierTokenStored(PURPOSE);
       }
       return Result.success(older.size());
     });
@@ -130,6 +153,7 @@ final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenSto
         return false;
       }
       storage.tables().passwordResetTokens.put(tokenHash, prev.withConsumedAt(at));
+      storage.closeSingleUseKey(PURPOSE, tokenHash); // ER07-B.3: never redeemable twice
       return true;
     });
   }
@@ -138,8 +162,12 @@ final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenSto
   public int deleteBySubject(TenantId tenant, SubjectId subjectId) {
     requireNonNull(tenant, "tenant must not be null");
     requireNonNull(subjectId, "subjectId must not be null");
-    return storage.write(() -> storage.tables().passwordResetTokens.removeIf((hash, record) ->
-        record.tenant().equals(tenant) && record.subjectId().equals(subjectId)));
+    return storage.write(() -> {
+      // ER07-B.3: the subject's links are withdrawn in the single-use table, too
+      storage.closeSingleUseOpen(PURPOSE, ownerOf(tenant, subjectId), null);
+      return storage.tables().passwordResetTokens.removeIf((hash, record) ->
+          record.tenant().equals(tenant) && record.subjectId().equals(subjectId));
+    });
   }
 
   @Override
@@ -147,6 +175,11 @@ final class EclipseStorePasswordResetTokenStore implements PasswordResetTokenSto
     requireNonNull(now, "now must not be null");
     return storage.write(() ->
         storage.tables().passwordResetTokens.removeIf((hash, record) -> record.isExpired(now)));
+  }
+
+  /** The owner of a subject's links in the single-use table, as the ER07-B.2 adapter maps it. */
+  private static TokenOwner ownerOf(TenantId tenant, SubjectId subjectId) {
+    return new TokenOwner(tenant, subjectId.value());
   }
 
   private static void requireNonBlank(String value) {

@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bootstrap.BootstrapState;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
+import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.ratelimiting.RateLimitKey;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
@@ -216,6 +217,24 @@ final class EclipseStoreJCustosRoot {
 
     /** (tenant, subject) → current security version. */
     final StoredTable<JCustosVersionKey, JCustosVersion> securityVersions = new StoredTable<>();
+
+    /**
+     * purpose name → the single-use tokens of that purpose (ER07-B.3), one
+     * {@link SingleUsePurposeTable} per {@code TokenPurpose}. Added in 00.86.00: {@code null}
+     * in a storage written before, and - deliberately without an initialiser - in a root this
+     * version creates, so that {@link EclipseStoreJCustosStorage} creates it in one place for
+     * both. The open tokens of {@link #passwordResetTokens} and {@link #emailVerificationTokens}
+     * are moved into it later, when a single-use store first works on their purpose (decision
+     * ER07-B-2 a). Hence not {@code final}.
+     */
+    StoredTable<String, SingleUsePurposeTable> singleUseTokens;
+
+    /**
+     * user name → status of the credential before a reset of the credential store moved it to
+     * {@code RESET_PENDING} (JS-SEC-121), kept by the reset-token store of family A
+     * (ER07-B.3). Added in 00.86.00 and created like {@link #singleUseTokens}.
+     */
+    StoredTable<String, CredentialStatus> resetStatusBeforeReset;
 
     Tables() {
     }

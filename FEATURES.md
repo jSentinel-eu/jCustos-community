@@ -52,7 +52,7 @@ SPI-Datei unter `META-INF/services/`.
 | `jCustos-test` | `jCustos-test` | Wiederverwendbare Test-Fixtures: `FakeAuthenticationService`, `FakeAuthorizationService`, `InMemorySubjectStore`, `RecordingAuditSink`, JUnit-5-`JCustosTestExtension`. Test-Scope-Dependency. |
 | `jCustos-processor` | `jCustos-processor` | Compile-Time-Annotation-Processor: erzeugt `<Type>Secured`-Subklassen für `@Secured`-annotierte konkrete Klassen. Wird als `<annotationProcessorPath>` eingebunden. Basiert auf `com.svenruppert:proxybuilder:00.11.01` + `proxybuilder-annotations:00.11.01` (seit **V00.84**; 00.11.00 der Annotations wurde nie veröffentlicht, JS-SEC-141). |
 | `jCustos-persistence-testkit` | `jCustos-persistence-testkit` | ⚠️ Contract-Test-Suites für jede Persistence-Store-SPI: `@Test default`-Methoden-Interfaces, die ein eigener Store-Adapter implementiert, um automatisch gegen den Library-Persistence-Kontrakt verifiziert zu werden. Persistence-Tech-agnostisch. |
-| `jCustos-persistence-eclipsestore` | `jCustos-persistence-eclipsestore` | ⚠️ Eclipse-Store (`org.eclipse.store:storage-embedded:4.1.0`) Referenz-Impl jeder Persistence-Store-SPI; besteht dieselbe 95+ Contract-Suite wie die In-Memory-Defaults. Drop-in für durable Persistence. Seit 00.85.00 Online-Sicherung über `backupTo(Path)` (Framework-Speicher und `JCustosStoragePair`, owner-only, Ziel außerhalb des Speicherverzeichnisses); Wiederherstellen = `openAt` auf der Sicherung, siehe `docs/operations/backup-and-restore.md`; eine abgebrochene Paar-Sicherung meldet jeden Fehler nach Schreibbeginn als `persistence/storage-pair-backup-incomplete` und behält die Markierung `.jcustos-backup-in-progress`, an der `openAt` das Ziel abweist (RF04). |
+| `jCustos-persistence-eclipsestore` | `jCustos-persistence-eclipsestore` | ⚠️ Eclipse-Store (`org.eclipse.store:storage-embedded:4.1.0`) Referenz-Impl jeder Persistence-Store-SPI; besteht dieselbe 95+ Contract-Suite wie die In-Memory-Defaults. Drop-in für durable Persistence. Seit 00.85.00 Online-Sicherung über `backupTo(Path)` (Framework-Speicher und `JCustosStoragePair`, owner-only, Ziel außerhalb des Speicherverzeichnisses); Wiederherstellen = `openAt` auf der Sicherung, siehe `docs/operations/backup-and-restore.md`; eine abgebrochene Paar-Sicherung meldet jeden Fehler nach Schreibbeginn als `persistence/storage-pair-backup-incomplete` und behält die Markierung `.jcustos-backup-in-progress`, an der `openAt` das Ziel abweist (RF04). Seit 00.86.00 (ER07-B.3) `singleUseTokenStore(Class)` (eine Tabelle je Token-Zweck, atomar) und `resetTokenStore()` (erster persistenter Store für `credential.reset`); offene Tokens der alten Kontoverwaltungs-Tabellen werden beim ersten Öffnen einmalig übernommen. |
 | `demo-rest-shared` | `demo-rest-shared` | Transport-Konstanten + JSON-Helper für REST-Demos |
 | `demo-vaadin` | `demo-vaadin` | Vollständige Vaadin-Demo mit lokaler User-Verwaltung |
 | `demo-rest` | `demo-rest` | JDK-`HttpServer` + interaktive CLI |
@@ -1621,7 +1621,8 @@ Gemeinsamer Kern für Tokens, die genau einmal eingelöst werden (Paket
 `eu.jsentinel.jcustos.credential.token.single` in `jCustos-core`, alles ⚠️
 `@ExperimentalJCustosApi`). Die bestehenden Dienste (`credential.reset.PasswordResetService`,
 `accountlifecycle.PasswordResetService`, `EmailVerificationService`) nutzen den Kern seit
-ER07-B.2 (nächster Abschnitt); die Eclipse-Store-Implementierung folgt mit ER07-B.3.
+ER07-B.2 (nächster Abschnitt); die Eclipse-Store-Implementierung liegt seit ER07-B.3 vor
+(übernächster Abschnitt).
 
 | Typ | Zweck |
 |---|---|
@@ -1654,6 +1655,26 @@ gleich; geändert haben sich die Atomarität des Einlösens und das Audit der Ab
 `EmailVerificationRejected`, eines über `PasswordResetRejected.Reason` einen für `RETIRED`.
 Wer Audit-Ereignisse der Dienste der Kontoverwaltung zählt, sieht zusätzlich die
 Ablehnungsereignisse.
+
+### Single-use tokens in Eclipse Store (ER07-B.3)
+
+Persistent implementations of the single-use token core in `jCustos-persistence-eclipsestore`
+(⚠️ accessors on the `@ExperimentalJCustosApi` facade `EclipseStoreJCustosStorage`, since
+**V00.86**).
+
+| Type | Purpose |
+|---|---|
+| `EclipseStoreJCustosStorage.singleUseTokenStore(Class<R>)`, `singleUseTokenStore(Class<R>, int maxOpenPerOwner)` | `SingleUseTokenStore<R>` over Eclipse Store. One table per `TokenPurpose` (`EclipseStoreJCustosRoot.Tables.singleUseTokens`), created by the first issue of the purpose (or the move of earlier tokens into it) and shared by every view of the storage. `issueReplacingOpen` and `claim` run under the storage's write lock and store what they changed in one transaction, so they are atomic as in the in-memory store. Bound per purpose: at most the bound of `openAt(Path, int)` records of every state; a full purpose drops consumed, retired and expired records (gated as in `InMemorySingleUseTokenStore`, so a purpose full of open records refuses without a scan, CWE-400) and then refuses with `TokenCapacityExceeded`; one purpose filling up never refuses another. Optional bound of open records per owner and purpose for the view. A table holds records of one final class; a view of another class is refused with `persistence/single-use-record-type-mismatch`. `purgeExpired` purges the tables of the view's record type. The account-lifecycle services use `BasicSingleUseToken` (`password-reset-subject`) and `EmailVerificationToken` (`email-verification`) |
+| `EclipseStoreJCustosStorage.resetTokenStore()` | First persistent `ResetTokenStore` for `credential.reset.PasswordResetService` (family A, gap G16): the links live in the single-use table of the purpose `password-reset` and survive a restart, the status before a reset (JS-SEC-121) is kept next to them. `replaceOpenTokens`, `consumeRetiringOpenTokens` and `retireOpenTokens` are single write operations, so `ResetTokenStores.isAtomic` is `true`. Bounded like `InMemoryResetTokenStore`, with the same capacity code `credential/reset-token-store-capacity-exceeded` |
+| Storages written before V00.86 | Opening adds only the empty containers of the new tables, which V00.85 can still read. Decision ER07-B-2 a, refined after the review of ER07-B.3: the open, unexpired tokens of the old tables of `passwordResetTokenStore()` and `emailVerificationTokenStore()` are **moved** into the table of their purpose when a view of `BasicSingleUseToken` or `EmailVerificationToken` first works on that purpose, in the transaction of that operation, and again after a deprecated store stored a token. Moved means removed from the old table, so a link is never open in both stores and cannot be redeemed once through each (CWE-613, CWE-640). Tokens the purpose table has no room for, cannot represent or already holds the key of are withdrawn and counted apart; the log line `persistence/single-use-tokens-adopted` names the numbers. Consumed and expired tokens stay in the old table. While the deprecated Eclipse-Store stores are still in use they write through: a link they supersede, delete or consume is closed in the purpose table as well. The two wirings should not serve the same purpose at once - a link the deprecated store issued moves on the next use of the single-use store and is then refused by the deprecated one (fails closed). The first purpose table stored - by a move, the first token issued through `singleUseTokenStore(...)` or the first reset link - is the point of no return: from then on V00.85 can no longer open the storage (`docs/security/credentials/playbooks/rollback-boundaries.md`). Back up before the update |
+| Tests | `SingleUseTokenStoreContract` against the Eclipse-Store store with real restarts and 32-thread races; `ResetTokenStoreContract` and a reset across a restart through the real service for `resetTokenStore()`; `SingleUseTokenLayoutCompatibilityTest` writes a storage with the released 00.85.00 artefacts in a child JVM, opens it with this version, redeems the moved links through the services, replays the review scenario (links consumed or displaced through the deprecated wiring, then the switch) and checks with the released artefacts that opening alone keeps the storage readable for 00.85.00 and the first use of the single-use store does not; `EarlierTokenStoreBridgeTest` covers move, write-through and the withdrawal counts |
+
+**Migration:** none required. To move the account-lifecycle services onto the persistent
+store, construct them over `storage.singleUseTokenStore(BasicSingleUseToken.class)` or
+`storage.singleUseTokenStore(EmailVerificationToken.class)` instead of the deprecated stores;
+the links still open when the new store first works on their purpose keep working, once. Upgrading
+the jar alone does not cross the rollback boundary; the first use of the new stores does. For "forgot password" over a
+credential store, pass `storage.resetTokenStore()` to `credential.reset.PasswordResetService`.
 
 ### Absicherungsstufen, `acr` und `amr` (B1)
 

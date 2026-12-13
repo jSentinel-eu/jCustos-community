@@ -27,7 +27,9 @@
     Eclipse-Store-backed implementations of every Phase-2 persistence
     store (AuditEvent, Session, LoginAttempt, RoleAssignment,
     BootstrapState, RememberMe / PasswordReset / EmailVerification
-    tokens, ApiKey, RefreshToken, RateLimit). Each implementation is
+    tokens, ApiKey, RefreshToken, RateLimit) and, since 00.86.00, of the
+    single-use token core (one table per token purpose) and of the
+    credential-store reset tokens. Each implementation is
     verified bit-for-bit against the contract shipped by
     jCustos-persistence-testkit. The runtime root object
     (EclipseStoreJCustosRoot) is package-private — applications
@@ -38,6 +40,9 @@
 
   <properties>
     <eclipse-store.version>4.1.0</eclipse-store.version>
+    <!-- ER07-B.3: the released version whose stored layout SingleUseTokenLayoutCompatibilityTest
+         writes in a child JVM before it opens the storage with the code under test -->
+    <jcustos.layout-0850.version>00.85.00</jcustos.layout-0850.version>
   </properties>
 
   <dependencies>
@@ -67,6 +72,36 @@
 
   <build>
     <plugins>
+      <plugin>
+        <!-- ER07-B.3: the released 00.85.00 artefacts, for the test that writes a storage in the
+             layout of 00.85.00 with them; not on any class path of this module -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>copy-released-00.85.00-for-the-layout-test</id>
+            <phase>generate-test-resources</phase>
+            <goals>
+              <goal>copy</goal>
+            </goals>
+            <configuration>
+              <artifactItems>
+                <artifactItem>
+                  <groupId>eu.jsentinel</groupId>
+                  <artifactId>jCustos-core</artifactId>
+                  <version>${jcustos.layout-0850.version}</version>
+                </artifactItem>
+                <artifactItem>
+                  <groupId>eu.jsentinel</groupId>
+                  <artifactId>jCustos-persistence-eclipsestore</artifactId>
+                  <version>${jcustos.layout-0850.version}</version>
+                </artifactItem>
+              </artifactItems>
+              <outputDirectory>${project.build.directory}/released-${jcustos.layout-0850.version}</outputDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>license-maven-plugin</artifactId>

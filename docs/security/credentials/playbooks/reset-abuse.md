@@ -245,6 +245,27 @@ from that version on.
   scheduled). The old store interfaces keep working through
   `AccountLifecycleTokenStores.asSingleUse(...)`; over them a
   displaced link is still deleted and refused as unknown.
+- Persistent stores (since V00.86.00, ER07-B.3):
+  `EclipseStoreJCustosStorage.singleUseTokenStore(BasicSingleUseToken.class)`
+  for the account-lifecycle reset and
+  `singleUseTokenStore(EmailVerificationToken.class)` for the
+  verification keep the links across a restart, one table per
+  purpose, atomic like the in-memory store.
+  `EclipseStoreJCustosStorage.resetTokenStore()` is the first
+  persistent store for `credential.reset.PasswordResetService`; it is
+  atomic (`ResetTokenStores.isAtomic` is `true`) and keeps the status
+  before a reset next to the links. The open, unexpired links of the
+  old account-lifecycle tables are moved - not copied - into the new
+  tables when a new store first works on their purpose, and again
+  after a deprecated store issued one (`persistence/single-use-tokens-adopted`
+  names the numbers, with the links withdrawn for want of room or
+  because they cannot be represented); consumed and expired links stay
+  behind. A link is therefore never open in both stores, and while the
+  deprecated Eclipse-Store stores are still in use, a link they
+  supersede, delete or consume is closed in the new table as well, so
+  switching the wiring back and forth cannot revive a used or
+  displaced link. An application that keeps the deprecated stores and
+  never uses the new ones is not affected at all.
 
 ### 3. What a reset request does to the account
 
