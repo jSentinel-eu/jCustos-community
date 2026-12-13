@@ -42,12 +42,16 @@ import java.util.Objects;
  * <p>What a threshold counts depends on the key (JS-SEC-121, CWE-799):</p>
  * <ul>
  *   <li><em>Failure counters</em> — {@code USERNAME} for {@code LOGIN},
- *       {@code PASSWORD_CHANGE} and {@code RESET_CONSUME}: the thresholds
+ *       {@code PASSWORD_CHANGE}, {@code RESET_CONSUME} and, since 00.86.00,
+ *       {@code WEBAUTHN_ASSERTION}, {@code RECOVERY_CODE} and
+ *       {@code TOTP_VERIFICATION}: the thresholds
  *       count failed attempts in the window, and a successful attempt
  *       clears the counter.</li>
  *   <li><em>Volume counters</em> — {@code CLIENT_ADDRESS}, {@code TENANT}
  *       and {@code GLOBAL} for every attempt type, and {@code USERNAME} for
- *       {@code RESET_REQUEST} and {@code VERIFICATION_REQUEST}: the thresholds count every attempt in the
+ *       {@code RESET_REQUEST}, {@code VERIFICATION_REQUEST} and, since 00.86.00,
+ *       {@code WEBAUTHN_CEREMONY_START} and {@code WEBAUTHN_REGISTRATION}: the thresholds
+ *       count every attempt in the
  *       window regardless of its outcome, and a success resets nothing. A
  *       reset request that was accepted is a success, so only a volume
  *       counter can limit how many links are sent to one account.</li>
@@ -128,6 +132,15 @@ public final class AbuseLimitsPolicy {
    * both volume counters that count accepted requests too (JS-SEC-121); the
    * same limits, counted apart, for VERIFICATION_REQUEST (since 00.84.30,
    * SB17); no step-up for the reset, verification and change flows.
+   *
+   * <p>Since 00.86.00 (Architecture 6.6, TOTP concept A.5), each counted apart from LOGIN and
+   * from the others: WEBAUTHN_CEREMONY_START 30 (delay) / 120 (block) starts per client
+   * address per hour and 3 000 / 12 000 starts globally per minute, both volume counters;
+   * WEBAUTHN_ASSERTION, RECOVERY_CODE and TOTP_VERIFICATION 5 / 10 / 15 failures per
+   * username per 15 minutes, like LOGIN, and 30 / 120 attempts per client address per hour;
+   * WEBAUTHN_REGISTRATION 10 / 20 registrations per username per hour and 30 / 120 per client
+   * address per hour, volume counters. The defaults of the older attempt types are
+   * unchanged.</p>
    */
   public static AbuseLimitsPolicy defaults() {
     Duration loginWindow = Duration.ofMinutes(15);
@@ -157,7 +170,38 @@ public final class AbuseLimitsPolicy {
         .with(AbuseAttemptType.PASSWORD_CHANGE, AbuseDimension.USERNAME, new Limit(
             Duration.ofMinutes(15), 3, 0, 6,
             Duration.ofSeconds(1), Duration.ofMinutes(15)))
+        .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.CLIENT_ADDRESS,
+            secondFactorAddress(clientWindow))
+        .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.GLOBAL, new Limit(
+            Duration.ofMinutes(1), 3_000, 0, 12_000,
+            Duration.ofSeconds(1), Duration.ofMinutes(1)))
+        .with(AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.USERNAME,
+            secondFactor(loginWindow))
+        .with(AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.CLIENT_ADDRESS,
+            secondFactorAddress(clientWindow))
+        .with(AbuseAttemptType.RECOVERY_CODE, AbuseDimension.USERNAME, secondFactor(loginWindow))
+        .with(AbuseAttemptType.RECOVERY_CODE, AbuseDimension.CLIENT_ADDRESS,
+            secondFactorAddress(clientWindow))
+        .with(AbuseAttemptType.TOTP_VERIFICATION, AbuseDimension.USERNAME,
+            secondFactor(loginWindow))
+        .with(AbuseAttemptType.TOTP_VERIFICATION, AbuseDimension.CLIENT_ADDRESS,
+            secondFactorAddress(clientWindow))
+        .with(AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.USERNAME, new Limit(
+            Duration.ofHours(1), 10, 0, 20,
+            Duration.ofSeconds(1), Duration.ofHours(1)))
+        .with(AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.CLIENT_ADDRESS,
+            secondFactorAddress(clientWindow))
         .build();
+  }
+
+  /** Failure counter of a second factor per username: the LOGIN thresholds (00.86.00). */
+  private static Limit secondFactor(Duration window) {
+    return new Limit(window, 5, 10, 15, Duration.ofSeconds(1), Duration.ofMinutes(15));
+  }
+
+  /** Volume counter of a WebAuthn or second-factor attempt per client address (00.86.00). */
+  private static Limit secondFactorAddress(Duration window) {
+    return new Limit(window, 30, 0, 120, Duration.ofSeconds(1), Duration.ofMinutes(30));
   }
 
   public static final class Builder {

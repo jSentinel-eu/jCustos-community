@@ -36,6 +36,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
+import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.UnlockError;
 import eu.jsentinel.jcustos.bruteforce.UnlockOutcome;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
@@ -45,6 +46,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.Optional;
+import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
 
@@ -78,6 +80,15 @@ import static java.util.Objects.requireNonNull;
  * when it is non-empty the Unlock handler re-checks the current subject against it and audits a
  * refused attempt as {@code AccessDenied}. An unlock is always attributed: without a resolvable
  * current subject the policy refuses it with {@link UnlockError.MissingActor}.
+ *
+ * <p><strong>Sign-in paths (since 00.86.00, WebAuthn-6).</strong> Hand the view the combined
+ * administration of {@code SignInPathPolicies.administration()} and it lists the lockouts of
+ * every path - password, security key, TOTP, recovery code, enrolment link - with a column
+ * "Sign-in path" after the scope, and the Unlock button of a row lifts that row's path only
+ * ({@link LoginAttemptAdministration#unlock(SignInPath, eu.jsentinel.jcustos.authorization.api.tenant.TenantId, String, String)}):
+ * lifting a password lockout leaves a TOTP lockout of the same account in force. With the
+ * administration of one policy that counts the password path, as before 00.86.00, the view has
+ * no such column and looks as it did.
  *
  * <p>The grid snapshots the lockouts on construction, after every unlock and on
  * {@link #refresh()}; it lists at most {@link #MAX_LISTED_LOCKOUTS} of them.
@@ -121,6 +132,22 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   public static final String KEY_COLUMN_LOCKED_UNTIL = "jcustos.lockout.column.locked-until";
   /** Translation key of the escalation-level column header; fallback "Level". */
   public static final String KEY_COLUMN_LEVEL = "jcustos.lockout.column.level";
+  /**
+   * Translation key of the sign-in-path column header; fallback "Sign-in path". The column is
+   * shown only for an administration of more paths than the password.
+   *
+   * @since 00.86.00
+   */
+  public static final String KEY_COLUMN_PATH = "jcustos.lockout.column.path";
+  /**
+   * Prefix of the translation keys of the sign-in paths in the path column, followed by
+   * {@link SignInPath#code()}: {@code jcustos.lockout.path.password}, {@code .security-key},
+   * {@code .totp}, {@code .recovery-code}, {@code .enrolment-link}; fallbacks "Password",
+   * "Security key", "TOTP", "Recovery code" and "Enrolment link".
+   *
+   * @since 00.86.00
+   */
+  public static final String KEY_PATH_PREFIX = "jcustos.lockout.path.";
   /** Translation key of the action column header; fallback "Action". */
   public static final String KEY_COLUMN_ACTION = "jcustos.lockout.column.action";
   /** Translation key of the caption of the Unlock button; fallback "Unlock". */
@@ -154,6 +181,7 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   private static final String FALLBACK_COLUMN_LOCKED_UNTIL = "Locked until";
   private static final String FALLBACK_COLUMN_LEVEL = "Level";
   private static final String FALLBACK_COLUMN_ACTION = "Action";
+  private static final String FALLBACK_COLUMN_PATH = "Sign-in path";
   private static final String FALLBACK_UNLOCK = "Unlock";
   private static final String FALLBACK_STATUS_REFUSED = "Unlock refused: missing permission.";
   private static final String FALLBACK_STATUS_UNLOCKED = "Unlocked; {0} counter(s) reset.";
@@ -168,6 +196,8 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   private final Title title = new Title();
   private final Paragraph description = new Paragraph();
   private Grid.Column<LockoutInfo> scopeColumn;
+  /** {@code null} for an administration of the password path alone. */
+  private Grid.Column<LockoutInfo> pathColumn;
   private Grid.Column<LockoutInfo> tenantColumn;
   private Grid.Column<LockoutInfo> userColumn;
   private Grid.Column<LockoutInfo> addressColumn;
@@ -219,6 +249,9 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     title.setText(tr(KEY_TITLE, FALLBACK_TITLE));
     description.setText(tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION));
     scopeColumn.setHeader(tr(KEY_COLUMN_SCOPE, FALLBACK_COLUMN_SCOPE));
+    if (pathColumn != null) {
+      pathColumn.setHeader(tr(KEY_COLUMN_PATH, FALLBACK_COLUMN_PATH));
+    }
     tenantColumn.setHeader(tr(KEY_COLUMN_TENANT, FALLBACK_COLUMN_TENANT));
     userColumn.setHeader(tr(KEY_COLUMN_USER, FALLBACK_COLUMN_USER));
     addressColumn.setHeader(tr(KEY_COLUMN_ADDRESS, FALLBACK_COLUMN_ADDRESS));
@@ -247,6 +280,9 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     Grid<LockoutInfo> g = new Grid<>(LockoutInfo.class, false);
     g.setSizeFull();
     scopeColumn = g.addColumn(info -> info.scope().name()).setAutoWidth(true);
+    if (!Set.of(SignInPath.PASSWORD).equals(administration.signInPaths())) {
+      pathColumn = g.addColumn(info -> pathName(info.path())).setKey("path").setAutoWidth(true);
+    }
     tenantColumn = g.addColumn(info -> info.tenant().value()).setWidth("8em").setFlexGrow(0);
     userColumn = g.addColumn(LockoutInfo::userName).setAutoWidth(true);
     addressColumn = g.addColumn(LockoutInfo::address).setAutoWidth(true);
@@ -268,7 +304,23 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   }
 
   /**
-   * Lifts the lockout of {@code info} if the current subject satisfies the requirement this view
+   * @param path a sign-in path
+   * @return its name in the UI's language, English where there is no translation
+   */
+  final String pathName(SignInPath path) {
+    String fallback = switch (path) {
+      case PASSWORD -> "Password";
+      case SECURITY_KEY -> "Security key";
+      case TOTP -> "TOTP";
+      case RECOVERY_CODE -> "Recovery code";
+      case ENROLMENT_LINK -> "Enrolment link";
+    };
+    return tr(KEY_PATH_PREFIX + path.code(), fallback);
+  }
+
+  /**
+   * Lifts the lockout of {@code info} - on the sign-in path of {@code info} only - if the
+   * current subject satisfies the requirement this view
    * was constructed with, attributing the unlock to that subject. A refused attempt is audited as
    * {@code AccessDenied} and changes nothing.
    *
@@ -291,8 +343,8 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
         .map(JCustosSubject::subjectId)
         .orElse(null);
     Result<UnlockOutcome, UnlockError> result = info.scope() == LockoutInfo.Scope.ADDRESS
-        ? administration.unlockAddress(info.tenant(), info.address(), actor)
-        : administration.unlock(info.tenant(), info.userName(), actor);
+        ? administration.unlockAddress(info.path(), info.tenant(), info.address(), actor)
+        : administration.unlock(info.path(), info.tenant(), info.userName(), actor);
     status.setText(result.fold(
         outcome -> tr(KEY_STATUS_UNLOCKED, FALLBACK_STATUS_UNLOCKED,
             String.valueOf(outcome.keysReset())),

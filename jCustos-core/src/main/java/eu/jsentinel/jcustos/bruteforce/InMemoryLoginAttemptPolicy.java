@@ -38,6 +38,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BiFunction;
 
 /**
@@ -211,6 +212,15 @@ public final class InMemoryLoginAttemptPolicy
   private Instant lastUnrecordedWarning;
   /** Failures that found no room in a table (JS-SEC-122); guarded by {@link #monitor}. */
   private long unrecordedFailures;
+
+  /**
+   * The sign-in path {@link SignInPathPolicies} bound this policy to (00.86.00, WebAuthn-6), or
+   * {@code null} while it is unbound - an unbound policy counts {@link SignInPath#PASSWORD}, see
+   * {@link #signInPath()}. Its lockouts, unlock outcomes and unlock audit roles name the path.
+   * Written at most once, by {@link #bindSignInPath}; unbound and bound to the password path are
+   * different states, so that a policy bound to the password path cannot be rebound to another.
+   */
+  private volatile SignInPath boundPath;
 
   /**
    * A policy with the limits of the environment - suitable for single-node deployments and for a
@@ -599,6 +609,56 @@ public final class InMemoryLoginAttemptPolicy
   // ── LoginAttemptAdministration (SB07, CWE-645) ────────────────
 
   /**
+   * Binds this policy to the sign-in path it counts (00.86.00, WebAuthn-6); called by
+   * {@link SignInPathPolicies} while it is built. A policy is bound once: binding it to the path
+   * it is already bound to changes nothing, binding it to any other path - also from or to
+   * {@link SignInPath#PASSWORD} - is refused.
+   *
+   * @param path the path; non-null
+   * @throws IllegalStateException when the policy is already bound to another path - one
+   *                               instance never counts two paths
+   */
+  void bindSignInPath(SignInPath path) {
+    Objects.requireNonNull(path, "path");
+    synchronized (this) {
+      if (!canBindSignInPath(path)) {
+        throw new IllegalStateException("this policy already counts the sign-in path "
+            + boundPath.code() + "; give every path its own policy instance");
+      }
+      boundPath = path;
+    }
+  }
+
+  /**
+   * @param path the path; non-null
+   * @return whether {@link #bindSignInPath} would accept {@code path}: the policy is unbound or
+   *         already bound to {@code path}
+   */
+  synchronized boolean canBindSignInPath(SignInPath path) {
+    SignInPath bound = boundPath;
+    return bound == null || bound == path;
+  }
+
+  /** @return the path this policy counts: the bound path, {@link SignInPath#PASSWORD} unbound */
+  private SignInPath signInPath() {
+    SignInPath bound = boundPath;
+    return bound == null ? SignInPath.PASSWORD : bound;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The path {@link SignInPathPolicies} bound this policy to; {@link SignInPath#PASSWORD}
+   * otherwise.
+   *
+   * @since 00.86.00
+   */
+  @Override
+  public Set<SignInPath> signInPaths() {
+    return Set.of(signInPath());
+  }
+
+  /**
    * {@inheritDoc}
    *
    * <p>The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
@@ -679,9 +739,9 @@ public final class InMemoryLoginAttemptPolicy
       reset += lift(byUsername, usernameKey, now, config) ? 1 : 0;
     }
     return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
-        new UnlockOutcome(LockoutAdministrationSupport.tenantOrDefault(tenant), usernameKey, "",
-            reset),
-        AUDIT_ROLE_ACCOUNT_LOCKOUT, actor);
+        UnlockOutcome.onPath(LockoutAdministrationSupport.tenantOrDefault(tenant), usernameKey,
+            "", reset, signInPath()),
+        signInPath().accountLockoutAuditRole(), actor);
   }
 
   /**
@@ -709,8 +769,9 @@ public final class InMemoryLoginAttemptPolicy
       }
     }
     return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
-        new UnlockOutcome(LockoutAdministrationSupport.tenantOrDefault(tenant), "", bucket, reset),
-        AUDIT_ROLE_ADDRESS_LOCKOUT, actor);
+        UnlockOutcome.onPath(LockoutAdministrationSupport.tenantOrDefault(tenant), "", bucket,
+            reset, signInPath()),
+        signInPath().addressLockoutAuditRole(), actor);
   }
 
   /**
@@ -747,10 +808,10 @@ public final class InMemoryLoginAttemptPolicy
     });
   }
 
-  private static LockoutInfo lockoutInfo(LockoutInfo.Scope scope, String userName, String address,
-                                         State state) {
+  private LockoutInfo lockoutInfo(LockoutInfo.Scope scope, String userName, String address,
+                                  State state) {
     return new LockoutInfo(scope, TenantId.DEFAULT, userName, address,
-        state.totalFailuresObserved, state.lockedUntil, state.lockoutLevel);
+        state.totalFailuresObserved, state.lockedUntil, state.lockoutLevel, signInPath());
   }
 
   private <K> State recordOn(BoundedAttemptTable<K, State> table, K key, Instant now,

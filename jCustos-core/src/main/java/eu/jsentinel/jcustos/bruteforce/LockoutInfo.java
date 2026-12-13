@@ -42,6 +42,9 @@ import java.util.Objects;
  * @param lockoutLevel   how many times in a row the key has been locked - the step of the
  *                       progressive backoff of {@link InMemoryLoginAttemptPolicy}; {@code 0} when
  *                       the policy does not escalate ({@link StoreBackedLoginAttemptPolicy})
+ * @param path           the sign-in path whose counter is locked (since 00.86.00, WebAuthn-6);
+ *                       {@code null} becomes {@link SignInPath#PASSWORD}, the one path a single
+ *                       {@link LoginAttemptPolicy} counted before
  * @since 00.84.30
  */
 @ExperimentalJCustosApi
@@ -51,7 +54,8 @@ public record LockoutInfo(Scope scope,
                           String address,
                           int failedAttempts,
                           Instant lockedUntil,
-                          int lockoutLevel) {
+                          int lockoutLevel,
+                          SignInPath path) {
 
   /**
    * The counter a lockout belongs to.
@@ -81,6 +85,36 @@ public record LockoutInfo(Scope scope,
     if (lockoutLevel < 0) {
       throw new IllegalArgumentException("lockoutLevel must be >= 0");
     }
+    path = path == null ? SignInPath.PASSWORD : path;
+  }
+
+  /**
+   * A lockout of the {@link SignInPath#PASSWORD password path} - the constructor of 00.84.30,
+   * kept for source compatibility.
+   *
+   * @param scope          which counter is locked; non-null
+   * @param tenant         tenant of the key
+   * @param userName       canonical user name
+   * @param address        client address or address bucket
+   * @param failedAttempts failures held against the key
+   * @param lockedUntil    end of the lockout; non-null
+   * @param lockoutLevel   step of the progressive backoff
+   */
+  public LockoutInfo(Scope scope, TenantId tenant, String userName, String address,
+                     int failedAttempts, Instant lockedUntil, int lockoutLevel) {
+    this(scope, tenant, userName, address, failedAttempts, lockedUntil, lockoutLevel,
+        SignInPath.PASSWORD);
+  }
+
+  /**
+   * @param signInPath the path the lockout belongs to; {@code null} means
+   *                   {@link SignInPath#PASSWORD}
+   * @return a copy of this lockout that names {@code signInPath}
+   * @since 00.86.00
+   */
+  public LockoutInfo withPath(SignInPath signInPath) {
+    return new LockoutInfo(scope, tenant, userName, address, failedAttempts, lockedUntil,
+        lockoutLevel, signInPath);
   }
 
   /**

@@ -32,6 +32,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static java.util.Objects.requireNonNull;
 
@@ -193,6 +194,15 @@ public final class StoreBackedLoginAttemptPolicy
   private final Clock clock;
   private final SubjectKeyCanonicalizer canonicalizer;
   private final JCustosAuditService auditService;
+
+  /**
+   * The sign-in path {@link SignInPathPolicies} bound this policy to (00.86.00, WebAuthn-6), or
+   * {@code null} while it is unbound - an unbound policy counts {@link SignInPath#PASSWORD}, see
+   * {@link #signInPath()}. Its lockouts, unlock outcomes and unlock audit roles name the path.
+   * Written at most once, by {@link #bindSignInPath}; unbound and bound to the password path are
+   * different states, so that a policy bound to the password path cannot be rebound to another.
+   */
+  private volatile SignInPath boundPath;
 
   /**
    * Builds a policy with the limits of the environment and {@link TenantId#DEFAULT}. Reads
@@ -570,6 +580,62 @@ public final class StoreBackedLoginAttemptPolicy
   // ── LoginAttemptAdministration (SB07, CWE-645) ────────────────
 
   /**
+   * Binds this policy to the sign-in path it counts (00.86.00, WebAuthn-6); called by
+   * {@link SignInPathPolicies} while it is built. A policy is bound once: binding it to the path
+   * it is already bound to changes nothing, binding it to any other path - also from or to
+   * {@link SignInPath#PASSWORD} - is refused.
+   *
+   * @param path the path; non-null
+   * @throws IllegalStateException when the policy is already bound to another path - one
+   *                               instance never counts two paths
+   */
+  void bindSignInPath(SignInPath path) {
+    requireNonNull(path, "path");
+    synchronized (this) {
+      if (!canBindSignInPath(path)) {
+        throw new IllegalStateException("this policy already counts the sign-in path "
+            + boundPath.code() + "; give every path its own policy instance");
+      }
+      boundPath = path;
+    }
+  }
+
+  /**
+   * @param path the path; non-null
+   * @return whether {@link #bindSignInPath} would accept {@code path}: the policy is unbound or
+   *         already bound to {@code path}
+   */
+  synchronized boolean canBindSignInPath(SignInPath path) {
+    SignInPath bound = boundPath;
+    return bound == null || bound == path;
+  }
+
+  /** @return the path this policy counts: the bound path, {@link SignInPath#PASSWORD} unbound */
+  private SignInPath signInPath() {
+    SignInPath bound = boundPath;
+    return bound == null ? SignInPath.PASSWORD : bound;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The path {@link SignInPathPolicies} bound this policy to; {@link SignInPath#PASSWORD}
+   * otherwise.
+   *
+   * @since 00.86.00
+   */
+  @Override
+  public Set<SignInPath> signInPaths() {
+    return Set.of(signInPath());
+  }
+
+  /** @return the store this policy counts in - for {@link SignInPathPolicies}, which refuses a
+   *          store shared by two paths */
+  LoginAttemptStore store() {
+    return store;
+  }
+
+  /**
    * {@inheritDoc}
    *
    * @since 00.84.30
@@ -590,7 +656,7 @@ public final class StoreBackedLoginAttemptPolicy
         .map(last -> plusLockout(last, limits))
         .filter(now::isBefore)
         .map(until -> new LockoutInfo(LockoutInfo.Scope.ACCOUNT, this.tenant, canonical, "",
-            failures, until, 0));
+            failures, until, 0, signInPath()));
   }
 
   /**
@@ -639,7 +705,8 @@ public final class StoreBackedLoginAttemptPolicy
       return LockoutAdministrationSupport.storeFailed(storeFailure);
     }
     return LockoutAdministrationSupport.lifted(auditService, clock.instant(),
-        new UnlockOutcome(this.tenant, canonical, "", reset), AUDIT_ROLE_ACCOUNT_LOCKOUT, actor);
+        UnlockOutcome.onPath(this.tenant, canonical, "", reset, signInPath()),
+        signInPath().accountLockoutAuditRole(), actor);
   }
 
   /**
@@ -670,7 +737,8 @@ public final class StoreBackedLoginAttemptPolicy
       }
     }
     return LockoutAdministrationSupport.lifted(auditService, clock.instant(),
-        new UnlockOutcome(this.tenant, "", bucket, reset), AUDIT_ROLE_ADDRESS_LOCKOUT, actor);
+        UnlockOutcome.onPath(this.tenant, "", bucket, reset, signInPath()),
+        signInPath().addressLockoutAuditRole(), actor);
   }
 
   private boolean servesTenant(TenantId requested) {
@@ -686,12 +754,12 @@ public final class StoreBackedLoginAttemptPolicy
     LoginAttemptKey key = locked.key();
     if (key.addressScoped()) {
       return new LockoutInfo(LockoutInfo.Scope.ADDRESS, key.tenant(), "", key.ip(),
-          locked.failures(), locked.lockedUntil(), 0);
+          locked.failures(), locked.lockedUntil(), 0, signInPath());
     }
     if (key.accountScoped()) {
       return new LockoutInfo(LockoutInfo.Scope.ACCOUNT, key.tenant(),
           key.userId().substring(LoginAttemptKey.ACCOUNT_USER_ID_PREFIX.length()), "",
-          locked.failures(), locked.lockedUntil(), 0);
+          locked.failures(), locked.lockedUntil(), 0, signInPath());
     }
     // the tuple key carries the canonical name escaped by accountUserId: undo the one prefix
     String userId = key.userId();
@@ -699,7 +767,7 @@ public final class StoreBackedLoginAttemptPolicy
         ? userId.substring(LoginAttemptKey.RESERVED_PREFIX.length())
         : userId;
     return new LockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.tenant(), userName,
-        key.ip(), locked.failures(), locked.lockedUntil(), 0);
+        key.ip(), locked.failures(), locked.lockedUntil(), 0, signInPath());
   }
 
   private static LoginAttemptDecision decision(AttemptStatus status, Instant now) {

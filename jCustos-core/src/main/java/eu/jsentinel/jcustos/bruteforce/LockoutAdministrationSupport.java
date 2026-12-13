@@ -49,6 +49,16 @@ final class LockoutAdministrationSupport {
     return Optional.empty();
   }
 
+  /**
+   * The error of an unlock on a sign-in path the administration does not count (00.86.00). It
+   * is an {@link UnlockError.InvalidTarget}, so that the sealed {@link UnlockError} keeps its
+   * variants and exhaustive {@code switch} statements of applications keep compiling.
+   */
+  static UnlockError pathNotCounted(SignInPath path) {
+    return new UnlockError.InvalidTarget("the sign-in path " + path.code()
+        + " is not counted by this administration");
+  }
+
   /** @throws IllegalArgumentException when {@code limit} is below 1 */
   static void requirePositiveLimit(int limit) {
     if (limit < 1) {

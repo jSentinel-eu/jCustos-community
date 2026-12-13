@@ -44,5 +44,45 @@ public enum AbuseAttemptType {
    *
    * @since 00.84.30
    */
-  VERIFICATION_REQUEST
+  VERIFICATION_REQUEST,
+  /**
+   * The start of a WebAuthn ceremony - registration, sign-in or step-up - which stores a
+   * challenge (Architecture 6.6 of 00.86.00). A volume counter on every dimension, the user
+   * name included: challenges cost memory whether or not the ceremony succeeds. The defaults
+   * limit it per client address and globally.
+   *
+   * @since 00.86.00
+   */
+  WEBAUTHN_CEREMONY_START,
+  /**
+   * The check of a WebAuthn assertion - a sign-in or step-up with a security key or passkey.
+   * Its per-username counter counts failures; the sign-in path
+   * {@code bruteforce.SignInPath.SECURITY_KEY} has its own lockout besides.
+   *
+   * @since 00.86.00
+   */
+  WEBAUTHN_ASSERTION,
+  /**
+   * The completion of a WebAuthn registration. A volume counter on every dimension: every
+   * registration stores a key, accepted ones included.
+   *
+   * @since 00.86.00
+   */
+  WEBAUTHN_REGISTRATION,
+  /**
+   * The redemption of a recovery code instead of the second factor. Its per-username counter
+   * counts failures; the sign-in path {@code bruteforce.SignInPath.RECOVERY_CODE} has its own
+   * lockout besides.
+   *
+   * @since 00.86.00
+   */
+  RECOVERY_CODE,
+  /**
+   * The check of a time-based one-time password (TOTP concept A.5 of 00.86.00). Its
+   * per-username counter counts failures - a replayed code is one; the sign-in path
+   * {@code bruteforce.SignInPath.TOTP} has its own lockout besides.
+   *
+   * @since 00.86.00
+   */
+  TOTP_VERIFICATION
 }

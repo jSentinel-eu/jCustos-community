@@ -281,7 +281,10 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * per-username limit only ever applied to unknown usernames.</p>
    *
    * <p>SB17: the same holds for {@link AbuseAttemptType#VERIFICATION_REQUEST}
-   * since 00.84.30.</p>
+   * since 00.84.30, and since 00.86.00 for
+   * {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} and
+   * {@link AbuseAttemptType#WEBAUTHN_REGISTRATION}: every ceremony start stores a
+   * challenge and every registration a key, accepted ones included.</p>
    *
    * @return {@code true} when every attempt is counted and a success does not
    *     reset the window; {@code false} for a failure counter that a success clears
@@ -289,7 +292,9 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   static boolean countsEveryAttempt(AbuseAttemptType attemptType, AbuseDimension dimension) {
     return VOLUME_DIMENSIONS.contains(dimension)
         || attemptType == AbuseAttemptType.RESET_REQUEST
-        || attemptType == AbuseAttemptType.VERIFICATION_REQUEST;
+        || attemptType == AbuseAttemptType.VERIFICATION_REQUEST
+        || attemptType == AbuseAttemptType.WEBAUTHN_CEREMONY_START
+        || attemptType == AbuseAttemptType.WEBAUTHN_REGISTRATION;
   }
 
   /** JS-SEC-030 (CWE-770): default upper bound on tracked counter keys. */

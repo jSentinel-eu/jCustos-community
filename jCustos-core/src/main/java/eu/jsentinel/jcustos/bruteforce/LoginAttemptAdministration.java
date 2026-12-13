@@ -22,7 +22,9 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Lets an operator see and lift the lockouts of a {@link LoginAttemptPolicy} (SB07, CWE-645).
@@ -57,6 +59,24 @@ import java.util.Optional;
  * reuse of {@code RoleRevoked} is decision {@code b780bf50} of 00.84.30. An audit sink that fails
  * does not undo the unlock; the failure is counted and logged as
  * {@code bruteforce/audit-sink-failed}.
+ *
+ * <p><strong>Sign-in paths (since 00.86.00, WebAuthn-6).</strong> A single policy counts one
+ * {@link SignInPath}: {@link SignInPath#PASSWORD}, unless {@link SignInPathPolicies} bound it to
+ * another path. {@link SignInPathPolicies#administration()} combines the policies of every path
+ * into one administration whose {@link LockoutInfo#path()} names the path of each lockout; the
+ * methods that take a {@link SignInPath} address one path, the others every path the
+ * administration counts. The defaults below keep a single-path implementation - including one
+ * written by an application before 00.86.00 - working unchanged: it reports
+ * {@link #signInPaths()} {@code {PASSWORD}}, and a path it does not count has no lockouts and
+ * refuses an unlock with {@link UnlockError.InvalidTarget}. The shipped policies
+ * ({@link InMemoryLoginAttemptPolicy}, {@link StoreBackedLoginAttemptPolicy}) audit an unlock on
+ * another path than {@link SignInPath#PASSWORD} with the role of
+ * {@link SignInPath#accountLockoutAuditRole()} or {@link SignInPath#addressLockoutAuditRole()},
+ * for example {@code jcustos:login-lockout:totp}. A policy written by an application knows
+ * nothing of the path {@link SignInPathPolicies} placed it on: the combined administration names
+ * the path in the {@link LockoutInfo} and {@link UnlockOutcome} it hands out, but the audit event
+ * is the policy's own - with the password role, unless the policy writes the role of its path
+ * itself.
  *
  * <p><strong>Authorisation.</strong> The interface does not check who calls it. An adapter that
  * offers it - a view, a REST route - guards it with {@link #PERMISSION} and passes the subject
@@ -124,6 +144,123 @@ public interface LoginAttemptAdministration {
    * @return what was reset, or why nothing was reset
    */
   Result<UnlockOutcome, UnlockError> unlockAddress(TenantId tenant, String address, String actor);
+
+  /**
+   * The sign-in paths whose counters this administration shows and lifts.
+   *
+   * <p>The default is {@link SignInPath#PASSWORD} alone - the one path a policy counted before
+   * 00.86.00. The shipped policies report the path {@link SignInPathPolicies} bound them to, the
+   * combined administration of {@link SignInPathPolicies} every path it holds an administration
+   * for.
+   *
+   * @return the paths, never empty; never {@code null}
+   * @since 00.86.00
+   */
+  default Set<SignInPath> signInPaths() {
+    return Set.of(SignInPath.PASSWORD);
+  }
+
+  /**
+   * The account lockouts of a user name on every path this administration counts - one entry per
+   * locked path, in the order of {@link SignInPath}.
+   *
+   * <p>The default is {@link #lockoutOf(TenantId, String)} as a list, which is right for an
+   * administration of one path.
+   *
+   * @param tenant   tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @param userName user name as a client would type it; it is canonicalised
+   * @return the lockouts in force; empty when the account is not locked on any path
+   * @since 00.86.00
+   */
+  default List<LockoutInfo> lockoutsOf(TenantId tenant, String userName) {
+    return lockoutOf(tenant, userName).stream().toList();
+  }
+
+  /**
+   * The lockout of the account key on one sign-in path.
+   *
+   * <p>The default answers {@link #lockoutOf(TenantId, String)} for a path of
+   * {@link #signInPaths()} and empty for any other path.
+   *
+   * @param path     the sign-in path; non-null
+   * @param tenant   tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @param userName user name as a client would type it; it is canonicalised
+   * @return the lockout in force on {@code path}, or empty
+   * @since 00.86.00
+   */
+  default Optional<LockoutInfo> lockoutOf(SignInPath path, TenantId tenant, String userName) {
+    Objects.requireNonNull(path, "path");
+    return signInPaths().contains(path)
+        ? lockoutOf(tenant, userName).map(info -> info.withPath(path))
+        : Optional.empty();
+  }
+
+  /**
+   * The lockouts in force on one sign-in path, as {@link #lockouts(int)} lists them for every
+   * path. The limit applies to that path alone: lockouts of other paths never crowd out the
+   * lockouts of {@code path}.
+   *
+   * <p>The default answers {@link #lockouts(int)}, tagged with {@code path}, for a path of
+   * {@link #signInPaths()} and an empty list for any other path - right for an administration of
+   * one path.
+   *
+   * @param path  the sign-in path; non-null
+   * @param limit the most entries to return; at least 1
+   * @return at most {@code limit} lockouts of {@code path}; never {@code null}
+   * @throws IllegalArgumentException when {@code limit} is below 1
+   * @since 00.86.00
+   */
+  default List<LockoutInfo> lockouts(SignInPath path, int limit) {
+    Objects.requireNonNull(path, "path");
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    return signInPaths().contains(path)
+        ? lockouts(limit).stream().map(info -> info.withPath(path)).toList()
+        : List.of();
+  }
+
+  /**
+   * Lifts the lockout of an account on one sign-in path, as {@link #unlock(TenantId, String,
+   * String)} does on its path; the counters of the other paths stay as they are.
+   *
+   * <p>The default delegates to {@link #unlock(TenantId, String, String)} for a path of
+   * {@link #signInPaths()} and refuses any other path with {@link UnlockError.InvalidTarget}.
+   *
+   * @param path     the sign-in path; non-null
+   * @param tenant   tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @param userName user name as a client would type it; it is canonicalised
+   * @param actor    subject id of whoever lifts the lockout; goes into the audit event
+   * @return what was reset, or why nothing was reset
+   * @since 00.86.00
+   */
+  default Result<UnlockOutcome, UnlockError> unlock(SignInPath path, TenantId tenant,
+                                                   String userName, String actor) {
+    Objects.requireNonNull(path, "path");
+    return signInPaths().contains(path)
+        ? unlock(tenant, userName, actor)
+        : Result.failure(LockoutAdministrationSupport.pathNotCounted(path));
+  }
+
+  /**
+   * Lifts the lockout of a client address on one sign-in path, as
+   * {@link #unlockAddress(TenantId, String, String)} does on its path.
+   *
+   * <p>The default delegates to {@link #unlockAddress(TenantId, String, String)} for a path of
+   * {@link #signInPaths()} and refuses any other path with {@link UnlockError.InvalidTarget}.
+   *
+   * @param path    the sign-in path; non-null
+   * @param tenant  tenant of the counter; {@code null} means {@link TenantId#DEFAULT}
+   * @param address client address, or an address of the bucket to lift
+   * @param actor   subject id of whoever lifts the lockout; goes into the audit event
+   * @return what was reset, or why nothing was reset
+   * @since 00.86.00
+   */
+  default Result<UnlockOutcome, UnlockError> unlockAddress(SignInPath path, TenantId tenant,
+                                                          String address, String actor) {
+    Objects.requireNonNull(path, "path");
+    return signInPaths().contains(path)
+        ? unlockAddress(tenant, address, actor)
+        : Result.failure(LockoutAdministrationSupport.pathNotCounted(path));
+  }
 
   /**
    * The administration of {@code policy}, when it offers one.

@@ -225,6 +225,21 @@ in-memory policy escalates up to it -, give administrators a second account or a
 the public cannot reach, and watch `BruteForceLimitReached` events for repeated lockouts of the
 same account.
 
+**Separate counters per sign-in path (since 00.86.00).** `SignInPathPolicies` throttles every
+sign-in path - password, security key, TOTP, recovery code, enrolment link - with a policy of its
+own, so that failed passwords do not lock the passwordless sign-in with a security key, and failed
+one-time passwords do not lock the password. Without configuration the paths beyond the password
+get an `InMemoryLoginAttemptPolicy` each, which is per node. In a cluster give every path a
+`StoreBackedLoginAttemptPolicy` over a **store of its own**; `SignInPathPolicies.Builder.build()`
+refuses one store, or one policy instance, for two paths, because two paths that share counters
+lock each other. Configure `signInGate(new CredentialStatusSignInGate(credentialStore))` as well:
+the administrative lock (`CredentialStatus.LOCKED`, `DISABLED`, `COMPROMISED`) reaches the paths
+beyond the password only through that gate. Hand `paths.administration()` to the
+`LockoutManagementView` or the `RestLockoutAdministrationHandler`; it lists the lockouts of every
+path, and the REST handler takes an optional `path` parameter (`password`, `security-key`, `totp`,
+`recovery-code`, `enrolment-link`) to list or lift one path. An unlock without `path` lifts every
+path.
+
 ## Building blocks that stay on each node
 
 These are deliberately per node. They protect the node they run on, or they have no store SPI in

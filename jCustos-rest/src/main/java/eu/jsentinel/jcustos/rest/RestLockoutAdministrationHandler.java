@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
+import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.UnlockError;
 import eu.jsentinel.jcustos.bruteforce.UnlockOutcome;
 
@@ -59,6 +60,22 @@ import static java.util.Objects.requireNonNull;
  *       {@code tenant} is optional. The answer is the {@link UnlockOutcome} as a JSON object.</li>
  *   <li>Any other method - {@link HttpStatus#METHOD_NOT_ALLOWED} with {@code Allow: GET, POST}.</li>
  * </ul>
+ *
+ * <p><strong>Sign-in paths (since 00.86.00, WebAuthn-6).</strong> Every listed lockout carries
+ * {@code "path"} - the {@link SignInPath#code()} of the path whose counter is locked - and every
+ * unlock outcome {@code "paths"}, the codes of the paths it lifted. The optional query parameter
+ * {@code path} ({@code password}, {@code security-key}, {@code totp}, {@code recovery-code},
+ * {@code enrolment-link}) narrows a request to one path: a {@code GET} lists that path's lockouts
+ * only ({@link LoginAttemptAdministration#lockouts(SignInPath, int)}, so the {@code limit} is
+ * that path's and lockouts of other paths cannot crowd it out), a {@code POST} lifts that path
+ * only. Without {@code path} a {@code GET} with {@code user}
+ * lists the account's lockouts on every path ({@link LoginAttemptAdministration#lockoutsOf}),
+ * and a {@code POST} lifts every path the administration counts. Mounted over the combined
+ * administration of {@code SignInPathPolicies.administration()} the handler therefore serves
+ * every path; over the administration of one password policy it answers as before, apart from
+ * the additional fields, and a {@code path} other than {@code password} finds no lockout and is
+ * refused for an unlock with {@code lockout/invalid-target}. An unknown {@code path} is
+ * {@value #CODE_INVALID_REQUEST}.
  * A refused request is answered with a JSON object {@code {"code": ..., "message": ...}}: the
  * codes of {@link UnlockError} - {@code lockout/invalid-target} and
  * {@code lockout/foreign-tenant} as {@link HttpStatus#BAD_REQUEST} and
@@ -111,6 +128,13 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   public static final String PARAM_TENANT = "tenant";
   /** Query parameter: the most entries a {@code GET} lists. */
   public static final String PARAM_LIMIT = "limit";
+  /**
+   * Query parameter: the sign-in path ({@link SignInPath#code()}) a request is narrowed to;
+   * absent means every path.
+   *
+   * @since 00.86.00
+   */
+  public static final String PARAM_PATH = "path";
 
   /** Error code of a malformed request: {@value}. */
   public static final String CODE_INVALID_REQUEST = "lockout/invalid-request";
@@ -134,6 +158,8 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   static final String FIELD_LOCKED_UNTIL = "lockedUntil";
   static final String FIELD_LOCKOUT_LEVEL = "lockoutLevel";
   static final String FIELD_KEYS_RESET = "keysReset";
+  static final String FIELD_PATH = "path";
+  static final String FIELD_PATHS = "paths";
 
   private final LoginAttemptAdministration administration;
   private final RestSubjectResolver subjectResolver;
@@ -191,10 +217,19 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
       problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, "the tenant is blank");
       return;
     }
+    Result<Optional<SignInPath>, String> path = pathOf(parameters);
+    if (path.isFailure()) {
+      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST,
+          path.fold(ok -> "", error -> error));
+      return;
+    }
+    Optional<SignInPath> onePath = path.getOrThrow();
     String user = parameters.get(PARAM_USER);
     List<LockoutInfo> lockouts;
     if (user != null) {
-      lockouts = administration.lockoutOf(tenant.orElse(null), user).stream().toList();
+      lockouts = onePath
+          .map(p -> administration.lockoutOf(p, tenant.orElse(null), user).stream().toList())
+          .orElseGet(() -> administration.lockoutsOf(tenant.orElse(null), user));
     } else {
       Result<Integer, String> limit = limitOf(parameters.get(PARAM_LIMIT));
       if (limit.isFailure()) {
@@ -202,7 +237,12 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
             limit.fold(ok -> "", error -> error));
         return;
       }
-      lockouts = administration.lockouts(limit.getOrThrow()).stream()
+      // narrow to the path before the limit applies, so other paths cannot crowd it out
+      int most = limit.getOrThrow();
+      lockouts = onePath
+          .map(p -> administration.lockouts(p, most))
+          .orElseGet(() -> administration.lockouts(most))
+          .stream()
           .filter(info -> tenant.map(info.tenant()::equals).orElse(true))
           .toList();
     }
@@ -218,7 +258,8 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
       field(json, FIELD_ADDRESS, info.address()).append(',');
       number(json, FIELD_FAILED_ATTEMPTS, info.failedAttempts()).append(',');
       field(json, FIELD_LOCKED_UNTIL, info.lockedUntil().toString()).append(',');
-      number(json, FIELD_LOCKOUT_LEVEL, info.lockoutLevel());
+      number(json, FIELD_LOCKOUT_LEVEL, info.lockoutLevel()).append(',');
+      field(json, FIELD_PATH, info.path().code());
       json.append('}');
     }
     json.append(']');
@@ -241,12 +282,26 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
       problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, "the tenant is blank");
       return;
     }
+    Result<Optional<SignInPath>, String> path = pathOf(parameters);
+    if (path.isFailure()) {
+      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST,
+          path.fold(ok -> "", error -> error));
+      return;
+    }
+    Optional<SignInPath> onePath = path.getOrThrow();
     String actor = subjectResolver.resolveSubject(request)
         .map(JCustosSubject::subjectId)
         .orElse(null);
-    Result<UnlockOutcome, UnlockError> result = user != null
-        ? administration.unlock(tenant, user, actor)
-        : administration.unlockAddress(tenant, address, actor);
+    Result<UnlockOutcome, UnlockError> result;
+    if (onePath.isPresent()) {
+      result = user != null
+          ? administration.unlock(onePath.get(), tenant, user, actor)
+          : administration.unlockAddress(onePath.get(), tenant, address, actor);
+    } else {
+      result = user != null
+          ? administration.unlock(tenant, user, actor)
+          : administration.unlockAddress(tenant, address, actor);
+    }
     if (result instanceof Result.Failure<UnlockOutcome, UnlockError> failure) {
       UnlockError error = failure.error();
       problem(response, statusOf(error), error.code(), error.message());
@@ -257,8 +312,17 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     field(json, FIELD_TENANT, outcome.tenant().value()).append(',');
     field(json, FIELD_USER_NAME, outcome.userName()).append(',');
     field(json, FIELD_ADDRESS, outcome.address()).append(',');
-    number(json, FIELD_KEYS_RESET, outcome.keysReset());
-    json.append('}');
+    number(json, FIELD_KEYS_RESET, outcome.keysReset()).append(',');
+    json.append('"').append(FIELD_PATHS).append("\":[");
+    boolean first = true;
+    for (SignInPath lifted : outcome.paths()) {
+      if (!first) {
+        json.append(',');
+      }
+      first = false;
+      json.append('"').append(lifted.code()).append('"');
+    }
+    json.append("]}");
     json(response, HttpStatus.OK, json.toString());
   }
 
@@ -291,6 +355,17 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   private static Optional<TenantId> tenantOf(Map<String, String> parameters) {
     String tenant = parameters.get(PARAM_TENANT);
     return tenant == null ? Optional.empty() : Optional.of(TenantId.of(tenant.trim()));
+  }
+
+  /** The {@value #PARAM_PATH} parameter: empty when absent, a failure when unknown. */
+  private static Result<Optional<SignInPath>, String> pathOf(Map<String, String> parameters) {
+    String text = parameters.get(PARAM_PATH);
+    if (text == null) {
+      return Result.success(Optional.empty());
+    }
+    return SignInPath.parse(text).fold(
+        path -> Result.success(Optional.of(path)),
+        Result::failure);
   }
 
   private static Result<Integer, String> limitOf(String text) {
