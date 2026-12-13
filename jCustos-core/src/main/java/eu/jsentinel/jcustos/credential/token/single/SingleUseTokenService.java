@@ -348,6 +348,28 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     };
   }
 
+  /**
+   * Confirms that a record is the evidence of a redemption: the store still holds it unchanged
+   * as {@link SingleUseState#CONSUMED}, and its lifetime has not run out. A step that follows a
+   * redemption (for example the registrations an enrolment link admits) checks this, so that a
+   * record a caller built or changed itself - an open record from {@link #validate} moved to
+   * {@code CONSUMED} with {@link SingleUseTokenRecord#withState}, say - is not taken for one.
+   * Not audited; a store that throws propagates, and the caller fails closed.
+   *
+   * @param redeemed the record {@link #redeem} returned; non-null
+   * @return {@code true} only when the record has this service's purpose, is consumed, is not
+   *     expired, and equals the stored record with its lookup key
+   * @since 00.86.00
+   */
+  public boolean confirmsRedeemed(R redeemed) {
+    Objects.requireNonNull(redeemed, "redeemed");
+    if (!redeemed.purpose().equals(purpose) || redeemed.state() != SingleUseState.CONSUMED
+        || redeemed.isExpiredAt(clock.instant())) {
+      return false;
+    }
+    return store.find(purpose, redeemed.lookupKey()).filter(redeemed::equals).isPresent();
+  }
+
   /** Reads the token, finds its record in {@code tenant} and verifies the secret. */
   private Result<R, RedeemRefusal<R>> verified(TenantId tenant, SecretValue presented) {
     Objects.requireNonNull(tenant, "tenant");

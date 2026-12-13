@@ -151,7 +151,9 @@ class WebAuthnModuleBoundaryTest {
         }
       }
     }
-    assertTrue(publicTypes >= 15, "expected the public types of the module, found " + publicTypes);
+    // S2b moved the shared value types (CredentialId, CeremonyError ...) to jCustos-core, where
+    // the bannedDependencies rules keep them free of webauthn4j and Jackson.
+    assertTrue(publicTypes >= 8, "expected the public types of the module, found " + publicTypes);
     assertTrue(leaks.isEmpty(), "public API exposes library types: " + leaks);
   }
 

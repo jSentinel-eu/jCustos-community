@@ -16,7 +16,16 @@
  */
 package eu.jsentinel.jcustos.webauthn;
 
+import eu.jsentinel.jcustos.audit.SecurityKeyRef;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
+import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
+import eu.jsentinel.jcustos.credential.webauthn.KeyTransport;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
+import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -57,7 +66,7 @@ class WebAuthnValueTypesTest {
   }
 
   @Test
-  @DisplayName("credential IDs compare by content and print only a prefix")
+  @DisplayName("credential IDs compare by content and print only their hashed reference")
   void credentialId() {
     byte[] raw = new byte[64];
     new SecureRandom().nextBytes(raw);
@@ -67,7 +76,8 @@ class WebAuthnValueTypesTest {
     assertEquals(id, CredentialId.fromBase64Url(id.toBase64Url()));
     assertEquals(id.hashCode(), CredentialId.fromBase64Url(id.toBase64Url()).hashCode());
     assertFalse(id.toString().contains(id.toBase64Url()));
-    assertTrue(id.toString().startsWith("CredentialId[" + id.toBase64Url().substring(0, 8)));
+    assertFalse(id.toString().contains(id.toBase64Url().substring(0, 8)));
+    assertEquals("CredentialId[" + SecurityKeyRef.of(id.bytes()) + "]", id.toString());
     assertThrows(IllegalArgumentException.class, () -> new CredentialId(new byte[1024]));
   }
 
@@ -137,6 +147,11 @@ class WebAuthnValueTypesTest {
         Optional.empty(), List.of(), UserVerification.PREFERRED));
     assertThrows(IllegalArgumentException.class, () -> new AuthenticationStart(CeremonyKind.REGISTRATION, "s",
         Optional.empty(), List.of(), UserVerification.REQUIRED));
+    // S2b: the kinds the core added are refused until the spike is wired to the ceremony SPI
+    for (CeremonyKind kind : List.of(CeremonyKind.ENROLMENT, CeremonyKind.STEP_UP)) {
+      assertThrows(IllegalArgumentException.class, () -> new AuthenticationStart(kind, "s",
+          Optional.empty(), List.of(), UserVerification.REQUIRED));
+    }
     assertFalse(AuthenticationStart.passwordless("secret-session-id").toString().contains("secret-session-id"));
     RegistrationStart registration = new RegistrationStart("secret-session-id", alice, "alice", "Alice",
         new AcceptedKeyClass.AnyAuthenticator(), UserVerification.PREFERRED, false, List.of());
@@ -166,7 +181,9 @@ class WebAuthnValueTypesTest {
         new CeremonyError.CredentialUnknown(), new CeremonyError.AttestationRejected("x"),
         new CeremonyError.KeyClassRejected(), new CeremonyError.DuplicateCredential(),
         new CeremonyError.Throttled(Duration.ofSeconds(1)), new CeremonyError.Unavailable(),
-        new CeremonyError.Malformed());
+        new CeremonyError.Malformed(), new CeremonyError.CredentialNotUsable(KeyStatus.REVOKED),
+        new CeremonyError.FreshProofRequired(Duration.ofMinutes(5)), new CeremonyError.AccountRefused(),
+        new CeremonyError.EnrolmentLinkRejected());
     assertEquals(errors.size(), errors.stream().map(CeremonyError::code).distinct().count(), "codes are distinct");
     errors.forEach(error -> assertTrue(error.code().matches("webauthn/[a-z-]+"), error.code()));
     assertEquals(CeremonyError.class.getPermittedSubclasses().length, errors.size(), "all variants listed");

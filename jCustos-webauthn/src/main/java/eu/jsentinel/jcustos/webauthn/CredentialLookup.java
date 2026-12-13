@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.webauthn;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
 
 import java.util.Optional;
 

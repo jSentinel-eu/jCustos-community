@@ -14,22 +14,20 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.webauthn;
+package eu.jsentinel.jcustos.persistence.testkit;
 
-import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 
 /**
- * What a pending ceremony is for. A challenge issued for one kind is never accepted for
- * another (Architecture 6.5).
- *
- * @since 00.86.00
+ * Runs {@link EnrolmentLinkStoreContract} over {@link InMemorySingleUseTokenStore}, the store
+ * {@code EnrolmentLinkStore.inMemory} uses (S2b).
  */
-@ExperimentalJCustosApi
-public enum CeremonyKind {
-  /** {@code navigator.credentials.create()}: a new key for a known account. */
-  REGISTRATION,
-  /** {@code navigator.credentials.get()} for a known account, after the password. */
-  SECOND_FACTOR,
-  /** {@code navigator.credentials.get()} without a known account: the key names the account. */
-  PASSWORDLESS
+class InMemoryEnrolmentLinkStoreContractTest implements EnrolmentLinkStoreContract {
+
+  @Override
+  public SingleUseTokenStore<EnrolmentLinkRecord> newTokenStore() {
+    return new InMemorySingleUseTokenStore<>();
+  }
 }

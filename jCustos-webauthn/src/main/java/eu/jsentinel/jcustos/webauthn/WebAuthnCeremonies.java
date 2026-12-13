@@ -65,6 +65,14 @@ import com.webauthn4j.verifier.attestation.trustworthiness.certpath.NullCertPath
 import com.webauthn4j.verifier.attestation.trustworthiness.self.DefaultSelfAttestationTrustworthinessVerifier;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyOptions;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
+import eu.jsentinel.jcustos.credential.webauthn.KeyTransport;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
+import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
 import java.nio.ByteBuffer;

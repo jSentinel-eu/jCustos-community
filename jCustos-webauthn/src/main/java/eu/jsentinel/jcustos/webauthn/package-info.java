@@ -20,7 +20,7 @@
  * <p>This package is the only place in jCustos that talks to webauthn4j. Its public types
  * carry no webauthn4j or Jackson type: the client JSON goes in as a {@code String}, the
  * options for {@code navigator.credentials.create()} / {@code get()} come out as a
- * {@code String}, and every rejection is a {@link eu.jsentinel.jcustos.webauthn.CeremonyError}
+ * {@code String}, and every rejection is a {@link eu.jsentinel.jcustos.credential.webauthn.CeremonyError}
  * with a stable {@code webauthn/...} code. No exception of the library leaves the package as
  * control flow.</p>
  *

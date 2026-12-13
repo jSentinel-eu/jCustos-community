@@ -16,6 +16,10 @@
  */
 package eu.jsentinel.jcustos.webauthn;
 
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
+import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
 import java.security.MessageDigest;

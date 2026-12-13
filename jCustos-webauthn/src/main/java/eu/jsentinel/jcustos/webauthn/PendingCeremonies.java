@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.webauthn;
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
 
 import java.time.Duration;
 import java.time.Instant;

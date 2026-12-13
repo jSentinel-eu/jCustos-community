@@ -18,6 +18,9 @@ package eu.jsentinel.jcustos.webauthn;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
+import eu.jsentinel.jcustos.credential.webauthn.KeyTransport;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
 
 import java.time.Instant;
 import java.util.Objects;

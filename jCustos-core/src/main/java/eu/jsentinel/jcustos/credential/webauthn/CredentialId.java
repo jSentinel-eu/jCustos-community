@@ -14,8 +14,9 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.webauthn;
+package eu.jsentinel.jcustos.credential.webauthn;
 
+import eu.jsentinel.jcustos.audit.SecurityKeyRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.Arrays;
@@ -26,8 +27,10 @@ import java.util.Objects;
  * The credential ID an authenticator assigned to a key. Unique per relying party; it names
  * the key, it is not a secret. Compared by content.
  *
- * <p>{@link #toString()} prints only the first characters of the encoded form, enough to
- * tell keys apart in a log line (Architecture 3: no full credential IDs in logs).</p>
+ * <p>{@link #toString()} prints only the {@linkplain SecurityKeyRef hashed reference}: stable
+ * enough to correlate a key across log lines, but no part of the ID itself, not even for a
+ * short ID (Architecture 3, 6.8: no full credential IDs in logs). Every record that carries a
+ * {@code CredentialId}, for example {@link CeremonyError.SignCountRegressed}, inherits this.</p>
  *
  * @param bytes the ID, 1 to {@value #MAX_LENGTH} bytes (WebAuthn Level 3)
  * @since 00.86.00
@@ -37,8 +40,6 @@ public record CredentialId(byte[] bytes) {
 
   /** Upper bound of the WebAuthn specification for a credential ID. */
   public static final int MAX_LENGTH = 1023;
-
-  private static final int LOG_PREFIX_LENGTH = 8;
 
   public CredentialId {
     Objects.requireNonNull(bytes, "bytes must not be null");
@@ -82,9 +83,22 @@ public record CredentialId(byte[] bytes) {
     return Arrays.hashCode(bytes);
   }
 
+  /**
+   * The correlation reference of this ID for audit records and logs.
+   *
+   * @return {@link SecurityKeyRef#of(byte[])} of the ID, never the ID itself
+   */
+  public String reference() {
+    return SecurityKeyRef.of(bytes);
+  }
+
+  /**
+   * Describes the ID by its reference only.
+   *
+   * @return {@code CredentialId[kref-...]}
+   */
   @Override
   public String toString() {
-    String encoded = toBase64Url();
-    return "CredentialId[" + encoded.substring(0, Math.min(LOG_PREFIX_LENGTH, encoded.length())) + "...]";
+    return "CredentialId[" + reference() + "]";
   }
 }

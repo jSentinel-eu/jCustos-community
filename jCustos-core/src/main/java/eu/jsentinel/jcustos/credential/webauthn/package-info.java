@@ -17,9 +17,17 @@
 /**
  * Security keys and passkeys (WebAuthn/FIDO2) in the core of jCustos, without a dependency on
  * a WebAuthn library (decision WebAuthn-1 b of 00.86.00): the value types the stores and the
- * audit trail share. The role policy lives in
- * {@link eu.jsentinel.jcustos.credential.webauthn.policy}; the ceremonies are implemented by the
+ * audit trail share, and the ceremony SPI
+ * {@link eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService} with its requests,
+ * results and the sealed {@link eu.jsentinel.jcustos.credential.webauthn.CeremonyError}. The
+ * role policy lives in {@link eu.jsentinel.jcustos.credential.webauthn.policy}, the store SPIs in
+ * {@link eu.jsentinel.jcustos.credential.webauthn.store}; the ceremonies are implemented by the
  * module {@code jCustos-webauthn}.
+ *
+ * <p>The value types of the ceremonies ({@code CredentialId}, {@code UserHandle},
+ * {@code KeyTransport}, {@code UserVerification}, {@code CeremonyId}, {@code CeremonyKind},
+ * {@code CeremonyOptions}, {@code CeremonyError}) moved here from the {@code jCustos-webauthn}
+ * spike in work package S2b, so that the core SPIs can name them.</p>
  *
  * @since 00.86.00
  */

@@ -325,6 +325,20 @@ locked for good. Keep the nodes synchronised (NTP); the contract tests check a s
 `RateLimitStoreContract` for a `RateLimitStore`, `SessionStoreContract` for a `SessionStore`.
 Implement the contract interface in a test class and return a fresh store from `newStore()`.
 
+Since 00.86.00 (S2b) the security-key stores have contracts as well:
+`WebAuthnCredentialStoreContract`, `SecurityKeyAccountStateStoreContract`,
+`AuthenticationAssuranceStoreContract`, and, over a `SingleUseTokenStore`,
+`WebAuthnCeremonyStoreContract` and `EnrolmentLinkStoreContract`. Registered keys and the
+per-account state must be shared by every node. The pending ceremonies and the session assurance
+are volatile and kept per node by default; several nodes then need session affinity, or an
+application supplies shared implementations of `SingleUseTokenStore<CeremonyRecord>` and
+`AuthenticationAssuranceStore` (open point 14 of the 00.86.00 architecture). A node that does
+not hold the assurance of a session reads it fail-closed - no proof, every role with a
+security-key requirement withheld - so a failover without affinity asks the user to prove the
+factor again; it never grants a withheld role. A periodic `purgeUpdatedBefore` needs a cutoff
+older than the longest session lifetime, because session activity does not refresh an
+assurance.
+
 Since 00.85.00 (SB89) every binding also declares the bound of its store through
 `newBoundedStore(int)`: return a fresh store of the kind under test that holds at most the given
 number of keys (or records), or `Optional.empty()` for a store without a bound. The capacity tests

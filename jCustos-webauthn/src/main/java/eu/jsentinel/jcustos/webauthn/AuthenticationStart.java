@@ -17,6 +17,9 @@
 package eu.jsentinel.jcustos.webauthn;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
+import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 
 import java.util.List;
 import java.util.Objects;
@@ -51,8 +54,13 @@ public record AuthenticationStart(CeremonyKind kind,
       throw new IllegalArgumentException("bindingKey must not be blank");
     }
     allowed = List.copyOf(allowed);
-    if (kind == CeremonyKind.REGISTRATION) {
+    if (kind == CeremonyKind.REGISTRATION || kind == CeremonyKind.ENROLMENT) {
       throw new IllegalArgumentException("use RegistrationStart for a registration");
+    }
+    if (kind != CeremonyKind.SECOND_FACTOR && kind != CeremonyKind.PASSWORDLESS) {
+      // CeremonyKind moved to the core in S2b and gained STEP_UP and ENROLMENT; the spike runs
+      // only the two sign-in kinds until it is wired to WebAuthnCeremonyService.
+      throw new IllegalArgumentException("the spike starts second-factor and passwordless sign-ins only");
     }
     if (kind == CeremonyKind.SECOND_FACTOR) {
       if (userHandle.isEmpty() || allowed.isEmpty()) {

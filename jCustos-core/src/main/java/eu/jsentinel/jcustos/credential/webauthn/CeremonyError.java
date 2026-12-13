@@ -14,7 +14,7 @@
  * See the Licence for the specific language governing permissions and
  * limitations under the Licence.
  */
-package eu.jsentinel.jcustos.webauthn;
+package eu.jsentinel.jcustos.credential.webauthn;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
@@ -28,6 +28,13 @@ import java.util.Objects;
  * <p>The precise reason is for the audit trail and the operator. Towards a user or an HTTP
  * client an adapter reduces every failed assertion to {@link #ASSERTION_REJECTED}
  * (Architecture 6.7) so that the answer reveals nothing about keys or accounts.</p>
+ *
+ * <p>Moved from the {@code jCustos-webauthn} spike (S1) to the core in S2b, so that
+ * {@link WebAuthnCeremonyService} and the ceremony store can name it; S2b added
+ * {@link CredentialNotUsable}, {@link FreshProofRequired}, {@link AccountRefused} and
+ * {@link EnrolmentLinkRejected}
+ * (Architecture 4.1). The interface is sealed: a {@code switch} over it must handle every
+ * variant, and a later variant is a source break for such a {@code switch}.</p>
  *
  * @since 00.86.00
  */
@@ -204,6 +211,72 @@ public sealed interface CeremonyError {
     @Override
     public String code() {
       return "webauthn/malformed";
+    }
+  }
+
+  /**
+   * The key is registered, but it may not be used: suspended after a counter regression, or
+   * revoked (Architecture 3.1, 6.3).
+   *
+   * @param status the key's status; never {@link KeyStatus#ACTIVE}
+   */
+  record CredentialNotUsable(KeyStatus status) implements CeremonyError {
+    /** Validates the component. */
+    public CredentialNotUsable {
+      Objects.requireNonNull(status, "status must not be null");
+      if (status == KeyStatus.ACTIVE) {
+        throw new IllegalArgumentException("an active key is usable");
+      }
+    }
+
+    @Override
+    public String code() {
+      return "webauthn/credential-not-usable";
+    }
+  }
+
+  /**
+   * Registering a key needs a recent proof of the account in this session, and there is none
+   * younger than {@code maxAge} (Architecture 4.1, 5.1).
+   *
+   * @param maxAge the maximum age of the proof; strictly positive
+   */
+  record FreshProofRequired(Duration maxAge) implements CeremonyError {
+    /** Validates the component. */
+    public FreshProofRequired {
+      Objects.requireNonNull(maxAge, "maxAge must not be null");
+      if (maxAge.isZero() || maxAge.isNegative()) {
+        throw new IllegalArgumentException("maxAge must be strictly positive");
+      }
+    }
+
+    @Override
+    public String code() {
+      return "webauthn/fresh-proof-required";
+    }
+  }
+
+  /**
+   * The sign-in gate refused the account - locked, disabled or compromised (WebAuthn-6,
+   * Architecture 5.9). Towards the client it is as unspecific as every other refusal.
+   */
+  record AccountRefused() implements CeremonyError {
+    @Override
+    public String code() {
+      return "webauthn/account-refused";
+    }
+  }
+
+  /**
+   * A registration of kind {@link CeremonyKind#ENROLMENT} whose enrolment link the store does
+   * not confirm: issued for another RP ID, expired, no longer stored, or not the record the
+   * redemption returned (Architecture 5.8). Towards the client it is as unspecific as every
+   * other refusal.
+   */
+  record EnrolmentLinkRejected() implements CeremonyError {
+    @Override
+    public String code() {
+      return "webauthn/enrolment-link-rejected";
     }
   }
 }

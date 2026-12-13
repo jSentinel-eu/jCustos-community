@@ -27,6 +27,15 @@
  * derived from the proofs, for access policies and issued tokens.
  * {@link eu.jsentinel.jcustos.authentication.assurance.DefaultAssuranceVocabulary} documents the
  * standard mapping.
+ * <p>
+ * The proofs of a session are kept in an
+ * {@link eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore} as an
+ * {@link eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance}, keyed by session
+ * id, together with the roles withheld until their security-key requirement is met (S2b);
+ * {@link eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore} is
+ * the default. The store is volatile; an authenticated session without a stored assurance is
+ * read fail-closed - no proof, every requirement-bearing role withheld - and a periodic purge
+ * keeps every assurance younger than the longest session lifetime.
  *
  * @since 00.86.00
  */

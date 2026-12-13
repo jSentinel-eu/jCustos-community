@@ -32,6 +32,8 @@ import com.webauthn4j.verifier.exception.SelfAttestationProhibitedException;
 import com.webauthn4j.verifier.exception.TrustAnchorNotFoundException;
 import com.webauthn4j.verifier.exception.UserNotPresentException;
 import com.webauthn4j.verifier.exception.UserNotVerifiedException;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
 
 /**
  * Maps the exceptions of webauthn4j to {@link CeremonyError}. The library signals every
