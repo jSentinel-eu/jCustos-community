@@ -184,6 +184,13 @@ public abstract class LoginView
   public static final String REASON_LOGIN_NOT_CONFIRMED = "LoginNotConfirmed";
 
   /**
+   * Start of the {@code LoginFailed} reason of a login that its continuation refused after the
+   * credential check; the refusal code follows it.
+   */
+  static final String REASON_REFUSED_AFTER_CHECK_PREFIX =
+      "Login refused after the credential check: ";
+
+  /**
    * Translation key of the form title; fallback "Sign In".
    *
    * @since 00.84.20
@@ -578,7 +585,7 @@ public abstract class LoginView
     try {
       SecondFactorLogin.abandon();
       undoLogin(username(), VaadinClientAddress.current().orElse(null),
-          "Login refused after the credential check: " + code);
+          REASON_REFUSED_AFTER_CHECK_PREFIX + code);
     } catch (Throwable undoFailure) {
       error.addSuppressed(undoFailure);
     }
@@ -625,7 +632,7 @@ public abstract class LoginView
   private void refuse(String code) {
     logger().warn("Login was refused after the credential check: {}", code);
     undoLogin(username(), VaadinClientAddress.current().orElse(null),
-        "Login refused after the credential check: " + code);
+        REASON_REFUSED_AFTER_CHECK_PREFIX + code);
     try {
       reactOnFailedLogin();
     } catch (RuntimeException reactionFailure) {

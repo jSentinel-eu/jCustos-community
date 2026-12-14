@@ -315,7 +315,8 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     assertTrue(boundSubject().isEmpty());
     assertFalse(view.navigated);
     assertEquals(1, view.failedReactions);
-    assertEquals(List.of("Login refused after the credential check: webauthn/policy-conflict"),
+    assertEquals(List.of(LoginView.REASON_REFUSED_AFTER_CHECK_PREFIX
+        + "webauthn/policy-conflict"),
         loginFailures());
     assertEquals(List.of(LoginView.REASON_LOGIN_NOT_CONFIRMED), invalidations());
   }
@@ -331,7 +332,7 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     assertTrue(boundSubject().isEmpty());
     assertFalse(view.navigated);
     assertEquals(1, view.failedReactions);
-    assertEquals(List.of("Login refused after the credential check: "
+    assertEquals(List.of(LoginView.REASON_REFUSED_AFTER_CHECK_PREFIX
         + LoginContinuation.CONTINUATION_FAILED), loginFailures());
   }
 
@@ -359,7 +360,7 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
 
     assertFalse(view.navigated);
     assertEquals(1, view.failedReactions);
-    assertEquals(List.of("Login refused after the credential check: "
+    assertEquals(List.of(LoginView.REASON_REFUSED_AFTER_CHECK_PREFIX
         + SecondFactorLogin.NO_SUBJECT), loginFailures());
     assertEquals(Optional.empty(), SecondFactorLogin.pending());
   }
@@ -390,7 +391,7 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
 
     assertTrue(boundSubject().isEmpty());
     assertFalse(view.navigated);
-    assertEquals(List.of("Login refused after the credential check: "
+    assertEquals(List.of(LoginView.REASON_REFUSED_AFTER_CHECK_PREFIX
         + LoginContinuation.CONTINUATION_FAILED), loginFailures());
     assertEquals(List.of(LoginView.REASON_LOGIN_NOT_CONFIRMED), invalidations());
   }
@@ -406,7 +407,7 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     assertTrue(boundSubject().isEmpty());
     assertFalse(view.navigated);
     assertEquals(1, view.failedReactions);
-    assertEquals(List.of("Login refused after the credential check: "
+    assertEquals(List.of(LoginView.REASON_REFUSED_AFTER_CHECK_PREFIX
         + LoginContinuation.SECOND_FACTOR_VIEW_FAILED), loginFailures());
     assertEquals(List.of(LoginView.REASON_LOGIN_NOT_CONFIRMED), invalidations());
     assertEquals(Optional.empty(), SecondFactorLogin.pending());
