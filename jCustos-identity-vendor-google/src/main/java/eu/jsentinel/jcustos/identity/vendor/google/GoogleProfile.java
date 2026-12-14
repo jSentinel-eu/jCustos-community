@@ -16,8 +16,13 @@
  */
 package eu.jsentinel.jcustos.identity.vendor.google;
 
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.oidc.api.ClaimsToTenantMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceTable;
 import eu.jsentinel.jcustos.oidc.api.VendorProfile;
 
 import java.util.Optional;
@@ -46,5 +51,39 @@ public final class GoogleProfile implements VendorProfile {
   public Optional<ClaimsToTenantMapper> tenantMapper() {
     return Optional.of((idToken, userInfo) ->
         idToken.jwt().claim("hd", String.class).map(TenantId::of));
+  }
+
+  /** The issuer of Google's ID tokens. */
+  @ExperimentalJCustosApi
+  public static final String ISSUER = "https://accounts.google.com";
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The preset of {@link #assuranceTable(String)}.
+   *
+   * @since 00.86.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Optional<UpstreamAssuranceMapper> assuranceMapper(String issuer) {
+    return assuranceTable(issuer).toOptional().map(UpstreamAssuranceMapper.class::cast);
+  }
+
+  /**
+   * The {@code acr}/{@code amr} preset for Google (bridge concept B.1, item 2). Google's ID tokens
+   * carry no reliable statement about the factors of a sign-in - 2-Step Verification is an account
+   * setting, not a claim - so the preset rates no value: every Google login counts as
+   * {@link AssuranceLevel#SINGLE_FACTOR}, and a value Google does send is logged as unknown
+   * (decision BR-2). A route that needs more combines the Google login with a local second
+   * factor (security key or TOTP, concept B.1, item 5).
+   *
+   * @param issuer Google's issuer, {@value #ISSUER}; non-blank
+   * @return the preset, or a failure for a blank issuer
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Result<UpstreamAssuranceTable, String> assuranceTable(String issuer) {
+    return UpstreamAssuranceTable.forIssuer(issuer).build();
   }
 }

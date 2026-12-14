@@ -115,6 +115,28 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   `@OidcAuthenticated` on a method refuses every caller. Register a `SubjectIdResolver`: without
   one the facts are bound to the identity of the subject object and no longer match once the
   store hands out a new instance (for example after the session was deserialised).
+- **Assurance level and freshness (00.86.00, B3):** `@OidcAuthenticated(minimumLevel = ...,
+  maxAge = ...)` asks for an `AssuranceLevel` (a stronger level meets a weaker requirement) and for
+  an `auth_time` at most `maxAge` seconds old; either shortfall is a step-up (`HARDWARE`, `MFA` or
+  `STRONG`). The level comes from the `acr`/`amr` of the login as the registered
+  `UpstreamAssuranceMapper` rates them. Register one per provider, bound to its issuer:
+
+  ```java
+  UpstreamAssuranceMappers.use(
+      EntraProfile.INSTANCE.assuranceMapper(issuer).orElseThrow());   // or Keycloak, Okta, Auth0, Google
+  ```
+
+  Without a mapper, and for every value the mapper does not know, the login counts as
+  `SINGLE_FACTOR` (decision BR-2; unknown values are logged once). `acrValues` keeps its exact
+  comparison. With an assurance store (`VaadinAuthenticationAssurance.useStore(...)`), the
+  callback view also records a `FEDERATED` proof, and local proofs of the session (a security key,
+  a TOTP code) are rated together with the federated login. REST:
+  `RestAuthenticationAssurance.recordFederatedLogin(...)` after issuing the session. The view, the
+  REST adapter and `@OidcAuthenticated` all rate with the one registered mapper (several providers:
+  `UpstreamAssuranceMapper.byIssuer(...)`). A login without `auth_time` is of unknown age: its
+  proof is never fresh for a step-up policy, and `maxAge` refuses it. Keycloak:
+  `KeycloakProfile.assuranceTable(issuer, loaMapping)` refuses a mapping that rates the
+  SSO-session `acr` `"0"` above `SINGLE_FACTOR`.
 - **Issuer binding for hand-built flows:**
   `config.withExpectedIssuer(metadata.issuer(), metadata.authorizationResponseIssParameterSupported())`
   on the `OAuth2ClientConfig`; one redirect URI per IdP.

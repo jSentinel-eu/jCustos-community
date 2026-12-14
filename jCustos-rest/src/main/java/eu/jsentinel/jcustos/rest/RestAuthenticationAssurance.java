@@ -24,13 +24,17 @@ import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookup;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers;
 import eu.jsentinel.jcustos.session.SessionId;
 
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -70,6 +74,15 @@ import java.util.function.Supplier;
  * {@link AccessContext} only. {@link RestAuthorizationFilter} runs every access decision inside
  * {@link #withRequest(RestRequest, Supplier)}, so the lookup reaches the request being decided;
  * code of its own that evaluates policies for a request wraps the evaluation the same way.</p>
+ *
+ * <p><strong>Federated logins (bridge concept B.1, item 2).</strong> A REST application that
+ * signs its users in at an OpenID provider records the {@code FEDERATED} proof of the login with
+ * {@link #recordFederatedLogin(SessionId, SubjectId, FederatedLoginFacts, Instant)} once it has
+ * issued the session - next to the {@code FederatedLoginFacts} its
+ * {@link RestSubjectResolver#resolveFederatedLoginFacts(RestRequest)} reports. The proof carries
+ * the level the process-wide mapper assigns ({@link UpstreamAssuranceMappers#current()}; unknown
+ * values give {@code SINGLE_FACTOR}, decision BR-2) - the mapper {@code @OidcAuthenticated}
+ * rates the same facts with.</p>
  *
  * <pre>{@code
  *   new RestAuthenticationAssurance(assuranceStore, subjectResolver, TenantId.DEFAULT).install();
@@ -135,6 +148,35 @@ public final class RestAuthenticationAssurance implements AuthenticationAssuranc
     Objects.requireNonNull(from, "from must not be null");
     Objects.requireNonNull(to, "to must not be null");
     return store.rekey(sessionKey(from), sessionKey(to));
+  }
+
+  /**
+   * Records the {@code FEDERATED} proof of a federated login for a REST session, built by
+   * {@link UpstreamAssuranceMappers#federatedProof(FederatedLoginFacts)}: rated by the
+   * process-wide mapper and dated with the provider's {@code auth_time} - without one, with
+   * {@link UpstreamAssuranceMappers#UNKNOWN_AUTH_TIME}, so the proof is never fresh. Call it after
+   * the application issued the session and with the validated login's facts; the session id is
+   * the one {@link RestSubjectResolver#resolveSessionId(RestRequest)} will report for the
+   * session.
+   *
+   * @param resolvedSessionId the session id the resolver reports; non-null
+   * @param subject           the subject the session belongs to; non-null
+   * @param facts             the facts of the validated ID token; non-null
+   * @param now               the time of the record; non-null
+   * @return the assurance after the change, or the store's refusal (for instance a session that
+   *         already holds another subject's proofs, or a federated proof of another issuer). A
+   *         failing store throws, as the store does.
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public Result<AuthenticationAssurance, AssuranceStoreRefusal> recordFederatedLogin(
+      SessionId resolvedSessionId, SubjectId subject, FederatedLoginFacts facts, Instant now) {
+    Objects.requireNonNull(resolvedSessionId, "resolvedSessionId must not be null");
+    Objects.requireNonNull(subject, "subject must not be null");
+    Objects.requireNonNull(facts, "facts must not be null");
+    Objects.requireNonNull(now, "now must not be null");
+    AuthenticationProof proof = UpstreamAssuranceMappers.federatedProof(facts);
+    return store.recordProof(sessionKey(resolvedSessionId), tenant, subject, proof, now);
   }
 
   /**

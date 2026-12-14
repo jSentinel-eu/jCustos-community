@@ -2187,6 +2187,32 @@ added components. A persistent `StateStore` that drops `extra` loses the request
 lost the issuer binding of 00.84.00). Callbacks should switch from `IdTokenExpectations.of(...)`
 to `forRequest(...)`, or to `validateIdToken` / `validatingIdToken`.
 
+### OIDC relying party: `acr`/`amr` of the provider as assurance level, freshness (B3)
+
+TOTP/bridge concept B.1, items 2, 3 and 5; decisions BR-1 a, BR-2 a, B1-D1 a, B1-D2 a. All new
+types and members ⚠️ `@ExperimentalJCustosApi`, `@since 00.86.00`.
+
+| Type / member | Purpose |
+|---|---|
+| `UpstreamAssuranceMapper` (core, `oidc/api`) | Rates the `acr`/`amr` of a provider's login as an `AssuranceLevel`; empty when it knows no value (the caller applies `SINGLE_FACTOR`). `recognizesAcr`/`recognizesAmr` decide what is logged as unknown. Factories `none()`, `standard(issuer, vocabulary)` (issuer-bound, `levelOfAcr` + RFC 8176 `amr` up to `MULTI_FACTOR`), `byIssuer(Map)` (exact `iss` dispatch). |
+| `UpstreamAssuranceTable` (core) | An issuer-bound table: level per `acr`, level per `amr`, optionally the values of an `AssuranceVocabulary`. Precedence: a known `acr` decides; otherwise the strongest known `amr` value (and the vocabulary's rating of the set). Another issuer's claims are never rated (B1-D2). `build()` returns a `Result`. |
+| `UpstreamAssuranceMappers` (core) | The process-wide mapper (`use`, `current`, `isConfigured`, `reset`; cleared by `JCustosServiceResolver.resetAll()`), and the one place where a mapper is applied: `assess(facts)` never throws - unknown values, a missing mapper, a failing or `null`-answering mapper give `SINGLE_FACTOR`; each unknown value is logged once per issuer (at most 256 values, cut to 64 printable ASCII characters, CWE-117). `federatedProof(facts)` (with `current()`) and `federatedProof(mapper, facts)` build the `FEDERATED` proof, dated with `auth_time`; without one with `UNKNOWN_AUTH_TIME` (`Instant.EPOCH`), so a login of unknown age is never fresh for a step-up requirement and never lifts a fresh local proof. The adapters and the evaluator all rate with `current()`, so the step-up policies and `@OidcAuthenticated` rate a login alike; several providers are combined with `byIssuer(Map)`. |
+| `VendorProfile.assuranceMapper(issuer)` | Vendor preset, bound to the issuer of the tenant/realm. Entra: `mfa`, `ngcmfa` and `fido` → `MULTI_FACTOR` (conservative), `pwd`/`rsa`/`otp`/`fed`/`wia`/`wiaormfa`/`none` → `SINGLE_FACTOR`, `acr` not rated. Keycloak: no `acr` without the realm's LoA mapping (`KeycloakProfile.assuranceTable(issuer, Map)`, which refuses the SSO-session `acr` `"0"` above `SINGLE_FACTOR`), RFC 8176 `amr`. Okta: `urn:okta:loa:1fa:*` → `SINGLE_FACTOR`, `2fa:any` → `MULTI_FACTOR`, `2fa:any:ifpossible` → `SINGLE_FACTOR`, `phr`/`phrh`, then RFC 8176 `amr`. Auth0: PAPE multi-factor `acr` and `amr` `mfa` → `MULTI_FACTOR`. Google: rates nothing (every login `SINGLE_FACTOR`). GitHub: no ID token, no preset. |
+| `@OidcAuthenticated.minimumLevel()`, `maxAge()` (identity-oidc) | `minimumLevel` (default `SINGLE_FACTOR` = no requirement) is met by the level of the login or a stronger one. The level is the mapper's rating of the session's `acr`/`amr`, combined with the local proofs of the session's assurance by the standard vocabulary (a federated password login plus a local TOTP code is `MULTI_FACTOR`; an assurance of another issuer or subject counts for nothing; the stored `FEDERATED` proof is not read, the facts are re-rated with the same process-wide mapper the adapters record it with). `maxAge` (seconds, negative = none) compares `auth_time`; no `auth_time` or one more than a minute ahead is not fresh; a value reaching back beyond `Instant.MIN` (such as `Long.MAX_VALUE`) accepts any `auth_time`. Every unmet requirement goes into one `StepUpRequired`, method the strongest of `HARDWARE` (`PHISHING_RESISTANT`, `HARDWARE_BOUND`), `MFA` (`MULTI_FACTOR`), `STRONG` (only too old; `OidcAuthenticatedEvaluator.METHOD_STRONG`). `acrValues` keeps its exact comparison. New constructor `OidcAuthenticatedEvaluator(Clock)`. |
+| `AbstractOAuth2CallbackView.assuranceClock()` (oauth2-vaadin) | After the facts, the view records the `FEDERATED` proof in the session's assurance (`VaadinAuthenticationAssurance`, when a store is configured), rated by the process-wide mapper; there is deliberately no per-view mapper. The clock dates the record (`updatedAt`), not the login. A proof that cannot be recorded is logged with its code and never undoes the login. |
+| `RestAuthenticationAssurance.recordFederatedLogin(sessionId, subject, facts, now)` (rest) | Records the `FEDERATED` proof of a REST session under its `SessionRef` key, rated by the process-wide mapper; `now` dates the record. The store's refusal (another subject, another issuer) is returned. |
+
+Adapted working names: the mapper SPI, the table and the registry live in `jCustos-core`
+(`oidc/api`) and not in `jCustos-identity-oidc`, because `jCustos-oauth2-vaadin` and
+`jCustos-rest` record the proof and do not depend on `jCustos-identity-oidc`. The presets are
+reached through the existing `VendorProfile` SPI.
+
+**Migration:** none for code that only reads annotations. `OidcAuthenticated` has two new members
+with defaults; an application that implements the annotation interface itself (rare) must add
+them. `VendorProfile` gains a default method. Without a registered mapper every federated login
+is `SINGLE_FACTOR`, so an annotation that asks for more than that is a step-up until the
+application registers a mapper for its provider.
+
 ### Security keys over REST: ceremony endpoints and interim token (S10a)
 
 The REST half of the security-key ceremonies (Architecture-WebAuthn 5.1-5.4, 6.7, 6.10, 7.2).

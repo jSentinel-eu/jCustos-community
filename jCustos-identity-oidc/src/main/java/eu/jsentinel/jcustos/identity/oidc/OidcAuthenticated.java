@@ -44,7 +44,9 @@ package eu.jsentinel.jcustos.identity.oidc;
 import static java.lang.annotation.ElementType.METHOD;
 import static java.lang.annotation.ElementType.TYPE;
 
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel;
 import eu.jsentinel.jcustos.authorization.annotations.JCustosAnnotation;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -82,6 +84,19 @@ import java.lang.annotation.Target;
  * as a synonym for "signed in" switches to a general authentication annotation; one that keeps
  * it records the facts of its OIDC login as described above.
  *
+ * <p><strong>Level and freshness (since 00.86.00, TOTP/bridge concept B.1, item 3).</strong>
+ * {@link #minimumLevel()} requires an {@link AssuranceLevel} with precedence: a stronger level
+ * meets a weaker requirement. The level of the login is what the registered
+ * {@link eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper} assigns to its {@code acr} and
+ * {@code amr} ({@link eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers}; without a
+ * registered mapper every federated login is {@link AssuranceLevel#SINGLE_FACTOR}, and so is a
+ * value the mapper does not know - decision BR-2), combined with the local proofs of the session's
+ * assurance (concept B.1, item 5). {@link #maxAge()} requires that the provider's
+ * {@code auth_time} lies at most that many seconds back; a login without {@code auth_time} is not
+ * fresh. Either shortfall answers
+ * {@link eu.jsentinel.jcustos.authorization.api.AuthorizationDecision.StepUpRequired}.
+ * {@link #acrValues()} keeps its exact comparison.
+ *
  * @since 00.78.00
  */
 @Retention(RetentionPolicy.RUNTIME)
@@ -105,4 +120,28 @@ public @interface OidcAuthenticated {
    * @since 00.85.00
    */
   String[] issuers() default {};
+
+  /**
+   * The weakest {@link AssuranceLevel} the login must reach; a stronger level meets it. The
+   * default {@link AssuranceLevel#SINGLE_FACTOR} is met by every OIDC login and so asks for
+   * nothing.
+   *
+   * @return the minimum level
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  AssuranceLevel minimumLevel() default AssuranceLevel.SINGLE_FACTOR;
+
+  /**
+   * The maximum age of the login at the identity provider in seconds, compared with its
+   * {@code auth_time} like the OIDC {@code max_age} request parameter; a login without
+   * {@code auth_time}, or with one more than a minute in the future, is not fresh. A negative
+   * value (the default) asks for nothing; {@code 0} is met only by an {@code auth_time} that is
+   * not in the past, so practically every access asks for a new login.
+   *
+   * @return the maximum age in seconds, or a negative value for none
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  long maxAge() default -1;
 }

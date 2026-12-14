@@ -16,8 +16,14 @@
  */
 package eu.jsentinel.jcustos.identity.vendor.okta;
 
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.oidc.api.ClaimsToRolesMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceTable;
 import eu.jsentinel.jcustos.oidc.api.VendorProfile;
 
 import java.util.LinkedHashSet;
@@ -33,6 +39,22 @@ import java.util.Set;
 public final class OktaProfile implements VendorProfile {
 
   public static final OktaProfile INSTANCE = new OktaProfile();
+
+  /** Okta {@code acr}: one factor of any kind. */
+  @ExperimentalJCustosApi
+  public static final String ACR_1FA_ANY = "urn:okta:loa:1fa:any";
+
+  /** Okta {@code acr}: one factor, the password. */
+  @ExperimentalJCustosApi
+  public static final String ACR_1FA_PWD = "urn:okta:loa:1fa:pwd";
+
+  /** Okta {@code acr}: two factors of any kind. */
+  @ExperimentalJCustosApi
+  public static final String ACR_2FA_ANY = "urn:okta:loa:2fa:any";
+
+  /** Okta {@code acr}: two factors where the user has them enrolled - not guaranteed. */
+  @ExperimentalJCustosApi
+  public static final String ACR_2FA_ANY_IF_POSSIBLE = "urn:okta:loa:2fa:any:ifpossible";
 
   public OktaProfile() {
   }
@@ -55,5 +77,52 @@ public final class OktaProfile implements VendorProfile {
       }
       return roles;
     });
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The preset of {@link #assuranceTable(String)}.
+   *
+   * @since 00.86.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Optional<UpstreamAssuranceMapper> assuranceMapper(String issuer) {
+    return assuranceTable(issuer).toOptional().map(UpstreamAssuranceMapper.class::cast);
+  }
+
+  /**
+   * The {@code acr}/{@code amr} preset for Okta (bridge concept B.1, item 2). Okta answers a
+   * request's {@code acr_values} with the honoured value in {@code acr}; that value decides:
+   * <ul>
+   *   <li>{@value #ACR_1FA_ANY}, {@value #ACR_1FA_PWD} - {@link AssuranceLevel#SINGLE_FACTOR};</li>
+   *   <li>{@value #ACR_2FA_ANY} - {@link AssuranceLevel#MULTI_FACTOR};</li>
+   *   <li>{@value #ACR_2FA_ANY_IF_POSSIBLE} - {@link AssuranceLevel#SINGLE_FACTOR}: Okta may have
+   *       skipped the second factor;</li>
+   *   <li>{@code phr} - {@link AssuranceLevel#PHISHING_RESISTANT}, {@code phrh} -
+   *       {@link AssuranceLevel#HARDWARE_BOUND} (OpenID Extended Authentication Profile).</li>
+   * </ul>
+   * Without a known {@code acr}, the RFC 8176 {@code amr} values Okta sends ({@code pwd},
+   * {@code mfa}, {@code otp}, {@code hwk}, ...) are rated by the standard vocabulary, at most
+   * {@link AssuranceLevel#MULTI_FACTOR}. Anything else is unknown and gives
+   * {@link AssuranceLevel#SINGLE_FACTOR} (decision BR-2).
+   *
+   * @param issuer the Okta authorisation server's issuer, such as
+   *               {@code https://<org>.okta.com/oauth2/default}; non-blank
+   * @return the preset, or a failure for a blank issuer
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Result<UpstreamAssuranceTable, String> assuranceTable(String issuer) {
+    return UpstreamAssuranceTable.forIssuer(issuer)
+        .acr(ACR_1FA_ANY, AssuranceLevel.SINGLE_FACTOR)
+        .acr(ACR_1FA_PWD, AssuranceLevel.SINGLE_FACTOR)
+        .acr(ACR_2FA_ANY, AssuranceLevel.MULTI_FACTOR)
+        .acr(ACR_2FA_ANY_IF_POSSIBLE, AssuranceLevel.SINGLE_FACTOR)
+        .acr("phr", AssuranceLevel.PHISHING_RESISTANT)
+        .acr("phrh", AssuranceLevel.HARDWARE_BOUND)
+        .amrValuesOf(AssuranceVocabulary.standard())
+        .build();
   }
 }

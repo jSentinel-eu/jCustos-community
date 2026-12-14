@@ -92,7 +92,8 @@ class JCustosResetAllGuardTest {
       JCustosContext.class, SubjectStores.class, CurrentSubject.class, AuditCorrelation.class,
       OutboundHeaderContext.class,
       eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups.class,
-      eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.class);
+      eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.class,
+      eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers.class);
 
   private static final String WARN_ONCE_AUDIT = "JS-SEC-080 warn-once flag of the Noop audit "
       + "fallback and its counter: JVM-wide by design, not state of a context, re-armed only by "
@@ -148,6 +149,9 @@ class JCustosResetAllGuardTest {
       Map.entry("eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader#BOOTSTRAP_KEYS",
           CONSTANT),
       Map.entry("eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts#ATTRIBUTE_KEYS", CONSTANT),
+      // an immutable Instant (the epoch), not a holder
+      Map.entry("eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers#UNKNOWN_AUTH_TIME",
+          CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#KNOWLEDGE", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#POSSESSION", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.authentication.assurance.AmrValues#INHERENCE", CONSTANT),

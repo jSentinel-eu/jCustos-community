@@ -16,10 +16,16 @@
  */
 package eu.jsentinel.jcustos.identity.vendor.auth0;
 
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.oidc.api.ClaimsToPermissionsMapper;
 import eu.jsentinel.jcustos.oidc.api.ClaimsToRolesMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceTable;
 import eu.jsentinel.jcustos.oidc.api.VendorProfile;
 
 import java.util.LinkedHashSet;
@@ -42,6 +48,11 @@ public final class Auth0Profile implements VendorProfile {
 
   /** Profile with the default namespace. */
   public static final Auth0Profile INSTANCE = new Auth0Profile(DEFAULT_NAMESPACE);
+
+  /** The PAPE multi-factor policy URI Auth0 returns as {@code acr} after multi-factor login. */
+  @ExperimentalJCustosApi
+  public static final String ACR_MULTI_FACTOR =
+      "http://schemas.openid.net/pape/policies/2007/06/multi-factor";
 
   private final String rolesNamespace;
 
@@ -83,5 +94,42 @@ public final class Auth0Profile implements VendorProfile {
       }
       return perms;
     });
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The preset of {@link #assuranceTable(String)}.
+   *
+   * @since 00.86.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Optional<UpstreamAssuranceMapper> assuranceMapper(String issuer) {
+    return assuranceTable(issuer).toOptional().map(UpstreamAssuranceMapper.class::cast);
+  }
+
+  /**
+   * The {@code acr}/{@code amr} preset for Auth0 (bridge concept B.1, item 2). Auth0 confirms a
+   * multi-factor login with the {@code acr} {@value #ACR_MULTI_FACTOR} (when requested through
+   * {@code acr_values}) and the {@code amr} value {@code mfa}:
+   * <ul>
+   *   <li>{@value #ACR_MULTI_FACTOR} - {@link AssuranceLevel#MULTI_FACTOR};</li>
+   *   <li>without that {@code acr}, the RFC 8176 {@code amr} values through the standard
+   *       vocabulary ({@code mfa} - {@link AssuranceLevel#MULTI_FACTOR}, at most that);</li>
+   *   <li>anything else is unknown and gives {@link AssuranceLevel#SINGLE_FACTOR} (decision
+   *       BR-2).</li>
+   * </ul>
+   *
+   * @param issuer the tenant's issuer, such as {@code https://<tenant>.auth0.com/}; non-blank
+   * @return the preset, or a failure for a blank issuer
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Result<UpstreamAssuranceTable, String> assuranceTable(String issuer) {
+    return UpstreamAssuranceTable.forIssuer(issuer)
+        .acr(ACR_MULTI_FACTOR, AssuranceLevel.MULTI_FACTOR)
+        .amrValuesOf(AssuranceVocabulary.standard())
+        .build();
   }
 }

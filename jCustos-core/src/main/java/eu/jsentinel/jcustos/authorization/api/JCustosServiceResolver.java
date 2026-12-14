@@ -949,7 +949,10 @@ public final class JCustosServiceResolver {
    * <p>
    * Since 00.86.00 (S5a) it also removes the registered
    * {@link AuthenticationAssuranceLookups assurance lookup}, and (S9) the registered
-   * {@link eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices security-key bundle}.
+   * {@link eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices security-key bundle}, and
+   * (B3) the registered
+   * {@link eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers upstream assurance mapper}
+   * together with its memory of logged unknown values.
    * <p>
    * Registries of the adapter and DX modules keep their own {@code reset()}
    * methods and are not touched here; the JVM-wide warn-once flags of the
@@ -963,6 +966,7 @@ public final class JCustosServiceResolver {
     OutboundHeaderContext.clear();
     AuthenticationAssuranceLookups.reset();
     eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.clearRegistration();
+    eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers.reset();
   }
 
   static <S> S requireSingleService(Class<S> serviceType, Iterable<? extends S> services) {

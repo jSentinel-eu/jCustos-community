@@ -43,6 +43,9 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
@@ -53,12 +56,14 @@ import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 
+import java.time.Clock;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -119,6 +124,22 @@ import java.util.Objects;
  * refusal, so it never leaves the session the browser arrived with standing. Up to 00.85.00 this
  * class recommended {@code IdTokenExpectations.of(issuer, audience, result.nonce())}, which checks
  * neither.
+ *
+ * <p><strong>Federated proof in the assurance (bridge concept B.1, item 2, since 00.86.00).</strong>
+ * Once the facts are recorded, the view also records a {@code FEDERATED}
+ * {@link AuthenticationProof} in the session's assurance ({@link VaadinAuthenticationAssurance},
+ * when a store is configured), built by {@link UpstreamAssuranceMappers#federatedProof(FederatedLoginFacts)}:
+ * dated with the provider's {@code auth_time} - without one, with
+ * {@link UpstreamAssuranceMappers#UNKNOWN_AUTH_TIME}, so it is never fresh - and rated by the
+ * registered {@link UpstreamAssuranceMappers#current()}, under which unknown {@code acr}/{@code amr}
+ * values and a missing mapper give {@code SINGLE_FACTOR} (decision BR-2). Step-up policies
+ * ({@code JCustosPolicies.requireFreshProof}) then see the federated login next to local proofs
+ * such as a security key or a TOTP code. {@code @OidcAuthenticated(minimumLevel = ...)} rates the
+ * same facts with the same process-wide mapper; there is deliberately no per-view mapper, so both
+ * rate a login alike (a provider of its own is registered through
+ * {@code UpstreamAssuranceMapper.byIssuer(...)}). A proof that cannot be recorded is logged with
+ * its code and never undoes the login: without it the session simply holds no federated proof
+ * (fail closed for every policy that asks for one).
  */
 public abstract class AbstractOAuth2CallbackView extends Div
     implements BeforeEnterObserver, HasLogger {
@@ -243,6 +264,18 @@ public abstract class AbstractOAuth2CallbackView extends Div
     return Result.failure(code);
   }
 
+  /**
+   * The clock that dates the record of the {@code FEDERATED} proof in the session's assurance
+   * (its {@code updatedAt}); the proof itself carries the provider's {@code auth_time}.
+   *
+   * @return the clock; the default is the UTC system clock
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  protected Clock assuranceClock() {
+    return Clock.systemUTC();
+  }
+
   /** @return the route to forward to after a successful login. */
   protected abstract String successTarget();
 
@@ -335,6 +368,31 @@ public abstract class AbstractOAuth2CallbackView extends Div
       String reason = recorded.fold(ok -> "", e -> e);
       logger().warn("The facts of the federated login were not recorded ({}); "
           + "@OidcAuthenticated will refuse this session", reason);
+      return;
+    }
+    recordFederatedProof(facts);
+  }
+
+  /**
+   * B3 (bridge concept B.1, item 2): records the {@code FEDERATED} proof of this login in the
+   * session's assurance, rated by the process-wide mapper. Never undoes the login.
+   */
+  private void recordFederatedProof(FederatedLoginFacts facts) {
+    if (VaadinAuthenticationAssurance.store().isEmpty()) {
+      return;
+    }
+    try {
+      AuthenticationProof proof = UpstreamAssuranceMappers.federatedProof(facts);
+      Result<AuthenticationAssurance, String> recorded =
+          VaadinAuthenticationAssurance.recordProof(proof, assuranceClock());
+      if (recorded.isFailure()) {
+        String code = recorded.fold(ok -> "", refusal -> refusal);
+        logger().warn("The federated proof of the login was not recorded in the session's "
+            + "assurance ({})", code);
+      }
+    } catch (RuntimeException recordFailure) {
+      logger().warn("Recording the federated proof of the login failed ({})",
+          recordFailure.getClass().getName());
     }
   }
 }

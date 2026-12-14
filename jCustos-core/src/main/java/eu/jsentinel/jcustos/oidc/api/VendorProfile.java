@@ -60,4 +60,24 @@ public interface VendorProfile {
   default Optional<ClaimsToSubjectMapper> subjectMapper() {
     return Optional.empty();
   }
+
+  /**
+   * The preset that rates the {@code acr}/{@code amr} claims of this vendor for one issuer
+   * (TOTP/bridge concept B.1, item 2). The preset is bound to {@code issuer} and rates no other
+   * issuer's claims; register it with {@link UpstreamAssuranceMappers#use(UpstreamAssuranceMapper)}
+   * (or combine several with {@link UpstreamAssuranceMapper#byIssuer(java.util.Map)}). Values the
+   * preset does not know count as {@code SINGLE_FACTOR} (decision BR-2). Like
+   * {@link #rolesMapper()}, the answer is an {@code Optional}; the static
+   * {@code assuranceTable(...)} factories of the vendor modules return a {@code Result} that names
+   * why a preset could not be built.
+   *
+   * @param issuer the {@code iss} of the ID tokens of this vendor's tenant or realm; non-blank
+   * @return the preset, or empty when the vendor has none (the default) or {@code issuer} is
+   *     blank
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<UpstreamAssuranceMapper> assuranceMapper(String issuer) {
+    return Optional.empty();
+  }
 }

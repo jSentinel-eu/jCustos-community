@@ -225,6 +225,14 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
      `@Secured`) through `VaadinSessionSubjectStore.currentFederatedLogin()`. Register a
      `SubjectIdResolver`, otherwise the facts are bound to the identity of the subject object
      and no longer match once the store hands out a new instance
+   - since 00.86.00 (B3) `@OidcAuthenticated(minimumLevel = ..., maxAge = ...)` rates the
+     `acr`/`amr` of the login with the registered `UpstreamAssuranceMapper` (register the
+     provider's preset once at start-up:
+     `UpstreamAssuranceMappers.use(EntraProfile.INSTANCE.assuranceMapper(issuer).orElseThrow())`);
+     without a mapper, and for unknown values, the login counts as `SINGLE_FACTOR`. With an
+     assurance store the base view records a `FEDERATED` proof after the facts, rated by the
+     same registered mapper (no per-view mapper; combine providers with
+     `UpstreamAssuranceMapper.byIssuer(...)`); without `auth_time` that proof is never fresh
    - stash the raw ID token in the session for the logout's `id_token_hint`
 
    After `onTokens` the base view runs `LoginSessionRotation.afterLogin(...)`: the HTTP

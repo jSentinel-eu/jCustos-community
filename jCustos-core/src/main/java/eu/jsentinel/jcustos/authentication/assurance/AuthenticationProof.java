@@ -142,8 +142,9 @@ public record AuthenticationProof(
   /**
    * A login at an upstream OpenID provider.
    *
-   * @param at       the {@code auth_time} the provider asserted, or, without one, when the
-   *                 callback accepted the ID token; non-null
+   * @param at       the {@code auth_time} the provider asserted; without one, a date that is
+   *                 never fresh ({@code UpstreamAssuranceMappers.UNKNOWN_AUTH_TIME}), because the
+   *                 provider may have answered from an SSO session of any age; non-null
    * @param upstream what the provider asserted and the level assigned to it; non-null
    * @return the proof
    */
