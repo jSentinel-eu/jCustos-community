@@ -16,6 +16,10 @@
  */
 package eu.jsentinel.jcustos.oidc.api;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
+import eu.jsentinel.jcustos.oauth2.api.RequestedAuthentication;
+
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
@@ -26,6 +30,14 @@ import java.util.Set;
  * OIDC Core §3.1.3.7). {@code expectedIssuer} + {@code expectedAudience} are
  * mandatory; the rest enable the optional OIDC checks (nonce, azp, at_hash/c_hash,
  * max_age, acr).
+ *
+ * <p><strong>Which factory (bridge concept B.1, G17, since 00.86.00).</strong> A callback builds
+ * its expectations with {@link #forRequest(String, String, CallbackResult)}: the nonce, the
+ * {@code acr_values} and the {@code max_age} come from the state of the request that was actually
+ * sent, so an ID token without a requested {@code acr}, with another {@code acr} or with a too old
+ * {@code auth_time} is refused. {@link #of(String, String, Optional)} stays for callers that
+ * requested neither; it leaves both checks empty, and up to 00.85.00 the callbacks recommended it,
+ * so {@code acr_values} and {@code max_age} were never enforced.
  *
  * @param expectedIssuer        the issuer the ID token must carry
  * @param expectedAudience      the client_id the ID token must be addressed to
@@ -61,10 +73,56 @@ public record IdTokenExpectations(
     Objects.requireNonNull(clockSkew, "clockSkew");
   }
 
-  /** Minimal expectations: issuer + audience + nonce, default skew, no hash/acr/max_age checks. */
+  /**
+   * Minimal expectations: issuer + audience + nonce, default skew, no hash/acr/max_age checks.
+   * A callback uses {@link #forRequest(String, String, CallbackResult)} instead, which adds the
+   * {@code acr} and {@code max_age} checks of the request.
+   */
   public static IdTokenExpectations of(String issuer, String audience, Optional<String> nonce) {
     return new IdTokenExpectations(issuer, audience, nonce, Optional.empty(), Optional.empty(),
         Optional.empty(), Set.of(), DEFAULT_CLOCK_SKEW);
+  }
+
+  /**
+   * The expectations for the ID token of a callback, built from the request that was sent: the
+   * nonce and the requested authentication ({@code acr_values}, {@code max_age}) the flow
+   * recorded with the state of the request (bridge concept B.1, G17). Default skew, no
+   * {@code at_hash}/{@code c_hash} check.
+   *
+   * @param issuer   the issuer the ID token must carry
+   * @param audience the client id the ID token must be addressed to
+   * @param result   the outcome of {@code AuthorizationCodeFlow.handleCallback}
+   * @return the expectations; with a requested {@code acr_values} the {@code acr} must be one of
+   *     them, with a requested {@code max_age} the {@code auth_time} must be present and recent
+   *     enough
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static IdTokenExpectations forRequest(String issuer, String audience, CallbackResult result) {
+    Objects.requireNonNull(result, "result");
+    return forRequest(issuer, audience, result.nonce(), result.requestedAuthentication());
+  }
+
+  /**
+   * The expectations for an ID token answering a request with the given nonce and requested
+   * authentication; for callers that keep the state of a request themselves.
+   *
+   * @param issuer    the issuer the ID token must carry
+   * @param audience  the client id the ID token must be addressed to
+   * @param nonce     the nonce sent with the request, if any
+   * @param requested the {@code acr_values}/{@code max_age} sent with the request, if any
+   * @return the expectations with the default skew and no hash checks
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static IdTokenExpectations forRequest(String issuer, String audience,
+                                               Optional<String> nonce,
+                                               Optional<RequestedAuthentication> requested) {
+    Objects.requireNonNull(requested, "requested");
+    return new IdTokenExpectations(issuer, audience, nonce, Optional.empty(), Optional.empty(),
+        requested.flatMap(RequestedAuthentication::maxAge),
+        requested.map(r -> Set.copyOf(r.acrValues())).orElse(Set.of()),
+        DEFAULT_CLOCK_SKEW);
   }
 
   /**

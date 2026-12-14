@@ -49,6 +49,7 @@ import eu.jsentinel.jcustos.oauth2.api.OAuth2ClientConfig;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
 import eu.jsentinel.jcustos.oauth2.api.PkceChallenge;
 import eu.jsentinel.jcustos.oauth2.api.PkceVerifier;
+import eu.jsentinel.jcustos.oauth2.api.RequestedAuthentication;
 import eu.jsentinel.jcustos.oauth2.api.StateEntry;
 import eu.jsentinel.jcustos.oauth2.api.StateStore;
 import eu.jsentinel.jcustos.oauth2.api.TokenEndpointClient;
@@ -60,6 +61,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
@@ -91,6 +93,14 @@ import java.util.function.Supplier;
  * one redirect URI can be led to send the code — and the PKCE verifier — of an honest server to
  * the token endpoint of a malicious one (mix-up attack). Give every authorisation server its own
  * redirect URI in addition; the parameter is the defence for servers that announce it.
+ *
+ * <p><strong>Requested authentication (bridge concept B.1, G17, since 00.86.00).</strong> The
+ * typed {@link StartRequestParams#acrValues() acrValues}, {@link StartRequestParams#maxAge()
+ * maxAge} and {@link StartRequestParams#prompt() prompt} are sent as {@code acr_values},
+ * {@code max_age} and {@code prompt}; {@code acr_values} and {@code max_age} are recorded with
+ * the state ({@link StateEntry#requestedAuthentication()}) and returned in the
+ * {@link CallbackResult}, from which {@code IdTokenExpectations.forRequest(...)} builds the
+ * ID-token checks.
  *
  * @since 00.77.00
  */
@@ -140,11 +150,15 @@ public final class HttpAuthorizationCodeFlow implements AuthorizationCodeFlow, H
 
     // JS-SEC-150 (CWE-346): bind the request to the issuer it is sent to, so that the callback
     // can tell which authorisation server the state belongs to.
-    Map<String, String> extra = config.expectedIssuer()
-        .map(issuer -> Map.of(StateEntry.EXTRA_EXPECTED_ISSUER, issuer))
-        .orElse(Map.of());
+    Map<String, String> extra = new LinkedHashMap<>();
+    config.expectedIssuer().ifPresent(issuer -> extra.put(StateEntry.EXTRA_EXPECTED_ISSUER, issuer));
+    // G17 (bridge concept B.1): record the requested acr_values/max_age with the state, so that
+    // the callback builds its ID-token expectations from the request actually sent.
+    Instant issuedAt = clock.get();
+    Optional<RequestedAuthentication> requested = params.requestedAuthentication(issuedAt);
+    requested.ifPresent(r -> extra.putAll(r.toStateExtra()));
     stateStore.bind(state,
-        new StateEntry(verifier.value(), params.nonce(), params.resumeTarget(), extra, clock.get()),
+        new StateEntry(verifier.value(), params.nonce(), params.resumeTarget(), extra, issuedAt),
         config.stateTtl());
 
     Set<String> scopes = new LinkedHashSet<>(config.scopes());
@@ -161,6 +175,11 @@ public final class HttpAuthorizationCodeFlow implements AuthorizationCodeFlow, H
     append(query, "code_challenge", challenge.codeChallenge());
     append(query, "code_challenge_method", challenge.method());
     params.nonce().ifPresent(n -> append(query, "nonce", n));
+    requested.flatMap(RequestedAuthentication::acrValuesParameter)
+        .ifPresent(v -> append(query, AuthorizationCodeFlow.PARAM_ACR_VALUES, v));
+    requested.flatMap(RequestedAuthentication::maxAgeParameter)
+        .ifPresent(v -> append(query, AuthorizationCodeFlow.PARAM_MAX_AGE, v));
+    params.promptParameter().ifPresent(v -> append(query, AuthorizationCodeFlow.PARAM_PROMPT, v));
     for (Map.Entry<String, String> e : params.additionalParams().entrySet()) {
       append(query, e.getKey(), e.getValue());
     }
@@ -205,13 +224,14 @@ public final class HttpAuthorizationCodeFlow implements AuthorizationCodeFlow, H
     }
     // JS-SEC-059: the single-use state was just consumed, so this is the only point the stored
     // nonce + resumeTarget can be recovered — surface them alongside the tokens so the caller can
-    // bind the id_token to the nonce (IdTokenExpectations.of(iss, aud, nonce)).
+    // bind the id_token to the nonce. G17: the requested acr_values/max_age travel along, so that
+    // IdTokenExpectations.forRequest(iss, aud, result) enforces them.
     StateEntry state = entry.get();
     return tokenEndpoint.exchangeCode(
             params.code().get(),
             config.redirectUri().orElseThrow(),
             PkceVerifier.of(state.pkceVerifier()))
-        .map(tokens -> new CallbackResult(tokens, state.nonce(), state.resumeTarget()));
+        .map(tokens -> CallbackResult.of(tokens, state));
   }
 
   /**

@@ -1979,3 +1979,34 @@ exhaustive `switch` over it needs a branch for the new value. `TokenFormat` and
 subclass that already declares a method with one of these names must rename it. Rolling back
 to 00.85.00 makes the stored recovery codes unreadable (envelope type `RECOVERY_CODE`);
 passwords are unaffected.
+
+### OIDC relying party: `acr_values`, `max_age` and `prompt` of the request enforced (B2)
+
+Closes gap G17: up to 00.85.00 the recommended `IdTokenExpectations.of(iss, aud, nonce)` left the
+`acr` and `max_age` checks of `DefaultIdTokenValidator` empty, so a requested authentication
+context was never enforced. The request now carries typed parameters, the flow records them with
+the state, and the callbacks build the ID-token expectations from that state (all new members ⚠️
+`@ExperimentalJCustosApi`).
+
+| Type / member | Purpose |
+|---|---|
+| `AuthorizationCodeFlow.StartRequestParams` `acrValues`, `maxAge`, `prompt`; `withAcrValues(...)`, `withMaxAge(...)`, `withPrompt(...)` | Typed `acr_values` (order of preference, no blank, no white space, no duplicate), `max_age` (not negative, whole seconds - a fraction is cut off, which only makes the check stricter) and `prompt` (`AuthorizationCodeFlow.Prompt`: `NONE`, `LOGIN`, `CONSENT`, `SELECT_ACCOUNT`; `NONE` only alone). The four-argument constructor and `empty()` stay. A typed parameter next to the raw parameter of the same name in `additionalParams` is refused. |
+| `RequestedAuthentication` (core, `oauth2/api`) | What a request asked for: `acrValues`, `maxAge`, `issuedAt`; wire values, round trip through the state extras. |
+| `StateEntry.requestedAuthentication()`, `EXTRA_REQUESTED_ACR_VALUES`, `EXTRA_REQUESTED_MAX_AGE` | The request is kept in `extra()` (like the issuer binding), so a persistent `StateStore` that keeps `extra` needs no new format. A malformed entry is refused at construction - never read as a request without requirements. |
+| `CallbackResult.requestedAuthentication()`, `CallbackResult.of(tokens, state)` | The callback outcome carries the request of its state; the three-argument constructor stays. |
+| `IdTokenExpectations.forRequest(iss, aud, callbackResult)` (and with nonce + request) | The recommended factory: nonce, `acr` set and `max_age` from the request actually sent. `of(...)` stays for callers that requested neither. |
+| `HttpAuthorizationCodeFlow` | Sends `acr_values`, `max_age`, `prompt`; records `acr_values`/`max_age` with the state and returns them in the `CallbackResult`. |
+| `AbstractOAuth2CallbackView.validateIdToken(result, validator, iss, aud)`, `REASON_ID_TOKEN_REFUSED` (Vaadin) | Validates against `forRequest`, hands the facts to `recordFederatedLogin`; a missing or refused token (`oidc/id-token-missing`, `oidc/acr-unsatisfied`, `oidc/auth-time-stale`, ...) fails closed like a failed rotation: once `onTokens` returns, the session is ended (subject, snapshot and token credential cleared, `SessionInvalidated` audited with `IdTokenRefused`, session closed and invalidated) and the view forwards to `errorTarget()` - no rotation, no facts, no success target, even when `onTokens` bound a subject before validating or ignored the refusal. |
+| `IdTokenValidationError.ID_TOKEN_MISSING` | The shared refusal code `oidc/id-token-missing` of both callbacks for a token response without an ID token. |
+| `OAuth2CallbackHandler.validatingIdToken(flow, validator, iss, aud, sink[, binding])`, `ValidatedTokenSink` (REST) | Validates against `forRequest` before the sink runs; a refused token is answered with `403` and the body `Login refused` (no reason, the code is logged). |
+| `StubIdentityProvider.authorizationEndpoint()`, `lastAuthorizationRequest()`, `AUTHORIZATION_CODE`, `withIdTokenOmitted(boolean)` (test-oidc) | A loopback authorisation endpoint that redirects with code, state and `iss` and records the query it received; a token response without an ID token on demand. |
+
+A raw `acr_values`/`max_age`/`prompt` in `additionalParams` is still sent as before but not
+recorded and therefore not enforced; use the typed parameters.
+
+**Migration:** none for code that uses the constructors and accessors. `StartRequestParams`
+(4 → 7 components) and `CallbackResult` (3 → 4 components) are records with new components: a
+record pattern that deconstructs them (`case CallbackResult(var t, var n, var r)`) needs the
+added components. A persistent `StateStore` that drops `extra` loses the request (and already
+lost the issuer binding of 00.84.00). Callbacks should switch from `IdTokenExpectations.of(...)`
+to `forRequest(...)`, or to `validateIdToken` / `validatingIdToken`.

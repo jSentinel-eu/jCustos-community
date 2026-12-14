@@ -44,11 +44,15 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
+import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
+import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import com.vaadin.flow.component.html.Div;
@@ -57,6 +61,7 @@ import com.vaadin.flow.router.BeforeEnterObserver;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Reusable base for the Vaadin OAuth2 redirect-callback route (Konzept §6.5,
@@ -97,6 +102,23 @@ import java.util.Map;
  * with the session ({@link VaadinFederatedLogin}), bound to the subject {@code onTokens} bound.
  * Without them {@code @OidcAuthenticated} refuses the session like one of a form login, and
  * its {@code acrValues} can never be met. A failed rotation stores nothing.
+ *
+ * <p><strong>Expectations from the request (bridge concept B.1, G17, since 00.86.00).</strong>
+ * {@link #validateIdToken(CallbackResult, IdTokenValidator, String, String)} validates the ID token
+ * of the callback against {@link IdTokenExpectations#forRequest(String, String, CallbackResult)}:
+ * the nonce and the {@code acr_values}/{@code max_age} the request sent (typed
+ * {@code StartRequestParams.withAcrValues}/{@code withMaxAge}) are taken from the state of the
+ * request, so an ID token without a requested {@code acr}, with another {@code acr} or with a too
+ * old {@code auth_time} is refused. A refused token is a failed login and the view <em>fails
+ * closed</em>, as it does for a failed rotation: whatever {@link #onTokens(CallbackResult)} bound
+ * before or after the validation - a subject, a token credential - is undone, no facts are
+ * recorded, {@code SessionInvalidated} is audited with the reason {@value #REASON_ID_TOKEN_REFUSED},
+ * the session is closed and the HTTP session invalidated, and the view forwards to
+ * {@link #errorTarget()}, never to {@link #successTarget()}. The base cannot tell whether
+ * {@code onTokens} bound its subject before it called {@code validateIdToken} or ignored the
+ * refusal, so it never leaves the session the browser arrived with standing. Up to 00.85.00 this
+ * class recommended {@code IdTokenExpectations.of(issuer, audience, result.nonce())}, which checks
+ * neither.
  */
 public abstract class AbstractOAuth2CallbackView extends Div
     implements BeforeEnterObserver, HasLogger {
@@ -111,6 +133,16 @@ public abstract class AbstractOAuth2CallbackView extends Div
   public static final String REASON_ROTATION_FAILED = LoginSessionRotation.REASON_ROTATION_FAILED;
 
   /**
+   * Audit reason when the session is ended because
+   * {@link #validateIdToken(CallbackResult, IdTokenValidator, String, String)} refused the ID token
+   * of the callback (bridge concept B.1, G17).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_ID_TOKEN_REFUSED = "IdTokenRefused";
+
+  /**
    * SB82: the facts {@link #recordFederatedLogin(ValidatedIdToken)} handed over in this callback.
    * Lives only for one {@code beforeEnter}; transient, so a serialised UI never carries it.
    */
@@ -123,7 +155,11 @@ public abstract class AbstractOAuth2CallbackView extends Div
    * Binds the callback outcome (e.g. into the session / subject store). JS-SEC-059: the argument is
    * a {@link CallbackResult} — {@code result.tokens()} plus the stored {@code nonce()} and
    * {@code resumeTarget()} — so an overriding view that validates the {@code id_token} can enforce
-   * the nonce via {@code IdTokenExpectations.of(issuer, audience, result.nonce())}.
+   * the nonce - and, since 00.86.00, the requested {@code acr_values}/{@code max_age} - with
+   * {@link #validateIdToken(CallbackResult, IdTokenValidator, String, String)}, which builds the
+   * expectations with {@code IdTokenExpectations.forRequest(issuer, audience, result)}. Bind no
+   * subject when that validation fails; should one be bound regardless, the view ends the session
+   * once {@code onTokens} returns ({@value #REASON_ID_TOKEN_REFUSED}).
    */
   protected abstract void onTokens(CallbackResult result);
 
@@ -143,6 +179,68 @@ public abstract class AbstractOAuth2CallbackView extends Div
     Result<FederatedLoginFacts, String> facts = FederatedLoginFacts.from(token);
     pendingFacts = facts.toOptional().orElse(null);
     return facts;
+  }
+
+  /**
+   * Set by a failed {@link #validateIdToken} within one {@code beforeEnter}; transient like
+   * {@link #pendingFacts}.
+   */
+  private transient boolean idTokenRefused;
+
+  /**
+   * Validates the ID token of this callback against the expectations of the request that was
+   * sent - {@link IdTokenExpectations#forRequest(String, String, CallbackResult)}: the nonce and
+   * the requested {@code acr_values}/{@code max_age} of the state (bridge concept B.1, G17). Call
+   * it from {@link #onTokens(CallbackResult)}.
+   *
+   * <p>On success the facts of the validated token are handed to
+   * {@link #recordFederatedLogin(ValidatedIdToken)}; bind the subject in the same
+   * {@code onTokens}. On failure the login fails closed once {@code onTokens} returns: the
+   * session the browser arrived with is ended - subject, snapshot and token credential cleared,
+   * {@code SessionInvalidated} audited with {@value #REASON_ID_TOKEN_REFUSED}, session closed and
+   * HTTP session invalidated - no facts are recorded and the view forwards to
+   * {@link #errorTarget()}, never to {@link #successTarget()}. This holds even when
+   * {@code onTokens} bound a subject before the call or ignores the returned failure; bind the
+   * subject only after a success all the same. The failure is logged with its code, never with
+   * the token.
+   *
+   * @param result    the callback outcome handed to {@code onTokens}
+   * @param validator the ID-token validator of the identity provider
+   * @param issuer    the issuer the ID token must carry
+   * @param audience  the client id the ID token must be addressed to
+   * @return the validated ID token, or the code of the refusal:
+   *     {@link IdTokenValidationError#ID_TOKEN_MISSING} when the token response carried no ID
+   *     token, otherwise the {@link IdTokenValidationError#code()}, e.g.
+   *     {@code oidc/acr-unsatisfied} or {@code oidc/auth-time-stale}
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  protected final Result<ValidatedIdToken, String> validateIdToken(CallbackResult result,
+                                                                    IdTokenValidator validator,
+                                                                    String issuer,
+                                                                    String audience) {
+    Objects.requireNonNull(result, "result");
+    Objects.requireNonNull(validator, "validator");
+    IdTokenExpectations expectations = IdTokenExpectations.forRequest(issuer, audience, result);
+    if (result.tokens().idToken().isEmpty()) {
+      return refuse(IdTokenValidationError.ID_TOKEN_MISSING);
+    }
+    Result<ValidatedIdToken, IdTokenValidationError> validated =
+        validator.validate(result.tokens().idToken().get(), expectations);
+    if (validated.isFailure()) {
+      return refuse(validated.fold(ok -> "", IdTokenValidationError::code));
+    }
+    ValidatedIdToken token = validated.getOrThrow();
+    recordFederatedLogin(token);
+    return Result.success(token);
+  }
+
+  private Result<ValidatedIdToken, String> refuse(String code) {
+    idTokenRefused = true;
+    pendingFacts = null;
+    logger().warn("OAuth2 login refused: the ID token does not meet the expectations of the "
+        + "request ({})", code);
+    return Result.failure(code);
   }
 
   /** @return the route to forward to after a successful login. */
@@ -187,9 +285,21 @@ public abstract class AbstractOAuth2CallbackView extends Div
     }
 
     pendingFacts = null;
+    idTokenRefused = false;
     Result<CallbackResult, OAuth2Error> result = flow().handleCallback(callback.getOrThrow());
     if (result.isSuccess()) {
       onTokens(result.toOptional().orElseThrow());
+      if (idTokenRefused) {
+        // G17: a refused ID token is a failed login. Fail closed like a failed rotation: the base
+        // cannot know whether onTokens bound a subject before validating or ignored the refusal,
+        // and a subject left on the pre-login session id would be an acr bypass plus session
+        // fixation (JS-SEC-146, CWE-384). No rotation, no facts, no success target.
+        idTokenRefused = false;
+        pendingFacts = null;
+        VaadinSessionRevocation.endCurrentSession(REASON_ID_TOKEN_REFUSED);
+        event.forwardTo(errorTarget());
+        return;
+      }
       // JS-SEC-146 (CWE-384): a federated login rotates the session id like every other
       // login - unconditionally, and before the user reaches the application.
       LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(this::onSessionRotated);

@@ -32,10 +32,18 @@ class that builds the flow (see the `jcustos-vaadin-oidc` skill). The building b
 | RP-initiated logout | `AbstractOidcLogoutView` | `jCustos-identity-oidc-vaadin` |
 
 Your wiring class generates the nonce and passes it in `StartRequestParams`;
-`HttpAuthorizationCodeFlow` sends a `nonce` only when the caller supplies one, and `acr_values`
-or `max_age` only as additional parameters the caller adds. Bind the ID token to that nonce
-(`IdTokenExpectations`) and check `acr` / `auth_time` in your callback. The audience (`aud`)
-check is set on the validator you build, not by the bootstrap.
+`HttpAuthorizationCodeFlow` sends a `nonce` only when the caller supplies one. Since 00.86.00
+`StartRequestParams.withAcrValues(...)`, `withMaxAge(...)` and `withPrompt(...)` send
+`acr_values`, `max_age` and `prompt`; the flow records `acr_values` and `max_age` with the state
+and returns them in the `CallbackResult`. Build the ID-token expectations in your callback with
+`IdTokenExpectations.forRequest(issuer, clientId, result)`: nonce, `acr` and `auth_time` are then
+checked against the request that was sent. The callbacks do it for you with
+`AbstractOAuth2CallbackView.validateIdToken(...)` (Vaadin) and
+`OAuth2CallbackHandler.validatingIdToken(...)` (REST); a missing or refused ID token ends the
+Vaadin session and forwards to the error target, and gets `403` over REST. `acr_values`/`max_age`
+passed raw in
+`additionalParams` are sent but not enforced. The audience (`aud`) check is set on the validator
+you build, not by the bootstrap.
 
 You may keep `.oidc(...)` as a validated record of the configuration in DEVELOPMENT or
 PRODUCTION. It checks the following and reports each violation as an ERROR:

@@ -44,14 +44,20 @@ package eu.jsentinel.jcustos.oauth2.rest;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
+import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
+import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
+import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
+import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * The REST-side OAuth2 redirect-callback handler (V00.77). Reads {@code code} +
@@ -95,25 +101,71 @@ import java.util.Objects;
  * flow runs (RFC 6749 §3.1). The check sees what the adapter's
  * {@code queryParameterValues()} reports; an adapter that kept the lossy
  * default has collapsed a repetition before the handler runs.
+ *
+ * <p><strong>Expectations from the request (bridge concept B.1, G17, since 00.86.00).</strong>
+ * A handler built with
+ * {@link #validatingIdToken(AuthorizationCodeFlow, IdTokenValidator, String, String, ValidatedTokenSink)}
+ * validates the ID token itself, against
+ * {@link IdTokenExpectations#forRequest(String, String, CallbackResult)}: the nonce and the
+ * {@code acr_values}/{@code max_age} the request sent come from the state of the request, so an
+ * ID token without a requested {@code acr}, with another {@code acr} or with a too old
+ * {@code auth_time} is answered with {@code 403} and never reaches the sink. A {@link TokenSink}
+ * that validates the token itself builds its expectations with the same factory; up to 00.85.00
+ * this class recommended {@code IdTokenExpectations.of(issuer, audience, result.nonce())}, which
+ * checks neither.
  */
 public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
 
   /**
    * Receives the callback outcome (e.g. binds the tokens into a session / store). JS-SEC-059: the
    * argument is a {@link CallbackResult} — {@code result.tokens()} plus the stored {@code nonce()}
-   * and {@code resumeTarget()} — so a sink that validates the {@code id_token} can enforce the
-   * nonce via {@code IdTokenExpectations.of(issuer, audience, result.nonce())}.
+   * and {@code resumeTarget()} — so a sink that validates the {@code id_token} enforces the
+   * nonce and, since 00.86.00, the requested {@code acr_values}/{@code max_age} via
+   * {@code IdTokenExpectations.forRequest(issuer, audience, result)}.
    */
   @FunctionalInterface
   public interface TokenSink {
     void accept(CallbackResult result, RestRequest request);
   }
 
+  /**
+   * Receives the outcome of a callback whose ID token the handler validated against the
+   * expectations of the request
+   * ({@link #validatingIdToken(AuthorizationCodeFlow, IdTokenValidator, String, String, ValidatedTokenSink)}).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  @FunctionalInterface
+  public interface ValidatedTokenSink {
+    /**
+     * @param result  the callback outcome
+     * @param idToken the validated ID token of the callback
+     * @param request the callback request
+     */
+    void accept(CallbackResult result, ValidatedIdToken idToken, RestRequest request);
+  }
+
   static final String INVALID_CALLBACK_BODY = "Invalid callback";
+  /** Body of the {@code 403} for a refused ID token; names no reason (G17). */
+  static final String LOGIN_REFUSED_BODY = "Login refused";
 
   private final AuthorizationCodeFlow flow;
   private final TokenSink tokenSink;
   private final CallbackStateBinding stateBinding;
+  /** G17: the ID-token step of a validating handler; empty for a plain {@link TokenSink}. */
+  private final Optional<IdTokenStep> idTokenStep;
+
+  /** The ID-token validation of a handler built by {@code validatingIdToken}. */
+  private record IdTokenStep(IdTokenValidator validator, String issuer, String audience,
+                             ValidatedTokenSink sink) {
+    private IdTokenStep {
+      Objects.requireNonNull(validator, "validator");
+      Objects.requireNonNull(issuer, "issuer");
+      Objects.requireNonNull(audience, "audience");
+      Objects.requireNonNull(sink, "sink");
+    }
+  }
 
   /**
    * Binds the callback to the user-agent with
@@ -147,9 +199,15 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
    */
   public OAuth2CallbackHandler(AuthorizationCodeFlow flow, TokenSink tokenSink,
                                CallbackStateBinding stateBinding) {
+    this(flow, tokenSink, stateBinding, Optional.empty());
+  }
+
+  private OAuth2CallbackHandler(AuthorizationCodeFlow flow, TokenSink tokenSink,
+                                CallbackStateBinding stateBinding, Optional<IdTokenStep> idTokenStep) {
     this.flow = Objects.requireNonNull(flow, "flow");
     this.tokenSink = Objects.requireNonNull(tokenSink, "tokenSink");
     this.stateBinding = Objects.requireNonNull(stateBinding, "stateBinding");
+    this.idTokenStep = Objects.requireNonNull(idTokenStep, "idTokenStep");
     if (!isUserAgentBound()) {
       // JS-SEC-120 (CWE-352): choosing no binding is possible, never silent.
       logger().warn("oauth2/state-unbound: callback state is not bound to the user-agent — "
@@ -175,6 +233,58 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   public static OAuth2CallbackHandler withoutUserAgentBinding(AuthorizationCodeFlow flow,
                                                               TokenSink tokenSink) {
     return new OAuth2CallbackHandler(flow, tokenSink, CallbackStateBinding.unbound());
+  }
+
+  /**
+   * A handler that validates the ID token of every callback against the expectations of the
+   * request that was sent - {@link IdTokenExpectations#forRequest(String, String, CallbackResult)}
+   * with the nonce and the requested {@code acr_values}/{@code max_age} of the state (bridge
+   * concept B.1, G17) - and hands only a validated token to {@code sink}. A token response
+   * without an ID token, or an ID token the validator refuses, is answered with {@code 403} and a
+   * body that names no reason; the refusal code is logged, never the token. Binds the callback to
+   * the user-agent with {@link CallbackStateBinding#hostCookie()}.
+   *
+   * @param flow      the authorization-code flow
+   * @param validator the ID-token validator of the identity provider
+   * @param issuer    the issuer the ID token must carry
+   * @param audience  the client id the ID token must be addressed to
+   * @param sink      receives the callback outcome with the validated ID token
+   * @return the handler
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static OAuth2CallbackHandler validatingIdToken(AuthorizationCodeFlow flow,
+                                                        IdTokenValidator validator,
+                                                        String issuer, String audience,
+                                                        ValidatedTokenSink sink) {
+    return validatingIdToken(flow, validator, issuer, audience, sink,
+        CallbackStateBinding.hostCookie());
+  }
+
+  /**
+   * As {@link #validatingIdToken(AuthorizationCodeFlow, IdTokenValidator, String, String, ValidatedTokenSink)},
+   * with an explicit user-agent binding.
+   *
+   * @param flow         the authorization-code flow
+   * @param validator    the ID-token validator of the identity provider
+   * @param issuer       the issuer the ID token must carry
+   * @param audience     the client id the ID token must be addressed to
+   * @param sink         receives the callback outcome with the validated ID token
+   * @param stateBinding binds the callback to the user-agent that started the flow
+   * @return the handler
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static OAuth2CallbackHandler validatingIdToken(AuthorizationCodeFlow flow,
+                                                        IdTokenValidator validator,
+                                                        String issuer, String audience,
+                                                        ValidatedTokenSink sink,
+                                                        CallbackStateBinding stateBinding) {
+    IdTokenStep step = new IdTokenStep(validator, issuer, audience, sink);
+    TokenSink unreachable = (result, request) -> {
+      throw new IllegalStateException("a validating handler hands tokens to its ValidatedTokenSink");
+    };
+    return new OAuth2CallbackHandler(flow, unreachable, stateBinding, Optional.of(step));
   }
 
   /**
@@ -217,13 +327,48 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
 
     Result<CallbackResult, OAuth2Error> result = flow.handleCallback(params);
     if (result.isSuccess()) {
-      tokenSink.accept(result.toOptional().orElseThrow(), request);
+      CallbackResult outcome = result.toOptional().orElseThrow();
+      if (idTokenStep.isPresent()) {
+        deliverValidated(idTokenStep.get(), outcome, request, response);
+        return;
+      }
+      tokenSink.accept(outcome, request);
       response.status(HttpStatus.NO_CONTENT.code());
       return;
     }
     OAuth2Error error = result.fold(ok -> (OAuth2Error) null, e -> e);
     response.status(statusFor(error));
     response.body(messageFor(error));
+  }
+
+  /**
+   * G17: validates the ID token against the expectations of the request and hands only a
+   * validated token to the sink.
+   */
+  private void deliverValidated(IdTokenStep step, CallbackResult outcome, RestRequest request,
+                                RestResponse response) {
+    IdTokenExpectations expectations =
+        IdTokenExpectations.forRequest(step.issuer(), step.audience(), outcome);
+    Optional<String> idToken = outcome.tokens().idToken();
+    if (idToken.isEmpty()) {
+      refuse(IdTokenValidationError.ID_TOKEN_MISSING, response);
+      return;
+    }
+    Result<ValidatedIdToken, IdTokenValidationError> validated =
+        step.validator().validate(idToken.get(), expectations);
+    if (validated.isFailure()) {
+      refuse(validated.fold(ok -> "", IdTokenValidationError::code), response);
+      return;
+    }
+    step.sink().accept(outcome, validated.getOrThrow(), request);
+    response.status(HttpStatus.NO_CONTENT.code());
+  }
+
+  private void refuse(String code, RestResponse response) {
+    logger().warn("oauth2/id-token-refused: the ID token does not meet the expectations of the "
+        + "request ({})", code);
+    response.status(HttpStatus.FORBIDDEN.code());
+    response.body(LOGIN_REFUSED_BODY);
   }
 
   private static int statusFor(OAuth2Error error) {

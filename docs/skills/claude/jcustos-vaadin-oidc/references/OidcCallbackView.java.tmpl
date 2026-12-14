@@ -7,7 +7,6 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.vaadin.AbstractOAuth2CallbackView;
-import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
 import com.vaadin.flow.router.Route;
 import com.vaadin.flow.server.VaadinSession;
@@ -21,14 +20,16 @@ import java.util.Optional;
  * {@code code}, {@code state}, {@code error} and the {@code iss} parameter (RFC 9207), refuses
  * a response that names several issuers, and exchanges the code through the flow, which
  * compares {@code iss} with the expected issuer before it consumes the state or contacts the
- * token endpoint (JS-SEC-150). {@link #onTokens(CallbackResult)} validates the ID token
- * (signature, iss, aud, nonce, exp), maps the claims to a {@link JCustosSubject}, binds it and
- * hands the validated token to {@code recordFederatedLogin(...)}: the base view keeps issuer,
- * {@code acr} and {@code amr} with the session once the id has rotated, which is what
- * {@code @OidcAuthenticated} (and its {@code acrValues}) checks (SB82).
- * The base view then rotates the HTTP session id - the login never stays on the session id
- * the browser arrived with (JS-SEC-146, CWE-384) - and forwards to the dashboard. If the id
- * cannot be rotated, the login is undone and the view forwards to {@link #errorTarget()}.
+ * token endpoint (JS-SEC-150). {@link #onTokens(CallbackResult)} validates the ID token with
+ * {@code validateIdToken(...)} (signature, iss, aud, exp, and from the state of the request the
+ * nonce and the requested {@code acr_values}/{@code max_age}), maps the claims to a
+ * {@link JCustosSubject} and binds it. {@code validateIdToken} hands the validated token to
+ * {@code recordFederatedLogin(...)}: the base view keeps issuer, {@code acr} and {@code amr} with
+ * the session once the id has rotated, which is what {@code @OidcAuthenticated} (and its
+ * {@code acrValues}) checks (SB82). The base view then rotates the HTTP session id - the login
+ * never stays on the session id the browser arrived with (JS-SEC-146, CWE-384) - and forwards to
+ * the dashboard. If the ID token is missing or refused (since 00.86.00), or the id cannot be
+ * rotated, the login is undone, the session ended and the view forwards to {@link #errorTarget()}.
  *
  * <p>The {@code redirect_uri} registered at the IdP MUST be {@code .../oauth2/callback}, and
  * every IdP gets a redirect URI of its own.
@@ -48,24 +49,22 @@ public class OidcCallbackView extends AbstractOAuth2CallbackView {
   @Override
   protected void onTokens(CallbackResult result) {
     OidcClients clients = OidcClients.get();
-    Optional<String> rawIdToken = result.tokens().idToken();
-    if (rawIdToken.isEmpty()) {
-      return; // no subject bound: the dashboard denies and sends the user to the login
-    }
-    // The flow kept the nonce of startRequest(...) with the state (JS-SEC-059).
-    Result<ValidatedIdToken, ?> idToken = clients.idTokenValidator().validate(
-        rawIdToken.get(),
-        IdTokenExpectations.of(OidcClients.ISSUER, OidcClients.CLIENT_ID, result.nonce()));
+    // The flow kept the nonce of startRequest(...) with the state (JS-SEC-059), and with it the
+    // requested acr_values/max_age (since 00.86.00): validateIdToken builds the expectations
+    // from them (IdTokenExpectations.forRequest) and hands the validated token to
+    // recordFederatedLogin(...) - the facts (issuer, acr, amr) for @OidcAuthenticated, stored
+    // with the session after the id has rotated (SB82).
+    Result<ValidatedIdToken, String> idToken = validateIdToken(
+        result, clients.idTokenValidator(), OidcClients.ISSUER, OidcClients.CLIENT_ID);
     if (idToken.isFailure()) {
-      return; // no subject bound
+      // Bind nothing: the base view ends this session and forwards to errorTarget().
+      return;
     }
     JCustosSubject subject = clients.claimsMapper().map(idToken.getOrThrow(), Optional.empty());
     SubjectStores.subjectStore().setCurrentSubject(subject, JCustosSubject.class);
-    // The facts of this OIDC login (issuer, acr, amr) for @OidcAuthenticated; stored with the
-    // session after the id has rotated (SB82).
-    recordFederatedLogin(idToken.getOrThrow());
     // Keep the raw ID token so the logout view can pass it as id_token_hint (RP-logout).
-    VaadinSession.getCurrent().setAttribute(ID_TOKEN_ATTRIBUTE, rawIdToken.get());
+    VaadinSession.getCurrent().setAttribute(ID_TOKEN_ATTRIBUTE,
+        result.tokens().idToken().orElseThrow());
   }
 
   @Override

@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.oidc.api;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.jwt.api.JwtValidationError;
 
 import java.util.Objects;
@@ -34,6 +35,18 @@ public sealed interface IdTokenValidationError
             IdTokenValidationError.CodeHashMismatch, IdTokenValidationError.AuthTimeStale,
             IdTokenValidationError.AcrUnsatisfied, IdTokenValidationError.IssuerMismatch,
             IdTokenValidationError.AudienceMismatch {
+
+  /**
+   * The refusal code of a callback whose token response carried no ID token although the relying
+   * party validates one - {@code AbstractOAuth2CallbackView.validateIdToken} and
+   * {@code OAuth2CallbackHandler.validatingIdToken} refuse such a login with this code (bridge
+   * concept B.1, G17). It is a code, not a variant of this interface: no token was there to be
+   * validated, and a new variant would break exhaustive switches over the sealed hierarchy.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  String ID_TOKEN_MISSING = "oidc/id-token-missing";
 
   /** @return a stable kebab-case error code. */
   String code();

@@ -70,8 +70,8 @@ Do this before anything else, and stop when it fails:
    │──────────────────────▶│ OidcCallbackView                     │
    │                       │  flow.handleCallback(code,state) ───▶│  token endpoint (PKCE)
    │                       │  ◀── TokenResponse(idToken, access)  │
-   │                       │  idTokenValidator.validate(           │
-   │                       │      idToken, expect(iss,aud,nonce))  │  (sig via JWKS)
+   │                       │  validateIdToken(result, validator,   │
+   │                       │      iss, aud) → forRequest(state)    │  (sig via JWKS)
    │                       │  claimsMapper.map(idToken,userInfo)   │
    │                       │  subjectStore.setCurrentSubject(subject)           │
    │  302 → /dashboard ◀───│                                       │
@@ -196,19 +196,31 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
    - `String nonce = randomUrlSafe();`
    - `var req = flow.startRequest(new StartRequestParams(Set.of(), Map.of(), Optional.of(nonce), resumeTarget));`
    - the flow keeps the nonce with the state; the callback gets it back as `CallbackResult.nonce()`
+   - to require an authentication context or a recent login, add
+     `.withAcrValues("…")` / `.withMaxAge(Duration.ofMinutes(…))` (and `.withPrompt(Prompt.LOGIN)`)
+     to the `StartRequestParams` - never as raw `additionalParams`: only the typed parameters are
+     recorded with the state and enforced on the ID token (since 00.86.00)
    - `UI.getCurrent().getPage().setLocation(req.redirectTo().toString());`
 3. **Callback (`OidcCallbackView` @Route("oauth2/callback"), extends `AbstractOAuth2CallbackView`)**:
    the base view reads `code` / `state` / `error` / `iss` and refuses a response with
    several `iss` values; it calls `flow.handleCallback(new CallbackParams(code, state, error, errDesc, iss))`.
    The view implements `flow()`, `successTarget()` (`"dashboard"`), `errorTarget()` (`"login"`) and
    `onTokens(CallbackResult result)`:
-   - `var idt = idTokenValidator.validate(result.tokens().idToken().orElseThrow(), IdTokenExpectations.of(ISSUER, CLIENT_ID, result.nonce()));` — on failure bind nothing
+   - `var idt = validateIdToken(result, idTokenValidator, ISSUER, CLIENT_ID);` — on failure bind
+     nothing and return. `validateIdToken` (since 00.86.00) builds the expectations with
+     `IdTokenExpectations.forRequest(ISSUER, CLIENT_ID, result)`, which takes the nonce and the
+     requested `acr_values`/`max_age` from the state (`IdTokenExpectations.of(...)` checks
+     neither). A missing or refused ID token (`oidc/id-token-missing`, `oidc/acr-unsatisfied`,
+     `oidc/auth-time-stale`, ...) fails closed: once `onTokens` returns, the base view ends the
+     session (`SessionInvalidated` with `IdTokenRefused`) and forwards to `errorTarget()` - even
+     if a subject was bound
    - optional UserInfo: `userInfoClient.fetch(result.tokens().accessToken()).toOptional()`
    - `JCustosSubject subject = claimsMapper.map(idt.getOrThrow(), userInfo);`
    - `SubjectStores.subjectStore().setCurrentSubject(subject, JCustosSubject.class);`
-   - `recordFederatedLogin(idt.getOrThrow());` — since 00.85.00 (SB82) `@OidcAuthenticated`
-     admits only sessions that carry the facts of an OIDC login (issuer, `acr`, `amr`); the base
-     view stores them after the session id has rotated, and a later login, a logout and every
+   - `validateIdToken` has already handed the validated token to `recordFederatedLogin(...)`
+     (call it yourself only when validating without `validateIdToken`) — since 00.85.00 (SB82)
+     `@OidcAuthenticated` admits only sessions that carry the facts of an OIDC login (issuer,
+     `acr`, `amr`); the base view stores them after the session id has rotated, and a later login, a logout and every
      session teardown remove them. The same facts reach method security (`SecuredProxy`,
      `@Secured`) through `VaadinSessionSubjectStore.currentFederatedLogin()`. Register a
      `SubjectIdResolver`, otherwise the facts are bound to the identity of the subject object
@@ -246,9 +258,11 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
 
 ### Nonce threading
 `startRequest(...)` stores the nonce with the state; `handleCallback(...)` consumes the
-state single-use and returns it in `CallbackResult.nonce()` (JS-SEC-059). Pass it to
-`IdTokenExpectations.of(ISSUER, CLIENT_ID, result.nonce())` — without it the ID-token
-`nonce` check cannot run. No separate nonce store is needed.
+state single-use and returns it in `CallbackResult.nonce()` (JS-SEC-059). `validateIdToken`
+builds the expectations with `IdTokenExpectations.forRequest(ISSUER, CLIENT_ID, result)` — it takes the
+nonce and, since 00.86.00, the requested `acr_values`/`max_age` from the `CallbackResult`;
+without it the ID-token `nonce`, `acr` and `auth_time` checks cannot run. No separate nonce
+store is needed.
 
 ### Public routes outside restricted layouts
 Login, callback and logout carry `@PublicRoute` (the bootstrap runs with deny-by-default)

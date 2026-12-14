@@ -21,11 +21,16 @@ import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * The OAuth2 Authorization-Code flow (RFC 6749 §4.1 + PKCE RFC 7636, V00.77):
@@ -55,21 +60,211 @@ public interface AuthorizationCodeFlow {
    */
   Result<CallbackResult, OAuth2Error> handleCallback(CallbackParams params);
 
-  /** Inputs for {@link #startRequest}. */
+  /**
+   * Inputs for {@link #startRequest}.
+   *
+   * <p><strong>Requested authentication (bridge concept B.1, G17, since 00.86.00).</strong>
+   * {@code acrValues}, {@code maxAge} and {@code prompt} are the typed OpenID Connect request
+   * parameters {@code acr_values}, {@code max_age} and {@code prompt} (OpenID Connect Core 1.0,
+   * §3.1.2.1). Unlike a parameter passed raw through {@code additionalParams}, the typed
+   * {@code acrValues} and {@code maxAge} are recorded with the state of the request
+   * ({@link StateEntry#requestedAuthentication()}) and come back in the {@link CallbackResult},
+   * so that {@code IdTokenExpectations.forRequest(...)} refuses an ID token without a requested
+   * {@code acr} or with a too old {@code auth_time}. A raw {@code acr_values}, {@code max_age} or
+   * {@code prompt} in {@code additionalParams} is still sent as before, but is not recorded and
+   * therefore not enforced; it must not be combined with the typed parameter of the same name.
+   *
+   * @param additionalScopes scopes requested in addition to the configured ones
+   * @param additionalParams further request parameters, sent as given
+   * @param nonce            the OIDC {@code nonce}, if any
+   * @param resumeTarget     where to send the user after a successful login, if any
+   * @param acrValues        the requested {@code acr_values}, in order of preference; no blank
+   *                         value, none containing white space, no duplicate (since 00.86.00)
+   * @param maxAge           the requested {@code max_age}, if any; not negative, whole seconds
+   *                         (since 00.86.00)
+   * @param prompt           the requested {@code prompt} values; {@link Prompt#NONE} only alone
+   *                         (since 00.86.00)
+   */
   record StartRequestParams(
       Set<String> additionalScopes,
       Map<String, String> additionalParams,
       Optional<String> nonce,
-      Optional<URI> resumeTarget) {
+      Optional<URI> resumeTarget,
+      List<String> acrValues,
+      Optional<Duration> maxAge,
+      Set<Prompt> prompt) {
+
+    /**
+     * Validates the components.
+     *
+     * @throws IllegalArgumentException when an {@code acr} value is blank, contains white space
+     *                                  or repeats, when {@code maxAge} is negative, when
+     *                                  {@link Prompt#NONE} is combined with another value, or
+     *                                  when {@code additionalParams} carries {@code acr_values},
+     *                                  {@code max_age} or {@code prompt} next to the typed
+     *                                  parameter of the same name
+     */
     public StartRequestParams {
       additionalScopes = Set.copyOf(Objects.requireNonNull(additionalScopes, "additionalScopes"));
       additionalParams = Map.copyOf(Objects.requireNonNull(additionalParams, "additionalParams"));
       Objects.requireNonNull(nonce, "nonce");
       Objects.requireNonNull(resumeTarget, "resumeTarget");
+      acrValues = RequestedAuthentication.checkedAcrValues(acrValues);
+      Objects.requireNonNull(maxAge, "maxAge");
+      maxAge = maxAge.map(RequestedAuthentication::checkedMaxAge);
+      Objects.requireNonNull(prompt, "prompt");
+      prompt = prompt.isEmpty() ? Set.of() : Collections.unmodifiableSet(EnumSet.copyOf(prompt));
+      if (prompt.contains(Prompt.NONE) && prompt.size() > 1) {
+        // OpenID Connect Core 1.0, §3.1.2.1: none must not be combined with another value.
+        throw new IllegalArgumentException("prompt none must not be combined with another value");
+      }
+      rejectRawDuplicate(additionalParams, PARAM_ACR_VALUES, !acrValues.isEmpty());
+      rejectRawDuplicate(additionalParams, PARAM_MAX_AGE, maxAge.isPresent());
+      rejectRawDuplicate(additionalParams, PARAM_PROMPT, !prompt.isEmpty());
     }
+
+    /**
+     * The pre-00.86.00 shape: a request without typed {@code acr_values}, {@code max_age} or
+     * {@code prompt}.
+     *
+     * @param additionalScopes scopes requested in addition to the configured ones
+     * @param additionalParams further request parameters, sent as given
+     * @param nonce            the OIDC {@code nonce}, if any
+     * @param resumeTarget     where to send the user after a successful login, if any
+     */
+    public StartRequestParams(
+        Set<String> additionalScopes,
+        Map<String, String> additionalParams,
+        Optional<String> nonce,
+        Optional<URI> resumeTarget) {
+      this(additionalScopes, additionalParams, nonce, resumeTarget, List.of(), Optional.empty(),
+          Set.of());
+    }
+
     /** An empty request (configured scopes only). */
     public static StartRequestParams empty() {
       return new StartRequestParams(Set.of(), Map.of(), Optional.empty(), Optional.empty());
+    }
+
+    /**
+     * @param values the requested {@code acr_values}, in order of preference
+     * @return a copy of these parameters that requests the given authentication-context classes
+     * @since 00.86.00
+     */
+    @ExperimentalJCustosApi
+    public StartRequestParams withAcrValues(String... values) {
+      return new StartRequestParams(additionalScopes, additionalParams, nonce, resumeTarget,
+          List.of(Objects.requireNonNull(values, "values")), maxAge, prompt);
+    }
+
+    /**
+     * @param value the requested {@code max_age}; not negative
+     * @return a copy of these parameters that requests the given maximum authentication age
+     * @since 00.86.00
+     */
+    @ExperimentalJCustosApi
+    public StartRequestParams withMaxAge(Duration value) {
+      return new StartRequestParams(additionalScopes, additionalParams, nonce, resumeTarget,
+          acrValues, Optional.of(Objects.requireNonNull(value, "value")), prompt);
+    }
+
+    /**
+     * @param values the requested {@code prompt} values
+     * @return a copy of these parameters with the given {@code prompt}
+     * @since 00.86.00
+     */
+    @ExperimentalJCustosApi
+    public StartRequestParams withPrompt(Prompt... values) {
+      return new StartRequestParams(additionalScopes, additionalParams, nonce, resumeTarget,
+          acrValues, maxAge, Set.copyOf(List.of(Objects.requireNonNull(values, "values"))));
+    }
+
+    /**
+     * The authentication this request asks for, as the flow records it with the state.
+     *
+     * @param issuedAt when the request is made
+     * @return the requested authentication, or empty when neither {@code acrValues} nor
+     *     {@code maxAge} is set
+     * @since 00.86.00
+     */
+    @ExperimentalJCustosApi
+    public Optional<RequestedAuthentication> requestedAuthentication(Instant issuedAt) {
+      RequestedAuthentication requested = new RequestedAuthentication(acrValues, maxAge, issuedAt);
+      return requested.isEmpty() ? Optional.empty() : Optional.of(requested);
+    }
+
+    /**
+     * @return the value of the {@code prompt} request parameter (space-separated, in the order of
+     *     {@link Prompt}), if any
+     * @since 00.86.00
+     */
+    @ExperimentalJCustosApi
+    public Optional<String> promptParameter() {
+      if (prompt.isEmpty()) {
+        return Optional.empty();
+      }
+      return Optional.of(prompt.stream().map(Prompt::parameterValue)
+          .collect(Collectors.joining(" ")));
+    }
+
+    private static void rejectRawDuplicate(Map<String, String> params, String name, boolean typed) {
+      if (typed && params.containsKey(name)) {
+        throw new IllegalArgumentException(
+            name + " is given both typed and in additionalParams; use the typed parameter only");
+      }
+    }
+  }
+
+  /**
+   * The request parameter {@code acr_values} (OpenID Connect Core 1.0, §3.1.2.1).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  String PARAM_ACR_VALUES = "acr_values";
+
+  /**
+   * The request parameter {@code max_age} (OpenID Connect Core 1.0, §3.1.2.1).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  String PARAM_MAX_AGE = "max_age";
+
+  /**
+   * The request parameter {@code prompt} (OpenID Connect Core 1.0, §3.1.2.1).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  String PARAM_PROMPT = "prompt";
+
+  /**
+   * The values of the OpenID Connect request parameter {@code prompt} (OpenID Connect Core 1.0,
+   * §3.1.2.1).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  enum Prompt {
+    /** No user interaction; the identity provider answers {@code login_required} instead. */
+    NONE("none"),
+    /** Re-authenticate the end user, even with an existing session at the identity provider. */
+    LOGIN("login"),
+    /** Ask the end user for consent again. */
+    CONSENT("consent"),
+    /** Let the end user choose an account. */
+    SELECT_ACCOUNT("select_account");
+
+    private final String parameterValue;
+
+    Prompt(String parameterValue) {
+      this.parameterValue = parameterValue;
+    }
+
+    /** @return the value as it is sent in the {@code prompt} parameter */
+    public String parameterValue() {
+      return parameterValue;
     }
   }
 
