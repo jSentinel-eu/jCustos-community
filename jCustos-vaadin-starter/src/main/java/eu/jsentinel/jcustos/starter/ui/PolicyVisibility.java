@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.starter.ui;
 
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
@@ -21,6 +22,7 @@ import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
+import eu.jsentinel.jcustos.starter.stepup.StepUpGuard;
 import com.vaadin.flow.component.Component;
 
 import java.util.Optional;
@@ -51,6 +53,13 @@ import java.util.Optional;
  * the {@code ResourcePredicates}. Components that depend on a concrete
  * resource are guarded with {@code JCustosEnforcer.requirePolicy(.., ResourceRef)}.
  *
+ * <p>00.86.00 (S5b): the step-up hook. A binding installed as step-up capable - only
+ * {@code SecuredUi.action(...)}, which evaluates the policy again at the click - stays usable
+ * while the policy answers {@code StepUpRequired} with a {@code StepUpRequirement} and the UI
+ * has a {@link StepUpGuard}: the click opens the step-up dialog instead of being refused.
+ * Every other binding, and every binding without a guard or with a step-up policy that carries
+ * no requirement, treats the step-up as a denial, as before.
+ *
  * @since 00.73.00
  */
 final class PolicyVisibility {
@@ -64,13 +73,25 @@ final class PolicyVisibility {
    * Applies the chosen visibility {@code mode} on denied/missing.
    */
   static void install(Component component, String policyName, SecuredVisibilityMode mode) {
-    component.addAttachListener(e -> applyOnce(component, policyName, mode));
+    install(component, policyName, mode, false);
+  }
+
+  /**
+   * {@link #install(Component, String, SecuredVisibilityMode)} for a binding that can offer the
+   * step-up (00.86.00, S5b): with {@code stepUpCapable} the component stays usable while only a
+   * fresh proof is missing and the UI has a {@link StepUpGuard}. Only a binding that evaluates
+   * the policy again when it is used may pass {@code true}.
+   */
+  static void install(Component component, String policyName, SecuredVisibilityMode mode,
+                      boolean stepUpCapable) {
+    component.addAttachListener(e -> applyOnce(component, policyName, mode, stepUpCapable));
     // Also evaluate immediately so tests that don't go through Vaadin's
     // attach lifecycle still see the initial verdict.
-    applyOnce(component, policyName, mode);
+    applyOnce(component, policyName, mode, stepUpCapable);
     // R8 (JS-SEC-167): SecuredVisibility.refreshAll(UI) evaluates the policy again when the
     // subject's roles change while the view stays open.
-    SecuredBindingRegistry.register(component, () -> applyOnce(component, policyName, mode));
+    SecuredBindingRegistry.register(component,
+        () -> applyOnce(component, policyName, mode, stepUpCapable));
   }
 
   /**
@@ -80,12 +101,35 @@ final class PolicyVisibility {
    * @return {@code true} only when the policy allows the current subject
    */
   static boolean isAllowed(String policyName) {
-    return evaluate(policyName) == Verdict.Allowed;
+    return evaluate(policyName).verdict() == Verdict.Allowed;
+  }
+
+  /**
+   * The step-up the current subject can take to satisfy {@code policyName} (00.86.00, S5b).
+   *
+   * @return the requirement when the policy answers {@code StepUpRequired} with one; empty for
+   *         every other answer
+   */
+  static Optional<StepUpRequirement> stepUpRequirement(String policyName) {
+    Evaluation evaluation = evaluate(policyName);
+    return evaluation.verdict() == Verdict.StepUpRequired
+        ? evaluation.requirement()
+        : Optional.empty();
   }
 
   /** Evaluates {@code policyName} and applies the verdict to {@code component} according to {@code mode}. */
   static void applyOnce(Component component, String policyName, SecuredVisibilityMode mode) {
-    Verdict v = evaluate(policyName);
+    applyOnce(component, policyName, mode, false);
+  }
+
+  /**
+   * {@link #applyOnce(Component, String, SecuredVisibilityMode)}; with {@code stepUpCapable} a
+   * step-up the UI's {@link StepUpGuard} can ask for leaves the component usable.
+   */
+  static void applyOnce(Component component, String policyName, SecuredVisibilityMode mode,
+                        boolean stepUpCapable) {
+    Evaluation evaluation = evaluate(policyName);
+    Verdict v = evaluation.verdict();
     switch (v) {
       case Allowed -> show(component);
       case DeniedNoSubject -> {
@@ -106,6 +150,12 @@ final class PolicyVisibility {
       case StepUpRequired -> {
         HasLogger.staticLogger().debug(
             "secured-ui/step-up-required: policy={}", policyName);
+        if (stepUpCapable && evaluation.requirement().isPresent()
+            && StepUpGuard.current().isPresent()) {
+          // S5b: the click asks for the step-up and evaluates the policy again afterwards
+          show(component);
+          return;
+        }
         // Treat step-up like a denial at the UI layer; the route-level
         // @SecureRoute(policy=...) handles step-up navigation.
         denyVisible(component, mode);
@@ -114,15 +164,15 @@ final class PolicyVisibility {
     }
   }
 
-  private static Verdict evaluate(String policyName) {
+  private static Evaluation evaluate(String policyName) {
     JCustosSubject subject = resolveSubject().orElse(null);
     if (subject == null) {
-      return Verdict.DeniedNoSubject;
+      return new Evaluation(Verdict.DeniedNoSubject, Optional.empty());
     }
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
     Optional<Policy> known = registry.find(policyName);
     if (known.isEmpty()) {
-      return Verdict.UnknownPolicy;
+      return new Evaluation(Verdict.UnknownPolicy, Optional.empty());
     }
     AccessContext ac = new AccessContext(
         Optional.of(subject),
@@ -133,12 +183,16 @@ final class PolicyVisibility {
     PolicyContext pc = new PolicyContext(ac, policyName);
     PolicyDecision decision = registry.evaluate(policyName, pc);
     if (decision instanceof PolicyDecision.Allowed) {
-      return Verdict.Allowed;
+      return new Evaluation(Verdict.Allowed, Optional.empty());
     }
-    if (decision instanceof PolicyDecision.StepUpRequired) {
-      return Verdict.StepUpRequired;
+    if (decision instanceof PolicyDecision.StepUpRequired stepUp) {
+      return new Evaluation(Verdict.StepUpRequired, stepUp.requirement());
     }
-    return Verdict.DeniedByPolicy;
+    return new Evaluation(Verdict.DeniedByPolicy, Optional.empty());
+  }
+
+  /** A verdict, with the requirement of a fresh-proof policy's step-up. */
+  private record Evaluation(Verdict verdict, Optional<StepUpRequirement> requirement) {
   }
 
   /**

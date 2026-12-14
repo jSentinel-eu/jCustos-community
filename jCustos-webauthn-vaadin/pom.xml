@@ -27,8 +27,8 @@
     00.86.00 opt-in module: security keys and passkeys in Vaadin Flow. The JavaScript
     bridge to navigator.credentials (WebAuthnBridge), the security key as second factor
     of the sign-in (SecurityKeySecondFactor), the passwordless sign-in button
-    (SecurityKeyLoginSupport) and the keys on the account page
-    (SecurityKeyManagementPanel). Its main code knows only the ceremony SPI of
+    (SecurityKeyLoginSupport), the keys on the account page
+    (SecurityKeyManagementPanel) and the step-up dialog (StepUpDialog). Its main code knows only the ceremony SPI of
     jCustos-core; webauthn4j reaches the application through jCustos-webauthn, which
     implements it. Vaadin applications without this module carry no webauthn4j.
   </description>
@@ -73,6 +73,17 @@
     <dependency>
       <groupId>com.webauthn4j</groupId>
       <artifactId>webauthn4j-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!--
+      S5b: the StepUpGuard of the starter drives the end-to-end test of StepUpDialog (dialog
+      instead of refusal, navigation repeated). Test scope only: the main code of this module
+      does not know the starter; applications join the two with a lambda.
+    -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-vaadin-starter</artifactId>
+      <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
     <dependency>

@@ -12,6 +12,7 @@ package eu.jsentinel.jcustos.starter.ui;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.ActionDenied;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -24,6 +25,7 @@ import eu.jsentinel.jcustos.components.SecuredMenuItem;
 import eu.jsentinel.jcustos.components.SecuredRouterLink;
 import eu.jsentinel.jcustos.components.SecuredVisibility;
 import eu.jsentinel.jcustos.components.SecuredVisibilityMode;
+import eu.jsentinel.jcustos.starter.stepup.StepUpGuard;
 import com.vaadin.flow.component.ClickNotifier;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.ComponentEventListener;
@@ -36,6 +38,7 @@ import com.vaadin.flow.router.RouterLink;
 import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
@@ -70,7 +73,12 @@ import java.util.stream.Collectors;
  * {@code button(...).onClick(...)} runs whenever Vaadin delivers the click.
  * {@link #action(Component, ComponentEventListener) action(...)} also decides what a click
  * <em>does</em>: it evaluates the requirement again when the click arrives and refuses it when
- * the subject no longer satisfies it (since 00.84.00).
+ * the subject no longer satisfies it (since 00.84.00). Since 00.86.00 (S5b) an action with
+ * {@code requiresPolicy(...)} whose policy lacks only a fresh proof
+ * ({@code JCustosPolicies.requireFreshProof}) stays usable while the UI has a
+ * {@link StepUpGuard}: the click opens the step-up dialog, and after the proof the policy is
+ * evaluated again and the click repeated only when it allows it now. Without a guard the
+ * action is refused as before.
  *
  * <p>Every binding registers with the {@code SecuredBindingRegistry} of its UI, so
  * {@code SecuredVisibility.refreshAll(UI)} evaluates all of them again after a change of the
@@ -495,12 +503,15 @@ public final class SecuredUi {
       Runnable reapply;
       BooleanSupplier permitted;
       String action;
+      String stepUpPolicy = null;
       if (isPolicyMode()) {
         String policy = policyName();
-        PolicyVisibility.install(component, policy, mode);
-        reapply = () -> PolicyVisibility.applyOnce(component, policy, mode);
+        // S5b: an action may offer the step-up - it evaluates the policy again at the click
+        PolicyVisibility.install(component, policy, mode, true);
+        reapply = () -> PolicyVisibility.applyOnce(component, policy, mode, true);
         permitted = () -> PolicyVisibility.isAllowed(policy);
         action = "requiresPolicy(" + policy + ")";
+        stepUpPolicy = policy;
       } else {
         SecuredVisibility.Requirement requirement = requirement();
         reapply = visibilityOf(component, requirement, mode);
@@ -512,9 +523,22 @@ public final class SecuredUi {
             .orElse(false);
         action = describe(requirement);
       }
+      String policyOfStepUp = stepUpPolicy;
       component.addClickListener(click -> {
         if (isPermitted(permitted, action)) {
           onClick.onComponentEvent(click);
+          return;
+        }
+        if (policyOfStepUp != null
+            && offerStepUp(policyOfStepUp, action, () -> {
+              // the click is repeated only when the policy allows it now
+              if (isPermitted(permitted, action)) {
+                onClick.onComponentEvent(click);
+                return;
+              }
+              refuse(action);
+              reapply.run();
+            }, reapply)) {
           return;
         }
         refuse(action);
@@ -522,6 +546,32 @@ public final class SecuredUi {
       });
       return component;
     }
+  }
+
+  /**
+   * 00.86.00 (S5b): when the policy only lacks a fresh proof and the UI has a
+   * {@link StepUpGuard}, the guard asks for the step-up instead of refusing the click.
+   *
+   * @return {@code true} when the step-up was offered
+   */
+  private static boolean offerStepUp(String policy, String action, Runnable afterProof,
+                                     Runnable afterCancel) {
+    Optional<StepUpGuard> guard = StepUpGuard.current();
+    if (guard.isEmpty()) {
+      return false;
+    }
+    Optional<StepUpRequirement> requirement;
+    try {
+      requirement = PolicyVisibility.stepUpRequirement(policy);
+    } catch (RuntimeException checkFailure) {
+      return false;
+    }
+    if (requirement.isEmpty()) {
+      return false;
+    }
+    HasLogger.staticLogger().info("secured-ui/action-step-up: {} needs a fresh proof", action);
+    guard.get().challenge(requirement.get(), action, afterProof, afterCancel);
+    return true;
   }
 
   /** The visibility binding of a role or permission requirement. */

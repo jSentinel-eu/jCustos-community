@@ -34,6 +34,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.SignInPathDecision;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
@@ -619,6 +620,33 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     } catch (RuntimeException dummyFailure) {
       logger().debug("webauthn: the dummy check failed: {}", dummyFailure.getClass().getName());
     }
+  }
+
+  /**
+   * Peeks at the counters of the security-key path with the key an assertion of
+   * {@code subject} from the binding's client is admitted under; nothing is reserved or
+   * counted. A deferring credential-check gate is no lockout and is not asked.
+   */
+  @Override
+  public Result<Optional<Duration>, CeremonyError> securityKeyLockout(SubjectId subject,
+                                                                      CeremonyBinding binding) {
+    Objects.requireNonNull(subject, "subject must not be null");
+    Objects.requireNonNull(binding, "binding must not be null");
+    LoginAttemptContext attempt = LoginAttemptContext.now(subject.value(),
+        binding.clientAddress().orElse(null), null);
+    LoginAttemptDecision decision;
+    try {
+      decision = paths.policy(SignInPath.SECURITY_KEY).peek(attempt);
+    } catch (RuntimeException counterFailure) {
+      return unavailable("lockout query", counterFailure);
+    }
+    if (decision == null) {
+      logger().warn("webauthn/unavailable: the security-key counter answered nothing");
+      return Result.failure(new CeremonyError.Unavailable());
+    }
+    return Result.success(decision instanceof LoginAttemptDecision.LockedOut lockedOut
+        ? Optional.of(atLeastOneSecond(lockedOut.remaining()))
+        : Optional.empty());
   }
 
   /** Admission on the security-key path, the signature check inside the gate, one report. */

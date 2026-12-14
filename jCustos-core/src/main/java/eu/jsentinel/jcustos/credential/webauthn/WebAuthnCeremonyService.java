@@ -19,6 +19,11 @@ package eu.jsentinel.jcustos.credential.webauthn;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
+import eu.jsentinel.jcustos.logout.SubjectId;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * The WebAuthn ceremonies as the adapters see them (Architecture 2.2, 4.1 of 00.86.00):
@@ -103,4 +108,32 @@ public interface WebAuthnCeremonyService {
   Result<VerifiedAssertion, CeremonyError> finishAuthentication(CeremonyId id,
                                                                 String credentialJson,
                                                                 CeremonyBinding binding);
+
+  /**
+   * Whether the security-key path refuses the next assertion of {@code subject} from the client
+   * of {@code binding} because a lockout is in force - asked without starting, reserving or
+   * counting an attempt (S5b; Architecture-WebAuthn 5.4 step 5).
+   *
+   * <p>A {@link CeremonyError.Throttled} from {@link #finishAuthentication} does not tell this
+   * on its own: it also answers a credential-check gate that deferred the check under load
+   * (JS-SEC-063), which is a load signal and no lockout, and the failure that reaches the
+   * threshold is reported with its own reason, not as {@code Throttled}. An adapter that reacts
+   * to a lockout - the step-up dialog ends the session - asks here after a refused
+   * assertion.</p>
+   *
+   * <p>The default answers that no lockout is in force: an implementation that does not count
+   * assertions on a sign-in path knows none. Implementations that count override it.</p>
+   *
+   * @param subject the account; non-null
+   * @param binding the binding whose client address the counters are keyed on; non-null
+   * @return the remaining time of the lockout, or empty when none is in force;
+   *         {@link CeremonyError.Unavailable} when the counter does not answer
+   * @since 00.86.00
+   */
+  default Result<Optional<Duration>, CeremonyError> securityKeyLockout(SubjectId subject,
+                                                                       CeremonyBinding binding) {
+    Objects.requireNonNull(subject, "subject must not be null");
+    Objects.requireNonNull(binding, "binding must not be null");
+    return Result.success(Optional.empty());
+  }
 }

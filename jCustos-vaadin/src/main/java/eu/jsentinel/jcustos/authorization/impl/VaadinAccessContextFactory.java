@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import com.vaadin.flow.router.BeforeEnterEvent;
+import com.vaadin.flow.router.BeforeEvent;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -59,6 +60,20 @@ public final class VaadinAccessContextFactory {
    * @return access context
    */
   public AccessContext create(BeforeEnterEvent event) {
+    return create((BeforeEvent) event);
+  }
+
+  /**
+   * Creates the access context of a navigation from any navigation event - the same context
+   * {@link #create(BeforeEnterEvent)} builds, also for the leave phase. The step-up guard of
+   * the starter (00.86.00, S5b) evaluates the target's restrictions there, before the
+   * navigation is entered, with exactly the context the {@code AuthorizationListener} will use.
+   *
+   * @param event the navigation event; its location and target are those of the navigation
+   * @return access context
+   * @since 00.86.00
+   */
+  public AccessContext create(BeforeEvent event) {
     Map<String, Object> attributes = new LinkedHashMap<>();
     attributes.put("location", event.getLocation());
     attributes.put("path", event.getLocation().getPath());

@@ -10,8 +10,10 @@
  */
 package eu.jsentinel.jcustos.starter.routes;
 
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
@@ -28,6 +30,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -43,20 +46,45 @@ import java.util.Set;
  * belongs to {@code @RequiresPolicy} with a {@code ResourceRef} or to
  * {@code JCustosEnforcer.requirePolicy(.., ResourceRef)}.
  *
+ * <p>00.86.00 (S5b, Architecture-WebAuthn 7.1): {@link #assess(AccessContext, SecureRoute)} is
+ * the hook of the step-up guard ({@code eu.jsentinel.jcustos.starter.stepup.StepUpGuard}). It
+ * returns the same decision as {@link #evaluate(AccessContext, SecureRoute)} and, for a
+ * {@code StepUpRequired} of a fresh-proof policy ({@code JCustosPolicies.requireFreshProof}),
+ * the {@link StepUpRequirement} the policy asked for, so that the guard can open a step-up
+ * dialog for exactly that requirement instead of sending the visitor to the step-up route.
+ * {@link #evaluate(AccessContext, SecureRoute)} itself is unchanged, and so is the mapping of
+ * its decision by the Vaadin and REST adapters.
+ *
  * @since 00.72.00
  */
 public final class SecureRouteEvaluator implements AuthorizationEvaluator<SecureRoute> {
 
   @Override
   public AuthorizationDecision evaluate(AccessContext context, SecureRoute annotation) {
+    return assess(context, annotation).decision();
+  }
+
+  /**
+   * Evaluates {@code annotation} as {@link #evaluate(AccessContext, SecureRoute)} does and
+   * keeps the {@link StepUpRequirement} of a fresh-proof policy (00.86.00, S5b): the hook the
+   * step-up guard uses to open a dialog for that requirement.
+   *
+   * @param context    the access context of the navigation; non-null
+   * @param annotation the annotation; non-null
+   * @return the decision, with the requirement only when the decision is
+   *         {@link AuthorizationDecision.StepUpRequired} and the policy carried one
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public Assessment assess(AccessContext context, SecureRoute annotation) {
     Optional<JCustosSubject> maybeSubject = context.subject();
     if (maybeSubject.isEmpty()) {
       // R035: fail closed. A @SecureRoute always requires authentication —
       // even a constraint-less one means "any authenticated subject", never
       // "anyone". Granting an anonymous visitor here would turn annotating a
       // route to protect it into a no-op (fail-open on a security annotation).
-      return new AuthorizationDecision.Unauthenticated(
-          "No subject bound; @SecureRoute requires authentication.");
+      return new Assessment(new AuthorizationDecision.Unauthenticated(
+          "No subject bound; @SecureRoute requires authentication."), Optional.empty());
     }
 
     AuthorizationDecision worst = new AuthorizationDecision.Granted();
@@ -67,46 +95,75 @@ public final class SecureRouteEvaluator implements AuthorizationEvaluator<Secure
     if (annotation.permissions().length > 0) {
       worst = combine(worst, evaluatePermissions(maybeSubject.get(), annotation.permissions()));
     }
+    Optional<StepUpRequirement> requirement = Optional.empty();
     if (!annotation.policy().isEmpty()) {
       // V00.73 (Prompt 012): real PolicyRegistry evaluation.
-      worst = combine(worst, evaluatePolicy(context, maybeSubject.get(), annotation.policy()));
+      Assessment policy = evaluatePolicy(context, annotation.policy());
+      worst = combine(worst, policy.decision());
+      requirement = policy.requirement();
     }
-    return worst;
+    // the requirement belongs to the outcome only while the step-up is what decides it
+    return worst instanceof AuthorizationDecision.StepUpRequired
+        ? new Assessment(worst, requirement)
+        : new Assessment(worst, Optional.empty());
   }
 
-  private static AuthorizationDecision evaluatePolicy(AccessContext context,
-                                                      JCustosSubject subject,
-                                                      String policyName) {
+  /**
+   * The outcome of {@link #assess(AccessContext, SecureRoute)}.
+   *
+   * @param decision    the decision, as {@link #evaluate(AccessContext, SecureRoute)} returns
+   *                    it; non-null
+   * @param requirement the requirement of the fresh-proof policy behind a
+   *                    {@link AuthorizationDecision.StepUpRequired}; empty for every other
+   *                    decision and for a step-up policy without a requirement; non-null
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public record Assessment(AuthorizationDecision decision,
+                           Optional<StepUpRequirement> requirement) {
+
+    /** Validates the components; a requirement goes with a step-up decision only. */
+    public Assessment {
+      Objects.requireNonNull(decision, "decision must not be null");
+      Objects.requireNonNull(requirement, "requirement must not be null");
+      if (requirement.isPresent() && !(decision instanceof AuthorizationDecision.StepUpRequired)) {
+        throw new IllegalArgumentException("a requirement goes with a step-up decision only");
+      }
+    }
+  }
+
+  private static Assessment evaluatePolicy(AccessContext context, String policyName) {
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
     Optional<Policy> known = registry.find(policyName);
     if (known.isEmpty()) {
-      return new AuthorizationDecision.Forbidden(
-          "@SecureRoute(policy=\"" + policyName + "\") — PolicyRegistry has no entry.");
+      return new Assessment(new AuthorizationDecision.Forbidden(
+          "@SecureRoute(policy=\"" + policyName + "\") — PolicyRegistry has no entry."),
+          Optional.empty());
     }
     PolicyContext pc = new PolicyContext(context, policyName);
     PolicyDecision decision = registry.evaluate(policyName, pc);
     if (decision instanceof PolicyDecision.Allowed) {
-      return new AuthorizationDecision.Granted();
+      return new Assessment(new AuthorizationDecision.Granted(), Optional.empty());
     }
     if (decision instanceof PolicyDecision.StepUpRequired stepUp) {
       // SecureRoute does not declare a specific step-up method; use
       // the policy's reason as the diagnostic. 00.86.00 (S5a, Architecture 4.3): the method
       // token of a fresh-proof policy - HARDWARE for a key-only requirement - as on REST.
       String reason = stepUp.reason();
-      return new AuthorizationDecision.StepUpRequired(
+      return new Assessment(new AuthorizationDecision.StepUpRequired(
           reason == null || reason.isEmpty()
               ? "step-up required for policy \"" + policyName + "\""
               : reason,
-          stepUp.methodToken());
+          stepUp.methodToken()), stepUp.requirement());
     }
     // Denied — fail closed
     String reason = decision instanceof PolicyDecision.Denied d
         ? d.reason()
         : "policy \"" + policyName + "\" denied access";
-    return new AuthorizationDecision.Forbidden(
+    return new Assessment(new AuthorizationDecision.Forbidden(
         reason == null || reason.isEmpty()
             ? "policy \"" + policyName + "\" denied access"
-            : reason);
+            : reason), Optional.empty());
   }
 
   // Roles: any-of

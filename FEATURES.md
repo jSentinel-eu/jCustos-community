@@ -1997,6 +1997,31 @@ path does not yet honour `passwordSignInDisabled`.
 
 **Migration:** none; the types are new.
 
+### Step-up in Vaadin: dialog instead of refusal (S5b)
+
+The Vaadin half of step-up (Architecture-WebAuthn 5.4, 7.1): a `@SecureRoute` whose fresh-proof
+policy lacks the proof opens a dialog instead of refusing the navigation, and the navigation is
+repeated after the proof. All ⚠️ `@ExperimentalJCustosApi`, `@since 00.86.00`. The REST mapping
+(`HttpStatusDecisionMapper`, `401` with `WWW-Authenticate: StepUp method="…"`) is unchanged.
+
+| Type | Purpose |
+|---|---|
+| `StepUpGuard` (`jCustos-vaadin-starter`, package `eu.jsentinel.jcustos.starter.stepup`) | Per UI (`install(ui, challenger)`, `installForEveryUi(service, challenger)`). Before a view is left it evaluates the target and its layouts with the context the `AuthorizationListener` uses; when every restriction is a `@SecureRoute` and only the fresh proof of a `requireFreshProof` policy is missing, the navigation is postponed, `StepUpChallenged` audited and the challenger opened; after the proof it evaluates again (a layout and its view may ask for two proofs, at most `MAX_ROUNDS` = 3 dialogs) and continues the navigation, which the `AuthorizationListener` decides as always. A cancelled dialog leaves the user on the current view. A first navigation has no view to stay on: it is rerouted to the step-up route as before, the guard remembers the target (`pending()`, at most `PENDING_TTL` = 5 minutes) and opens the challenger when the step-up route's view is shown (`challengePending()`), then navigates to the target. A missing role, another restriction annotation, a step-up policy without a requirement or a failing evaluation is left to the `AuthorizationListener` unchanged; a failing challenger as well (fail closed). A newer navigation or challenge makes the callbacks of an open dialog void. Each step-up is audited once as `StepUpChallenged`: for a first navigation the `AuthorizationListener`'s reroute audits it, and `challengePending()` does not audit it again. Session serialisation: the challenger is written only when its class is `Serializable`; otherwise the guard takes the challenger that `installForEveryUi` registered with the service after deserialisation, and a guard without one opens nothing (the step-up goes to the step-up route as without a guard). |
+| `StepUpChallenger` (same package) | The dialog the application plugs in: `challenge(requirement, route, onSatisfied, onCancelled)`. `StepUpDialog` fits it as a lambda, so neither module depends on the other. Not `Serializable`: the usual lambda captures the ceremony and step-up services. |
+| `SecureRouteEvaluator.assess(context, annotation)` → `Assessment(decision, requirement)` | The hook in the evaluator: the decision of `evaluate(...)` plus the `StepUpRequirement` of a fresh-proof policy behind a `StepUpRequired`; `evaluate(...)` is unchanged. |
+| `PolicyVisibility` (package-private) and `SecuredUi.action(...).requiresPolicy(...)` | The hook in the component binding: with a guard on the UI an action whose policy lacks only the fresh proof stays usable; the click opens the dialog and, after the proof, runs `onClick` only when the policy allows it now. `button`, `link`, `menuItem` and `component` bindings treat the step-up as a denial, as before. |
+| `StepUpDialog` (`jCustos-webauthn-vaadin`) | The security-key dialog: a `StepUp` ceremony for the subject bound to the session (allowed keys of the account, user verification as required), the proof recorded through `StepUpService.completeStepUp` (audit `StepUpSatisfied`) and `onSatisfied` only when the session now meets the requirement; a key of another account, a refused key, a key without the required user verification or a requirement that does not accept a key confirm nothing. Failures count on the account's security-key path. After every refused key the dialog asks `WebAuthnCeremonyService.securityKeyLockout`: when the failure just counted reached the limit, or the path was locked already, the dialog ends the session at once (`REASON_LOCKED_OUT` = `StepUpLockedOut`) and reports `onCancelled` (Architecture 5.4 step 5). A `Throttled` of a credential-check gate that deferred the check under load (JS-SEC-063) is no lockout: the dialog shows the "try again later" message and the session stays. Texts `jcustos.webauthn.step-up.*` (table in `docs/dx/5-minute-setup-vaadin.md`). |
+| `WebAuthnCeremonyService.securityKeyLockout(subject, binding)` (core; `DefaultWebAuthnCeremonyService`) | Whether the security-key path refuses the account's next assertion from the binding's client because a lockout is in force - a look at the counters (`LoginAttemptPolicy.peek`) that reserves and counts nothing. `finishAuthentication` cannot tell: its `Throttled` also stands for a deferring credential-check gate, and the failure that reaches the threshold carries its own reason. Default method: no lockout known; `Unavailable` when the counter does not answer. |
+| `VaadinAccessContextFactory.create(BeforeEvent)` (`jCustos-vaadin`) | The access context of a navigation from the leave phase as well; `create(BeforeEnterEvent)` delegates to it. |
+
+Adapted working names: the architecture's `StepUpGuard` as a `BeforeEnterObserver` became a
+UI-level `BeforeLeaveListener` (plus a `BeforeEnterListener` for first navigations), because
+Vaadin can postpone a navigation only while the current view is left; the hook in
+`SecureRouteEvaluator` is `assess(...)`.
+
+**Migration:** none; the types and methods are new, and without a `StepUpGuard` every navigation
+and binding behaves as before.
+
 ### Recovery codes (S8)
 
 Single-use codes that replace a lost security key or authenticator app once (decision

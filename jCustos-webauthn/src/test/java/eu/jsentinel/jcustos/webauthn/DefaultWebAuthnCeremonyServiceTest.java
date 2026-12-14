@@ -36,7 +36,11 @@ import eu.jsentinel.jcustos.authorization.api.roles.NoopRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentKey;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
+import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDimension;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
@@ -47,6 +51,7 @@ import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyOptions;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService;
 import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
 import eu.jsentinel.jcustos.credential.webauthn.RegistrationRequest;
 import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
@@ -66,6 +71,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.security.SecureRandom;
@@ -409,6 +415,72 @@ class DefaultWebAuthnCeremonyServiceTest {
       assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
           options.id(), browser.get(options), SESSION)));
       assertEquals(6, audit.of(SecurityKeySignInFailed.class).size());
+    }
+
+    @Test
+    @DisplayName("securityKeyLockout reports the lockout right after the failure that reached the threshold, without counting")
+    void lockoutIsReportedAfterTheLockingFailure() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      for (int i = 0; i < 4; i++) {
+        CeremonyOptions options = startSecondFactor(ALICE);
+        failure(service.finishAuthentication(options.id(), browser.getWithBrokenSignature(options),
+            SESSION));
+        assertTrue(success(service.securityKeyLockout(ALICE, SESSION)).isEmpty(),
+            "below the threshold after failure " + (i + 1));
+      }
+      CeremonyOptions fifth = startSecondFactor(ALICE);
+      assertInstanceOf(CeremonyError.SignatureInvalid.class, failure(service.finishAuthentication(
+          fifth.id(), browser.getWithBrokenSignature(fifth), SESSION)),
+          "the locking failure is reported with its own reason, not as Throttled");
+
+      Optional<Duration> lockout = success(service.securityKeyLockout(ALICE, SESSION));
+      assertTrue(lockout.isPresent(), "the path is locked now");
+      assertTrue(lockout.get().compareTo(Duration.ofSeconds(1)) >= 0);
+      assertEquals(lockout, success(service.securityKeyLockout(ALICE, SESSION)),
+          "asking again counts nothing");
+      assertTrue(success(service.securityKeyLockout(BOB, SESSION)).isEmpty(),
+          "another account is not locked");
+    }
+
+    @Test
+    @DisplayName("a deferring credential-check gate answers Throttled, but securityKeyLockout reports no lockout")
+    void deferredGateIsNoLockout() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      LoginAttemptLimits oneCheck = new LoginAttemptLimits(LoginAttemptConfiguration.defaults(),
+          Optional.empty(), 1, Duration.ZERO, LoginAttemptLimits.DEFAULT_GATE_RETRY_AFTER);
+      paths = SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy())
+          .path(SignInPath.SECURITY_KEY,
+              new InMemoryLoginAttemptPolicy(oneCheck, clock, audit))
+          .clock(clock).build();
+      service = builder().build();
+      CeremonyOptions options = startSecondFactor(ALICE);
+
+      CredentialCheckGate.Admission held =
+          paths.credentialCheckGate(SignInPath.SECURITY_KEY).enter();
+      try (CredentialCheckGate.Admission.Entered ignored =
+               (CredentialCheckGate.Admission.Entered) held) {
+        assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
+            options.id(), browser.get(options), SESSION)));
+      }
+
+      assertTrue(success(service.securityKeyLockout(ALICE, SESSION)).isEmpty(),
+          "load is no lockout (JS-SEC-063)");
+    }
+
+    @Test
+    @DisplayName("the default of the interface knows no lockout")
+    void interfaceDefaultKnowsNoLockout() {
+      WebAuthnCeremonyService plain = (WebAuthnCeremonyService) Proxy.newProxyInstance(WebAuthnCeremonyService.class.getClassLoader(),
+              new Class<?>[] {WebAuthnCeremonyService.class}, (proxy, method, args) -> {
+                if (method.isDefault()) {
+                  return InvocationHandler.invokeDefault(proxy, method, args);
+                }
+                throw new UnsupportedOperationException(method.getName());
+              });
+
+      assertTrue(success(plain.securityKeyLockout(ALICE, SESSION)).isEmpty());
     }
 
     @Test

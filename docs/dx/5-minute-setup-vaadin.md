@@ -640,6 +640,68 @@ model names and `displayZone()` for the time zone of the dates. The texts:
 The keys are the `KEY_…` constants of `SecurityKeyManagementPanel`; the parameters are noted in
 their Javadoc.
 
+##### Step-up instead of refusal (S5b)
+
+A route that needs a fresh proof is protected with a fresh-proof policy:
+
+```java
+policies.register(JCustosPolicies.requireFreshProof("payments.release",
+    StepUpRequirement.securityKey(StepUpRequirement.DEFAULT_MAX_AGE)));   // key only, with UV
+
+@SecureRoute(policy = "payments.release")
+@Route("payments/release")
+public final class ReleasePaymentsView extends VerticalLayout { /* ... */ }
+```
+
+Without anything else the `AuthorizationListener` sends a user without a fresh proof to the
+step-up route. The `StepUpGuard` of `jCustos-vaadin-starter` turns this into a dialog: the user
+stays on the current view, `StepUpDialog` asks for the security key, and after the key answered
+the navigation is repeated. Install it for every UI from your `VaadinServiceInitListener`:
+
+```java
+StepUpService stepUps = new StoreBackedStepUpService(assuranceStore);   // the store VaadinAuthenticationAssurance uses
+StepUpGuard.installForEveryUi(event.getSource(), (requirement, route, onSatisfied, onCancelled) ->
+    new StepUpDialog(KEYS, stepUps, requirement, route, onSatisfied, onCancelled).open());
+```
+
+- The guard decides nothing. It opens the dialog only when every restriction of the target and
+  its layouts is a `@SecureRoute` and nothing but the fresh proof is missing; after the dialog
+  the `AuthorizationListener` evaluates the route as always. A missing role, another
+  restriction annotation or a step-up policy without a requirement (`requireStepUp`) is refused
+  as before.
+- A first navigation (a link from outside, a reload) has no view to stay on: it still goes to
+  the step-up route, so keep a step-up view registered (`.stepUpRoute(...)`). The guard opens
+  the dialog there and navigates to the original target after the proof. Without a step-up
+  view the user ends in the error view, as before.
+- `SecuredUi.action(button, onClick).requiresPolicy("payments.release")` stays usable while
+  only the fresh proof is missing; the click opens the dialog and runs `onClick` after the
+  proof if the policy allows it now. `SecuredUi.button(...)`, `link()`, `menuItem(...)` and
+  `component(...)` treat the step-up as a denial, as before.
+- Failures count on the account's security-key path. When a failed key reaches the limit, or
+  the path was locked already, the dialog ends the session at once (`SessionInvalidated` with
+  reason `StepUpLockedOut`). A credential-check gate that is busy under load is no lockout:
+  the dialog asks the user to try again later and the session stays.
+- Audit: `StepUpChallenged` once per step-up, `StepUpSatisfied` after the key. For a first
+  navigation the reroute to the step-up route audits the challenge; the dialog opened there
+  does not audit it again.
+- Session serialisation: `StepUpChallenger` is not `Serializable`, because the lambda above
+  captures services that are not. The guard does not write such a challenger with the session;
+  after deserialisation it takes the one `installForEveryUi` registered with the service again.
+  A guard installed per UI with `install(ui, challenger)` opens nothing after
+  deserialisation - the step-up then goes to the step-up route as without a guard.
+- Another proof method (TOTP, the identity provider) plugs in as its own `StepUpChallenger`.
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.webauthn.step-up.title` | Confirmation required | Bestätigung erforderlich |
+| `jcustos.webauthn.step-up.prompt` | Confirm this step with your security key. | Bestätigen Sie diesen Schritt mit Ihrem Sicherheitsschlüssel. |
+| `jcustos.webauthn.step-up.confirm` | Confirm with security key | Mit Sicherheitsschlüssel bestätigen |
+| `jcustos.webauthn.step-up.cancel` | Cancel | Abbrechen |
+| `jcustos.webauthn.step-up.not-offered` | This step cannot be confirmed with a security key. | Dieser Schritt kann nicht mit einem Sicherheitsschlüssel bestätigt werden. |
+| `jcustos.webauthn.step-up.not-enough` | Confirm with your PIN or fingerprint on the security key. | Bestätigen Sie mit Ihrer PIN oder Ihrem Fingerabdruck am Sicherheitsschlüssel. |
+
+The refusals use the `jcustos.webauthn.error.*` texts above.
+
 ## 4. Guard a route
 
 ```java

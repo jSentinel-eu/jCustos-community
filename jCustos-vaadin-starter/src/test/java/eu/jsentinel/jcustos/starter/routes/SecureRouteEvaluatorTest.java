@@ -137,6 +137,53 @@ class SecureRouteEvaluatorTest {
     }
   }
 
+  @Test
+  void assess_keepsTheRequirementOfAFreshProofStepUpOnly() {
+    // 00.86.00 (S5b): the hook of the step-up guard - the requirement travels with a step-up
+    // decision of a fresh-proof policy, and with nothing else.
+    StepUpRequirement keyOnly = StepUpRequirement.securityKey(Duration.ofMinutes(5));
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    registry.register(JCustosPolicies.requireFreshProof("key-only", keyOnly));
+    registry.register(JCustosPolicies.requireStepUp("classic",
+        PolicyDecision.StepUpMethod.MFA, "classic step-up"));
+    JCustosServiceResolver.setPolicyRegistry(registry);
+    try {
+      Optional<JCustosSubject> user = Optional.of(subject(Set.of(new RoleName("USER")), Set.of()));
+
+      SecureRouteEvaluator.Assessment stepUp =
+          evaluator.assess(ctx(user), ann(new String[]{}, new String[]{}, "key-only"));
+      assertEquals(Optional.of(keyOnly), stepUp.requirement());
+      assertEquals(evaluator.evaluate(ctx(user), ann(new String[]{}, new String[]{}, "key-only")),
+          stepUp.decision(), "assess and evaluate decide alike");
+
+      SecureRouteEvaluator.Assessment forbidden =
+          evaluator.assess(ctx(user), ann(new String[]{"ADMIN"}, new String[]{}, "key-only"));
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, forbidden.decision());
+      assertEquals(Optional.empty(), forbidden.requirement(),
+          "a missing role outranks the step-up; no requirement to ask for");
+
+      SecureRouteEvaluator.Assessment classic =
+          evaluator.assess(ctx(user), ann(new String[]{}, new String[]{}, "classic"));
+      assertInstanceOf(AuthorizationDecision.StepUpRequired.class, classic.decision());
+      assertEquals(Optional.empty(), classic.requirement(), "a classic step-up carries none");
+
+      SecureRouteEvaluator.Assessment anonymous =
+          evaluator.assess(ctx(Optional.empty()), ann(new String[]{}, new String[]{}, "key-only"));
+      assertInstanceOf(AuthorizationDecision.Unauthenticated.class, anonymous.decision());
+      assertEquals(Optional.empty(), anonymous.requirement());
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
+  }
+
+  @Test
+  void assessment_refusesARequirementWithoutAStepUp() {
+    StepUpRequirement requirement = StepUpRequirement.secondFactor(Duration.ofMinutes(5));
+    org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+        () -> new SecureRouteEvaluator.Assessment(new AuthorizationDecision.Granted(),
+            Optional.of(requirement)));
+  }
+
   // --- helpers -----------------------------------------------------------
 
   private static SecureRoute ann(String[] roles, String[] perms, String policy) {
