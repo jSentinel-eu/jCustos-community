@@ -43,7 +43,8 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * envelope that names an unknown type, so rolling back makes the recovery
  * codes unreadable; passwords are not affected, because their envelopes keep
  * {@link #PASSWORD}. Code that switches over this type exhaustively has to
- * handle the new values.</p>
+ * handle the new values. {@link #EMERGENCY_PUK} followed with the emergency
+ * access of 00.86.00 (S12) under the same terms.</p>
  */
 public enum CredentialType {
   /** A password, hashed through the password pipeline. */
@@ -67,5 +68,18 @@ public enum CredentialType {
    * @since 00.86.00
    */
   @ExperimentalJCustosApi
-  RECOVERY_CODE
+  RECOVERY_CODE,
+  /**
+   * The PUK of the emergency access for the last administrator. Labels its KDF
+   * hash in a
+   * {@link eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope};
+   * such an envelope lives only in the
+   * {@link eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyAccessStore},
+   * never in the credential store, so it never verifies as a password or a
+   * recovery code (Architecture-WebAuthn 8 of 00.86.00).
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  EMERGENCY_PUK
 }

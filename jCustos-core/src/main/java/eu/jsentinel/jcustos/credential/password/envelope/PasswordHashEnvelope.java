@@ -50,7 +50,9 @@ import java.util.Optional;
  * @param formatVersion  envelope wire format
  * @param credentialType {@link CredentialType#PASSWORD}, or since 00.86.00
  *                       {@link CredentialType#RECOVERY_CODE} for the hashes of
- *                       recovery codes; never {@link CredentialType#WEBAUTHN}
+ *                       recovery codes and {@link CredentialType#EMERGENCY_PUK}
+ *                       for the hash of the emergency-access PUK; never
+ *                       {@link CredentialType#WEBAUTHN}
  * @param algorithm      canonical algorithm identifier, e.g.
  *                       {@code "PBKDF2WithHmacSHA256"}
  * @param providerId     logical provider identifier, e.g.

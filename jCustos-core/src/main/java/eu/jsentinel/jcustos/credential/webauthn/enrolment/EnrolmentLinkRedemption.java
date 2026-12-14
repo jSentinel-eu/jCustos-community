@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.credential.webauthn.enrolment;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.EmergencyAccessRedeemed;
+import eu.jsentinel.jcustos.audit.EmergencyAccessRejected;
 import eu.jsentinel.jcustos.audit.EnrolmentLinkRedeemed;
 import eu.jsentinel.jcustos.audit.EnrolmentLinkRejected;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -42,6 +44,7 @@ import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
+import eu.jsentinel.jcustos.credential.webauthn.EnrolmentLinkPurpose;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
@@ -91,6 +94,21 @@ import java.util.function.Supplier;
  * throttle keyed on the client address before the link is checked, for {@link #inspect} and
  * {@link #redeem} alike: a blocked attempt touches neither the store nor the audit trail.</p>
  *
+ * <p><strong>Emergency links</strong> (purpose {@link EnrolmentLinkPurpose#EMERGENCY}, issued by
+ * the host command of {@code jCustos-admin-cli}, S12): after the link is consumed every key of
+ * the account is revoked through the {@link EmergencyKeyRevocation} of
+ * {@link #withEmergencyRevocation}, the change listener ends the account's sessions and tokens,
+ * and {@link EmergencyAccessRedeemed} is audited (level Alarm) beside
+ * {@link EnrolmentLinkRedeemed}. Every refusal of an emergency link - an invalid, expired, used
+ * or replaced link, a wrong or missing password, a throttled or refused account, an unavailable
+ * store - is audited as {@link EmergencyAccessRejected} (level Alarm) as well, beside the
+ * {@link EnrolmentLinkRejected} the refusal may carry. An emergency link is refused with
+ * {@link EnrolmentRedemptionError.Unavailable} before it is consumed (fail closed) unless both a
+ * revocation ({@link #withEmergencyRevocation}) and a change listener
+ * ({@link #withChangeListener}) are configured, so that a redemption never leaves the old keys
+ * or sessions in place. When the revocation or the listener fails after the link was consumed,
+ * the redemption fails closed too and admits no registration.</p>
+ *
  * <p>The precise reason of a refusal is only in the audit trail and the log; the client sees
  * {@link EnrolmentRedemptionError.Rejected}, {@link EnrolmentRedemptionError.PasswordRequired},
  * {@link EnrolmentRedemptionError.Throttled} or {@link EnrolmentRedemptionError.Unavailable}. No
@@ -124,6 +142,10 @@ public final class EnrolmentLinkRedemption implements HasLogger {
   /** Throttle asked before a presented link is checked; {@code null} when none is configured. */
   private final AbuseDetectionService abuseDetection;
   private final AbuseAttemptType abuseAttemptType;
+  /** Revokes the keys of an emergency link's account; {@code null} when none is configured. */
+  private final EmergencyKeyRevocation emergencyRevocation;
+  /** Whether {@link #withChangeListener} replaced the default listener that does nothing. */
+  private final boolean changeListenerConfigured;
 
   /**
    * A redemption with no change listener, the subject id as user name, the UTC system clock and
@@ -140,7 +162,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
                                  EnrolmentPasswordCheck passwords, String rpId) {
     this(links, paths, accountStates, passwords, rpId, Clock.systemUTC(),
         JCustosServiceResolver::securityAuditService, CredentialChangeListener.noop(),
-        SubjectId::value, null, null);
+        SubjectId::value, null, null, null, false);
   }
 
   private EnrolmentLinkRedemption(EnrolmentLinkStore links, SignInPathPolicies paths,
@@ -150,7 +172,9 @@ public final class EnrolmentLinkRedemption implements HasLogger {
                                   CredentialChangeListener changeListener,
                                   Function<SubjectId, String> usernameResolver,
                                   AbuseDetectionService abuseDetection,
-                                  AbuseAttemptType abuseAttemptType) {
+                                  AbuseAttemptType abuseAttemptType,
+                                  EmergencyKeyRevocation emergencyRevocation,
+                                  boolean changeListenerConfigured) {
     this.links = Objects.requireNonNull(links, "links must not be null");
     this.paths = Objects.requireNonNull(paths, "paths must not be null");
     this.accountStates = Objects.requireNonNull(accountStates, "accountStates must not be null");
@@ -168,6 +192,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
         "usernameResolver must not be null");
     this.abuseDetection = abuseDetection;
     this.abuseAttemptType = abuseAttemptType;
+    this.emergencyRevocation = emergencyRevocation;
+    this.changeListenerConfigured = changeListenerConfigured;
   }
 
   /**
@@ -176,7 +202,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
    */
   public EnrolmentLinkRedemption withClock(Clock newClock) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, newClock,
-        audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType);
+        audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
+        emergencyRevocation, changeListenerConfigured);
   }
 
   /**
@@ -186,18 +213,21 @@ public final class EnrolmentLinkRedemption implements HasLogger {
   public EnrolmentLinkRedemption withAudit(JCustosAuditService auditService) {
     Objects.requireNonNull(auditService, "auditService must not be null");
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
-        () -> auditService, changeListener, usernameResolver, abuseDetection, abuseAttemptType);
+        () -> auditService, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
+        emergencyRevocation, changeListenerConfigured);
   }
 
   /**
    * @param listener informed of every redemption with
    *                 {@link CredentialChangeListener.Cause#SECURITY_KEYS_RESET} - usually a
-   *                 {@code RevokingCredentialChangeListener}; non-null
+   *                 {@code RevokingCredentialChangeListener}; required for emergency links
+   *                 (see {@link #withEmergencyRevocation}); non-null
    * @return the configured copy
    */
   public EnrolmentLinkRedemption withChangeListener(CredentialChangeListener listener) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
-        audit, listener, usernameResolver, abuseDetection, abuseAttemptType);
+        audit, listener, usernameResolver, abuseDetection, abuseAttemptType, emergencyRevocation,
+        true);
   }
 
   /**
@@ -207,7 +237,8 @@ public final class EnrolmentLinkRedemption implements HasLogger {
    */
   public EnrolmentLinkRedemption withUsernameResolver(Function<SubjectId, String> resolver) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
-        audit, changeListener, resolver, abuseDetection, abuseAttemptType);
+        audit, changeListener, resolver, abuseDetection, abuseAttemptType, emergencyRevocation,
+        changeListenerConfigured);
   }
 
   /**
@@ -231,7 +262,38 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
         audit, changeListener, usernameResolver,
         Objects.requireNonNull(abuseDetection, "abuseDetection must not be null"),
-        Objects.requireNonNull(attemptType, "attemptType must not be null"));
+        Objects.requireNonNull(attemptType, "attemptType must not be null"),
+        emergencyRevocation, changeListenerConfigured);
+  }
+
+  /**
+   * The copy that redeems emergency links (S12): after such a link is consumed, every key of
+   * its account is revoked through {@code revocation}, the change listener is told with
+   * {@link CredentialChangeListener.Cause#SECURITY_KEYS_RESET} and
+   * {@link EmergencyAccessRedeemed} is audited. Emergency links are redeemed only when a change
+   * listener is configured as well ({@link #withChangeListener}, usually a
+   * {@code RevokingCredentialChangeListener}), because the redemption has to end the account's
+   * sessions and tokens (Architecture-WebAuthn 8.2); without revocation or listener an emergency
+   * link is refused as unavailable. Links of an administrative reset are not affected.
+   *
+   * @param revocation the revocation, usually {@link EmergencyKeyRevocation#over}; non-null
+   * @return the configured copy
+   * @since 00.86.00
+   */
+  public EnrolmentLinkRedemption withEmergencyRevocation(EmergencyKeyRevocation revocation) {
+    return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
+        audit, changeListener, usernameResolver, abuseDetection, abuseAttemptType,
+        Objects.requireNonNull(revocation, "revocation must not be null"),
+        changeListenerConfigured);
+  }
+
+  /**
+   * @return whether emergency links are redeemed: {@link #withEmergencyRevocation} and
+   *     {@link #withChangeListener} are both configured
+   * @since 00.86.00
+   */
+  public boolean redeemsEmergencyLinks() {
+    return emergencyRevocation != null && changeListenerConfigured;
   }
 
   /** @return the RP ID the links are redeemed for */
@@ -282,10 +344,14 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       return Result.failure(refused.error());
     }
     EnrolmentLinkRecord record = open.getOrThrow();
+    if (emergencyUnsupported(record, sessionId)) {
+      return Result.failure(new EnrolmentRedemptionError.Unavailable());
+    }
     Result<Boolean, String> required = passwordRequired(tenant, record.subject());
     if (required instanceof Result.Failure<Boolean, String> undecided) {
       logger().warn("webauthn/enrolment-unavailable: the password of the account cannot be "
           + "judged: {}", undecided.error());
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
     return Result.success(new EnrolmentLinkPreview(tenant, record.subject(), record.reason(),
@@ -321,11 +387,20 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       return Result.failure(refused.error());
     }
     EnrolmentLinkRecord record = open.getOrThrow();
+    if (emergencyUnsupported(record, sessionId)) {
+      return Result.failure(new EnrolmentRedemptionError.Unavailable());
+    }
     SubjectId subject = record.subject();
-    String username = usernameResolver.apply(subject);
+    String username;
+    try {
+      username = usernameResolver.apply(subject);
+    } catch (RuntimeException resolverFailure) {
+      username = null;
+    }
     if (username == null || username.isBlank()) {
       logger().warn("webauthn/enrolment-unavailable: no user name for subject '{}'",
           LogFieldScrubber.scrub(subject.value()));
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
     LoginAttemptContext attempt =
@@ -336,6 +411,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     } catch (RuntimeException counterFailure) {
       logger().warn("webauthn/enrolment-unavailable: the attempt could not be admitted: {}",
           counterFailure.getClass().getName());
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
     Optional<EnrolmentRedemptionError> notAdmitted = judge(admission, record, sessionId);
@@ -348,11 +424,13 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       logger().warn("webauthn/enrolment-unavailable: the password of the account cannot be "
           + "judged: {}", undecided.error());
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
     if (required.getOrThrow()) {
       if (password.isEmpty() || password.get().length() == 0) {
         paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+        emergencyRejected(record, EmergencyAccessRejected.Reason.PASSWORD_INVALID, sessionId);
         return Result.failure(new EnrolmentRedemptionError.PasswordRequired());
       }
       Optional<EnrolmentRedemptionError> wrong =
@@ -368,6 +446,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       logger().warn("webauthn/enrolment-unavailable: the link could not be redeemed: {}",
           storeFailure.getClass().getName());
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
     if (redeemed instanceof Result.Failure<EnrolmentLinkRecord,
@@ -385,6 +464,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       logger().warn("webauthn/enrolment-unavailable: the redemption could not be confirmed: {}",
           counterFailure.getClass().getName());
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+      emergencyRejected(consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
     // the link is consumed either way: a redemption refused at this point fails closed
@@ -392,12 +472,41 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     if (refusedLate.isPresent()) {
       return Result.failure(refusedLate.get());
     }
+    boolean emergency = consumed.reason() == EnrolmentLinkPurpose.EMERGENCY;
+    int revokedKeys = 0;
     Instant at = clock.instant();
+    if (emergency) {
+      Result<Integer, String> revoked = revokeEmergencyKeys(tenant, subject);
+      if (revoked instanceof Result.Failure<Integer, String> notRevoked) {
+        // the link is consumed, the old keys are still there: admit no registration
+        logger().warn("webauthn/enrolment-unavailable: the keys of emergency link {} could not "
+            + "be revoked: {}", consumed.lookupKey(), notRevoked.error());
+        emergencyRejected(consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
+        return Result.failure(new EnrolmentRedemptionError.Unavailable());
+      }
+      revokedKeys = revoked.getOrThrow();
+      // the sessions and tokens of the account end before a registration is admitted
+      if (!notifyListener(username, at)) {
+        logger().warn("webauthn/enrolment-unavailable: the sessions of emergency link {} could "
+            + "not be revoked", consumed.lookupKey());
+        emergencyRejected(consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
+        return Result.failure(new EnrolmentRedemptionError.Unavailable());
+      }
+    }
     publish(new EnrolmentLinkRedeemed(at, subject.value(), consumed.reason(),
         consumed.lookupKey(), sessionId));
+    if (emergency) {
+      publish(new EmergencyAccessRedeemed(at, subject.value(), consumed.lookupKey(),
+          revokedKeys, sessionId));
+      logger().warn("emergency/access-redeemed: emergency link {} of subject '{}' redeemed, "
+          + "{} key(s) revoked", consumed.lookupKey(), LogFieldScrubber.scrub(subject.value()),
+          revokedKeys);
+    }
     logger().info("webauthn/enrolment-link-redeemed: link {} of subject '{}' ({})",
         consumed.lookupKey(), LogFieldScrubber.scrub(subject.value()), consumed.reason());
-    notifyListener(username, at);
+    if (!emergency) {
+      notifyListener(username, at);
+    }
     return Result.success(new RedeemedEnrolment(consumed, AuthenticationProof.enrolmentLink(at)));
   }
 
@@ -453,6 +562,50 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     }
   }
 
+  /** Whether {@code record} is an emergency link this redemption cannot honour (audited). */
+  private boolean emergencyUnsupported(EnrolmentLinkRecord record, String sessionId) {
+    if (record.reason() != EnrolmentLinkPurpose.EMERGENCY || redeemsEmergencyLinks()) {
+      return false;
+    }
+    logger().warn("webauthn/enrolment-unavailable: emergency link {} is refused because {} is "
+        + "not configured", record.lookupKey(), emergencyRevocation == null
+        ? "no EmergencyKeyRevocation (withEmergencyRevocation)"
+        : "no change listener (withChangeListener)");
+    emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
+    return true;
+  }
+
+  /**
+   * Audits the refusal of an emergency link as {@link EmergencyAccessRejected} (level Alarm);
+   * does nothing for a link of another purpose.
+   */
+  private void emergencyRejected(EnrolmentLinkRecord record,
+                                 EmergencyAccessRejected.Reason reason, String sessionId) {
+    if (record.reason() != EnrolmentLinkPurpose.EMERGENCY) {
+      return;
+    }
+    logger().warn("emergency/access-rejected: emergency link {} of subject '{}' refused: {}",
+        record.lookupKey(), LogFieldScrubber.scrub(record.subject().value()), reason);
+    publish(new EmergencyAccessRejected(clock.instant(), record.subject().value(), reason,
+        sessionId));
+  }
+
+  /** Revokes the keys of an emergency link's account; a throwing revocation is a failure. */
+  private Result<Integer, String> revokeEmergencyKeys(TenantId tenant, SubjectId subject) {
+    try {
+      Result<Integer, String> revoked = emergencyRevocation.revokeAll(tenant, subject, rpId);
+      if (revoked == null) {
+        return Result.failure("the revocation answered null");
+      }
+      if (revoked.isSuccess() && revoked.getOrThrow() < 0) {
+        return Result.failure("the revocation answered a negative count");
+      }
+      return revoked;
+    } catch (RuntimeException revocationFailure) {
+      return Result.failure(revocationFailure.getClass().getName());
+    }
+  }
+
   /** The open link, or the audited refusal. */
   private Result<EnrolmentLinkRecord, EnrolmentRedemptionError> validate(TenantId tenant,
                                                                          SecretValue presented,
@@ -503,15 +656,19 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       case SignInPathDecision.LockedOut lockedOut -> {
         publish(new EnrolmentLinkRejected(clock.instant(), record.subject().value(),
             record.lookupKey(), EnrolmentLinkRejected.Reason.THROTTLED, sessionId));
+        emergencyRejected(record, EmergencyAccessRejected.Reason.THROTTLED, sessionId);
         yield Optional.of(new EnrolmentRedemptionError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused ignored -> {
         publish(new EnrolmentLinkRejected(clock.instant(), record.subject().value(),
             record.lookupKey(), EnrolmentLinkRejected.Reason.ACCOUNT_REFUSED, sessionId));
+        emergencyRejected(record, EmergencyAccessRejected.Reason.ACCOUNT_REFUSED, sessionId);
         yield Optional.of(new EnrolmentRedemptionError.Rejected());
       }
-      case SignInPathDecision.AccountUndecidable ignored ->
-          Optional.of(new EnrolmentRedemptionError.Unavailable());
+      case SignInPathDecision.AccountUndecidable ignored -> {
+        emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
+        yield Optional.of(new EnrolmentRedemptionError.Unavailable());
+      }
     };
   }
 
@@ -526,12 +683,14 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       entry = paths.credentialCheckGate(SignInPath.ENROLMENT_LINK).enter();
     } catch (RuntimeException gateFailure) {
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Optional.of(new EnrolmentRedemptionError.Unavailable());
     }
     if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
       publish(new EnrolmentLinkRejected(clock.instant(), record.subject().value(),
           record.lookupKey(), EnrolmentLinkRejected.Reason.THROTTLED, sessionId));
+      emergencyRejected(record, EmergencyAccessRejected.Reason.THROTTLED, sessionId);
       return Optional.of(new EnrolmentRedemptionError.Throttled(deferred.retryAfter()));
     }
     CredentialVerificationResult result;
@@ -542,6 +701,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       logger().warn("webauthn/enrolment-unavailable: the password could not be checked: {}",
           checkFailure.getClass().getName());
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Optional.of(new EnrolmentRedemptionError.Unavailable());
     }
     if (result instanceof CredentialVerificationResult.Verified) {
@@ -551,11 +711,13 @@ public final class EnrolmentLinkRedemption implements HasLogger {
         && failed.publicFailureType() == PublicFailureType.TEMPORARILY_UNAVAILABLE) {
       // a shed verification is no failed attempt
       paths.abandonAttempt(SignInPath.ENROLMENT_LINK, attempt);
+      emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Optional.of(new EnrolmentRedemptionError.Unavailable());
     }
     paths.recordFailure(SignInPath.ENROLMENT_LINK, attempt, PASSWORD_REJECTED_REASON);
     publish(new EnrolmentLinkRejected(clock.instant(), record.subject().value(),
         record.lookupKey(), EnrolmentLinkRejected.Reason.PASSWORD_MISMATCH, sessionId));
+    emergencyRejected(record, EmergencyAccessRejected.Reason.PASSWORD_INVALID, sessionId);
     return Optional.of(new EnrolmentRedemptionError.Rejected());
   }
 
@@ -582,6 +744,13 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     logger().info("webauthn/enrolment-link-rejected: {} (selector {})", reason,
         selector == null ? "-" : selector);
     publish(new EnrolmentLinkRejected(clock.instant(), subject, selector, reason, sessionId));
+    record.ifPresent(found -> emergencyRejected(found, switch (reason) {
+      case EXPIRED -> EmergencyAccessRejected.Reason.LINK_EXPIRED;
+      case ALREADY_USED -> EmergencyAccessRejected.Reason.LINK_ALREADY_USED;
+      case RETIRED -> EmergencyAccessRejected.Reason.LINK_RETIRED;
+      case MALFORMED -> EmergencyAccessRejected.Reason.MALFORMED;
+      default -> EmergencyAccessRejected.Reason.LINK_UNKNOWN;
+    }, sessionId));
   }
 
   private void publish(AuditEvent event) {
@@ -593,13 +762,16 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     }
   }
 
-  private void notifyListener(String username, Instant at) {
+  /** Tells the change listener; {@code false} when it threw. */
+  private boolean notifyListener(String username, Instant at) {
     try {
       changeListener.credentialChanged(username,
           CredentialChangeListener.Cause.SECURITY_KEYS_RESET, at);
+      return true;
     } catch (RuntimeException listenerFailure) {
       logger().warn("webauthn/enrolment-listener-failed: {}",
           listenerFailure.getClass().getName());
+      return false;
     }
   }
 }

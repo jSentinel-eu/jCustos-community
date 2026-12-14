@@ -82,10 +82,11 @@ class CredentialTypeRecoveryCodeTest {
   }
 
   @Test
-  @DisplayName("the enumeration keeps PASSWORD first and adds the two new types")
+  @DisplayName("the enumeration keeps PASSWORD first and adds the new types of 00.86.00")
   void constants() {
     assertEquals(List.of(CredentialType.PASSWORD, CredentialType.WEBAUTHN,
-        CredentialType.RECOVERY_CODE), List.of(CredentialType.values()));
+        CredentialType.RECOVERY_CODE, CredentialType.EMERGENCY_PUK),
+        List.of(CredentialType.values()));
   }
 
   @Test

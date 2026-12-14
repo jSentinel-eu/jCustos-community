@@ -20,7 +20,7 @@ feature-gated or nagware.
 | Adapters | `jCustos-vaadin`, `jCustos-rest`, `jCustos-standalone` |
 | Developer experience | `jCustos-dx`, `jCustos-dx-vaadin`, `jCustos-dx-rest`, `jCustos-dx-standalone`, `jCustos-vaadin-starter` |
 | Compile-time tooling | `jCustos-processor`, `jCustos-autoservice-annotations`, `jCustos-autoservice-processor` |
-| Credentials & crypto | `jCustos-crypto-bc` (Argon2id, bcrypt, scrypt), `jCustos-credentials-hibp`, `jCustos-webauthn` (WebAuthn / FIDO2 ceremonies, since 00.86.00), `jCustos-webauthn-vaadin` (security key as second factor and passwordless sign-in in Vaadin, since 00.86.00), `jCustos-webauthn-rest` (WebAuthn ceremony, key management, recovery-code, enrolment-link and administration endpoints over REST, since 00.86.00) |
+| Credentials & crypto | `jCustos-crypto-bc` (Argon2id, bcrypt, scrypt), `jCustos-credentials-hibp`, `jCustos-webauthn` (WebAuthn / FIDO2 ceremonies, since 00.86.00), `jCustos-webauthn-vaadin` (security key as second factor and passwordless sign-in in Vaadin, since 00.86.00), `jCustos-webauthn-rest` (WebAuthn ceremony, key management, recovery-code, enrolment-link and administration endpoints over REST, since 00.86.00), `jCustos-admin-cli` (host command for the emergency access of the last administrator with PUK, since 00.86.00) |
 | Persistence | `jCustos-persistence-eclipsestore`, `jCustos-persistence-testkit` |
 | Security event bus | `jCustos-events`, `jCustos-events-testkit` |
 | Identity | `jCustos-jwt`, `jCustos-oauth2` (+ `-vaadin`, `-rest`), `jCustos-identity-oidc` (+ `-vaadin`, `-rest`), six `jCustos-identity-vendor-*` profiles, `jCustos-dpop` |

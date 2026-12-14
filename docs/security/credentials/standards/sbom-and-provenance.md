@@ -64,6 +64,7 @@ For the credential pipeline that includes:
 | `jCustos-webauthn` (since 00.86.00) | `com.webauthn4j:webauthn4j-core:0.32.0.RELEASE` (Apache 2.0), which brings `tools.jackson.core:jackson-databind` and `tools.jackson.dataformat:jackson-dataformat-cbor` 3.2.4; `bcprov-jdk18on` stays optional and is not pulled |
 | `jCustos-webauthn-vaadin` (since 00.86.00) | none of its own; `jCustos-webauthn` brings webauthn4j as above. Its main code uses the ceremony SPI of `jCustos-core` only (no `com.webauthn4j` import, checked by `WebAuthnModuleBoundaryTest`); the browser side is the JavaScript module `jcustos/webauthn.js`, which calls `navigator.credentials` and loads nothing from third parties |
 | `jCustos-webauthn-rest` (since 00.86.00) | none of its own; `jCustos-webauthn` brings webauthn4j as above. Its main code uses the ceremony SPI of `jCustos-core` only (no `com.webauthn4j` import, checked by `WebAuthnModuleBoundaryTest`) and reads request bodies with `BoundedJson` of `jCustos-core`; `webauthn4j-test` is a test-scope dependency only |
+| `jCustos-admin-cli` (since 00.86.00) | none of its own; `jCustos-core` only. The PUK is hashed by the application's password pipeline (Argon2id when the application adds `jCustos-crypto-bc`); `jCustos-crypto-bc`, `jCustos-events` and `slf4j-simple` are test-scope dependencies only |
 
 `jCustos-webauthn` verifies WebAuthn signatures and attestation chains through
 webauthn4j and the JCA of the JDK. It is the only library module that puts

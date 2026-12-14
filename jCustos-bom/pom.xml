@@ -299,6 +299,11 @@
         <artifactId>jCustos-webauthn-rest</artifactId>
         <version>${project.version}</version>
       </dependency>
+      <dependency>
+        <groupId>eu.jsentinel</groupId>
+        <artifactId>jCustos-admin-cli</artifactId>
+        <version>${project.version}</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
 

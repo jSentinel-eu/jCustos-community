@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Copyright © 2018 Sven Ruppert (sven.ruppert@gmail.com)
+
+    Licensed under the EUPL, Version 1.2 or - as soon they will be
+    approved by the European Commission - subsequent versions of the
+    EUPL (the "Licence"); You may not use this work except in
+    compliance with the Licence. You may obtain a copy of the Licence at:
+
+    https://joinup.ec.europa.eu/software/page/eupl
+
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <parent>
+    <groupId>eu.jsentinel</groupId>
+    <artifactId>jCustos-community-parent</artifactId>
+    <version>00.86.00-SNAPSHOT</version>
+  </parent>
+  <modelVersion>4.0.0</modelVersion>
+
+  <artifactId>jCustos-admin-cli</artifactId>
+  <name>jCustos Admin CLI — emergency access</name>
+  <description>
+    00.86.00 opt-in module (S12, decision WebAuthn-7 a): the host command for the
+    emergency access of the last administrator. JCustosAdminCli runs on the host with
+    the application's configuration and data store (EmergencyAccessBackendFactory,
+    supplied by the application through ServiceLoader), checks the PUK - a 155-bit
+    secret kept offline, stored only as a KDF hash - under a per-host attempt counter,
+    and issues a single-use enrolment link of 30 minutes for exactly one administrator
+    whose role carries a hardware requirement. It signs nobody in, opens no network
+    port and is never part of a web adapter; every issue and refusal is audited at
+    level Alarm. The PUK is shown exactly once, on the console or in an owner-only
+    file, following the BootstrapTokenOutput pattern.
+  </description>
+
+  <dependencies>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-core</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- Alarm audit: the audit records of the host command become CRITICAL events of the
+         event bus (MultiFactorEvents). Test scope only. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-events</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- Argon2id for the PUK hash in the end-to-end test, as an installation would
+         configure it. Test scope only. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-crypto-bc</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- A real SLF4J binding, so that the tests can read the log and prove that no PUK
+         and no link token reaches it. Test scope only. -->
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-simple</artifactId>
+      <version>${slf4j-api.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- EUPL 1.2 headers are maintained directly in the source files, as in
+           the other library modules. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>license-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>first</id>
+            <phase>none</phase>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <configuration>
+          <archive>
+            <manifest>
+              <mainClass>eu.jsentinel.jcustos.admin.cli.JCustosAdminCli</mainClass>
+            </manifest>
+          </archive>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

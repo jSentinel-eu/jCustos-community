@@ -67,7 +67,29 @@ public record EmergencyAccessRejected(
     /** The emergency link expired. */
     LINK_EXPIRED,
     /** The emergency link was redeemed before (replay signal). */
-    LINK_ALREADY_USED
+    LINK_ALREADY_USED,
+    /** The password presented with the emergency link is missing or does not match. */
+    PASSWORD_INVALID,
+    /** The sign-in gate refused the account of the emergency link (locked, disabled, ...). */
+    ACCOUNT_REFUSED,
+    /** The emergency link was replaced by a newer link of the same account. */
+    LINK_RETIRED,
+    /**
+     * The PUK was correct and has been replaced, but the enrolment link could not be issued; the
+     * replacement PUK was shown to the operator.
+     */
+    LINK_FAILED,
+    /**
+     * The PUK was correct, but whether it was replaced is unknown, because the store failed
+     * while writing; the candidate PUK was shown to the operator beside the old one.
+     */
+    PUK_UNCERTAIN,
+    /**
+     * A store, the user store, the policy, the KDF, the key revocation or the session revocation
+     * could not answer, or the redemption is not configured for emergency links; nothing was
+     * issued or admitted (fail closed).
+     */
+    UNAVAILABLE
   }
 
   /** Validates the record components. */

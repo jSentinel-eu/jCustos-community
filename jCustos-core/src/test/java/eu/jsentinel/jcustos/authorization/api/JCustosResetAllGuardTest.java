@@ -138,6 +138,18 @@ class JCustosResetAllGuardTest {
           CONSTANT),
       Map.entry("eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore#OWNER_RW", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore#GROUP_OR_OTHERS", CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.FileEmergencyAccessStore"
+          + "#OWNER_RW", CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.FileEmergencyAccessStore"
+          + "#OWNER_RWX", CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.FileEmergencyAccessStore"
+          + "#GROUP_OR_OTHERS", CONSTANT),
+      // S12: one lock per data file and JVM, because a FileLock does not exclude the threads
+      // of one JVM; it holds no security state, and a reset must not separate two stores on
+      // the same file that are still in use
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.FileEmergencyAccessStore"
+          + "#JVM_LOCKS", "per-file lock registry of the JVM: no security state, and dropping "
+          + "it while stores are in use would let two stores on one file interleave"),
       Map.entry("eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#ALLOWED",
           CONSTANT),
       Map.entry("eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService"

@@ -35,11 +35,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class CredentialTypeTest {
 
   @Test
-  @DisplayName("PASSWORD, and since 00.86.00 WEBAUTHN and RECOVERY_CODE, in this order")
+  @DisplayName("PASSWORD, and since 00.86.00 WEBAUTHN, RECOVERY_CODE and EMERGENCY_PUK, in this order")
   void credentialTypes() {
     assertArrayEquals(
         new CredentialType[]{CredentialType.PASSWORD, CredentialType.WEBAUTHN,
-            CredentialType.RECOVERY_CODE},
+            CredentialType.RECOVERY_CODE, CredentialType.EMERGENCY_PUK},
         CredentialType.values()
     );
   }
