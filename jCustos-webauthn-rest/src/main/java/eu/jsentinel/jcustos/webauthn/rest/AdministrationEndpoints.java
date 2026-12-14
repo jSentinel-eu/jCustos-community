@@ -41,7 +41,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
 
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_AT;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_REASON;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_SUBJECT_ID;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.MESSAGE_TRY_AGAIN_LATER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.PARAM_USER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.invalid;
@@ -67,6 +69,8 @@ final class AdministrationEndpoints implements HasLogger {
 
   /** The longest subject id read from {@value WebAuthnRestHandler#PARAM_USER}: {@value}. */
   static final int MAX_USER_LENGTH = 256;
+  /** JSON member: the enrolment link an administrative answer carries. */
+  private static final String FIELD_ENROLMENT_LINK = "enrolmentLink";
 
   private final SecurityKeyAdministration administration;
   private final TenantId tenant;
@@ -93,7 +97,7 @@ final class AdministrationEndpoints implements HasLogger {
     }
     AccountKeyOverview shown = overview.get().getOrThrow();
     StringBuilder json = new StringBuilder("{");
-    member(json, "subjectId", shown.subject().value()).append(',');
+    member(json, FIELD_SUBJECT_ID, shown.subject().value()).append(',');
     AccountEndpoints.keys(json, shown.keys());
     if (shown.enrolmentLinkExpiresAt().isPresent()) {
       json.append(',');
@@ -154,11 +158,11 @@ final class AdministrationEndpoints implements HasLogger {
     KeysReset done = reset.get().getOrThrow();
     try {
       StringBuilder json = new StringBuilder("{");
-      member(json, "subjectId", done.subject().value()).append(',');
+      member(json, FIELD_SUBJECT_ID, done.subject().value()).append(',');
       json.append("\"removedKeys\":").append(done.removedKeys()).append(',');
       json.append("\"retiredRecoveryCodes\":").append(done.retiredRecoveryCodes()).append(',');
-      member(json, "at", done.at().toString()).append(',');
-      json.append("\"enrolmentLink\":");
+      member(json, FIELD_AT, done.at().toString()).append(',');
+      json.append('"').append(FIELD_ENROLMENT_LINK).append("\":");
       link(json, done.link());
       json.append('}');
       json(response, HttpStatus.OK, json.toString());
@@ -191,8 +195,8 @@ final class AdministrationEndpoints implements HasLogger {
     EnrolmentLink link = issued.get().getOrThrow();
     try {
       StringBuilder json = new StringBuilder("{");
-      member(json, "subjectId", account.get().value()).append(',');
-      json.append("\"enrolmentLink\":");
+      member(json, FIELD_SUBJECT_ID, account.get().value()).append(',');
+      json.append('"').append(FIELD_ENROLMENT_LINK).append("\":");
       link(json, link);
       json.append('}');
       json(response, HttpStatus.CREATED, json.toString());

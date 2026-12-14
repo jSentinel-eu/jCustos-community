@@ -392,6 +392,13 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   static final int MAX_RECOVERY_CODE_LENGTH = 64;
 
   static final String FIELD_CODE = "code";
+  /* JSON members of answers shared by the handler and its endpoint classes. */
+  static final String FIELD_SUBJECT_ID = "subjectId";
+  static final String FIELD_CREDENTIAL_ID = "credentialId";
+  static final String FIELD_CREATED_AT = "createdAt";
+  static final String FIELD_DEVICE_BOUND = "deviceBound";
+  static final String FIELD_USER_VERIFIED = "userVerified";
+  static final String FIELD_AT = "at";
   static final String FIELD_MESSAGE = "message";
   /** Message of every throttled or unavailable answer; one text, so the answers do not differ. */
   static final String MESSAGE_TRY_AGAIN_LATER = "try again later";
@@ -795,12 +802,14 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       return;
     }
     StringBuilder json = new StringBuilder("{");
-    member(json, "credentialId", key.credentialId().toBase64Url()).append(',');
-    member(json, "keyRef", key.credentialId().reference()).append(',');
-    member(json, "label", key.label()).append(',');
-    member(json, "createdAt", key.createdAt().toString()).append(',');
-    json.append("\"deviceBound\":").append(!key.backupEligible()).append(',');
-    json.append("\"userVerified\":").append(key.userVerifiedAtRegistration());
+    member(json, FIELD_CREDENTIAL_ID, key.credentialId().toBase64Url()).append(',');
+    member(json, AccountEndpoints.FIELD_KEY_REF, key.credentialId().reference()).append(',');
+    member(json, FIELD_LABEL, key.label()).append(',');
+    member(json, FIELD_CREATED_AT, key.createdAt().toString()).append(',');
+    json.append('"').append(FIELD_DEVICE_BOUND).append("\":");
+    json.append(!key.backupEligible()).append(',');
+    json.append('"').append(FIELD_USER_VERIFIED).append("\":");
+    json.append(key.userVerifiedAtRegistration());
     json.append('}');
     json(response, HttpStatus.CREATED, json.toString());
   }
@@ -1148,7 +1157,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       return;
     }
     StringBuilder json = new StringBuilder("{");
-    member(json, "subjectId", pair.subjectId().value()).append(',');
+    member(json, FIELD_SUBJECT_ID, pair.subjectId().value()).append(',');
     member(json, "accessToken", pair.accessToken()).append(',');
     member(json, "accessExpiresAt", pair.accessExpiresAt().toString()).append(',');
     member(json, "refreshToken", pair.refreshToken()).append(',');

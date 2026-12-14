@@ -41,10 +41,16 @@ import eu.jsentinel.jcustos.rest.RestResponse;
 import java.util.Map;
 import java.util.Optional;
 
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_CREATED_AT;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_CREDENTIAL_ID;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_DEVICE_BOUND;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_DISPLAY_NAME;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_ENROLMENT_TOKEN;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_LABEL;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_PASSWORD;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_SUBJECT_ID;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_TOKEN;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_USER_VERIFIED;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.MESSAGE_TRY_AGAIN_LATER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.invalid;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.json;
@@ -162,7 +168,7 @@ final class EnrolmentEndpoints implements HasLogger {
     int needed = Math.max(1, stillNeeded(redeemed).orElse(1));
     StringBuilder json = new StringBuilder("{");
     member(json, FIELD_ENROLMENT_TOKEN, opened.get().token()).append(',');
-    member(json, "subjectId", redeemed.subject().value()).append(',');
+    member(json, FIELD_SUBJECT_ID, redeemed.subject().value()).append(',');
     member(json, WebAuthnRestHandler.FIELD_EXPIRES_AT, opened.get().expiresAt().toString())
         .append(',');
     json.append('"').append(FIELD_KEYS_NEEDED).append("\":").append(needed);
@@ -266,12 +272,14 @@ final class EnrolmentEndpoints implements HasLogger {
       sessions.close(session.get().token());
     }
     StringBuilder json = new StringBuilder("{");
-    member(json, "credentialId", key.credentialId().toBase64Url()).append(',');
+    member(json, FIELD_CREDENTIAL_ID, key.credentialId().toBase64Url()).append(',');
     member(json, AccountEndpoints.FIELD_KEY_REF, key.credentialId().reference()).append(',');
-    member(json, "label", key.label()).append(',');
-    member(json, "createdAt", key.createdAt().toString()).append(',');
-    json.append("\"deviceBound\":").append(!key.backupEligible()).append(',');
-    json.append("\"userVerified\":").append(key.userVerifiedAtRegistration());
+    member(json, FIELD_LABEL, key.label()).append(',');
+    member(json, FIELD_CREATED_AT, key.createdAt().toString()).append(',');
+    json.append('"').append(FIELD_DEVICE_BOUND).append("\":");
+    json.append(!key.backupEligible()).append(',');
+    json.append('"').append(FIELD_USER_VERIFIED).append("\":");
+    json.append(key.userVerifiedAtRegistration());
     stillNeeded.ifPresent(count -> json.append(",\"").append(FIELD_KEYS_STILL_NEEDED)
         .append("\":").append(count));
     json.append('}');

@@ -44,6 +44,10 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_AT;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_CREATED_AT;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_DEVICE_BOUND;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_LABEL;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.MESSAGE_TRY_AGAIN_LATER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.invalid;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.json;
@@ -66,6 +70,10 @@ final class AccountEndpoints implements HasLogger {
   static final String FIELD_KEYS = "keys";
   /** JSON member: a key's hashed reference, the name of the key in the paths. */
   static final String FIELD_KEY_REF = "keyRef";
+  /* JSON members of the standing of an account. */
+  private static final String FIELD_STANDING = "standing";
+  private static final String FIELD_STATE = "state";
+  private static final String FIELD_DEADLINE = "deadline";
 
   /** The longest key reference read from a path: {@value} characters. */
   static final int MAX_KEY_REF_LENGTH = 128;
@@ -309,7 +317,7 @@ final class AccountEndpoints implements HasLogger {
     json.append("],\"compliantKeys\":").append(keys.compliantKeys());
     json.append(",\"keysStillNeeded\":").append(keys.keysStillNeeded());
     json.append(",\"mayAddKeys\":").append(keys.mayAddKeys());
-    json.append(",\"standing\":");
+    json.append(",\"").append(FIELD_STANDING).append("\":");
     standing(json, keys.status());
   }
 
@@ -317,12 +325,12 @@ final class AccountEndpoints implements HasLogger {
   static void key(StringBuilder json, SecurityKeySummary key) {
     json.append('{');
     member(json, FIELD_KEY_REF, key.keyRef()).append(',');
-    member(json, "label", key.label()).append(',');
-    json.append("\"deviceBound\":").append(key.deviceBound()).append(',');
+    member(json, FIELD_LABEL, key.label()).append(',');
+    json.append('"').append(FIELD_DEVICE_BOUND).append("\":").append(key.deviceBound()).append(',');
     if (key.aaguid().isPresent()) {
       member(json, "aaguid", key.aaguid().map(UUID::toString).orElseThrow()).append(',');
     }
-    member(json, "createdAt", key.createdAt().toString()).append(',');
+    member(json, FIELD_CREATED_AT, key.createdAt().toString()).append(',');
     if (key.lastUsedAt().isPresent()) {
       member(json, "lastUsedAt", key.lastUsedAt().orElseThrow().toString()).append(',');
     }
@@ -339,19 +347,19 @@ final class AccountEndpoints implements HasLogger {
     }
     json.append('{');
     switch (status.get()) {
-      case AccountKeyStatus.NotRequired ignored -> member(json, "state", "NOT_REQUIRED");
-      case AccountKeyStatus.Satisfied ignored -> member(json, "state", "SATISFIED");
+      case AccountKeyStatus.NotRequired ignored -> member(json, FIELD_STATE, "NOT_REQUIRED");
+      case AccountKeyStatus.Satisfied ignored -> member(json, FIELD_STATE, "SATISFIED");
       case AccountKeyStatus.EnrolmentPending pending -> {
-        member(json, "state", "ENROLMENT_PENDING").append(',');
-        member(json, "deadline", pending.deadline().toString());
+        member(json, FIELD_STATE, "ENROLMENT_PENDING").append(',');
+        member(json, FIELD_DEADLINE, pending.deadline().toString());
       }
       case AccountKeyStatus.UnderProvisioned underProvisioned -> {
-        member(json, "state", "UNDER_PROVISIONED").append(',');
+        member(json, FIELD_STATE, "UNDER_PROVISIONED").append(',');
         json.append("\"active\":").append(underProvisioned.active()).append(',');
         json.append("\"minimum\":").append(underProvisioned.minimum()).append(',');
-        member(json, "deadline", underProvisioned.deadline().toString());
+        member(json, FIELD_DEADLINE, underProvisioned.deadline().toString());
       }
-      case AccountKeyStatus.EnrolmentOverdue ignored -> member(json, "state",
+      case AccountKeyStatus.EnrolmentOverdue ignored -> member(json, FIELD_STATE,
           "ENROLMENT_OVERDUE");
     }
     json.append('}');
@@ -361,14 +369,14 @@ final class AccountEndpoints implements HasLogger {
   static String removal(KeyRemoved removed) {
     StringBuilder json = new StringBuilder("{\"removed\":");
     key(json, removed.removed());
-    json.append(",\"standing\":");
+    json.append(",\"").append(FIELD_STANDING).append("\":");
     standing(json, removed.statusAfter());
     if (removed.replacementDeadline().isPresent()) {
       json.append(',');
       member(json, "replacementDeadline", removed.replacementDeadline().orElseThrow().toString());
     }
     json.append(',');
-    member(json, "at", removed.at().toString());
+    member(json, FIELD_AT, removed.at().toString());
     json.append('}');
     return json.toString();
   }
