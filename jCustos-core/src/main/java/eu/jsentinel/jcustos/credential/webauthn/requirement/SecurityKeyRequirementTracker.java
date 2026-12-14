@@ -74,9 +74,10 @@ import java.util.function.Supplier;
  *       running period.</li>
  * </ul>
  * <p>The account state is created with a random user handle when the account has none yet. The
- * replacement period after a lost key (Architecture 5.6) is not started here: an account that
- * met the rule at the grant and later falls short reads as overdue until the key-removal path
- * records a new deadline.</p>
+ * replacement period after a lost key (Architecture 5.6) is not started here but by the
+ * key-removal path ({@code DefaultSecurityKeyAccountService#remove}, S4c), which records
+ * {@code now + enrolmentGracePeriod} when a removal leaves an account that met the rule short of
+ * it; until a deadline is recorded, such an account reads as overdue.</p>
  * <p>When a change leaves the account without any requiring role, a recorded requirement is
  * removed ({@link SecurityKeyAccountState#withoutRequirement()}); a later assignment starts a new
  * period, audited again.</p>

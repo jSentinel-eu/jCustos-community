@@ -1980,6 +1980,23 @@ until the DX bootstrap of S9 wires it. The second-factor component is
 in its public API. `CeremonyBinding` is new in 00.86.00 and not yet released; code that
 deconstructs it with a record pattern needs the fourth component.
 
+### Security keys on the account page (S4c)
+
+The holder manages the own keys (Architecture-WebAuthn 4.5, 5.1, 5.6, 7.1). All ⚠️
+`@ExperimentalJCustosApi`, `@since 00.86.00`.
+
+| Type | Purpose |
+|---|---|
+| `SecurityKeyAccountService`, `DefaultSecurityKeyAccountService` (`jCustos-core`, package `eu.jsentinel.jcustos.credential.webauthn.account`) | Self-service for the tenant and subject bound to the session. `myKeys` lists the keys at the RP ID (every status, oldest first) with the account's effective rule (assigned and implied roles) and its `AccountKeyStatus`; `AccountKeys.keysStillNeeded()` drives the two-key guidance. `rename` stores the normalised label by compare-and-set (no fresh proof). `remove` checks, in this order, that the key belongs to the account (a foreign key is `KeyNotFound`, CWE-639), that the rule can be decided (otherwise `Unavailable`, fail closed), that the key is not the last one meeting a requirement (`LastRequiredKey`, `webauthn/last-required-key` - also when a non-compliant key such as a synced passkey next to the last Nitrokey remains) and not the last active key of an account whose password sign-in is switched off (`LastPasswordlessKey`), and then that the session holds a fresh proof (`DEFAULT_REMOVAL_PROOF`: security key, TOTP or recovery code of the last five minutes - never the password alone; `withRemovalProof` refuses a requirement that accepts the password or a federated sign-in). The store counts and removes in one atomic step, so two parallel removals never take the last required key. A removal that leaves an account which met its requirement short of it starts the replacement period: `withRequirement(since, now + enrolmentGracePeriod)` on the account state (`KeyRemoved.replacementDeadline`); an account already short keeps its running deadline. Audit `SecurityKeyRemoved` (holder as actor, session reference); `CredentialChangeListener.Cause.SECURITY_KEY_REMOVED` to the configured listener (default none). `confirmFreshProof` records a verified proof through `StepUpService.completeStepUp` (audit `StepUpSatisfied`). |
+| `SecurityKeyManagementPanel` (`jCustos-webauthn-vaadin`) | The account page: list (label, device-bound key or synchronised passkey, optional model name, registration, last use, status, whether the key meets the role's requirement), the account's standing (`EnrolmentPending`, `UnderProvisioned`, `EnrolmentOverdue`), add with an optional name and the guidance to register the next, different key at once, rename, remove with confirmation, the refusal of the last required key, the end of the replacement period after a removal. Without a fresh proof it offers to confirm with one of the account's keys (a `StepUp` ceremony) and repeats a pending removal; a registration waits for the holder's next click. Element ids carry the key reference, never the credential id. Texts `jcustos.webauthn.keys.*` through `VaadinTranslations` (table in `docs/dx/5-minute-setup-vaadin.md`). |
+
+Adapted working names: `myKeys` answers `Result<AccountKeys, KeyChangeError>` instead of a bare
+list, and keys are addressed by `CredentialId` instead of a `CredentialRef`. Switching the
+password sign-in off (`disablePasswordSignIn` of the sketch) is not part of S4c: the password
+path does not yet honour `passwordSignInDisabled`.
+
+**Migration:** none; the types are new.
+
 ### Recovery codes (S8)
 
 Single-use codes that replace a lost security key or authenticator app once (decision

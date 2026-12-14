@@ -77,6 +77,13 @@ final class EmulatedBrowser {
     return create(options, node -> { });
   }
 
+  /** {@code create()} with the options JSON the bridge received (S4c). */
+  String create(String optionsJson) {
+    return create(new CeremonyOptions(
+        eu.jsentinel.jcustos.credential.webauthn.CeremonyId.random(new java.security.SecureRandom()),
+        optionsJson, java.time.Instant.now().plusSeconds(60)));
+  }
+
   String create(CeremonyOptions options, Consumer<ObjectNode> tamper) {
     PublicKeyCredentialCreationOptions parsed =
         converter.getJsonMapper().readValue(tampered(options, tamper), PublicKeyCredentialCreationOptions.class);

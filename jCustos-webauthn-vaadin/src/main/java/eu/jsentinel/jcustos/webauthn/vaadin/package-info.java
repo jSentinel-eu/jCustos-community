@@ -15,7 +15,8 @@
  * limitations under the Licence.
  */
 /**
- * Security keys and passkeys in Vaadin Flow (00.86.00, S4b; Architecture-WebAuthn 2.5, 7.1).
+ * Security keys and passkeys in Vaadin Flow (00.86.00, S4b, S4c; Architecture-WebAuthn 2.5,
+ * 7.1).
  *
  * <ul>
  *   <li>{@link eu.jsentinel.jcustos.webauthn.vaadin.WebAuthnBridge} - the JavaScript module
@@ -28,6 +29,9 @@
  *       {@code jCustos-vaadin}.</li>
  *   <li>{@link eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyLoginSupport} - the passwordless
  *       sign-in button for a {@code LoginView}.</li>
+ *   <li>{@link eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyManagementPanel} (S4c) - the
+ *       holder's keys on the account page: list, add with the two-key guidance, rename, remove,
+ *       and the refusal of the last key a requirement depends on.</li>
  *   <li>{@link eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyCeremonies} - service, tenant,
  *       configured origin and the session binding of a ceremony;
  *       {@link eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyMessages} - the texts.</li>

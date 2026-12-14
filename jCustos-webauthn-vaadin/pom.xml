@@ -26,8 +26,9 @@
   <description>
     00.86.00 opt-in module: security keys and passkeys in Vaadin Flow. The JavaScript
     bridge to navigator.credentials (WebAuthnBridge), the security key as second factor
-    of the sign-in (SecurityKeySecondFactor) and the passwordless sign-in button
-    (SecurityKeyLoginSupport). Its main code knows only the ceremony SPI of
+    of the sign-in (SecurityKeySecondFactor), the passwordless sign-in button
+    (SecurityKeyLoginSupport) and the keys on the account page
+    (SecurityKeyManagementPanel). Its main code knows only the ceremony SPI of
     jCustos-core; webauthn4j reaches the application through jCustos-webauthn, which
     implements it. Vaadin applications without this module carry no webauthn4j.
   </description>

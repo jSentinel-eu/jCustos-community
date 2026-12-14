@@ -572,6 +572,74 @@ the same message, and the precise reason is in the audit trail. Texts:
 None takes a parameter; the keys are `SecurityKeyLoginSupport.KEY_PASSKEY`,
 `SecurityKeySecondFactor.KEY_USE_KEY` and the constants of `SecurityKeyMessages`.
 
+##### The security keys on the account page (S4c)
+
+`SecurityKeyManagementPanel` lists the keys of the signed-in account (name, device-bound key or
+synchronised passkey, registration, last use, status), adds keys, renames and removes them. It
+needs the account service of `jCustos-core` and the ceremonies of the sign-in:
+
+```java
+SecurityKeyAccountService keyAccounts = new DefaultSecurityKeyAccountService(
+    credentialStore, accountStateStore, evaluator, roleAssignmentStore,
+    stepUpService,                                  // removal: a fresh security key, TOTP or recovery code
+    "login.example.org")                            // the RP ID
+    .withChangeListener(revokingCredentialChangeListener);   // optional: end sessions and tokens
+
+// on the account page
+add(new SecurityKeyManagementPanel(keyAccounts, KEYS));
+```
+
+A registration needs a fresh proof in the session (the `freshProof(...)` of the ceremony
+service). When the account's role demands two keys, the panel asks for the second one right
+after the first; the browser refuses a key that is already registered. The last key the role
+requires cannot be removed here (`webauthn/last-required-key`) - only an administrator resets
+the keys. Removing one of two keys is always possible; the account then has the enrolment
+period (default seven days) to register a replacement, and the role's rights are withheld until
+then. Without a fresh second factor, the panel offers to confirm with one of the keys; override
+`onFreshProofRequired(...)` to open a step-up dialog of your own, `modelNameOf(aaguid)` to show
+model names and `displayZone()` for the time zone of the dates. The texts:
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.webauthn.keys.title` | Security keys | Sicherheitsschlüssel |
+| `jcustos.webauthn.keys.empty` | No security key is registered yet. | Es ist noch kein Sicherheitsschlüssel registriert. |
+| `jcustos.webauthn.keys.add` | Add security key | Sicherheitsschlüssel hinzufügen |
+| `jcustos.webauthn.keys.new-label` | Name of the new key (optional) | Name des neuen Schlüssels (optional) |
+| `jcustos.webauthn.keys.rename` | Rename | Umbenennen |
+| `jcustos.webauthn.keys.label` | Name | Name |
+| `jcustos.webauthn.keys.save` | Save | Speichern |
+| `jcustos.webauthn.keys.remove` | Remove | Entfernen |
+| `jcustos.webauthn.keys.remove.question` | Remove the security key “{0}”? | Den Sicherheitsschlüssel „{0}“ entfernen? |
+| `jcustos.webauthn.keys.cancel` | Cancel | Abbrechen |
+| `jcustos.webauthn.keys.remove.refused-last` | This is the last security key your role requires. It cannot be removed here; an administrator can reset your keys. | Dies ist der letzte Sicherheitsschlüssel, den Ihre Rolle verlangt. Er kann hier nicht entfernt werden; ein Administrator kann Ihre Schlüssel zurücksetzen. |
+| `jcustos.webauthn.keys.remove.refused-passwordless` | This is the last security key of your account, and signing in with a password is switched off. It cannot be removed. | Dies ist der letzte Sicherheitsschlüssel Ihres Kontos, und die Anmeldung mit Passwort ist abgeschaltet. Er kann nicht entfernt werden. |
+| `jcustos.webauthn.keys.removed` | The security key was removed. | Der Sicherheitsschlüssel wurde entfernt. |
+| `jcustos.webauthn.keys.replacement-period` | Register a replacement key by {0}. Until then the rights of your role are withheld. | Registrieren Sie bis {0} einen Ersatzschlüssel. Bis dahin bleiben die Rechte Ihrer Rolle zurückgehalten. |
+| `jcustos.webauthn.keys.added` | The security key was registered. | Der Sicherheitsschlüssel wurde registriert. |
+| `jcustos.webauthn.keys.second-required` | Register another security key now - a different one. Your role requires {0} more. | Registrieren Sie jetzt einen weiteren, anderen Sicherheitsschlüssel. Ihre Rolle verlangt noch {0}. |
+| `jcustos.webauthn.keys.enrolment-pending` | Your role requires {0} security key(s). Register them by {1}. | Ihre Rolle verlangt {0} Sicherheitsschlüssel. Registrieren Sie diese bis {1}. |
+| `jcustos.webauthn.keys.under-provisioned` | {0} of {1} required security keys are registered. Register the missing keys by {2}. | {0} von {1} verlangten Sicherheitsschlüsseln sind registriert. Registrieren Sie die fehlenden bis {2}. |
+| `jcustos.webauthn.keys.overdue` | The period to register the required security keys has ended. An administrator can restore your access. | Die Frist zur Registrierung der verlangten Sicherheitsschlüssel ist abgelaufen. Ein Administrator kann Ihren Zugang wiederherstellen. |
+| `jcustos.webauthn.keys.kind.device-bound` | Device-bound security key | Gerätegebundener Sicherheitsschlüssel |
+| `jcustos.webauthn.keys.kind.synced` | Synced passkey | Synchronisierter Passkey |
+| `jcustos.webauthn.keys.column.created` | Registered {0} | Registriert am {0} |
+| `jcustos.webauthn.keys.column.last-used` | Last used {0} | Zuletzt verwendet am {0} |
+| `jcustos.webauthn.keys.column.never-used` | Not used yet | Noch nicht verwendet |
+| `jcustos.webauthn.keys.status.suspended` | Suspended | Gesperrt |
+| `jcustos.webauthn.keys.status.revoked` | Revoked | Widerrufen |
+| `jcustos.webauthn.keys.not-counted` | Does not meet the requirement of your role | Erfüllt die Anforderung Ihrer Rolle nicht |
+| `jcustos.webauthn.keys.fresh-proof-required` | Confirm with one of your security keys first. | Bestätigen Sie zuerst mit einem Ihrer Sicherheitsschlüssel. |
+| `jcustos.webauthn.keys.sign-in-again` | Sign in again to change your security keys. | Melden Sie sich erneut an, um Ihre Sicherheitsschlüssel zu ändern. |
+| `jcustos.webauthn.keys.confirm-with-key` | Confirm with security key | Mit Sicherheitsschlüssel bestätigen |
+| `jcustos.webauthn.keys.confirmed` | Confirmed. Add the security key now. | Bestätigt. Fügen Sie den Sicherheitsschlüssel jetzt hinzu. |
+| `jcustos.webauthn.keys.invalid-label` | Use 1 to 64 characters without line breaks. | Verwenden Sie 1 bis 64 Zeichen ohne Zeilenumbruch. |
+| `jcustos.webauthn.keys.not-offered` | Security keys are not available for this account. | Für dieses Konto stehen keine Sicherheitsschlüssel zur Verfügung. |
+| `jcustos.webauthn.keys.unavailable` | Security keys cannot be managed at the moment. Please try again later. | Sicherheitsschlüssel können derzeit nicht verwaltet werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.webauthn.keys.not-signed-in` | Sign in to manage your security keys. | Melden Sie sich an, um Ihre Sicherheitsschlüssel zu verwalten. |
+
+The keys are the `KEY_…` constants of `SecurityKeyManagementPanel`; the parameters are noted in
+their Javadoc.
+
 ## 4. Guard a route
 
 ```java
