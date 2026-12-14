@@ -393,6 +393,14 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
 
   static final String FIELD_CODE = "code";
   static final String FIELD_MESSAGE = "message";
+  /** Message of every throttled or unavailable answer; one text, so the answers do not differ. */
+  static final String MESSAGE_TRY_AGAIN_LATER = "try again later";
+  /** Message of an unknown WebAuthn endpoint. */
+  static final String MESSAGE_NO_SUCH_ENDPOINT = "no such WebAuthn endpoint";
+  /** Message of a request whose session a failed step-up has ended. */
+  static final String MESSAGE_SESSION_ENDED = "the session was ended";
+  /** Message of every refused recovery code; one text, so the refusals do not differ. */
+  static final String MESSAGE_RECOVERY_CODE_REFUSED = "the recovery code was not accepted";
   static final String HEADER_CONTENT_TYPE = "Content-Type";
   static final String HEADER_CACHE_CONTROL = "Cache-Control";
   static final String HEADER_ALLOW = "Allow";
@@ -512,7 +520,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     response.header(HEADER_CACHE_CONTROL, NO_STORE);
     List<Match> candidates = candidatesOf(request.path());
     if (candidates.isEmpty()) {
-      problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, "no such WebAuthn endpoint");
+      problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, MESSAGE_NO_SUCH_ENDPOINT);
       return;
     }
     String method = String.valueOf(request.method()).toUpperCase(Locale.ROOT);
@@ -580,7 +588,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
           (subject, session) -> administrationEndpoints.enrolmentLink(request, response, body,
               subject, session));
       default -> problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND,
-          "no such WebAuthn endpoint");
+          MESSAGE_NO_SUCH_ENDPOINT);
     }
   }
 
@@ -832,7 +840,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       if (lockedOut) {
         endSession(session, account);
         problemWithChallenge(response, HttpStatus.UNAUTHORIZED, CODE_SESSION_ENDED,
-            "the session was ended", HttpStatusDecisionMapper.BEARER_CHALLENGE);
+            MESSAGE_SESSION_ENDED, HttpStatusDecisionMapper.BEARER_CHALLENGE);
         return;
       }
       assertionProblem(response, failure.error(), stepUpChallenge());
@@ -859,7 +867,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
         // CWE-384: the session's assurance belongs to somebody else - end the session
         endSession(session, account);
         problemWithChallenge(response, HttpStatus.UNAUTHORIZED, CODE_SESSION_ENDED,
-            "the session was ended", HttpStatusDecisionMapper.BEARER_CHALLENGE);
+            MESSAGE_SESSION_ENDED, HttpStatusDecisionMapper.BEARER_CHALLENGE);
         return;
       }
       logger().warn("webauthn/unavailable: the step-up proof was refused ({})",
@@ -1019,7 +1027,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       logger().warn("{}: no user name for the account of the interim token",
           RecoveryCodeError.UNAVAILABLE);
       problem(response, HttpStatus.SERVICE_UNAVAILABLE, RecoveryCodeError.UNAVAILABLE,
-          "try again later");
+          MESSAGE_TRY_AGAIN_LATER);
       return;
     }
     SecretValue presented = SecretValue.ofString(code);
@@ -1039,13 +1047,13 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
         case RecoveryCodeError.Throttled throttled -> throttled(response, throttled.code(),
             throttled.retryAfter());
         case RecoveryCodeError.Unavailable unavailable -> problem(response,
-            HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), "try again later");
+            HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), MESSAGE_TRY_AGAIN_LATER);
         default -> {
           // Architecture 5.2, 5.7: the password was right and the code is not
           interim.recordFailure(pending.get(), ProofMethod.RECOVERY_CODE,
               RecoveryCodeError.REJECTED, clientAddress);
           problemWithChallenge(response, HttpStatus.UNAUTHORIZED, RecoveryCodeError.REJECTED,
-              "the recovery code was not accepted", secondFactorChallenge());
+              MESSAGE_RECOVERY_CODE_REFUSED, secondFactorChallenge());
         }
       }
       return;
@@ -1056,7 +1064,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       logger().error("recovery-code/account-mismatch: a code was redeemed for another account "
           + "than the interim token's");
       problemWithChallenge(response, HttpStatus.UNAUTHORIZED, RecoveryCodeError.REJECTED,
-          "the recovery code was not accepted", secondFactorChallenge());
+          MESSAGE_RECOVERY_CODE_REFUSED, secondFactorChallenge());
       return;
     }
     Result<RestSecondFactorTokens.Pending, String> taken = interim.redeem(token);
@@ -1456,7 +1464,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   static void throttled(RestResponse response, String code, Duration retryAfter) {
     response.header(RestThrottleResponses.RETRY_AFTER,
         RestThrottleResponses.retryAfterValue(retryAfter));
-    problem(response, HttpStatus.TOO_MANY_REQUESTS, code, "try again later");
+    problem(response, HttpStatus.TOO_MANY_REQUESTS, code, MESSAGE_TRY_AGAIN_LATER);
   }
 
   /** {@code WWW-Authenticate: StepUp method="..."} for a step-up {@code method}. */
@@ -1466,7 +1474,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
 
   static void unavailable(RestResponse response) {
     problem(response, HttpStatus.SERVICE_UNAVAILABLE, new CeremonyError.Unavailable().code(),
-        "try again later");
+        MESSAGE_TRY_AGAIN_LATER);
   }
 
   static void invalid(RestResponse response, String message) {
@@ -1479,7 +1487,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       case GONE -> "the ceremony is no longer open; start again";
       case FORBIDDEN -> "the registration was refused";
       case BAD_REQUEST -> "the credential cannot be read";
-      case SERVICE_UNAVAILABLE -> "try again later";
+      case SERVICE_UNAVAILABLE -> MESSAGE_TRY_AGAIN_LATER;
       default -> "the key was not accepted";
     };
   }

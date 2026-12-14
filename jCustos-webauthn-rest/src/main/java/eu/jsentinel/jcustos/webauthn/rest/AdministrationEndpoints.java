@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_REASON;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.MESSAGE_TRY_AGAIN_LATER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.PARAM_USER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.invalid;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.json;
@@ -301,7 +302,7 @@ final class AdministrationEndpoints implements HasLogger {
       case KeyAdministrationError.UnknownAccount unknown -> problem(response,
           HttpStatus.NOT_FOUND, unknown.code(), "no such account");
       case KeyAdministrationError.Unavailable unavailable -> problem(response,
-          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), "try again later");
+          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), MESSAGE_TRY_AGAIN_LATER);
     }
   }
 

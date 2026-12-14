@@ -44,6 +44,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.MESSAGE_TRY_AGAIN_LATER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.invalid;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.json;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.member;
@@ -223,7 +224,7 @@ final class AccountEndpoints implements HasLogger {
           HttpStatus.UNAUTHORIZED, fresh.code(), "confirm the session with a second factor",
           stepUpChallenge(fresh.requirement().stepUpMethod()));
       case KeyChangeError.Unavailable unavailable -> problem(response,
-          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), "try again later");
+          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), MESSAGE_TRY_AGAIN_LATER);
     }
   }
 
@@ -289,7 +290,7 @@ final class AccountEndpoints implements HasLogger {
       case RecoveryCodeError.Rejected rejected -> problem(response, HttpStatus.BAD_REQUEST,
           rejected.code(), "the request was not accepted");
       case RecoveryCodeError.Unavailable unavailable -> problem(response,
-          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), "try again later");
+          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), MESSAGE_TRY_AGAIN_LATER);
     }
   }
 

@@ -45,6 +45,7 @@ import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_DISPL
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_ENROLMENT_TOKEN;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_PASSWORD;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.FIELD_TOKEN;
+import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.MESSAGE_TRY_AGAIN_LATER;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.invalid;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.json;
 import static eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler.member;
@@ -179,7 +180,7 @@ final class EnrolmentEndpoints implements HasLogger {
       case EnrolmentRedemptionError.Throttled throttled -> throttled(response, throttled.code(),
           throttled.retryAfter());
       case EnrolmentRedemptionError.Unavailable unavailable -> problem(response,
-          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), "try again later");
+          HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), MESSAGE_TRY_AGAIN_LATER);
     }
   }
 
