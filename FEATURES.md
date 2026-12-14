@@ -1905,7 +1905,8 @@ through the attribute map any more and register an `AuthenticationAssuranceLooku
 
 A role that requires a security key or a second factor must not reach a session that never
 proved one (Architecture-WebAuthn 3.3, 3.5, 5.1, 5.5, 5.6; open point 5). All ⚠️
-`@ExperimentalJCustosApi`, `@since 00.86.00`. The adapters wire the parts in (S4a/S4b, S9).
+`@ExperimentalJCustosApi`, `@since 00.86.00`. The adapters wire the parts in (S4a/S4b); the DX
+bootstrap `.securityKeys(...)` wires the decorator, the tracker and the withholding (S9).
 
 | Type | Purpose |
 |---|---|
@@ -2081,6 +2082,50 @@ exhaustive `switch` over it needs a branch for the new value. `TokenFormat` and
 subclass that already declares a method with one of these names must rename it. Rolling back
 to 00.85.00 makes the stored recovery codes unreadable (envelope type `RECOVERY_CODE`);
 passwords are unaffected.
+
+### DX bootstrap: `.securityKeys(...)`, diagnostics, STRICT and configuration keys (S9)
+
+The fluent bootstrap takes the security-key services as one bundle, checks them and wires them
+(Architecture-WebAuthn 2.4; decision S5c-D2, recommendation b). Unlike `.oauth2(...)` and
+`.oidc(...)` the sub-builder wires instead of recording. All new types ⚠️
+`@ExperimentalJCustosApi`, `@since 00.86.00`.
+
+| Type | Purpose |
+|---|---|
+| `credential.webauthn.WebAuthnServices` (core) | The bundle of core SPIs: RP ID and origins as configured, number of attestation trust anchors, the `SecurityKeyPolicyEvaluator` the ceremony service decides with, the `WebAuthnCeremonyService`, key store, account-state store, role store, `SignInPathPolicies`; optionally assurance store, TOTP store, `JCustosNotificationSender` (open point 16) and the `nextUpdate` of a loaded FIDO MDS BLOB. `register` / `registered()` / `clearRegistration()` (also cleared by `JCustosServiceResolver.resetAll()`). `DefaultWebAuthnCeremonyService.services()` (`jCustos-webauthn`) pre-fills a builder from the ceremony service and takes the evaluator and role store of its `SecurityKeyRules.of(...)`, so the bootstrap checks the policy the ceremonies enforce; `services(evaluator, roleStore)` is for rules of the application and refuses an evaluator or role store that differs from those of `SecurityKeyRules.of(...)`. |
+| `credential.webauthn.WebAuthnConfigurationKeys` (core) | The keys `jcustos.webauthn.rp-id`, `.origins`, `.enrolment-grace-period`, `.step-up-max-age`, `.recovery-code-count` (system property, else `JCUSTOS_WEBAUTHN_…` environment variable); `rpId()`, `origins()`, `applyTo(policy)` as `Result` that names an invalid key, never its value. |
+| `RoleHierarchy.declaredRoles()` (core) | Default method, empty; `StaticRoleHierarchy` answers the roles declared with `role(...)`. The implied-role check takes its candidates from it. |
+| `CommonJCustosBootstrap.securityKeys(services[, config])`, `dx.bootstrap.SecurityKeyBootstrap` | All three facades. The sub-builder takes `currentAssurance(...)`, `permissionMapping(...)`, `knownRoles(...)` (a supplement for a hierarchy that cannot enumerate its roles), `configurationKeys(...)`, `clock(...)`. `install()` reports the findings below, puts a `VersionBumpingRoleAssignmentStore` over the registered `JCustosVersionStore` in front of the role store (or keeps a decorated one) with a `SecurityKeyRequirementTracker`, wraps the `AuthorizationService` in a `WithholdingAuthorizationService` when the policy has a role with a requirement (subjects and tenants identified through the registered `SubjectIdResolver`, looked up at each call; no resolver or a resolver answering no tenant withholds every requiring role), and registers the bundle with the decorated role store. Vaadin additionally publishes the assurance store to `VaadinAuthenticationAssurance` (bundle's, already published, or a new in-memory one) and uses `VaadinAuthenticationAssurance::current` for the withholding. |
+| `dx.diagnostics.SecurityKeyDiagnosticCodes`, `dx.diagnostics.WebAuthnDiagnosticContributor` | The codes and their severity; the contributor (`ServiceLoader`, id `webauthn`) runs the same checks on the registered bundle, with the known roles, configuration-key source and clock of the bootstrap, whenever `JCustosDiagnostics` runs, and reports `webauthn/withholding-not-in-effect` when the registered authorization service no longer withholds (replaced after `install()`). |
+
+Findings and severities - `STRICT` refuses to start on every ERROR:
+
+| Code | STRICT | PRODUCTION | DEVELOPMENT, COMMUNITY_DEFAULTS |
+|---|---|---|---|
+| `webauthn/rp-id-origin-mismatch`, `webauthn/invalid-origin`, `webauthn/invalid-rp-id`, `webauthn/policy-conflict` (`totp/policy-conflict`), `webauthn/attested-hardware-without-trust-anchor` | ERROR | ERROR | WARNING |
+| `webauthn/insecure-origin` (plain HTTP; loopback with `-Djcustos.dev=true` is INFO in development) | ERROR | ERROR | WARNING (INFO) |
+| `webauthn/sign-in-gate-allow-all` (G07), `webauthn/required-role-without-allowlist`, `webauthn/no-version-store`, `webauthn/config-key-invalid`, `webauthn/config-keys-ignored` (inert configuration, like `dx/*-recorded-not-wired`, JS-SEC-055) | ERROR | WARNING | WARNING |
+| `webauthn/in-memory-store` (keys, account states, TOTP credentials) | ERROR | WARNING | INFO |
+| `webauthn/mds-stale`, `webauthn/requiring-role-implied` (S5c-D2 b), `webauthn/withholding-without-assurance` | WARNING | WARNING | WARNING |
+| `webauthn/assurance-cleanup-not-installed` (Vaadin, no current `VaadinService`), `webauthn/requiring-role-without-notification-sender` (open point 16) | INFO | INFO | INFO |
+| `webauthn/withholding-not-in-effect` | diagnostics only | | |
+
+Adapted working names: the architecture's sketch recorded the role rules, the step-up age, the
+enrolment period and the recovery-code count in `SecurityKeyBootstrap`; they live in the
+bundle's `SecurityKeyPolicy`, because the ceremony service is built before the bootstrap and
+decides with it. `JCustosWebAuthn.builder()` is `DefaultWebAuthnCeremonyService.services()`.
+No security-key flow sends account notifications yet; the bundle carries the sender, and the
+hint names its absence.
+The bootstrap does not create `SignInPathPolicies`: the bundle carries the instance the ceremony
+service uses, so the account-gate check judges what the ceremonies really ask. jCustos does not
+read an MDS BLOB itself yet (open point 13); `webauthn/mds-stale` judges the date the bundle
+names.
+
+**Migration:** none. `CommonJCustosBootstrap` gains two default methods; a class implementing it
+without `AbstractJCustosBootstrap` throws `UnsupportedOperationException` from
+`.securityKeys(...)`. `RoleHierarchy` gains the default method `declaredRoles()`.
+`JCustosServiceResolver.resetAll()` now also clears the registered bundle.
+The diagnostics list one more contributor (`webauthn`), silent without a registered bundle.
 
 ### OIDC relying party: `acr_values`, `max_age` and `prompt` of the request enforced (B2)
 

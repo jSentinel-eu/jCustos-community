@@ -91,7 +91,8 @@ class JCustosResetAllGuardTest {
   private static final List<Class<?>> RESET_SCOPE = List.of(JCustosServiceResolver.class,
       JCustosContext.class, SubjectStores.class, CurrentSubject.class, AuditCorrelation.class,
       OutboundHeaderContext.class,
-      eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups.class);
+      eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups.class,
+      eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.class);
 
   private static final String WARN_ONCE_AUDIT = "JS-SEC-080 warn-once flag of the Noop audit "
       + "fallback and its counter: JVM-wide by design, not state of a context, re-armed only by "
@@ -130,6 +131,10 @@ class JCustosResetAllGuardTest {
           SINK_FAILURE_THROTTLE),
       Map.entry("eu.jsentinel.jcustos.bruteforce.LoginFailureAudit#WARNINGS_LOGGED",
           SINK_FAILURE_THROTTLE),
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys#KEYS",
+          CONSTANT),
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys#POLICY_KEYS",
+          CONSTANT),
       Map.entry("eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore#OWNER_RW", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.bootstrap.FileBootstrapTokenStore#GROUP_OR_OTHERS", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#ALLOWED",

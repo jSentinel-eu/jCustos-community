@@ -27,6 +27,17 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
+import eu.jsentinel.jcustos.authorization.api.roles.VersionBumpingRoleAssignmentStore;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.RoleWithholdingService;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.SecurityKeyRequirementTracker;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.WithholdingAuthorizationService;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
@@ -62,12 +73,15 @@ import eu.jsentinel.jcustos.dx.bootstrap.CredentialBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.PolicyBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.RoleBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
+import eu.jsentinel.jcustos.dx.bootstrap.SecurityKeyBootstrap;
+import eu.jsentinel.jcustos.dx.diagnostics.SecurityKeyDiagnosticCodes;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
 
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -186,6 +200,17 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   @Override
+  public B securityKeys(WebAuthnServices services, Consumer<SecurityKeyBootstrap> config) {
+    Objects.requireNonNull(services, "services");
+    Objects.requireNonNull(config, "config");
+    SecurityKeyState securityKeys = state.securityKeyState();
+    securityKeys.services(services);
+    config.accept(new SecurityKeyBootstrapImpl(securityKeys));
+    state.markSecurityKeysConfigured();
+    return self();
+  }
+
+  @Override
   public B logout(LogoutService service) {
     state.logoutService(Objects.requireNonNull(service, "service"));
     return self();
@@ -285,6 +310,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     applyJwtConfiguration(services, warnings);
     applyOAuth2Configuration(services, warnings);
     applyOidcConfiguration(services, warnings);
+    // S9 (00.86.00): last, so the audit service, the version store, the role hierarchy and the
+    // authorization service it wraps are all in place
+    applySecurityKeyConfiguration(services, warnings);
   }
 
   /**
@@ -1510,6 +1538,227 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    */
   protected final void applyBootstrapExtensions(List<JCustosBootstrapWarning> warnings) {
     BootstrapExtensions.apply(state.mode(), warnings);
+  }
+
+  // ---- security keys (S9) -------------------------------------------------
+
+  /**
+   * What an adapter contributes to the security-key wiring: the assurance store it publishes
+   * and the source of the current session's assurance (00.86.00, S9).
+   *
+   * @param store   the assurance store the adapter records proofs in; non-null
+   * @param current the assurance of the current session; non-null
+   * @since 00.86.00
+   */
+  protected record AdapterAssurance(AuthenticationAssuranceStore store,
+                                    Supplier<Optional<AuthenticationAssurance>> current) {
+
+    /** Validates the components. */
+    public AdapterAssurance {
+      Objects.requireNonNull(store, "store");
+      Objects.requireNonNull(current, "current");
+    }
+  }
+
+  /**
+   * Adapter hook of {@link #applySecurityKeyConfiguration}: publishes the assurance store where
+   * the adapter records proofs and answers the source of the current session's assurance. The
+   * default - REST and standalone - has none; the Vaadin bootstrap publishes the store to
+   * {@code VaadinAuthenticationAssurance}.
+   *
+   * @param bundle   the bundle passed to {@code .securityKeys(...)}
+   * @param services registered services, appended to
+   * @param warnings findings, appended to
+   * @return the adapter's assurance, or empty
+   * @since 00.86.00
+   */
+  protected Optional<AdapterAssurance> adapterAssurance(WebAuthnServices bundle,
+                                                        List<RegisteredJCustosService> services,
+                                                        List<JCustosBootstrapWarning> warnings) {
+    return Optional.empty();
+  }
+
+  /**
+   * S9 (00.86.00, Architecture-WebAuthn 2.4, 5.5): consumes {@code .securityKeys(...)}.
+   * <ol>
+   *   <li>Checks the bundle ({@link SecurityKeyChecks}) and reports every finding with the
+   *       severity its gravity has in the current mode; {@code STRICT} refuses to start on each
+   *       one but the advisory findings ({@code webauthn/mds-stale},
+   *       {@code webauthn/requiring-role-implied},
+   *       {@code webauthn/withholding-without-assurance}) and the hints
+   *       ({@code webauthn/requiring-role-without-notification-sender},
+   *       {@code webauthn/assurance-cleanup-not-installed}).</li>
+   *   <li>Puts a {@link VersionBumpingRoleAssignmentStore} over the registered
+   *       {@code JCustosVersionStore} in front of the bundle's role store - or keeps the one the
+   *       bundle carries - and registers a {@link SecurityKeyRequirementTracker} on it. Without
+   *       a version store the role store stays as it is: {@code webauthn/no-version-store}.</li>
+   *   <li>When the policy has a role with a requirement: wraps the
+   *       {@link AuthorizationService} in a {@link WithholdingAuthorizationService} (unless it is
+   *       one already). Subjects are identified through the registered
+   *       {@code SubjectIdResolver}, looked up at each call; without one, every requiring role is
+   *       withheld (fail closed).</li>
+   *   <li>Registers the bundle, with the decorated role store and the assurance store in
+   *       effect, through {@link WebAuthnServices#register}, and publishes the check inputs
+   *       ({@link SecurityKeyCheckInputs}) so the diagnostics judge it like this method.</li>
+   * </ol>
+   *
+   * @param services registered services, appended to
+   * @param warnings findings, appended to
+   * @since 00.86.00
+   */
+  protected final void applySecurityKeyConfiguration(List<RegisteredJCustosService> services,
+                                                     List<JCustosBootstrapWarning> warnings) {
+    if (!state.securityKeysConfigured()) {
+      return;
+    }
+    SecurityKeyState securityKeys = state.securityKeyState();
+    WebAuthnServices bundle = securityKeys.services();
+    Clock clock = securityKeys.clock();
+
+    for (SecurityKeyChecks.Finding finding : SecurityKeyChecks.check(bundle,
+        JCustosServiceResolver.roleHierarchy(), securityKeys.knownRoles(),
+        securityKeys.configurationKeys(), clock.instant())) {
+      warnings.add(new JCustosBootstrapWarning(finding.gravity().severityIn(state.mode()),
+          finding.code(), finding.message(), finding.hint()));
+    }
+
+    RoleAssignmentStore roleStore = wireRoleChanges(bundle, clock, services, warnings);
+
+    Optional<AdapterAssurance> adapter = adapterAssurance(bundle, services, warnings);
+    AuthenticationAssuranceStore assuranceStore = bundle.assurances()
+        .or(() -> adapter.map(AdapterAssurance::store))
+        .orElse(null);
+
+    if (SecurityKeyChecks.hasRequiringRule(bundle)) {
+      Supplier<Optional<AuthenticationAssurance>> current = securityKeys.currentAssurance();
+      if (current == null) {
+        current = adapter.map(AdapterAssurance::current).orElse(null);
+      }
+      if (current == null) {
+        current = Optional::empty;
+        warnings.add(new JCustosBootstrapWarning(
+            SecurityKeyChecks.Gravity.ADVISORY.severityIn(state.mode()),
+            SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE,
+            "No source of the session assurance is configured: every role with a security-key "
+                + "requirement is withheld from every request.",
+            "Pass .securityKeys(services, k -> k.currentAssurance(...)) with the assurance of the "
+                + "current request."));
+      }
+      wrapAuthorization(bundle, assuranceStore, current, clock, services, warnings);
+    }
+
+    WebAuthnServices registered = bundle;
+    if (roleStore != bundle.roleStore()) {
+      registered = registered.withRoleStore(roleStore);
+    }
+    if (bundle.assurances().isEmpty() && assuranceStore != null) {
+      registered = registered.withAssurances(assuranceStore);
+    }
+    WebAuthnServices.register(registered);
+    SecurityKeyCheckInputs.publish(new SecurityKeyCheckInputs.Snapshot(registered,
+        securityKeys.knownRoles(), securityKeys.configurationKeys(), clock));
+    services.add(new RegisteredJCustosService(WebAuthnServices.class,
+        bundle.ceremonies().getClass(), "bootstrap-security-keys", false));
+  }
+
+  /**
+   * The role store every role change must go through: the bundle's, decorated so a change
+   * raises the subject's version, with the requirement tracker registered.
+   */
+  private RoleAssignmentStore wireRoleChanges(WebAuthnServices bundle, Clock clock,
+                                              List<RegisteredJCustosService> services,
+                                              List<JCustosBootstrapWarning> warnings) {
+    RoleAssignmentStore roleStore = bundle.roleStore();
+    VersionBumpingRoleAssignmentStore decorated;
+    if (roleStore instanceof VersionBumpingRoleAssignmentStore alreadyDecorated) {
+      decorated = alreadyDecorated;
+    } else {
+      Optional<JCustosVersionStore> versionStore;
+      try {
+        versionStore = JCustosServiceResolver.findJCustosVersionStore();
+      } catch (IllegalStateException severalStores) {
+        versionStore = Optional.empty();
+      }
+      if (versionStore.isEmpty()) {
+        warnings.add(new JCustosBootstrapWarning(
+            SecurityKeyChecks.Gravity.UNSAFE.severityIn(state.mode()),
+            SecurityKeyDiagnosticCodes.NO_VERSION_STORE,
+            "No single JCustosVersionStore is registered: a role change does not end the "
+                + "subject's sessions, and no enrolment period starts when a role with a "
+                + "requirement is granted.",
+            "Call .sessions(s -> s.securityVersion(versionStore)) - an "
+                + "ObservableJCustosVersionStore ends Vaadin sessions at once."));
+        return roleStore;
+      }
+      decorated = new VersionBumpingRoleAssignmentStore(roleStore, versionStore.get());
+    }
+    decorated.addListener(new SecurityKeyRequirementTracker(bundle.evaluator(),
+        bundle.accountStates(), bundle.inventory(), bundle.rpId(),
+        JCustosServiceResolver.securityAuditService(), clock, new SecureRandom()));
+    services.add(new RegisteredJCustosService(RoleAssignmentStore.class,
+        VersionBumpingRoleAssignmentStore.class, "bootstrap-security-keys", false));
+    return decorated;
+  }
+
+  /** Wraps the authorization service in effect in a {@link WithholdingAuthorizationService}. */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  private void wrapAuthorization(WebAuthnServices bundle,
+                                 AuthenticationAssuranceStore assuranceStore,
+                                 Supplier<Optional<AuthenticationAssurance>> current,
+                                 Clock clock,
+                                 List<RegisteredJCustosService> services,
+                                 List<JCustosBootstrapWarning> warnings) {
+    AuthorizationService<?> authorization = state.authorizationService();
+    if (authorization == null) {
+      try {
+        authorization = JCustosServiceResolver.findAuthorizationService().orElse(null);
+      } catch (IllegalStateException ambiguous) {
+        // reported as ambiguous-authorization-service by the adapter
+        return;
+      }
+    }
+    if (authorization == null || authorization instanceof WithholdingAuthorizationService) {
+      return;
+    }
+    RoleWithholdingService withholding = new RoleWithholdingService(bundle.evaluator(),
+        bundle.accountStates(), bundle.inventory(),
+        assuranceStore != null ? assuranceStore : new InMemoryAuthenticationAssuranceStore(),
+        bundle.rpId(), JCustosServiceResolver.securityAuditService(), clock);
+    SecurityKeyState securityKeys = state.securityKeyState();
+    WithholdingAuthorizationService<?> wrapped = new WithholdingAuthorizationService(
+        authorization, withholding,
+        user -> registeredSubjectId(user),
+        user -> registeredTenant(user),
+        current,
+        Optional.ofNullable(securityKeys.permissionMapping()));
+    JCustosServiceResolver.setAuthorizationService(wrapped);
+    services.add(new RegisteredJCustosService(AuthorizationService.class,
+        WithholdingAuthorizationService.class, "bootstrap-security-keys", false));
+  }
+
+  /** The subject id of the registered resolver, or {@code null} (withholds every requiring role). */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  private static SubjectId registeredSubjectId(Object user) {
+    try {
+      Optional<SubjectIdResolver<Object>> resolver = JCustosServiceResolver.findSubjectIdResolver();
+      return resolver.map(r -> r.resolve(user)).orElse(null);
+    } catch (RuntimeException unavailable) {
+      return null;
+    }
+  }
+
+  /**
+   * The tenant of the registered resolver, or {@code null} (withholds every requiring role):
+   * without a resolver, and when the resolver answers {@code null} - never quietly the default
+   * tenant.
+   */
+  private static TenantId registeredTenant(Object user) {
+    try {
+      Optional<SubjectIdResolver<Object>> resolver = JCustosServiceResolver.findSubjectIdResolver();
+      return resolver.isPresent() ? resolver.get().tenantFor(user) : null;
+    } catch (RuntimeException unavailable) {
+      return null;
+    }
   }
 
   // ---- sub-builder recorders ---------------------------------------------

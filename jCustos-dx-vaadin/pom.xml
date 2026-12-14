@@ -57,6 +57,16 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!--
+      S9 (00.86.00): the .securityKeys(...) tests boot STRICT with really persistent
+      security-key stores (Eclipse-Store adapters in a temporary directory). Test scope only.
+    -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-persistence-eclipsestore</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

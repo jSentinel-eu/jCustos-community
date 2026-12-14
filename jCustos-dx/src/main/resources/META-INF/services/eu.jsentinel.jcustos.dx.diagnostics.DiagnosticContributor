@@ -1,2 +1,3 @@
 eu.jsentinel.jcustos.dx.diagnostics.OAuth2DiagnosticContributor
 eu.jsentinel.jcustos.dx.diagnostics.OidcDiagnosticContributor
+eu.jsentinel.jcustos.dx.diagnostics.WebAuthnDiagnosticContributor

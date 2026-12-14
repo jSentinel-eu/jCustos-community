@@ -831,6 +831,90 @@ public class MyEnrolmentView extends EnrolmentLinkView {
 The keys are the `KEY_…` constants of `SecurityKeyAdministrationView` and `EnrolmentLinkView`;
 the parameters are noted in their Javadoc.
 
+##### Wiring through the bootstrap: `.securityKeys(...)` (S9)
+
+Hand the security-key services to the bootstrap as one bundle. It checks the configuration,
+refuses to start in `STRICT` on a misconfiguration, and wires what the pieces above need:
+
+```java
+SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(
+    new WebAuthnConfigurationKeys().applyTo(policy).getOrThrow());   // periods from the keys
+DefaultWebAuthnCeremonyService ceremonies = DefaultWebAuthnCeremonyService
+    .builder(relyingParty, credentialStore, accountStateStore,
+        SecurityKeyRules.of(evaluator, roleAssignmentStore, JCustosServiceResolver::roleHierarchy))
+    .signInPaths(signInPathPolicies)
+    .build();
+
+VaadinSecurity.bootstrap()
+    .mode(JCustosBootstrapMode.STRICT)
+    .sessions(s -> s.securityVersion(versionStore).subjectIdResolver(subjectIds))
+    .securityKeys(ceremonies.services()                  // the evaluator of the rules above
+            .notificationSender(notificationSender)     // optional (open point 16)
+            .build(),
+        k -> { })
+    // ... the other sub-builders
+    .install();
+
+// every role change from now on goes through the registered, version-raising store
+RoleAssignmentStore roles = WebAuthnServices.registered().orElseThrow().roleStore();
+```
+
+`install()`:
+
+- puts a `VersionBumpingRoleAssignmentStore` over the registered `JCustosVersionStore` in front
+  of the role store and registers the `SecurityKeyRequirementTracker` on it - a role grant ends
+  the subject's sessions and starts the enrolment period (S5c). Change roles only through
+  `WebAuthnServices.registered().orElseThrow().roleStore()`;
+- wraps the authorization service in a `WithholdingAuthorizationService` when the policy has a
+  role with a requirement, with `VaadinAuthenticationAssurance::current` as the source of the
+  session's proofs. Register the authorization service through `.authorization(...)` and do not
+  replace it afterwards - `JCustosDiagnostics` reports `webauthn/withholding-not-in-effect`
+  otherwise;
+- publishes the assurance store to `VaadinAuthenticationAssurance` - the bundle's, else the one
+  published already, else a new `InMemoryAuthenticationAssuranceStore` - so the sign-in, the
+  key components and the step-up dialog record and read proofs. Outside a
+  `VaadinServiceInitListener` there is no current `VaadinService`: call
+  `VaadinAuthenticationAssurance.install(event.getSource())` there yourself (finding
+  `webauthn/assurance-cleanup-not-installed`, INFO);
+- registers the bundle for `WebAuthnServices.registered()`.
+
+The findings (codes in `SecurityKeyDiagnosticCodes`; `WebAuthnDiagnosticContributor` reports
+them again in `JCustosDiagnostics`):
+
+| Code | STRICT | PRODUCTION | DEVELOPMENT |
+|---|---|---|---|
+| `webauthn/rp-id-origin-mismatch`, `webauthn/invalid-origin`, `webauthn/invalid-rp-id`, `webauthn/policy-conflict`, `totp/policy-conflict`, `webauthn/attested-hardware-without-trust-anchor` | ERROR | ERROR | WARNING |
+| `webauthn/insecure-origin` (plain HTTP; to a loopback host with `-Djcustos.dev=true`: INFO in development) | ERROR | ERROR | WARNING / INFO |
+| `webauthn/sign-in-gate-allow-all`, `webauthn/required-role-without-allowlist`, `webauthn/no-version-store`, `webauthn/config-key-invalid`, `webauthn/config-keys-ignored` | ERROR | WARNING | WARNING |
+| `webauthn/in-memory-store` | ERROR | WARNING | INFO |
+| `webauthn/mds-stale`, `webauthn/requiring-role-implied`, `webauthn/withholding-without-assurance` | WARNING | WARNING | WARNING |
+| `webauthn/assurance-cleanup-not-installed`, `webauthn/requiring-role-without-notification-sender` | INFO | INFO | INFO |
+
+`webauthn/requiring-role-implied` tells that a role with a requirement is implied by another role
+- that role is then withheld as well until the account meets the rule. The candidates are the
+roles of the policy and the roles a `StaticRoleHierarchy` declares (`RoleHierarchy.declaredRoles()`);
+for a hierarchy of your own that cannot enumerate its roles, name them in `k.knownRoles(...)`.
+
+Take the evaluator from the ceremony service (`ceremonies.services()`): the bootstrap checks,
+tracks and withholds with the bundle's evaluator, the ceremonies decide with their
+`SecurityKeyRules`. `services(evaluator, roleStore)` is for rules of your own; you then answer
+for passing the evaluator they decide with.
+
+Configuration keys (system property, else environment variable); the bootstrap reports
+`webauthn/config-keys-ignored` when the bundle runs with other values - an ERROR in `STRICT`,
+because a key such as a tightened `step-up-max-age` would otherwise have no effect:
+
+| System property | Environment variable | Value |
+|---|---|---|
+| `jcustos.webauthn.rp-id` | `JCUSTOS_WEBAUTHN_RP_ID` | RP ID |
+| `jcustos.webauthn.origins` | `JCUSTOS_WEBAUTHN_ORIGINS` | origins, separated by commas |
+| `jcustos.webauthn.enrolment-grace-period` | `JCUSTOS_WEBAUTHN_ENROLMENT_GRACE_PERIOD` | ISO-8601, default `P7D` |
+| `jcustos.webauthn.step-up-max-age` | `JCUSTOS_WEBAUTHN_STEP_UP_MAX_AGE` | ISO-8601, default `PT5M` |
+| `jcustos.webauthn.recovery-code-count` | `JCUSTOS_WEBAUTHN_RECOVERY_CODE_COUNT` | 1 to 100, default 10 |
+
+Build the `WebAuthnConfiguration` from `WebAuthnConfigurationKeys.rpId()` / `origins()` and the
+policy through `applyTo(policy)` to let the keys take effect.
+
 ## 4. Guard a route
 
 ```java

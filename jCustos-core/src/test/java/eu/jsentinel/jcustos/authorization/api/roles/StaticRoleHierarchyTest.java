@@ -174,4 +174,17 @@ class StaticRoleHierarchyTest {
         .build();
     assertThrows(NullPointerException.class, () -> hierarchy.impliedRoles(null));
   }
+
+  @Test
+  @DisplayName("declaredRoles (00.86.00): every role declared with role(...), not the inherited ones; read-only")
+  void declaredRoles() {
+    RoleHierarchy hierarchy = StaticRoleHierarchy.builder()
+        .role(ADMIN).inheritsFrom(EDITOR)
+        .role(EDITOR).inheritsFrom(VIEWER)
+        .role(GUEST)
+        .build();
+    assertEquals(java.util.Set.of(ADMIN, EDITOR, GUEST), hierarchy.declaredRoles());
+    assertThrows(UnsupportedOperationException.class, () -> hierarchy.declaredRoles().add(VIEWER));
+    assertEquals(java.util.Set.of(), StaticRoleHierarchy.builder().build().declaredRoles());
+  }
 }

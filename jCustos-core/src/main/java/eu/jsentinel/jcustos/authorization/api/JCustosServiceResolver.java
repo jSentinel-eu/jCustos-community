@@ -948,7 +948,8 @@ public final class JCustosServiceResolver {
    * hand it to the next test on the same thread. Other threads are not touched.
    * <p>
    * Since 00.86.00 (S5a) it also removes the registered
-   * {@link AuthenticationAssuranceLookups assurance lookup}.
+   * {@link AuthenticationAssuranceLookups assurance lookup}, and (S9) the registered
+   * {@link eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices security-key bundle}.
    * <p>
    * Registries of the adapter and DX modules keep their own {@code reset()}
    * methods and are not touched here; the JVM-wide warn-once flags of the
@@ -961,6 +962,7 @@ public final class JCustosServiceResolver {
     AuditCorrelation.resetCurrentThread();
     OutboundHeaderContext.clear();
     AuthenticationAssuranceLookups.reset();
+    eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.clearRegistration();
   }
 
   static <S> S requireSingleService(Class<S> serviceType, Iterable<? extends S> services) {

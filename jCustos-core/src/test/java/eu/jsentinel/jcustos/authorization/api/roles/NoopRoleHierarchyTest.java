@@ -51,6 +51,14 @@ class NoopRoleHierarchyTest {
   }
 
   @Test
+  @DisplayName("declaredRoles is empty: the no-op hierarchy declares no inheritance (00.86.00)")
+  void declaresNothing() {
+    assertEquals(Set.of(), NoopRoleHierarchy.INSTANCE.declaredRoles());
+    assertEquals(Set.of(), ((RoleHierarchy) held -> Set.of(held)).declaredRoles(),
+        "the interface default enumerates nothing");
+  }
+
+  @Test
   @DisplayName("impliedRoles rejects null")
   void rejectsNull() {
     assertThrows(NullPointerException.class,

@@ -62,4 +62,21 @@ public interface RoleHierarchy {
   default boolean impliesRole(RoleName held, RoleName required) {
     return impliedRoles(held).contains(required);
   }
+
+  /**
+   * The roles this hierarchy declares as inheriting from another role - every role for which
+   * {@link #impliedRoles(RoleName)} answers more than the role itself. Diagnostics use it to
+   * find the roles that imply a role with a security-key requirement (00.86.00, decision
+   * S5c-D2), without the operator listing them again.
+   *
+   * <p>The default answers an empty set: a hierarchy that cannot enumerate its roles (for
+   * example one computed on demand) is simply not enumerated. Admission checks never use this
+   * method.</p>
+   *
+   * @return read-only set of the declared inheriting roles; empty when unknown
+   * @since 00.86.00
+   */
+  default Set<RoleName> declaredRoles() {
+    return Set.of();
+  }
 }

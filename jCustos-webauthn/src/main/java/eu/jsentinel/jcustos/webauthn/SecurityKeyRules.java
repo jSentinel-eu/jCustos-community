@@ -18,18 +18,14 @@ package eu.jsentinel.jcustos.webauthn;
 
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
-import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentKey;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
-import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.AccountSecurityKeyRules;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
-import java.util.Objects;
-import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -70,24 +66,11 @@ public interface SecurityKeyRules {
    * @param roles     the role store; non-null
    * @param hierarchy the role hierarchy the admission checks use, for example
    *                  {@code JCustosServiceResolver::roleHierarchy}; non-null
-   * @return the rule source
+   * @return the rule source; {@link DefaultWebAuthnCeremonyService#services()} builds the
+   *     {@code WebAuthnServices} bundle from its evaluator and role store
    */
   static SecurityKeyRules of(SecurityKeyPolicyEvaluator evaluator, RoleAssignmentStore roles,
                              Supplier<RoleHierarchy> hierarchy) {
-    Objects.requireNonNull(evaluator, "evaluator must not be null");
-    Objects.requireNonNull(roles, "roles must not be null");
-    Objects.requireNonNull(hierarchy, "hierarchy must not be null");
-    return (tenant, subject) -> {
-      Set<RoleName> assigned;
-      try {
-        assigned = roles.findRoles(new RoleAssignmentKey(tenant, subject));
-      } catch (RuntimeException storeFailure) {
-        return Result.failure("the role store failed: " + storeFailure.getClass().getName());
-      }
-      if (assigned == null) {
-        return Result.failure("the role store answered null");
-      }
-      return AccountSecurityKeyRules.effectiveRule(evaluator, assigned, hierarchy);
-    };
+    return new PolicySecurityKeyRules(evaluator, roles, hierarchy);
   }
 }

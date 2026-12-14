@@ -31,6 +31,8 @@ import eu.jsentinel.jcustos.audit.SecurityKeySignInSucceeded;
 import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
+import eu.jsentinel.jcustos.authorization.api.roles.VersionBumpingRoleAssignmentStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
@@ -59,7 +61,9 @@ import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
 import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
 import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
@@ -250,6 +254,111 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   /** @return the volume throttle of the ceremony starts and of the passwordless finishes */
   public AbuseDetectionService abuseDetection() {
     return abuse;
+  }
+
+  /**
+   * A {@link WebAuthnServices} builder pre-filled from this service and its rules: RP ID,
+   * origins and the number of attestation trust anchors of the configuration, this service as
+   * ceremony service, its key store, account-state store and sign-in path policies, and the
+   * evaluator and role store of its {@link SecurityKeyRules} (00.86.00, S9). The DX bootstrap
+   * takes the bundle through {@code .securityKeys(...)}.
+   *
+   * <p><strong>One evaluator.</strong> The bootstrap checks the policy of the bundle
+   * ({@code webauthn/policy-conflict}, {@code webauthn/required-role-without-allowlist}, the
+   * trust anchors), and the requirement tracker and the role withholding decide with it. Taking
+   * the evaluator from the rules the ceremonies decide with means {@code STRICT} approves the
+   * policy that is enforced at sign-in, not a second one.</p>
+   *
+   * <pre>{@code
+   * SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(policy);
+   * DefaultWebAuthnCeremonyService ceremonies = DefaultWebAuthnCeremonyService.builder(
+   *         configuration, keys, accounts,
+   *         SecurityKeyRules.of(evaluator, roleStore, JCustosServiceResolver::roleHierarchy))
+   *     .signInPaths(paths)
+   *     .build();
+   * WebAuthnServices services = ceremonies.services().build();
+   * }</pre>
+   *
+   * @return the pre-filled builder; assurance store, TOTP store, notification sender and
+   *     metadata date are optional additions
+   * @throws IllegalStateException when this service was built with {@link SecurityKeyRules} of
+   *                               the application rather than
+   *                               {@link SecurityKeyRules#of(SecurityKeyPolicyEvaluator,
+   *                               RoleAssignmentStore, Supplier)}; use
+   *                               {@link #services(SecurityKeyPolicyEvaluator, RoleAssignmentStore)}
+   * @since 00.86.00
+   */
+  public WebAuthnServices.Builder services() {
+    if (!(rules instanceof PolicySecurityKeyRules policyRules)) {
+      throw new IllegalStateException("the SecurityKeyRules of this service were not built with "
+          + "SecurityKeyRules.of(...); pass the evaluator and the role store they decide with to "
+          + "services(evaluator, roleStore)");
+    }
+    return prefilled(policyRules.evaluator(), policyRules.roles());
+  }
+
+  /**
+   * A {@link WebAuthnServices} builder pre-filled like {@link #services()}, with the evaluator
+   * and the role store named by the caller - for a service built with {@link SecurityKeyRules}
+   * of the application (00.86.00, S9).
+   *
+   * <p><strong>The evaluator must be the one the ceremonies decide with.</strong> The bootstrap
+   * checks, tracks and withholds with the bundle's evaluator, while the ceremonies decide with
+   * their {@link SecurityKeyRules}; a different evaluator lets {@code STRICT} approve a policy
+   * that is not enforced at sign-in. When the rules come from
+   * {@link SecurityKeyRules#of(SecurityKeyPolicyEvaluator, RoleAssignmentStore, Supplier)}, a
+   * different policy or role store is refused here; rules of the application cannot be compared
+   * and are the application's responsibility. Prefer {@link #services()}.</p>
+   *
+   * @param evaluator the evaluator this service's {@link SecurityKeyRules} decide with; non-null
+   * @param roleStore the role store the rules read; non-null
+   * @return the pre-filled builder
+   * @throws IllegalArgumentException when the rules of this service come from
+   *                                  {@code SecurityKeyRules.of(...)} and decide with another
+   *                                  policy or read another role store
+   * @since 00.86.00
+   */
+  public WebAuthnServices.Builder services(SecurityKeyPolicyEvaluator evaluator,
+                                           RoleAssignmentStore roleStore) {
+    Objects.requireNonNull(evaluator, "evaluator must not be null");
+    Objects.requireNonNull(roleStore, "roleStore must not be null");
+    if (rules instanceof PolicySecurityKeyRules policyRules) {
+      if (policyRules.evaluator() != evaluator
+          && !policyRules.evaluator().policy().equals(evaluator.policy())) {
+        throw new IllegalArgumentException("the evaluator decides with another policy than the "
+            + "SecurityKeyRules of this ceremony service; use services() to take theirs");
+      }
+      if (!sameStore(policyRules.roles(), roleStore)) {
+        throw new IllegalArgumentException("the role store is not the one the SecurityKeyRules "
+            + "of this ceremony service read; use services() to take theirs");
+      }
+    }
+    return prefilled(evaluator, roleStore);
+  }
+
+  private WebAuthnServices.Builder prefilled(SecurityKeyPolicyEvaluator evaluator,
+                                             RoleAssignmentStore roleStore) {
+    return WebAuthnServices.builder(configuration.rpId(), configuration.origins())
+        .attestationTrustAnchorCount(configuration.attestationTrustAnchors().size())
+        .evaluator(evaluator)
+        .ceremonies(this)
+        .credentials(credentials)
+        .accountStates(accounts)
+        .roleStore(roleStore)
+        .signInPaths(paths);
+  }
+
+  /** The same store, also when one side is the version-raising decorator of the other. */
+  private static boolean sameStore(RoleAssignmentStore a, RoleAssignmentStore b) {
+    return unwrap(a) == unwrap(b);
+  }
+
+  private static RoleAssignmentStore unwrap(RoleAssignmentStore store) {
+    RoleAssignmentStore current = store;
+    while (current instanceof VersionBumpingRoleAssignmentStore decorated) {
+      current = decorated.delegate();
+    }
+    return current;
   }
 
   // ---------------------------------------------------------------------------------------

@@ -79,6 +79,17 @@ public final class StaticRoleHierarchy implements RoleHierarchy {
   }
 
   /**
+   * Every role declared through {@link Builder#role(RoleName)}.
+   *
+   * @return read-only set of the declared roles
+   * @since 00.86.00
+   */
+  @Override
+  public Set<RoleName> declaredRoles() {
+    return closure.keySet();
+  }
+
+  /**
    * Fluent builder for {@link StaticRoleHierarchy}.
    */
   public static final class Builder {

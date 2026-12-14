@@ -11,6 +11,11 @@
 package eu.jsentinel.jcustos.dx.vaadin.bootstrap;
 
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
+import eu.jsentinel.jcustos.dx.diagnostics.SecurityKeyDiagnosticCodes;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -40,6 +45,7 @@ import com.vaadin.flow.server.VaadinService;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Package-private implementation of {@link VaadinJCustosBootstrap}.
@@ -315,6 +321,44 @@ final class VaadinJCustosBootstrapImpl
     discard(securedComponents);
 
     return new JCustosRuntime(services, warnings, mode);
+  }
+
+  /**
+   * S9 (00.86.00): the Vaadin side of {@code .securityKeys(...)}. Publishes the assurance store
+   * to {@link VaadinAuthenticationAssurance} - the bundle's, else the one already published,
+   * else a new {@link InMemoryAuthenticationAssuranceStore} (session assurances are volatile by
+   * design, open point 14) - so the sign-in (S4a), the security-key components (S4b) and the
+   * step-up dialog record and read proofs, and answers {@code VaadinAuthenticationAssurance::current}
+   * as the source of the role withholding. The session-destroy cleanup is installed on the
+   * current {@code VaadinService}; without one (bootstrap outside a service init listener) the
+   * finding {@code webauthn/assurance-cleanup-not-installed} (INFO) asks the application to call
+   * {@code VaadinAuthenticationAssurance.install(service)} itself.
+   */
+  @Override
+  protected Optional<AdapterAssurance> adapterAssurance(WebAuthnServices bundle,
+                                                        List<RegisteredJCustosService> services,
+                                                        List<JCustosBootstrapWarning> warnings) {
+    Optional<AuthenticationAssuranceStore> configured = bundle.assurances()
+        .or(VaadinAuthenticationAssurance::store);
+    AuthenticationAssuranceStore store =
+        configured.orElseGet(InMemoryAuthenticationAssuranceStore::new);
+    VaadinAuthenticationAssurance.useStore(store);
+    services.add(new RegisteredJCustosService(AuthenticationAssuranceStore.class, store.getClass(),
+        configured.isPresent() ? "bootstrap-security-keys" : "bootstrap-default",
+        configured.isEmpty()));
+    VaadinService service = VaadinService.getCurrent();
+    if (service != null) {
+      VaadinAuthenticationAssurance.install(service);
+    } else {
+      warnings.add(new JCustosBootstrapWarning(
+          Severity.INFO,
+          SecurityKeyDiagnosticCodes.ASSURANCE_CLEANUP_NOT_INSTALLED,
+          "No VaadinService is current at install(); the assurance of an ended session is "
+              + "removed only by the store's purge.",
+          "Call VaadinAuthenticationAssurance.install(event.getSource()) in your "
+              + "VaadinServiceInitListener."));
+    }
+    return Optional.of(new AdapterAssurance(store, VaadinAuthenticationAssurance::current));
   }
 
   /**

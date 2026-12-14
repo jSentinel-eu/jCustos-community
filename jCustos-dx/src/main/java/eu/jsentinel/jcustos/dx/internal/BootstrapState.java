@@ -69,6 +69,9 @@ public final class BootstrapState {
   // V00.78: OIDC Relying-Party sub-aggregate.
   private boolean oidcConfigured;
   private final OidcState oidcState = new OidcState();
+  // V00.86 (S9): security-key sub-aggregate.
+  private boolean securityKeysConfigured;
+  private final SecurityKeyState securityKeyState = new SecurityKeyState();
 
   /** @return the typed audit sub-aggregate (V00.73) */
   public AuditState auditState() {
@@ -230,6 +233,21 @@ public final class BootstrapState {
   /** V00.78 — call after consuming {@code .oidc(...)}. */
   public void markOidcConfigured() {
     this.oidcConfigured = true;
+  }
+
+  /** V00.86 (S9) — the security-key sub-aggregate. */
+  public SecurityKeyState securityKeyState() {
+    return securityKeyState;
+  }
+
+  /** V00.86 (S9) — true if {@code .securityKeys(...)} was called. */
+  public boolean securityKeysConfigured() {
+    return securityKeysConfigured;
+  }
+
+  /** V00.86 (S9) — call after recording {@code .securityKeys(...)}. */
+  public void markSecurityKeysConfigured() {
+    this.securityKeysConfigured = true;
   }
 
   // V00.74 accessors

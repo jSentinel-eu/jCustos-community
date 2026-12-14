@@ -1,0 +1,89 @@
+/**
+ * Copyright © 2018 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ */
+package eu.jsentinel.jcustos.dx.internal;
+
+import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
+
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * The inputs of {@link SecurityKeyChecks} that {@code .securityKeys(...)} was configured with -
+ * known roles, configuration-key source and clock - published by {@code install()} together
+ * with the registered bundle, so {@code WebAuthnDiagnosticContributor} judges with the same
+ * inputs as the bootstrap (00.86.00, S9).
+ *
+ * <p>The inputs count only for the bundle they were published with: after
+ * {@code JCustosServiceResolver.resetAll()} or a bundle registered by other means, the
+ * contributor falls back to the defaults.</p>
+ *
+ * <p><strong>Internal API.</strong></p>
+ *
+ * @since 00.86.00
+ */
+public final class SecurityKeyCheckInputs {
+
+  private static volatile Snapshot current;
+
+  private SecurityKeyCheckInputs() {
+    throw new AssertionError("no instances");
+  }
+
+  /**
+   * The inputs of one {@code install()}.
+   *
+   * @param bundle     the bundle registered by that {@code install()}; non-null
+   * @param knownRoles the known roles of the sub-builder; non-null
+   * @param keys       the configuration-key source; non-null
+   * @param clock      the clock; non-null
+   */
+  public record Snapshot(WebAuthnServices bundle, Set<RoleName> knownRoles,
+                         WebAuthnConfigurationKeys keys, Clock clock) {
+
+    /** Validates the components. */
+    public Snapshot {
+      Objects.requireNonNull(bundle, "bundle");
+      knownRoles = Set.copyOf(Objects.requireNonNull(knownRoles, "knownRoles"));
+      Objects.requireNonNull(keys, "keys");
+      Objects.requireNonNull(clock, "clock");
+    }
+  }
+
+  /**
+   * Publishes the inputs of an {@code install()}.
+   *
+   * @param snapshot the inputs; non-null
+   */
+  public static void publish(Snapshot snapshot) {
+    current = Objects.requireNonNull(snapshot, "snapshot");
+  }
+
+  /**
+   * @param registered the bundle registered now; non-null
+   * @return the inputs published with exactly this bundle, or empty
+   */
+  public static Optional<Snapshot> forBundle(WebAuthnServices registered) {
+    Objects.requireNonNull(registered, "registered");
+    Snapshot snapshot = current;
+    return snapshot != null && snapshot.bundle() == registered
+        ? Optional.of(snapshot)
+        : Optional.empty();
+  }
+
+  /** Forgets the published inputs; for tests. */
+  public static void reset() {
+    current = null;
+  }
+}

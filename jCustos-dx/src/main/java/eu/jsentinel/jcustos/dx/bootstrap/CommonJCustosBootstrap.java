@@ -113,6 +113,57 @@ public interface CommonJCustosBootstrap<B extends CommonJCustosBootstrap<B>> {
   B oidc(Consumer<OidcBootstrap> config);
 
   /**
+   * V00.86 (S9, Architecture-WebAuthn 2.4): security keys, passkeys and second factors. Unlike
+   * {@code .oauth2(...)}/{@code .oidc(...)} this sub-builder <em>wires</em>; {@code install()}
+   * <ul>
+   *   <li>checks the bundle and reports {@code webauthn/rp-id-origin-mismatch},
+   *       {@code webauthn/insecure-origin}, {@code webauthn/in-memory-store},
+   *       {@code webauthn/required-role-without-allowlist}, {@code webauthn/policy-conflict}
+   *       ({@code totp/policy-conflict}), {@code webauthn/sign-in-gate-allow-all} and
+   *       {@code webauthn/mds-stale}, plus the codes listed in
+   *       {@code SecurityKeyDiagnosticCodes}; in {@code STRICT} every one of them but
+   *       {@code webauthn/mds-stale} and the advisory findings is an ERROR and refuses the
+   *       start;</li>
+   *   <li>puts a {@code VersionBumpingRoleAssignmentStore} in front of the bundle's role store
+   *       (or keeps the one passed) and registers a {@code SecurityKeyRequirementTracker} on it,
+   *       so a role change ends the subject's sessions and a new requirement starts the
+   *       enrolment period;</li>
+   *   <li>wraps the registered {@code AuthorizationService} in a
+   *       {@code WithholdingAuthorizationService} when the policy has a role with a
+   *       requirement, so that such a role applies only to a session that proved an accepted
+   *       factor of an account that meets the rule;</li>
+   *   <li>registers the bundle - with the decorated role store, through which every role change
+   *       must go - for {@code WebAuthnServices.registered()};</li>
+   *   <li>in Vaadin, publishes the assurance store to {@code VaadinAuthenticationAssurance}
+   *       (the bundle's, the one already published, or a new in-memory store).</li>
+   * </ul>
+   *
+   * @param services the security-key services; non-null
+   * @param config   non-null lambda recording into a {@link SecurityKeyBootstrap}
+   * @return this builder
+   * @since 00.86.00
+   */
+  @eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi
+  default B securityKeys(eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices services,
+                         Consumer<SecurityKeyBootstrap> config) {
+    throw new UnsupportedOperationException(getClass().getName()
+        + " does not support .securityKeys(...); extend AbstractJCustosBootstrap");
+  }
+
+  /**
+   * {@link #securityKeys(eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices, Consumer)}
+   * without further settings.
+   *
+   * @param services the security-key services; non-null
+   * @return this builder
+   * @since 00.86.00
+   */
+  @eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi
+  default B securityKeys(eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices services) {
+    return securityKeys(services, config -> { });
+  }
+
+  /**
    * V00.74: registers a logout service. Wired through
    * {@code JCustosServiceResolver.setLogoutService(...)} by
    * {@code install()}.

@@ -656,6 +656,75 @@ class DefaultWebAuthnCeremonyServiceTest {
   }
 
   @Nested
+  @DisplayName("services(): the WebAuthnServices bundle from the evaluator the ceremonies decide with (S9)")
+  class Bundle {
+
+    private final SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(
+        SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.required(ADMIN, Set.of(MODEL)))));
+
+    private DefaultWebAuthnCeremonyService over(SecurityKeyRules rules) {
+      return DefaultWebAuthnCeremonyService.builder(
+              WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN)
+                  .attestationTrustAnchor(TestAttestationUtil.load3tierTestRootCACertificate())
+                  .build(),
+              credentials, accounts, rules)
+          .signInPaths(paths)
+          .build();
+    }
+
+    @Test
+    @DisplayName("services() takes the evaluator and the role store of SecurityKeyRules.of(...)")
+    void fromTheRules() {
+      DefaultWebAuthnCeremonyService ceremonies =
+          over(SecurityKeyRules.of(evaluator, roles, () -> NoopRoleHierarchy.INSTANCE));
+
+      eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices bundle =
+          ceremonies.services().build();
+
+      assertTrue(bundle.evaluator() == evaluator, "the evaluator of the rules");
+      assertTrue(bundle.roleStore() == roles, "the role store of the rules");
+      assertTrue(bundle.ceremonies() == ceremonies);
+      assertTrue(bundle.credentials() == credentials);
+      assertTrue(bundle.accountStates() == accounts);
+      assertTrue(bundle.signInPaths() == paths);
+      assertEquals(RP_ID, bundle.rpId());
+      assertEquals(Set.of(ORIGIN), bundle.origins());
+      assertEquals(1, bundle.attestationTrustAnchorCount());
+    }
+
+    @Test
+    @DisplayName("services(evaluator, roleStore) refuses another policy or another role store of SecurityKeyRules.of(...)")
+    void divergentRefused() {
+      DefaultWebAuthnCeremonyService ceremonies =
+          over(SecurityKeyRules.of(evaluator, roles, () -> NoopRoleHierarchy.INSTANCE));
+      SecurityKeyPolicyEvaluator optional = SecurityKeyPolicyEvaluator.of(
+          SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.optional(ADMIN))));
+
+      org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+          () -> ceremonies.services(optional, roles));
+      org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+          () -> ceremonies.services(evaluator, new InMemoryRoleAssignmentStore()));
+      // an equal policy in another evaluator and the decorated store are the same rules
+      assertEquals(evaluator.policy(), ceremonies.services(
+              SecurityKeyPolicyEvaluator.of(evaluator.policy()),
+              new eu.jsentinel.jcustos.authorization.api.roles.VersionBumpingRoleAssignmentStore(
+                  roles, new eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore()))
+          .build().policy());
+    }
+
+    @Test
+    @DisplayName("rules of the application: services() refuses, services(evaluator, roleStore) trusts the caller")
+    void applicationRules() {
+      DefaultWebAuthnCeremonyService ceremonies = over((tenant, subject) ->
+          evaluator.effectiveRule(Set.of()).mapError(Object::toString));
+
+      org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+          ceremonies::services);
+      assertTrue(ceremonies.services(evaluator, roles).build().evaluator() == evaluator);
+    }
+  }
+
+  @Nested
   @DisplayName("session reference, dummy key and suspension (Architecture 6.3, 6.7, 6.9)")
   class Hardening {
 
