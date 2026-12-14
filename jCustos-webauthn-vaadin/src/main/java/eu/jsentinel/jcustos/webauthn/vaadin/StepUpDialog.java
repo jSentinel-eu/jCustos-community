@@ -121,8 +121,12 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
   /** Scope of the step-up binding within the session. */
   static final String STEP_UP_SCOPE = "step-up-dialog";
 
-  /** Audit reason of the session ended because the security-key path locked during a step-up. */
-  public static final String REASON_LOCKED_OUT = "StepUpLockedOut";
+  /**
+   * Audit reason of the session ended because the security-key path locked during a step-up;
+   * the same value as {@link TotpStepUpForm#REASON_LOCKED_OUT}, so that both step-up paths
+   * report a lockout under one reason.
+   */
+  public static final String REASON_LOCKED_OUT = TotpStepUpForm.REASON_LOCKED_OUT;
 
   /** Test ID of the dialog. */
   public static final String DIALOG_ID = "step-up-dialog";
