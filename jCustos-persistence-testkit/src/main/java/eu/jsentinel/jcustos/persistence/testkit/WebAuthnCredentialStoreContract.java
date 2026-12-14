@@ -12,6 +12,7 @@ import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyStoreRefusal;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -432,7 +433,7 @@ public interface WebAuthnCredentialStoreContract {
         store.add(key(TenantId.DEFAULT, SubjectId.of("carol"), RP_ID, 3)),
         SecurityKeyStoreRefusal.CapacityExceeded.class);
     assertEquals(SecurityKeyStoreRefusal.CapacityExceeded.Scope.STORE, full.scope());
-    assertTrue(full.code().endsWith("-capacity-exceeded"), full.code());
+    assertTrue(full.code().endsWith(CapacityBound.CAPACITY_EXCEEDED_SUFFIX), full.code());
     assertEquals(Optional.of(first), store.find(TenantId.DEFAULT, RP_ID, first.credentialId()));
     assertEquals(Optional.of(second), store.find(TenantId.DEFAULT, RP_ID, second.credentialId()));
     store.remove(TenantId.DEFAULT, ALICE, RP_ID, first.credentialId(), 0).getOrThrow();

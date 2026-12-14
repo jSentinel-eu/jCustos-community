@@ -9,6 +9,7 @@ import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyStoreRefusal;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -290,7 +291,7 @@ public interface SecurityKeyAccountStateStoreContract {
     SecurityKeyStoreRefusal.CapacityExceeded full = refusal(
         store.createIfAbsent(initial(TenantId.DEFAULT, BOB, RP_ID, 2)),
         SecurityKeyStoreRefusal.CapacityExceeded.class);
-    assertTrue(full.code().endsWith("-capacity-exceeded"), full.code());
+    assertTrue(full.code().endsWith(CapacityBound.CAPACITY_EXCEEDED_SUFFIX), full.code());
     assertEquals(alice, created(store, initial(TenantId.DEFAULT, ALICE, RP_ID, 3)),
         "an existing account is still answered when the store is full");
     assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, BOB, RP_ID));

@@ -36,6 +36,14 @@ public final class CapacityBound {
   /** Default upper bound on the number of tracked keys for an attacker-keyed in-memory store. */
   public static final int DEFAULT_MAX_ENTRIES = 100_000;
 
+  /**
+   * Suffix every capacity-exceeded diagnostic code ends in; the persistence contract tests
+   * check a store's refusal code against it.
+   *
+   * @since 00.86.00
+   */
+  public static final String CAPACITY_EXCEEDED_SUFFIX = "-capacity-exceeded";
+
   private CapacityBound() {
   }
 
@@ -60,6 +68,6 @@ public final class CapacityBound {
    * @return {@code "<namespace>-capacity-exceeded"}
    */
   public static String capacityExceededCode(String namespace) {
-    return namespace + "-capacity-exceeded";
+    return namespace + CAPACITY_EXCEEDED_SUFFIX;
   }
 }

@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.credential.reset.ResetTokenRecord;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStatus;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
 import eu.jsentinel.jcustos.credential.token.TokenDigestRecord;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -181,7 +182,8 @@ public interface ResetTokenStoreContract {
     if (!(replaced instanceof Result.Failure<Integer, ResetTokenCapacityExceeded> refused)) {
       throw new AssertionError("a full store refuses, was " + replaced);
     }
-    assertTrue(refused.error().code().endsWith("-capacity-exceeded"), refused.error().code());
+    assertTrue(refused.error().code().endsWith(CapacityBound.CAPACITY_EXCEEDED_SUFFIX),
+        refused.error().code());
     assertTrue(store.findBySelector("a1").isEmpty(), "nothing was stored");
     assertEquals(ResetTokenStatus.ISSUED, statusOf(store, "b1"));
     assertEquals(ResetTokenStatus.ISSUED, statusOf(store, "c1"));

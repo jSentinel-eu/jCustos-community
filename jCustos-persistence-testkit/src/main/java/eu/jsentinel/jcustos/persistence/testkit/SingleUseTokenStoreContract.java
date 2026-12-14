@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.TokenCapacityExceeded;
 import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -204,7 +205,8 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
    */
   default TokenCapacityExceeded refusal(Result<Integer, TokenCapacityExceeded> result) {
     if (result instanceof Result.Failure<Integer, TokenCapacityExceeded> failure) {
-      assertTrue(failure.error().code().endsWith("-capacity-exceeded"), failure.error().code());
+      assertTrue(failure.error().code().endsWith(CapacityBound.CAPACITY_EXCEEDED_SUFFIX),
+          failure.error().code());
       return failure.error();
     }
     return fail("the store must refuse, was " + result);

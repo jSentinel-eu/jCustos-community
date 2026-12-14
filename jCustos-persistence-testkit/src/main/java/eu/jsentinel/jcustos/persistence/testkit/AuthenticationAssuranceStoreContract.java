@@ -13,6 +13,7 @@ import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -344,7 +345,7 @@ public interface AuthenticationAssuranceStoreContract {
     AssuranceStoreRefusal.CapacityExceeded full = refusal(store.recordProof(OTHER_SESSION,
         TenantId.DEFAULT, ALICE, proof(ProofMethod.PASSWORD, T0), T0),
         AssuranceStoreRefusal.CapacityExceeded.class);
-    assertTrue(full.code().endsWith("-capacity-exceeded"), full.code());
+    assertTrue(full.code().endsWith(CapacityBound.CAPACITY_EXCEEDED_SUFFIX), full.code());
     assertEquals(Optional.empty(), store.find(OTHER_SESSION));
     AuthenticationAssurance second = recorded(store, SESSION,
         proof(ProofMethod.SECURITY_KEY, T0.plusSeconds(1)));

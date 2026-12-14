@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.authentication.totp.TotpVerifier;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -343,7 +344,7 @@ public interface TotpCredentialStoreContract {
     TotpStoreRefusal.CapacityExceeded full = refusal(
         store.activate(activated(TenantId.DEFAULT, BOB, "e1")),
         TotpStoreRefusal.CapacityExceeded.class);
-    assertTrue(full.code().endsWith("-capacity-exceeded"), full.code());
+    assertTrue(full.code().endsWith(CapacityBound.CAPACITY_EXCEEDED_SUFFIX), full.code());
     assertEquals(Optional.of(alice), store.find(TenantId.DEFAULT, ALICE));
     assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, BOB));
     TotpCredentialRecord replaced = stored(store, activated(TenantId.DEFAULT, ALICE, "e2"));
