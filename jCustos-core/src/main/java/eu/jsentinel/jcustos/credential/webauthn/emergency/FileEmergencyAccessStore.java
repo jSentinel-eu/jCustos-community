@@ -102,6 +102,19 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
   /** The format version this store writes and reads. */
   static final String FORMAT_VERSION = "1";
 
+  // property names of the file format: render() writes them, parse() reads them back
+  private static final String FORMAT_KEY = "format";
+  private static final String PUK_PREFIX = "puk.";
+  private static final String COUNTER_PREFIX = "counter.";
+  private static final String FIELD_SEPARATOR = ".";
+  private static final String HASH_FIELD = "hash";
+  private static final String ISSUED_AT_FIELD = "issuedAt";
+  private static final String GENERATION_FIELD = "generation";
+  private static final String WINDOW_START_FIELD = "windowStart";
+  private static final String ATTEMPTS_FIELD = "attempts";
+  private static final String FAILURES_FIELD = "failures";
+  private static final String LOCKED_UNTIL_FIELD = "lockedUntil";
+
   private static final Set<PosixFilePermission> OWNER_RW =
       EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
   private static final Set<PosixFilePermission> OWNER_RWX = EnumSet.of(
@@ -419,19 +432,20 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
 
   private static String render(State state) {
     Map<String, String> lines = new LinkedHashMap<>();
-    lines.put("format", FORMAT_VERSION);
+    lines.put(FORMAT_KEY, FORMAT_VERSION);
     state.puks.forEach((tenant, puk) -> {
-      String prefix = "puk." + encode(tenant) + ".";
-      lines.put(prefix + "hash", puk.pukHash());
-      lines.put(prefix + "issuedAt", puk.issuedAt().toString());
-      lines.put(prefix + "generation", Integer.toString(puk.generation()));
+      String prefix = PUK_PREFIX + encode(tenant) + FIELD_SEPARATOR;
+      lines.put(prefix + HASH_FIELD, puk.pukHash());
+      lines.put(prefix + ISSUED_AT_FIELD, puk.issuedAt().toString());
+      lines.put(prefix + GENERATION_FIELD, Integer.toString(puk.generation()));
     });
     state.counters.forEach((key, counter) -> {
-      String prefix = "counter." + key + ".";
-      lines.put(prefix + "windowStart", counter.windowStart().toString());
-      lines.put(prefix + "attempts", Integer.toString(counter.attemptsInWindow()));
-      lines.put(prefix + "failures", Integer.toString(counter.consecutiveFailures()));
-      lines.put(prefix + "lockedUntil", counter.lockedUntil().map(Instant::toString).orElse(""));
+      String prefix = COUNTER_PREFIX + key + FIELD_SEPARATOR;
+      lines.put(prefix + WINDOW_START_FIELD, counter.windowStart().toString());
+      lines.put(prefix + ATTEMPTS_FIELD, Integer.toString(counter.attemptsInWindow()));
+      lines.put(prefix + FAILURES_FIELD, Integer.toString(counter.consecutiveFailures()));
+      lines.put(prefix + LOCKED_UNTIL_FIELD,
+          counter.lockedUntil().map(Instant::toString).orElse(""));
     });
     StringWriter out = new StringWriter();
     lines.forEach((name, value) -> out.append(escape(name)).append('=').append(escape(value))
@@ -458,32 +472,34 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
   }
 
   private void parse(Properties properties, State state) {
-    if (!FORMAT_VERSION.equals(properties.getProperty("format"))) {
+    if (!FORMAT_VERSION.equals(properties.getProperty(FORMAT_KEY))) {
       throw refused("it is not of format " + FORMAT_VERSION);
     }
     try {
       for (String name : properties.stringPropertyNames()) {
-        if (name.startsWith("puk.") && name.endsWith(".hash")) {
-          String encodedTenant = name.substring("puk.".length(), name.length() - ".hash".length());
-          String prefix = "puk." + encodedTenant + ".";
+        if (name.startsWith(PUK_PREFIX) && name.endsWith(FIELD_SEPARATOR + HASH_FIELD)) {
+          String encodedTenant = name.substring(PUK_PREFIX.length(),
+              name.length() - (FIELD_SEPARATOR + HASH_FIELD).length());
+          String prefix = PUK_PREFIX + encodedTenant + FIELD_SEPARATOR;
           TenantId tenant = TenantId.of(decode(encodedTenant));
           state.puks.put(tenant.value(), new EmergencyPukRecord(tenant,
               properties.getProperty(name),
-              Instant.parse(required(properties, prefix + "issuedAt")),
-              Integer.parseInt(required(properties, prefix + "generation"))));
-        } else if (name.startsWith("counter.") && name.endsWith(".windowStart")) {
-          String key = name.substring("counter.".length(),
-              name.length() - ".windowStart".length());
+              Instant.parse(required(properties, prefix + ISSUED_AT_FIELD)),
+              Integer.parseInt(required(properties, prefix + GENERATION_FIELD))));
+        } else if (name.startsWith(COUNTER_PREFIX)
+            && name.endsWith(FIELD_SEPARATOR + WINDOW_START_FIELD)) {
+          String key = name.substring(COUNTER_PREFIX.length(),
+              name.length() - (FIELD_SEPARATOR + WINDOW_START_FIELD).length());
           String[] parts = key.split("\\.", -1);
           if (parts.length != 2) {
             throw new IllegalArgumentException("counter key");
           }
-          String prefix = "counter." + key + ".";
-          String lockedUntil = required(properties, prefix + "lockedUntil");
+          String prefix = COUNTER_PREFIX + key + FIELD_SEPARATOR;
+          String lockedUntil = required(properties, prefix + LOCKED_UNTIL_FIELD);
           state.counters.put(key, new EmergencyAttemptCounter(TenantId.of(decode(parts[0])),
               decode(parts[1]), Instant.parse(properties.getProperty(name)),
-              Integer.parseInt(required(properties, prefix + "attempts")),
-              Integer.parseInt(required(properties, prefix + "failures")),
+              Integer.parseInt(required(properties, prefix + ATTEMPTS_FIELD)),
+              Integer.parseInt(required(properties, prefix + FAILURES_FIELD)),
               lockedUntil.isEmpty() ? Optional.empty() : Optional.of(Instant.parse(lockedUntil))));
         }
       }
