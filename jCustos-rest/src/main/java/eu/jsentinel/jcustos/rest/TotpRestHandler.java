@@ -264,6 +264,11 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
   /** JSON member of an error answer: the stable, machine-readable code. */
   public static final String FIELD_ERROR_CODE = "code";
 
+  /** Message of every throttled or unavailable answer; one text, so the answers do not differ. */
+  static final String MESSAGE_TRY_AGAIN_LATER = "try again later";
+  /** Message of an unknown TOTP endpoint. */
+  static final String MESSAGE_NO_SUCH_ENDPOINT = "no such TOTP endpoint";
+
   static final String HEADER_CONTENT_TYPE = "Content-Type";
   static final String HEADER_CACHE_CONTROL = "Cache-Control";
   static final String HEADER_ALLOW = "Allow";
@@ -346,7 +351,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
     response.header(HEADER_CACHE_CONTROL, NO_STORE);
     List<Route> candidates = candidatesOf(request.path());
     if (candidates.isEmpty()) {
-      problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, "no such TOTP endpoint");
+      problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, MESSAGE_NO_SUCH_ENDPOINT);
       return;
     }
     String method = String.valueOf(request.method()).toUpperCase(Locale.ROOT);
@@ -400,7 +405,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
           (subject, session) -> adminStatus(request, response));
       case ADMIN_RESET -> administered(request, response,
           (subject, session) -> adminReset(request, response, body, subject, session));
-      default -> problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, "no such TOTP endpoint");
+      default -> problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, MESSAGE_NO_SUCH_ENDPOINT);
     }
   }
 
@@ -493,7 +498,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
             logger().warn("{}: the subject resolver failed ({})", TotpVerificationError.UNAVAILABLE,
                 resolverFailure.getClass().getName());
             problem(out, HttpStatus.SERVICE_UNAVAILABLE, TotpVerificationError.UNAVAILABLE,
-                "try again later");
+                MESSAGE_TRY_AGAIN_LATER);
             return;
           }
           if (subject == null || subject.isEmpty()) {
@@ -537,7 +542,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
         () -> enrolment.credentialOf(tenant, SubjectId.of(subject.subjectId())));
     if (summary.isEmpty()) {
       problem(response, HttpStatus.SERVICE_UNAVAILABLE, TotpEnrolmentError.UNAVAILABLE,
-          "try again later");
+          MESSAGE_TRY_AGAIN_LATER);
       return;
     }
     StringBuilder json = new StringBuilder("{");
@@ -550,7 +555,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
     Optional<String> accountName = accountNameOf(subject);
     if (accountName.isEmpty()) {
       problem(response, HttpStatus.SERVICE_UNAVAILABLE, TotpEnrolmentError.UNAVAILABLE,
-          "try again later");
+          MESSAGE_TRY_AGAIN_LATER);
       return;
     }
     Optional<Result<TotpEnrolment, TotpEnrolmentError>> started =
@@ -1152,7 +1157,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       case TotpEnrolmentError.RemovalRefused ignored -> problem(response, status, error.code(),
           "the account's rule needs TOTP; an administrator resets it");
       case TotpEnrolmentError.Unavailable ignored -> problem(response, status, error.code(),
-          "try again later");
+          MESSAGE_TRY_AGAIN_LATER);
     }
   }
 
@@ -1177,7 +1182,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
         json(response, status, json.toString());
       }
       case TotpVerificationError.Unavailable ignored -> problem(response, status, error.code(),
-          "try again later");
+          MESSAGE_TRY_AGAIN_LATER);
     }
   }
 
@@ -1193,7 +1198,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       case TotpAdministrationError.NotEnrolled ignored -> problem(response, status, error.code(),
           "the account has no TOTP");
       case TotpAdministrationError.Unavailable ignored -> problem(response, status, error.code(),
-          "try again later");
+          MESSAGE_TRY_AGAIN_LATER);
     }
   }
 
@@ -1240,12 +1245,12 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
   private static void throttled(RestResponse response, String code, Duration retryAfter) {
     response.header(RestThrottleResponses.RETRY_AFTER,
         RestThrottleResponses.retryAfterValue(retryAfter));
-    problem(response, HttpStatus.TOO_MANY_REQUESTS, code, "try again later");
+    problem(response, HttpStatus.TOO_MANY_REQUESTS, code, MESSAGE_TRY_AGAIN_LATER);
   }
 
   private static void unavailable(RestResponse response) {
     problem(response, HttpStatus.SERVICE_UNAVAILABLE, TotpVerificationError.UNAVAILABLE,
-        "try again later");
+        MESSAGE_TRY_AGAIN_LATER);
   }
 
   private static void invalid(RestResponse response, String message) {

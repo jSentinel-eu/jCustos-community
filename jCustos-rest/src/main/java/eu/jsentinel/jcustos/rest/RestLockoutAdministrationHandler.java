@@ -141,6 +141,12 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   /** Error code of a method other than {@code GET} and {@code POST}: {@value}. */
   public static final String CODE_METHOD_NOT_ALLOWED = "lockout/method-not-allowed";
 
+  /* JSON field names of an error answer. */
+  static final String FIELD_CODE = "code";
+  static final String FIELD_MESSAGE = "message";
+  /** Message of a request whose tenant parameter is blank. */
+  static final String MESSAGE_TENANT_BLANK = "the tenant is blank";
+
   static final String HEADER_CONTENT_TYPE = "Content-Type";
   static final String HEADER_CACHE_CONTROL = "Cache-Control";
   static final String HEADER_ALLOW = "Allow";
@@ -214,7 +220,7 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     try {
       tenant = tenantOf(parameters);
     } catch (IllegalArgumentException invalidTenant) {
-      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, "the tenant is blank");
+      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, MESSAGE_TENANT_BLANK);
       return;
     }
     Result<Optional<SignInPath>, String> path = pathOf(parameters);
@@ -279,7 +285,7 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     try {
       tenant = tenantOf(parameters).orElse(null);
     } catch (IllegalArgumentException invalidTenant) {
-      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, "the tenant is blank");
+      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, MESSAGE_TENANT_BLANK);
       return;
     }
     Result<Optional<SignInPath>, String> path = pathOf(parameters);
@@ -386,8 +392,8 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   private static void problem(RestResponse response, HttpStatus status, String code,
                               String message) {
     StringBuilder json = new StringBuilder("{");
-    field(json, "code", code).append(',');
-    field(json, "message", message);
+    field(json, FIELD_CODE, code).append(',');
+    field(json, FIELD_MESSAGE, message);
     json.append('}');
     json(response, status, json.toString());
   }
