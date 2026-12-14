@@ -31,10 +31,13 @@ import eu.jsentinel.jcustos.authentication.assurance.StepUpCheck;
 import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authentication.assurance.StepUpService;
 import eu.jsentinel.jcustos.authentication.assurance.StoreBackedStepUpService;
+import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.webauthn.AuthenticationRequest;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
@@ -45,6 +48,12 @@ import eu.jsentinel.jcustos.credential.webauthn.RegistrationRequest;
 import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService;
+import eu.jsentinel.jcustos.credential.webauthn.account.SecurityKeyAccountService;
+import eu.jsentinel.jcustos.credential.webauthn.account.SecurityKeyAdministration;
+import eu.jsentinel.jcustos.credential.webauthn.enrolment.EnrolmentLinkRedemption;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeError;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryRedemption;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
@@ -53,6 +62,7 @@ import eu.jsentinel.jcustos.rest.HttpStatusDecisionMapper;
 import eu.jsentinel.jcustos.rest.RestAuditCorrelation;
 import eu.jsentinel.jcustos.rest.RestAuthenticationAssurance;
 import eu.jsentinel.jcustos.rest.RestAuthenticationFilter;
+import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 import eu.jsentinel.jcustos.rest.RestClientAddress;
 import eu.jsentinel.jcustos.rest.RestDecisionContext;
 import eu.jsentinel.jcustos.rest.RestHandler;
@@ -72,6 +82,9 @@ import eu.jsentinel.jcustos.webauthn.FreshProofCheck;
 
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -79,16 +92,20 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
- * The WebAuthn ceremony endpoints over REST (00.86.00, S10a; Architecture-WebAuthn 5.1-5.4,
+ * The WebAuthn endpoints over REST (00.86.00, S10a and S10b; Architecture-WebAuthn 5.1-5.8,
  * 6.7, 6.10, 7.2): registration of a key from a signed-in session, sign-in with a key - as second
- * factor after the password or without a password - and the step-up of a signed-in session.
+ * factor after the password or without a password - and the step-up of a signed-in session;
+ * since S10b also the own keys, recovery codes, enrolment links and the administration of other
+ * accounts' keys.
  *
  * <p><strong>Endpoints.</strong> Paths are relative to the mount path
- * ({@value #DEFAULT_MOUNT_PATH} unless configured); every endpoint takes {@code POST} with a JSON
- * object ({@code Content-Type: application/json}) and answers JSON with
- * {@code Cache-Control: no-store}:</p>
+ * ({@value #DEFAULT_MOUNT_PATH} unless configured); every ceremony endpoint takes {@code POST}
+ * with a JSON object ({@code Content-Type: application/json}), and every endpoint answers JSON
+ * with {@code Cache-Control: no-store}:</p>
  * <table>
  *   <caption>Endpoints</caption>
  *   <tr><th>Path</th><th>Body</th><th>Answer</th><th>Needs</th></tr>
@@ -174,6 +191,77 @@ import java.util.Set;
  *       ({@code 413}) before they are parsed.</li>
  * </ul>
  *
+ * <p><strong>Key management, recovery codes, enrolment links and administration</strong>
+ * (00.86.00, S10b; Architecture-WebAuthn 4.4, 4.5, 5.6-5.8, 7.2). Further endpoints, each
+ * offered only when its service is configured:</p>
+ * <table>
+ *   <caption>Management endpoints</caption>
+ *   <tr><th>Method and path</th><th>Body</th><th>Answer</th><th>Needs</th></tr>
+ *   <tr><td>{@code GET} {@value #PATH_CREDENTIALS}</td><td>-</td>
+ *       <td>{@code 200} the own keys and the standing</td><td>signed in</td></tr>
+ *   <tr><td>{@code PATCH} {@value #PATH_CREDENTIALS}{@code /{keyRef}}</td>
+ *       <td>{@code {"label"}}</td><td>{@code 200} the key</td><td>signed in</td></tr>
+ *   <tr><td>{@code DELETE} {@value #PATH_CREDENTIALS}{@code /{keyRef}}</td><td>-</td>
+ *       <td>{@code 200} the removal; {@code 409} for the last required key</td>
+ *       <td>signed in, fresh second factor</td></tr>
+ *   <tr><td>{@code GET} {@value #PATH_RECOVERY_CODES}</td><td>-</td>
+ *       <td>{@code 200} the remaining codes</td><td>signed in</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_RECOVERY_CODES}</td><td>{@code {}}</td>
+ *       <td>{@code 201} a new generation, shown once</td><td>signed in, fresh second factor</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_RECOVERY}</td>
+ *       <td>{@code {"interimToken", "recoveryCode"}}</td><td>{@code 200} token pair</td>
+ *       <td>the interim token of the password login</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_ENROLMENT}</td><td>{@code {"token", "password"?}}</td>
+ *       <td>{@code 200} an enrolment token</td><td>the enrolment link</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_ENROLMENT_REGISTRATION_OPTIONS}</td>
+ *       <td>{@code {"enrolmentToken", "displayName"?}}</td><td>{@code 200} options</td>
+ *       <td>the enrolment token</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_ENROLMENT_REGISTRATION}</td>
+ *       <td>{@code {"enrolmentToken", "ceremonyId", "credential"}}</td>
+ *       <td>{@code 201} the key</td><td>the enrolment token</td></tr>
+ *   <tr><td>{@code GET} {@value #PATH_ADMIN}{@code ?user=}</td><td>-</td>
+ *       <td>{@code 200} the account's keys</td><td>{@value SecurityKeyAdministration#PERMISSION}</td></tr>
+ *   <tr><td>{@code DELETE} {@value #PATH_ADMIN}{@code /{keyRef}?user=}</td>
+ *       <td>{@code {"reason"}}</td><td>{@code 200} the removal; {@code 409} for the last
+ *       required key</td><td>{@value SecurityKeyAdministration#PERMISSION}, fresh key</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_ADMIN_RESET}{@code ?user=}</td>
+ *       <td>{@code {"reason"}}</td><td>{@code 200} the reset with the enrolment link</td>
+ *       <td>{@value SecurityKeyAdministration#PERMISSION}, fresh key</td></tr>
+ *   <tr><td>{@code POST} {@value #PATH_ADMIN_ENROLMENT_LINK}{@code ?user=}</td>
+ *       <td>{@code {"reason"}}</td><td>{@code 201} the enrolment link</td>
+ *       <td>{@value SecurityKeyAdministration#PERMISSION}, fresh key</td></tr>
+ * </table>
+ * <ul>
+ *   <li><strong>Own keys</strong> ({@link Builder#keyManagement}) work on the subject of the
+ *       session only - a key is named by its {@code keyRef} (the hashed reference, never the
+ *       credential id), and a key of another account is {@code 404} (CWE-639). The last key
+ *       that meets a requirement, and the last key of a passwordless account, are refused with
+ *       {@code 409} ({@code webauthn/last-required-key}, {@code webauthn/last-passwordless-key});
+ *       only the administrative reset takes them (Architecture 5.6).</li>
+ *   <li><strong>Fresh proof.</strong> A change that needs a fresh proof of the session and finds
+ *       none is answered {@code 401} with {@code WWW-Authenticate: StepUp method="..."} - the
+ *       method of the requirement. The client confirms the session with
+ *       {@value #PATH_STEP_UP_OPTIONS} and {@value #PATH_STEP_UP} and repeats the request: the
+ *       services find the proof under {@link RestAuthenticationAssurance#sessionKey}, so they
+ *       must check over the assurance store of {@link Builder#assurance}.</li>
+ *   <li><strong>Recovery codes</strong> ({@link Builder#recoveryCodes}): a new generation is
+ *       answered once and never again; {@value #PATH_RECOVERY} redeems a code in place of the
+ *       key after the password - on the recovery-code path with its own counter - and every
+ *       refused code counts against the interim token like a refused key.</li>
+ *   <li><strong>Enrolment links</strong> ({@link Builder#enrolment}): redeeming the link (with
+ *       the account's password when it has one, open point 10) consumes it and answers a
+ *       short-lived enrolment token ({@value #ENROLMENT_SESSION_TTL_MINUTES} minutes at most,
+ *       never beyond the link's own expiry). The token admits registrations of kind
+ *       {@code ENROLMENT} for that account and nothing else; it ends when the account holds the
+ *       keys its rule demands. Enrolment tokens live in this handler's memory, per node.</li>
+ *   <li><strong>Administration</strong> ({@link Builder#administration}): every request passes the
+ *       application's {@link RestAuthorizationFilter} against
+ *       {@code @RequiresPermission(}{@value SecurityKeyAdministration#PERMISSION}{@code )}
+ *       first; the four-eyes rule, the administrator's fresh key and the mandatory reason are
+ *       those of {@link SecurityKeyAdministration}. An issued enrolment link is in the answer
+ *       once; the handler keeps no copy.</li>
+ * </ul>
+ *
  * <p><strong>Error answers</strong> are {@code {"code": ..., "message": ...}}. Codes of this
  * handler: {@value #CODE_INVALID_REQUEST} ({@code 400}), {@value #CODE_NOT_FOUND}
  * ({@code 404}, also for an endpoint whose services are not configured),
@@ -184,6 +272,9 @@ import java.util.Set;
  * {@value RestSecondFactorTokens#CODE_REJECTED} ({@code 401}), {@code webauthn/throttled}
  * ({@code 429}), {@code webauthn/unavailable} ({@code 503}). A refused registration carries the
  * code of its {@link CeremonyError}; {@link #registrationStatus(CeremonyError)} gives its status.
+ * The management endpoints answer the codes of {@code KeyChangeError}, {@code RecoveryCodeError},
+ * {@code EnrolmentRedemptionError} and {@code KeyAdministrationError}, plus
+ * {@value #CODE_ENROLMENT_TOKEN_REJECTED} ({@code 403}).
  * A request without a subject is answered by the {@link RestAuthenticationFilter} through the
  * published decision mapper ({@code 401}, {@code WWW-Authenticate: Bearer}).</p>
  *
@@ -218,6 +309,33 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   public static final String PATH_STEP_UP_OPTIONS = "/step-up/options";
   /** Step-up finish. */
   public static final String PATH_STEP_UP = "/step-up";
+  /** The own keys ({@code GET}); one of them below it ({@code PATCH}, {@code DELETE}). */
+  public static final String PATH_CREDENTIALS = "/credentials";
+  /** The own recovery codes: how many remain ({@code GET}), a new generation ({@code POST}). */
+  public static final String PATH_RECOVERY_CODES = "/recovery-codes";
+  /** Sign-in with a recovery code in place of the key, after the password. */
+  public static final String PATH_RECOVERY = "/recovery";
+  /** Redemption of an enrolment link. */
+  public static final String PATH_ENROLMENT = "/enrolment";
+  /** Registration options of an enrolment. */
+  public static final String PATH_ENROLMENT_REGISTRATION_OPTIONS =
+      "/enrolment/registration/options";
+  /** Registration finish of an enrolment. */
+  public static final String PATH_ENROLMENT_REGISTRATION = "/enrolment/registration";
+  /** The keys of an account ({@code GET}); one of them below it ({@code DELETE}). */
+  public static final String PATH_ADMIN = "/admin/security-keys";
+  /** The administrative reset of all keys of an account. */
+  public static final String PATH_ADMIN_RESET = PATH_ADMIN + "/reset";
+  /** An enrolment link for an account, without removing a key. */
+  public static final String PATH_ADMIN_ENROLMENT_LINK = PATH_ADMIN + "/enrolment-link";
+
+  /** Query parameter of the administration: the account concerned. */
+  public static final String PARAM_USER = "user";
+
+  /** The longest an enrolment token is valid, in minutes: {@value}. */
+  public static final int ENROLMENT_SESSION_TTL_MINUTES = 15;
+  /** Upper bound on the open enrolment tokens of a handler: {@value}. */
+  public static final int MAX_ENROLMENT_SESSIONS = 10_000;
 
   /** The largest request body read: {@value} bytes. */
   public static final int MAX_BODY_BYTES = 64 * 1024;
@@ -238,6 +356,8 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   public static final String CODE_STEP_UP_UNMET = "webauthn/step-up-unmet";
   /** A failed step-up reached the lockout of the security-key path; the session is ended. */
   public static final String CODE_SESSION_ENDED = "webauthn/session-ended";
+  /** An enrolment token that is unknown, expired or ended. */
+  public static final String CODE_ENROLMENT_TOKEN_REJECTED = "webauthn/enrolment-token-rejected";
 
   /** JSON member: the handle of a ceremony. */
   public static final String FIELD_CEREMONY_ID = "ceremonyId";
@@ -251,6 +371,25 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   public static final String FIELD_DISPLAY_NAME = "displayName";
   /** JSON member: the step-up method of the requirement. */
   public static final String FIELD_METHOD = "method";
+  /** JSON member: the new label of a key. */
+  public static final String FIELD_LABEL = "label";
+  /** JSON member: the recovery code presented in place of the key. */
+  public static final String FIELD_RECOVERY_CODE = "recoveryCode";
+  /** JSON member: the enrolment link token. */
+  public static final String FIELD_TOKEN = "token";
+  /** JSON member: the account's password presented with an enrolment link. */
+  public static final String FIELD_PASSWORD = "password";
+  /** JSON member: the enrolment token a redeemed link answers. */
+  public static final String FIELD_ENROLMENT_TOKEN = "enrolmentToken";
+  /** JSON member: the reason of an administrative change. */
+  public static final String FIELD_REASON = "reason";
+  /** JSON member of a recovery sign-in: how many codes of the generation remain. */
+  public static final String FIELD_RECOVERY_CODES_REMAINING = "recoveryCodesRemaining";
+  /** JSON member of a recovery sign-in: whether so few codes remain that new ones are due. */
+  public static final String FIELD_RECOVERY_CODES_RUNNING_LOW = "recoveryCodesRunningLow";
+
+  /** The longest recovery code read: {@value} characters. */
+  static final int MAX_RECOVERY_CODE_LENGTH = 64;
 
   static final String FIELD_CODE = "code";
   static final String FIELD_MESSAGE = "message";
@@ -259,6 +398,9 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   static final String HEADER_ALLOW = "Allow";
   static final String NO_STORE = "no-store";
   static final String METHOD_POST = "POST";
+  static final String METHOD_GET = "GET";
+  static final String METHOD_PATCH = "PATCH";
+  static final String METHOD_DELETE = "DELETE";
   static final String MFA = "MFA";
   static final String REAUTH = PolicyDecision.StepUpMethod.REAUTH.name();
 
@@ -285,6 +427,12 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   private final StepUpRequirement stepUpRequirement;
   private final SignInHook signInHook;
   private final SecureRandom random;
+  private final RecoveryCodeService recoveryCodes;
+  private final Function<SubjectId, String> usernames;
+  private final AccountEndpoints accountEndpoints;
+  private final EnrolmentEndpoints enrolmentEndpoints;
+  private final AdministrationEndpoints administrationEndpoints;
+  private final RestAuthorizationFilter administrationFilter;
 
   private WebAuthnRestHandler(Builder builder) {
     this.ceremonies = builder.ceremonies;
@@ -300,6 +448,21 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     this.stepUpRequirement = builder.stepUpRequirement;
     this.signInHook = builder.signInHook;
     this.random = builder.random;
+    this.recoveryCodes = builder.recoveryCodes;
+    this.usernames = builder.usernames;
+    this.accountEndpoints = builder.accounts == null && builder.recoveryCodes == null
+        ? null
+        : new AccountEndpoints(builder.tenant, builder.accounts, builder.recoveryCodes);
+    this.enrolmentEndpoints = builder.enrolment == null || builder.accounts == null
+        ? null
+        : new EnrolmentEndpoints(builder.ceremonies, builder.enrolment, builder.accounts,
+            builder.tenant, builder.origin, new EnrolmentSessions(builder.random, Clock.systemUTC(),
+                Duration.ofMinutes(ENROLMENT_SESSION_TTL_MINUTES),
+                MAX_ENROLMENT_SESSIONS));
+    this.administrationEndpoints = builder.administration == null
+        ? null
+        : new AdministrationEndpoints(builder.administration, builder.tenant);
+    this.administrationFilter = builder.administrationFilter;
   }
 
   /**
@@ -347,42 +510,39 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
 
   private void dispatch(RestRequest request, RestResponse response) {
     response.header(HEADER_CACHE_CONTROL, NO_STORE);
-    Optional<Route> route = routeOf(request.path());
-    if (route.isEmpty() || !offered(route.get())) {
+    List<Match> candidates = candidatesOf(request.path());
+    if (candidates.isEmpty()) {
       problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND, "no such WebAuthn endpoint");
       return;
     }
-    if (!METHOD_POST.equalsIgnoreCase(String.valueOf(request.method()))) {
-      response.header(HEADER_ALLOW, METHOD_POST);
+    String method = String.valueOf(request.method()).toUpperCase(Locale.ROOT);
+    Optional<Match> chosen = chosen(candidates, method);
+    if (chosen.isEmpty()) {
+      String allowed = String.join(", ", candidates.stream()
+          .map(candidate -> candidate.route().method).distinct().sorted().toList());
+      response.header(HEADER_ALLOW, allowed);
       problem(response, HttpStatus.METHOD_NOT_ALLOWED, CODE_METHOD_NOT_ALLOWED,
-          "the WebAuthn endpoints take POST");
+          "this WebAuthn endpoint takes " + allowed);
       return;
     }
-    // CSRF (CWE-352, Architecture 6.10): every endpoint changes state
+    Match match = chosen.get();
+    // CSRF (CWE-352, Architecture 6.10): every state-changing endpoint; the guard lets the safe
+    // methods pass
     if (!guard.allow(request, response)) {
       return;
     }
-    if (!declaresJson(request)) {
-      problem(response, HttpStatus.UNSUPPORTED_MEDIA_TYPE, CODE_UNSUPPORTED_MEDIA_TYPE,
-          "send the body as " + MediaType.APPLICATION_JSON.mime());
+    Optional<Map<String, Object>> body = match.route().takesBody()
+        ? bodyOf(request, response)
+        : Optional.of(Map.of());
+    if (body.isEmpty()) {
       return;
     }
-    byte[] bytes = request instanceof BodyRestRequest withBody ? withBody.bodyBytes() : new byte[0];
-    if (bytes.length > MAX_BODY_BYTES) {
-      problem(response, HttpStatus.CONTENT_TOO_LARGE, CODE_REQUEST_TOO_LARGE,
-          "the body exceeds " + MAX_BODY_BYTES + " bytes");
-      return;
-    }
-    String text = new String(bytes, StandardCharsets.UTF_8);
-    Result<Map<String, Object>, String> parsed = text.isBlank()
-        ? Result.success(Map.of())
-        : BoundedJson.parseObject(text);
-    if (parsed.isFailure()) {
-      invalid(response, "the body is not a JSON object");
-      return;
-    }
-    Map<String, Object> body = parsed.getOrThrow();
-    switch (route.get()) {
+    route(request, response, match, body.get());
+  }
+
+  private void route(RestRequest request, RestResponse response, Match match,
+                     Map<String, Object> body) {
+    switch (match.route()) {
       case REGISTRATION_OPTIONS -> signedIn(request, response,
           (subject, session) -> registrationOptions(request, response, body, subject, session));
       case REGISTRATION -> signedIn(request, response,
@@ -393,22 +553,100 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
           (subject, session) -> stepUpOptions(request, response, subject, session));
       case STEP_UP -> signedIn(request, response,
           (subject, session) -> stepUpFinish(request, response, body, subject, session));
+      case CREDENTIALS -> signedIn(request, response,
+          (subject, session) -> accountEndpoints.list(response, subject));
+      case CREDENTIAL_RENAME -> signedIn(request, response,
+          (subject, session) -> accountEndpoints.rename(response, body, subject, match.ref()));
+      case CREDENTIAL_REMOVE -> signedIn(request, response,
+          (subject, session) -> accountEndpoints.remove(response, subject, session, match.ref()));
+      case RECOVERY_CODES_STATUS -> signedIn(request, response,
+          (subject, session) -> accountEndpoints.recoveryStatus(response, subject));
+      case RECOVERY_CODES -> signedIn(request, response,
+          (subject, session) -> accountEndpoints.regenerate(response, subject, session));
+      case RECOVERY -> recovery(request, response, body);
+      case ENROLMENT -> enrolmentEndpoints.redeem(request, response, body);
+      case ENROLMENT_REGISTRATION_OPTIONS ->
+          enrolmentEndpoints.registrationOptions(request, response, body);
+      case ENROLMENT_REGISTRATION -> enrolmentEndpoints.registration(request, response, body);
+      case ADMIN_OVERVIEW -> administered(request, response,
+          (subject, session) -> administrationEndpoints.overview(request, response));
+      case ADMIN_REMOVE -> administered(request, response,
+          (subject, session) -> administrationEndpoints.remove(request, response, body, subject,
+              session, match.ref()));
+      case ADMIN_RESET -> administered(request, response,
+          (subject, session) -> administrationEndpoints.reset(request, response, body, subject,
+              session));
+      case ADMIN_ENROLMENT_LINK -> administered(request, response,
+          (subject, session) -> administrationEndpoints.enrolmentLink(request, response, body,
+              subject, session));
       default -> problem(response, HttpStatus.NOT_FOUND, CODE_NOT_FOUND,
           "no such WebAuthn endpoint");
     }
   }
 
-  private Optional<Route> routeOf(String path) {
-    if (path == null || !path.startsWith(mountPath)) {
+  /** Reads the JSON object of a request that takes a body; empty when it was answered. */
+  private static Optional<Map<String, Object>> bodyOf(RestRequest request,
+                                                      RestResponse response) {
+    if (!declaresJson(request)) {
+      problem(response, HttpStatus.UNSUPPORTED_MEDIA_TYPE, CODE_UNSUPPORTED_MEDIA_TYPE,
+          "send the body as " + MediaType.APPLICATION_JSON.mime());
       return Optional.empty();
     }
+    byte[] bytes = request instanceof BodyRestRequest withBody ? withBody.bodyBytes() : new byte[0];
+    if (bytes.length > MAX_BODY_BYTES) {
+      problem(response, HttpStatus.CONTENT_TOO_LARGE, CODE_REQUEST_TOO_LARGE,
+          "the body exceeds " + MAX_BODY_BYTES + " bytes");
+      return Optional.empty();
+    }
+    String text = new String(bytes, StandardCharsets.UTF_8);
+    Result<Map<String, Object>, String> parsed = text.isBlank()
+        ? Result.success(Map.of())
+        : BoundedJson.parseObject(text);
+    if (parsed.isFailure()) {
+      invalid(response, "the body is not a JSON object");
+      return Optional.empty();
+    }
+    return Optional.of(parsed.getOrThrow());
+  }
+
+  /** A route and, for a route below a key, the {@code keyRef} the path names. */
+  private record Match(Route route, String ref) {
+  }
+
+  /** The offered routes whose path matches, whatever their method. */
+  private List<Match> candidatesOf(String path) {
+    if (path == null || !path.startsWith(mountPath)) {
+      return List.of();
+    }
     String relative = path.substring(mountPath.length());
+    List<Match> matches = new ArrayList<>();
     for (Route route : Route.values()) {
-      if (route.path.equals(relative)) {
-        return Optional.of(route);
+      if (!offered(route)) {
+        continue;
+      }
+      if (!route.keyed && route.path.equals(relative)) {
+        matches.add(new Match(route, null));
+      } else if (route.keyed && relative.startsWith(route.path + "/")) {
+        String ref = relative.substring(route.path.length() + 1);
+        if (!ref.isEmpty() && ref.indexOf('/') < 0) {
+          matches.add(new Match(route, ref));
+        }
       }
     }
-    return Optional.empty();
+    return matches;
+  }
+
+  /** The candidate for the method; a fixed path wins over a key below a path. */
+  private static Optional<Match> chosen(List<Match> candidates, String method) {
+    Optional<Match> fixed = candidates.stream()
+        .filter(candidate -> !candidate.route().keyed && candidate.route().method.equals(method))
+        .findFirst();
+    if (fixed.isPresent()) {
+      return fixed;
+    }
+    return candidates.stream()
+        .filter(candidate -> candidate.route().method.equals(method))
+        .findFirst();
   }
 
   private boolean offered(Route route) {
@@ -416,6 +654,15 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       case REGISTRATION_OPTIONS, REGISTRATION -> subjects != null;
       case AUTHENTICATION_OPTIONS, AUTHENTICATION -> tokens != null;
       case STEP_UP_OPTIONS, STEP_UP -> subjects != null && stepUp != null;
+      case CREDENTIALS, CREDENTIAL_RENAME, CREDENTIAL_REMOVE ->
+          subjects != null && accountEndpoints != null && accountEndpoints.managesKeys();
+      case RECOVERY_CODES_STATUS, RECOVERY_CODES ->
+          subjects != null && accountEndpoints != null && accountEndpoints.managesRecoveryCodes();
+      case RECOVERY -> tokens != null && interim != null && recoveryCodes != null;
+      case ENROLMENT, ENROLMENT_REGISTRATION_OPTIONS, ENROLMENT_REGISTRATION ->
+          enrolmentEndpoints != null;
+      case ADMIN_OVERVIEW, ADMIN_REMOVE, ADMIN_RESET, ADMIN_ENROLMENT_LINK ->
+          subjects != null && administrationEndpoints != null && administrationFilter != null;
     };
   }
 
@@ -468,6 +715,27 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
           }
           work.run(subject.get(), session.get());
         });
+  }
+
+  /**
+   * Runs {@code work} for an administrator: the application's authorisation filter decides
+   * {@code @RequiresPermission(SecurityKeyAdministration.PERMISSION)} first, then the request
+   * needs a subject and a session like every signed-in endpoint.
+   */
+  private void administered(RestRequest request, RestResponse response, SignedInWork work) {
+    administrationFilter.authorizeAndHandle(request, response,
+        (filtered, out) -> signedIn(filtered, out, work), AdministrationAccess.class);
+  }
+
+  /**
+   * The secured element of the administration endpoints: the filter reads the permission from
+   * it, as it reads it from a handler class.
+   */
+  @RequiresPermission(SecurityKeyAdministration.PERMISSION)
+  static final class AdministrationAccess {
+    private AdministrationAccess() {
+      throw new AssertionError("no instances");
+    }
   }
 
   private void registrationOptions(RestRequest request, RestResponse response,
@@ -722,6 +990,91 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   }
 
   /**
+   * A recovery code in place of the key, after the password (Architecture 5.7): the interim
+   * token names the account, the code is checked for that account only on the recovery-code
+   * path with its own counter, and a refused code counts against the interim token like a
+   * refused key. The code is consumed when the service accepts it; should the interim token be
+   * gone by then, the code stays used and the holder signs in again (fail closed).
+   */
+  private void recovery(RestRequest request, RestResponse response, Map<String, Object> body) {
+    if (!(body.get(RestSecondFactorTokens.FIELD_INTERIM_TOKEN) instanceof String token)
+        || token.isBlank()) {
+      invalid(response, RestSecondFactorTokens.FIELD_INTERIM_TOKEN + " is required");
+      return;
+    }
+    if (!(body.get(FIELD_RECOVERY_CODE) instanceof String code) || code.isBlank()
+        || code.length() > MAX_RECOVERY_CODE_LENGTH) {
+      invalid(response, FIELD_RECOVERY_CODE + " is required, at most " + MAX_RECOVERY_CODE_LENGTH
+          + " characters");
+      return;
+    }
+    Optional<RestSecondFactorTokens.Pending> pending = pendingOf(response, token);
+    if (pending.isEmpty()) {
+      return;
+    }
+    SubjectId account = pending.get().subject();
+    String clientAddress = RestClientAddress.resolve(request).orElse(null);
+    String username = usernames.apply(account);
+    if (username == null || username.isBlank()) {
+      logger().warn("{}: no user name for the account of the interim token",
+          RecoveryCodeError.UNAVAILABLE);
+      problem(response, HttpStatus.SERVICE_UNAVAILABLE, RecoveryCodeError.UNAVAILABLE,
+          "try again later");
+      return;
+    }
+    SecretValue presented = SecretValue.ofString(code);
+    Result<RecoveryRedemption, RecoveryCodeError> redeemed;
+    try {
+      redeemed = recoveryCodes.redeem(tenant, account,
+          LoginAttemptContext.now(username, clientAddress, null), presented);
+    } catch (RuntimeException serviceFailure) {
+      logger().warn("{}: the recovery code could not be checked ({})",
+          RecoveryCodeError.UNAVAILABLE, serviceFailure.getClass().getName());
+      redeemed = Result.failure(new RecoveryCodeError.Unavailable());
+    } finally {
+      presented.destroy();
+    }
+    if (redeemed instanceof Result.Failure<RecoveryRedemption, RecoveryCodeError> refused) {
+      switch (refused.error()) {
+        case RecoveryCodeError.Throttled throttled -> throttled(response, throttled.code(),
+            throttled.retryAfter());
+        case RecoveryCodeError.Unavailable unavailable -> problem(response,
+            HttpStatus.SERVICE_UNAVAILABLE, unavailable.code(), "try again later");
+        default -> {
+          // Architecture 5.2, 5.7: the password was right and the code is not
+          interim.recordFailure(pending.get(), ProofMethod.RECOVERY_CODE,
+              RecoveryCodeError.REJECTED, clientAddress);
+          problemWithChallenge(response, HttpStatus.UNAUTHORIZED, RecoveryCodeError.REJECTED,
+              "the recovery code was not accepted", secondFactorChallenge());
+        }
+      }
+      return;
+    }
+    RecoveryRedemption redemption = redeemed.getOrThrow();
+    if (!redemption.subject().equals(account) || !redemption.tenant().equals(tenant)) {
+      // never expected: the service checks the code of the account it was given
+      logger().error("recovery-code/account-mismatch: a code was redeemed for another account "
+          + "than the interim token's");
+      problemWithChallenge(response, HttpStatus.UNAUTHORIZED, RecoveryCodeError.REJECTED,
+          "the recovery code was not accepted", secondFactorChallenge());
+      return;
+    }
+    Result<RestSecondFactorTokens.Pending, String> taken = interim.redeem(token);
+    if (taken instanceof Result.Failure<RestSecondFactorTokens.Pending, String> refused) {
+      interimProblem(response, refused.error());
+      return;
+    }
+    signIn(response, account, List.of(
+            AuthenticationProof.password(pending.get().passwordVerifiedAt()), redemption.proof()),
+        json -> {
+          json.append(",\"").append(FIELD_RECOVERY_CODES_REMAINING).append("\":")
+              .append(redemption.remaining());
+          json.append(",\"").append(FIELD_RECOVERY_CODES_RUNNING_LOW).append("\":")
+              .append(redemption.runningLow());
+        });
+  }
+
+  /**
    * Whether a refused second factor is a failed key, counted against the interim token and
    * audited as {@code SecondFactorFailedAfterPassword}. A throttle and an unavailable store
    * judged no key: counting them would use up the token's failure budget, and report the
@@ -735,6 +1088,15 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
 
   /** Issues the token pair, opens the application's session and records its proofs; fails closed. */
   private void signIn(RestResponse response, SubjectId subject, List<AuthenticationProof> proofs) {
+    signIn(response, subject, proofs, json -> { });
+  }
+
+  /**
+   * As {@link #signIn(RestResponse, SubjectId, List)}; {@code extra} appends further members,
+   * each starting with a comma, to the answer.
+   */
+  private void signIn(RestResponse response, SubjectId subject, List<AuthenticationProof> proofs,
+                      Consumer<StringBuilder> extra) {
     TokenService.TokenPair pair;
     try {
       pair = tokens.issue(subject);
@@ -783,6 +1145,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     member(json, "accessExpiresAt", pair.accessExpiresAt().toString()).append(',');
     member(json, "refreshToken", pair.refreshToken()).append(',');
     member(json, "refreshExpiresAt", pair.refreshExpiresAt().toString());
+    extra.accept(json);
     json.append('}');
     json(response, HttpStatus.OK, json.toString());
   }
@@ -931,10 +1294,10 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   }
 
   /** The ceremony handle and the credential of a finish request. */
-  private record Answer(String handle, String credentialJson) {
+  record Answer(String handle, String credentialJson) {
   }
 
-  private static Optional<Answer> answerOf(RestResponse response, Map<String, Object> body) {
+  static Optional<Answer> answerOf(RestResponse response, Map<String, Object> body) {
     if (!(body.get(FIELD_CEREMONY_ID) instanceof String handle) || handle.isBlank()) {
       invalid(response, FIELD_CEREMONY_ID + " is required");
       return Optional.empty();
@@ -946,7 +1309,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     return Optional.of(new Answer(handle, JsonText.write(credential)));
   }
 
-  private static Optional<CeremonyId> ceremonyIdOf(RestResponse response, String handle) {
+  static Optional<CeremonyId> ceremonyIdOf(RestResponse response, String handle) {
     try {
       return Optional.of(new CeremonyId(handle));
     } catch (IllegalArgumentException notAnId) {
@@ -996,7 +1359,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     return HttpStatusDecisionMapper.STEP_UP_SCHEME + " method=\"" + REAUTH + "\"";
   }
 
-  private static void options(RestResponse response, String handle, CeremonyOptions options,
+  static void options(RestResponse response, String handle, CeremonyOptions options,
                               String method) {
     StringBuilder json = new StringBuilder("{");
     member(json, FIELD_CEREMONY_ID, handle).append(',');
@@ -1050,7 +1413,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     };
   }
 
-  private void registrationProblem(RestResponse response, CeremonyError error) {
+  static void registrationProblem(RestResponse response, CeremonyError error) {
     HttpStatus status = registrationStatus(error);
     switch (error) {
       case CeremonyError.Throttled throttled -> throttled(response, throttled);
@@ -1086,17 +1449,27 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
   }
 
   private static void throttled(RestResponse response, CeremonyError.Throttled throttled) {
-    response.header(RestThrottleResponses.RETRY_AFTER,
-        RestThrottleResponses.retryAfterValue(throttled.retryAfter()));
-    problem(response, HttpStatus.TOO_MANY_REQUESTS, throttled.code(), "try again later");
+    throttled(response, throttled.code(), throttled.retryAfter());
   }
 
-  private static void unavailable(RestResponse response) {
+  /** {@code 429} with {@code Retry-After}. */
+  static void throttled(RestResponse response, String code, Duration retryAfter) {
+    response.header(RestThrottleResponses.RETRY_AFTER,
+        RestThrottleResponses.retryAfterValue(retryAfter));
+    problem(response, HttpStatus.TOO_MANY_REQUESTS, code, "try again later");
+  }
+
+  /** {@code WWW-Authenticate: StepUp method="..."} for a step-up {@code method}. */
+  static String stepUpChallenge(String method) {
+    return HttpStatusDecisionMapper.STEP_UP_SCHEME + " method=\"" + method + "\"";
+  }
+
+  static void unavailable(RestResponse response) {
     problem(response, HttpStatus.SERVICE_UNAVAILABLE, new CeremonyError.Unavailable().code(),
         "try again later");
   }
 
-  private static void invalid(RestResponse response, String message) {
+  static void invalid(RestResponse response, String message) {
     problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, message);
   }
 
@@ -1111,13 +1484,13 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     };
   }
 
-  private static void problemWithChallenge(RestResponse response, HttpStatus status, String code,
+  static void problemWithChallenge(RestResponse response, HttpStatus status, String code,
                                            String message, String challenge) {
     response.header(RestHeaders.WWW_AUTHENTICATE, challenge);
     problem(response, status, code, message);
   }
 
-  private static void problem(RestResponse response, HttpStatus status, String code,
+  static void problem(RestResponse response, HttpStatus status, String code,
                               String message) {
     StringBuilder json = new StringBuilder("{");
     member(json, FIELD_CODE, code).append(',');
@@ -1126,32 +1499,61 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     json(response, status, json.toString());
   }
 
-  private static void json(RestResponse response, HttpStatus status, String body) {
+  static void json(RestResponse response, HttpStatus status, String body) {
     response.header(HEADER_CONTENT_TYPE, MediaType.APPLICATION_JSON.withCharsetUtf8());
     response.status(status.code());
     response.body(body);
   }
 
-  private static StringBuilder member(StringBuilder json, String name, String value) {
+  static StringBuilder member(StringBuilder json, String name, String value) {
     JsonText.string(json, name);
     json.append(':');
     JsonText.string(json, value);
     return json;
   }
 
-  /** The endpoints, relative to the mount path. */
+  /**
+   * The endpoints, relative to the mount path: method, path and whether one key below the path
+   * is named ({@code /credentials/{keyRef}}).
+   */
   private enum Route {
-    REGISTRATION_OPTIONS(PATH_REGISTRATION_OPTIONS),
-    REGISTRATION(PATH_REGISTRATION),
-    AUTHENTICATION_OPTIONS(PATH_AUTHENTICATION_OPTIONS),
-    AUTHENTICATION(PATH_AUTHENTICATION),
-    STEP_UP_OPTIONS(PATH_STEP_UP_OPTIONS),
-    STEP_UP(PATH_STEP_UP);
+    REGISTRATION_OPTIONS(METHOD_POST, PATH_REGISTRATION_OPTIONS, false),
+    REGISTRATION(METHOD_POST, PATH_REGISTRATION, false),
+    AUTHENTICATION_OPTIONS(METHOD_POST, PATH_AUTHENTICATION_OPTIONS, false),
+    AUTHENTICATION(METHOD_POST, PATH_AUTHENTICATION, false),
+    STEP_UP_OPTIONS(METHOD_POST, PATH_STEP_UP_OPTIONS, false),
+    STEP_UP(METHOD_POST, PATH_STEP_UP, false),
+    CREDENTIALS(METHOD_GET, PATH_CREDENTIALS, false),
+    CREDENTIAL_RENAME(METHOD_PATCH, PATH_CREDENTIALS, true),
+    CREDENTIAL_REMOVE(METHOD_DELETE, PATH_CREDENTIALS, true),
+    RECOVERY_CODES_STATUS(METHOD_GET, PATH_RECOVERY_CODES, false),
+    RECOVERY_CODES(METHOD_POST, PATH_RECOVERY_CODES, false),
+    RECOVERY(METHOD_POST, PATH_RECOVERY, false),
+    ENROLMENT(METHOD_POST, PATH_ENROLMENT, false),
+    ENROLMENT_REGISTRATION_OPTIONS(METHOD_POST, PATH_ENROLMENT_REGISTRATION_OPTIONS, false),
+    ENROLMENT_REGISTRATION(METHOD_POST, PATH_ENROLMENT_REGISTRATION, false),
+    ADMIN_OVERVIEW(METHOD_GET, PATH_ADMIN, false),
+    ADMIN_REMOVE(METHOD_DELETE, PATH_ADMIN, true),
+    ADMIN_RESET(METHOD_POST, PATH_ADMIN_RESET, false),
+    ADMIN_ENROLMENT_LINK(METHOD_POST, PATH_ADMIN_ENROLMENT_LINK, false);
 
+    private final String method;
     private final String path;
+    private final boolean keyed;
 
-    Route(String path) {
+    Route(String method, String path, boolean keyed) {
+      this.method = method;
       this.path = path;
+      this.keyed = keyed;
+    }
+
+    /**
+     * Whether the route reads a JSON body: every {@code POST} and {@code PATCH}, and the
+     * administrative removal, which carries the reason. A {@code GET} and the removal of an own
+     * key read none.
+     */
+    boolean takesBody() {
+      return METHOD_POST.equals(method) || METHOD_PATCH.equals(method) || this == ADMIN_REMOVE;
     }
   }
 
@@ -1162,8 +1564,8 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
    * @param pair    the token pair that will be answered; its {@code toString()} masks both
    *                tokens; non-null
    * @param methods the proof methods of the sign-in, in the order they were proved
-   *                ({@code PASSWORD} then {@code SECURITY_KEY}, or {@code SECURITY_KEY}
-   *                alone); non-null, not empty
+   *                ({@code PASSWORD} then {@code SECURITY_KEY} or {@code RECOVERY_CODE}, or
+   *                {@code SECURITY_KEY} alone); non-null, not empty
    * @since 00.86.00
    */
   @ExperimentalJCustosApi
@@ -1256,6 +1658,12 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
         StepUpRequirement.securityKey(StepUpRequirement.DEFAULT_MAX_AGE);
     private SignInHook signInHook;
     private SecureRandom random;
+    private SecurityKeyAccountService accounts;
+    private RecoveryCodeService recoveryCodes;
+    private Function<SubjectId, String> usernames = SubjectId::value;
+    private EnrolmentLinkRedemption enrolment;
+    private SecurityKeyAdministration administration;
+    private RestAuthorizationFilter administrationFilter;
 
     private Builder(WebAuthnCeremonyService ceremonies, String origin) {
       this.ceremonies = Objects.requireNonNull(ceremonies, "ceremonies must not be null");
@@ -1396,6 +1804,85 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
      */
     public Builder random(SecureRandom random) {
       this.random = Objects.requireNonNull(random, "random must not be null");
+      return this;
+    }
+
+    /**
+     * Enables the self-service of the own keys ({@value #PATH_CREDENTIALS}) and, with
+     * {@link #enrolment}, the enrolment endpoints. The service decides on the subject of the
+     * session only and checks the fresh proof of a removal over the assurance store of
+     * {@link #assurance}, where the step-up endpoints record it (00.86.00, S10b).
+     *
+     * @param accounts the self-service, normally {@code DefaultSecurityKeyAccountService} of
+     *                 the handler's tenant; non-null
+     * @return this builder
+     */
+    public Builder keyManagement(SecurityKeyAccountService accounts) {
+      this.accounts = Objects.requireNonNull(accounts, "accounts must not be null");
+      return this;
+    }
+
+    /**
+     * Enables the recovery codes: the own codes ({@value #PATH_RECOVERY_CODES}) for a signed-in
+     * session and, with {@link #signIn} and {@link #secondFactor}, the sign-in with a code in
+     * place of the key ({@value #PATH_RECOVERY}). A new generation needs a fresh proof checked
+     * over the assurance store of {@link #assurance} (00.86.00, S10b).
+     *
+     * @param recoveryCodes the service, normally {@code DefaultRecoveryCodeService}; non-null
+     * @return this builder
+     */
+    public Builder recoveryCodes(RecoveryCodeService recoveryCodes) {
+      this.recoveryCodes = Objects.requireNonNull(recoveryCodes,
+          "recoveryCodes must not be null");
+      return this;
+    }
+
+    /**
+     * Names the user name of an account for the recovery sign-in.
+     *
+     * @param usernames the user name of an account, which keys the counter of the
+     *                  recovery-code path as the password login keys the password path;
+     *                  non-null; default {@link SubjectId#value()}. A resolver that answers no
+     *                  name refuses the recovery sign-in with {@code 503} (fail closed).
+     * @return this builder
+     */
+    public Builder usernameResolver(Function<SubjectId, String> usernames) {
+      this.usernames = Objects.requireNonNull(usernames, "usernames must not be null");
+      return this;
+    }
+
+    /**
+     * Enables the enrolment links ({@value #PATH_ENROLMENT}); needs {@link #keyManagement},
+     * which tells how many keys the account still needs. The ceremony service must be
+     * configured with the enrolment-link store of the redemption (00.86.00, S10b).
+     *
+     * @param redemption the redemption of the links, with the password check of open point 10;
+     *                   non-null
+     * @return this builder
+     */
+    public Builder enrolment(EnrolmentLinkRedemption redemption) {
+      this.enrolment = Objects.requireNonNull(redemption, "redemption must not be null");
+      return this;
+    }
+
+    /**
+     * Enables the administration ({@value #PATH_ADMIN}). Every request passes {@code filter}
+     * against {@code @RequiresPermission(}{@value SecurityKeyAdministration#PERMISSION}{@code )}
+     * before anything else; there is deliberately no way to offer the administration without a
+     * filter. The administration checks the administrator's fresh proof over the assurance store
+     * of {@link #assurance} (00.86.00, S10b).
+     *
+     * @param administration the administration, normally
+     *                       {@code DefaultSecurityKeyAdministration}; non-null
+     * @param filter         the application's authorisation filter, over the same subject
+     *                       resolver as {@link #subjectResolver}; non-null
+     * @return this builder
+     */
+    public Builder administration(SecurityKeyAdministration administration,
+                                  RestAuthorizationFilter filter) {
+      this.administration = Objects.requireNonNull(administration,
+          "administration must not be null");
+      this.administrationFilter = Objects.requireNonNull(filter, "filter must not be null");
       return this;
     }
 

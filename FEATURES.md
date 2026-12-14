@@ -2178,7 +2178,38 @@ in `jCustos-rest`, so that the TOTP endpoints (T5) use them without WebAuthn.
 
 Adapted working names: the architecture's mount point `/auth/webauthn` is the default mount path;
 "Zwischen-Token" is `RestSecondFactorTokens`. Key management, recovery codes, enrolment links and
-the administration over REST follow in S10b.
+the administration over REST: next section (S10b).
 
 **Migration:** none. `RestAuthorizationFilter` runs the access decision inside the request scope
 of `RestAuthenticationAssurance`; without a registered lookup nothing changes.
+
+### Security keys over REST: own keys, recovery codes, enrolment links, administration (S10b)
+
+The management half of `jCustos-webauthn-rest` (Architecture-WebAuthn 4.4, 4.5, 5.6-5.8, 7.2).
+All ⚠️ `@ExperimentalJCustosApi`, `@since 00.86.00`. `WebAuthnRestHandler` gains further
+endpoints below the same mount path; each is offered only when its service is configured, and
+answers `404 webauthn/not-found` otherwise. A wrong method on an existing path is `405` with the
+methods of that path in `Allow`. Every endpoint runs the origin guard first and answers
+`Cache-Control: no-store`.
+
+| Endpoint | Purpose |
+|---|---|
+| `keyManagement(SecurityKeyAccountService)` | `GET /credentials` - the own keys (`keyRef`, `label`, `deviceBound`, `aaguid`, `createdAt`, `lastUsedAt`, `status`, `countsForRule`; never the credential id), `compliantKeys`, `keysStillNeeded`, `mayAddKeys` and the `standing` (`NOT_REQUIRED`, `SATISFIED`, `ENROLMENT_PENDING`, `UNDER_PROVISIONED`, `ENROLMENT_OVERDUE`, or `null` when the rule cannot be decided). `PATCH /credentials/{keyRef}` with `{"label"}` renames (no fresh proof). `DELETE /credentials/{keyRef}` removes; it needs a fresh second factor of the session (`DEFAULT_REMOVAL_PROOF`) and is refused with **`409 webauthn/last-required-key`** for the last key that meets a requirement and `409 webauthn/last-passwordless-key` for the last key of a passwordless account - only the administrative reset takes them (Architecture 5.6). A key of another account, an unknown and a malformed reference are all `404 webauthn/key-not-found` (CWE-639). |
+| `recoveryCodes(RecoveryCodeService)` | `GET /recovery-codes` - `{"remaining"}`. `POST /recovery-codes` - a new generation (`201`, `{"codes", "generation", "issuedAt"}`), shown once, retires every older one; needs a fresh second factor; `403 recovery-code/not-allowed` for an account with a hardware requirement (WebAuthn-5). `POST /recovery` with `{"interimToken", "recoveryCode"}` - the code in place of the key after the password (with `signIn` and `secondFactor`): on the recovery-code path with its own counter, the token pair with the proofs `PASSWORD` and `RECOVERY_CODE`, plus `recoveryCodesRemaining` and `recoveryCodesRunningLow`. A refused code is `401 recovery-code/rejected` with `StepUp method="MFA"` and counts against the interim token (`SecondFactorFailedAfterPassword`); a throttle (`429`) or a failing service (`503`) does not. `usernameResolver(...)` names the user name that keys the counter (default the subject id). |
+| `enrolment(EnrolmentLinkRedemption)` | Needs `keyManagement`. `POST /enrolment` with `{"token", "password"?}` redeems the link (the password when the account has a usable one, open point 10): `200` with `{"enrolmentToken", "subjectId", "expiresAt", "keysNeeded"}`. `POST /enrolment/registration/options` and `/enrolment/registration` with the `enrolmentToken` register keys of kind `ENROLMENT` (the ceremony service confirms the redeemed link every time); the answer names `keysStillNeeded`, and the token ends when the rule's keys are there. Every refused link is `403 webauthn/enrolment-link-rejected` (reason in the audit trail), a missing password `400 webauthn/enrolment-password-required`; an unknown or ended enrolment token `403 webauthn/enrolment-token-rejected`. The enrolment token lasts 15 minutes at most and never beyond the link; it is no bearer token. |
+| `administration(SecurityKeyAdministration, RestAuthorizationFilter)` | Every request passes the application's filter against `@RequiresPermission("admin:security-keys")` first (`403`/`401` otherwise); there is no way to offer it without a filter. `GET /admin/security-keys?user=` - the account's keys and standing, and the expiry of an open link (no fresh proof). `DELETE /admin/security-keys/{keyRef}?user=` with `{"reason"}` - removes one key; `409 webauthn/admin-last-required-key` for the last required key. `POST /admin/security-keys/reset?user=` with `{"reason"}` - removes all keys, retires the recovery codes, answers the enrolment link once (`removedKeys`, `retiredRecoveryCodes`, `enrolmentLink: {"token", "expiresAt"}`). `POST /admin/security-keys/enrolment-link?user=` with `{"reason"}` - a link on its own (`201`). Every change needs the administrator's fresh key (`401 webauthn/admin-fresh-proof-required`, `StepUp method="HARDWARE"`), never concerns the own account (`403 webauthn/admin-self-action-refused`), and needs a reason (`400`). |
+
+A change that needs a fresh proof and finds none is `401` with `WWW-Authenticate: StepUp
+method="..."` (the requirement's method); the client confirms the session through `/step-up/options`
+and `/step-up` and repeats the request. The services must therefore check over the assurance store
+given to `assurance(...)`: the step-up records its proof under `RestAuthenticationAssurance.sessionKey`
+of the session, and the handler passes that key as the fresh session.
+
+Adapted working names: `CredentialRef` in the paths is the `keyRef` (`SecurityKeyRef`); the
+architecture's `?user=` and `reset` are `PATH_ADMIN`, `PATH_ADMIN_RESET` and
+`PATH_ADMIN_ENROLMENT_LINK`; the "Einrichtungssitzung" of Architecture 5.8 is the enrolment token.
+The sign-in with a recovery code is offered after the password only, as in Vaadin (S8); a
+passwordless sign-in with user name and code is not offered.
+
+**Migration:** none. The S10a endpoints answer as before; a `405` now names the methods of the
+path in `Allow` (`POST` for every S10a path).

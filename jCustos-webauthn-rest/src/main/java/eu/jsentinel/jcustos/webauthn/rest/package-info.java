@@ -15,7 +15,8 @@
  * limitations under the Licence.
  */
 /**
- * Security keys and passkeys over REST (00.86.00, S10a; Architecture-WebAuthn 2.5, 6.10, 7.2).
+ * Security keys and passkeys over REST (00.86.00, S10a and S10b; Architecture-WebAuthn 2.5, 6.10,
+ * 7.2).
  *
  * <ul>
  *   <li>{@link eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler} - the ceremony endpoints:
@@ -31,8 +32,14 @@
  * The client JSON is handed through as a {@code String} and verified there, never here; the
  * request bodies are read with {@code BoundedJson} of {@code jCustos-core}.</p>
  *
- * <p>Key management, recovery codes, enrolment links and the administration over REST follow
- * in work package S10b.</p>
+ * <p>Since S10b the same handler also serves the own keys (list, rename, remove - the last key
+ * that meets a requirement is refused with {@code 409}), the recovery codes (a new generation
+ * shown once, the sign-in with a code after the password), the redemption of enrolment links with
+ * the registrations they admit, and the administration of other accounts' keys behind the
+ * application's {@code RestAuthorizationFilter} and the permission {@code admin:security-keys}.
+ * The services are those of {@code jCustos-core}: {@code SecurityKeyAccountService},
+ * {@code RecoveryCodeService}, {@code EnrolmentLinkRedemption} and
+ * {@code SecurityKeyAdministration}.</p>
  *
  * @since 00.86.00
  */

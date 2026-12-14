@@ -447,4 +447,62 @@ browser) - configure `originGuard(RestOriginGuard.sameOrigin().withAllowedOrigin
 browser signed into the credential is checked by the ceremony service in any case. Every refused
 assertion is answered `401 webauthn/assertion-rejected`, a throttle `429` with `Retry-After`; a
 throttle or an unavailable store does not count against the interim token. The full list of codes
-is in the Javadoc of `WebAuthnRestHandler` and in `FEATURES.md` (S10a).
+is in the Javadoc of `WebAuthnRestHandler` and in `FEATURES.md` (S10a, S10b).
+
+### Own keys, recovery codes, enrolment links and administration (S10b)
+
+The same handler serves the account page and the administration once their services are
+configured. They are the services of `jCustos-core` (also used by the Vaadin views), over the same
+stores as the ceremony service and with a step-up service over the **same** assurance store - the
+REST step-up records its proof there, and the services find it under the session key the handler
+passes:
+
+```java
+StepUpService stepUp = new StoreBackedStepUpService(assurances);
+DefaultSecurityKeyAccountService keys = new DefaultSecurityKeyAccountService(
+    credentialStore, accountStateStore, evaluator, roleStore, stepUp, rpId);
+DefaultRecoveryCodeService codes = new DefaultRecoveryCodeService(recoveryCodeStore, hashing,
+    RecoveryCodeEligibility.byRoles(evaluator, roleStore), stepUp, signInPaths);
+EnrolmentLinkStore links = ...;                     // also given to the ceremony service:
+                                                    // .enrolmentLinks(links)
+EnrolmentLinkRedemption redemption = new EnrolmentLinkRedemption(links, signInPaths,
+    accountStateStore, EnrolmentPasswordCheck.over(credentialStore, hashing, usernames), rpId);
+DefaultSecurityKeyAdministration administration =
+    new DefaultSecurityKeyAdministration(keys, stepUp, links, codes);
+
+RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.example.org")
+    // ... as above ...
+    .keyManagement(keys)                            // GET/PATCH/DELETE /credentials
+    .recoveryCodes(codes)                           // /recovery-codes and POST /recovery
+    .usernameResolver(usernames)                    // keys the counter of the recovery path
+    .enrolment(redemption)                          // /enrolment...
+    .administration(administration, new RestAuthorizationFilter(subjects)) // /admin/security-keys
+    .build();
+```
+
+| Request | Answer |
+|---|---|
+| `GET /auth/webauthn/credentials` | The own keys by `keyRef` and the standing against the rule. |
+| `PATCH /auth/webauthn/credentials/{keyRef}` `{"label": "Office key"}` | The renamed key. |
+| `DELETE /auth/webauthn/credentials/{keyRef}` | The removal - after a fresh second factor; `409` for the last key that meets a requirement. |
+| `GET` / `POST /auth/webauthn/recovery-codes` | The remaining codes / a new generation, shown once (`201`). |
+| `POST /auth/webauthn/recovery` `{"interimToken", "recoveryCode"}` | The token pair, after the password, instead of the key. |
+| `POST /auth/webauthn/enrolment` `{"token", "password"?}` | An `enrolmentToken` for `/enrolment/registration/options` and `/enrolment/registration`. |
+| `GET /auth/webauthn/admin/security-keys?user=alice` | The keys of `alice` (permission `admin:security-keys`). |
+| `DELETE /auth/webauthn/admin/security-keys/{keyRef}?user=alice` `{"reason"}` | Removes one key of `alice`. |
+| `POST /auth/webauthn/admin/security-keys/reset?user=alice` `{"reason"}` | Removes all keys and codes; the enrolment link is in the answer, once. |
+| `POST /auth/webauthn/admin/security-keys/enrolment-link?user=alice` `{"reason"}` | A new link (`201`). |
+
+- **Fresh proof.** A change that needs it and finds none is `401` with
+  `WWW-Authenticate: StepUp method="MFA"` (own keys, recovery codes) or `method="HARDWARE"`
+  (administration). Run `/step-up/options` and `/step-up` with a key of the session's account
+  and repeat the request.
+- **Administration.** Every request passes the `RestAuthorizationFilter` first; build it over the
+  same resolver. An administrator never changes the own keys here (`403`); the last
+  administrator has the emergency access of the architecture. Deliver the link outside the
+  system; the handler keeps no copy.
+- **Enrolment tokens** live in the handler's memory, per node, at most 15 minutes and never
+  beyond the link. Behind a load balancer, route `/auth/webauthn/enrolment*` of one client to the
+  same node (sticky sessions), or the holder redeems a new link.
+- **Recovery codes after the password only.** The code replaces the key in the two-factor sign-in;
+  a refused code counts against the interim token like a refused key.

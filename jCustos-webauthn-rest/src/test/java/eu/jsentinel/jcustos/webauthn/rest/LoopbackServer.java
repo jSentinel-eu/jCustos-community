@@ -29,7 +29,9 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -112,7 +114,28 @@ final class LoopbackServer implements AutoCloseable {
 
     @Override
     public Map<String, String> queryParameters() {
-      return Map.of();
+      Map<String, String> single = new LinkedHashMap<>();
+      queryParameterValues().forEach((name, values) -> single.put(name, values.getFirst()));
+      return single;
+    }
+
+    /** Every value of every query parameter, URL-decoded, in wire order. */
+    @Override
+    public Map<String, List<String>> queryParameterValues() {
+      String query = exchange.getRequestURI().getRawQuery();
+      Map<String, List<String>> values = new LinkedHashMap<>();
+      if (query == null || query.isEmpty()) {
+        return values;
+      }
+      for (String pair : query.split("&")) {
+        int equals = pair.indexOf('=');
+        String name = URLDecoder.decode(equals < 0 ? pair : pair.substring(0, equals),
+            StandardCharsets.UTF_8);
+        String value = equals < 0 ? "" : URLDecoder.decode(pair.substring(equals + 1),
+            StandardCharsets.UTF_8);
+        values.computeIfAbsent(name, ignored -> new ArrayList<>()).add(value);
+      }
+      return values;
     }
 
     @Override

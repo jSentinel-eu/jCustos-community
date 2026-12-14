@@ -29,7 +29,10 @@
     sign-in with a key as second factor (opened by the interim token of the password
     login, RestSecondFactorTokens in jCustos-rest) or without a password, and the
     step-up of a signed-in session - with the origin guard, uniform error codes and
-    the token pair of TokenService. Its main code knows only the ceremony SPI of
+    the token pair of TokenService. Since S10b it also serves the own keys (list,
+    rename, remove; 409 for the last required key), recovery codes, the redemption of
+    enrolment links and the administration of other accounts' keys behind the
+    application's authorisation filter. Its main code knows only the ceremony SPI of
     jCustos-core; webauthn4j reaches the application through jCustos-webauthn, which
     implements it. REST applications without this module carry no webauthn4j.
   </description>

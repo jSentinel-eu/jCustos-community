@@ -26,6 +26,29 @@ import eu.jsentinel.jcustos.authentication.TokenService;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authentication.assurance.StoreBackedStepUpService;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentKey;
+import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
+import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
+import eu.jsentinel.jcustos.credential.password.VerificationCostFloor;
+import eu.jsentinel.jcustos.credential.password.limiter.NoLimitKdfExecutionLimiter;
+import eu.jsentinel.jcustos.credential.password.pbkdf2.Pbkdf2ParameterNames;
+import eu.jsentinel.jcustos.credential.password.pepper.NoOpPepperService;
+import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashPolicy;
+import eu.jsentinel.jcustos.credential.store.CredentialRecord;
+import eu.jsentinel.jcustos.credential.store.CredentialStatus;
+import eu.jsentinel.jcustos.credential.store.InMemoryCredentialStore;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.webauthn.account.DefaultSecurityKeyAccountService;
+import eu.jsentinel.jcustos.credential.webauthn.account.DefaultSecurityKeyAdministration;
+import eu.jsentinel.jcustos.credential.webauthn.account.SecurityKeyAdministration;
+import eu.jsentinel.jcustos.credential.webauthn.enrolment.EnrolmentLinkRedemption;
+import eu.jsentinel.jcustos.credential.webauthn.enrolment.EnrolmentPasswordCheck;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.DefaultRecoveryCodeService;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeEligibility;
+import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
+import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.roles.InMemoryRoleAssignmentStore;
 import eu.jsentinel.jcustos.authorization.api.roles.NoopRoleHierarchy;
@@ -63,7 +86,10 @@ import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -72,6 +98,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -93,6 +120,12 @@ final class RestFixture implements AutoCloseable {
   static final String ORIGIN = "https://example.com";
   static final UUID MODEL = UUID.fromString("6a1b2c3d-0000-4000-8000-00000000c0de");
   static final RoleName EDITOR = new RoleName("EDITOR");
+  /** S10b: two keys of any authenticator after the password. */
+  static final RoleName OFFICE = new RoleName("OFFICE");
+  /** S10b: attested hardware keys; no recovery codes (WebAuthn-5). */
+  static final RoleName AUDITOR = new RoleName("AUDITOR");
+  /** S10b: the password of {@code carol}; the other accounts have none. */
+  static final String CAROL_PASSWORD = "carol's long passphrase";
 
   final RecordingAuditSink audit = new RecordingAuditSink();
   final InMemoryWebAuthnCredentialStore credentials = new InMemoryWebAuthnCredentialStore();
@@ -101,7 +134,9 @@ final class RestFixture implements AutoCloseable {
   final InMemoryAuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore();
   final InMemoryRefreshTokenStore refreshTokens = new InMemoryRefreshTokenStore();
   final SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(
-      SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.requiredSecondFactor(EDITOR))));
+      SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.requiredSecondFactor(EDITOR),
+          RoleSecurityKeyRule.requiredSecondFactor(OFFICE).withMinimumKeys(2),
+          RoleSecurityKeyRule.required(AUDITOR, Set.of(MODEL)))));
   final WebAuthnConfiguration configuration =
       WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN).build();
   final SignInPathPolicies paths =
@@ -112,6 +147,17 @@ final class RestFixture implements AutoCloseable {
   final Sessions sessions = new Sessions();
   final InMemorySessionStore sessionStore = new InMemorySessionStore();
   final AppSessions appSessions = new AppSessions();
+  // S10b: key management, recovery codes, enrolment links and administration over the same
+  // stores; offered by the handler of withManagement() only
+  final EnrolmentLinkStore links = EnrolmentLinkStore.inMemory(Clock.systemUTC());
+  final InMemoryCredentialStore passwords = new InMemoryCredentialStore();
+  final PasswordHashingService hashing = fastHashing();
+  final StoreBackedStepUpService stepUp = new StoreBackedStepUpService(assurances);
+  final List<String> changes = new CopyOnWriteArrayList<>();
+  final DefaultSecurityKeyAccountService accountService;
+  final DefaultRecoveryCodeService recoveryCodes;
+  final DefaultSecurityKeyAdministration administration;
+  final EnrolmentLinkRedemption redemption;
   final WebAuthnRestHandler handler;
   final HttpClient client = HttpClient.newHttpClient();
   private final AtomicInteger sessionCounter = new AtomicInteger();
@@ -123,6 +169,29 @@ final class RestFixture implements AutoCloseable {
 
   /** A fixture whose handler is configured further by {@code configure}. */
   RestFixture(UnaryOperator<WebAuthnRestHandler.Builder> configure) throws IOException {
+    this((fixture, builder) -> configure.apply(builder), false);
+  }
+
+  /** A fixture whose handler is configured further by {@code configure}, with the fixture at hand. */
+  static RestFixture configured(
+      BiFunction<RestFixture, WebAuthnRestHandler.Builder, WebAuthnRestHandler.Builder> configure)
+      throws IOException {
+    return new RestFixture(configure, false);
+  }
+
+  /**
+   * A fixture whose handler also offers the S10b endpoints: key management, recovery codes,
+   * enrolment links and the administration behind a {@link RestAuthorizationFilter} over the
+   * same resolver.
+   */
+  static RestFixture withManagement() throws IOException {
+    return new RestFixture((fixture, builder) -> builder, true);
+  }
+
+  private RestFixture(
+      BiFunction<RestFixture, WebAuthnRestHandler.Builder, WebAuthnRestHandler.Builder> configure,
+      boolean management)
+      throws IOException {
     JCustosServiceResolver.resetAll();
     RestOriginGuard.reset();
     RestSessionRevocation.reset();
@@ -133,17 +202,44 @@ final class RestFixture implements AutoCloseable {
         .signInPaths(paths)
         .freshProof(WebAuthnRestHandler.freshProofCheck(assurances),
             DefaultWebAuthnCeremonyService.DEFAULT_FRESH_PROOF_MAX_AGE)
+        .enrolmentLinks(links)
         .audit(audit)
         .build();
+    accountService = new DefaultSecurityKeyAccountService(credentials, accounts, evaluator,
+        roles, stepUp, RP_ID)
+        .withHierarchy(NoopRoleHierarchy.INSTANCE)
+        .withAudit(audit)
+        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause));
+    recoveryCodes = new DefaultRecoveryCodeService(new InMemorySingleUseTokenStore<>(), hashing,
+        RecoveryCodeEligibility.byRoles(evaluator,
+            (tenant, subject) -> roles.findRoles(new RoleAssignmentKey(tenant, subject)),
+            () -> NoopRoleHierarchy.INSTANCE),
+        stepUp, paths)
+        .withAudit(audit);
+    administration = new DefaultSecurityKeyAdministration(accountService, stepUp, links,
+        recoveryCodes);
+    redemption = new EnrolmentLinkRedemption(links, paths, accounts,
+        EnrolmentPasswordCheck.over(passwords, hashing, SubjectId::value), RP_ID)
+        .withAudit(audit)
+        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause));
+    passwords.register(new CredentialRecord("carol",
+        hashing.hash(CAROL_PASSWORD.toCharArray()).encodedHash(), CredentialStatus.ACTIVE, 1L,
+        Instant.now(), Instant.now()));
     tokens = new TokenService(refreshTokens, new Sha256TokenHasher(), audit);
     interim = RestSecondFactorTokens.builder().audit(audit).build();
-    handler = configure.apply(WebAuthnRestHandler.builder(service, ORIGIN)
-            .subjectResolver(sessions)
-            .signIn(tokens)
-            .onSignIn(appSessions)
-            .secondFactor(interim)
-            .assurance(assurances))
-        .build();
+    WebAuthnRestHandler.Builder builder = WebAuthnRestHandler.builder(service, ORIGIN)
+        .subjectResolver(sessions)
+        .signIn(tokens)
+        .onSignIn(appSessions)
+        .secondFactor(interim)
+        .assurance(assurances);
+    if (management) {
+      builder.keyManagement(accountService)
+          .recoveryCodes(recoveryCodes)
+          .enrolment(redemption)
+          .administration(administration, new RestAuthorizationFilter(sessions));
+    }
+    handler = configure.apply(this, builder).build();
     serve(handler);
   }
 
@@ -173,6 +269,19 @@ final class RestFixture implements AutoCloseable {
             MediaType.APPLICATION_JSON.mime())
             : Map.of("Origin", ORIGIN, "Content-Type", MediaType.APPLICATION_JSON.mime(),
                 "Authorization", "Bearer " + bearer));
+  }
+
+  /** A request with {@code method} to an endpoint, from the configured origin. */
+  HttpResponse<String> request(String method, String endpoint, String body, String bearer) {
+    Map<String, String> headers = new java.util.HashMap<>();
+    headers.put("Origin", ORIGIN);
+    if (body != null) {
+      headers.put("Content-Type", MediaType.APPLICATION_JSON.mime());
+    }
+    if (bearer != null) {
+      headers.put("Authorization", "Bearer " + bearer);
+    }
+    return send(method, WebAuthnRestHandler.DEFAULT_MOUNT_PATH + endpoint, body, headers);
   }
 
   HttpResponse<String> send(String method, String path, String body, Map<String, String> headers) {
@@ -294,6 +403,47 @@ final class RestFixture implements AutoCloseable {
     return (String) json(finished).get("credentialId");
   }
 
+  /** Gives {@code user} exactly {@code granted}. */
+  void grant(String user, RoleName... granted) {
+    roles.setRoles(new RoleAssignmentKey(TenantId.DEFAULT, SubjectId.of(user)), Set.of(granted));
+  }
+
+  /** Confirms the session of {@code token} with {@code key} through the step-up endpoints. */
+  void stepUp(String token, EmulatedBrowser key) {
+    HttpResponse<String> options = post(WebAuthnRestHandler.PATH_STEP_UP_OPTIONS, "{}", token);
+    HttpResponse<String> confirmed = post(WebAuthnRestHandler.PATH_STEP_UP,
+        answer(ceremonyId(options), key.get(publicKey(options))), token);
+    assertEquals(HttpStatus.OK.code(), confirmed.statusCode(), confirmed.body());
+  }
+
+  /** The key references of {@code user}, oldest first. */
+  List<String> keyRefsOf(String user) {
+    return credentials.listFor(TenantId.DEFAULT, SubjectId.of(user), RP_ID).stream()
+        .map(record -> record.credentialId().reference()).toList();
+  }
+
+  private static PasswordHashingService fastHashing() {
+    Map<String, String> defaults = new LinkedHashMap<>();
+    defaults.put(Pbkdf2ParameterNames.ITERATIONS, "1000");
+    defaults.put(Pbkdf2ParameterNames.KEY_LENGTH, "32");
+    Map<String, String> min = new LinkedHashMap<>(defaults);
+    min.put(Pbkdf2ParameterNames.SALT_LENGTH, "16");
+    Map<String, String> max = new LinkedHashMap<>();
+    max.put(Pbkdf2ParameterNames.ITERATIONS, "2000");
+    max.put(Pbkdf2ParameterNames.KEY_LENGTH, "64");
+    max.put(Pbkdf2ParameterNames.SALT_LENGTH, "64");
+    return PasswordHashingServices.defaults(DefaultPasswordHashPolicy.builder()
+            .policyVersion(1)
+            .preferredAlgorithm(Pbkdf2ParameterNames.ALGORITHM)
+            .preferredProviderId(Pbkdf2ParameterNames.PROVIDER_ID)
+            .defaultParameters(Pbkdf2ParameterNames.ALGORITHM, defaults)
+            .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, min)
+            .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, max)
+            .build(),
+        NoLimitKdfExecutionLimiter.INSTANCE, NoOpPepperService.INSTANCE,
+        VerificationCostFloor.of(Duration.ofMillis(1)));
+  }
+
   /** A new interim token for {@code user}, as the password login would issue it. */
   String interimFor(String user) {
     return interim.issue(SubjectId.of(user), null)
@@ -346,6 +496,8 @@ final class RestFixture implements AutoCloseable {
     final Map<String, String> subjects = new ConcurrentHashMap<>();
     final Map<String, String> sessionIds = new ConcurrentHashMap<>();
     final Set<String> withoutSessionId = ConcurrentHashMap.newKeySet();
+    /** Accounts that hold the permission of the security-key administration. */
+    final Set<String> administrators = ConcurrentHashMap.newKeySet();
     private final BearerTokenExtractor bearer = new BearerTokenExtractor();
 
     void bind(String token, String user, String sessionId) {
@@ -367,7 +519,9 @@ final class RestFixture implements AutoCloseable {
     @Override
     public Optional<JCustosSubject> resolveSubject(RestRequest request) {
       return bearer.extract(request).map(subjects::get)
-          .map(user -> new JCustosSubject(user, user, Set.of(), Set.of()));
+          .map(user -> new JCustosSubject(user, user, Set.of(), administrators.contains(user)
+              ? Set.of(new PermissionName(SecurityKeyAdministration.PERMISSION))
+              : Set.of()));
     }
 
     @Override
