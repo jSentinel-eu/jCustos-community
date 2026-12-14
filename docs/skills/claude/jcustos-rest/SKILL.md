@@ -390,6 +390,56 @@ a credentialed CORS origin the guard refuses as
 `rest/credentialed-cors-origin-not-accepted`. Background and the interplay
 with `SameSite`: `docs/security/csrf.md`.
 
+### Second factors are opt-in (00.86.00)
+
+The templates render a password login with bearer tokens only. jCustos
+00.86.00 serves security keys and passkeys over REST
+(`jCustos-webauthn-rest`, `WebAuthnRestHandler`, below
+`/auth/webauthn`) and TOTP (`TotpRestHandler` in `jCustos-rest`, below
+`/auth/totp` and `/admin/second-factors/totp`) - experimental. When the
+user asks for a second factor, follow `docs/dx/5-minute-setup-rest.md`
+("Security keys over REST", "TOTP over REST") and keep these rules:
+
+- **The password login hands out an interim token, not a pair**, when
+  the account needs a second factor:
+  `RestSecondFactorTokens.issue(...)` and `writeChallenge(response,
+  issued, EnumSet.of(SignInPath.SECURITY_KEY, SignInPath.TOTP))`. The
+  pair comes from `POST /auth/webauthn/authentication` or
+  `POST /auth/totp/verify`. In the templates this is `AuthHandler`.
+- **The handlers issue jCustos tokens.** The pair of a key or TOTP
+  sign-in comes from jCustos `TokenService` (`.signIn(tokenService)`),
+  not from the skill's own `TokenStore`, which issues opaque tokens
+  itself. Either move the login to `TokenService`, or let the sign-in
+  hook record the issued access token where `MyRestSubjectResolver`
+  looks tokens up. The hook (`.onSignIn(...)`, required with `signIn`)
+  opens the application's session of the pair and answers its
+  `SessionId`; a failing hook revokes the refresh token and answers
+  `503`, and the client never sees the pair.
+- **Proofs follow the session id.** The refresh endpoint maps the new
+  access token to the same session id, or moves the proofs with
+  `RestAuthenticationAssurance.rekey(...)`; otherwise the first rotation
+  loses them and fresh-proof routes refuse.
+- **One assurance store** for the handlers, the step-up service and
+  `new RestAuthenticationAssurance(assurances, subjects,
+  tenant).install()`, so `requireFreshProof` routes see the proofs.
+- **Account gate on every path.** `SignInPathPolicies` with
+  `signInGate(new CredentialStatusSignInGate(credentialStore))`, one
+  store per path; without it a locked account still signs in with its
+  key (`webauthn/sign-in-gate-allow-all`).
+- **Origin guard first.** Every endpoint runs a `RestOriginGuard`;
+  configure the public origin, and refuse requests without `Origin` and
+  `Sec-Fetch-Site` if only browsers call the API.
+- **Refusals stay uniform.** `401 webauthn/assertion-rejected` and
+  `401 totp/rejected` for every refused factor; only throttling (`429`)
+  and outages (`503`) are told apart. Do not add detail to them.
+- **Several nodes need affinity:** interim tokens
+  (`RestSecondFactorTokens.inMemory()`), pending ceremonies and the
+  enrolment sessions of a redeemed link are kept per node
+  (`docs/operations/second-factors.md`).
+- **Tests** over a real loopback `HttpServer` with the
+  `webauthn4j-test` emulator, as the `jCustos-webauthn-rest` tests do -
+  no mocks.
+
 ### Audit-sink at scale
 
 The default ring buffer holds 256 events. The `/api/audit` endpoint

@@ -364,6 +364,16 @@ public final class JCustosAdminCli implements HasLogger {
           "The emergency access is unavailable: " + unavailable.detail();
     };
     err.println(error.code() + ": " + message);
+    return exitCodeOf(error);
+  }
+
+  /**
+   * The exit code of a refusal: {@value #EXIT_THROTTLED} for the attempt limit,
+   * {@value #EXIT_UNAVAILABLE} when the store or the link failed or the PUK rotation is
+   * uncertain, {@value #EXIT_REFUSED} otherwise. Package-private for the test that holds the
+   * operations guide to it.
+   */
+  static int exitCodeOf(EmergencyAccessError error) {
     return switch (error) {
       case EmergencyAccessError.Throttled ignored -> EXIT_THROTTLED;
       case EmergencyAccessError.Unavailable ignored -> EXIT_UNAVAILABLE;

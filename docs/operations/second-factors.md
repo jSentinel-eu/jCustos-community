@@ -1,0 +1,378 @@
+# Operating security keys, TOTP and emergency access
+
+Since 00.86.00 jCustos offers security keys and passkeys (WebAuthn/FIDO2), one-time codes from an
+authenticator app (TOTP), recovery codes and an emergency access for the last administrator. This
+guide is for the operators who run such an application and for the developers who prepare it for
+them. It covers what has to be configured, kept and watched outside the code: the relying-party
+identity (RP ID and origins), the keys that seal the TOTP secrets, the emergency PUK, running on
+several nodes, backups and the points of no return of the storage. How the features are wired in
+code is described in `docs/dx/5-minute-setup-vaadin.md` and `docs/dx/5-minute-setup-rest.md`; the
+enterprise authorisation server has a guide of its own in the enterprise repository
+(`docs/operations/second-factors.md`).
+
+Every type named here is experimental (`@ExperimentalJCustosApi`) in 00.86.00.
+
+## Checklist before the first start
+
+- The RP ID and the origins are set (`jcustos.webauthn.rp-id`, `jcustos.webauthn.origins`) and
+  match the address the users type in the browser - see "RP ID and origins".
+- The application starts in `STRICT` (or `PRODUCTION`) and the security-key findings of the
+  bootstrap are clean - see "Start-up findings".
+- The TOTP key directory exists, belongs to the service user and holds an active key - see "Keys
+  that seal the TOTP secrets". The keys are backed up apart from the storage.
+- The emergency PUK is set up, printed, sealed and stored offline, one for each instance - see
+  "Emergency access and the PUK".
+- Several nodes: every shared store is shared, and the load balancer keeps a session on its node -
+  see "Several nodes and session affinity".
+- A backup of every storage was taken **before** the first start with 00.86.00 - see "Storage,
+  backup and the points of no return".
+
+## RP ID and origins
+
+A security key signs for exactly one relying party. The browser binds every credential to the
+**RP ID** (a domain such as `login.example.org`) and writes the **origin** of the page
+(`https://login.example.org`) into every answer. jCustos checks both against its configuration -
+never against `Host` or `X-Forwarded-*` headers of the request (Architecture-WebAuthn 6.1).
+
+| System property | Environment variable | Value |
+|---|---|---|
+| `jcustos.webauthn.rp-id` | `JCUSTOS_WEBAUTHN_RP_ID` | the RP ID: a lower-case domain name, `localhost` for development |
+| `jcustos.webauthn.origins` | `JCUSTOS_WEBAUTHN_ORIGINS` | the exact origins `scheme://host[:port]`, separated by commas |
+| `jcustos.webauthn.enrolment-grace-period` | `JCUSTOS_WEBAUTHN_ENROLMENT_GRACE_PERIOD` | ISO-8601 duration, default `P7D`: the period in which an account that received a role with a requirement registers its keys |
+| `jcustos.webauthn.step-up-max-age` | `JCUSTOS_WEBAUTHN_STEP_UP_MAX_AGE` | ISO-8601 duration, default `PT5M`: how old a proof may be for a step-up |
+| `jcustos.webauthn.recovery-code-count` | `JCUSTOS_WEBAUTHN_RECOVERY_CODE_COUNT` | 1 to 100, default 10 codes per generation |
+
+The system property wins over the environment variable. The keys take effect only when the
+application builds its `WebAuthnConfiguration` from `WebAuthnConfigurationKeys.rpId()` and
+`origins()` and its policy through `WebAuthnConfigurationKeys.applyTo(policy)`; a key that is set
+but not used is reported as `webauthn/config-keys-ignored`, an unreadable value as
+`webauthn/config-key-invalid` (both name the key, never its value).
+
+Rules:
+
+- **Each origin's host is the RP ID or a subdomain of it.** `https://login.example.org` fits the
+  RP ID `login.example.org` and `example.org`; `https://example.org` does not fit
+  `login.example.org` (`webauthn/rp-id-origin-mismatch`).
+- **HTTPS only.** A browser offers WebAuthn only in a secure context. Plain HTTP is accepted for a
+  loopback host only, and only with `-Djcustos.dev=true` (`webauthn/insecure-origin`).
+- **One RP ID per instance.** Two instances of an application (for example a publication site and
+  an office site) get RP IDs of their own and no common parent domain: a key registered at one
+  instance must not be usable at the other.
+- **A reverse proxy changes nothing.** TLS terminated at a proxy does not change the origin the
+  browser sees and signs; configure the public `https://` origin, not the internal address the
+  application listens on (see `docs/security/deployment/reverse-proxy.md`).
+- **The port is part of the origin.** `https://login.example.org:8443` is another origin than
+  `https://login.example.org`.
+
+**Changing the RP ID** is a migration, not a configuration change: every key registered under the
+old RP ID stops working at once, because the browser offers it only to that RP ID. Plan it like a
+key reset of every account - accounts with a hardware requirement need an enrolment link
+(`SecurityKeyAdministration.issueEnrolmentLink`), other accounts sign in with the password (and
+TOTP or a recovery code where their rule allows it) and register new keys. A change from a
+subdomain to its parent domain (`login.example.org` → `example.org`) still invalidates the keys:
+the RP ID hash in every signed answer changes.
+
+**Adding or moving an origin** (a new host name, another port) needs no new keys as long as the RP
+ID stays: add the new origin to `jcustos.webauthn.origins`, restart, move the users, then remove the
+old origin.
+
+## Attestation and trust anchors
+
+Roles with a hardware requirement accept only keys whose attestation chains to a configured trust
+anchor and whose AAGUID is on the allow list of the role (`AcceptedKeyClass.AttestedHardware`).
+The certificates and AAGUIDs of the Nitrokey 3, with their sources, are in
+`docs/security/webauthn/nitrokey-3.md`. A role with a hardware requirement but no allow list is
+reported as `webauthn/required-role-without-allowlist`, attested hardware without any trust anchor
+as `webauthn/attested-hardware-without-trust-anchor`.
+
+The FIDO Metadata Service (MDS3) is **not available** in 00.86.00: a key class that asks for it
+(`consultMetadataService`) is refused at registration (`webauthn/mds-not-available`). The finding
+`webauthn/mds-stale` is prepared for a later release and reports a `metadataNextUpdate` in the past
+when an application hands one to the bundle. Until then, keep the AAGUID allow list and the trust
+anchors up to date by hand when a vendor publishes new models or revokes an attestation
+certificate.
+
+## Start-up findings
+
+`.securityKeys(...)` checks the configuration when the application starts and refuses to start in
+`STRICT` on every `ERROR` (codes in `SecurityKeyDiagnosticCodes`; `JCustosDiagnostics` reports
+them again at run time):
+
+| Code | STRICT | PRODUCTION | DEVELOPMENT | What to do |
+|---|---|---|---|---|
+| `webauthn/rp-id-origin-mismatch` | ERROR | ERROR | WARNING | Let every origin's host be the RP ID or a subdomain of it. |
+| `webauthn/invalid-origin` | ERROR | ERROR | WARNING | Write origins as `scheme://host[:port]`, without path. |
+| `webauthn/invalid-rp-id` | ERROR | ERROR | WARNING | Use a lower-case domain name. |
+| `webauthn/policy-conflict`, `totp/policy-conflict` | ERROR | ERROR | WARNING | Two roles a person can hold together have rules that cannot be merged; change one of them. |
+| `webauthn/attested-hardware-without-trust-anchor` | ERROR | ERROR | WARNING | Configure the vendor's attestation root (`WebAuthnConfiguration.Builder.attestationTrustAnchor`). |
+| `webauthn/insecure-origin` | ERROR | ERROR | WARNING, INFO on loopback with `-Djcustos.dev=true` | Serve the application over HTTPS. |
+| `webauthn/sign-in-gate-allow-all` | ERROR | WARNING | WARNING | Configure `SignInPathPolicies` with a `SubjectSignInGate` (for example `CredentialStatusSignInGate`); otherwise a locked or disabled account still signs in with its key. |
+| `webauthn/required-role-without-allowlist` | ERROR | WARNING | WARNING | Name the AAGUIDs a role with a hardware requirement accepts. |
+| `webauthn/no-version-store` | ERROR | WARNING | WARNING | Register a `JCustosVersionStore`; without it a role change does not end the sessions of the subject. |
+| `webauthn/config-key-invalid` | ERROR | WARNING | WARNING | Correct the named configuration key. |
+| `webauthn/config-keys-ignored` | ERROR | WARNING | WARNING | Build the configuration and the policy from `WebAuthnConfigurationKeys`, or remove the keys. |
+| `webauthn/in-memory-store` | ERROR | WARNING | INFO | Keys, account states or TOTP credentials are kept in memory and lost with the process; use persistent stores. |
+| `webauthn/mds-stale` | WARNING | WARNING | WARNING | See "Attestation and trust anchors". |
+| `webauthn/requiring-role-implied` | WARNING | WARNING | WARNING | A role with a requirement is implied by another role; that role is withheld as well until the account meets the rule. Intended or not - check the hierarchy. |
+| `webauthn/withholding-without-assurance` | WARNING | WARNING | WARNING | The role withholding has no source of the session's proofs, so roles with a requirement never apply; publish an assurance store. |
+| `webauthn/assurance-cleanup-not-installed` | INFO | INFO | INFO | Vaadin: call `VaadinAuthenticationAssurance.install(service)` in a `VaadinServiceInitListener`, so a destroyed session takes its proofs along. |
+| `webauthn/requiring-role-without-notification-sender` | INFO | INFO | INFO | Accounts learn of a new key, a used recovery code or a suspended key only through the audit trail; configure a `JCustosNotificationSender` to tell them. |
+
+`webauthn/withholding-not-in-effect` appears only in `JCustosDiagnostics`: the authorization
+service was replaced after `install()` by one that does not withhold roles with a requirement.
+Treat it as an incident - roles may be granted to sessions that never proved the factor.
+
+## Keys that seal the TOTP secrets
+
+The TOTP secret of an account is stored only sealed with AES-256-GCM (`AesGcmTotpSecretCipher`,
+decision TOTP-3 a); the associated data bind it to tenant, account and enrolment. Whoever holds
+the storage **and** the key can compute the account's codes; whoever holds only one of them
+cannot. Keep them apart.
+
+**Provisioning.** One file per key in a key directory, named like the key id, holding the 32 key
+bytes in Base64 - the rules of the pepper files (`SecretKeyFiles`):
+
+```bash
+install -d -m 0700 -o jcustos -g jcustos /etc/jcustos/totp-keys
+umask 077
+openssl rand -base64 32 > /etc/jcustos/totp-keys/totp-2026
+chown jcustos:jcustos /etc/jcustos/totp-keys/totp-2026
+chmod 0400 /etc/jcustos/totp-keys/totp-2026
+```
+
+The directory is writable only by its owner, each file is a regular file with a single name, owned
+by the service user, mode `0400` or `0600`, and no symbolic link; anything else refuses the start
+with `totp/cipher-key-rejected`, naming the file, never its content. The application loads the
+keys with
+
+```java
+TotpSecretCipher cipher = AesGcmTotpSecretCipher.fromDirectory(Path.of("/etc/jcustos/totp-keys"))
+    .activeKeyId("totp-2026")
+    .load();
+```
+
+and logs `totp/cipher-keys-loaded` with the number of keys and the active key id. Environment
+variables (`fromEnvironment(System::getenv).activeKey("totp-2026", "JCUSTOS_TOTP_KEY_2026")`) work
+as well, but the value is readable by every process of the same user and inherited by child
+processes, and it cannot be wiped; prefer the directory where it can be provisioned.
+
+**Rotation.** Add a new key and make it the active one; keep the old one as retired:
+
+```java
+AesGcmTotpSecretCipher.fromDirectory(dir)
+    .activeKeyId("totp-2027")
+    .retiredKeyId("totp-2026")
+    .load();
+```
+
+New enrolments are sealed with the active key. A secret sealed with a retired key still opens, and
+it is sealed again with the active key the next time its holder signs in with a correct code
+(`needsReseal`). Keep the retired key until every account has either signed in with TOTP since the
+rotation or been reset. A secret whose key is gone cannot be opened again
+(`totp/cipher-unknown-key`): its holder fails every code check and has to be reset
+(`TotpAdministration.reset`) and enrol again. There is no listing of the accounts still sealed with
+a retired key in 00.86.00; when in doubt, keep the retired key longer.
+
+**Several nodes** need the same keys, and the new key reaches every node before any node makes it
+the active one - otherwise a node without it cannot open the secrets the others re-sealed.
+
+**Backup.** Back up the key directory, encrypted, to a place other than the storage backups - a
+backup that holds both the storage and the key gives away every TOTP secret. Losing every copy of
+the key ends every TOTP enrolment: all holders re-enrol.
+
+**Compromise.** If the key leaked together with a copy of the storage, every TOTP secret sealed
+with it is known. Rotate the key, then reset the TOTP of every account and let the holders enrol
+again; re-sealing alone does not help, because the secret itself is known.
+
+## Recovery codes
+
+Recovery codes need no keys of their own: they are hashed with the password pipeline (pepper and
+KDF), labelled `RECOVERY_CODE`. Roles with a hardware requirement have none (decision WebAuthn-5);
+for them the administrative reset and the emergency access remain. The number per generation is
+`jcustos.webauthn.recovery-code-count`. A pepper rotation needs no action for the codes: like
+passwords, they stay verifiable as long as the retired pepper key is kept.
+
+## Emergency access and the PUK
+
+If the last administrator of a role with a hardware requirement loses both keys, no other
+administrator can reset them, and recovery codes do not exist for such roles. The host command
+`jcustos-admin` (`JCustosAdminCli` in `jCustos-admin-cli`, decision WebAuthn-7 a) then issues a
+single-use enrolment link valid for 30 minutes for exactly one named administrator. It needs two
+things: an operating-system account on the host with access to the application's configuration and
+data, **and** the PUK. It signs nobody in and opens no network port.
+
+The application ships the command with its distribution and registers exactly one
+`EmergencyAccessBackendFactory` in
+`META-INF/services/eu.jsentinel.jcustos.admin.emergency.EmergencyAccessBackendFactory`; the factory
+opens the same configuration and the same stores the application uses. The PUK and the attempt
+counters live in an `EmergencyAccessStore`, in practice a `FileEmergencyAccessStore` in the
+application's data directory (owner-only file, atomic replacement, refused when it belongs to
+another user or grants anything to group or others).
+
+```text
+jcustos-admin emergency-puk-setup [--tenant ID] [--puk-output console|file --puk-file PATH]
+jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-output console|file --puk-file PATH]
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Done. |
+| `2` | Usage error (unknown option, missing `--account`, `--puk` on the command line). |
+| `3` | Refused: wrong or malformed PUK, account not eligible, PUK already set up (`emergency/puk-rejected`, `emergency/puk-malformed`, `emergency/not-eligible`, `emergency/puk-already-set`, `emergency/no-puk`). |
+| `4` | Attempt limit reached (`emergency/throttled`). |
+| `5` | Backend or store unavailable (`emergency/unavailable`); also when the PUK was replaced but no link issued (`emergency/link-failed`), or when it is unknown whether it was replaced (`emergency/puk-uncertain`) - the new or candidate PUK is shown all the same. |
+
+**Setting up the PUK** (once per instance and tenant, right after the first deployment):
+
+1. Run `jcustos-admin emergency-puk-setup` as the service user on the host. The PUK is shown once,
+   as 8 groups of 4 characters. With `--puk-output file --puk-file PATH` it is written to a file
+   readable only by its owner instead; print it and delete the file.
+2. Write the PUK on paper or print it, check that it can be read without doubt (the check symbol
+   catches a single misread character), seal it in an envelope, label it with the instance (not
+   with the PUK's purpose in plain words), and store it offline - in a safe, not next to the server
+   and never in the password manager that holds the host access. Each instance has a PUK of its
+   own.
+3. Record in the operations log when and by whom it was set up and where it is kept.
+
+**Using the PUK** (the last administrator has lost all keys):
+
+1. Tell the other people who receive the alarms: every issue and every refusal is audited as an
+   alarm (`EmergencyAccessIssued`, `EmergencyAccessRejected`) and raises the `EmergencyAlarm`.
+2. If the stores can be opened by one process only (an embedded Eclipse Store storage), stop the
+   application first; the link then waits for the restart, within its 30 minutes.
+3. Run `jcustos-admin emergency-enrolment --account <name>` on the host and type the PUK when asked
+   (no echo; `--puk` on the command line is refused, so it never lands in the shell history).
+4. The command shows the link (or its token) and **a new PUK** - the used one is no longer valid.
+   Store the new PUK as in the set-up and destroy the old sheet.
+
+   If the command ends with exit code `5` instead:
+
+   - `emergency/link-failed`: the PUK was used and replaced, but no link was issued. The PUK shown
+     is the new one; store it as in the set-up, destroy the old sheet, and run the command again
+     with the new PUK once the cause is fixed.
+   - `emergency/puk-uncertain`: the PUK was correct, but it is unknown whether the replacement was
+     written; no link was issued. A candidate PUK is shown. **Keep the candidate beside the old PUK
+     and destroy neither** - exactly one of the two is in effect. Check the data store (is the
+     `FileEmergencyAccessStore` file readable, writable and owned by the service user?), then run
+     the command again: first with the old PUK; if that is rejected (`emergency/puk-rejected`),
+     with the candidate. Once one of them is accepted, destroy the other sheet. Each try counts
+     against the attempt limit below.
+5. Start the application again if it was stopped, and open the link within 30 minutes. Redeeming
+   it revokes all keys and ends all sessions of the account; the administrator registers two new
+   hardware keys before the role takes effect again.
+
+**Limits.** At most 3 attempts per hour and host; 5 wrong PUKs in a row lock the command for 24
+hours (`EmergencyAttemptLimit.DEFAULT`). A wrong PUK costs one KDF run, like a password.
+
+**PUK suspected to be known.** There is no separate rotation command: the PUK changes only when it
+is used. Use it deliberately for one administrator - after warning the recipients of the alarm - and
+let the link expire unused; the command shows the replacement PUK.
+
+**PUK lost.** Only a repair of the data store remains (Architecture-WebAuthn 8.3): stop the
+application, back up the data directory, and remove the lines `puk.<tenant>.*` of the tenant from
+the `FileEmergencyAccessStore` file (tenant in base64url; the counter lines `counter.<tenant>.*`
+may stay), keeping owner and mode `0600` of the file. Then run `emergency-puk-setup` again. This
+step leaves no trace in the jCustos audit trail - record it, with the reason and the people
+involved, in the operations log.
+
+## Several nodes and session affinity
+
+Registered keys, account states, TOTP credentials, recovery codes, enrolment links, the
+emergency store and the sign-in counters must be shared by every node; the stores and what they
+must guarantee are listed in `docs/security/deployment/cluster.md`. Eclipse Store is a store of
+one process: its adapters make the data survive a restart, they do not share it.
+
+Some state is volatile and kept **on the node** by default (open point 14 of the architecture,
+decided: session affinity, no cluster store in 00.86.00):
+
+| State | Where it lives | Lost when another node serves the next request |
+|---|---|---|
+| Pending ceremonies (challenges) | `WebAuthnCeremonyStore` over a `SingleUseTokenStore<CeremonyRecord>`, in memory, 2 minutes | the key answer is refused; the user starts again |
+| Session assurance (proofs, withheld roles) | `AuthenticationAssuranceStore`, in memory | the session holds no proof: every role with a requirement is withheld and step-ups ask again (fail closed) |
+| Pending Vaadin second factor | `PendingSecondFactor` in the Vaadin session | the user signs in again |
+| REST interim token of the 2FA login | `RestSecondFactorTokens.inMemory()` | the second factor is refused; the user signs in again |
+| REST enrolment session after a redeemed link | the bounded map of `WebAuthnRestHandler` (15 minutes) | the registration is refused; an administrator issues a new link |
+
+Run several nodes with **session affinity**: Vaadin applications pin the HTTP session to its node
+(Vaadin requires that anyway); REST applications pin the requests of a sign-in and of a bearer
+session to one node, for example by a cookie of the load balancer or by hashing the client
+address. A failover without affinity never grants anything - the missing state reads as "no
+proof" - but it makes users prove a factor again. Applications that need seamless failover supply
+shared implementations of `SingleUseTokenStore<CeremonyRecord>` and `AuthenticationAssuranceStore`
+and test them with the contracts of `jCustos-persistence-testkit`.
+
+The protection against ceremony floods (`WEBAUTHN_CEREMONY_START` in the abuse detection) and the
+ceremony store's capacity are per node as well; see "Known limits".
+
+## Storage, backup and the points of no return
+
+00.86.00 adds tables to the Eclipse-Store storage and new password-hash envelope types. Opening a
+00.85.00 storage with 00.86.00 is reversible; the first record written through a new store is not -
+from then on 00.85.00 refuses to open the storage ("Missing runtime type"). The last row differs:
+00.85.00 still starts, but cannot read the new envelopes:
+
+| One-way step | Since |
+|---|---|
+| The first use of `singleUseTokenStore(...)` or `resetTokenStore()` (it moves open password-reset and e-mail-verification links out of the earlier tables) | ER07-B.3 |
+| The first activated TOTP credential through `totpCredentialStore()` | T2 |
+| The first key, account state or session assurance through `webAuthnCredentialStore()`, `securityKeyAccountStateStore()` or `authenticationAssuranceStore()` | S7 |
+| The first recovery code (password-hash envelope `RECOVERY_CODE`, in the credential store) or PUK (`EMERGENCY_PUK`, in the `FileEmergencyAccessStore` file, not in the Eclipse-Store storage) - after a rollback to 00.85.00 these envelopes are unreadable: recovery codes and the PUK stop working, passwords are not affected | S8, S12 |
+
+**Back up every storage before the first start with 00.86.00** (`docs/operations/backup-and-restore.md`)
+and keep that backup until the decision to stay on 00.86.00 is final. Do not serve one token
+purpose through both wirings at the same time (the deprecated account-lifecycle stores and
+`singleUseTokenStore(...)`). The details are in
+`docs/security/credentials/playbooks/rollback-boundaries.md`.
+
+Back up the emergency store file with the data directory, and the TOTP key directory apart from it
+(see above).
+
+**After a restore**, the state of the backup is back - including things that were deliberately
+ended since:
+
+- recovery codes used since the backup are valid again: generate a new generation for every
+  account that used a code since then (audit `RecoveryCodeUsed`), or retire their codes;
+- keys removed, suspended or reset since the backup are active again: remove or suspend them again
+  (audit `SecurityKeyRemoved`, `SecurityKeySignCountRegressed`, `SecurityKeysReset`);
+- TOTP credentials removed or reset since are back: reset them again (audit `TotpReset`);
+- an emergency store from before the last use of the PUK holds the **used** PUK again: run a
+  deliberate emergency enrolment to rotate it (see above);
+- revocations and role changes: as described in `backup-and-restore.md`.
+
+## What to watch
+
+| Signal | Level | Meaning |
+|---|---|---|
+| Audit `SecurityKeySignCountRegressed` | alarm | A key reported a signature counter that went backwards; the key is suspended. A cloned key is possible - talk to the holder before an administrator releases it. |
+| Audit `EmergencyAccessIssued`, `EmergencyAccessRedeemed`, `EmergencyAccessRejected` | alarm | The emergency access was used or tried. Every occurrence needs an explanation. |
+| Audit `SecondFactorFailedAfterPassword` | warning | The password was right, the second factor was not: a guessed or stolen password is likely. |
+| Audit `FederatedStepUpSubjectMismatch` | warning | A step-up at the identity provider came back with another person; the session was ended. |
+| Audit `SecurityKeyRequirementUnmet` | warning | A role is withheld, or an account missed its enrolment period. |
+| Audit `RecoveryCodeRejected`, `TotpRejected`, `SecurityKeySignInFailed` | warning | Failed second factors; a burst on one account is an attack on it. |
+| Log `persistence/single-use-tokens-adopted` | info | Open links were moved into the new token tables once (ER07-B.3). |
+| Log `credential/legacy-reset-store-not-atomic` | warning | A custom reset-token store still redeems in two steps; replace it. |
+| Log `step-up/federated-standard-vocabulary` | warning | The federated step-up sends the jCustos `acr` values; a provider that does not know them ends every step-up. |
+| Log `totp/cipher-keys-loaded` | info | Number of TOTP keys and the active key id at start-up. |
+
+The audit events reach the event bus, SIEM and webhooks through `MultiFactorEvents`; link
+selectors stay in the audit trail and are not forwarded.
+
+## Known limits
+
+- **Capacity of the ceremony store (S4b, decision item S4b-D3, open).** A node holds at most
+  10 000 pending ceremonies (`WebAuthnConfiguration.DEFAULT_MAX_PENDING_CEREMONIES`) and 8 per
+  session or transaction; a full store refuses new ceremonies and displaces none. The volume
+  throttle admits up to 120 starts per client address and hour and blocks only above 12 000 starts
+  per minute on the node, more than the store holds in its 2-minute lifetime. Requests from about
+  a hundred addresses can therefore fill the store, and every new ceremony on that node - sign-in
+  with a key, registration, step-up - is refused until the challenges expire. Nothing is granted;
+  it is a denial of service. Mitigate by limiting the unauthenticated passwordless start
+  (`/auth/webauthn/authentication/options` without an interim token, the passwordless button) at
+  the reverse proxy, by a lower global limit for `WEBAUTHN_CEREMONY_START` in the
+  `AbuseLimitsPolicy`, or by a larger `WebAuthnConfiguration.Builder.capacity(total, perBinding)`.
+- **The password sign-in cannot be switched off yet.** The account state carries
+  `passwordSignInDisabled`, but the password path does not honour it in 00.86.00
+  (`disablePasswordSignIn` of the architecture is not implemented). An account with a passkey keeps
+  its password.
+- **No FIDO Metadata Service** (see "Attestation and trust anchors").
+- **Volatile state per node** (see "Several nodes and session affinity").

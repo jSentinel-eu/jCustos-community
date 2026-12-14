@@ -17,6 +17,13 @@ audit-chain storages work the same way and are described in the enterprise guide
 | Enterprise event storage | `EclipseStoreEventStorage.openAt(dir)` | replay markers, sequence numbers, envelopes, dead letters |
 | Enterprise audit chain | `EclipseStoreAuditChainStorage.openAt(dir)` | the tamper-evident hash chain and its signed checkpoints |
 
+Since 00.86.00 two files outside the storages belong to a complete backup when the application
+uses second factors: the emergency store of the host command (`FileEmergencyAccessStore`, with the
+data directory) and the directory of the keys that seal the TOTP secrets - the latter **apart from**
+the storage backups, because a backup that holds both gives every TOTP secret away. What a restore
+takes back for keys, recovery codes, TOTP and the PUK, and the points of no return of the new
+tables, are described in `docs/operations/second-factors.md`.
+
 The user directory that the current `jcustos-*-persistence` skills generate
 (`EclipseStoreUserDirectoryPersistence` constructed with `JCustosStorageProvider.app()`) does
 not have a storage of its own: it keeps its root in the application half of the storage pair

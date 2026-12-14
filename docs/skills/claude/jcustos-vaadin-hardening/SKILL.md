@@ -431,6 +431,51 @@ drift, including roles whose absence would not affect the user's
 access. That is intentional: an admin who revokes anything wants
 that user out, full stop.
 
+### Second factors in a hardened project (00.86.00)
+
+The templates of this layer render no second factor. When a hardened
+project adds security keys, passkeys or TOTP (see `jcustos-vaadin`,
+"Second factors are opt-in (00.86.00)", and
+`docs/dx/5-minute-setup-vaadin.md`), these rules of the hardening layer
+apply on top:
+
+- **`STRICT` refuses a misconfigured second factor.** `.securityKeys(...)`
+  reports its findings with codes from `SecurityKeyDiagnosticCodes`; in
+  `STRICT` every `ERROR` stops the start. The ones a hardened project
+  meets first: `webauthn/no-version-store` (this layer registers the
+  version store - keep it), `webauthn/sign-in-gate-allow-all` (configure
+  `SignInPathPolicies` with `signInGate(new
+  CredentialStatusSignInGate(credentialStore))`, so that a locked,
+  disabled or compromised account is refused on the key, TOTP and
+  recovery-code paths as well), `webauthn/in-memory-store` (persistent
+  key, account-state and TOTP stores) and `webauthn/config-keys-ignored`
+  (build the configuration from `WebAuthnConfigurationKeys`).
+- **Role changes go through the version-raising store.** Next to the
+  `VersionBumper` of this layer, `.securityKeys(...)` wraps the role
+  store in a `VersionBumpingRoleAssignmentStore`: change roles only
+  through `WebAuthnServices.registered().orElseThrow().roleStore()`, so
+  a grant ends the subject's sessions and starts the enrolment period.
+- **One store per sign-in path.** `SignInPathPolicies` refuses one
+  `LoginAttemptStore` for two paths; a password lockout must not lock
+  the key, and failed TOTP codes must not lock the password.
+- **Secrets stay out of the source.** TOTP sealing keys come from an
+  owner-only key directory (`AesGcmTotpSecretCipher.fromDirectory`), as
+  the pepper does; never from a literal or a versioned file.
+- **Points of no return.** The first key, TOTP credential, recovery code
+  or single-use token written into an Eclipse-Store storage makes
+  00.85.00 refuse it. Tell the user to back the storage up before the
+  first start with 00.86.00.
+- **Operations.** RP ID and origins, TOTP keys, the emergency PUK
+  (`jcustos-admin`), session affinity and the alarms are covered by
+  `docs/operations/second-factors.md`; add its checklist to the
+  project's README.
+- **Step-up for sensitive views.** Protect administration views with a
+  `requireFreshProof` policy and install the `StepUpGuard`
+  (`jCustos-vaadin-starter`) with a `StepUpDialog`
+  (`jCustos-webauthn-vaadin`): the user confirms with a key or TOTP
+  instead of being refused. A step-up whose refused keys reach the
+  lockout ends the session.
+
 ## What this skill deliberately does NOT cover
 
 - **API keys / refresh tokens / rate limiting** — shipped as the V00.70
@@ -445,5 +490,6 @@ that user out, full stop.
   `jcustos-vaadin-persistence`, swap the META-INF/services entry to point
   at `EclipseStoreJCustosVersionStore` via a custom provider class
   (manual one-line edit; not templated).
-- **Multi-factor authentication** — separate concern, not part of
-  V00.71.
+- **Multi-factor authentication templates** — no template renders a
+  second factor; since 00.86.00 the hardening rules for it are listed in
+  "Second factors in a hardened project (00.86.00)" above.

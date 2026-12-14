@@ -1358,6 +1358,13 @@ operator workflow.
   cluster store; this guide names the stores every node must share, the
   building blocks that stay per node, and what a store for several nodes
   has to guarantee.
+- [Security keys, TOTP and emergency access](docs/operations/second-factors.md)
+  (since 00.86.00) — RP ID and origins, the start-up findings, the keys
+  that seal the TOTP secrets, the emergency PUK, session affinity on
+  several nodes, backups and the points of no return of the storage.
+- [Backup and restore](docs/operations/backup-and-restore.md) — online
+  and offline backups of the Eclipse-Store storages and what a restore
+  takes back.
 - [Cross-site request forgery](docs/security/csrf.md) — which surfaces are
   exposed, why bearer tokens and Vaadin need nothing, and when to install
   `RestOriginGuard`.

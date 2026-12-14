@@ -272,6 +272,7 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
 - [ ] The IdP has `{{POST_LOGOUT_URI}}` registered as a post-logout redirect URI (exact match), and `OidcLogoutView` overrides `initiator()` with `PostLogoutRedirectValidator.allowOnly(URI.create(OidcClients.POST_LOGOUT_URI))`.
 - [ ] Logout redirects through the IdP `end_session_endpoint` and back to `{{POST_LOGOUT_URI}}`; the session subject is cleared. Landing on `/login` without passing the IdP means the target was refused (the log has a WARN that the end-session redirect could not be computed, and `oidc/logout-redirect-unvalidated` without the override): the IdP session is still open.
 - [ ] A tampered/expired ID token is rejected (callback reroutes to login, not a 500).
+- [ ] Only when the app uses `@OidcAuthenticated(minimumLevel = ...)` or `maxAge` (00.86.00): the provider's preset is registered once at start-up (`UpstreamAssuranceMappers.use(...)`), the log shows no `step-up/federated-standard-vocabulary` warning for a provider that does not know the jCustos `acr` values, and a session below the level is sent back to the provider and returns to the same route as the same person.
 
 ## Pitfalls
 
@@ -439,6 +440,37 @@ on the `.oidc(...)` bootstrap is recorded only and changes nothing (SB41).
 ### State store is session-scoped
 `VaadinSessionStateStore` is per-Vaadin-session and single-use; a login started in one
 browser cannot complete in another. That is correct CSRF behaviour.
+
+### Assurance levels and local second factors (00.86.00)
+
+- **No mapper, no level.** Without a registered `UpstreamAssuranceMapper`
+  every federated login counts as `SINGLE_FACTOR`, and unknown `acr`/`amr`
+  values do too (decision BR-2 a). An `@OidcAuthenticated(minimumLevel =
+  MULTI_FACTOR)` is then a step-up for every user. Register the
+  provider's preset (`EntraProfile`, `OktaProfile`, `Auth0Profile`,
+  `GoogleProfile`, `KeycloakProfile`); Keycloak rates no `acr` by default
+  because levels of assurance are realm-specific - pass the realm's
+  mapping to `KeycloakProfile.assuranceTable(issuer, Map)`. Several
+  providers: `UpstreamAssuranceMapper.byIssuer(Map)`.
+- **The presets are conservative.** Entra's `mfa`, `ngcmfa` and `fido`
+  count as `MULTI_FACTOR`, never higher; Google rates nothing. A role
+  that needs `PHISHING_RESISTANT` or `HARDWARE_BOUND` is reached with a
+  local security key on top of the federated login, not through the
+  provider's claims.
+- **A local second factor on top of the federated login.** With an
+  assurance store published (`VaadinAuthenticationAssurance`), the
+  callback records a `FEDERATED` proof; a local TOTP code or key proved
+  in the same session (step-up dialog of `jCustos-webauthn-vaadin`)
+  combines with it: a federated password login plus a local TOTP code
+  reaches `MULTI_FACTOR`. Wire the local factor as described in
+  `jcustos-vaadin`, "Second factors are opt-in (00.86.00)".
+- **`auth_time` is required for freshness.** A provider that sends no
+  `auth_time` never satisfies `maxAge` or a step-up's maximum age through
+  its federated proof (decision B3-D1); ask the provider to send it
+  (`max_age` in the request makes most providers include it).
+- **Same person only.** A step-up at the provider that comes back with
+  another `sub` ends the session (`FederatedStepUpSubjectMismatch`);
+  shared browser profiles meet this first.
 
 ## Framework feedback (worth raising, not blocking)
 The Vaadin OIDC RP wiring is still fairly low-level: the consumer hand-assembles

@@ -1,9 +1,9 @@
 # PWH Feature-ID Traceability Matrix
 
-Status: draft — V00.71.00
+Status: draft — V00.71.00, section MFA added for V00.86.00
 
-Each PWH feature ID from the V00.71 implementation plan is
-mapped to:
+Each PWH feature ID from the V00.71 implementation plan, and each
+MFA work package of V00.86.00 (section MFA), is mapped to:
 
 - the implementing modules / classes,
 - the tests that exercise it,
@@ -129,6 +129,49 @@ Status legend identical to `asvs-v2-mapping.md`.
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
 | PWH-T1 | `TokenDigestService` (selector/verifier)          | ✅ | `credential.token.TokenDigestService`                      | `TokenDigestServiceTest`                             | ASVS 2.10.x           | CWE-294   |
 | PWH-T2 | API key / refresh token rotation hooks            | ⚙️ | `credential.token.*` consumers                             | —                                                    | ASVS 2.10.2           | CWE-321   |
+
+## MFA — Second factors, step-up and single-use tokens (V00.86.00)
+
+IDs are the work packages of `Implementierungsplan.md` of
+V00.86.00 with the prefix `MFA-`. Code paths are relative to
+`eu.jsentinel.jcustos` unless a module is named; every type is
+`@ExperimentalJCustosApi`. Tests use real stores, servers and the
+webauthn4j-test emulators, no mocks.
+
+| ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
+|-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
+| MFA-ER07-B.1 | Single-use token core (atomic issue and claim, sibling rules, bounded) | ✅ | `credential.token.single.*` (`SingleUseTokenStore`, `InMemorySingleUseTokenStore`, `SingleUseTokenService`) | `InMemorySingleUseTokenStoreContractTest` (`SingleUseTokenStoreContract`), `SingleUseTokenServiceTest`, `SingleUseTokenStoreContractCatchesNonAtomicStoreTest` | ASVS 2.5.7, 2.6.1 | CWE-362, CWE-640, CWE-770 |
+| MFA-ER07-B.2 | Reset and e-mail verification on the single-use core | ✅ | `credential.reset.PasswordResetService`, `accountlifecycle.*` | `ResetSingleUseCoreTest`, `AccountLifecycleSingleUseCoreTest`, `ResetTokenStoreContractCatchesTwoStepConsumeTest` | ASVS 2.5.7 | CWE-362, CWE-640 |
+| MFA-ER07-B.3 | Single-use tokens in Eclipse Store, adoption of open tokens | ✅ | `jCustos-persistence-eclipsestore` `EclipseStoreSingleUseTokenStore` | `EclipseStoreSingleUseTokenStoreContractTest`, `SingleUseTokenLayoutCompatibilityTest` | — | CWE-613, CWE-640 |
+| MFA-S1 | WebAuthn ceremonies on webauthn4j (origin, RP ID, UV, counter, attestation) | ✅ | `jCustos-webauthn` `WebAuthnCeremonies`, `WebAuthnConfiguration` | `WebAuthnCeremoniesTest`, `NitrokeyThreeAttestationTest`, `WebAuthnModuleBoundaryTest` | ASVS 2.2.4, 2.2.6, 2.9.1–2.9.3; NIST 5.1.7, 5.1.9, 5.2.5, 8.1.5 | CWE-287, CWE-294, CWE-346 |
+| MFA-S2a | Security-key policy, merge of role rules, multi-factor audit | ✅ | `credential.webauthn.policy.*`, `audit.MultiFactorAuditEvent` | `SecurityKeyPolicyMergeTest`, `SecurityKeyPolicyConflictsTest`, `MultiFactorAuditRecordsTest`, `MultiFactorEventsTest` | ASVS 2.2.4; NIST 5.2.5 | CWE-284, CWE-778 |
+| MFA-S2b | Store SPIs for keys, account state, assurance; ceremony store | ✅ | `credential.webauthn.store.*`, `authentication.assurance.AuthenticationAssuranceStore` | `InMemoryWebAuthnCredentialStoreContractTest`, `InMemoryWebAuthnCeremonyStoreContractTest`, `WebAuthnStoreContractsCatchBrokenStoresTest` | ASVS 2.9.2 | CWE-362, CWE-384, CWE-770 |
+| MFA-S3 | Separate lockout per sign-in path, administrative lock on every path | ✅ | `bruteforce.SignInPathPolicies`, `bruteforce.SignInPath` | `SignInPathPoliciesTest`, `SignInPathPoliciesConcurrencyTest`, `RestLockoutAdministrationSignInPathTest` | ASVS 2.2.1; NIST 5.2.2 | CWE-307 |
+| MFA-S4a | Second-factor step of the Vaadin sign-in | ✅ | `jCustos-vaadin` `LoginView.afterCredentialsVerified`, `SecondFactorLogin`, `SecondFactorView` | `LoginViewSecondFactorBrowserlessTest`, `SecondFactorLoginBrowserlessTest` | ASVS 2.2.6 | CWE-287, CWE-384 |
+| MFA-S4b | Vaadin WebAuthn bridge, key as second factor, passwordless sign-in | ✅ | `jCustos-webauthn-vaadin` `WebAuthnBridge`, `SecurityKeyLoginSupport`; `jCustos-webauthn` `DefaultWebAuthnCeremonyService` | `SecurityKeySecondFactorBrowserlessTest`, `SecurityKeyLoginSupportBrowserlessTest`, `DefaultWebAuthnCeremonyServiceTest` | ASVS 2.2.4, 2.9; NIST 5.2.5 | CWE-287, CWE-208, CWE-770 |
+| MFA-S4c | Self-service of keys, last required key refused | ✅ | `credential.webauthn.account.DefaultSecurityKeyAccountService`, `SecurityKeyManagementPanel` | `DefaultSecurityKeyAccountServiceTest`, `SecurityKeyManagementPanelBrowserlessTest` | ASVS 2.3.3 | CWE-639, CWE-362 |
+| MFA-S5a | Assurance, step-up requirement, `requireFreshProof` | ✅ | `authentication.assurance.StoreBackedStepUpService`, `StepUpRequirement`, `JCustosPolicies.requireFreshProof` | `StepUpRequirementTest`, `StoreBackedStepUpServiceTest`, `RequireFreshProofTest` | ASVS 2.2.7 | CWE-306, CWE-384 |
+| MFA-S5b | Step-up dialog instead of refusal (Vaadin) | ✅ | `jCustos-vaadin-starter` `StepUpGuard`, `jCustos-webauthn-vaadin` `StepUpDialog` | `StepUpGuardBrowserlessTest`, `StepUpDialogBrowserlessTest` | ASVS 2.2.7 | CWE-306 |
+| MFA-S5c | Role changes raise the version, roles withheld until enrolment | ✅ | `authorization.api.roles.VersionBumpingRoleAssignmentStore`, `credential.webauthn.requirement.*` | `VersionBumpingRoleAssignmentStoreTest`, `RoleWithholdingServiceTest`, `WithholdingAuthorizationServiceTest` | — | CWE-613, CWE-863 |
+| MFA-S6 | Key administration with enrolment link, four-eyes rule | ✅ | `credential.webauthn.account.DefaultSecurityKeyAdministration`, `credential.webauthn.enrolment.EnrolmentLinkRedemption` | `DefaultSecurityKeyAdministrationTest`, `EnrolmentLinkRedemptionTest`, `SecurityKeyAdministrationBrowserlessTest` | ASVS 2.3.3, 2.5.7 | CWE-367, CWE-640 |
+| MFA-S7 | Eclipse-Store adapters of the security-key stores | ✅ | `jCustos-persistence-eclipsestore` (`webAuthnCredentialStore()`, `securityKeyAccountStateStore()`, `authenticationAssuranceStore()`) | `EclipseStoreWebAuthnCredentialStoreContractTest`, `SecurityKeyStoresLayoutCompatibilityTest`, `EclipseStoreSecurityKeyStoresTest` | — | CWE-362, CWE-770 |
+| MFA-S8 | Recovery codes for keys and TOTP | ✅ | `credential.webauthn.recovery.*` | `DefaultRecoveryCodeServiceTest`, `RecoveryCodeFormatTest`, `RecoveryCodesPanelBrowserlessTest` | ASVS 2.6.1–2.6.3, 2.2.6; NIST 5.1.2 | CWE-204, CWE-208, CWE-294 |
+| MFA-S9 | DX bootstrap `.securityKeys(...)`, diagnostics, `STRICT` | ✅ | `jCustos-dx` `SecurityKeyChecks`, `SecurityKeyDiagnosticCodes`, `WebAuthnDiagnosticContributor` | `SecurityKeyBootstrapTest`, `VaadinSecurityKeysBootstrapTest`, `RestSecurityKeysBootstrapTest`, `SecondFactorOperationsManualTest` | ASVS 2.2.3 | CWE-1188 |
+| MFA-S10a | WebAuthn ceremonies over REST, interim token of the 2FA login | ✅ | `jCustos-webauthn-rest` `WebAuthnRestHandler`; `jCustos-rest` `RestSecondFactorTokens` | `WebAuthnRestSignInHttpTest`, `WebAuthnRestRegistrationHttpTest`, `RestSecondFactorTokensTest` | ASVS 2.9; NIST 5.2.5 | CWE-287, CWE-352 |
+| MFA-S10b | Key management, recovery codes, enrolment and administration over REST | ✅ | `jCustos-webauthn-rest` `WebAuthnRestHandler` | `WebAuthnRestKeyManagementHttpTest`, `WebAuthnRestRecoveryHttpTest`, `WebAuthnRestAdministrationHttpTest` | ASVS 2.6, 2.3.3 | CWE-639 |
+| MFA-S11a/b | Enterprise authorisation server: key after the password, passkey, consent step-up | ✅ | enterprise `jCustos-oauth2-server` (`PersonAssurance`, `Builder.securityKeys`, `Builder.passwordless`) | enterprise `jCustos-oauth2-server` tests (loopback HTTP, webauthn4j-test) | ASVS 2.2.4, 2.9; NIST 5.2.5 | CWE-287, CWE-352 |
+| MFA-S12 | Emergency access for the last administrator (host CLI, PUK) | ✅ | `credential.webauthn.emergency.*`, `jCustos-admin-cli` `JCustosAdminCli`, `EmergencyAccessService` | `EmergencyAccessServiceTest`, `FileEmergencyAccessStoreContractTest`, `LocalOnlyBoundaryTest`, `EmergencyAccessOperationsManualTest` | — | CWE-284, CWE-307 |
+| MFA-S13 | Documentation, operations guide, release notes | 📄 | `docs/operations/second-factors.md`, this file, `gaps.md`, `asvs-v2-mapping.md`, `nist-800-63b-mapping.md` | `SecondFactorOperationsManualTest`, `MultiFactorMigrationNotesTest`, `EmergencyAccessOperationsManualTest` | — | — |
+| MFA-T1 | RFC 6238 TOTP without a third-party library | ✅ | `authentication.totp.TotpGenerator`, `TotpVerifier` | `TotpGeneratorTest` (RFC test vectors), `TotpVerifierTest` | ASVS 2.8.1, 2.8.3, 2.8.4; NIST 5.1.4 | CWE-294, CWE-208 |
+| MFA-T2 | Sealed TOTP secrets, compare-and-set store | ✅ | `authentication.totp.AesGcmTotpSecretCipher`, `TotpCredentialStore` | `AesGcmTotpSecretCipherTest`, `InMemoryTotpCredentialStoreContractTest`, `EclipseStoreTotpCredentialStoreContractTest` | ASVS 2.8.2, 2.8.4 | CWE-311, CWE-362 |
+| MFA-T3 | TOTP enrolment, sign-in, step-up, administrative reset | ✅ | `authentication.totp.service.*` | `TotpServicesFlowTest`, `TotpServiceBuildingBlocksTest` | ASVS 2.8.5, 2.8.6 | CWE-203, CWE-307 |
+| MFA-T4 | TOTP in Vaadin (QR set-up, second factor, step-up, reset) | ✅ | `jCustos-vaadin` `totp.vaadin.*` | `TotpEnrolmentPanelBrowserlessTest`, `TotpSecondFactorBrowserlessTest`, `QrCodeTest` | ASVS 2.8 | CWE-367, CWE-532 |
+| MFA-T5 | TOTP over REST | ✅ | `jCustos-rest` `TotpRestHandler` | `TotpRestEnrolmentHttpTest`, `TotpRestVerifyHttpTest`, `TotpRestAdministrationHttpTest` | ASVS 2.8 | CWE-203 |
+| MFA-B1 | Assurance levels, authentication context, acr/amr vocabulary | ✅ | `authentication.assurance.AssuranceLevel`, `AuthenticationContext`, `DefaultAssuranceVocabulary` | `AuthenticationContextTest`, `DefaultAssuranceVocabularyTest` | RFC 8176 | — |
+| MFA-B2 | OIDC request carries `acr_values`, `max_age`, `prompt`; enforced on the ID token | ✅ | `oauth2.api.AuthorizationCodeFlow.StartRequestParams`, `IdTokenExpectations.forRequest` | `RequestedAuthenticationFlowTest`, `OAuth2CallbackRequestedAuthenticationTest` | OIDC Core 3.1.2.1 | CWE-287, CWE-384 |
+| MFA-B3 | Upstream acr/amr rated as assurance level | ✅ | `oidc.api.UpstreamAssuranceMappers`, `UpstreamAssuranceTable` | `UpstreamAssuranceTableTest`, `OidcAuthenticatedLevelAndFreshnessTest` | — | CWE-863 |
+| MFA-B4 | Step-up at the identity provider, same subject only | ✅ | `jCustos-oauth2-vaadin` `FederatedStepUp`, `jCustos-identity-oidc-vaadin` `FederatedStepUpGuard` | `FederatedStepUpCallbackTest`, `FederatedStepUpGuardTest`, `OAuth2CallbackStepUpTest` | — | CWE-287, CWE-113 |
+| MFA-B5/B6 | Enterprise authorisation server reads `acr_values` and carries `auth_time`/`amr`/`acr` | ✅ | enterprise `jCustos-oauth2-server` (`AuthenticationContextClaims`) | enterprise `AuthenticationRequestParametersTest` and server tests | RFC 9068 | CWE-863 |
 
 ## Maintenance
 
