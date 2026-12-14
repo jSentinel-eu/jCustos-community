@@ -506,3 +506,68 @@ RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.ex
   same node (sticky sessions), or the holder redeems a new link.
 - **Recovery codes after the password only.** The code replaces the key in the two-factor sign-in;
   a refused code counts against the interim token like a refused key.
+
+## TOTP over REST (00.86.00, experimental)
+
+`TotpRestHandler` in `jCustos-rest` serves TOTP (authenticator apps) as REST endpoints; it needs
+no further module. Wire the TOTP services of `jCustos-core` - the same ones the Vaadin views use -
+over a step-up service on the **same** assurance store as the handler, so that the proofs of a
+sign-in or a step-up are found by the fresh-proof checks of set-up, removal and reset:
+
+```java
+AuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore();
+TotpEligibility eligibility = TotpEligibility.byRoles(securityKeyPolicy, roleStore);
+StepUpService stepUp = new StoreBackedStepUpService(assurances,
+    TotpProofMethods.including(AvailableProofMethods.accepted(), totpCredentials, eligibility),
+    AssuranceVocabulary.standard(), auditService, Clock.systemUTC());
+TotpEnrolmentService enrolment = new TotpEnrolmentService(totpCredentials, totpEnrolments,
+    cipher, eligibility, stepUp, signInPaths, "Example Login")
+    .withOtherSecondFactors(OtherSecondFactors.securityKeys(keys, rpId)
+        .or(OtherSecondFactors.recoveryCodes(recoveryCodes)));
+TotpVerificationService verification =
+    new TotpVerificationService(totpCredentials, cipher, eligibility, stepUp, signInPaths);
+TotpAdministration administration = new TotpAdministration(totpCredentials, totpEnrolments, stepUp);
+
+TotpRestHandler totp = TotpRestHandler.builder()
+    .subjectResolver(subjects)
+    .enrolment(enrolment, subject -> directory.emailOf(subject.subjectId()))  // never the subject id
+    .verification(verification)
+    .signIn(tokenService)
+    .onSignIn(appSessions::open)          // the same hook contract as for security keys
+    .secondFactor(interimTokens)
+    .assurance(assurances)
+    .stepUpService(stepUp)
+    .administration(administration, new RestAuthorizationFilter(subjects))
+    .build();
+router.mount(TotpRestHandler.DEFAULT_MOUNT_PATH, totp);           // "/auth/totp"
+router.mount(TotpRestHandler.DEFAULT_ADMINISTRATION_PATH, totp);  // "/admin/second-factors/totp"
+```
+
+The password login names TOTP among the factors of the interim token:
+`interimTokens.writeChallenge(response, issued, EnumSet.of(SignInPath.TOTP))` (or together with
+`SignInPath.SECURITY_KEY` when the account holds both).
+
+| Request | Answer |
+|---|---|
+| `GET /auth/totp` | `{"enrolled"}` and, when set up, algorithm, digits and dates. |
+| `POST /auth/totp/enrolment` `{}` | `otpauthUri` (render it as a QR code), `manualKey`, `enrolmentToken` - once. |
+| `POST /auth/totp/enrolment/confirm` `{"enrolmentToken", "code"}` | `201`; a wrong code `422` and the set-up stays open. |
+| `DELETE /auth/totp` | The removal, after a fresh second factor; `409` while the rule needs TOTP. |
+| `POST /auth/totp/verify` `{"interimToken", "code"}` | The token pair, after the password. |
+| `POST /auth/totp/step-up` `{"code"}` | `{"satisfied": true, ...}`; the session holds a fresh `TOTP` proof. |
+| `GET /admin/second-factors/totp?user=alice` | The TOTP status of `alice` (permission `admin:second-factors`). |
+| `POST /admin/second-factors/totp/reset?user=alice` `{"reason"}` | Removes the TOTP of `alice`. |
+
+- **Fresh proof.** The first set-up of an account without a second factor accepts any fresh
+  proof; without one the answer is `401` with `StepUp method="REAUTH"` (sign in again). Replacing
+  or removing TOTP, and the administrative reset, need a fresh second factor: `401` with
+  `StepUp method="MFA"` - confirm the session with `/auth/totp/step-up` (or a security key) and
+  repeat the request.
+- **Uniform refusal.** Every refused code at sign-in or step-up is `401 totp/rejected`; only a
+  throttle (`429` with `Retry-After`) and a failing service (`503`) are told apart, and neither
+  counts against the interim token. A step-up whose refused codes reach the lockout of the TOTP
+  path ends the session (`401 totp/session-ended`); register the `SessionStore` with
+  `RestSessionRevocation.useSessionStore(...)`, so that the session record is revoked as well.
+- **Secrets.** The `otpauth` URI, the manual key and the enrolment token are in the answer once;
+  the handler keeps no copy and logs none of them. Render the QR code in the client.
+- The full list of codes is in the Javadoc of `TotpRestHandler` and in `FEATURES.md` (T5).

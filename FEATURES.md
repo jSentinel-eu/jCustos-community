@@ -2242,3 +2242,41 @@ passwordless sign-in with user name and code is not offered.
 
 **Migration:** none. The S10a endpoints answer as before; a `405` now names the methods of the
 path in `Allow` (`POST` for every S10a path).
+
+### TOTP over REST: set-up, second factor, step-up, administrative reset (T5)
+
+The REST half of TOTP (TOTP concept A.4-A.6; Architecture-WebAuthn 5.2, 5.4, 7.2; decision
+TOTP-1 a). All ⚠️ `@ExperimentalJCustosApi`, `@since 00.86.00`. New `TotpRestHandler` in
+`jCustos-rest` (package `eu.jsentinel.jcustos.rest`, no further dependency): it parses and answers;
+every decision - policy, fresh proof, attempt counter, replay, four-eyes rule, audit - is that of
+the core services `TotpEnrolmentService`, `TotpVerificationService` and `TotpAdministration`, which
+the Vaadin views (T4) use as well. JSON in and out, `Cache-Control: no-store`, origin guard first
+(the configured one, otherwise the installed one, otherwise `RestOriginGuard.sameOrigin()`). Each
+endpoint is offered only when its services are configured (`404 totp/not-found` otherwise); a wrong
+method is `405` with `Allow`; `415` for a body not declared as `application/json`, `413` above
+8 KiB, `400 totp/invalid-request` for a body that is no JSON object or lacks a member, or a code
+above 32 characters.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /auth/totp` | Signed in. `{"enrolled"}` and, when set up, `algorithm`, `digits`, `createdAt`, `lastUsedAt`. |
+| `POST /auth/totp/enrolment` | Signed in, fresh proof (any factor for an account without a second factor - `401 totp/enrolment-fresh-proof-required` with `StepUp method="REAUTH"` - otherwise a second factor, `StepUp method="MFA"`). `200` with `enrolmentToken`, `otpauthUri`, `manualKey`, `issuer`, `accountName`, `algorithm`, `digits`, `period`, `expiresAt` - exactly once, the handler keeps no copy. The account name the app shows comes from the function of `enrolment(service, accountNames)` and is never the internal subject id; a blank name, one with a colon or a control character, or a failing function start nothing (`503`). `403 totp/enrolment-not-allowed` for a rule that does not accept TOTP (a hardware requirement). |
+| `POST /auth/totp/enrolment/confirm` | Signed in, `{"enrolmentToken", "code"}`. `201` `{"enrolled": true, "replacedExisting", "activatedAt"}`. A wrong code is `422 totp/enrolment-code-rejected` and the set-up stays open (counted on the TOTP path); an older, used, expired or foreign set-up is `410 totp/enrolment-invalid`. |
+| `DELETE /auth/totp` | Signed in, fresh second factor. `200` `{"removed": true}`; `404 totp/not-enrolled`; `409 totp/removal-refused` when the account's rule needs TOTP (an administrator resets it). |
+| `POST /auth/totp/verify` | `{"interimToken", "code"}` - the code as second factor after the password, with the interim token of `RestSecondFactorTokens` (factor `totp`). On the TOTP path with its own counter; the token pair of `TokenService` after the application's `SignInHook` (`onSignIn`, required with `signIn`) has opened the session, whose assurance then holds `PASSWORD` (dated at the password check) and `TOTP`. Every refused code - wrong, replayed, no credential, rule, account gate - is `401 totp/rejected` with `StepUp method="MFA"`, counts against the interim token and is audited as `SecondFactorFailedAfterPassword`; a throttle (`429`, `Retry-After`) or a failing service (`503`) does not count. Fail closed as in `jCustos-webauthn-rest`: a hook that refuses or fails, and a proof that cannot be recorded, revoke the refresh token and answer `503`. |
+| `POST /auth/totp/step-up` | Signed in, `{"code"}`. Confirms the session against `stepUpRequirement(...)` (default `StepUpRequirement.secondFactor(5 min)`; one TOTP cannot meet is refused by the builder) and records the proof under `RestAuthenticationAssurance.sessionKey`: `200` `{"satisfied": true, "method", "proof": "TOTP"}`. An account that is not offered TOTP (none set up, or a hardware requirement) is `403 totp/not-accepted` before a code is checked. A refused or throttled code that reaches the lockout of the TOTP path ends the session (`401 totp/session-ended`; assurance removed, session record `REVOKED`). |
+| `GET /admin/second-factors/totp?user=` | `@RequiresPermission("admin:second-factors")` through the application's `RestAuthorizationFilter` (mandatory in `administration(...)`). The account's TOTP status. |
+| `POST /admin/second-factors/totp/reset?user=` | Same permission, `{"reason"}` (1 to 500 characters). `200` `{"subjectId", "credentialRemoved", "enrolmentsRetired", "at"}`. The administrator's fresh second factor (`401 totp/admin-fresh-proof-required`, `StepUp method="MFA"`), never the own account (`403 totp/admin-self-reset-refused`), `404 totp/admin-not-enrolled`. |
+
+Both paths are configurable (`mountPath`, `administrationPath`); the application routes both to the
+handler. `TotpRestHandler.SignInHook` and `SignIn` have the contract of the hook of
+`jCustos-webauthn-rest`; one application class can implement both. `enrolmentStatus(...)`,
+`verificationStatus(...)` and `administrationStatus(...)` give the status of every service
+refusal.
+
+Adapted working names: the concept's `POST /auth/totp/enrolment`, `/enrolment/confirm`,
+`/verify`, `DELETE /auth/totp` and `POST /admin/second-factors/totp/reset` are kept as defaults;
+the status endpoints (`GET`) and `POST /step-up` are additions, so that a REST-only account can see
+its state and confirm a session with its code before it changes or removes TOTP.
+
+**Migration:** none. All types are new.
