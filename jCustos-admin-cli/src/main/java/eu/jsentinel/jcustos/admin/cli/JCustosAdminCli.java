@@ -103,6 +103,10 @@ public final class JCustosAdminCli implements HasLogger {
   static final String OPTION_TENANT = "--tenant";
   static final String OPTION_PUK_OUTPUT = "--puk-output";
   static final String OPTION_PUK_FILE = "--puk-file";
+  /* The command that prints the usage, and the values of --puk-output. */
+  static final String COMMAND_HELP = "help";
+  static final String PUK_OUTPUT_CONSOLE = "console";
+  static final String PUK_OUTPUT_FILE = "file";
   private static final Set<String> OPTIONS =
       Set.of(OPTION_ACCOUNT, OPTION_TENANT, OPTION_PUK_OUTPUT, OPTION_PUK_FILE);
 
@@ -170,7 +174,7 @@ public final class JCustosAdminCli implements HasLogger {
       err.println(USAGE);
       return EXIT_USAGE;
     }
-    if (parsed.getOrThrow().command().equals("help")) {
+    if (parsed.getOrThrow().command().equals(COMMAND_HELP)) {
       out.println(USAGE);
       return EXIT_OK;
     }
@@ -220,7 +224,7 @@ public final class JCustosAdminCli implements HasLogger {
       return EXIT_USAGE;
     }
     Invocation invocation = parsed.getOrThrow();
-    if (invocation.command().equals("help")) {
+    if (invocation.command().equals(COMMAND_HELP)) {
       out.println(USAGE);
       return EXIT_OK;
     }
@@ -396,8 +400,8 @@ public final class JCustosAdminCli implements HasLogger {
       return Result.failure("No command given.");
     }
     String command = args[0];
-    if (command.equals("help") || command.equals("--help") || command.equals("-h")) {
-      return Result.success(new Invocation("help", Optional.empty(), Optional.empty(),
+    if (command.equals(COMMAND_HELP) || command.equals("--help") || command.equals("-h")) {
+      return Result.success(new Invocation(COMMAND_HELP, Optional.empty(), Optional.empty(),
           Optional.empty()));
     }
     if (!command.equals(COMMAND_SET_UP) && !command.equals(COMMAND_ENROLMENT)) {
@@ -428,10 +432,10 @@ public final class JCustosAdminCli implements HasLogger {
         return Result.failure("The option " + name + " is empty or given twice.");
       }
     }
-    String outputKind = options.getOrDefault(OPTION_PUK_OUTPUT, "console");
+    String outputKind = options.getOrDefault(OPTION_PUK_OUTPUT, PUK_OUTPUT_CONSOLE);
     Optional<Path> pukFile = Optional.ofNullable(options.get(OPTION_PUK_FILE)).map(Path::of);
-    if (outputKind.equals("file") != pukFile.isPresent()
-        || !(outputKind.equals("file") || outputKind.equals("console"))) {
+    if (outputKind.equals(PUK_OUTPUT_FILE) != pukFile.isPresent()
+        || !(outputKind.equals(PUK_OUTPUT_FILE) || outputKind.equals(PUK_OUTPUT_CONSOLE))) {
       return Result.failure("Use --puk-output console, or --puk-output file with --puk-file.");
     }
     Optional<String> account = Optional.ofNullable(options.get(OPTION_ACCOUNT));
