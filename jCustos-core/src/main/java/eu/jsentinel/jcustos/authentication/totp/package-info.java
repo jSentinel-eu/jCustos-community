@@ -36,7 +36,8 @@
  * {@link eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore} keeps the
  * {@link eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord} of each account and stores
  * the last accepted step by compare-and-set, so that of two concurrent checks of the same code
- * exactly one wins. Enrolment, sign-in and the failure limit are the job of the TOTP service (T3).
+ * exactly one wins. Enrolment, sign-in, step-up, the failure limit and the administrative reset
+ * live in {@link eu.jsentinel.jcustos.authentication.totp.service} (T3).
  *
  * @since 00.86.00
  */

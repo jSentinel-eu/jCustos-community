@@ -108,8 +108,9 @@ public interface CredentialChangeListener {
      */
     SECURITY_KEY_REMOVED,
     /**
-     * An administrator removed the TOTP credential of the account (TOTP
-     * concept A.5 of 00.86.00).
+     * The TOTP credential of the account was removed by an administrator
+     * (TOTP concept A.5 of 00.86.00), removed by its holder, or replaced by a
+     * new enrolment (T3 of 00.86.00).
      *
      * @since 00.86.00
      */

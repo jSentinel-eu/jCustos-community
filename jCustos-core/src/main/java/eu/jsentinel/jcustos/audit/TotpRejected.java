@@ -64,7 +64,12 @@ public record TotpRejected(
     /** The attempt limit of the TOTP path or the account status refused the attempt. */
     LOCKED,
     /** The account has no active TOTP credential. */
-    NOT_ENROLLED
+    NOT_ENROLLED,
+    /**
+     * The rule of the account accepts no TOTP, for example a role with a hardware requirement
+     * granted after the enrolment; counts as a failure (T3 of 00.86.00).
+     */
+    NOT_ALLOWED
   }
 
   /** Validates the record components. */

@@ -1,0 +1,868 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.authentication.totp.service;
+
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.TotpEnrolled;
+import eu.jsentinel.jcustos.audit.TotpEnrolmentRejected;
+import eu.jsentinel.jcustos.audit.TotpReset;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpCheck;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpService;
+import eu.jsentinel.jcustos.authentication.totp.EncryptedSecret;
+import eu.jsentinel.jcustos.authentication.totp.TotpCipherFailure;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialId;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore;
+import eu.jsentinel.jcustos.authentication.totp.TotpMatch;
+import eu.jsentinel.jcustos.authentication.totp.TotpParameters;
+import eu.jsentinel.jcustos.authentication.totp.TotpRejection;
+import eu.jsentinel.jcustos.authentication.totp.TotpSecretCipher;
+import eu.jsentinel.jcustos.authentication.totp.TotpSecrets;
+import eu.jsentinel.jcustos.authentication.totp.TotpStoreRefusal;
+import eu.jsentinel.jcustos.authentication.totp.TotpVerifier;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.bruteforce.SignInPath;
+import eu.jsentinel.jcustos.bruteforce.SignInPathDecision;
+import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
+import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
+import eu.jsentinel.jcustos.credential.token.single.OpaqueHashTokenFormat;
+import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
+import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenService;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.SessionId;
+
+import java.nio.CharBuffer;
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/**
+ * Enrolment of TOTP by the account holder (TOTP concept A.4 of 00.86.00, decision TOTP-1 a):
+ * start, confirmation with the first code, and removal.
+ *
+ * <ol>
+ *   <li><strong>Start</strong> ({@link #start}): a signed-in session with a fresh proof (step-up,
+ *       five minutes) and an account whose rule accepts TOTP. The service generates the secret
+ *       ({@link TotpSecrets}), seals it for the credential it will become and keeps it as a
+ *       <em>pending</em> enrolment - a single-use token of {@link TokenPurpose#TOTP_ENROLMENT}
+ *       in a {@link SingleUseTokenStore}, valid for {@link #DEFAULT_ENROLMENT_VALIDITY}. A new
+ *       start retires the pending enrolment of an earlier one. The holder receives the
+ *       {@code otpauth} URI for the QR code, the key for manual entry and the enrolment token -
+ *       once ({@link TotpEnrolment}).</li>
+ *   <li><strong>Confirmation</strong> ({@link #confirm}): the enrolment token and a code from the
+ *       app. The code proves that the app holds the secret. It runs on {@link SignInPath#TOTP}
+ *       with the path's own counter, as a sign-in does; a wrong code keeps the enrolment pending.
+ *       A correct code consumes the token and activates the credential with
+ *       {@link TotpCredentialStore#activate}, which replaces an older credential of the account
+ *       atomically. The step of the confirming code becomes the last accepted step, so exactly
+ *       this code cannot sign in afterwards.</li>
+ *   <li><strong>Removal</strong> ({@link #remove}): a fresh proof of a second factor, and only
+ *       while the account meets its rule without TOTP ({@link TotpEligibility#mayRemove}).</li>
+ * </ol>
+ *
+ * <p><strong>Fresh proof.</strong> A first enrolment of an account <em>without any second
+ * factor</em> accepts a fresh proof of any factor, the password included
+ * ({@link #DEFAULT_FIRST_ENROLMENT_PROOF}): such an account has nothing else. Every other start,
+ * and every removal, needs a fresh second factor - a security key, the current TOTP code, or a
+ * recovery code when the app is lost ({@link #DEFAULT_SECOND_FACTOR_PROOF}) - so that a password
+ * alone never swaps the factor that protects the account and never adds a phishable factor next
+ * to a security key. Whether an account holds a second factor other than TOTP is the answer of
+ * {@link OtherSecondFactors} ({@link #withOtherSecondFactors}); the default
+ * {@link OtherSecondFactors#assumed()} treats every account as holding one, so that out of the
+ * box the password alone never enrols TOTP. An application configures
+ * {@link OtherSecondFactors#securityKeys} and {@link OtherSecondFactors#recoveryCodes} - or
+ * {@link OtherSecondFactors#none()} when it uses neither.</p>
+ *
+ * <p><strong>Revocation.</strong> A removal by the holder and the replacement of an active
+ * credential call the {@link CredentialChangeListener} with
+ * {@link CredentialChangeListener.Cause#TOTP_RESET} - but the default is
+ * {@link CredentialChangeListener#noop()}: the sessions and tokens obtained with the old factor
+ * are revoked only once {@link #withChangeListener} names a
+ * {@code RevokingCredentialChangeListener}. Notifications to the holder are not sent by this
+ * service.</p>
+ *
+ * <p><strong>Policy.</strong> An account whose rule does not accept TOTP - above all a role with a
+ * hardware requirement - is refused at the start and again at the confirmation
+ * ({@link TotpEnrolmentError.NotAllowedForAccount}).</p>
+ *
+ * <p><strong>Audit.</strong> {@link TotpEnrolled} on activation, {@link TotpEnrolmentRejected}
+ * with the reason on every refusal of an enrolment or of a removal, and {@link TotpReset} with
+ * the holder as actor on a removal.
+ * None carries a secret, a code or a token. The plain secret lives only while the enrolment is
+ * started and while the confirming code is checked; it is overwritten afterwards.</p>
+ *
+ * <p>Immutable and thread-safe; the {@code with…} methods return a configured copy.</p>
+ *
+ * @since 00.86.00
+ */
+@ExperimentalJCustosApi
+public final class TotpEnrolmentService implements HasLogger {
+
+  /** Lifetime of a pending enrolment: ten minutes (TOTP concept A.4). */
+  public static final Duration DEFAULT_ENROLMENT_VALIDITY = Duration.ofMinutes(10);
+
+  /** The longest lifetime {@link #withEnrolmentValidity} accepts: one hour. */
+  public static final Duration MAX_ENROLMENT_VALIDITY = Duration.ofHours(1);
+
+  /** Reason of {@link #DEFAULT_FIRST_ENROLMENT_PROOF}. */
+  public static final String FIRST_ENROLMENT_REASON = "Confirmation required to set up TOTP";
+
+  /** Reason of {@link #DEFAULT_SECOND_FACTOR_PROOF}. */
+  public static final String SECOND_FACTOR_REASON =
+      "Confirmation with a second factor required to change TOTP";
+
+  /**
+   * The fresh proof a first enrolment needs: any factor - password, security key, TOTP or
+   * recovery code - of the last five minutes.
+   */
+  public static final StepUpRequirement DEFAULT_FIRST_ENROLMENT_PROOF = new StepUpRequirement(
+      StepUpRequirement.DEFAULT_MAX_AGE,
+      EnumSet.of(ProofMethod.PASSWORD, ProofMethod.SECURITY_KEY, ProofMethod.TOTP,
+          ProofMethod.RECOVERY_CODE),
+      false, FIRST_ENROLMENT_REASON);
+
+  /**
+   * The fresh proof that replacing or removing an active credential needs: a security key, a TOTP
+   * code or a recovery code of the last five minutes - never the password alone.
+   */
+  public static final StepUpRequirement DEFAULT_SECOND_FACTOR_PROOF = new StepUpRequirement(
+      StepUpRequirement.DEFAULT_MAX_AGE,
+      EnumSet.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE),
+      false, SECOND_FACTOR_REASON);
+
+  /** Reason prefix of the failure report to the attempt counter of the TOTP path. */
+  static final String FAILURE_REASON_PREFIX = SignInPath.TOTP.code() + " enrolment: ";
+
+  /** The reason recorded in {@link TotpReset} when the holder removes the credential. */
+  public static final String HOLDER_REMOVAL_REASON = "removed by the holder";
+
+  private final TotpCredentialStore credentials;
+  private final SingleUseTokenStore<TotpEnrolmentRecord> enrolments;
+  private final TotpSecretCipher cipher;
+  private final TotpEligibility eligibility;
+  private final StepUpService stepUp;
+  private final SignInPathPolicies paths;
+  private final String issuer;
+  private final Clock clock;
+  private final Supplier<JCustosAuditService> audit;
+  private final SecureRandom random;
+  private final TotpParameters parameters;
+  private final Duration validity;
+  private final StepUpRequirement firstProof;
+  private final StepUpRequirement secondFactorProof;
+  private final OtherSecondFactors otherFactors;
+  private final CredentialChangeListener changeListener;
+  private final Function<SubjectId, String> usernameResolver;
+  private final SingleUseTokenService<TotpEnrolmentRecord> tokens;
+
+  /**
+   * A service with {@link TotpParameters#DEFAULT}, {@link #DEFAULT_ENROLMENT_VALIDITY}, the
+   * default fresh-proof requirements, {@link OtherSecondFactors#assumed()}, no change listener,
+   * the subject id as user name, the UTC system clock and the registered audit service
+   * ({@link JCustosServiceResolver#securityAuditService()}).
+   *
+   * @param credentials the active TOTP credentials; non-null
+   * @param enrolments  the pending enrolments; non-null
+   * @param cipher      seals and opens the secrets; non-null
+   * @param eligibility whether an account may enrol and remove TOTP; non-null
+   * @param stepUp      checks the fresh proofs; non-null
+   * @param paths       the attempt counters of the sign-in paths; non-null
+   * @param issuer      the issuer the authenticator app shows, usually the application's name;
+   *                    non-blank, without a colon
+   */
+  public TotpEnrolmentService(TotpCredentialStore credentials,
+                              SingleUseTokenStore<TotpEnrolmentRecord> enrolments,
+                              TotpSecretCipher cipher, TotpEligibility eligibility,
+                              StepUpService stepUp, SignInPathPolicies paths, String issuer) {
+    this(credentials, enrolments, cipher, eligibility, stepUp, paths, issuer, Clock.systemUTC(),
+        JCustosServiceResolver::securityAuditService, new SecureRandom(),
+        TotpParameters.DEFAULT, DEFAULT_ENROLMENT_VALIDITY, DEFAULT_FIRST_ENROLMENT_PROOF,
+        DEFAULT_SECOND_FACTOR_PROOF, OtherSecondFactors.assumed(),
+        CredentialChangeListener.noop(), SubjectId::value);
+  }
+
+  private TotpEnrolmentService(TotpCredentialStore credentials,
+                               SingleUseTokenStore<TotpEnrolmentRecord> enrolments,
+                               TotpSecretCipher cipher, TotpEligibility eligibility,
+                               StepUpService stepUp, SignInPathPolicies paths, String issuer,
+                               Clock clock, Supplier<JCustosAuditService> audit,
+                               SecureRandom random, TotpParameters parameters,
+                               Duration validity, StepUpRequirement firstProof,
+                               StepUpRequirement secondFactorProof,
+                               OtherSecondFactors otherFactors,
+                               CredentialChangeListener changeListener,
+                               Function<SubjectId, String> usernameResolver) {
+    this.credentials = Objects.requireNonNull(credentials, "credentials");
+    this.enrolments = Objects.requireNonNull(enrolments, "enrolments");
+    this.cipher = Objects.requireNonNull(cipher, "cipher");
+    this.eligibility = Objects.requireNonNull(eligibility, "eligibility");
+    this.stepUp = Objects.requireNonNull(stepUp, "stepUp");
+    this.paths = Objects.requireNonNull(paths, "paths");
+    this.issuer = OtpauthUri.requireLabelPart(issuer, "issuer");
+    this.clock = Objects.requireNonNull(clock, "clock");
+    this.audit = Objects.requireNonNull(audit, "audit");
+    this.random = Objects.requireNonNull(random, "random");
+    this.parameters = Objects.requireNonNull(parameters, "parameters");
+    Objects.requireNonNull(validity, "validity");
+    if (validity.isZero() || validity.isNegative()
+        || validity.compareTo(MAX_ENROLMENT_VALIDITY) > 0) {
+      throw new IllegalArgumentException("validity must be positive and at most "
+          + MAX_ENROLMENT_VALIDITY + ", was " + validity);
+    }
+    this.validity = validity;
+    this.firstProof = Objects.requireNonNull(firstProof, "firstProof");
+    this.secondFactorProof = requireSecondFactor(secondFactorProof);
+    this.otherFactors = Objects.requireNonNull(otherFactors, "otherFactors");
+    this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
+    this.usernameResolver = Objects.requireNonNull(usernameResolver, "usernameResolver");
+    this.tokens = new SingleUseTokenService<>(enrolments, TokenPurpose.TOTP_ENROLMENT,
+        SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM,
+        new OpaqueHashTokenFormat(new Sha256TokenHasher(), random), clock);
+  }
+
+  private static StepUpRequirement requireSecondFactor(StepUpRequirement requirement) {
+    Objects.requireNonNull(requirement, "secondFactorProof");
+    if (requirement.accepted().contains(ProofMethod.PASSWORD)) {
+      throw new IllegalArgumentException("replacing or removing TOTP must not be possible with "
+          + "the password alone");
+    }
+    return requirement;
+  }
+
+  private TotpEnrolmentService copy(Clock newClock, Supplier<JCustosAuditService> newAudit,
+                                    SecureRandom newRandom, TotpParameters newParameters,
+                                    Duration newValidity, StepUpRequirement newFirstProof,
+                                    StepUpRequirement newSecondFactorProof) {
+    return new TotpEnrolmentService(credentials, enrolments, cipher, eligibility, stepUp, paths,
+        issuer, newClock, newAudit, newRandom, newParameters, newValidity, newFirstProof,
+        newSecondFactorProof, otherFactors, changeListener, usernameResolver);
+  }
+
+  private TotpEnrolmentService copy(OtherSecondFactors newOtherFactors,
+                                    CredentialChangeListener newListener,
+                                    Function<SubjectId, String> newResolver) {
+    return new TotpEnrolmentService(credentials, enrolments, cipher, eligibility, stepUp, paths,
+        issuer, clock, audit, random, parameters, validity, firstProof, secondFactorProof,
+        newOtherFactors, newListener, newResolver);
+  }
+
+  /**
+   * The copy with another time source.
+   *
+   * @param clock the time source; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withClock(Clock clock) {
+    return copy(clock, audit, random, parameters, validity, firstProof, secondFactorProof);
+  }
+
+  /**
+   * The copy that publishes to {@code auditService} instead of the registered audit service.
+   *
+   * @param auditService the audit sink; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withAudit(JCustosAuditService auditService) {
+    Objects.requireNonNull(auditService, "auditService");
+    return copy(clock, () -> auditService, random, parameters, validity, firstProof,
+        secondFactorProof);
+  }
+
+  /**
+   * The copy with another source of secrets, credential ids and enrolment tokens.
+   *
+   * @param random the source of randomness; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withRandom(SecureRandom random) {
+    return copy(clock, audit, random, parameters, validity, firstProof, secondFactorProof);
+  }
+
+  /**
+   * The copy that enrols with other parameters - SHA-256 or SHA-512, eight digits - and checks
+   * the confirming code with their window. Existing credentials keep their parameters.
+   *
+   * @param parameters the parameters of new credentials; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withParameters(TotpParameters parameters) {
+    return copy(clock, audit, random, parameters, validity, firstProof, secondFactorProof);
+  }
+
+  /**
+   * The copy with another lifetime of a pending enrolment.
+   *
+   * @param validity positive, at most {@link #MAX_ENROLMENT_VALIDITY}
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withEnrolmentValidity(Duration validity) {
+    return copy(clock, audit, random, parameters, validity, firstProof, secondFactorProof);
+  }
+
+  /**
+   * The copy with another fresh proof for a first enrolment of an account without any second
+   * factor ({@link #withOtherSecondFactors}).
+   *
+   * @param requirement the requirement; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withFirstEnrolmentProof(StepUpRequirement requirement) {
+    return copy(clock, audit, random, parameters, validity, requirement, secondFactorProof);
+  }
+
+  /**
+   * The copy with another fresh proof for replacing or removing an active credential.
+   *
+   * @param requirement the requirement; non-null, must not accept the password
+   * @return the configured copy
+   * @throws IllegalArgumentException when the requirement accepts the password
+   */
+  public TotpEnrolmentService withSecondFactorProof(StepUpRequirement requirement) {
+    return copy(clock, audit, random, parameters, validity, firstProof, requirement);
+  }
+
+  /**
+   * The copy that asks {@code source} whether an account holds a second factor other than TOTP.
+   * Only an account for which it answers {@code false} may start a first enrolment with the
+   * weaker proof of {@link #withFirstEnrolmentProof}; every other account needs the second-factor
+   * proof. The default is {@link OtherSecondFactors#assumed()}.
+   *
+   * @param source the source; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withOtherSecondFactors(OtherSecondFactors source) {
+    return copy(source, changeListener, usernameResolver);
+  }
+
+  /**
+   * The copy that informs {@code listener} after a removal by the holder and after the
+   * replacement of an active credential, with {@link CredentialChangeListener.Cause#TOTP_RESET}
+   * - usually a {@code RevokingCredentialChangeListener}, so that the sessions and tokens
+   * obtained with the old factor do not survive it. The default does nothing.
+   *
+   * @param listener the listener; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withChangeListener(CredentialChangeListener listener) {
+    return copy(otherFactors, listener, usernameResolver);
+  }
+
+  /**
+   * The copy that maps the subject to the user name the change listener receives; the default is
+   * {@link SubjectId#value()}.
+   *
+   * @param resolver the mapping; non-null
+   * @return the configured copy
+   */
+  public TotpEnrolmentService withUsernameResolver(Function<SubjectId, String> resolver) {
+    return copy(otherFactors, changeListener, resolver);
+  }
+
+  /** @return the parameters of new credentials */
+  public TotpParameters parameters() {
+    return parameters;
+  }
+
+  /** @return the issuer the authenticator app shows */
+  public String issuer() {
+    return issuer;
+  }
+
+  /**
+   * What the account page shows of the account's credential.
+   *
+   * @param tenant  the tenant; non-null
+   * @param subject the account; non-null
+   * @return the summary, or empty when the account has no active credential
+   */
+  public Optional<TotpCredentialSummary> credentialOf(TenantId tenant, SubjectId subject) {
+    Objects.requireNonNull(tenant, "tenant");
+    Objects.requireNonNull(subject, "subject");
+    return credentials.find(tenant, subject).map(TotpCredentialSummary::of);
+  }
+
+  /**
+   * Starts an enrolment for the holder of a signed-in session. The session needs the fresh proof
+   * of {@link #withFirstEnrolmentProof} when the account holds no second factor at all - no
+   * active TOTP credential and none by {@link #withOtherSecondFactors} - and the fresh proof of
+   * {@link #withSecondFactorProof} otherwise.
+   *
+   * @param tenant       the tenant of the subject bound to the session; non-null
+   * @param subject      the subject bound to the session; non-null
+   * @param freshSession the session that must hold the fresh proof; non-null
+   * @param accountName  the name the app shows for the account - a user name or an e-mail
+   *                     address, not the internal subject id; non-blank, without a colon
+   * @return the enrolment to show once; or {@link TotpEnrolmentError.NotAllowedForAccount},
+   *     {@link TotpEnrolmentError.FreshProofRequired} or {@link TotpEnrolmentError.Unavailable}
+   * @throws IllegalArgumentException when the account name is blank or contains a colon
+   */
+  public Result<TotpEnrolment, TotpEnrolmentError> start(TenantId tenant, SubjectId subject,
+                                                         SessionId freshSession,
+                                                         String accountName) {
+    Objects.requireNonNull(tenant, "tenant");
+    Objects.requireNonNull(subject, "subject");
+    Objects.requireNonNull(freshSession, "freshSession");
+    OtpauthUri.requireLabelPart(accountName, "accountName");
+    Result<Boolean, String> allowed = TotpServiceSupport.judge(
+        () -> eligibility.allows(tenant, subject), "TOTP for the account");
+    if (allowed.isFailure()) {
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (!allowed.getOrThrow()) {
+      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.NOT_ALLOWED, freshSession.value());
+      return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
+    }
+    Result<StepUpRequirement, TotpEnrolmentError> chosen = startRequirement(tenant, subject);
+    if (chosen instanceof Result.Failure<StepUpRequirement, TotpEnrolmentError> undecided) {
+      return Result.failure(undecided.error());
+    }
+    StepUpRequirement requirement = chosen.getOrThrow();
+    StepUpCheck check;
+    try {
+      check = stepUp.check(freshSession, tenant, subject, requirement);
+    } catch (RuntimeException checkFailure) {
+      logger().warn("totp/enrolment-check-failed: the fresh proof could not be checked: {}",
+          checkFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (!(check instanceof StepUpCheck.Satisfied)) {
+      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.FRESH_PROOF_MISSING,
+          freshSession.value());
+      return Result.failure(new TotpEnrolmentError.FreshProofRequired(requirement));
+    }
+    return issue(tenant, subject, accountName);
+  }
+
+  /**
+   * The fresh proof a start needs: the weaker first-enrolment proof only for an account without
+   * any second factor - no active TOTP credential and, by {@link OtherSecondFactors}, no other
+   * one; the second-factor proof otherwise. Undecidable is {@code Unavailable} (fail closed).
+   */
+  private Result<StepUpRequirement, TotpEnrolmentError> startRequirement(TenantId tenant,
+                                                                         SubjectId subject) {
+    boolean enrolled;
+    try {
+      enrolled = credentials.find(tenant, subject).isPresent();
+    } catch (RuntimeException storeFailure) {
+      logger().warn("totp/store-failed: the credential could not be read: {}",
+          storeFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (enrolled) {
+      return Result.success(secondFactorProof);
+    }
+    Result<Boolean, String> others = TotpServiceSupport.judge(
+        () -> otherFactors.heldBy(tenant, subject), "the other second factors of the account");
+    if (others.isFailure()) {
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    return Result.success(others.getOrThrow() ? secondFactorProof : firstProof);
+  }
+
+  private Result<TotpEnrolment, TotpEnrolmentError> issue(TenantId tenant, SubjectId subject,
+                                                          String accountName) {
+    TotpCredentialId credentialId = TotpCredentialId.random(random);
+    byte[] secret = TotpSecrets.generate(parameters.algorithm(), random);
+    char[] base32 = TotpSecrets.toBase32(secret);
+    char[] uri = null;
+    try {
+      Result<EncryptedSecret, TotpCipherFailure> sealed = cipher.seal(secret,
+          TotpCredentialRecord.associatedData(tenant, subject, credentialId));
+      if (sealed instanceof Result.Failure<EncryptedSecret, TotpCipherFailure> failed) {
+        logger().warn("totp/enrolment-seal-failed: {}", failed.error().code());
+        return Result.failure(new TotpEnrolmentError.Unavailable());
+      }
+      EncryptedSecret pending = sealed.getOrThrow();
+      Result<SingleUseTokenService.IssuedToken<TotpEnrolmentRecord>, IssueRefusal> issued =
+          tokens.issue(TotpServiceSupport.ownerOf(tenant, subject), validity, null,
+              material -> TotpEnrolmentRecord.of(material, credentialId, parameters, pending));
+      if (issued instanceof Result.Failure<SingleUseTokenService.IssuedToken<TotpEnrolmentRecord>,
+          IssueRefusal> refused) {
+        logger().warn("totp/enrolment-issue-refused: {}", refused.error().code());
+        return Result.failure(new TotpEnrolmentError.Unavailable());
+      }
+      SingleUseTokenService.IssuedToken<TotpEnrolmentRecord> token = issued.getOrThrow();
+      uri = OtpauthUri.of(issuer, accountName, base32, parameters);
+      return Result.success(new TotpEnrolment(token.token(), SecretValue.ofChars(uri),
+          SecretValue.ofChars(base32), parameters, issuer, accountName,
+          token.record().expiresAt()));
+    } catch (RuntimeException issueFailure) {
+      logger().warn("totp/enrolment-failed: no enrolment was started: {}",
+          issueFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    } finally {
+      Arrays.fill(secret, (byte) 0);
+      Arrays.fill(base32, '\0');
+      if (uri != null) {
+        Arrays.fill(uri, '\0');
+      }
+    }
+  }
+
+  /**
+   * Confirms a pending enrolment with the first code from the app and activates the credential.
+   *
+   * @param tenant         the tenant of the subject bound to the session; non-null
+   * @param subject        the subject bound to the session; non-null
+   * @param attempt        the counter key of the TOTP path, the client address and the session
+   *                       for the audit; non-null
+   * @param enrolmentToken the token of {@link TotpEnrolment#enrolmentToken()}; non-null, not
+   *                       destroyed
+   * @param code           the code the app shows; blanks are ignored; non-null, not destroyed
+   * @return the activation; or {@link TotpEnrolmentError.CodeRejected} (the enrolment stays
+   *     pending), {@link TotpEnrolmentError.EnrolmentInvalid},
+   *     {@link TotpEnrolmentError.NotAllowedForAccount}, {@link TotpEnrolmentError.Throttled}
+   *     or {@link TotpEnrolmentError.Unavailable}
+   */
+  public Result<TotpActivation, TotpEnrolmentError> confirm(TenantId tenant, SubjectId subject,
+                                                            LoginAttemptContext attempt,
+                                                            SecretValue enrolmentToken,
+                                                            SecretValue code) {
+    Objects.requireNonNull(tenant, "tenant");
+    Objects.requireNonNull(subject, "subject");
+    Objects.requireNonNull(attempt, "attempt");
+    Objects.requireNonNull(enrolmentToken, "enrolmentToken");
+    Objects.requireNonNull(code, "code");
+    SignInPathDecision admission;
+    try {
+      admission = paths.admit(SignInPath.TOTP, attempt, tenant, subject);
+    } catch (RuntimeException counterFailure) {
+      logger().warn("totp/counter-failed: the attempt could not be admitted: {}",
+          counterFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    switch (admission) {
+      case SignInPathDecision.LockedOut lockedOut -> {
+        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
+        return Result.failure(new TotpEnrolmentError.Throttled(lockedOut.remaining()));
+      }
+      case SignInPathDecision.AccountRefused refused -> {
+        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.ACCOUNT_REFUSED,
+            attempt.sessionId());
+        return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
+      }
+      case SignInPathDecision.AccountUndecidable undecidable -> {
+        return Result.failure(new TotpEnrolmentError.Unavailable());
+      }
+      case SignInPathDecision.Admitted admitted -> {
+        // checked below
+      }
+    }
+    CredentialCheckGate.Admission entry;
+    try {
+      entry = paths.credentialCheckGate(SignInPath.TOTP).enter();
+    } catch (RuntimeException gateFailure) {
+      giveBack(attempt);
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
+      giveBack(attempt);
+      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
+      return Result.failure(new TotpEnrolmentError.Throttled(deferred.retryAfter()));
+    }
+    try (CredentialCheckGate.Admission.Entered permit =
+             (CredentialCheckGate.Admission.Entered) entry) {
+      return confirmAdmitted(tenant, subject, attempt, enrolmentToken, code);
+    }
+  }
+
+  /** The confirmation of an admitted attempt; reports to the path exactly once. */
+  private Result<TotpActivation, TotpEnrolmentError> confirmAdmitted(TenantId tenant,
+                                                                     SubjectId subject,
+                                                                     LoginAttemptContext attempt,
+                                                                     SecretValue enrolmentToken,
+                                                                     SecretValue code) {
+    char[] presented = TotpServiceSupport.compact(code);
+    try {
+      Result<Boolean, String> allowed = TotpServiceSupport.judge(
+          () -> eligibility.allows(tenant, subject), "TOTP for the account");
+      if (allowed.isFailure()) {
+        giveBack(attempt);
+        return Result.failure(new TotpEnrolmentError.Unavailable());
+      }
+      if (!allowed.getOrThrow()) {
+        // a role granted since the start; no guess, so nothing is counted
+        giveBack(attempt);
+        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.NOT_ALLOWED, attempt.sessionId());
+        return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
+      }
+      TokenOwner owner = TotpServiceSupport.ownerOf(tenant, subject);
+      Result<TotpEnrolmentRecord, RedeemRefusal<TotpEnrolmentRecord>> pending =
+          tokens.validate(tenant, enrolmentToken);
+      if (pending instanceof Result.Failure<TotpEnrolmentRecord,
+          RedeemRefusal<TotpEnrolmentRecord>> invalid) {
+        return refuseEnrolment(subject, reasonOf(invalid.error()), attempt);
+      }
+      TotpEnrolmentRecord record = pending.getOrThrow();
+      if (!record.owner().equals(owner)) {
+        // another account's enrolment is unknown to this one
+        return refuseEnrolment(subject, TotpEnrolmentRejected.Reason.ENROLMENT_UNKNOWN, attempt);
+      }
+      byte[] associatedData = TotpCredentialRecord.associatedData(tenant, subject,
+          record.credentialId());
+      Result<byte[], TotpCipherFailure> opened = cipher.open(record.sealed(), associatedData);
+      if (opened instanceof Result.Failure<byte[], TotpCipherFailure> failed) {
+        logger().warn("totp/enrolment-secret-unreadable: {}", failed.error().code());
+        giveBack(attempt);
+        return Result.failure(new TotpEnrolmentError.Unavailable());
+      }
+      byte[] secret = opened.getOrThrow();
+      Instant now = clock.instant();
+      Result<TotpMatch, TotpRejection> checked;
+      try {
+        checked = new TotpVerifier(record.parameters(parameters.window()), clock)
+            .verifyAt(secret, CharBuffer.wrap(presented), TotpVerifier.NO_ACCEPTED_STEP, now);
+      } finally {
+        Arrays.fill(secret, (byte) 0);
+      }
+      if (checked instanceof Result.Failure<TotpMatch, TotpRejection> rejected) {
+        TotpEnrolmentRejected.Reason reason =
+            rejected.error() instanceof TotpRejection.Malformed
+                ? TotpEnrolmentRejected.Reason.MALFORMED
+                : TotpEnrolmentRejected.Reason.CODE_INVALID;
+        refuseEnrolment(subject, reason, attempt);
+        return Result.failure(new TotpEnrolmentError.CodeRejected());
+      }
+      return activate(tenant, subject, attempt, enrolmentToken, record, checked.getOrThrow(),
+          now);
+    } catch (RuntimeException confirmFailure) {
+      logger().warn("totp/enrolment-confirm-failed: the enrolment could not be confirmed: {}",
+          confirmFailure.getClass().getName());
+      giveBack(attempt);
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    } finally {
+      Arrays.fill(presented, '\0');
+    }
+  }
+
+  /** Consumes the enrolment token, reports to the path and activates the credential. */
+  private Result<TotpActivation, TotpEnrolmentError> activate(TenantId tenant, SubjectId subject,
+                                                              LoginAttemptContext attempt,
+                                                              SecretValue enrolmentToken,
+                                                              TotpEnrolmentRecord record,
+                                                              TotpMatch match, Instant now) {
+    Result<TotpEnrolmentRecord, RedeemRefusal<TotpEnrolmentRecord>> claimed =
+        tokens.redeem(tenant, enrolmentToken, record::equals);
+    if (claimed instanceof Result.Failure<TotpEnrolmentRecord,
+        RedeemRefusal<TotpEnrolmentRecord>> lost) {
+      // a concurrent confirmation consumed it, or a new start retired it
+      return refuseEnrolment(subject, reasonOf(lost.error()), attempt);
+    }
+    SignInPathDecision confirmed;
+    try {
+      confirmed = paths.confirmSuccess(SignInPath.TOTP, attempt, tenant, subject);
+    } catch (RuntimeException counterFailure) {
+      logger().warn("totp/confirm-failed: the enrolment is refused: {}",
+          counterFailure.getClass().getName());
+      giveBack(attempt);
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    // the enrolment token is consumed either way: a refusal here fails closed
+    switch (confirmed) {
+      case SignInPathDecision.LockedOut lockedOut -> {
+        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
+        return Result.failure(new TotpEnrolmentError.Throttled(lockedOut.remaining()));
+      }
+      case SignInPathDecision.AccountRefused refused -> {
+        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.ACCOUNT_REFUSED,
+            attempt.sessionId());
+        return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
+      }
+      case SignInPathDecision.AccountUndecidable undecidable -> {
+        return Result.failure(new TotpEnrolmentError.Unavailable());
+      }
+      case SignInPathDecision.Admitted admitted -> {
+        // the credential may be activated
+      }
+    }
+    // best effort: the store does not report what activate replaced, so a removal racing between
+    // the two calls can make the flag stale; it steers the audit and the listener only
+    boolean replacing;
+    Result<TotpCredentialRecord, TotpStoreRefusal> stored;
+    try {
+      replacing = credentials.find(tenant, subject).isPresent();
+      stored = credentials.activate(TotpCredentialRecord.activated(tenant, subject,
+          record.credentialId(), record.parameters(0), record.sealed(), match.step(), now));
+    } catch (RuntimeException storeFailure) {
+      // reported to the path already; the token is consumed and the holder starts again
+      logger().warn("totp/activation-failed: {}", storeFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (stored instanceof Result.Failure<TotpCredentialRecord, TotpStoreRefusal> refused) {
+      logger().warn("totp/activation-refused: {}", refused.error().code());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    TotpServiceSupport.publish(audit, new TotpEnrolled(now, subject.value(), record.algorithm(),
+        record.digits(), replacing, attempt.sessionId()));
+    if (replacing) {
+      notifyListener(subject, now);
+    }
+    return Result.success(new TotpActivation(tenant, subject, record.credentialId(), replacing,
+        now));
+  }
+
+  /**
+   * Removes the account's TOTP credential at the holder's request. Needs a fresh second factor
+   * ({@link #withSecondFactorProof}) and an account that meets its rule without TOTP
+   * ({@link TotpEligibility#mayRemove}). Pending enrolments are retired first, so that none can
+   * be confirmed after the removal; a refusal by the rule or for a missing proof is audited
+   * ({@link TotpEnrolmentRejected}); a removal calls the change listener
+   * ({@link #withChangeListener}).
+   *
+   * @param tenant       the tenant of the subject bound to the session; non-null
+   * @param subject      the subject bound to the session; non-null
+   * @param freshSession the session that must hold the fresh proof; non-null
+   * @return {@code true} once removed; or {@link TotpEnrolmentError.NotEnrolled},
+   *     {@link TotpEnrolmentError.RemovalRefused}, {@link TotpEnrolmentError.FreshProofRequired}
+   *     or {@link TotpEnrolmentError.Unavailable}
+   */
+  public Result<Boolean, TotpEnrolmentError> remove(TenantId tenant, SubjectId subject,
+                                                    SessionId freshSession) {
+    Objects.requireNonNull(tenant, "tenant");
+    Objects.requireNonNull(subject, "subject");
+    Objects.requireNonNull(freshSession, "freshSession");
+    try {
+      if (credentials.find(tenant, subject).isEmpty()) {
+        return Result.failure(new TotpEnrolmentError.NotEnrolled());
+      }
+    } catch (RuntimeException storeFailure) {
+      logger().warn("totp/store-failed: the credential could not be read: {}",
+          storeFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    Result<Boolean, String> removable = TotpServiceSupport.judge(
+        () -> eligibility.mayRemove(tenant, subject), "the removal of TOTP");
+    if (removable.isFailure()) {
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (!removable.getOrThrow()) {
+      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.REMOVAL_REFUSED, freshSession.value());
+      return Result.failure(new TotpEnrolmentError.RemovalRefused());
+    }
+    StepUpCheck check;
+    try {
+      check = stepUp.check(freshSession, tenant, subject, secondFactorProof);
+    } catch (RuntimeException stepUpFailure) {
+      logger().warn("totp/removal-check-failed: the fresh proof could not be checked: {}",
+          stepUpFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (!(check instanceof StepUpCheck.Satisfied)) {
+      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.FRESH_PROOF_MISSING,
+          freshSession.value());
+      return Result.failure(new TotpEnrolmentError.FreshProofRequired(secondFactorProof));
+    }
+    boolean removed;
+    try {
+      tokens.retireOpen(TotpServiceSupport.ownerOf(tenant, subject));
+      removed = credentials.remove(tenant, subject);
+    } catch (RuntimeException storeFailure) {
+      logger().warn("totp/removal-failed: {}", storeFailure.getClass().getName());
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
+    if (!removed) {
+      return Result.failure(new TotpEnrolmentError.NotEnrolled());
+    }
+    Instant at = clock.instant();
+    TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(),
+        subject.value(), HOLDER_REMOVAL_REASON, freshSession.value()));
+    notifyListener(subject, at);
+    return Result.success(Boolean.TRUE);
+  }
+
+  /** Informs the change listener; a failing listener is logged and never fails the flow. */
+  private void notifyListener(SubjectId subject, Instant at) {
+    try {
+      String username = usernameResolver.apply(subject);
+      if (username == null || username.isBlank()) {
+        logger().warn("totp/change-listener-skipped: no user name for subject '{}'",
+            LogFieldScrubber.scrub(subject.value()));
+        return;
+      }
+      changeListener.credentialChanged(username, CredentialChangeListener.Cause.TOTP_RESET, at);
+    } catch (RuntimeException listenerFailure) {
+      logger().warn("totp/change-listener-failed: {}", listenerFailure.getClass().getName());
+    }
+  }
+
+  private static TotpEnrolmentRejected.Reason reasonOf(
+      RedeemRefusal<TotpEnrolmentRecord> refusal) {
+    return switch (refusal) {
+      case RedeemRefusal.Malformed<TotpEnrolmentRecord> malformed ->
+          TotpEnrolmentRejected.Reason.MALFORMED;
+      case RedeemRefusal.Expired<TotpEnrolmentRecord> expired ->
+          TotpEnrolmentRejected.Reason.ENROLMENT_EXPIRED;
+      case RedeemRefusal.AlreadyUsed<TotpEnrolmentRecord> used ->
+          TotpEnrolmentRejected.Reason.ENROLMENT_ALREADY_USED;
+      default -> TotpEnrolmentRejected.Reason.ENROLMENT_UNKNOWN;
+    };
+  }
+
+  /** Counts a refused confirmation on the path, audits it and answers {@code EnrolmentInvalid}. */
+  private Result<TotpActivation, TotpEnrolmentError> refuseEnrolment(
+      SubjectId subject, TotpEnrolmentRejected.Reason reason, LoginAttemptContext attempt) {
+    try {
+      paths.recordFailure(SignInPath.TOTP, attempt,
+          FAILURE_REASON_PREFIX + reason.name().toLowerCase(Locale.ROOT).replace('_', ' '));
+    } catch (RuntimeException counterFailure) {
+      logger().warn("totp/counter-failed: the failure could not be counted: {}",
+          counterFailure.getClass().getName());
+    }
+    rejectEnrolment(subject, reason, attempt.sessionId());
+    return Result.failure(new TotpEnrolmentError.EnrolmentInvalid());
+  }
+
+  private void rejectEnrolment(SubjectId subject, TotpEnrolmentRejected.Reason reason,
+                               String sessionRef) {
+    TotpServiceSupport.publish(audit, new TotpEnrolmentRejected(clock.instant(), subject.value(),
+        reason, sessionRef));
+  }
+
+  /** Gives an admitted attempt back without counting it. */
+  private void giveBack(LoginAttemptContext attempt) {
+    try {
+      paths.abandonAttempt(SignInPath.TOTP, attempt);
+    } catch (RuntimeException counterFailure) {
+      logger().warn("totp/counter-failed: the attempt could not be given back: {}",
+          counterFailure.getClass().getName());
+    }
+  }
+}

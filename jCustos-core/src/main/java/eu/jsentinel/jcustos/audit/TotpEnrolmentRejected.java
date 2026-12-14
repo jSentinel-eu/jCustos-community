@@ -23,7 +23,9 @@ import java.util.Objects;
 import java.util.SequencedMap;
 
 /**
- * A TOTP enrolment was refused (TOTP concept A.4).
+ * A TOTP enrolment was refused (TOTP concept A.4), or a change to an active TOTP credential:
+ * its removal by the holder, or its reset by an administrator (T3 of 00.86.00). For a refused
+ * reset the subject is the account concerned and the session is the administrator's.
  *
  * <p>Audit level: Warning. Part of the security-key, TOTP and federation records of 00.86.00
  * that share the sealed group {@link MultiFactorAuditEvent}; the record carries no secret, no
@@ -63,7 +65,7 @@ public record TotpEnrolmentRejected(
     ENROLMENT_EXPIRED,
     /** The pending enrolment was completed before (replay signal). */
     ENROLMENT_ALREADY_USED,
-    /** The session holds no fresh proof (step-up) to start an enrolment. */
+    /** The session holds no fresh proof (step-up) to start an enrolment or to remove TOTP. */
     FRESH_PROOF_MISSING,
     /**
      * The rule of the account accepts no TOTP, for example a role with a hardware
@@ -71,7 +73,27 @@ public record TotpEnrolmentRejected(
      */
     NOT_ALLOWED,
     /** The attempt limit of the TOTP path refused the attempt. */
-    THROTTLED
+    THROTTLED,
+    /**
+     * The sign-in gate refused the account during the confirmation: locked, disabled or
+     * compromised (T3 of 00.86.00).
+     */
+    ACCOUNT_REFUSED,
+    /**
+     * The holder may not remove the credential: the rule of the account still demands it
+     * (T3 of 00.86.00).
+     */
+    REMOVAL_REFUSED,
+    /**
+     * An administrator tried to reset their own TOTP credential; the four-eyes rule refused it
+     * (T3 of 00.86.00).
+     */
+    RESET_SELF_REFUSED,
+    /**
+     * The administrator's session holds no fresh proof (step-up) for the reset (T3 of
+     * 00.86.00).
+     */
+    RESET_FRESH_PROOF_MISSING
   }
 
   /** Validates the record components. */
