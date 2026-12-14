@@ -44,6 +44,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.SignInPathDecision;
@@ -55,6 +56,7 @@ import eu.jsentinel.jcustos.session.SessionId;
 import java.nio.CharBuffer;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Locale;
@@ -312,6 +314,39 @@ public final class TotpVerificationService implements HasLogger {
     Objects.requireNonNull(requirement, "requirement");
     return requirement.accepted().contains(ProofMethod.TOTP)
         && requirement.minimumLevel().map(AssuranceLevel.MULTI_FACTOR::satisfies).orElse(true);
+  }
+
+  /**
+   * Whether the TOTP path is locked for the counter key of {@code attempt} at the moment - by the
+   * failure just counted, which reached the threshold, or earlier. An adapter asks after a
+   * refused code or a {@link TotpVerificationError.Throttled} answer during a step-up: that answer
+   * alone does not tell a lockout from a credential-check gate that deferred the check under
+   * load, and only a lockout ends the session (Architecture 5.4, step 5; the TOTP counterpart of
+   * {@code WebAuthnCeremonyService.securityKeyLockout}). The query reserves nothing and counts
+   * nothing.
+   *
+   * @param attempt the counter key - the same user name and client address as the checks; non-null
+   * @return the remaining lockout, or empty when the path is open; or
+   *     {@link TotpVerificationError.Unavailable} when the counter does not answer
+   * @since 00.86.00
+   */
+  public Result<Optional<Duration>, TotpVerificationError> lockout(LoginAttemptContext attempt) {
+    Objects.requireNonNull(attempt, "attempt");
+    LoginAttemptDecision decision;
+    try {
+      decision = paths.policy(SignInPath.TOTP).peek(attempt);
+    } catch (RuntimeException counterFailure) {
+      logger().warn("totp/counter-failed: the lockout could not be read: {}",
+          counterFailure.getClass().getName());
+      return Result.failure(new TotpVerificationError.Unavailable());
+    }
+    if (decision == null) {
+      logger().warn("totp/counter-failed: the TOTP counter answered nothing");
+      return Result.failure(new TotpVerificationError.Unavailable());
+    }
+    return Result.success(decision instanceof LoginAttemptDecision.LockedOut lockedOut
+        ? Optional.of(lockedOut.remaining())
+        : Optional.empty());
   }
 
   private Result<TotpVerification, TotpVerificationError> verify(ProofUse use, TenantId tenant,

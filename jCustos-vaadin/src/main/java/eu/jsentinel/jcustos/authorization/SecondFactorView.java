@@ -38,11 +38,13 @@ import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
+import eu.jsentinel.jcustos.authentication.totp.service.TotpVerificationService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryRedemption;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
+import eu.jsentinel.jcustos.totp.vaadin.TotpSecondFactor;
 
 import java.io.Serial;
 import java.util.List;
@@ -62,8 +64,9 @@ import java.util.Optional;
  * {@code jCustos-webauthn-vaadin}, TOTP and recovery codes) supply the components, verify the
  * factor and call {@link #completeLogin(AuthenticationProof)} - or
  * {@link #reportFailedFactor(ProofMethod, String)} after a failed attempt. The recovery-code
- * component ships with this module: {@link #recoveryCodeComponent(RecoveryCodeService,
- * PendingSecondFactor)}.
+ * and the TOTP components ship with this module: {@link #recoveryCodeComponent(RecoveryCodeService,
+ * PendingSecondFactor)} and {@link #totpComponent(TotpVerificationService, PendingSecondFactor)};
+ * the TOTP component offers a switch to the recovery code when the pending login offers one.
  *
  * <p><strong>One login per view (CWE-287, CWE-367).</strong> The view keeps the
  * {@link PendingSecondFactor} it read on entering and hands exactly that state to
@@ -269,6 +272,31 @@ public abstract class SecondFactorView
                                                   PendingSecondFactor pending) {
     return new RecoveryCodeSecondFactor(service, pending, this::completeLogin,
         this::reportFailedFactor, this::onRecoveryCodeRedeemed);
+  }
+
+  /**
+   * The component of the TOTP factor (T4): a field for the code of the authenticator app and a
+   * confirm button that check the code for the account of {@code pending} through
+   * {@code service}, complete the login with the {@link ProofMethod#TOTP} proof and report a
+   * refused code - a wrong one or a replay - through
+   * {@link #reportFailedFactor(ProofMethod, String)}. When the pending login offers
+   * {@link ProofMethod#RECOVERY_CODE} as well, a button switches to it
+   * ({@link #selectFactor(ProofMethod)}). Return it from
+   * {@link #factorComponent(ProofMethod, PendingSecondFactor)} for {@link ProofMethod#TOTP}:
+   *
+   * <pre>{@code
+   * case TOTP -> Optional.of(totpComponent(totpVerification, pending));
+   * }</pre>
+   *
+   * @param service the TOTP verification service; non-null
+   * @param pending the pending login {@code factorComponent} received; non-null
+   * @return the component
+   * @since 00.86.00
+   */
+  protected final Component totpComponent(TotpVerificationService service,
+                                          PendingSecondFactor pending) {
+    return new TotpSecondFactor(service, pending, this::completeLogin, this::reportFailedFactor,
+        this::selectFactor);
   }
 
   /**

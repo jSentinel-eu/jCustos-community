@@ -472,6 +472,148 @@ short. The texts:
 `remaining` and `running-low` take the number as parameter `{0}`; the keys are the constants
 `RecoveryCodesPanel.KEY_*` and `RecoveryCodeSecondFactor.KEY_*`.
 
+#### TOTP: authenticator app (00.86.00, experimental)
+
+TOTP (RFC 6238) is a second factor next to security keys for roles without a hardware
+requirement (decision TOTP-1 a). The services live in `jCustos-core`
+(`eu.jsentinel.jcustos.authentication.totp.service`); the Vaadin components ship with
+`jCustos-vaadin` (`eu.jsentinel.jcustos.totp.vaadin`) and need no further dependency - the QR
+code comes from jCustos' own encoder (decision TOTP-2 a):
+
+```java
+TotpCredentialStore credentials = new InMemoryTotpCredentialStore();   // or the Eclipse Store adapter
+SingleUseTokenStore<TotpEnrolmentRecord> enrolments = new InMemorySingleUseTokenStore<>();
+TotpSecretCipher cipher = AesGcmTotpSecretCipher.fromDirectory(Path.of("/run/secrets"))
+    .activeKeyId("totp-2026")                                          // a file of mode 600, like the pepper
+    .load();
+TotpEligibility eligibility = TotpEligibility.byRoles(evaluator, roleAssignmentStore);
+
+TotpEnrolmentService totpEnrolment = new TotpEnrolmentService(credentials, enrolments, cipher,
+        eligibility, stepUpService, signInPathPolicies, "Example App")
+    .withOtherSecondFactors(OtherSecondFactors.securityKeys(keyStore, rpId)
+        .or(OtherSecondFactors.recoveryCodes(recoveryCodes)));
+TotpVerificationService totpVerification = new TotpVerificationService(credentials, cipher,
+    eligibility, stepUpService, signInPathPolicies);
+TotpAdministration totpAdministration = new TotpAdministration(credentials, enrolments,
+    stepUpService).withChangeListener(revokingListener);
+```
+
+Second factor and account page:
+
+```java
+@Override
+protected Optional<Component> factorComponent(ProofMethod factor, PendingSecondFactor pending) {
+  return switch (factor) {
+    case TOTP -> Optional.of(totpComponent(totpVerification, pending));
+    case RECOVERY_CODE -> Optional.of(recoveryCodeComponent(recoveryCodes, pending));
+    default -> Optional.empty();
+  };
+}
+
+// on the account page, next to the security keys and the recovery codes
+// the second argument is what the app shows: the user name or e-mail address, never the
+// internal subject id - there is deliberately no default
+add(new TotpEnrolmentPanel(totpEnrolment, bound -> emailOf(bound.subject())) {
+  @Override protected void onFreshProofRequired(StepUpRequirement requirement) {
+    new TotpStepUpDialog(totpVerification, requirement, "account", this::retryPending, () -> { })
+        .open();
+  }
+});
+```
+
+- **Set-up.** The panel shows the `otpauth` URI as a QR code (SVG, error correction level M)
+  and the key in groups of four for manual entry; the first code from the app activates it. A
+  first set-up of an account without any second factor accepts a fresh password; setting up
+  again and removing need a fresh second factor. QR code and key leave the page once the
+  set-up is confirmed, cancelled or the panel is detached. While shown they are part of the
+  session's component state: the service's `SecretValue` copies of URI and key are destroyed
+  once rendered, but the SVG markup and the grouped key stay as Java strings until then.
+  An account name that is blank or contains a colon or a control character starts nothing
+  (log code `totp/account-name-invalid`, message `…enrolment.unavailable`).
+- **Sign-in.** The TOTP component checks the code for the pending login's account; a wrong or
+  replayed code shows one generic message and counts against the pending login and on the TOTP
+  path (five failures per account in 15 minutes, independent of password and security key).
+  When the pending login offers recovery codes, "Lost your app? Use a recovery code" switches
+  to them.
+- **Step-up.** `TotpStepUpDialog` fits `StepUpGuard.installForEveryUi(service, ...)` like
+  `StepUpDialog`; with security keys use `new StepUpDialog(...).withTotp(totpVerification)`.
+  When the requirement accepts only TOTP, that dialog hides the key button and its prompt asks
+  for the code (`jcustos.webauthn.step-up.prompt-totp`).
+  A requirement above multi-factor (`PHISHING_RESISTANT`, `HARDWARE_BOUND`) is never met by a
+  code. A code that locks the TOTP path ends the session (`StepUpLockedOut`).
+- **Administration.** Subclass `TotpAdministrationView` with `@Route` and
+  `@RequiresPermission(TotpAdministration.PERMISSION)` (`admin:second-factors`); the view
+  re-checks the permission on every lookup and reset, asks for a reason and refuses the
+  administrator's own account.
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.totp.enrolment.title` | Authenticator app | Authenticator-App |
+| `jcustos.totp.enrolment.status-none` | No authenticator app is set up. | Es ist keine Authenticator-App eingerichtet. |
+| `jcustos.totp.enrolment.status-active` | An authenticator app is set up (since {0}). | Eine Authenticator-App ist eingerichtet (seit {0}). |
+| `jcustos.totp.enrolment.start` | Set up authenticator app | Authenticator-App einrichten |
+| `jcustos.totp.enrolment.start-again` | Set up again | Neu einrichten |
+| `jcustos.totp.enrolment.remove` | Remove | Entfernen |
+| `jcustos.totp.enrolment.instructions` | Scan the QR code with your authenticator app or enter the key by hand. Then enter the code the app shows. | Scannen Sie den QR-Code mit Ihrer Authenticator-App oder geben Sie den Schlüssel von Hand ein. Geben Sie danach den Code ein, den die App anzeigt. |
+| `jcustos.totp.enrolment.qr-label` | QR code for your authenticator app | QR-Code für Ihre Authenticator-App |
+| `jcustos.totp.enrolment.manual-key` | Key: {0} | Schlüssel: {0} |
+| `jcustos.totp.enrolment.expires` | Complete the set-up by {0}. | Schließen Sie die Einrichtung bis {0} ab. |
+| `jcustos.totp.enrolment.code` | Code from the app | Code aus der App |
+| `jcustos.totp.enrolment.confirm` | Activate | Aktivieren |
+| `jcustos.totp.enrolment.cancel` | Cancel | Abbrechen |
+| `jcustos.totp.enrolment.remove-question` | Remove the authenticator app? Codes from it will no longer be accepted. | Authenticator-App entfernen? Codes aus dieser App werden danach nicht mehr angenommen. |
+| `jcustos.totp.enrolment.confirm-remove` | Remove app | App entfernen |
+| `jcustos.totp.enrolment.keep` | Keep | Behalten |
+| `jcustos.totp.enrolment.activated` | The authenticator app is set up. | Die Authenticator-App ist eingerichtet. |
+| `jcustos.totp.enrolment.removed` | The authenticator app was removed. | Die Authenticator-App wurde entfernt. |
+| `jcustos.totp.enrolment.code-rejected` | The code was not accepted. Check the time on your device and try again. | Der Code wurde nicht angenommen. Prüfen Sie die Uhrzeit Ihres Geräts und versuchen Sie es erneut. |
+| `jcustos.totp.enrolment.expired` | The set-up has expired. Please start again. | Die Einrichtung ist abgelaufen. Bitte beginnen Sie erneut. |
+| `jcustos.totp.enrolment.fresh-proof` | Confirm your sign-in first, then try again. | Bestätigen Sie zuerst Ihre Anmeldung und versuchen Sie es dann erneut. |
+| `jcustos.totp.enrolment.not-allowed` | An authenticator app cannot be used for this account. | Für dieses Konto kann keine Authenticator-App verwendet werden. |
+| `jcustos.totp.enrolment.removal-refused` | The authenticator app cannot be removed: your account needs a second factor. | Die Authenticator-App kann nicht entfernt werden: Ihr Konto benötigt einen zweiten Faktor. |
+| `jcustos.totp.enrolment.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.enrolment.unavailable` | The authenticator app cannot be changed at the moment. Please try again later. | Die Authenticator-App kann derzeit nicht geändert werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.enrolment.not-signed-in` | Please sign in first. | Bitte melden Sie sich zuerst an. |
+| `jcustos.totp.second-factor.code` | Code from your authenticator app | Code aus Ihrer Authenticator-App |
+| `jcustos.totp.second-factor.confirm` | Confirm | Bestätigen |
+| `jcustos.totp.second-factor.use-recovery-code` | Lost your app? Use a recovery code | App verloren? Wiederherstellungscode verwenden |
+| `jcustos.totp.second-factor.rejected` | The code was not accepted. | Der Code wurde nicht angenommen. |
+| `jcustos.totp.second-factor.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.second-factor.unavailable` | The code cannot be checked at the moment. Please try again later. | Der Code kann derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.step-up.title` | Confirmation required | Bestätigung erforderlich |
+| `jcustos.totp.step-up.prompt` | Confirm this step with a code from your authenticator app. | Bestätigen Sie diesen Schritt mit einem Code aus Ihrer Authenticator-App. |
+| `jcustos.totp.step-up.code` | Code from your authenticator app | Code aus Ihrer Authenticator-App |
+| `jcustos.totp.step-up.confirm` | Confirm with code | Mit Code bestätigen |
+| `jcustos.totp.step-up.cancel` | Cancel | Abbrechen |
+| `jcustos.totp.step-up.rejected` | The code was not accepted. | Der Code wurde nicht angenommen. |
+| `jcustos.totp.step-up.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.step-up.not-offered` | This step cannot be confirmed with your authenticator app. | Dieser Schritt kann nicht mit Ihrer Authenticator-App bestätigt werden. |
+| `jcustos.totp.step-up.unavailable` | The code cannot be checked at the moment. Please try again later. | Der Code kann derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.admin.title` | Authenticator apps | Authenticator-Apps |
+| `jcustos.totp.admin.account` | Account (subject id) | Konto (Subject-ID) |
+| `jcustos.totp.admin.show` | Show | Anzeigen |
+| `jcustos.totp.admin.account-line` | Account: {0} | Konto: {0} |
+| `jcustos.totp.admin.status-active` | An authenticator app is set up (since {0}). | Eine Authenticator-App ist eingerichtet (seit {0}). |
+| `jcustos.totp.admin.status-none` | No authenticator app is set up. | Es ist keine Authenticator-App eingerichtet. |
+| `jcustos.totp.admin.reason` | Reason | Begründung |
+| `jcustos.totp.admin.reset` | Reset authenticator app | Authenticator-App zurücksetzen |
+| `jcustos.totp.admin.confirm-question` | Reset the authenticator app of {0}? The holder sets it up again after the next sign-in. | Authenticator-App von {0} zurücksetzen? Das Konto richtet sie nach der nächsten Anmeldung neu ein. |
+| `jcustos.totp.admin.confirm` | Reset | Zurücksetzen |
+| `jcustos.totp.admin.cancel` | Cancel | Abbrechen |
+| `jcustos.totp.admin.reset-done` | The authenticator app was reset. | Die Authenticator-App wurde zurückgesetzt. |
+| `jcustos.totp.admin.reason-required` | Please enter a reason. | Bitte geben Sie eine Begründung ein. |
+| `jcustos.totp.admin.account-required` | Please enter an account. | Bitte geben Sie ein Konto ein. |
+| `jcustos.totp.admin.self-refused` | Your own authenticator app is reset by another administrator. | Ihre eigene Authenticator-App setzt ein anderer Administrator zurück. |
+| `jcustos.totp.admin.fresh-proof` | Confirm your sign-in with a second factor first. | Bestätigen Sie Ihre Anmeldung zuerst mit einem zweiten Faktor. |
+| `jcustos.totp.admin.not-enrolled` | This account has no authenticator app. | Dieses Konto hat keine Authenticator-App. |
+| `jcustos.totp.admin.not-permitted` | You may not administer authenticator apps. | Sie dürfen Authenticator-Apps nicht verwalten. |
+| `jcustos.totp.admin.not-signed-in` | Please sign in first. | Bitte melden Sie sich zuerst an. |
+| `jcustos.totp.admin.unavailable` | The authenticator app cannot be reset at the moment. Please try again later. | Die Authenticator-App kann derzeit nicht zurückgesetzt werden. Bitte versuchen Sie es später erneut. |
+
+`status-active`, `manual-key`, `expires`, `account-line` and `confirm-question` take a parameter
+`{0}`; the keys are the `KEY_*` constants of `TotpEnrolmentPanel`, `TotpSecondFactor`,
+`TotpStepUpForm`, `TotpStepUpDialog` and `TotpAdministrationView`.
+
 #### Security keys and passkeys (00.86.00, experimental)
 
 Add the opt-in module `eu.jsentinel:jCustos-webauthn-vaadin` (it brings `jCustos-webauthn` and
@@ -689,7 +831,9 @@ StepUpGuard.installForEveryUi(event.getSource(), (requirement, route, onSatisfie
   after deserialisation it takes the one `installForEveryUi` registered with the service again.
   A guard installed per UI with `install(ui, challenger)` opens nothing after
   deserialisation - the step-up then goes to the step-up route as without a guard.
-- Another proof method (TOTP, the identity provider) plugs in as its own `StepUpChallenger`.
+- Another proof method plugs in as its own `StepUpChallenger`. For TOTP use
+  `new StepUpDialog(...).withTotp(totpVerification)` (key and code in one dialog) or, without
+  security keys, `TotpStepUpDialog` (see "TOTP: authenticator app" above).
 
 | Key | English fallback | German (example for `translations_de.properties`) |
 |---|---|---|
@@ -698,6 +842,8 @@ StepUpGuard.installForEveryUi(event.getSource(), (requirement, route, onSatisfie
 | `jcustos.webauthn.step-up.confirm` | Confirm with security key | Mit Sicherheitsschlüssel bestätigen |
 | `jcustos.webauthn.step-up.cancel` | Cancel | Abbrechen |
 | `jcustos.webauthn.step-up.not-offered` | This step cannot be confirmed with a security key. | Dieser Schritt kann nicht mit einem Sicherheitsschlüssel bestätigt werden. |
+| `jcustos.webauthn.step-up.or-totp` | Or enter a code from your authenticator app. | Oder geben Sie einen Code aus Ihrer Authenticator-App ein. |
+| `jcustos.webauthn.step-up.prompt-totp` | Confirm this step with a code from your authenticator app. | Bestätigen Sie diesen Schritt mit einem Code aus Ihrer Authenticator-App. |
 | `jcustos.webauthn.step-up.not-enough` | Confirm with your PIN or fingerprint on the security key. | Bestätigen Sie mit Ihrer PIN oder Ihrem Fingerabdruck am Sicherheitsschlüssel. |
 
 The refusals use the `jcustos.webauthn.error.*` texts above.

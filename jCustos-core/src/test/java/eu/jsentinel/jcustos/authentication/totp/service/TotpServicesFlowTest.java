@@ -52,6 +52,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -543,6 +544,34 @@ class TotpServicesFlowTest {
       f.advance(Duration.ofMinutes(16));
       assertTrue(signIn(ALICE, app.codeAt(f.kit.clock.instant())).isSuccess(),
           "the lockout ends");
+    }
+
+    @Test
+    @DisplayName("the lockout query tells the locked TOTP path apart and counts nothing itself")
+    void lockoutQuery() {
+      TotpFixture.App app = enrol(ALICE);
+      f.nextStep();
+      String right = app.codeAt(f.kit.clock.instant());
+      String wrong = right.equals("000000") ? "111111" : "000000";
+      assertEquals(Optional.empty(), verification.lockout(attempt(ALICE)).getOrThrow());
+      for (int i = 0; i < 4; i++) {
+        assertInstanceOf(TotpVerificationError.Rejected.class, error(signIn(ALICE, wrong)));
+        assertEquals(Optional.empty(), verification.lockout(attempt(ALICE)).getOrThrow(),
+            "open after " + (i + 1) + " failures");
+      }
+
+      assertInstanceOf(TotpVerificationError.Rejected.class, error(signIn(ALICE, wrong)));
+
+      Optional<Duration> remaining = verification.lockout(attempt(ALICE)).getOrThrow();
+      assertTrue(remaining.isPresent(), "the fifth failure locks the path");
+      assertTrue(remaining.get().compareTo(Duration.ofMinutes(15)) <= 0);
+      assertEquals(Optional.empty(), verification.lockout(attempt(BOB)).getOrThrow(),
+          "another account stays open");
+      f.advance(Duration.ofMinutes(16));
+      assertEquals(Optional.empty(), verification.lockout(attempt(ALICE)).getOrThrow());
+      assertTrue(signIn(ALICE, app.codeAt(f.kit.clock.instant())).isSuccess(),
+          "the queries reserved nothing");
+      assertThrows(NullPointerException.class, () -> verification.lockout(null));
     }
 
     @Test

@@ -34,6 +34,7 @@ import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authentication.assurance.StepUpService;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance.BoundSubject;
+import eu.jsentinel.jcustos.authentication.totp.service.TotpVerificationService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.AuthenticationRequest;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
@@ -44,6 +45,7 @@ import eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
+import eu.jsentinel.jcustos.totp.vaadin.TotpStepUpForm;
 
 import java.io.Serial;
 import java.time.Duration;
@@ -90,6 +92,19 @@ import java.util.Optional;
  *   <li>Cancel, Escape, a requirement that does not accept a security key, or a missing
  *       session: {@code onCancelled}, nothing recorded.</li>
  * </ol>
+ *
+ * <p><strong>TOTP next to the key</strong> (T4 of 00.86.00; TOTP concept A.1).
+ * {@link #withTotp(TotpVerificationService)} adds a {@link TotpStepUpForm} below the key button
+ * when the requirement accepts a TOTP code (not above multi-factor) and the signed-in account has
+ * an authenticator app its rule accepts. An accepted code closes the dialog and calls
+ * {@code onSatisfied}; a locked TOTP path ends the session and calls {@code onCancelled}. A
+ * requirement that accepts only TOTP then shows no "cannot be confirmed with a security key"
+ * message, and the prompt asks for the code ({@link #KEY_PROMPT_TOTP}) instead of the key:</p>
+ * <pre>
+ * new StepUpDialog(ceremonies, stepUpService, requirement, route, onSatisfied, onCancelled)
+ *     .withTotp(totpVerification)
+ *     .open();
+ * </pre>
  *
  * <p><strong>Translations.</strong> The {@code KEY_…} constants under
  * {@code jcustos.webauthn.step-up.*} and the keys of {@link SecurityKeyMessages}, through
@@ -140,6 +155,22 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
    * verification; fallback "Confirm with your PIN or fingerprint on the security key.".
    */
   public static final String KEY_NOT_ENOUGH = "jcustos.webauthn.step-up.not-enough";
+  /**
+   * Translation key of the line above the TOTP form; fallback "Or enter a code from your
+   * authenticator app.".
+   *
+   * @since 00.86.00
+   */
+  public static final String KEY_OR_TOTP = "jcustos.webauthn.step-up.or-totp";
+  /** Test ID of the line above the TOTP form. */
+  public static final String OR_TOTP_ID = "step-up-or-totp";
+  /**
+   * Translation key of the prompt when only a TOTP code can confirm the step, after
+   * {@link #withTotp}; fallback "Confirm this step with a code from your authenticator app.".
+   *
+   * @since 00.86.00
+   */
+  public static final String KEY_PROMPT_TOTP = "jcustos.webauthn.step-up.prompt-totp";
 
   private static final String FALLBACK_TITLE = "Confirmation required";
   private static final String FALLBACK_PROMPT = "Confirm this step with your security key.";
@@ -149,6 +180,9 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
       "This step cannot be confirmed with a security key.";
   private static final String FALLBACK_NOT_ENOUGH =
       "Confirm with your PIN or fingerprint on the security key.";
+  private static final String FALLBACK_OR_TOTP = "Or enter a code from your authenticator app.";
+  private static final String FALLBACK_PROMPT_TOTP =
+      "Confirm this step with a code from your authenticator app.";
 
   private final transient SecurityKeyCeremonies ceremonies;
   private final transient StepUpService stepUps;
@@ -162,6 +196,11 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
   private final Button btnConfirm = new Button();
   private final Button btnCancel = new Button();
   private final Span message = new Span();
+  private final Span orTotp = new Span();
+  private final VerticalLayout layout;
+  private TotpStepUpForm totpForm;
+  /** Whether the TOTP form is the only way to confirm the step; the prompt then asks for it. */
+  private boolean totpOnly;
   private Message shown;
   private boolean answered;
 
@@ -199,8 +238,8 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
     btnCancel.addClickListener(event -> cancel());
     message.setId(MESSAGE_ID);
     message.setVisible(false);
-    VerticalLayout layout = new VerticalLayout(title, prompt, btnConfirm, btnCancel, message,
-        bridge);
+    orTotp.setId(OR_TOTP_ID);
+    layout = new VerticalLayout(title, prompt, btnConfirm, btnCancel, message, bridge);
     layout.addClassName("jcustos-step-up");
     layout.setPadding(false);
     add(layout);
@@ -214,6 +253,65 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
   /** The requirement the dialog asks for. */
   public StepUpRequirement requirement() {
     return requirement;
+  }
+
+  /**
+   * Offers a TOTP code next to the security key (T4 of 00.86.00): adds a {@link TotpStepUpForm}
+   * when it can confirm this step for the signed-in account - the requirement accepts TOTP at
+   * multi-factor and the account has an authenticator app its rule accepts. Otherwise the dialog
+   * stays as it is. Call it once, before {@link #open()}.
+   *
+   * @param totp the TOTP verification service; non-null
+   * @return this dialog
+   * @since 00.86.00
+   */
+  public StepUpDialog withTotp(TotpVerificationService totp) {
+    Objects.requireNonNull(totp, "totp must not be null");
+    if (totpForm != null) {
+      throw new IllegalStateException("withTotp was called already");
+    }
+    TotpStepUpForm form = new TotpStepUpForm(totp, requirement, route, this::totpSatisfied,
+        this::totpLockedOut);
+    if (!form.isOffered()) {
+      return this;
+    }
+    totpForm = form;
+    layout.addComponentAtIndex(layout.indexOf(btnCancel), orTotp);
+    layout.addComponentAtIndex(layout.indexOf(btnCancel), form);
+    if (!requirement.accepted().contains(ProofMethod.SECURITY_KEY)) {
+      // the code is the way to confirm; no "cannot be confirmed with a key" message, and the
+      // prompt asks for the code rather than the key
+      totpOnly = true;
+      orTotp.setVisible(false);
+      shown = null;
+      message.setVisible(false);
+    }
+    applyTexts();
+    return this;
+  }
+
+  /** @return the TOTP form when {@link #withTotp} added one */
+  public Optional<TotpStepUpForm> totpForm() {
+    return Optional.ofNullable(totpForm);
+  }
+
+  private void totpSatisfied() {
+    if (answered) {
+      return;
+    }
+    answered = true;
+    close();
+    onSatisfied.run();
+  }
+
+  /** The TOTP form ended the session for a locked TOTP path (Architecture 5.4, step 5). */
+  private void totpLockedOut() {
+    if (answered) {
+      return;
+    }
+    answered = true;
+    close();
+    onCancelled.run();
   }
 
   /** Starts the ceremony, as the confirm button does. */
@@ -398,9 +496,12 @@ public class StepUpDialog extends Dialog implements LocaleChangeObserver, HasLog
 
   private void applyTexts() {
     title.setText(VaadinTranslations.tr(this, KEY_TITLE, FALLBACK_TITLE));
-    prompt.setText(VaadinTranslations.tr(this, KEY_PROMPT, FALLBACK_PROMPT));
+    prompt.setText(totpOnly
+        ? VaadinTranslations.tr(this, KEY_PROMPT_TOTP, FALLBACK_PROMPT_TOTP)
+        : VaadinTranslations.tr(this, KEY_PROMPT, FALLBACK_PROMPT));
     btnConfirm.setText(VaadinTranslations.tr(this, KEY_CONFIRM, FALLBACK_CONFIRM));
     btnCancel.setText(VaadinTranslations.tr(this, KEY_CANCEL, FALLBACK_CANCEL));
+    orTotp.setText(VaadinTranslations.tr(this, KEY_OR_TOTP, FALLBACK_OR_TOTP));
     if (shown != null) {
       message.setText(VaadinTranslations.tr(this, shown.key(), shown.fallback()));
     }
