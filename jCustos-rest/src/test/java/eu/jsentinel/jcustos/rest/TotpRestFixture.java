@@ -114,8 +114,7 @@ final class TotpRestFixture implements AutoCloseable {
   final InMemorySingleUseTokenStore<TotpEnrolmentRecord> enrolments =
       new InMemorySingleUseTokenStore<>();
   final AesGcmTotpSecretCipher cipher = cipher();
-  final InMemoryAuthenticationAssuranceStore assurances =
-      new InMemoryAuthenticationAssuranceStore();
+  final InMemoryAuthenticationAssuranceStore assurances;
   final InMemoryRoleAssignmentStore roles = new InMemoryRoleAssignmentStore();
   final SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(
       SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.required(OFFICE, Set.of(NITROKEY)),
@@ -154,6 +153,14 @@ final class TotpRestFixture implements AutoCloseable {
   /** A fixture whose handler is configured by {@code configure}, with the fixture at hand. */
   TotpRestFixture(BiFunction<TotpRestFixture, TotpRestHandler.Builder, TotpRestHandler.Builder>
                       configure) throws IOException {
+    this(new InMemoryAuthenticationAssuranceStore(), configure);
+  }
+
+  /** A fixture over the given assurance store (RF02: a bounded one), configured by {@code configure}. */
+  TotpRestFixture(InMemoryAuthenticationAssuranceStore assurances,
+                  BiFunction<TotpRestFixture, TotpRestHandler.Builder, TotpRestHandler.Builder>
+                      configure) throws IOException {
+    this.assurances = assurances;
     JCustosServiceResolver.resetAll();
     RestOriginGuard.reset();
     RestSessionRevocation.reset();

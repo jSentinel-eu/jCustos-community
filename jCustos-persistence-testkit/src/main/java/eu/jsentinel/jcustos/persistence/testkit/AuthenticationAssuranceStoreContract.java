@@ -14,9 +14,11 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.util.CapacityBound;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
 import java.util.List;
@@ -36,7 +38,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  * winning, also under concurrent writes; a session never holds proofs of two subjects or of two
  * federated issuers, also when its first proofs race; withheld roles are replaced as a whole;
  * rotation moves and never merges; removal per session, per subject and by age; a bound that
- * refuses new sessions and changes nothing.
+ * refuses new sessions and changes nothing - after it dropped, since the exit review of 00.86.00
+ * (RF02), the assurances older than the store's session lifetime.
  *
  * <p>The assurance is session data (open point 14): the default store lives as long as its
  * process, a persistent store (since S7, the Eclipse Store one) keeps it across a restart
@@ -77,6 +80,21 @@ public interface AuthenticationAssuranceStoreContract {
    */
   default Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries) {
     return StoreBound.undeclared();
+  }
+
+  /**
+   * A fresh store holding at most {@code maxEntries} sessions that drops, when full, the
+   * assurances older than {@code maxSessionLifetime} (RF02), or empty for a store without such
+   * an age bound - the age-bound tests are then skipped. Added in 00.86.00 (RF02); the default
+   * keeps bindings written before compiling.
+   *
+   * @param maxEntries         the bound
+   * @param maxSessionLifetime the maximum session lifetime
+   * @return the store, or empty
+   */
+  default Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries,
+                                                                 Duration maxSessionLifetime) {
+    return Optional.empty();
   }
 
   /**
@@ -350,6 +368,63 @@ public interface AuthenticationAssuranceStoreContract {
     AuthenticationAssurance second = recorded(store, SESSION,
         proof(ProofMethod.SECURITY_KEY, T0.plusSeconds(1)));
     assertEquals(2, second.proofs().size(), "the stored session still takes proofs");
+  }
+
+  /**
+   * RF02 (CWE-770): a full store drops the assurances older than its session lifetime before it
+   * refuses; one within the lifetime is never displaced.
+   */
+  @Test
+  @DisplayName("a full store makes room by dropping the sessions older than its lifetime")
+  default void fullStoreDropsAgedOutSessions() {
+    Duration lifetime = Duration.ofHours(1);
+    Optional<AuthenticationAssuranceStore> declared = newBoundedStore(2, lifetime);
+    Assumptions.assumeTrue(declared.isPresent(), "the store declares no age bound");
+    AuthenticationAssuranceStore store = declared.get();
+    SessionId third = SessionId.of("contract-session-3");
+    recorded(store, SESSION, proof(ProofMethod.PASSWORD, T0));
+    store.recordProof(OTHER_SESSION, TenantId.DEFAULT, ALICE,
+        proof(ProofMethod.PASSWORD, T0.plus(Duration.ofMinutes(30))),
+        T0.plus(Duration.ofMinutes(30))).getOrThrow();
+
+    refusal(store.recordProof(third, TenantId.DEFAULT, ALICE,
+        proof(ProofMethod.PASSWORD, T0.plus(lifetime)), T0.plus(lifetime)),
+        AssuranceStoreRefusal.CapacityExceeded.class);
+    assertTrue(store.find(SESSION).isPresent(), "a session at the cutoff is kept");
+
+    Instant later = T0.plus(lifetime).plusSeconds(1);
+    store.recordProof(third, TenantId.DEFAULT, ALICE, proof(ProofMethod.PASSWORD, later), later)
+        .getOrThrow();
+    assertEquals(Optional.empty(), store.find(SESSION), "the aged-out session made room");
+    assertTrue(store.find(OTHER_SESSION).isPresent(), "the session within the lifetime stays");
+    assertTrue(store.find(third).isPresent());
+  }
+
+  /**
+   * RF02: a durable store that was full of aged-out assurances when it was closed admits a new
+   * session after the restart - the outage does not outlive it.
+   */
+  @Test
+  @DisplayName("a store full of aged-out sessions admits a new one after a restart")
+  default void fullStoreOfAgedOutSessionsAdmitsAfterRestart() {
+    Duration lifetime = Duration.ofHours(1);
+    Optional<AuthenticationAssuranceStore> declared = newBoundedStore(2, lifetime);
+    Assumptions.assumeTrue(declared.isPresent(), "the store declares no age bound");
+    Assumptions.assumeFalse(processScoped(), "a process-scoped store starts empty");
+    AuthenticationAssuranceStore store = declared.get();
+    recorded(store, SESSION, proof(ProofMethod.PASSWORD, T0));
+    recorded(store, OTHER_SESSION, proof(ProofMethod.PASSWORD, T0));
+
+    AuthenticationAssuranceStore restarted =
+        StoreRestart.requireRestarted(store, reopen(store), processScoped());
+    assertTrue(restarted.find(SESSION).isPresent(), "the full table survived the restart");
+    SessionId third = SessionId.of("contract-session-3");
+    Instant later = T0.plus(lifetime).plusSeconds(1);
+    restarted.recordProof(third, TenantId.DEFAULT, ALICE, proof(ProofMethod.PASSWORD, later),
+        later).getOrThrow();
+    assertTrue(restarted.find(third).isPresent());
+    assertEquals(Optional.empty(), restarted.find(SESSION));
+    assertEquals(Optional.empty(), restarted.find(OTHER_SESSION));
   }
 
   // ---------------------------------------------------------------- restart

@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.SessionId;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.Set;
@@ -44,7 +45,11 @@ import java.util.Set;
  *   <li><strong>Rotation.</strong> {@link #rekey} moves the assurance to the new session id in
  *       one step and never merges it into an existing one.</li>
  *   <li><strong>Bounded.</strong> A full store refuses a new session and displaces nothing
- *       (CWE-770).</li>
+ *       that may belong to a live session (CWE-770). Since the exit review of 00.86.00 (RF02)
+ *       the stores of jCustos first drop, when they are full, the assurances that have not
+ *       changed within their maximum session lifetime ({@link #DEFAULT_MAX_SESSION_LIFETIME}
+ *       unless configured): no session within that lifetime can hold them. Only when the
+ *       store is still full after that is the new session refused.</li>
  * </ul>
  *
  * <p><strong>An absent assurance fails closed.</strong> The store is volatile: an entry can be
@@ -64,10 +69,33 @@ import java.util.Set;
  * assurance of a live session that has had no new proof. Sessions that end are cleaned up with
  * {@link #remove} and {@link #removeAllFor}; the purge only catches what those missed.</p>
  *
+ * <p><strong>Who cleans up (RF02).</strong> Every sign-in with a proof adds a session; an
+ * assurance that nobody removes stays until a purge. The adapters remove it where a session
+ * ends: Vaadin through the session-destroy listener of
+ * {@code VaadinAuthenticationAssurance.install(service)} and at logout, REST through
+ * {@code RestAuthenticationAssurance} (its logout methods, and the REST filters when they refuse
+ * a revoked or expired session). The age bound of a full store catches what neither saw - a
+ * session that simply stopped being used. A store of an application's own that has no such
+ * bound needs a periodic {@link #purgeUpdatedBefore}; without one it fills and then refuses
+ * every new session.</p>
+ *
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
 public interface AuthenticationAssuranceStore {
+
+  /**
+   * The maximum session lifetime the stores of jCustos assume unless they are configured with
+   * another one (RF02): 12 hours, the absolute lifetime of the secure default session policy
+   * ({@code TimeoutSessionPolicy.Config.defaults()}). A full store drops the assurances that
+   * have not changed for longer than this before it refuses a new session. An application
+   * whose sessions live longer configures its store with its own lifetime; otherwise a full
+   * store may drop the assurance of a long-lived session, which then counts as holding no
+   * proof (fail closed).
+   *
+   * @since 00.86.00
+   */
+  Duration DEFAULT_MAX_SESSION_LIFETIME = Duration.ofHours(12);
 
   /**
    * The assurance of a session.
@@ -90,7 +118,8 @@ public interface AuthenticationAssuranceStore {
    * @return the assurance after the change;
    *         {@link AssuranceStoreRefusal.SubjectMismatch} when the session belongs to someone
    *         else or the proof is federated by another issuer;
-   *         {@link AssuranceStoreRefusal.CapacityExceeded} when a new session does not fit
+   *         {@link AssuranceStoreRefusal.CapacityExceeded} when a new session does not fit,
+   *         also after the assurances older than the store's session lifetime were dropped
    */
   Result<AuthenticationAssurance, AssuranceStoreRefusal> recordProof(SessionId sessionId,
                                                                      TenantId tenant,

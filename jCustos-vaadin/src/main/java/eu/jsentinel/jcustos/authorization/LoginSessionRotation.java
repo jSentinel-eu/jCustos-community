@@ -301,7 +301,8 @@ public final class LoginSessionRotation {
     VaadinAuthenticationAssurance.RotationOutcome assurance =
         VaadinAuthenticationAssurance.afterRotation(previousSessionId, currentSessionId, idChanged);
     if (assurance == VaadinAuthenticationAssurance.RotationOutcome.DISCARDED_OTHER_SUBJECT
-        || assurance == VaadinAuthenticationAssurance.RotationOutcome.DISCARDED_TARGET_OCCUPIED) {
+        || assurance == VaadinAuthenticationAssurance.RotationOutcome.DISCARDED_TARGET_OCCUPIED
+        || assurance == VaadinAuthenticationAssurance.RotationOutcome.DISCARDED_AFTER_LOGOUT) {
       HasLogger.staticLogger().info("Login dropped the authentication assurance of the session: {}",
           assurance);
     }

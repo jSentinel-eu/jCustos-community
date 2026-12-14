@@ -115,7 +115,7 @@ them again at run time):
 | `webauthn/mds-stale` | WARNING | WARNING | WARNING | See "Attestation and trust anchors". |
 | `webauthn/requiring-role-implied` | WARNING | WARNING | WARNING | A role with a requirement is implied by another role; that role is withheld as well until the account meets the rule. Intended or not - check the hierarchy. |
 | `webauthn/withholding-without-assurance` | WARNING | WARNING | WARNING | The role withholding has no source of the session's proofs, so roles with a requirement never apply; publish an assurance store. |
-| `webauthn/assurance-cleanup-not-installed` | INFO | INFO | INFO | Vaadin: call `VaadinAuthenticationAssurance.install(service)` in a `VaadinServiceInitListener`, so a destroyed session takes its proofs along. |
+| `webauthn/assurance-cleanup-not-installed` | WARNING | WARNING | WARNING | Vaadin: call `VaadinAuthenticationAssurance.install(service)` in a `VaadinServiceInitListener`, so a destroyed session takes its proofs along. Without it the proofs of ended sessions occupy the bounded assurance store until they age out (RF02; INFO before). |
 | `webauthn/requiring-role-without-notification-sender` | INFO | INFO | INFO | Accounts learn of a new key, a used recovery code or a suspended key only through the audit trail; configure a `JCustosNotificationSender` to tell them. |
 
 `webauthn/withholding-not-in-effect` appears only in `JCustosDiagnostics`: the authorization
@@ -374,5 +374,22 @@ selectors stay in the audit trail and are not forwarded.
   `passwordSignInDisabled`, but the password path does not honour it in 00.86.00
   (`disablePasswordSignIn` of the architecture is not implemented). An account with a passkey keeps
   its password.
+- **Capacity of the assurance store (RF02).** The session assurance is bounded to 100 000 sessions
+  per node (`CapacityBound.DEFAULT_MAX_ENTRIES`). Its entries leave the store at logout (Vaadin:
+  `VaadinLogoutService`; REST: `RestAuthenticationAssurance.endSessionOf`, `logoutListener()`,
+  `OidcLogoutHandler`), when a Vaadin session is destroyed (`VaadinAuthenticationAssurance.install`),
+  when the REST filters refuse a revoked or expired session, and - for abandoned sessions - when
+  the full store drops the assurances older than its maximum session lifetime (12 hours unless
+  configured: `new InMemoryAuthenticationAssuranceStore(maxEntries, lifetime)`,
+  `EclipseStoreJCustosStorage.authenticationAssuranceStore(lifetime)`). Only more live sessions
+  within that lifetime than the bound make it refuse a sign-in (`503`, fail closed). Name the
+  longest absolute lifetime your sessions may reach; a shorter one may drop the proofs of a live
+  session, which then has to prove the factor again. With the Eclipse-Store-backed store obtain
+  the view once and share it: each `authenticationAssuranceStore(...)` call returns a new view,
+  and views with different lifetimes over the one table each drop by their own lifetime.
+  jCustos schedules no periodic `purgeUpdatedBefore`: an abandoned session stays in the store
+  until the store is full (memory, not security - an in-memory store may hold up to the bound of
+  stale entries). An application that wants the heap back earlier calls
+  `purgeUpdatedBefore(now - lifetime)` on a schedule of its own.
 - **No FIDO Metadata Service** (see "Attestation and trust anchors").
 - **Volatile state per node** (see "Several nodes and session affinity").

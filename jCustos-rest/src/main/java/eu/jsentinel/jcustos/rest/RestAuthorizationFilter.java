@@ -69,6 +69,10 @@ import java.util.function.BooleanSupplier;
  * was revoked is answered as unauthenticated and audited with {@code SessionInvalidated};
  * the handler does not run.
  *
+ * <p>RF02 (CWE-770): a refused revoked or expired session also leaves the assurance store of
+ * the registered {@link RestAuthenticationAssurance}
+ * ({@link RestAuthenticationAssurance#forgetSessionOf(RestRequest)}).
+ *
  * <p>R5 (JS-SEC-066, CWE-778): every overload runs the decision and the handler inside the
  * correlation scope of the request ({@link RestAuditCorrelation}), so the audit events of the
  * request carry its correlation id.
@@ -421,6 +425,8 @@ public final class RestAuthorizationFilter {
             metadata.get(), INHERITED_EVALUATE_WARNED, "RestAuthorizationFilter");
         if (!(sessionDecision instanceof SessionPolicyDecision.Active)) {
           auditSessionExpired(metadata.get(), subject.get(), sessionDecision);
+          // RF02 (CWE-770): the ended session's proofs leave the bounded assurance store
+          RestAuthenticationAssurance.forgetSessionOf(request);
           // JS-SEC-026: route the third denial path through the same mapper
           // as the other two. Writing status and body directly here meant a
           // configured strategy (problem+json, say) rendered two of three

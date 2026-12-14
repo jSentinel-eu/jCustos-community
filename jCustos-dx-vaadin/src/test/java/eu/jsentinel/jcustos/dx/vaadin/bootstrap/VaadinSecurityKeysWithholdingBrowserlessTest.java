@@ -83,7 +83,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code VaadinAuthenticationAssurance::current}, release the role with a requirement once the
  * account holds the keys of the rule. Would fail if the bootstrap wired another assurance source
  * or published another store than it registered. With a current service, the session-destroy
- * cleanup is installed and the INFO finding {@code webauthn/assurance-cleanup-not-installed}
+ * cleanup is installed and the finding {@code webauthn/assurance-cleanup-not-installed}
  * stays away (the cleanup itself is tested in {@code jCustos-vaadin}). No mocks: Eclipse Store stores, the real bootstrap and authorization service.
  */
 @DisplayName("VaadinSecurity.bootstrap().securityKeys(...) - a key proof in the Vaadin session releases the role (S9)")

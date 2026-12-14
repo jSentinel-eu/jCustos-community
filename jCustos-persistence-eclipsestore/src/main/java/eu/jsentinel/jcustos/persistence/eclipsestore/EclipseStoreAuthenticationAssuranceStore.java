@@ -30,6 +30,8 @@ import eu.jsentinel.jcustos.util.CapacityBound;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.DateTimeException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Optional;
@@ -51,8 +53,22 @@ import static java.util.Objects.requireNonNull;
  * does not hold the id either, so a copy of the storage carries no session id in this table.
  * Every write runs under the storage's write lock and is stored in one transaction before the
  * lock is released, so each change is one atomic read-modify-write. Bounded by the storage's
- * bound of entries per store; a full store refuses a new session and displaces nothing
- * (CWE-770). {@link #purgeUpdatedBefore} and {@link #removeAllFor} scan the table.</p>
+ * bound of entries per store (CWE-770). {@link #purgeUpdatedBefore} and {@link #removeAllFor}
+ * scan the table.</p>
+ *
+ * <p><strong>Age bound (RF02).</strong> A full table first drops the assurances that have not
+ * changed within the store's maximum session lifetime, and refuses the new session only when it
+ * is still full; an assurance within the lifetime is never displaced. Until the exit review of
+ * 00.86.00 a full table refused every new session, and because the table is persisted, the
+ * outage outlived a restart. The scan is not repeated before the oldest remaining assurance can
+ * have aged out; that mark is working state of this view and starts afresh after a restart.</p>
+ *
+ * <p><strong>One view per storage.</strong> The mark belongs to the view, not to the table:
+ * {@link EclipseStoreJCustosStorage#authenticationAssuranceStore()} returns a new view on every
+ * call. Two views over the one table do not see each other's marks, and two views with
+ * different lifetimes each drop by their own one - the view with the shorter lifetime then
+ * drops assurances the other still counts as live. Both fail closed (a dropped session has to
+ * prove its factor again), but an application obtains the view once and shares it.</p>
  */
 final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAssuranceStore {
 
@@ -64,9 +80,31 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
       "jcustos/assurance-session/v1\u0000".getBytes(StandardCharsets.UTF_8);
 
   private final EclipseStoreJCustosStorage storage;
+  private final Duration maxSessionLifetime;
+  /** No assurance can have aged out before this instant; {@code null} when unknown. */
+  private Instant noStaleBefore;
 
-  EclipseStoreAuthenticationAssuranceStore(EclipseStoreJCustosStorage storage) {
+  EclipseStoreAuthenticationAssuranceStore(EclipseStoreJCustosStorage storage,
+                                           Duration maxSessionLifetime) {
     this.storage = storage;
+    this.maxSessionLifetime = requirePositiveLifetime(maxSessionLifetime);
+  }
+
+  /**
+   * Checks a maximum session lifetime - before the storage creates the table for a view, so an
+   * invalid one leaves no trace in the storage.
+   *
+   * @param lifetime the lifetime
+   * @return {@code lifetime}
+   * @throws NullPointerException     when it is {@code null}
+   * @throws IllegalArgumentException when it is zero or negative
+   */
+  static Duration requirePositiveLifetime(Duration lifetime) {
+    requireNonNull(lifetime, "maxSessionLifetime must not be null");
+    if (lifetime.isZero() || lifetime.isNegative()) {
+      throw new IllegalArgumentException("maxSessionLifetime must be positive: " + lifetime);
+    }
+    return lifetime;
   }
 
   private StoredTable<String, StoredAuthenticationAssurance> table() {
@@ -111,12 +149,16 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
       StoredAuthenticationAssurance stored = table().get(key);
       if (stored == null) {
         if (table().size() >= storage.maxEntries()) {
+          dropStale(now);
+        }
+        if (table().size() >= storage.maxEntries()) {
           return Result.failure(new AssuranceStoreRefusal.CapacityExceeded(
               CapacityBound.capacityExceededCode(CAPACITY_NAMESPACE)));
         }
         AuthenticationAssurance first =
             AuthenticationAssurance.first(sessionId, tenant, subject, proof, now);
         table().put(key, StoredAuthenticationAssurance.of(first));
+        noteUpdated(first.updatedAt());
         return Result.success(first);
       }
       AuthenticationAssurance current = stored.toAssurance(sessionId);
@@ -126,6 +168,7 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
       AuthenticationAssurance next = current.withProof(proof, now);
       if (next != current) {
         table().put(key, StoredAuthenticationAssurance.of(next));
+        noteUpdated(next.updatedAt());
       }
       return Result.success(next);
     });
@@ -145,6 +188,7 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
       AuthenticationAssurance next =
           stored.toAssurance(sessionId).withWithheldRoles(roles, now);
       table().put(key, StoredAuthenticationAssurance.of(next));
+      noteUpdated(next.updatedAt());
       return Result.success(next);
     });
   }
@@ -191,6 +235,54 @@ final class EclipseStoreAuthenticationAssuranceStore implements AuthenticationAs
     requireNonNull(cutoff, "cutoff must not be null");
     return storage.write(() -> table().removeIf(
         (key, stored) -> stored.updatedAt().isBefore(cutoff)));
+  }
+
+  /**
+   * RF02: drops the assurances of a full table that have not changed within the maximum session
+   * lifetime before {@code now}. Runs under the write lock of {@link #recordProof}; skipped while
+   * the last scan showed that none can have aged out yet.
+   */
+  private void dropStale(Instant now) {
+    if (noStaleBefore != null && now.isBefore(noStaleBefore)) {
+      return;
+    }
+    Instant cutoff;
+    try {
+      cutoff = now.minus(maxSessionLifetime);
+    } catch (DateTimeException | ArithmeticException outOfRange) {
+      cutoff = Instant.MIN;
+    }
+    Instant threshold = cutoff;
+    Instant[] oldestKept = {null};
+    table().removeIf((key, stored) -> {
+      Instant updatedAt = stored.updatedAt();
+      if (updatedAt.isBefore(threshold)) {
+        return true;
+      }
+      if (oldestKept[0] == null || updatedAt.isBefore(oldestKept[0])) {
+        oldestKept[0] = updatedAt;
+      }
+      return false;
+    });
+    noStaleBefore = oldestKept[0] == null ? null : staleFrom(oldestKept[0]);
+  }
+
+  /** A change at {@code updatedAt} may age out before what the last scan noted. */
+  private void noteUpdated(Instant updatedAt) {
+    if (noStaleBefore != null) {
+      Instant staleFrom = staleFrom(updatedAt);
+      if (staleFrom.isBefore(noStaleBefore)) {
+        noStaleBefore = staleFrom;
+      }
+    }
+  }
+
+  private Instant staleFrom(Instant updatedAt) {
+    try {
+      return updatedAt.plus(maxSessionLifetime);
+    } catch (DateTimeException | ArithmeticException outOfRange) {
+      return Instant.MAX;
+    }
   }
 
   @Override

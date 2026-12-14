@@ -68,6 +68,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * (fail closed). Every login that runs
  * {@code afterLogin} - form login and OAuth2 callback alike - goes through this step.
  *
+ * <p><strong>Logout boundary (RF02).</strong> {@link #forgetAtLogout()} removes the assurance at
+ * logout and marks the session. The next rotation of a marked session removes whatever is still
+ * stored under the old id instead of moving it ({@link RotationOutcome#DISCARDED_AFTER_LOGOUT}):
+ * when the store failed at logout and the Vaadin and HTTP sessions stayed open, the next login of
+ * the same subject on that session does not inherit the proofs of the login before the logout.
+ * The login records its own proofs after the rotation, so the mark costs it nothing.
+ *
  * <p><strong>Wiring.</strong> {@link #useStore(AuthenticationAssuranceStore)} publishes the
  * store and registers the lookup with {@link AuthenticationAssuranceLookups}; without a store
  * every method here is inert and a policy sees no proof. {@link #install(VaadinService)} adds a
@@ -89,6 +96,13 @@ public final class VaadinAuthenticationAssurance {
    */
   public static final String SESSION_ATTRIBUTE =
       VaadinAuthenticationAssurance.class.getName() + ".key";
+
+  /**
+   * RF02: the {@link VaadinSession} attribute that marks a logout of the session's login; the
+   * next {@link #afterRotation} does not carry an assurance across it.
+   */
+  private static final String LOGGED_OUT_ATTRIBUTE =
+      VaadinAuthenticationAssurance.class.getName() + ".loggedOut";
 
   /** Error code of {@link #recordProof} when no store is configured. */
   public static final String NO_STORE = "assurance/no-store";
@@ -127,6 +141,13 @@ public final class VaadinAuthenticationAssurance {
     DISCARDED_TARGET_OCCUPIED,
     /** The id did not rotate; the login is undone, and its assurance was removed. */
     DISCARDED_NOT_ROTATED,
+    /**
+     * RF02: the session was logged out ({@link #forgetAtLogout()}) since its last login; what was
+     * still stored under the old id belonged to the login before the logout and was removed.
+     *
+     * @since 00.86.00
+     */
+    DISCARDED_AFTER_LOGOUT,
     /**
      * The store failed or refused the move for another reason than an occupied target; the
      * assurance under the old id was removed where possible.
@@ -306,6 +327,26 @@ public final class VaadinAuthenticationAssurance {
   }
 
   /**
+   * Removes the assurance of the current session at logout, and marks the session so that the
+   * next login on it does not inherit an assurance that is still stored - because the store
+   * failed here - through the rotation (RF02, CWE-613). Called by {@code VaadinLogoutService}
+   * before the subject is cleared. Never throws.
+   *
+   * @return {@code true} when an assurance was removed
+   * @since 00.86.00
+   */
+  public static boolean forgetAtLogout() {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return false;
+    }
+    if (STORE.get() != null) {
+      setLoggedOut(session, Boolean.TRUE);
+    }
+    return forget(session);
+  }
+
+  /**
    * Moves the assurance along with a rotated session id; called by
    * {@code LoginSessionRotation.afterLogin(...)} as soon as the rotation was attempted, with the
    * subject of the login bound. See the class comment for the rules. Never throws.
@@ -321,11 +362,18 @@ public final class VaadinAuthenticationAssurance {
     if (store == null) {
       return RotationOutcome.NO_STORE;
     }
+    boolean afterLogout = takeLoggedOutMark();
     Optional<SessionId> from = keyOf(previousSessionId);
     if (from.isEmpty()) {
       return RotationOutcome.NOTHING_STORED;
     }
     try {
+      if (afterLogout) {
+        // RF02 (CWE-613): proofs of the login before a logout never pass to the next login
+        return store.remove(from.get())
+            ? RotationOutcome.DISCARDED_AFTER_LOGOUT
+            : RotationOutcome.NOTHING_STORED;
+      }
       Optional<SessionId> to = keyOf(currentSessionId);
       if (!rotated || to.isEmpty() || to.get().equals(from.get())) {
         // JS-SEC-146 (CWE-384): the caller undoes this login; its proofs do not survive it
@@ -422,6 +470,42 @@ public final class VaadinAuthenticationAssurance {
     } finally {
       session.unlock();
     }
+  }
+
+  /** Sets or clears the logout mark; a session that refuses the attribute is logged. */
+  private static void setLoggedOut(VaadinSession session, Boolean value) {
+    session.lock();
+    try {
+      session.setAttribute(LOGGED_OUT_ATTRIBUTE, value);
+    } catch (RuntimeException attributeFailure) {
+      HasLogger.staticLogger().warn("The logout mark could not be kept in the session: {}",
+          attributeFailure.getClass().getName());
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /** Reads and clears the logout mark of the current session. */
+  private static boolean takeLoggedOutMark() {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return false;
+    }
+    Object value;
+    session.lock();
+    try {
+      value = session.getAttribute(LOGGED_OUT_ATTRIBUTE);
+      if (value != null) {
+        session.setAttribute(LOGGED_OUT_ATTRIBUTE, null);
+      }
+    } catch (RuntimeException attributeFailure) {
+      HasLogger.staticLogger().warn("The logout mark could not be read from the session: {}",
+          attributeFailure.getClass().getName());
+      return false;
+    } finally {
+      session.unlock();
+    }
+    return Boolean.TRUE.equals(value);
   }
 
   private static Optional<SessionId> rememberedKeyOf(VaadinSession session) {

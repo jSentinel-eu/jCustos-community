@@ -1547,6 +1547,14 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
     }
 
     /**
+     * Sets the store of the session assurances. Every sign-in adds a session to this bounded
+     * store. Remove the assurance where the session ends -
+     * {@link RestAuthenticationAssurance#endSessionOf} in the logout endpoint,
+     * {@link RestAuthenticationAssurance#logoutListener()} on the {@code LogoutService}, the REST
+     * filters for revoked and expired sessions once the lookup is installed - and bound the store
+     * by the application's session lifetime, which a full store uses to drop abandoned sessions
+     * (RF02). Otherwise the store fills, and every further sign-in is refused with {@code 503}.
+     *
      * @param assurances the store of the session assurances: the proofs of every sign-in are
      *                   recorded there (over a {@link StoreBackedStepUpService} unless
      *                   {@link #stepUpService} names another), and a step-up that reaches the

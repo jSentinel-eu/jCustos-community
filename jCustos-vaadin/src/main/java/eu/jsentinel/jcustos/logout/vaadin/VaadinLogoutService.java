@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -66,6 +67,13 @@ import java.util.function.Supplier;
  *   <li>{@link SessionPolicy#onLogout(SessionContext) SessionPolicy.onLogout}
  *       notification — emits {@code SESSION_INVALIDATED} audit when the
  *       configured policy wants it.</li>
+ *   <li>The assurance of the session - its password, security-key, TOTP and federated
+ *       proofs - removed ({@link VaadinAuthenticationAssurance#forgetAtLogout()}, RF02 since
+ *       00.86.00). Until then a logout that kept the Vaadin and the HTTP session open left the
+ *       proofs in place, and the next login of the same subject on that session inherited them
+ *       through the rotation: a password alone then passed a fresh security-key check. The
+ *       session is also marked, so that a store that fails at logout cannot hand the proofs to
+ *       the next login either: its rotation discards them.</li>
  *   <li>Core {@link SubjectClearingLogoutService#logout(SubjectId, LogoutScope)
  *       SubjectClearingLogoutService.logout} — drops the cached subject
  *       from the {@link SubjectStore} and fans out the
@@ -358,6 +366,9 @@ public final class VaadinLogoutService<U> implements LogoutService {
 
     if (scope == LogoutScope.CurrentSession) {
       notifySessionPolicyOnLogout();
+      // RF02 (CWE-613): the proofs end with the login, before the subject is cleared - a session
+      // kept open must not hand them to the next login of the same subject
+      VaadinAuthenticationAssurance.forgetAtLogout();
     }
 
     coreService.logout(subjectId, scope);

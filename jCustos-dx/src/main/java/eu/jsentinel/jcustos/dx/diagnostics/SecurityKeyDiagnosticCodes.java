@@ -35,10 +35,10 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  *       <td>ERROR</td><td>WARNING</td><td>WARNING</td></tr>
  *   <tr><td>{@value #IN_MEMORY_STORE}</td><td>ERROR</td><td>WARNING</td><td>INFO</td></tr>
  *   <tr><td>{@value #MDS_STALE}, {@value #REQUIRING_ROLE_IMPLIED},
- *       {@value #WITHHOLDING_WITHOUT_ASSURANCE}</td>
+ *       {@value #WITHHOLDING_WITHOUT_ASSURANCE}, {@value #ASSURANCE_CLEANUP_NOT_INSTALLED}
+ *       (INFO until RF02)</td>
  *       <td>WARNING</td><td>WARNING</td><td>WARNING</td></tr>
- *   <tr><td>{@value #ASSURANCE_CLEANUP_NOT_INSTALLED},
- *       {@value #REQUIRING_ROLE_WITHOUT_NOTIFICATION_SENDER}</td>
+ *   <tr><td>{@value #REQUIRING_ROLE_WITHOUT_NOTIFICATION_SENDER}</td>
  *       <td>INFO</td><td>INFO</td><td>INFO</td></tr>
  * </table>
  *
@@ -121,7 +121,11 @@ public final class SecurityKeyDiagnosticCodes {
    */
   public static final String WITHHOLDING_NOT_IN_EFFECT = "webauthn/withholding-not-in-effect";
 
-  /** Vaadin: the session-destroy cleanup of the assurance store is not installed yet. */
+  /**
+   * Vaadin: the session-destroy cleanup of the assurance store is not installed yet; the
+   * assurances of ended sessions stay in the bounded store until they age out. A WARNING since
+   * the exit review of 00.86.00 (RF02).
+   */
   public static final String ASSURANCE_CLEANUP_NOT_INSTALLED =
       "webauthn/assurance-cleanup-not-installed";
 

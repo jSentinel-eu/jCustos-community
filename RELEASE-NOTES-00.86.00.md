@@ -315,6 +315,32 @@ deploying, check:
   with the new `failClosed()` (which needs the `versionStore`), and a listener that revokes
   nothing, such as `CredentialChangeListener.noop()`, lets the reset complete. A custom
   `StepUpService` implements `removeAllFor`.
+- **The session assurance ends with the session (RF02).** Both assurance stores
+  (`InMemoryAuthenticationAssuranceStore`, `EclipseStoreJCustosStorage.authenticationAssuranceStore()`)
+  drop, when they are full, the assurances that have not changed within their maximum session
+  lifetime before they refuse a new session - 12 hours (`AuthenticationAssuranceStore.DEFAULT_MAX_SESSION_LIFETIME`,
+  the absolute lifetime of the secure default policy) unless configured with the new
+  `InMemoryAuthenticationAssuranceStore(int, Duration)` or `authenticationAssuranceStore(Duration)`;
+  the Vaadin bootstrap bounds its default store by `.absoluteLifetime(...)`. An application whose
+  sessions live longer names its lifetime, or a full store may drop the proofs of a live session
+  (fail closed: it proves the factor again). REST: `RestAuthenticationAssurance` gains
+  `endSession`, `endSessionOf`, `endAllSessionsOf`, `logoutListener()` and
+  `forgetSessionOf(RestRequest)`; call `endSessionOf(request)` in your logout endpoint. The REST
+  filters remove the assurance of a session they refuse as revoked or expired, and
+  `OidcLogoutHandler` that of the session it logs out, when the lookup is installed.
+  `VaadinLogoutService` removes the assurance at every logout (also with
+  `closeVaadinSessionOnLogout=false` and `invalidateHttpSessionOnLogout=false`, where the next
+  password login of the same subject used to inherit the earlier key proof) through the new
+  `VaadinAuthenticationAssurance.forgetAtLogout()`, which also marks the session: when the store
+  fails at logout, the rotation of the next login discards what is left
+  (`RotationOutcome.DISCARDED_AFTER_LOGOUT`; exhaustive switches over `RotationOutcome` need it).
+  jCustos schedules no periodic purge; the age bound of a full store replaces it, and an
+  application that wants the heap back earlier calls `purgeUpdatedBefore(now - lifetime)` itself.
+  `webauthn/assurance-cleanup-not-installed` is a WARNING now (was INFO); it does not refuse
+  `STRICT`. Until this fix a REST deployment refused every second-factor and federated sign-in
+  after 100 000 of them, and with the Eclipse-Store-backed store the outage outlived a restart.
+  `AuthenticationAssuranceStoreContract` gains `newBoundedStore(int, Duration)` (default: no age
+  bound, the two new cases are skipped).
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

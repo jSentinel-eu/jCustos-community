@@ -94,6 +94,13 @@ import static java.util.Objects.requireNonNull;
  * for a revoked session. The event carries the {@link SessionRef} of the session id, never
  * the id. The handler does not run, whatever the mapper returns.
  *
+ * <p><strong>The session's assurance (RF02).</strong> A refused session's proofs are removed
+ * from the assurance store of the {@link RestAuthenticationAssurance} registered with
+ * {@link RestAuthenticationAssurance#install()}
+ * ({@link RestAuthenticationAssurance#forgetSessionOf(RestRequest)}), so a revoked session does
+ * not occupy the bounded store until its age bound removes it. Without a registered lookup
+ * nothing changes.
+ *
  * <p><strong>Failure and side effects.</strong> A store that throws must not log every
  * user out: the failure is logged - at most once per {@link #FAILURE_LOG_INTERVAL}, the
  * rest counted - and the request proceeds to the lifetime and authorisation checks. The check only reads. It never writes a record - not even the
@@ -303,6 +310,8 @@ public final class RestSessionRevocation {
         ? subject.subjectId()
         : resolver.resolveSubject(request).map(JCustosSubject::subjectId).orElse(lookup.revokedSubjectId());
     audit(auditService, subjectId, sessionId.get());
+    // RF02 (CWE-770): the revoked session's proofs leave the bounded assurance store with it
+    RestAuthenticationAssurance.forgetSessionOf(request);
     // The mapper renders the refusal, it does not decide it: the caller stops in any case.
     (mapper != null ? mapper : RestDecisionContext.mapperOrDefault())
         .apply(AuthorizationDecision.unauthenticated(DECISION_REASON), response);

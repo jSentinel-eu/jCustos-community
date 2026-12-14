@@ -1029,11 +1029,17 @@ RoleAssignmentStore roles = WebAuthnServices.registered().orElseThrow().roleStor
   replace it afterwards - `JCustosDiagnostics` reports `webauthn/withholding-not-in-effect`
   otherwise;
 - publishes the assurance store to `VaadinAuthenticationAssurance` - the bundle's, else the one
-  published already, else a new `InMemoryAuthenticationAssuranceStore` - so the sign-in, the
-  key components and the step-up dialog record and read proofs. Outside a
-  `VaadinServiceInitListener` there is no current `VaadinService`: call
-  `VaadinAuthenticationAssurance.install(event.getSource())` there yourself (finding
-  `webauthn/assurance-cleanup-not-installed`, INFO);
+  published already, else a new `InMemoryAuthenticationAssuranceStore` bounded by the configured
+  `.absoluteLifetime(...)` (12 hours without one; a full store drops the assurances older than
+  that before it refuses a new sign-in, RF02) - so the sign-in, the key components and the step-up
+  dialog record and read proofs. Outside a `VaadinServiceInitListener` there is no current
+  `VaadinService`: call `VaadinAuthenticationAssurance.install(event.getSource())` there yourself
+  (finding `webauthn/assurance-cleanup-not-installed`, a WARNING since RF02: without the
+  session-destroy listener the proofs of ended sessions occupy the bounded store until they age
+  out). `VaadinLogoutService` removes the assurance of the session at every logout, also when it
+  keeps the Vaadin and the HTTP session open, and marks the session: should the store fail at
+  logout, the next login on that session discards the old proofs at its rotation instead of
+  moving them (RF02);
 - registers the bundle for `WebAuthnServices.registered()`.
 
 The findings (codes in `SecurityKeyDiagnosticCodes`; `WebAuthnDiagnosticContributor` reports
@@ -1045,8 +1051,8 @@ them again in `JCustosDiagnostics`):
 | `webauthn/insecure-origin` (plain HTTP; to a loopback host with `-Djcustos.dev=true`: INFO in development) | ERROR | ERROR | WARNING / INFO |
 | `webauthn/sign-in-gate-allow-all`, `webauthn/required-role-without-allowlist`, `webauthn/no-version-store`, `webauthn/config-key-invalid`, `webauthn/config-keys-ignored` | ERROR | WARNING | WARNING |
 | `webauthn/in-memory-store` | ERROR | WARNING | INFO |
-| `webauthn/mds-stale`, `webauthn/requiring-role-implied`, `webauthn/withholding-without-assurance` | WARNING | WARNING | WARNING |
-| `webauthn/assurance-cleanup-not-installed`, `webauthn/requiring-role-without-notification-sender` | INFO | INFO | INFO |
+| `webauthn/mds-stale`, `webauthn/requiring-role-implied`, `webauthn/withholding-without-assurance`, `webauthn/assurance-cleanup-not-installed` (INFO until RF02) | WARNING | WARNING | WARNING |
+| `webauthn/requiring-role-without-notification-sender` | INFO | INFO | INFO |
 
 `webauthn/requiring-role-implied` tells that a role with a requirement is implied by another role
 - that role is then withheld as well until the account meets the rule. The candidates are the

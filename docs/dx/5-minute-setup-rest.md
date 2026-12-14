@@ -338,7 +338,9 @@ brings `jCustos-webauthn` and webauthn4j) and wire the ceremony service, the tok
 interim tokens of the password login and the session assurance:
 
 ```java
-AuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore();
+// bounded to 100 000 sessions; a full store drops the assurances older than the session lifetime
+AuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore(
+    CapacityBound.DEFAULT_MAX_ENTRIES, Duration.ofHours(12));   // your absolute session lifetime
 DefaultWebAuthnCeremonyService ceremonies = DefaultWebAuthnCeremonyService
     .builder(configuration, credentialStore, accountStateStore, rules)
     .signInPaths(signInPaths)                       // with a SubjectSignInGate (G07)
@@ -357,8 +359,36 @@ RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.ex
 router.mount(WebAuthnRestHandler.DEFAULT_MOUNT_PATH, webauthn);  // every path below "/auth/webauthn"
 
 // fresh-proof policies of REST routes see the proofs of the bearer session
-new RestAuthenticationAssurance(assurances, subjects, TenantId.DEFAULT).install();
+RestAuthenticationAssurance assurance =
+    new RestAuthenticationAssurance(assurances, subjects, TenantId.DEFAULT);
+assurance.install();
+logoutService.addListener(assurance.logoutListener());   // logout of all sessions of a subject
 ```
+
+**The session's assurance ends with the session (RF02).** Every sign-in with a second factor, a
+passkey or a federated login stores the session's proofs in the bounded assurance store, and REST
+has no session-destroy event that would remove them. Remove them where the session ends:
+
+- **Logout.** Your logout endpoint calls `assurance.endSessionOf(request)` before it withdraws the
+  token (while the resolver still reports the session); for a session id you hold, call
+  `assurance.endSession(sessionId)`. `assurance.logoutListener()` on your `LogoutService` covers a
+  logout of all sessions of a subject (`LogoutScope.AllSessionsOfSubject`): it removes every
+  assurance of the subject. `OidcLogoutHandler` removes the assurance of the request's session
+  itself.
+- **Revocation and lifetime.** With the lookup installed, `RestAuthenticationFilter` and
+  `RestAuthorizationFilter` remove the assurance when they refuse a request because its session was
+  revoked or its lifetime ran out.
+- **Abandoned sessions.** A session nobody logs out of is caught by the store's age bound: when the
+  store is full, it drops the assurances that have not changed within its maximum session lifetime
+  (`AuthenticationAssuranceStore.DEFAULT_MAX_SESSION_LIFETIME`, 12 hours - the absolute lifetime of
+  the secure default policy - unless you name another) before it refuses a new sign-in. Name the
+  longest absolute lifetime your sessions may reach: a shorter one may drop the assurance of a live
+  session, which then counts as holding no proof (fail closed). A store of your own without such a
+  bound needs a periodic `purgeUpdatedBefore(now - lifetime)`.
+
+Until the exit review of 00.86.00 none of this existed: after 100 000 sign-ins since the start
+every further second-factor sign-in failed with `503`, and with the Eclipse-Store-backed
+`authenticationAssuranceStore()` the full table outlived a restart.
 
 The password login answers an account that needs a second factor with the interim token instead
 of a token pair:
@@ -520,7 +550,8 @@ over a step-up service on the **same** assurance store as the handler, so that t
 sign-in or a step-up are found by the fresh-proof checks of set-up, removal and reset:
 
 ```java
-AuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore();
+AuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore(
+    CapacityBound.DEFAULT_MAX_ENTRIES, Duration.ofHours(12));   // see "The session's assurance ends with the session"
 TotpEligibility eligibility = TotpEligibility.byRoles(securityKeyPolicy, roleStore);
 StepUpService stepUp = new StoreBackedStepUpService(assurances,
     TotpProofMethods.including(AvailableProofMethods.accepted(), totpCredentials, eligibility),

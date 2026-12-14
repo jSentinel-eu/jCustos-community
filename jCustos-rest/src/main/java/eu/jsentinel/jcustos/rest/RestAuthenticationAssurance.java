@@ -29,6 +29,8 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.logout.LogoutListener;
+import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers;
@@ -84,8 +86,31 @@ import java.util.function.Supplier;
  * values give {@code SINGLE_FACTOR}, decision BR-2) - the mapper {@code @OidcAuthenticated}
  * rates the same facts with.</p>
  *
+ * <p><strong>When the session ends (RF02).</strong> Every sign-in with a proof adds an assurance
+ * to the bounded store, and REST has no session-destroy event to remove it. The assurance is
+ * therefore removed
+ * <ul>
+ *   <li>by the application's logout: {@link #endSessionOf(RestRequest)} for the session of the
+ *       logout request, {@link #endSession(SessionId)} for a session id it knows, and
+ *       {@link #logoutListener()} on a {@code LogoutService} for a logout of all sessions of a
+ *       subject;</li>
+ *   <li>by {@link RestAuthenticationFilter} and {@link RestAuthorizationFilter} when they refuse
+ *       a request because its session was revoked or its lifetime ran out - through the lookup
+ *       registered with {@link #install()} ({@link #forgetSessionOf(RestRequest)});</li>
+ *   <li>by the store's age bound, for a session that simply stopped being used: a full store
+ *       drops the assurances older than its maximum session lifetime before it refuses a new
+ *       sign-in.</li>
+ * </ul>
+ * Until the exit review of 00.86.00 none of these existed on REST: once the store had seen its
+ * bound of sign-ins, every further second-factor and federated sign-in failed.</p>
+ *
  * <pre>{@code
- *   new RestAuthenticationAssurance(assuranceStore, subjectResolver, TenantId.DEFAULT).install();
+ *   RestAuthenticationAssurance assurance =
+ *       new RestAuthenticationAssurance(assuranceStore, subjectResolver, TenantId.DEFAULT);
+ *   assurance.install();
+ *   logoutService.addListener(assurance.logoutListener());
+ *   // in the application's own logout endpoint, before the token is withdrawn:
+ *   assurance.endSessionOf(request);
  * }</pre>
  *
  * @since 00.86.00
@@ -177,6 +202,120 @@ public final class RestAuthenticationAssurance implements AuthenticationAssuranc
     Objects.requireNonNull(now, "now must not be null");
     AuthenticationProof proof = UpstreamAssuranceMappers.federatedProof(facts);
     return store.recordProof(sessionKey(resolvedSessionId), tenant, subject, proof, now);
+  }
+
+  /**
+   * Removes the assurance of a REST session that ended - at logout, or when the application
+   * revokes the session itself (RF02). The id is the one the resolver reports; the key is its
+   * {@link #sessionKey(SessionId)}. A failing store is logged and answers {@code false}; the
+   * logout goes on.
+   *
+   * @param resolvedSessionId the session id the resolver reports; non-null
+   * @return {@code true} when an assurance was removed
+   * @since 00.86.00
+   */
+  public boolean endSession(SessionId resolvedSessionId) {
+    Objects.requireNonNull(resolvedSessionId, "resolvedSessionId must not be null");
+    try {
+      return store.remove(sessionKey(resolvedSessionId));
+    } catch (RuntimeException storeFailure) {
+      logger().warn("The assurance of an ended session could not be removed ({}); the store's "
+          + "age bound removes it later", storeFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  /**
+   * Removes the assurance of the session {@code request} belongs to - for the application's
+   * logout endpoint (RF02). Call it before the token is withdrawn, while the resolver still
+   * reports the session.
+   *
+   * @param request the logout request; non-null
+   * @return {@code true} when an assurance was removed; {@code false} when the resolver reports
+   *         no session, nothing was stored, or the store failed (logged)
+   * @since 00.86.00
+   */
+  public boolean endSessionOf(RestRequest request) {
+    Objects.requireNonNull(request, "request must not be null");
+    Optional<SessionId> key = sessionKeyOf(request);
+    if (key.isEmpty()) {
+      return false;
+    }
+    try {
+      return store.remove(key.get());
+    } catch (RuntimeException storeFailure) {
+      logger().warn("The assurance of an ended session could not be removed ({}); the store's "
+          + "age bound removes it later", storeFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  /**
+   * Removes the assurance of every session of {@code subject} in the configured tenant - when
+   * all its sessions are revoked (RF02).
+   *
+   * @param subject the subject; non-null
+   * @return the number of assurances removed; {@code 0} when the store failed (logged)
+   * @since 00.86.00
+   */
+  public int endAllSessionsOf(SubjectId subject) {
+    Objects.requireNonNull(subject, "subject must not be null");
+    try {
+      return store.removeAllFor(tenant, subject);
+    } catch (RuntimeException storeFailure) {
+      logger().warn("The assurances of a subject whose sessions ended could not be removed ({}); "
+          + "the store's age bound removes them later", storeFailure.getClass().getName());
+      return 0;
+    }
+  }
+
+  /**
+   * A {@link LogoutListener} that removes the assurances of the sessions a {@code LogoutService}
+   * logs out (RF02): the session of every session id it is told
+   * ({@link #endSession(SessionId)}), and for {@link LogoutScope#AllSessionsOfSubject} every
+   * assurance of the subject ({@link #endAllSessionsOf(SubjectId)}). The session ids are those
+   * of the service's {@code SubjectSessionRegistry}; they must be the ids the resolver reports.
+   * A {@link LogoutScope#CurrentSession} logout of the core service names no session - the
+   * logout endpoint calls {@link #endSessionOf(RestRequest)} for it. Never throws.
+   *
+   * @return the listener
+   * @since 00.86.00
+   */
+  public LogoutListener logoutListener() {
+    return (subjectId, sessionId, scope) -> {
+      if (sessionId != null && !sessionId.isBlank()) {
+        endSession(SessionId.of(sessionId));
+      }
+      if (scope == LogoutScope.AllSessionsOfSubject && subjectId != null) {
+        endAllSessionsOf(subjectId);
+      }
+    };
+  }
+
+  /**
+   * Removes the assurance of the session of {@code request} through the lookup registered with
+   * {@link #install()}, when it is a {@code RestAuthenticationAssurance} - for code that ends a
+   * REST session without holding the lookup: the REST filters when they refuse a revoked or
+   * expired session, a logout handler (RF02). Without a registered lookup nothing happens.
+   * Never throws.
+   *
+   * @param request the request whose session ended; non-null
+   * @return {@code true} when an assurance was removed
+   * @since 00.86.00
+   */
+  public static boolean forgetSessionOf(RestRequest request) {
+    Objects.requireNonNull(request, "request must not be null");
+    try {
+      return AuthenticationAssuranceLookups.current()
+          .filter(RestAuthenticationAssurance.class::isInstance)
+          .map(RestAuthenticationAssurance.class::cast)
+          .map(lookup -> lookup.endSessionOf(request))
+          .orElse(false);
+    } catch (RuntimeException failure) {
+      HasLogger.staticLogger().warn("The assurance of an ended session could not be removed "
+          + "({})", failure.getClass().getName());
+      return false;
+    }
   }
 
   /**

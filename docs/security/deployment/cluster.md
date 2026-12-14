@@ -362,7 +362,10 @@ these stores since S7 (`webAuthnCredentialStore()`, `securityKeyAccountStateStor
 but Eclipse Store is a store of one process (see above): they make the data survive a restart,
 they do not share it between nodes. A periodic `purgeUpdatedBefore` needs a cutoff
 older than the longest session lifetime, because session activity does not refresh an
-assurance.
+assurance. Since the exit review of 00.86.00 (RF02) both shipped assurance stores apply that
+cutoff themselves when they are full: they drop the assurances that have not changed within
+their maximum session lifetime (12 hours unless configured) before they refuse a new session; a
+shared implementation of an application needs the same bound or a periodic purge.
 
 The TOTP credentials (00.86.00, T2) have `TotpCredentialStoreContract`. They must be shared by
 every node: the last accepted step is the replay barrier, and only a store whose

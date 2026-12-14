@@ -1561,6 +1561,23 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   /**
+   * The maximum session lifetime a default assurance store of the bootstrap is bounded by
+   * (RF02): the absolute lifetime of {@code .sessions(s -> s.absoluteLifetime(...))} when one is
+   * configured, otherwise {@link AuthenticationAssuranceStore#DEFAULT_MAX_SESSION_LIFETIME} -
+   * the absolute lifetime of the secure default policy. A full store drops the assurances older
+   * than this before it refuses a new session.
+   *
+   * @return the lifetime; positive
+   * @since 00.86.00
+   */
+  protected final Duration assuranceSessionLifetime() {
+    SessionState session = state.sessionState();
+    return session.absoluteLifetimeConfigured() && isValidDuration(session.absoluteLifetime())
+        ? session.absoluteLifetime()
+        : AuthenticationAssuranceStore.DEFAULT_MAX_SESSION_LIFETIME;
+  }
+
+  /**
    * Adapter hook of {@link #applySecurityKeyConfiguration}: publishes the assurance store where
    * the adapter records proofs and answers the source of the current session's assurance. The
    * default - REST and standalone - has none; the Vaadin bootstrap publishes the store to
@@ -1585,9 +1602,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       severity its gravity has in the current mode; {@code STRICT} refuses to start on each
    *       one but the advisory findings ({@code webauthn/mds-stale},
    *       {@code webauthn/requiring-role-implied},
-   *       {@code webauthn/withholding-without-assurance}) and the hints
-   *       ({@code webauthn/requiring-role-without-notification-sender},
-   *       {@code webauthn/assurance-cleanup-not-installed}).</li>
+   *       {@code webauthn/withholding-without-assurance},
+   *       {@code webauthn/assurance-cleanup-not-installed}) and the hint
+   *       {@code webauthn/requiring-role-without-notification-sender}.</li>
    *   <li>Puts a {@link VersionBumpingRoleAssignmentStore} over the registered
    *       {@code JCustosVersionStore} in front of the bundle's role store - or keeps the one the
    *       bundle carries - and registers a {@link SecurityKeyRequirementTracker} on it. Without

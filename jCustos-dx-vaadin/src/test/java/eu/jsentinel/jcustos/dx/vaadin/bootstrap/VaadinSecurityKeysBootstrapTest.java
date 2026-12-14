@@ -55,6 +55,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -105,8 +106,13 @@ class VaadinSecurityKeysBootstrapTest {
 
       assertEquals(List.of(SecurityKeyDiagnosticCodes.ASSURANCE_CLEANUP_NOT_INSTALLED),
           securityKeyCodes(runtime.warnings()), runtime.warnings().toString());
-      assertEquals(Optional.of(Severity.INFO), severity(runtime.warnings(),
+      // RF02: a WARNING since the exit review of 00.86.00 - and still no reason to refuse STRICT
+      assertEquals(Optional.of(Severity.WARNING), severity(runtime.warnings(),
           SecurityKeyDiagnosticCodes.ASSURANCE_CLEANUP_NOT_INSTALLED));
+      assertEquals(AuthenticationAssuranceStore.DEFAULT_MAX_SESSION_LIFETIME,
+          ((InMemoryAuthenticationAssuranceStore) VaadinAuthenticationAssurance.store()
+              .orElseThrow()).maxSessionLifetime(),
+          "the default store is bounded by the secure default session lifetime");
       AuthenticationAssuranceStore published = VaadinAuthenticationAssurance.store().orElseThrow();
       assertInstanceOf(InMemoryAuthenticationAssuranceStore.class, published);
       WebAuthnServices registered = WebAuthnServices.registered().orElseThrow();
@@ -117,6 +123,22 @@ class VaadinSecurityKeysBootstrapTest {
       assertTrue(runtime.services().stream().anyMatch(s ->
           AuthenticationAssuranceStore.class.equals(s.spi()) && s.defaulted()
               && "bootstrap-default".equals(s.source())), runtime.services().toString());
+    }
+  }
+
+  @Test
+  @DisplayName("RF02: the default assurance store is bounded by the configured absolute session lifetime")
+  void defaultStoreFollowsTheConfiguredLifetime() {
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      base(JCustosBootstrapMode.DEVELOPMENT, storage)
+          .sessions(s -> s.absoluteLifetime(Duration.ofHours(30)))
+          .securityKeys(bundle(storage, "correct").build(), k -> k.configurationKeys(NO_KEYS))
+          .install();
+
+      InMemoryAuthenticationAssuranceStore published = assertInstanceOf(
+          InMemoryAuthenticationAssuranceStore.class,
+          VaadinAuthenticationAssurance.store().orElseThrow());
+      assertEquals(Duration.ofHours(30), published.maxSessionLifetime());
     }
   }
 

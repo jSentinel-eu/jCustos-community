@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.persistence.testkit;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
 
+import java.time.Duration;
 import java.util.Optional;
 
 /**
@@ -36,6 +37,12 @@ class InMemoryAuthenticationAssuranceStoreContractTest
   @Override
   public Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries) {
     return Optional.of(new InMemoryAuthenticationAssuranceStore(maxEntries));
+  }
+
+  @Override
+  public Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries,
+                                                                Duration maxSessionLifetime) {
+    return Optional.of(new InMemoryAuthenticationAssuranceStore(maxEntries, maxSessionLifetime));
   }
 
   /** The in-memory store lives as long as its process. */

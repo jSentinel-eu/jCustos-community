@@ -65,6 +65,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.UserPrincipal;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -1423,17 +1424,45 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    *
    * <p>Every change runs under the write lock and is stored in one transaction. The table is
    * keyed by a SHA-256 of the session id and holds no session id. Bounded by the bound of
-   * {@link #openAt(Path, int)}: a full store refuses a new session with
-   * {@code persistence/assurance-store-capacity-exceeded} and displaces nothing. The first call
-   * creates the empty table; the first stored assurance is the rollback boundary as for
+   * {@link #openAt(Path, int)}: a full store first drops the assurances that have not changed
+   * within {@link AuthenticationAssuranceStore#DEFAULT_MAX_SESSION_LIFETIME} (RF02), and only
+   * when it is still full refuses a new session with
+   * {@code persistence/assurance-store-capacity-exceeded}; it never displaces an assurance
+   * within that lifetime. An application whose sessions live longer uses
+   * {@link #authenticationAssuranceStore(Duration)}. The first call creates the empty table;
+   * the first stored assurance is the rollback boundary as for
    * {@link #webAuthnCredentialStore(int)}.</p>
    *
    * @return assurance store
    * @since 00.86.00
    */
   public AuthenticationAssuranceStore authenticationAssuranceStore() {
+    return authenticationAssuranceStore(AuthenticationAssuranceStore.DEFAULT_MAX_SESSION_LIFETIME);
+  }
+
+  /**
+   * As {@link #authenticationAssuranceStore()}, with the maximum session lifetime of the
+   * application (RF02): a full store drops the assurances that have not changed within
+   * {@code maxSessionLifetime} before it refuses a new session. Name the longest absolute
+   * lifetime a session of the application may reach - with a shorter one a full store may drop
+   * the assurance of a live session, which then counts as holding no proof (fail closed).
+   *
+   * <p>Obtain the view once and share it: each call returns a new view, and the mark with
+   * which a view skips needless scans of a full table is the view's own. Views with different
+   * lifetimes over the one table each drop by their own lifetime (fail closed, but the shorter
+   * one decides).</p>
+   *
+   * @param maxSessionLifetime the longest session lifetime of the application; positive
+   * @return assurance store
+   * @throws NullPointerException     when {@code maxSessionLifetime} is {@code null}
+   * @throws IllegalArgumentException when it is zero or negative; the table is not created then
+   * @since 00.86.00
+   */
+  public AuthenticationAssuranceStore authenticationAssuranceStore(Duration maxSessionLifetime) {
+    // validated before the table is created: an invalid lifetime leaves the storage untouched
+    EclipseStoreAuthenticationAssuranceStore.requirePositiveLifetime(maxSessionLifetime);
     createAuthenticationAssuranceTable();
-    return new EclipseStoreAuthenticationAssuranceStore(this);
+    return new EclipseStoreAuthenticationAssuranceStore(this, maxSessionLifetime);
   }
 
   /**

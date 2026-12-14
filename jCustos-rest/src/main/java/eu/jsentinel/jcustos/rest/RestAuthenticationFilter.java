@@ -54,6 +54,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link RestSessionRevocation}, a request whose session record was revoked is
  * refused in the same way, with a {@code SessionInvalidated} event.
  * <p>
+ * RF02 (CWE-770): a refused revoked or expired session also leaves the assurance
+ * store of the registered {@link RestAuthenticationAssurance}
+ * ({@link RestAuthenticationAssurance#forgetSessionOf(RestRequest)}).
+ * <p>
  * SB60 (CWE-613): the lifetime is checked against
  * {@link RestSubjectResolver#resolveSessionMetadata(RestRequest)}. A resolver that reports
  * none used to switch the check off; since 00.84.30 the record the revocation check found
@@ -127,6 +131,8 @@ public final class RestAuthenticationFilter {
           metadata.get(), INHERITED_EVALUATE_WARNED, "RestAuthenticationFilter");
       if (!(decision instanceof SessionPolicyDecision.Active)) {
         auditExpired(metadata.get(), subject.orElse(null), decision);
+        // RF02 (CWE-770): the ended session's proofs leave the bounded assurance store with it
+        RestAuthenticationAssurance.forgetSessionOf(request);
         RestDecisionContext.mapperOrDefault()
             .apply(AuthorizationDecision.unauthenticated("session-expired"), response);
         return;

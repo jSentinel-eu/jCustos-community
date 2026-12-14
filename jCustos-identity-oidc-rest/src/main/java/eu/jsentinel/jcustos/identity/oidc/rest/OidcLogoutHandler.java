@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.identity.oidc.RpInitiatedLogoutInitiator;
 import eu.jsentinel.jcustos.oidc.api.LogoutInitiator;
 import eu.jsentinel.jcustos.oidc.api.LogoutRequest;
+import eu.jsentinel.jcustos.rest.RestAuthenticationAssurance;
 import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestOriginGuard;
 import eu.jsentinel.jcustos.rest.RestRequest;
@@ -64,6 +65,13 @@ import java.util.function.Function;
  * review of 00.84.00 the scheme was not compared with {@code Host}). The handler does not
  * consult {@code Sec-Fetch-Site}, writes its {@code 403} without a body and audits nothing, as
  * before.
+ *
+ * <p><strong>The session's assurance (RF02, since 00.86.00).</strong> An accepted logout
+ * removes the assurance of the request's session - the proofs of the federated login and of
+ * any step-up - through the {@code RestAuthenticationAssurance} registered with
+ * {@code install()} ({@link RestAuthenticationAssurance#forgetSessionOf(RestRequest)}), before
+ * the redirect is written. Without a registered lookup nothing changes. A refused logout
+ * (method, origin, redirect target) removes nothing.
  *
  * <p><strong>Where the provider may send the user afterwards (JS-SEC-089, CWE-601).</strong>
  * Until 00.84.00 the two-argument constructor silently forwarded any
@@ -169,6 +177,8 @@ public final class OidcLogoutHandler implements RestHandler {
     }
     LogoutRequest logout = resolver.resolve(request);
     URI redirect = initiator.buildLogoutUri(endSessionEndpoint, logout);
+    // RF02 (CWE-770): the proofs of the session leave the bounded assurance store with it
+    RestAuthenticationAssurance.forgetSessionOf(request);
     response.status(HttpStatus.FOUND.code());
     response.header(HEADER_LOCATION, redirect.toString());
   }

@@ -22,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -46,7 +47,8 @@ class EclipseStoreAuthenticationAssuranceStoreContractTest
   /** store view → the directory and bound it works on, for {@link #reopen}. */
   private final Map<AuthenticationAssuranceStore, Opened> byStore = new IdentityHashMap<>();
 
-  private record Opened(Path directory, int maxEntries, EclipseStoreJCustosStorage storage) {
+  private record Opened(Path directory, int maxEntries, Duration maxSessionLifetime,
+                        EclipseStoreJCustosStorage storage) {
   }
 
   @AfterEach
@@ -56,23 +58,34 @@ class EclipseStoreAuthenticationAssuranceStoreContractTest
     byStore.clear();
   }
 
-  private AuthenticationAssuranceStore open(Path directory, int maxEntries) {
+  private AuthenticationAssuranceStore open(Path directory, int maxEntries,
+                                            Duration maxSessionLifetime) {
     EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(directory, maxEntries);
     opened.add(storage);
-    AuthenticationAssuranceStore store = storage.authenticationAssuranceStore();
-    byStore.put(store, new Opened(directory, maxEntries, storage));
+    AuthenticationAssuranceStore store = maxSessionLifetime == null
+        ? storage.authenticationAssuranceStore()
+        : storage.authenticationAssuranceStore(maxSessionLifetime);
+    byStore.put(store, new Opened(directory, maxEntries, maxSessionLifetime, storage));
     return store;
   }
 
   @Override
   public AuthenticationAssuranceStore newStore() {
     return open(tempDir.resolve("storage-" + opened.size()),
-        EclipseStoreJCustosStorage.DEFAULT_MAX_ENTRIES_PER_STORE);
+        EclipseStoreJCustosStorage.DEFAULT_MAX_ENTRIES_PER_STORE, null);
   }
 
   @Override
   public Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries) {
-    return Optional.of(open(tempDir.resolve("storage-" + opened.size()), maxEntries));
+    return Optional.of(open(tempDir.resolve("storage-" + opened.size()), maxEntries, null));
+  }
+
+  /** RF02: the store of {@code authenticationAssuranceStore(Duration)}. */
+  @Override
+  public Optional<AuthenticationAssuranceStore> newBoundedStore(int maxEntries,
+                                                                Duration maxSessionLifetime) {
+    return Optional.of(open(tempDir.resolve("storage-" + opened.size()), maxEntries,
+        maxSessionLifetime));
   }
 
   /** Closes the storage and opens it again at the same directory: a real restart. */
@@ -83,6 +96,6 @@ class EclipseStoreAuthenticationAssuranceStoreContractTest
       throw new IllegalStateException("not a store of this test: " + store);
     }
     before.storage().close();
-    return open(before.directory(), before.maxEntries());
+    return open(before.directory(), before.maxEntries(), before.maxSessionLifetime());
   }
 }

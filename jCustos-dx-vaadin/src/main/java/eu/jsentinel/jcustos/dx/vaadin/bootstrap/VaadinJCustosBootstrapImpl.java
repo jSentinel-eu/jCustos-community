@@ -40,6 +40,7 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
+import eu.jsentinel.jcustos.util.CapacityBound;
 import com.vaadin.flow.server.VaadinService;
 
 import java.util.ArrayList;
@@ -327,12 +328,17 @@ final class VaadinJCustosBootstrapImpl
    * S9 (00.86.00): the Vaadin side of {@code .securityKeys(...)}. Publishes the assurance store
    * to {@link VaadinAuthenticationAssurance} - the bundle's, else the one already published,
    * else a new {@link InMemoryAuthenticationAssuranceStore} (session assurances are volatile by
-   * design, open point 14) - so the sign-in (S4a), the security-key components (S4b) and the
-   * step-up dialog record and read proofs, and answers {@code VaadinAuthenticationAssurance::current}
-   * as the source of the role withholding. The session-destroy cleanup is installed on the
-   * current {@code VaadinService}; without one (bootstrap outside a service init listener) the
-   * finding {@code webauthn/assurance-cleanup-not-installed} (INFO) asks the application to call
-   * {@code VaadinAuthenticationAssurance.install(service)} itself.
+   * design, open point 14) bounded by {@link #assuranceSessionLifetime()} (RF02) - so the
+   * sign-in (S4a), the security-key components (S4b) and the step-up dialog record and read
+   * proofs, and answers {@code VaadinAuthenticationAssurance::current} as the source of the role
+   * withholding. The session-destroy cleanup is installed on the current {@code VaadinService};
+   * without one (bootstrap outside a service init listener) the finding
+   * {@code webauthn/assurance-cleanup-not-installed} asks the application to call
+   * {@code VaadinAuthenticationAssurance.install(service)} itself - a WARNING since RF02, because
+   * without the cleanup the assurances of ended sessions fill the bounded store until they age
+   * out. It does not refuse {@code STRICT}: the bootstrap cannot see an {@code install} the
+   * application makes later, and the store's age bound keeps a full store from refusing for
+   * good.
    */
   @Override
   protected Optional<AdapterAssurance> adapterAssurance(WebAuthnServices bundle,
@@ -340,8 +346,9 @@ final class VaadinJCustosBootstrapImpl
                                                         List<JCustosBootstrapWarning> warnings) {
     Optional<AuthenticationAssuranceStore> configured = bundle.assurances()
         .or(VaadinAuthenticationAssurance::store);
-    AuthenticationAssuranceStore store =
-        configured.orElseGet(InMemoryAuthenticationAssuranceStore::new);
+    AuthenticationAssuranceStore store = configured.orElseGet(() ->
+        new InMemoryAuthenticationAssuranceStore(CapacityBound.DEFAULT_MAX_ENTRIES,
+            assuranceSessionLifetime()));
     VaadinAuthenticationAssurance.useStore(store);
     services.add(new RegisteredJCustosService(AuthenticationAssuranceStore.class, store.getClass(),
         configured.isPresent() ? "bootstrap-security-keys" : "bootstrap-default",
@@ -350,11 +357,13 @@ final class VaadinJCustosBootstrapImpl
     if (service != null) {
       VaadinAuthenticationAssurance.install(service);
     } else {
+      // RF02: a WARNING in every mode (was INFO); see the method comment for why not STRICT
       warnings.add(new JCustosBootstrapWarning(
-          Severity.INFO,
+          Severity.WARNING,
           SecurityKeyDiagnosticCodes.ASSURANCE_CLEANUP_NOT_INSTALLED,
-          "No VaadinService is current at install(); the assurance of an ended session is "
-              + "removed only by the store's purge.",
+          "No VaadinService is current at install(); the assurance of an ended session stays in "
+              + "the bounded store until it ages out, and a store full of them refuses new "
+              + "sign-ins until then.",
           "Call VaadinAuthenticationAssurance.install(event.getSource()) in your "
               + "VaadinServiceInitListener."));
     }
