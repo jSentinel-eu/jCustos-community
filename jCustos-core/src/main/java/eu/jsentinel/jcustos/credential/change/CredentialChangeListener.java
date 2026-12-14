@@ -49,7 +49,16 @@ import java.util.Optional;
  * <p>The hook is optional: a service without a listener behaves as before
  * 00.84.00. It is called after the change is stored, so it cannot veto the
  * change; an exception it throws is logged by the calling service and does
- * not alter the result.</p>
+ * not alter the result. Two flows of 00.86.00 depend on it instead and fail
+ * closed: the redemption of an emergency link
+ * ({@code EnrolmentLinkRedemption#redeemsEmergencyLinks}) and the
+ * administrative reset of security keys
+ * ({@code DefaultSecurityKeyAdministration#resetKeys}, RF01) - both refuse to
+ * run without a configured listener and treat an exception it throws as a
+ * failure of the flow; both call it after the keys are revoked. They see a
+ * failure only as an exception: a listener that logs its own failure and
+ * returns normally cannot be told apart from a successful one, which is why
+ * {@link RevokingCredentialChangeListener.Builder#failClosed()} exists.</p>
  *
  * <p><strong>Implementers:</strong> {@link Cause} gained values in 00.84.30. A
  * listener that switches over it exhaustively has to handle

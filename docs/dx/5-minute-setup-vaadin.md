@@ -725,7 +725,8 @@ SecurityKeyAccountService keyAccounts = new DefaultSecurityKeyAccountService(
     credentialStore, accountStateStore, evaluator, roleAssignmentStore,
     stepUpService,                                  // removal: a fresh security key, TOTP or recovery code
     "login.example.org")                            // the RP ID
-    .withChangeListener(revokingCredentialChangeListener);   // optional: end sessions and tokens
+    .withChangeListener(revokingCredentialChangeListener);   // ends sessions and tokens; required for the administrative reset (S6),
+                                                             // built with .versionStore(...) and .failClosed()
 
 // on the account page
 add(new SecurityKeyManagementPanel(keyAccounts, KEYS));
@@ -856,6 +857,8 @@ the account service of the account page and give the holder a page for the link:
 
 ```java
 EnrolmentLinkStore links = EnrolmentLinkStore.inMemory(Clock.systemUTC());   // or the Eclipse Store adapter
+// keyAccounts must carry .withChangeListener(revokingCredentialChangeListener) - see above:
+// without it every reset is refused (Unavailable), because a reset has to end the account's sessions
 DefaultSecurityKeyAdministration administration =
     new DefaultSecurityKeyAdministration(keyAccounts, stepUpService, links,
         recoveryCodeService)                        // a reset retires the open recovery codes
@@ -905,6 +908,15 @@ public class MyEnrolmentView extends EnrolmentLinkView {
   no silent default, `withoutRecoveryCodes(...)` is the explicit opt-out. When a reset fails half
   way, its link is withdrawn, codes already retired stay retired, and repeating the reset
   completes it.
+- **Sessions:** a reset ends the account's sessions, remember-me and refresh tokens through the
+  account service's change listener (a `RevokingCredentialChangeListener` over the
+  `JCustosVersionStore`, built with `failClosed()`) and removes the step-up assurances of its
+  sessions - after the keys are removed, so that a sign-in during the reset is revoked as well.
+  Without a listener (`administration.revokesSessions()` is `false`, logged at start-up as
+  `webauthn/admin-reset-unavailable`) the reset is refused as unavailable and changes nothing.
+  When the listener throws, the reset is reported as unavailable too, with the link withdrawn,
+  but the keys and codes are already gone - repeat it. A listener that only logs its failures
+  (a `RevokingCredentialChangeListener` without `failClosed()`) cannot stop the reset.
 - **Last key:** the last key a role requires, and the last key of a passwordless account, are
   only taken by the reset.
 - **The link** is valid once for 24 hours (`withEnrolmentLinkLifetime`, at most 7 days); a newer

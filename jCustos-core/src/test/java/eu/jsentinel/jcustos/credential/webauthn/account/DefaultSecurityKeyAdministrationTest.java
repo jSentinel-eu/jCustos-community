@@ -23,7 +23,10 @@ import eu.jsentinel.jcustos.audit.EnrolmentLinkIssued;
 import eu.jsentinel.jcustos.audit.SecurityKeyRemoved;
 import eu.jsentinel.jcustos.audit.SecurityKeysReset;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authentication.InMemoryRememberMeTokenStore;
+import eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.AvailableProofMethods;
 import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
@@ -41,7 +44,9 @@ import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
+import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.TokenDigestService;
 import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
@@ -70,6 +75,11 @@ import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionCheck;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.JCustosVersionStatus;
 import eu.jsentinel.jcustos.session.SessionId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -168,12 +178,17 @@ class DefaultSecurityKeyAdministrationTest {
   // fixture
 
   DefaultSecurityKeyAccountService accountsOver(WebAuthnCredentialStore store) {
+    return withoutListener(store)
+        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause));
+  }
+
+  /** The account service as an integrator wires it without the "optional" listener. */
+  DefaultSecurityKeyAccountService withoutListener(WebAuthnCredentialStore store) {
     return new DefaultSecurityKeyAccountService(store, accountStates, evaluator, roles, stepUp,
         RP_ID)
         .withHierarchy(NoopRoleHierarchy.INSTANCE)
         .withClock(clock)
-        .withAudit(audit)
-        .withChangeListener((username, cause, at) -> changes.add(username + ":" + cause));
+        .withAudit(audit);
   }
 
   void grant(SubjectId subject, RoleName... granted) {
@@ -499,8 +514,9 @@ class DefaultSecurityKeyAdministrationTest {
       assertEquals(1, keys.listFor(TENANT, ALICE, RP_ID).size());
       assertEquals(0, recoveryCodes.remaining(TENANT, ALICE),
           "no rollback: the codes retired before the failure stay retired (fail-safe)");
-      assertTrue(audited(SecurityKeysReset.class).isEmpty());
-      assertTrue(changes.isEmpty());
+      assertTrue(audited(SecurityKeysReset.class).isEmpty(), "no key was removed");
+      assertTrue(changes.isEmpty(), "the revocation follows the removal, which failed");
+      assertTrue(assurances.find(ALICE_SESSION).isPresent());
 
       // repeating the reset with a working store completes it
       KeysReset retried = success(administration.resetKeys(TENANT, ALICE, action()));
@@ -546,6 +562,263 @@ class DefaultSecurityKeyAdministrationTest {
       assertTrue(accountStates.find(TENANT, ALICE, RP_ID).orElseThrow().passwordSignInDisabled());
       assertEquals(1, links.openFor(TENANT, ALICE).size());
     }
+  }
+
+  @Nested
+  @DisplayName("RF01 - the reset ends the account's sessions, or it does not run")
+  class SessionRevocation {
+
+    final InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    final JCustosVersionKey aliceVersion = new JCustosVersionKey(TENANT, ALICE);
+
+    /** Alice's live session: a key proof of a minute ago and the version captured at sign-in. */
+    JCustosVersion aliceSignsInWithKey() {
+      JCustosVersion atLogin = versions.current(aliceVersion);
+      assurances.recordProof(ALICE_SESSION, TENANT, ALICE,
+          AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant()).getOrThrow();
+      clock.advance(Duration.ofMinutes(1));
+      assertInstanceOf(StepUpCheck.Satisfied.class, stepUp.check(ALICE_SESSION, TENANT, ALICE,
+          DefaultSecurityKeyAdministration.DEFAULT_FRESH_PROOF), "the fresh key proof holds");
+      return atLogin;
+    }
+
+    /** Keys, codes, link and assurance of alice are exactly as before the refused reset. */
+    void nothingChanged(int keysBefore, int codesBefore) {
+      assertEquals(keysBefore, keys.listFor(TENANT, ALICE, RP_ID).size(), "no key removed");
+      assertEquals(codesBefore, recoveryCodes.remaining(TENANT, ALICE), "no code retired");
+      assertTrue(links.openFor(TENANT, ALICE).isEmpty(), "no link left open");
+      assertTrue(audited(SecurityKeysReset.class).isEmpty());
+      assertTrue(audited(EnrolmentLinkIssued.class).isEmpty());
+    }
+
+    @Test
+    @DisplayName("a reset by another administrator makes the session stale and drops its key proof")
+    void reset_endsTheSession_andDropsTheAssurance() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      JCustosVersion atLogin = aliceSignsInWithKey();
+      DefaultSecurityKeyAdministration revoking = new DefaultSecurityKeyAdministration(
+          withoutListener(keys).withChangeListener(RevokingCredentialChangeListener.builder()
+              .versionStore(versions).tenant(TENANT).build()),
+          stepUp, links, recoveryCodes);
+      assertTrue(revoking.revokesSessions());
+      adminProvesKey();
+
+      KeysReset reset = success(revoking.resetKeys(TENANT, ALICE, action()));
+
+      assertEquals(1, reset.removedKeys());
+      assertInstanceOf(JCustosVersionStatus.Drifted.class,
+          new JCustosVersionCheck(versions).check(aliceVersion, atLogin),
+          "the session opened before the reset is no longer authoritative");
+      assertTrue(assurances.find(ALICE_SESSION).isEmpty(),
+          "the store holds no assurance of alice any more");
+      assertInstanceOf(StepUpCheck.Required.class, stepUp.check(ALICE_SESSION, TENANT, ALICE,
+          DefaultSecurityKeyAdministration.DEFAULT_FRESH_PROOF),
+          "the earlier key proof no longer satisfies a step-up");
+      assertInstanceOf(StepUpCheck.Satisfied.class, stepUp.check(ADMIN_SESSION, TENANT, ADMIN,
+          DefaultSecurityKeyAdministration.DEFAULT_FRESH_PROOF),
+          "the administrator's own assurance stays");
+    }
+
+    @Test
+    @DisplayName("without a change listener the reset is refused and changes nothing")
+    void withoutListener_isRefused_andNothingChanges() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      hardwareKey(ALICE);
+      JCustosVersion atLogin = aliceSignsInWithKey();
+      recoveryCodes.regenerate(TENANT, ALICE, ALICE_SESSION).getOrThrow();
+      int codes = recoveryCodes.remaining(TENANT, ALICE);
+      DefaultSecurityKeyAdministration unwired = new DefaultSecurityKeyAdministration(
+          withoutListener(keys), stepUp, links, recoveryCodes);
+      adminProvesKey();
+
+      assertInstanceOf(KeyAdministrationError.Unavailable.class,
+          failure(unwired.resetKeys(TENANT, ALICE, action())));
+
+      nothingChanged(2, codes);
+      assertTrue(assurances.find(ALICE_SESSION).isPresent());
+      assertEquals(atLogin, versions.current(aliceVersion));
+    }
+
+    @Test
+    @DisplayName("revokesSessions tells whether a reset can run")
+    void revokesSessions_followsTheListener() {
+      assertTrue(administration.revokesSessions());
+      assertFalse(new DefaultSecurityKeyAdministration(withoutListener(keys), stepUp, links,
+          recoveryCodes).revokesSessions());
+      assertFalse(withoutListener(keys).hasChangeListener());
+      assertTrue(withoutListener(keys).withChangeListener(CredentialChangeListener.noop())
+          .withClock(clock).hasChangeListener(), "the copies keep the listener");
+    }
+
+    @Test
+    @DisplayName("a throwing listener fails the reset: link withdrawn, removal audited, repeat completes it")
+    void throwingListener_isRefused_andTheRepeatCompletes() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      aliceSignsInWithKey();
+      recoveryCodes.regenerate(TENANT, ALICE, ALICE_SESSION).getOrThrow();
+      DefaultSecurityKeyAdministration throwing = new DefaultSecurityKeyAdministration(
+          withoutListener(keys).withChangeListener((username, cause, at) -> {
+            throw new IllegalStateException("session store down");
+          }), stepUp, links, recoveryCodes);
+      adminProvesKey();
+
+      assertInstanceOf(KeyAdministrationError.Unavailable.class,
+          failure(throwing.resetKeys(TENANT, ALICE, action())));
+
+      assertTrue(keys.listFor(TENANT, ALICE, RP_ID).isEmpty(),
+          "no rollback: the keys are removed before the revocation");
+      assertEquals(0, recoveryCodes.remaining(TENANT, ALICE));
+      assertTrue(links.openFor(TENANT, ALICE).isEmpty(), "the link is withdrawn");
+      assertTrue(audited(EnrolmentLinkIssued.class).isEmpty());
+      assertEquals(List.of(1), audited(SecurityKeysReset.class).stream()
+          .map(SecurityKeysReset::revokedKeys).toList(), "the removed key stays traceable");
+      assertTrue(assurances.find(ALICE_SESSION).isPresent(), "not reached");
+
+      // repeating the reset with a working listener completes the revocation
+      KeysReset retried = success(administration.resetKeys(TENANT, ALICE, action()));
+      assertEquals(0, retried.removedKeys());
+      assertEquals(List.of("alice:" + CredentialChangeListener.Cause.SECURITY_KEYS_RESET),
+          changes);
+      assertTrue(assurances.find(ALICE_SESSION).isEmpty());
+      assertEquals(1, links.openFor(TENANT, ALICE).size());
+    }
+
+    @Test
+    @DisplayName("a sign-in and a token completed with a key during its removal are revoked as well")
+    void signInDuringTheReset_isRevoked() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      StoreBackedRememberMeService rememberMe = new StoreBackedRememberMeService(
+          new InMemoryRememberMeTokenStore(), new Sha256TokenHasher());
+      SessionId lateSession = new SessionId("session-alice-late");
+      List<JCustosVersion> capturedInTheWindow = new ArrayList<>();
+      List<String> tokensInTheWindow = new ArrayList<>();
+      // the stolen key signs in once more while the reset is under way: the version is
+      // captured, a key proof recorded and a remember-me token issued, then the key is removed
+      WebAuthnCredentialStore racing = (WebAuthnCredentialStore) Proxy.newProxyInstance(
+          WebAuthnCredentialStore.class.getClassLoader(),
+          new Class<?>[]{WebAuthnCredentialStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("removeAllFor")) {
+              capturedInTheWindow.add(versions.current(aliceVersion));
+              assurances.recordProof(lateSession, TENANT, ALICE,
+                  AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant())
+                  .getOrThrow();
+              tokensInTheWindow.add(rememberMe.issue(ALICE, Duration.ofDays(1)).plainToken());
+            }
+            try {
+              return method.invoke(keys, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      DefaultSecurityKeyAdministration revoking = new DefaultSecurityKeyAdministration(
+          withoutListener(racing).withChangeListener(RevokingCredentialChangeListener.builder()
+              .versionStore(versions).rememberMe(rememberMe).tenant(TENANT).failClosed()
+              .build()),
+          stepUp, links, recoveryCodes);
+      adminProvesKey();
+
+      success(revoking.resetKeys(TENANT, ALICE, action()));
+
+      assertEquals(1, capturedInTheWindow.size(), "the sign-in ran during the removal");
+      assertInstanceOf(JCustosVersionStatus.Drifted.class,
+          new JCustosVersionCheck(versions).check(aliceVersion, capturedInTheWindow.getFirst()),
+          "the session opened during the reset is stale");
+      assertTrue(rememberMe.validate(tokensInTheWindow.getFirst()).isEmpty(),
+          "the token issued during the reset is revoked");
+      assertTrue(assurances.find(lateSession).isEmpty(),
+          "the key proof recorded during the reset is removed");
+    }
+
+    @Test
+    @DisplayName("a fail-closed revoking listener over a failing version store fails the reset")
+    void failClosedListener_failingVersionStore_isRefused() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      JCustosVersionStore broken = (JCustosVersionStore) Proxy.newProxyInstance(
+          JCustosVersionStore.class.getClassLoader(), new Class<?>[]{JCustosVersionStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("increment")) {
+              throw new IllegalStateException("version store down");
+            }
+            try {
+              return method.invoke(versions, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      DefaultSecurityKeyAdministration strict = new DefaultSecurityKeyAdministration(
+          withoutListener(keys).withChangeListener(RevokingCredentialChangeListener.builder()
+              .versionStore(broken).tenant(TENANT).failClosed().build()),
+          stepUp, links, recoveryCodes);
+      adminProvesKey();
+
+      assertInstanceOf(KeyAdministrationError.Unavailable.class,
+          failure(strict.resetKeys(TENANT, ALICE, action())));
+      assertTrue(links.openFor(TENANT, ALICE).isEmpty(), "the link is withdrawn");
+      assertTrue(audited(EnrolmentLinkIssued.class).isEmpty());
+    }
+
+    @Test
+    @DisplayName("a subject without a user name cannot be revoked: the reset is refused")
+    void noUsername_isRefused() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      DefaultSecurityKeyAdministration nameless = new DefaultSecurityKeyAdministration(
+          accountsOver(keys).withUsernameResolver(subject -> " "), stepUp, links, recoveryCodes);
+      adminProvesKey();
+
+      assertInstanceOf(KeyAdministrationError.Unavailable.class,
+          failure(nameless.resetKeys(TENANT, ALICE, action())));
+
+      nothingChanged(1, 0);
+      assertTrue(changes.isEmpty());
+    }
+
+    @Test
+    @DisplayName("an assurance store that cannot remove fails the reset after the revocation")
+    void failingAssuranceStore_isRefused() {
+      grant(ALICE, EDITOR);
+      hardwareKey(ALICE);
+      StoreBackedStepUpService brokenStepUp = new StoreBackedStepUpService(
+          failingRemoveAllOf(assurances), AvailableProofMethods.accepted(),
+          AssuranceVocabulary.standard(), audit, clock);
+      DefaultSecurityKeyAdministration broken = new DefaultSecurityKeyAdministration(
+          accounts, brokenStepUp, links, recoveryCodes);
+      aliceSignsInWithKey();
+      adminProvesKey();
+
+      assertInstanceOf(KeyAdministrationError.Unavailable.class,
+          failure(broken.resetKeys(TENANT, ALICE, action())));
+
+      assertTrue(keys.listFor(TENANT, ALICE, RP_ID).isEmpty(), "no rollback of the removal");
+      assertTrue(links.openFor(TENANT, ALICE).isEmpty(), "the link is withdrawn");
+      assertTrue(audited(EnrolmentLinkIssued.class).isEmpty());
+      assertEquals(1, audited(SecurityKeysReset.class).size());
+      assertEquals(List.of("alice:" + CredentialChangeListener.Cause.SECURITY_KEYS_RESET),
+          changes, "the sessions were revoked; that is never undone");
+    }
+  }
+
+  /** An assurance store that fails only on {@code removeAllFor} - a JDK dynamic proxy. */
+  static AuthenticationAssuranceStore failingRemoveAllOf(AuthenticationAssuranceStore delegate) {
+    return (AuthenticationAssuranceStore) Proxy.newProxyInstance(
+        AuthenticationAssuranceStore.class.getClassLoader(),
+        new Class<?>[]{AuthenticationAssuranceStore.class},
+        (proxy, method, args) -> {
+          if (method.getName().equals("removeAllFor")) {
+            throw new IllegalStateException("assurance store down");
+          }
+          try {
+            return method.invoke(delegate, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
   }
 
   @Nested

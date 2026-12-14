@@ -157,12 +157,16 @@ public sealed interface KeyAdministrationError
   }
 
   /**
-   * A store, the step-up check or the rule of the account is not available.
+   * A store, the step-up check or the rule of the account is not available - or, for a reset,
+   * the account's sessions cannot be revoked: no change listener is configured or the account
+   * has no user name (refused before anything changes), or the listener threw (RF01 of
+   * 00.86.00).
    *
    * <p>Nothing changed, with one exception: a reset that fails after its link was issued
-   * withdraws the link again, but recovery codes it had already retired stay retired, and a key
-   * store that failed half-way may have removed some keys. Both leave the account no weaker than
-   * before; repeating the reset completes it.</p>
+   * withdraws the link again, but recovery codes it had already retired stay retired, keys it
+   * had already removed stay removed (a key store that failed half-way may have removed some),
+   * and sessions, tokens and step-up assurances it had already revoked stay revoked. All leave
+   * the account no weaker than before; repeating the reset completes it.</p>
    *
    * @since 00.86.00
    */

@@ -93,14 +93,24 @@ public interface SecurityKeyAdministration {
 
   /**
    * Resets all security keys of an account (Architecture 5.8): removes every key, retires the
-   * open recovery codes, issues a one-time enrolment link and tells the change listener with
-   * {@code SECURITY_KEYS_RESET}, which revokes the sessions, remember-me and refresh tokens of
-   * the account. An implementation retires the codes unless it was configured explicitly for an
-   * application that issues none.
+   * open recovery codes, issues a one-time enrolment link and revokes the sessions, remember-me
+   * and refresh tokens of the account (the change listener with {@code SECURITY_KEYS_RESET})
+   * together with the step-up assurances of its sessions. An implementation retires the codes
+   * unless it was configured explicitly for an application that issues none.
+   *
+   * <p>The revocation is part of the reset, not an option (RF01): an implementation that has
+   * nothing configured to revoke the sessions refuses the reset with
+   * {@link KeyAdministrationError.Unavailable} before anything changes, and one whose revocation
+   * reports a failure (the change listener throws) reports
+   * {@link KeyAdministrationError.Unavailable} as well (fail closed). The revocation runs after
+   * the keys are removed, so that a sign-in completed with a key during the reset is revoked
+   * too. What the implementation cannot see - a listener that logs its own failure and returns
+   * normally - it cannot report.</p>
    *
    * <p>A reset that fails after its link was issued withdraws the link and reports
-   * {@link KeyAdministrationError.Unavailable}; recovery codes already retired stay retired (see
-   * there), and repeating the reset completes it.</p>
+   * {@link KeyAdministrationError.Unavailable}. That is not a rollback: recovery codes already
+   * retired, keys already removed and sessions already revoked stay so (see there), and
+   * repeating the reset completes it.</p>
    *
    * @param tenant  the account's tenant; non-null
    * @param subject the account; non-null

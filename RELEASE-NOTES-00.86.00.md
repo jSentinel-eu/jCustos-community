@@ -183,8 +183,9 @@ asks for it.
 - **TOTP key rotation** cannot list the accounts still sealed with a retired key; keep the retired
   key until every account signed in since the rotation or was reset.
 - **Failed administrative key reset is not a rollback** (S6): the link is withdrawn, but recovery
-  codes already retired stay retired and a key store failing half-way may have removed some keys;
-  repeating the reset completes it.
+  codes already retired, keys already removed (a key store failing half-way may have removed some)
+  and sessions, tokens and step-up assurances already revoked stay so; repeating the reset
+  completes it.
 
 ## Decisions
 
@@ -296,6 +297,24 @@ deploying, check:
   holder). An exhaustive `switch` over it needs the three values; a listener that treats causes
   differently decides what each means for it. `RevokingCredentialChangeListener` revokes for every
   cause, the new ones included.
+- **Administrative key reset needs the change listener (RF01).** `DefaultSecurityKeyAdministration.resetKeys`
+  ends the account's sessions as part of the reset: after it has removed the keys it tells the
+  account service's change listener (`SECURITY_KEYS_RESET`) and removes the step-up assurances of
+  the account's sessions (new `StepUpService.removeAllFor`) - after the removal, so that a sign-in
+  completed with a key during the reset is revoked as well. Configure the
+  `DefaultSecurityKeyAccountService` with
+  `withChangeListener(RevokingCredentialChangeListener.builder().versionStore(…)…failClosed().build())`.
+  Without a listener (`revokesSessions()` is `false`) or for a subject without a user name, every
+  reset is refused with `KeyAdministrationError.Unavailable` (REST `503`) before anything changes;
+  the construction logs `webauthn/admin-reset-unavailable`. When the listener throws or the
+  assurances cannot be removed, the reset reports `Unavailable` (`503`) as well, with the link
+  withdrawn - but the codes and keys are already gone and sessions already revoked stay revoked
+  (`webauthn/admin-reset-incomplete`; the removal is audited as `SecurityKeysReset`); repeat the
+  reset. The reset sees a failure only when the listener throws: a
+  `RevokingCredentialChangeListener` logs a failed step and returns normally unless it is built
+  with the new `failClosed()` (which needs the `versionStore`), and a listener that revokes
+  nothing, such as `CredentialChangeListener.noop()`, lets the reset complete. A custom
+  `StepUpService` implements `removeAllFor`.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

@@ -88,4 +88,16 @@ public interface StepUpService {
                                                             AuthenticationProof proof,
                                                             StepUpRequirement requirement,
                                                             String route);
+
+  /**
+   * Removes the assurance of every session of a subject, so that no proof recorded before
+   * meets a requirement any more - when the subject's sessions are revoked, for example by the
+   * administrative reset of its security keys (Architecture 5.8; RF01 of 00.86.00).
+   *
+   * @param tenant  the tenant of the subject; non-null
+   * @param subject the subject; non-null
+   * @return the number of assurances removed; a failing store propagates its exception, so that
+   *         the caller can fail closed
+   */
+  int removeAllFor(TenantId tenant, SubjectId subject);
 }

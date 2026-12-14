@@ -33,6 +33,8 @@ import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -64,6 +66,17 @@ import java.util.function.IntSupplier;
  * The current session of the user is hit by the version bump as well — an
  * adapter that wants to keep it signs the user in again after the change.</p>
  *
+ * <p><strong>Fail closed</strong> ({@link Builder#failClosed()}, since
+ * 00.86.00): by default a failed step is only logged and the listener returns
+ * normally, so the calling flow cannot tell that the sessions survived. A
+ * listener built with {@code failClosed()} still runs every step, but then
+ * throws an {@link IllegalStateException} naming the failed steps
+ * ({@code credential/change-revocation-incomplete}). The flows that depend on
+ * the listener - the administrative reset of security keys and the redemption
+ * of an emergency link - report that as a failure; every other flow logs it
+ * and keeps its result, as for any listener that throws. A fail-closed
+ * listener needs the version store, because without it no session ends.</p>
+ *
  * <p>The credential services identify the account by username. The listener
  * maps it to a {@link SubjectId} with {@link SubjectId#of(String)} unless
  * another mapping is configured with {@link Builder#subjectResolver}. The
@@ -89,6 +102,8 @@ public final class RevokingCredentialChangeListener
   private final Function<String, SubjectId> subjectResolver;
   /** {@code true} while the default {@link SubjectId#of(String)} mapping is in use. */
   private final boolean defaultSubjectResolver;
+  /** {@code true} when a failed step is reported by an exception ({@link Builder#failClosed()}). */
+  private final boolean failClosed;
   /** Changes after which every configured token step revoked nothing - for tests. */
   private final AtomicLong emptyRevocations = new AtomicLong();
 
@@ -99,6 +114,7 @@ public final class RevokingCredentialChangeListener
     this.tenant = builder.tenant;
     this.subjectResolver = builder.subjectResolver;
     this.defaultSubjectResolver = builder.defaultSubjectResolver;
+    this.failClosed = builder.failClosed;
   }
 
   /**
@@ -115,28 +131,57 @@ public final class RevokingCredentialChangeListener
     Objects.requireNonNull(cause, "cause");
     SubjectId subject = Objects.requireNonNull(
         subjectResolver.apply(username), "subjectResolver returned null");
-    if (versionStore != null) {
-      attempt("security-version", username,
-          () -> versionStore.increment(new JCustosVersionKey(tenant, subject)));
+    List<String> failedSteps = new ArrayList<>();
+    if (versionStore != null && !attempt("security-version", username,
+        () -> versionStore.increment(new JCustosVersionKey(tenant, subject)))) {
+      failedSteps.add("security-version");
     }
     int tokenSteps = 0;
     int revoked = 0;
-    boolean tokenStepFailed = false;
     if (rememberMeService != null) {
       tokenSteps++;
       int count = count("remember-me", username, () -> rememberMeService.revokeAll(subject));
-      tokenStepFailed |= count < 0;
+      if (count < 0) {
+        failedSteps.add("remember-me");
+      }
       revoked += Math.max(count, 0);
     }
     if (tokenService != null) {
       tokenSteps++;
       int count = count("refresh-token", username, () -> tokenService.revokeAll(subject));
-      tokenStepFailed |= count < 0;
+      if (count < 0) {
+        failedSteps.add("refresh-token");
+      }
       revoked += Math.max(count, 0);
     }
+    boolean tokenStepFailed = failedSteps.contains("remember-me")
+        || failedSteps.contains("refresh-token");
     if (tokenSteps > 0 && !tokenStepFailed && revoked == 0) {
       reportEmptyRevocation(username, subject, cause);
     }
+    if (failClosed && !failedSteps.isEmpty()) {
+      throw new IllegalStateException("credential/change-revocation-incomplete: the step(s) "
+          + failedSteps + " failed after the change " + cause + "; the artefacts of these steps "
+          + "may still be valid");
+    }
+  }
+
+  /**
+   * @return whether a failed step is reported by an {@link IllegalStateException}
+   *     instead of being logged only ({@link Builder#failClosed()})
+   * @since 00.86.00
+   */
+  public boolean failsClosed() {
+    return failClosed;
+  }
+
+  /**
+   * @return whether the listener ends sessions: a {@link JCustosVersionStore} is
+   *     configured, whose version bump makes every earlier session stale
+   * @since 00.86.00
+   */
+  public boolean endsSessions() {
+    return versionStore != null;
   }
 
   /**
@@ -172,14 +217,17 @@ public final class RevokingCredentialChangeListener
     return revoked[0];
   }
 
-  private void attempt(String step, String username, Runnable action) {
+  /** @return {@code true} when {@code action} returned normally */
+  private boolean attempt(String step, String username, Runnable action) {
     try {
       action.run();
+      return true;
     } catch (RuntimeException failure) {
       // JS-SEC-128, SB08: the change is already stored. Report the artefact class
       // that survived instead of hiding it behind the first failure.
       logger().warn("credential/change-revocation-failed: step {} failed for user '{}': {}",
           step, LogFieldScrubber.scrub(username), failure.toString());
+      return false;
     }
   }
 
@@ -192,8 +240,25 @@ public final class RevokingCredentialChangeListener
     private TenantId tenant = TenantId.DEFAULT;
     private Function<String, SubjectId> subjectResolver = SubjectId::of;
     private boolean defaultSubjectResolver = true;
+    private boolean failClosed;
 
     private Builder() {
+    }
+
+    /**
+     * Makes the listener report a failed step: it still runs every step, then
+     * throws an {@link IllegalStateException} naming the failed ones. Use it for
+     * the flows that depend on the revocation (the administrative reset of
+     * security keys, the redemption of an emergency link); every other calling
+     * flow logs the exception and keeps its result. Requires
+     * {@link #versionStore}.
+     *
+     * @return this builder
+     * @since 00.86.00
+     */
+    public Builder failClosed() {
+      this.failClosed = true;
+      return this;
     }
 
     /**
@@ -249,8 +314,16 @@ public final class RevokingCredentialChangeListener
       return this;
     }
 
-    /** @return the listener */
+    /**
+     * @return the listener
+     * @throws IllegalStateException for a {@link #failClosed()} listener without
+     *     {@link #versionStore} - it would end no session and still report success
+     */
     public RevokingCredentialChangeListener build() {
+      if (failClosed && versionStore == null) {
+        throw new IllegalStateException("a fail-closed RevokingCredentialChangeListener needs "
+            + "the versionStore, otherwise it ends no session");
+      }
       return new RevokingCredentialChangeListener(this);
     }
   }

@@ -143,6 +143,13 @@ public final class StoreBackedStepUpService implements StepUpService, HasLogger 
     return Result.success(check);
   }
 
+  @Override
+  public int removeAllFor(TenantId tenant, SubjectId subject) {
+    Objects.requireNonNull(tenant, "tenant must not be null");
+    Objects.requireNonNull(subject, "subject must not be null");
+    return store.removeAllFor(tenant, subject);
+  }
+
   private StepUpCheck checkAt(SessionId session, TenantId tenant, SubjectId subject,
                               StepUpRequirement requirement, Instant now) {
     Optional<AuthenticationAssurance> assurance;

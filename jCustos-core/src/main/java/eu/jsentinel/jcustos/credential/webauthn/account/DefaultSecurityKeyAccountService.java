@@ -110,7 +110,8 @@ import java.util.function.Supplier;
  * <p><strong>Administration</strong> (S6). {@link DefaultSecurityKeyAdministration} works over
  * this service: it removes keys of other accounts with the same rules (the administrator's fresh
  * proof replaces the holder's) and uses this service's stores, clock, audit sink and change
- * listener for the reset.</p>
+ * listener for the reset. The reset depends on that listener to end the account's sessions and
+ * tokens: without {@link #withChangeListener} it is refused (fail closed, RF01 of 00.86.00).</p>
  *
  * <p>Immutable and thread-safe as far as the stores are; the {@code with…} methods return a
  * configured copy.</p>
@@ -153,6 +154,8 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
   private final StepUpRequirement removalProof;
   private final SecondFactorInventorySource inventory;
   private final CredentialChangeListener changeListener;
+  /** Whether {@link #withChangeListener} replaced the default listener that does nothing. */
+  private final boolean changeListenerConfigured;
   private final Function<SubjectId, String> usernameResolver;
   private final SecureRandom random;
 
@@ -202,7 +205,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
         DEFAULT_REMOVAL_PROOF,
         new StoreSecondFactorInventorySource(
             Objects.requireNonNull(credentials, "credentials must not be null"), rpId),
-        CredentialChangeListener.noop(), SubjectId::value, new SecureRandom());
+        CredentialChangeListener.noop(), false, SubjectId::value, new SecureRandom());
   }
 
   private DefaultSecurityKeyAccountService(WebAuthnCredentialStore credentials,
@@ -217,6 +220,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
                                            StepUpRequirement removalProof,
                                            SecondFactorInventorySource inventory,
                                            CredentialChangeListener changeListener,
+                                           boolean changeListenerConfigured,
                                            Function<SubjectId, String> usernameResolver,
                                            SecureRandom random) {
     this.credentials = Objects.requireNonNull(credentials, "credentials must not be null");
@@ -231,6 +235,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
     this.removalProof = requireSecondFactor(removalProof);
     this.inventory = Objects.requireNonNull(inventory, "inventory must not be null");
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener must not be null");
+    this.changeListenerConfigured = changeListenerConfigured;
     this.usernameResolver = Objects.requireNonNull(usernameResolver,
         "usernameResolver must not be null");
     this.random = Objects.requireNonNull(random, "random must not be null");
@@ -269,7 +274,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
                                                 Function<SubjectId, String> newResolver) {
     return new DefaultSecurityKeyAccountService(credentials, accountStates, evaluator, roles,
         newHierarchy, stepUp, rpId, newClock, newAudit, newRemovalProof, newInventory, newListener,
-        newResolver, random);
+        changeListenerConfigured, newResolver, random);
   }
 
   /**
@@ -329,13 +334,27 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
 
   /**
    * @param listener informed of every removal with
-   *                 {@link CredentialChangeListener.Cause#SECURITY_KEY_REMOVED} - usually a
-   *                 {@code RevokingCredentialChangeListener}; non-null
+   *                 {@link CredentialChangeListener.Cause#SECURITY_KEY_REMOVED} and of every
+   *                 administrative reset ({@link DefaultSecurityKeyAdministration#resetKeys}) with
+   *                 {@link CredentialChangeListener.Cause#SECURITY_KEYS_RESET} - usually a
+   *                 {@code RevokingCredentialChangeListener} built with {@code failClosed()}, so
+   *                 that a failed revocation fails the reset; required for the reset; non-null
    * @return a copy with the listener
    */
   public DefaultSecurityKeyAccountService withChangeListener(CredentialChangeListener listener) {
-    return copy(hierarchy, clock, audit, removalProof, inventory,
-        Objects.requireNonNull(listener, "listener must not be null"), usernameResolver);
+    return new DefaultSecurityKeyAccountService(credentials, accountStates, evaluator, roles,
+        hierarchy, stepUp, rpId, clock, audit, removalProof, inventory,
+        Objects.requireNonNull(listener, "listener must not be null"), true, usernameResolver,
+        random);
+  }
+
+  /**
+   * @return whether {@link #withChangeListener} configured a change listener; without one a
+   *     removal revokes no session or token, and {@link DefaultSecurityKeyAdministration#resetKeys}
+   *     refuses to run (RF01 of 00.86.00)
+   */
+  public boolean hasChangeListener() {
+    return changeListenerConfigured;
   }
 
   /**
@@ -584,9 +603,53 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
     publish(event);
   }
 
-  /** Informs this service's change listener; a failing listener is logged. */
-  void notifyChange(SubjectId subject, Instant at, CredentialChangeListener.Cause cause) {
-    notifyListener(subject, at, cause);
+  /**
+   * Informs this service's change listener for the administrative reset, which depends on it:
+   * unlike a removal, the outcome is reported.
+   *
+   * @return {@code true} when the listener was told and returned normally; {@code false} when no
+   *     listener is configured ({@link #hasChangeListener()}), the subject has no user name or the
+   *     listener threw - each logged
+   */
+  boolean notifyChange(SubjectId subject, Instant at, CredentialChangeListener.Cause cause) {
+    if (!changeListenerConfigured) {
+      logger().warn("webauthn/change-listener-missing: no change listener (withChangeListener) "
+          + "for {}", cause);
+      return false;
+    }
+    return notifyListener(subject, at, cause);
+  }
+
+  /**
+   * Whether the change listener can be told about {@code subject} at all: a listener is
+   * configured and the subject has a user name. The administrative reset asks before it changes
+   * anything, so that a reset which could never revoke the sessions removes no key.
+   *
+   * @return {@code false} when no listener is configured or the user name is missing or cannot
+   *     be resolved - logged
+   */
+  boolean canNotify(SubjectId subject) {
+    if (!changeListenerConfigured) {
+      return false;
+    }
+    try {
+      String username = usernameResolver.apply(subject);
+      if (username == null || username.isBlank()) {
+        logger().warn("webauthn/change-listener-skipped: no user name for subject '{}'",
+            LogFieldScrubber.scrub(subject.value()));
+        return false;
+      }
+      return true;
+    } catch (RuntimeException resolverFailure) {
+      logger().warn("webauthn/change-listener-failed: the user name could not be resolved: {}",
+          resolverFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  /** @return the configured change listener, {@link CredentialChangeListener#noop()} by default */
+  CredentialChangeListener changeListener() {
+    return changeListener;
   }
 
   @Override
@@ -753,19 +816,26 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
     }
   }
 
-  /** Informs the change listener; a failing listener is logged and never fails the removal. */
-  private void notifyListener(SubjectId subject, Instant at,
-                              CredentialChangeListener.Cause cause) {
+  /**
+   * Informs the change listener; a failing listener is logged. A removal ignores the outcome and
+   * is never failed by it; the administrative reset ({@link #notifyChange}) depends on it.
+   *
+   * @return {@code true} when the listener was told and returned normally
+   */
+  private boolean notifyListener(SubjectId subject, Instant at,
+                                 CredentialChangeListener.Cause cause) {
     try {
       String username = usernameResolver.apply(subject);
       if (username == null || username.isBlank()) {
         logger().warn("webauthn/change-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
-        return;
+        return false;
       }
       changeListener.credentialChanged(username, cause, at);
+      return true;
     } catch (RuntimeException listenerFailure) {
       logger().warn("webauthn/change-listener-failed: {}", listenerFailure.getClass().getName());
+      return false;
     }
   }
 

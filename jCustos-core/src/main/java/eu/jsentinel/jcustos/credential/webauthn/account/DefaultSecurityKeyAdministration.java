@@ -31,6 +31,7 @@ import eu.jsentinel.jcustos.authentication.assurance.StepUpService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenService;
 import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
@@ -53,10 +54,25 @@ import java.util.Optional;
  * (00.86.00, S6; Architecture-WebAuthn 4.5, 5.6, 5.8).
  *
  * <p>The administration shares the account service's stores, RP ID, rule evaluation, clock,
- * audit sink and {@link CredentialChangeListener}: configure the account service with a
- * {@code RevokingCredentialChangeListener} ({@link DefaultSecurityKeyAccountService#withChangeListener})
- * and a reset revokes the account's sessions and tokens as well. Without it the listener is
- * {@link CredentialChangeListener#noop()} and a reset revokes nothing beyond the keys.</p>
+ * audit sink and {@link CredentialChangeListener}. A reset depends on that listener to end the
+ * account's sessions, remember-me and refresh tokens (Architecture 5.8 step 2): configure the
+ * account service with a {@code RevokingCredentialChangeListener} over the
+ * {@code JCustosVersionStore}, built with {@code failClosed()}
+ * ({@link DefaultSecurityKeyAccountService#withChangeListener}).
+ * <strong>Without a configured listener every reset is refused</strong> with
+ * {@link KeyAdministrationError.Unavailable} before anything changes ({@link #revokesSessions()};
+ * RF01 of 00.86.00) - as an emergency link is refused by an {@code EnrolmentLinkRedemption}
+ * without one. The construction logs {@code webauthn/admin-reset-unavailable} (WARN) for such an
+ * administration, and {@code webauthn/admin-reset-not-fail-closed} (INFO) for a
+ * {@code RevokingCredentialChangeListener} without {@code failClosed()}. The removal of one key,
+ * the overview and the enrolment link alone do not need the listener.</p>
+ *
+ * <p><strong>What the reset can guarantee.</strong> It sees a failed revocation only when the
+ * listener throws. A listener that swallows its own failures - a
+ * {@code RevokingCredentialChangeListener} without {@code failClosed()}, which logs a failing
+ * version store and returns normally - or one that revokes nothing, such as
+ * {@link CredentialChangeListener#noop()}, lets the reset complete although sessions survive;
+ * {@link #revokesSessions()} only tells that a listener is configured.</p>
  *
  * <p>Every change runs in this order, and a refusal by one of the checks changes nothing:</p>
  * <ol>
@@ -76,18 +92,33 @@ import java.util.Optional;
  * {@link RecoveryCodeService}, and an application that issues no recovery codes says so with
  * {@link #withoutRecoveryCodes}.</p>
  *
- * <p><strong>Reset</strong> ({@link #resetKeys}, Architecture 5.8): issue the enrolment link
- * first (a full link store refuses the reset before anything is removed), then retire the open
- * recovery codes, then remove every key. When retiring or removing fails, the new link is
- * withdrawn and the reset reports {@link KeyAdministrationError.Unavailable}. This is not a
- * rollback: recovery codes already retired stay retired, and a key store that failed half-way
- * may have removed some keys - both leave the account no weaker than before, and repeating the
- * reset completes it. A completed reset is audited as
- * {@link SecurityKeysReset} and {@link EnrolmentLinkIssued}, with the administrator as actor and
- * the administrator's session, and tells the change listener with
- * {@link CredentialChangeListener.Cause#SECURITY_KEYS_RESET}. The account's password, its status
- * and the account state ({@code passwordSignInDisabled}, deadlines) are left alone: a
- * passwordless account is reached again through the link alone (open point 10).</p>
+ * <p><strong>Reset</strong> ({@link #resetKeys}, Architecture 5.8): check that the change
+ * listener can be told (configured, and the subject has a user name) - otherwise the reset is
+ * refused before anything changes; issue the enrolment link (a full link store refuses the
+ * reset before anything is removed); retire the open recovery codes; remove every key; and only
+ * then end the account's sessions - the change listener is told with
+ * {@link CredentialChangeListener.Cause#SECURITY_KEYS_RESET} (a
+ * {@code RevokingCredentialChangeListener} raises the security version and revokes remember-me
+ * and refresh tokens), and the step-up assurances of all the account's sessions are removed
+ * ({@link StepUpService#removeAllFor}), so that no earlier key proof still satisfies a step-up.
+ * The revocation comes after the removal on purpose, as for an emergency link: a sign-in or a
+ * key proof that a key completes while it still exists - during the reset - captures the old
+ * security version or leaves an assurance that the revocation then retires; revoking first
+ * would let such a session, and the tokens issued to it, survive the reset.</p>
+ *
+ * <p>When retiring or removing fails, or the listener throws, or the assurances cannot be
+ * removed, the new link is withdrawn and the reset reports
+ * {@link KeyAdministrationError.Unavailable}. This is not a rollback: recovery codes already
+ * retired stay retired, keys already removed stay removed (a key store that failed half-way may
+ * have removed some), and sessions and tokens already revoked stay revoked - all leave the
+ * account no weaker than before, and repeating the reset completes it; a failure after the
+ * removal is logged as {@code webauthn/admin-reset-incomplete} (ERROR). The removal is audited
+ * as {@link SecurityKeysReset} as soon as the key store has removed the keys - also when the
+ * revocation then fails, so that the removed keys are traceable; a completed reset is audited as
+ * {@link EnrolmentLinkIssued} as well, both with the administrator as actor and the
+ * administrator's session. The account's password, its status and the account state
+ * ({@code passwordSignInDisabled}, deadlines) are left alone: a passwordless account is reached
+ * again through the link alone (open point 10).</p>
  *
  * <p><strong>Removal of one key</strong> ({@link #removeKey}) applies the rules of the
  * self-service ({@link DefaultSecurityKeyAccountService#remove}) - the last key of a requirement
@@ -143,8 +174,10 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
    * account's open recovery codes.
    *
    * @param accounts      the account service whose stores, RP ID, rules, clock, audit sink and
-   *                      change listener the administration uses; non-null
-   * @param stepUp        checks and records the administrator's fresh proof; non-null
+   *                      change listener the administration uses; non-null - a reset needs its
+   *                      change listener ({@link #revokesSessions()})
+   * @param stepUp        checks and records the administrator's fresh proof, and removes the
+   *                      assurances of a reset account; non-null
    * @param links         the enrolment links; non-null
    * @param recoveryCodes the recovery codes a reset retires (Architecture 5.8 step 2); non-null -
    *                      an application without recovery codes uses
@@ -156,6 +189,7 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
     this(accounts, stepUp, links,
         Objects.requireNonNull(recoveryCodes, "recoveryCodes must not be null"),
         DEFAULT_FRESH_PROOF, EnrolmentLinkStore.DEFAULT_ADMIN_RESET_TTL, null);
+    reportResetWiring();
   }
 
   private DefaultSecurityKeyAdministration(DefaultSecurityKeyAccountService accounts,
@@ -185,8 +219,31 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
    */
   public static DefaultSecurityKeyAdministration withoutRecoveryCodes(
       DefaultSecurityKeyAccountService accounts, StepUpService stepUp, EnrolmentLinkStore links) {
-    return new DefaultSecurityKeyAdministration(accounts, stepUp, links, null,
-        DEFAULT_FRESH_PROOF, EnrolmentLinkStore.DEFAULT_ADMIN_RESET_TTL, null);
+    DefaultSecurityKeyAdministration administration = new DefaultSecurityKeyAdministration(
+        accounts, stepUp, links, null, DEFAULT_FRESH_PROOF,
+        EnrolmentLinkStore.DEFAULT_ADMIN_RESET_TTL, null);
+    administration.reportResetWiring();
+    return administration;
+  }
+
+  /**
+   * Reports at construction - not first during an incident - that a reset cannot end the
+   * account's sessions (RF01): {@code webauthn/admin-reset-unavailable} (WARN) without a change
+   * listener, {@code webauthn/admin-reset-not-fail-closed} (INFO) for a
+   * {@link RevokingCredentialChangeListener} that logs a failed step instead of throwing.
+   */
+  private void reportResetWiring() {
+    if (!accounts.hasChangeListener()) {
+      logger().warn("webauthn/admin-reset-unavailable: the account service has no change "
+          + "listener (withChangeListener, usually a RevokingCredentialChangeListener built with "
+          + "failClosed()); every reset of security keys will be refused as unavailable");
+    } else if (accounts.changeListener() instanceof RevokingCredentialChangeListener revoking
+        && (!revoking.failsClosed() || !revoking.endsSessions())) {
+      logger().info("webauthn/admin-reset-not-fail-closed: the change listener logs a failed "
+          + "revocation instead of reporting it, or has no version store; a reset may complete "
+          + "while sessions survive - build the RevokingCredentialChangeListener with "
+          + "versionStore(...) and failClosed()");
+    }
   }
 
   private static StepUpRequirement requireSecondFactor(StepUpRequirement requirement) {
@@ -223,6 +280,17 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
   public DefaultSecurityKeyAdministration withAccountExistence(AccountExistence check) {
     return new DefaultSecurityKeyAdministration(accounts, stepUp, links, recoveryCodes,
         freshProof, linkLifetime, Objects.requireNonNull(check, "check must not be null"));
+  }
+
+  /**
+   * @return whether a reset can run - {@code true} when the account service has a change
+   *     listener ({@link DefaultSecurityKeyAccountService#withChangeListener}); without one every
+   *     {@link #resetKeys} is refused with {@link KeyAdministrationError.Unavailable}. It tells
+   *     that a listener is configured, not what it revokes: see the class comment for what the
+   *     reset can guarantee
+   */
+  public boolean revokesSessions() {
+    return accounts.hasChangeListener();
   }
 
   /**
@@ -348,7 +416,8 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
     Objects.requireNonNull(subject, "subject must not be null");
     Objects.requireNonNull(action, "action must not be null");
     Optional<KeyAdministrationError> refused = admit(tenant, subject, action, "reset the keys")
-        .or(() -> requireKnown(tenant, subject));
+        .or(() -> requireKnown(tenant, subject))
+        .or(() -> requireRevocation(subject));
     if (refused.isPresent()) {
       return Result.failure(refused.get());
     }
@@ -360,6 +429,7 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       return Result.failure(notIssued.error());
     }
     SingleUseTokenService.IssuedToken<EnrolmentLinkRecord> link = issued.getOrThrow();
+    Instant at = accounts.now();
     int retiredCodes;
     int removedKeys;
     // codes before keys: a failure in between leaves the codes retired, never a key-less account
@@ -371,19 +441,48 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       withdraw(tenant, subject, link);
       return unavailable("the keys could not be reset", storeFailure);
     }
-    Instant at = accounts.now();
     String session = action.actorSession().value();
+    // the keys are gone: audited now, so that they stay traceable when the revocation fails
     accounts.publishAudit(new SecurityKeysReset(at, subject.value(), action.actor().value(),
         null, action.reason(), removedKeys, session));
+    // the sessions last (RF01): a sign-in or key proof completed while a key still existed
+    // captured the old security version or left an assurance - both are retired here
+    if (!accounts.notifyChange(subject, at, CredentialChangeListener.Cause.SECURITY_KEYS_RESET)) {
+      return incomplete(tenant, subject, link, action, removedKeys, "the sessions and tokens "
+          + "could not be revoked");
+    }
+    int removedAssurances;
+    try {
+      removedAssurances = stepUp.removeAllFor(tenant, subject);
+    } catch (RuntimeException storeFailure) {
+      return incomplete(tenant, subject, link, action, removedKeys, "the step-up assurances "
+          + "could not be removed (" + storeFailure.getClass().getName() + ")");
+    }
     publishIssued(subject, link.record(), action);
     logger().warn("webauthn/admin-keys-reset: administrator '{}' reset {} key(s) and {} "
-            + "recovery code(s) of subject '{}'; enrolment link {} until {}",
+            + "recovery code(s) of subject '{}', revoked its sessions and {} step-up "
+            + "assurance(s); enrolment link {} until {}",
         LogFieldScrubber.scrub(action.actor().value()), removedKeys, retiredCodes,
-        LogFieldScrubber.scrub(subject.value()), link.record().lookupKey(),
+        LogFieldScrubber.scrub(subject.value()), removedAssurances, link.record().lookupKey(),
         link.record().expiresAt());
-    accounts.notifyChange(subject, at, CredentialChangeListener.Cause.SECURITY_KEYS_RESET);
     return Result.success(new KeysReset(tenant, subject, removedKeys, retiredCodes,
         linkOf(link), at));
+  }
+
+  /**
+   * A reset whose keys are gone but whose revocation failed: the link is withdrawn and the reset
+   * reports {@link KeyAdministrationError.Unavailable}; repeating it completes the revocation.
+   */
+  private Result<KeysReset, KeyAdministrationError> incomplete(
+      TenantId tenant, SubjectId subject,
+      SingleUseTokenService.IssuedToken<EnrolmentLinkRecord> link, SecurityKeyAdminAction action,
+      int removedKeys, String what) {
+    withdraw(tenant, subject, link);
+    logger().error("webauthn/admin-reset-incomplete: administrator '{}' removed {} key(s) of "
+            + "subject '{}', but {}; the enrolment link is withdrawn - repeat the reset",
+        LogFieldScrubber.scrub(action.actor().value()), removedKeys,
+        LogFieldScrubber.scrub(subject.value()), what);
+    return Result.failure(new KeyAdministrationError.Unavailable());
   }
 
   // ---------------------------------------------------------------------------------------
@@ -470,6 +569,23 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       return Optional.of(new KeyAdministrationError.FreshProofRequired(freshProof));
     }
     return Optional.empty();
+  }
+
+  /**
+   * Empty when the account service's change listener can be told about the subject - configured
+   * and a user name to tell it (RF01; Architecture 5.8 step 2); otherwise the reset is refused
+   * before anything changes, as an emergency link is
+   * ({@code EnrolmentLinkRedemption#redeemsEmergencyLinks}).
+   */
+  private Optional<KeyAdministrationError> requireRevocation(SubjectId subject) {
+    if (accounts.canNotify(subject)) {
+      return Optional.empty();
+    }
+    logger().warn("webauthn/admin-unavailable: a reset is refused because the sessions and "
+        + "tokens of subject '{}' cannot be revoked - no change listener (withChangeListener, "
+        + "usually a RevokingCredentialChangeListener) or no user name",
+        LogFieldScrubber.scrub(subject.value()));
+    return Optional.of(new KeyAdministrationError.Unavailable());
   }
 
   /** Empty when no existence check is configured or the account exists. */

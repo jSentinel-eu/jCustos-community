@@ -460,15 +460,20 @@ passes:
 ```java
 StepUpService stepUp = new StoreBackedStepUpService(assurances);
 DefaultSecurityKeyAccountService keys = new DefaultSecurityKeyAccountService(
-    credentialStore, accountStateStore, evaluator, roleStore, stepUp, rpId);
+    credentialStore, accountStateStore, evaluator, roleStore, stepUp, rpId)
+    .withChangeListener(RevokingCredentialChangeListener.builder()
+        .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
+        .refreshTokens(tokenService)
+        .failClosed()                               // a failed revocation fails the reset
+        .build());                                  // required for the reset below
 DefaultRecoveryCodeService codes = new DefaultRecoveryCodeService(recoveryCodeStore, hashing,
     RecoveryCodeEligibility.byRoles(evaluator, roleStore), stepUp, signInPaths);
 EnrolmentLinkStore links = ...;                     // also given to the ceremony service:
                                                     // .enrolmentLinks(links)
 EnrolmentLinkRedemption redemption = new EnrolmentLinkRedemption(links, signInPaths,
     accountStateStore, EnrolmentPasswordCheck.over(credentialStore, hashing, usernames), rpId);
-DefaultSecurityKeyAdministration administration =
-    new DefaultSecurityKeyAdministration(keys, stepUp, links, codes);
+DefaultSecurityKeyAdministration administration =   // a reset ends the account's sessions;
+    new DefaultSecurityKeyAdministration(keys, stepUp, links, codes); // without the listener it is refused
 
 RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.example.org")
     // ... as above ...
@@ -490,7 +495,7 @@ RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.ex
 | `POST /auth/webauthn/enrolment` `{"token", "password"?}` | An `enrolmentToken` for `/enrolment/registration/options` and `/enrolment/registration`. |
 | `GET /auth/webauthn/admin/security-keys?user=alice` | The keys of `alice` (permission `admin:security-keys`). |
 | `DELETE /auth/webauthn/admin/security-keys/{keyRef}?user=alice` `{"reason"}` | Removes one key of `alice`. |
-| `POST /auth/webauthn/admin/security-keys/reset?user=alice` `{"reason"}` | Removes all keys and codes; the enrolment link is in the answer, once. |
+| `POST /auth/webauthn/admin/security-keys/reset?user=alice` `{"reason"}` | Removes all keys and codes of `alice`, then ends its sessions, tokens and step-up assurances; the enrolment link is in the answer, once. `503` without a change listener on the account service (nothing changed), or when the listener throws or the assurances cannot be removed: then the link is withdrawn, but keys, codes and sessions already removed or revoked stay so - repeat the reset. |
 | `POST /auth/webauthn/admin/security-keys/enrolment-link?user=alice` `{"reason"}` | A new link (`201`). |
 
 - **Fresh proof.** A change that needs it and finds none is `401` with
