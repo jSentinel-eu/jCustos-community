@@ -307,13 +307,19 @@ public class SecurityKeyManagementPanel extends Composite<VerticalLayout>
       + "are registered. Register the missing keys by {2}.";
   private static final String FALLBACK_OVERDUE = "The period to register the required security "
       + "keys has ended. An administrator can restore your access.";
-  private static final String FALLBACK_KIND_DEVICE_BOUND = "Device-bound security key";
-  private static final String FALLBACK_KIND_SYNCED = "Synced passkey";
-  private static final String FALLBACK_CREATED = "Registered {0}";
+  /**
+   * Separator between the parts of a key's details line; shared with
+   * {@link SecurityKeyAdministrationView}, which renders the same line, as are the fallbacks of
+   * the kind, creation and status parts below.
+   */
+  static final String DETAILS_SEPARATOR = " · ";
+  static final String FALLBACK_KIND_DEVICE_BOUND = "Device-bound security key";
+  static final String FALLBACK_KIND_SYNCED = "Synced passkey";
+  static final String FALLBACK_CREATED = "Registered {0}";
   private static final String FALLBACK_LAST_USED = "Last used {0}";
   private static final String FALLBACK_NEVER_USED = "Not used yet";
-  private static final String FALLBACK_STATUS_SUSPENDED = "Suspended";
-  private static final String FALLBACK_STATUS_REVOKED = "Revoked";
+  static final String FALLBACK_STATUS_SUSPENDED = "Suspended";
+  static final String FALLBACK_STATUS_REVOKED = "Revoked";
   private static final String FALLBACK_NOT_COUNTED = "Does not meet the requirement of your role";
   private static final String FALLBACK_FRESH_PROOF = "Confirm with one of your security keys "
       + "first.";
@@ -927,22 +933,22 @@ public class SecurityKeyManagementPanel extends Composite<VerticalLayout>
     StringBuilder line = new StringBuilder(key.deviceBound()
         ? VaadinTranslations.tr(this, KEY_KIND_DEVICE_BOUND, FALLBACK_KIND_DEVICE_BOUND)
         : VaadinTranslations.tr(this, KEY_KIND_SYNCED, FALLBACK_KIND_SYNCED));
-    key.aaguid().flatMap(this::safeModelName).ifPresent(model -> line.append(" · ")
+    key.aaguid().flatMap(this::safeModelName).ifPresent(model -> line.append(DETAILS_SEPARATOR)
         .append(model));
-    line.append(" · ").append(VaadinTranslations.tr(this, KEY_CREATED, FALLBACK_CREATED,
+    line.append(DETAILS_SEPARATOR).append(VaadinTranslations.tr(this, KEY_CREATED, FALLBACK_CREATED,
         format(key.createdAt())));
-    line.append(" · ").append(key.lastUsedAt()
+    line.append(DETAILS_SEPARATOR).append(key.lastUsedAt()
         .map(at -> VaadinTranslations.tr(this, KEY_LAST_USED, FALLBACK_LAST_USED, format(at)))
         .orElseGet(() -> VaadinTranslations.tr(this, KEY_NEVER_USED, FALLBACK_NEVER_USED)));
     if (key.status() == KeyStatus.SUSPENDED_COUNTER_REGRESSION) {
-      line.append(" · ").append(VaadinTranslations.tr(this, KEY_STATUS_SUSPENDED,
+      line.append(DETAILS_SEPARATOR).append(VaadinTranslations.tr(this, KEY_STATUS_SUSPENDED,
           FALLBACK_STATUS_SUSPENDED));
     } else if (key.status() == KeyStatus.REVOKED) {
-      line.append(" · ").append(VaadinTranslations.tr(this, KEY_STATUS_REVOKED,
+      line.append(DETAILS_SEPARATOR).append(VaadinTranslations.tr(this, KEY_STATUS_REVOKED,
           FALLBACK_STATUS_REVOKED));
     } else if (!key.countsForRule() && current != null
         && current.rule().map(EffectiveSecurityKeyRule::isRequired).orElse(false)) {
-      line.append(" · ").append(VaadinTranslations.tr(this, KEY_NOT_COUNTED,
+      line.append(DETAILS_SEPARATOR).append(VaadinTranslations.tr(this, KEY_NOT_COUNTED,
           FALLBACK_NOT_COUNTED));
     }
     return line.toString();

@@ -942,16 +942,23 @@ public class SecurityKeyAdministrationView extends Composite<VerticalLayout>
     String ref = key.keyRef();
     Span label = new Span(key.label());
     label.getStyle().set("font-weight", "bold");
+    // the panel's vocabulary for a key's details: same keys, fallbacks and separator
     StringBuilder details = new StringBuilder(key.deviceBound()
-        ? tr(SecurityKeyManagementPanel.KEY_KIND_DEVICE_BOUND, "Device-bound security key")
-        : tr(SecurityKeyManagementPanel.KEY_KIND_SYNCED, "Synced passkey"));
-    details.append(" · ").append(tr(SecurityKeyManagementPanel.KEY_CREATED, "Registered {0}",
-        format(key.createdAt())));
+        ? tr(SecurityKeyManagementPanel.KEY_KIND_DEVICE_BOUND,
+            SecurityKeyManagementPanel.FALLBACK_KIND_DEVICE_BOUND)
+        : tr(SecurityKeyManagementPanel.KEY_KIND_SYNCED,
+            SecurityKeyManagementPanel.FALLBACK_KIND_SYNCED));
+    details.append(SecurityKeyManagementPanel.DETAILS_SEPARATOR)
+        .append(tr(SecurityKeyManagementPanel.KEY_CREATED,
+            SecurityKeyManagementPanel.FALLBACK_CREATED, format(key.createdAt())));
     if (key.status() == KeyStatus.SUSPENDED_COUNTER_REGRESSION) {
-      details.append(" · ").append(tr(SecurityKeyManagementPanel.KEY_STATUS_SUSPENDED,
-          "Suspended"));
+      details.append(SecurityKeyManagementPanel.DETAILS_SEPARATOR)
+          .append(tr(SecurityKeyManagementPanel.KEY_STATUS_SUSPENDED,
+              SecurityKeyManagementPanel.FALLBACK_STATUS_SUSPENDED));
     } else if (key.status() == KeyStatus.REVOKED) {
-      details.append(" · ").append(tr(SecurityKeyManagementPanel.KEY_STATUS_REVOKED, "Revoked"));
+      details.append(SecurityKeyManagementPanel.DETAILS_SEPARATOR)
+          .append(tr(SecurityKeyManagementPanel.KEY_STATUS_REVOKED,
+              SecurityKeyManagementPanel.FALLBACK_STATUS_REVOKED));
     }
     Button remove = new Button(tr(KEY_REMOVE, FALLBACK_REMOVE), event -> startRemove(key));
     remove.setId(BTN_REMOVE_ID_PREFIX + ref);
