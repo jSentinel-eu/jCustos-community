@@ -91,6 +91,11 @@ import java.util.function.BooleanSupplier;
  * breaks the contract of {@link RestDecisionMapping#apply}; it is reported once per
  * {@link RestSessionRevocation#FAILURE_LOG_INTERVAL} under
  * {@code rest/decision-mapper-admitted-denial}.
+ *
+ * <p>00.86.00 (S10a): the access decision runs inside
+ * {@link RestAuthenticationAssurance#withRequest(RestRequest, java.util.function.Supplier)}, so a
+ * registered {@link RestAuthenticationAssurance} finds the assurance of the request's session
+ * for a fresh-proof policy. Without a registered lookup nothing changes.
  */
 public final class RestAuthorizationFilter {
 
@@ -431,7 +436,9 @@ public final class RestAuthorizationFilter {
         : Optional.empty();
     AccessContext context = contextFactory.create(
         request, subject, operation, attributes, federatedLogin);
-    AuthorizationDecision decision = evaluate(pair.get().evaluatorClass(), context, pair.get().annotation());
+    // S10a (S5a-D2): the assurance lookup reaches the request being decided through this scope
+    AuthorizationDecision decision = RestAuthenticationAssurance.withRequest(request,
+        () -> evaluate(pair.get().evaluatorClass(), context, pair.get().annotation()));
     audit(decision, context, subject);
     // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision
     // can reach the handler, and the mapper may still veto it with false.

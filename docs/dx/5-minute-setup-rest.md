@@ -330,3 +330,121 @@ Notes:
 - a non-`https` JWKS URI is a STRICT error (`jwks/uri-not-https`).
 
 See `demo-rest`'s `/api/jwt/demo` route for an end-to-end example.
+
+## Security keys over REST (00.86.00, experimental)
+
+`jCustos-webauthn-rest` serves the WebAuthn ceremonies as REST endpoints. Add the module (it
+brings `jCustos-webauthn` and webauthn4j) and wire the ceremony service, the token service, the
+interim tokens of the password login and the session assurance:
+
+```java
+AuthenticationAssuranceStore assurances = new InMemoryAuthenticationAssuranceStore();
+DefaultWebAuthnCeremonyService ceremonies = DefaultWebAuthnCeremonyService
+    .builder(configuration, credentialStore, accountStateStore, rules)
+    .signInPaths(signInPaths)                       // with a SubjectSignInGate (G07)
+    .freshProof(WebAuthnRestHandler.freshProofCheck(assurances),
+        DefaultWebAuthnCeremonyService.DEFAULT_FRESH_PROOF_MAX_AGE)
+    .build();
+RestSecondFactorTokens interimTokens = RestSecondFactorTokens.inMemory();
+
+RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.example.org")
+    .subjectResolver(subjects)        // registration and step-up: signed-in sessions
+    .signIn(tokenService)             // passwordless and second factor: the token pair
+    .onSignIn(appSessions::open)      // required with signIn: the application's session of the pair
+    .secondFactor(interimTokens)      // the key as second factor after the password
+    .assurance(assurances)            // proofs of every sign-in; enables the step-up
+    .build();
+router.mount(WebAuthnRestHandler.DEFAULT_MOUNT_PATH, webauthn);  // every path below "/auth/webauthn"
+
+// fresh-proof policies of REST routes see the proofs of the bearer session
+new RestAuthenticationAssurance(assurances, subjects, TenantId.DEFAULT).install();
+```
+
+The password login answers an account that needs a second factor with the interim token instead
+of a token pair:
+
+```java
+interimTokens.issue(subjectId, clientAddress).fold(
+    issued -> { interimTokens.writeChallenge(response, issued, EnumSet.of(SignInPath.SECURITY_KEY));
+                return null; },
+    unavailable -> { /* 503 */ return null; });
+```
+
+The browser then calls `POST /auth/webauthn/authentication/options` with
+`{"interimToken": "..."}`, runs `navigator.credentials.get()` with the `publicKey` of the answer,
+and posts `{"interimToken", "ceremonyId", "credential"}` to `/auth/webauthn/authentication`; the
+answer is the token pair. Without `interimToken` the same two endpoints sign in with a passkey
+alone.
+
+### The sign-in hook: the application's session of a token pair
+
+`TokenService` keeps no record of the access tokens it issues, so your resolver cannot recognise
+the access token of a key sign-in by itself. The handler therefore calls the `SignInHook` of
+`onSignIn(...)` after the pair is issued and before it is written to the client. The hook opens
+the application's session and answers its id:
+
+```java
+final class AppSessions {
+  Result<SessionId, String> open(WebAuthnRestHandler.SignIn signIn) {
+    SessionId id = SessionId.of(UUID.randomUUID().toString());   // stable across refreshes
+    Instant now = Instant.now();
+    sessionStore.save(new SessionRecord(id, signIn.subject(), signIn.tenant(), now, now,
+        JCustosVersion.INITIAL, SessionStatus.ACTIVE));            // revocation and lifetime
+    accessTokens.put(signIn.pair().accessToken(), id);           // what the resolver looks up
+    return Result.success(id);
+  }
+}
+```
+
+- The id it answers is the one your resolver's `resolveSessionId(...)` must report for requests
+  that carry the access token; the proofs of the sign-in are stored under its `SessionRef`
+  (`RestAuthenticationAssurance.sessionKey`).
+- Save a `SessionRecord` in the `SessionStore` registered with
+  `RestSessionRevocation.useSessionStore(...)`, so that revocation and session lifetime apply to
+  sessions opened here as to every other one.
+- Fail closed: a hook that answers a failure, throws or answers no id makes the handler revoke
+  the refresh token and answer `503 webauthn/unavailable`; the client never sees the pair. When
+  the proofs cannot be recorded after the hook succeeded, the hook's `abandoned(signIn, id)` is
+  called, so it can remove what it recorded.
+- `build()` refuses `signIn(tokens)` without `onSignIn(...)` (`IllegalStateException`).
+
+**Refresh.** The proofs follow the session id, not the access token. Your refresh endpoint calls
+`tokenService.rotate(refreshToken)` and maps the new access token to the *same* session id - then
+the proofs survive every rotation. If your resolver reports the access token itself as session
+id, move the proofs in the refresh endpoint:
+
+```java
+TokenService.TokenPair next = tokenService.rotate(refreshToken).orElseThrow();
+RestAuthenticationAssurance.rekey(assurances,
+    SessionId.of(oldAccessToken), SessionId.of(next.accessToken()));
+```
+
+Without one of the two, the proofs are lost with the first rotation (default access lifetime 15
+minutes): the session then holds every key-requiring role withheld, and `requireFreshProof`
+routes and the registration of a further key refuse it until the user signs in again (fail
+closed, but not what you want).
+
+What the resolver has to supply for these endpoints:
+
+- `resolveSessionId(...)` for every signed-in request. The ceremonies of a session are bound to
+  this id, and the session's assurance is stored under its `SessionRef`
+  (`RestAuthenticationAssurance.sessionKey`). For a session opened by a key sign-in it is the id
+  the sign-in hook answered.
+- The handler's tenant is the tenant of the ceremony service, the token service and the interim
+  tokens; the assurance lookup counts proofs of that tenant only.
+
+Registering a key needs a proof at most five minutes old in the session. A session without one
+gets `401 webauthn/fresh-proof-required` with `WWW-Authenticate: StepUp method="REAUTH"`: signing
+in again meets it for every account, including one that registers its first key. An account that
+already holds a key may run `/step-up/options` and `/step-up` instead; that key proof counts as
+fresh.
+
+Every endpoint runs a `RestOriginGuard` first. The default compares an `Origin` header with the
+configured WebAuthn origin only; like every `RestOriginGuard` it also passes requests with
+`Sec-Fetch-Site: same-origin` or `none`, and requests with neither header (a client that is not a
+browser) - configure `originGuard(RestOriginGuard.sameOrigin().withAllowedOrigins(Set.of(origin))
+.withMissingHeaders(RestOriginGuard.MissingHeaders.REFUSE))` to refuse those. The origin the
+browser signed into the credential is checked by the ceremony service in any case. Every refused
+assertion is answered `401 webauthn/assertion-rejected`, a throttle `429` with `Retry-After`; a
+throttle or an unavailable store does not count against the interim token. The full list of codes
+is in the Javadoc of `WebAuthnRestHandler` and in `FEATURES.md` (S10a).

@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Copyright © 2018 Sven Ruppert (sven.ruppert@gmail.com)
+
+    Licensed under the EUPL, Version 1.2 or - as soon they will be
+    approved by the European Commission - subsequent versions of the
+    EUPL (the "Licence"); You may not use this work except in
+    compliance with the Licence. You may obtain a copy of the Licence at:
+
+    https://joinup.ec.europa.eu/software/page/eupl
+
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <parent>
+    <groupId>eu.jsentinel</groupId>
+    <artifactId>jCustos-community-parent</artifactId>
+    <version>00.86.00-SNAPSHOT</version>
+  </parent>
+  <modelVersion>4.0.0</modelVersion>
+
+  <artifactId>jCustos-webauthn-rest</artifactId>
+  <name>jCustos WebAuthn — REST adapter</name>
+  <description>
+    00.86.00 opt-in module: security keys and passkeys over REST. WebAuthnRestHandler
+    serves the ceremony endpoints - registration of a key from a signed-in session,
+    sign-in with a key as second factor (opened by the interim token of the password
+    login, RestSecondFactorTokens in jCustos-rest) or without a password, and the
+    step-up of a signed-in session - with the origin guard, uniform error codes and
+    the token pair of TokenService. Its main code knows only the ceremony SPI of
+    jCustos-core; webauthn4j reaches the application through jCustos-webauthn, which
+    implements it. REST applications without this module carry no webauthn4j.
+  </description>
+
+  <dependencies>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-rest</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <!-- The implementation of WebAuthnCeremonyService (DefaultWebAuthnCeremonyService) and
+         FreshProofCheck. The main code of this module uses the core SPI only;
+         WebAuthnModuleBoundaryTest in jCustos-webauthn refuses any com.webauthn4j import here. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-webauthn</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-test</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!--
+      Authenticator and client emulators: the loopback HTTP tests post the JSON a real
+      browser would post, built from real key pairs and signatures. Test scope only.
+    -->
+    <dependency>
+      <groupId>com.webauthn4j</groupId>
+      <artifactId>webauthn4j-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- EUPL 1.2 headers are maintained directly in the source files, as in
+           the other library modules. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>license-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>first</id>
+            <phase>none</phase>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>
