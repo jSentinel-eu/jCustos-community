@@ -24,18 +24,24 @@
  * with a stable {@code webauthn/...} code. No exception of the library leaves the package as
  * control flow.</p>
  *
- * <p>Entry point: {@link eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies}, configured
- * through {@link eu.jsentinel.jcustos.webauthn.WebAuthnConfiguration}. The service keeps
- * the pending challenges itself (single use, bound to a session or sign-in transaction,
- * limited in time and number); registered keys are handed back to the caller as
- * {@link eu.jsentinel.jcustos.webauthn.SecurityKeyCredential} and handed in again for an
- * assertion. Storing them is the caller's business until the store SPIs of jCustos-core
- * follow (work package S2).</p>
+ * <p>Operational entry point (S4b): {@link eu.jsentinel.jcustos.webauthn.DefaultWebAuthnCeremonyService},
+ * the implementation of the core SPI
+ * {@link eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService}. It keeps the
+ * challenges in the core's {@code WebAuthnCeremonyStore}, the keys in the
+ * {@code WebAuthnCredentialStore} and the user handles in the
+ * {@code SecurityKeyAccountStateStore}, asks the account's rule
+ * ({@link eu.jsentinel.jcustos.webauthn.SecurityKeyRules}) and throttles every assertion on the
+ * sign-in path {@code SECURITY_KEY}; a registration from a session needs a fresh proof
+ * ({@link eu.jsentinel.jcustos.webauthn.FreshProofCheck}).</p>
+ *
+ * <p>{@link eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies}, configured through
+ * {@link eu.jsentinel.jcustos.webauthn.WebAuthnConfiguration}, is the verification core of the
+ * S1 spike that the service builds on; used on its own it keeps the pending challenges itself and
+ * hands registered keys back to the caller as
+ * {@link eu.jsentinel.jcustos.webauthn.SecurityKeyCredential}.</p>
  *
  * <p>Everything here is {@link eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi
- * experimental}: it is the spike of 00.86.00 and will be wired to the core SPIs
- * ({@code WebAuthnCeremonyService}, the credential and ceremony stores) in the following
- * work packages.</p>
+ * experimental}.</p>
  *
  * @since 00.86.00
  */

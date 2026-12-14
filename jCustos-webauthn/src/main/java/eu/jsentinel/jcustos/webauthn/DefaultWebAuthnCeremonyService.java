@@ -1,0 +1,1153 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.webauthn;
+
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.ProofUse;
+import eu.jsentinel.jcustos.audit.SecurityKeyRegistered;
+import eu.jsentinel.jcustos.audit.SecurityKeyRegistrationRejected;
+import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
+import eu.jsentinel.jcustos.audit.SecurityKeySignCountRegressed;
+import eu.jsentinel.jcustos.audit.SecurityKeySignInFailed;
+import eu.jsentinel.jcustos.audit.SecurityKeySignInSucceeded;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.CredentialCheckGate;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.bruteforce.SignInPath;
+import eu.jsentinel.jcustos.bruteforce.SignInPathDecision;
+import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
+import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.webauthn.AuthenticationRequest;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyOptions;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
+import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
+import eu.jsentinel.jcustos.credential.webauthn.RegistrationRequest;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
+import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
+import eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService;
+import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
+import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
+import eu.jsentinel.jcustos.credential.webauthn.store.CeremonySpec;
+import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.OpenedCeremony;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyStoreRefusal;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCeremonyStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
+import eu.jsentinel.jcustos.logout.SubjectId;
+
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+
+/**
+ * The implementation of {@link WebAuthnCeremonyService} - the operational entry point of the
+ * WebAuthn ceremonies (00.86.00, S4b; Architecture 2.3, 4.1, 5.1-5.4; working name of the
+ * architecture). It joins the webauthn4j verification of {@link WebAuthnCeremonies} with the
+ * stores and rules of the core:
+ *
+ * <ul>
+ *   <li><strong>Challenges</strong> live in the {@link WebAuthnCeremonyStore} (single use,
+ *       bound to tenant, binding and kind; Architecture 6.5). The binding's origin must be one
+ *       of the configured origins.</li>
+ *   <li><strong>Keys</strong> live in the {@link WebAuthnCredentialStore}; the new signature
+ *       counter is stored by compare-and-set (Architecture 6.3). A counter that went back
+ *       suspends the key ({@link KeyStatus#SUSPENDED_COUNTER_REGRESSION}) and is audited.</li>
+ *   <li><strong>The account</strong> keeps one fixed user handle in the
+ *       {@link SecurityKeyAccountStateStore}, created with the first registration.</li>
+ *   <li><strong>The rule</strong> of the account ({@link SecurityKeyRules}) decides which keys
+ *       are offered and accepted (key class), the user verification, and whether a
+ *       passwordless sign-in is allowed at all (Architecture 5.3, step 5). A rule that cannot
+ *       be decided refuses the ceremony (fail closed).</li>
+ *   <li><strong>The sign-in path</strong> {@link SignInPath#SECURITY_KEY} of the
+ *       {@link SignInPathPolicies} throttles every assertion of a known account: admission
+ *       (counter and {@code SubjectSignInGate}, so an administrative lock refuses the key as
+ *       well) before the signature is checked, the credential-check gate around the check, and
+ *       exactly one report afterwards (Architecture 5.9, 6.6). The counters are keyed on the
+ *       account id and the client address of the binding. A suspicious counter suspends the
+ *       key by compare-and-set, re-read and retried when a parallel sign-in moved the key on;
+ *       a suspension that still fails is logged as an error.</li>
+ *   <li><strong>Volume.</strong> Every ceremony start - registration, second factor, step-up
+ *       and the unauthenticated passwordless start - is admitted by the
+ *       {@link AbuseDetectionService} as {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} per
+ *       client address and globally before a challenge is stored, and reported back once
+ *       (Architecture 6.6): challenges cost memory, and the ceremony store refuses rather than
+ *       displaces when it is full. A passwordless finish names no account until its key is
+ *       found, so it is admitted as {@link AbuseAttemptType#WEBAUTHN_ASSERTION} on the client
+ *       address as well; a refusal before the signature check (unreadable response, unknown or
+ *       unusable key, key class, rule) counts there as a failure, and an assertion that
+ *       reaches the security-key path of its account gives the admission back.</li>
+ *   <li><strong>Unknown keys</strong> of a passwordless sign-in are checked against a dummy
+ *       key, so that the signature check runs whether or not the credential id exists
+ *       (Architecture 6.7). The store lookups and the rule of a known key still take their
+ *       own time; the dummy check removes the largest difference, not every one.</li>
+ *   <li><strong>Registration</strong> from a session needs a fresh proof
+ *       ({@link FreshProofCheck}, default: none is confirmed); an
+ *       {@link CeremonyKind#ENROLMENT} needs the redeemed link confirmed by the
+ *       {@link EnrolmentLinkStore}.</li>
+ *   <li><strong>Audit</strong>: {@code SecurityKeyRegistered},
+ *       {@code SecurityKeyRegistrationRejected}, {@code SecurityKeySignInSucceeded},
+ *       {@code SecurityKeySignInFailed}, {@code SecurityKeySignCountRegressed} and
+ *       {@code SecurityKeyRequirementUnmet}, with the session reference of the binding
+ *       ({@link CeremonyBinding#sessionRef()}: the {@code SessionRef} of the HTTP session id
+ *       when the adapter binds to it, the same reference as the login, rotation and
+ *       invalidation events of that session) - never a credential id, a challenge or client
+ *       data (Architecture 6.8, 6.9).</li>
+ * </ul>
+ *
+ * <p><strong>One tenant per instance.</strong> The finishing calls of the SPI carry no tenant,
+ * so an instance serves exactly one tenant ({@link Builder#tenant(TenantId)}, default
+ * {@link TenantId#DEFAULT}) and refuses requests of another one with
+ * {@link CeremonyError.AccountRefused}.</p>
+ *
+ * <p>The precise reason of a refusal is returned as {@link CeremonyError}; an adapter reduces
+ * every failed assertion to {@link CeremonyError#ASSERTION_REJECTED} towards the user
+ * (Architecture 6.7). No exception of webauthn4j or of a store leaves this class: a failing
+ * store is {@link CeremonyError.Unavailable}.</p>
+ *
+ * <p>Thread-safe as far as the stores are.</p>
+ *
+ * @since 00.86.00
+ */
+@ExperimentalJCustosApi
+public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonyService, HasLogger {
+
+  /** The label a newly registered key receives until its holder renames it. */
+  public static final String DEFAULT_LABEL = "Security key";
+
+  /** Maximum age of the proof a registration from a session needs, unless configured. */
+  public static final Duration DEFAULT_FRESH_PROOF_MAX_AGE = StepUpRequirement.DEFAULT_MAX_AGE;
+
+  /** Prefix of the {@code LoginFailed} reason of a refused assertion. */
+  static final String FAILURE_REASON_PREFIX = SignInPath.SECURITY_KEY.code() + ": ";
+
+  private static final Duration MIN_RETRY_AFTER = Duration.ofSeconds(1);
+
+  /** How often a suspension that lost its compare-and-set is re-read and tried again. */
+  static final int MAX_SUSPEND_ATTEMPTS = 3;
+
+  private final WebAuthnConfiguration configuration;
+  private final WebAuthnCeremonies ceremonies;
+  private final TenantId tenant;
+  private final WebAuthnCeremonyStore ceremonyStore;
+  private final WebAuthnCredentialStore credentials;
+  private final SecurityKeyAccountStateStore accounts;
+  private final SecurityKeyRules rules;
+  private final SignInPathPolicies paths;
+  private final FreshProofCheck freshProof;
+  private final Duration freshProofMaxAge;
+  private final EnrolmentLinkStore enrolmentLinks;
+  private final Supplier<JCustosAuditService> audit;
+  private final AbuseDetectionService abuse;
+  private final Clock clock;
+  private final SecureRandom random;
+
+  private DefaultWebAuthnCeremonyService(Builder builder) {
+    this.configuration = builder.configuration;
+    this.clock = builder.clock;
+    this.random = builder.random;
+    this.ceremonies = new WebAuthnCeremonies(configuration, clock, random);
+    this.tenant = builder.tenant;
+    this.ceremonyStore = builder.ceremonyStore != null
+        ? builder.ceremonyStore
+        : new WebAuthnCeremonyStore(
+            new InMemorySingleUseTokenStore<>(configuration.maxPendingCeremonies(),
+                configuration.maxPendingPerBinding()),
+            configuration.challengeTtl(), clock, random);
+    this.credentials = builder.credentials;
+    this.accounts = builder.accounts;
+    this.rules = builder.rules;
+    this.paths = builder.paths != null
+        ? builder.paths
+        : SignInPathPolicies.of(JCustosServiceResolver.loginAttemptPolicy());
+    this.freshProof = builder.freshProof;
+    this.freshProofMaxAge = builder.freshProofMaxAge;
+    this.enrolmentLinks = builder.enrolmentLinks;
+    this.audit = builder.audit;
+    this.abuse = builder.abuse != null
+        ? builder.abuse
+        : new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(),
+            new DeferredAudit(builder.audit));
+  }
+
+  /**
+   * A builder over the stores and the rules every deployment has to choose itself.
+   *
+   * @param configuration the relying-party configuration; non-null
+   * @param credentials   the key store; non-null
+   * @param accounts      the account-state store; non-null
+   * @param rules         the effective rule of an account; non-null
+   * @return the builder
+   */
+  public static Builder builder(WebAuthnConfiguration configuration,
+                                WebAuthnCredentialStore credentials,
+                                SecurityKeyAccountStateStore accounts,
+                                SecurityKeyRules rules) {
+    return new Builder(configuration, credentials, accounts, rules);
+  }
+
+  /** @return the relying-party configuration */
+  public WebAuthnConfiguration configuration() {
+    return configuration;
+  }
+
+  /** @return the tenant this instance serves */
+  public TenantId tenant() {
+    return tenant;
+  }
+
+  /** @return the sign-in path policies that throttle the assertions */
+  public SignInPathPolicies signInPaths() {
+    return paths;
+  }
+
+  /** @return the volume throttle of the ceremony starts and of the passwordless finishes */
+  public AbuseDetectionService abuseDetection() {
+    return abuse;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // registration
+
+  @Override
+  public Result<CeremonyOptions, CeremonyError> startRegistration(RegistrationRequest request) {
+    Objects.requireNonNull(request, "request must not be null");
+    Optional<CeremonyError> refused = refuseRequest(request.tenant(), request.binding());
+    if (refused.isPresent()) {
+      return Result.failure(refused.get());
+    }
+    return throttledStart(request.binding(), request.subject(), () -> registrationStart(request));
+  }
+
+  private Result<CeremonyOptions, CeremonyError> registrationStart(RegistrationRequest request) {
+    String sessionRef = sessionRefOf(request.binding());
+    Result<EffectiveSecurityKeyRule, CeremonyError> ruled =
+        ruleOf(request.subject(), sessionRef);
+    if (ruled instanceof Result.Failure<EffectiveSecurityKeyRule, CeremonyError> failure) {
+      return Result.failure(failure.error());
+    }
+    EffectiveSecurityKeyRule rule = ruled.getOrThrow();
+    if (!rule.offersSecurityKeys()) {
+      return Result.failure(new CeremonyError.KeyClassRejected());
+    }
+    Optional<CeremonyError> admission = admitRegistration(request);
+    if (admission.isPresent()) {
+      return Result.failure(admission.get());
+    }
+    SecurityKeyAccountState state;
+    List<WebAuthnCredentialRecord> existing;
+    try {
+      Result<SecurityKeyAccountState, SecurityKeyStoreRefusal> created = accounts.createIfAbsent(
+          SecurityKeyAccountState.initial(tenant, request.subject(), configuration.rpId(),
+              UserHandle.random(random)));
+      if (created instanceof Result.Failure<SecurityKeyAccountState, SecurityKeyStoreRefusal> no) {
+        logger().warn("webauthn/account-state-refused: the account state was refused: {}",
+            no.error().code());
+        return Result.failure(new CeremonyError.Unavailable());
+      }
+      state = created.getOrThrow();
+      existing = credentials.listFor(tenant, request.subject(), configuration.rpId());
+    } catch (RuntimeException storeFailure) {
+      return unavailable("registration start", storeFailure);
+    }
+    UserVerification userVerification = rule.userVerificationRequired()
+        || !rule.mode().allowsSecondFactor()
+        ? UserVerification.REQUIRED
+        : UserVerification.PREFERRED;
+    RegistrationStart start;
+    try {
+      start = new RegistrationStart(request.binding().bindingKey(), state.userHandle(),
+          request.displayName(), request.displayName(), rule.acceptedKeys(), userVerification,
+          rule.allowsPasswordless(), existing.stream().map(SecurityKeyCredentials::of).toList());
+    } catch (IllegalArgumentException metadataServiceNotAvailable) {
+      // a key class that asks for the FIDO Metadata Service (RegistrationStart refuses it)
+      return Result.failure(new CeremonyError.AttestationRejected("mds-not-available"));
+    }
+    Set<CredentialId> excluded = existing.stream().map(WebAuthnCredentialRecord::credentialId)
+        .collect(Collectors.toUnmodifiableSet());
+    return open(CeremonySpec.registration(request.kind(), configuration.rpId(), request.subject(),
+            state.userHandle(), userVerification, rule.acceptedKeys(), excluded),
+        request.binding(), record -> ceremonies.creationOptionsJson(record.challenge(), start));
+  }
+
+  /** Fresh proof for a registration from a session; a confirmed link for an enrolment. */
+  private Optional<CeremonyError> admitRegistration(RegistrationRequest request) {
+    if (request.kind() == CeremonyKind.REGISTRATION) {
+      boolean fresh;
+      try {
+        fresh = freshProof.hasFreshProof(tenant, request.subject(), request.binding(),
+            freshProofMaxAge, clock.instant());
+      } catch (RuntimeException checkFailure) {
+        logger().warn("webauthn/fresh-proof-unavailable: {}", checkFailure.getClass().getName());
+        fresh = false;
+      }
+      return fresh
+          ? Optional.empty()
+          : Optional.of(new CeremonyError.FreshProofRequired(freshProofMaxAge));
+    }
+    if (enrolmentLinks == null) {
+      logger().warn("webauthn/enrolment-not-configured: an enrolment was requested, but no "
+          + "enrolment-link store is configured");
+      return Optional.of(new CeremonyError.Unavailable());
+    }
+    try {
+      return enrolmentLinks.confirmsRedemption(request.enrolmentLink().orElseThrow(),
+          configuration.rpId())
+          ? Optional.empty()
+          : Optional.of(new CeremonyError.EnrolmentLinkRejected());
+    } catch (RuntimeException storeFailure) {
+      logger().warn("webauthn/enrolment-link-unavailable: {}", storeFailure.getClass().getName());
+      return Optional.of(new CeremonyError.Unavailable());
+    }
+  }
+
+  @Override
+  public Result<WebAuthnCredentialRecord, CeremonyError> finishRegistration(CeremonyId id,
+                                                                            String credentialJson,
+                                                                            CeremonyBinding binding) {
+    Objects.requireNonNull(id, "id must not be null");
+    Objects.requireNonNull(credentialJson, "credentialJson must not be null");
+    Objects.requireNonNull(binding, "binding must not be null");
+    if (!originAllowed(binding)) {
+      return Result.failure(new CeremonyError.OriginRejected());
+    }
+    Result<CeremonyRecord, CeremonyError> consumed =
+        consume(id, binding, CeremonyKind.REGISTRATION, CeremonyKind.ENROLMENT);
+    if (consumed instanceof Result.Failure<CeremonyRecord, CeremonyError> failure) {
+      return Result.failure(failure.error());
+    }
+    CeremonyRecord record = consumed.getOrThrow();
+    SubjectId subject = record.subject().orElseThrow();
+    String sessionRef = sessionRefOf(binding);
+    Result<SecurityKeyCredential, CeremonyError> verified =
+        ceremonies.verifyRegistration(pending(record, binding), credentialJson);
+    if (verified instanceof Result.Failure<SecurityKeyCredential, CeremonyError> failure) {
+      publish(new SecurityKeyRegistrationRejected(clock.instant(), subject.value(),
+          failure.error().code(), null, sessionRef));
+      return Result.failure(failure.error());
+    }
+    SecurityKeyCredential key = verified.getOrThrow();
+    WebAuthnCredentialRecord stored = SecurityKeyCredentials.toRecord(tenant, subject, key,
+        DEFAULT_LABEL);
+    Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> added;
+    try {
+      added = credentials.add(stored);
+    } catch (RuntimeException storeFailure) {
+      return unavailable("registration finish", storeFailure);
+    }
+    if (added instanceof Result.Failure<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> no) {
+      CeremonyError error = no.error() instanceof SecurityKeyStoreRefusal.Duplicate
+          ? new CeremonyError.DuplicateCredential()
+          : new CeremonyError.Unavailable();
+      publish(new SecurityKeyRegistrationRejected(clock.instant(), subject.value(), error.code(),
+          aaguidText(key.aaguid()), sessionRef));
+      return Result.failure(error);
+    }
+    WebAuthnCredentialRecord result = added.getOrThrow();
+    publish(new SecurityKeyRegistered(clock.instant(), subject.value(), result.keyRef(),
+        aaguidText(result.aaguid()), result.attestationFormat(), result.attestationTrust(),
+        result.backupEligible(), result.label(), sessionRef));
+    return Result.success(result);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // authentication
+
+  @Override
+  public Result<CeremonyOptions, CeremonyError> startAuthentication(AuthenticationRequest request) {
+    Objects.requireNonNull(request, "request must not be null");
+    Optional<CeremonyError> refused = refuseRequest(request.tenant(), request.binding());
+    if (refused.isPresent()) {
+      return Result.failure(refused.get());
+    }
+    SubjectId subject = switch (request) {
+      case AuthenticationRequest.SecondFactor secondFactor -> secondFactor.subject();
+      case AuthenticationRequest.StepUp stepUp -> stepUp.subject();
+      case AuthenticationRequest.Passwordless ignored -> null;
+    };
+    if (subject == null) {
+      // Architecture 5.3 step 1, 6.6: nobody is signed in yet - the volume throttle per client
+      // address and globally is the only bound besides the capacity of the ceremony store
+      return throttledStart(request.binding(), null,
+          () -> open(CeremonySpec.passwordless(configuration.rpId()), request.binding(),
+              record -> ceremonies.requestOptionsJson(record.challenge(), List.of(),
+                  UserVerification.REQUIRED)));
+    }
+    return throttledStart(request.binding(), subject,
+        () -> namedAuthenticationStart(request, subject));
+  }
+
+  private Result<CeremonyOptions, CeremonyError> namedAuthenticationStart(
+      AuthenticationRequest request, SubjectId subject) {
+    Result<EffectiveSecurityKeyRule, CeremonyError> ruled =
+        ruleOf(subject, sessionRefOf(request.binding()));
+    if (ruled instanceof Result.Failure<EffectiveSecurityKeyRule, CeremonyError> failure) {
+      return Result.failure(failure.error());
+    }
+    EffectiveSecurityKeyRule rule = ruled.getOrThrow();
+    UserVerification userVerification;
+    if (request instanceof AuthenticationRequest.StepUp stepUp) {
+      if (!rule.offersSecurityKeys()) {
+        return Result.failure(new CeremonyError.KeyClassRejected());
+      }
+      userVerification = rule.userVerificationRequired()
+          ? UserVerification.REQUIRED
+          : stepUp.userVerification();
+    } else {
+      if (!rule.acceptsSecondFactor(SecondFactorKind.SECURITY_KEY)) {
+        return Result.failure(new CeremonyError.KeyClassRejected());
+      }
+      userVerification = rule.userVerificationRequiredFor(false)
+          ? UserVerification.REQUIRED
+          : UserVerification.PREFERRED;
+    }
+    Optional<SecurityKeyAccountState> state;
+    List<WebAuthnCredentialRecord> usable;
+    try {
+      state = accounts.find(tenant, subject, configuration.rpId());
+      usable = credentials.listFor(tenant, subject, configuration.rpId()).stream()
+          .filter(key -> StoreSecondFactorInventorySource.accepts(rule.acceptedKeys(), key))
+          .toList();
+    } catch (RuntimeException storeFailure) {
+      return unavailable("sign-in start", storeFailure);
+    }
+    if (state.isEmpty() || usable.isEmpty()) {
+      // allowCredentials only for an account that passed its first factor (6.7); an account
+      // without a usable key has nothing to offer
+      return Result.failure(new CeremonyError.CredentialUnknown());
+    }
+    Set<CredentialId> allowed = usable.stream().map(WebAuthnCredentialRecord::credentialId)
+        .collect(Collectors.toUnmodifiableSet());
+    List<SecurityKeyCredential> descriptors = usable.stream().map(SecurityKeyCredentials::of).toList();
+    UserVerification requirement = userVerification;
+    return open(CeremonySpec.signIn(request.kind(), configuration.rpId(), subject,
+            state.get().userHandle(), requirement, allowed),
+        request.binding(),
+        record -> ceremonies.requestOptionsJson(record.challenge(), descriptors, requirement));
+  }
+
+  @Override
+  public Result<VerifiedAssertion, CeremonyError> finishAuthentication(CeremonyId id,
+                                                                       String credentialJson,
+                                                                       CeremonyBinding binding) {
+    Objects.requireNonNull(id, "id must not be null");
+    Objects.requireNonNull(credentialJson, "credentialJson must not be null");
+    Objects.requireNonNull(binding, "binding must not be null");
+    if (!originAllowed(binding)) {
+      return Result.failure(new CeremonyError.OriginRejected());
+    }
+    Result<CeremonyRecord, CeremonyError> consumed = consume(id, binding,
+        CeremonyKind.SECOND_FACTOR, CeremonyKind.PASSWORDLESS, CeremonyKind.STEP_UP);
+    if (consumed instanceof Result.Failure<CeremonyRecord, CeremonyError> failure) {
+      return Result.failure(failure.error());
+    }
+    CeremonyRecord record = consumed.getOrThrow();
+    ProofUse use = useOf(record.kind());
+    String sessionRef = sessionRefOf(binding);
+    String clientAddress = binding.clientAddress().orElse(null);
+    if (record.kind() != CeremonyKind.PASSWORDLESS) {
+      return beforeSignature(record, credentialJson, binding, use, sessionRef).fold(
+          checked -> verifyThrottled(record, binding, checked.assertion(), checked.key(), use,
+              sessionRef),
+          refusal -> Result.failure(refusal.error()));
+    }
+    // Architecture 5.3 step 1: no account is known before the key is found, so whatever is
+    // refused before the signature check counts on the client address
+    AbuseAttemptContext anonymous = abuseAttempt(AbuseAttemptType.WEBAUTHN_ASSERTION, null,
+        binding);
+    Optional<CeremonyError> throttled = admitAbuse(anonymous);
+    if (throttled.isPresent()) {
+      return failed(throttled.get(), null, null, use, clientAddress, sessionRef);
+    }
+    Result<Checked, Refusal> checked;
+    try {
+      checked = beforeSignature(record, credentialJson, binding, use, sessionRef);
+    } catch (RuntimeException | Error unexpected) {
+      giveBackAbuse(anonymous);
+      throw unexpected;
+    }
+    if (checked instanceof Result.Failure<Checked, Refusal> refused) {
+      if (refused.error().counted()) {
+        completeAbuse(anonymous, AttemptOutcome.FAILURE);
+      } else {
+        giveBackAbuse(anonymous);
+      }
+      return Result.failure(refused.error().error());
+    }
+    // the account is known: from here on its security-key path counts the attempt
+    giveBackAbuse(anonymous);
+    Checked ready = checked.getOrThrow();
+    return verifyThrottled(record, binding, ready.assertion(), ready.key(), use, sessionRef);
+  }
+
+  /** An assertion whose key was found, belongs to the ceremony and fits the account's rule. */
+  private record Checked(WebAuthnCeremonies.ParsedAssertion assertion,
+                         WebAuthnCredentialRecord key) {
+  }
+
+  /**
+   * A refusal before the signature check, already audited.
+   *
+   * @param error   the reason
+   * @param counted whether it is a verdict on the presented assertion (counted on the client
+   *                address of a passwordless sign-in), or an outage that is not
+   */
+  private record Refusal(CeremonyError error, boolean counted) {
+  }
+
+  /**
+   * Everything before the signature check: parse the response, find the key it names, check
+   * that it belongs to the ceremony, is usable, and fits the rule of its account.
+   */
+  private Result<Checked, Refusal> beforeSignature(CeremonyRecord record, String credentialJson,
+                                                   CeremonyBinding binding, ProofUse use,
+                                                   String sessionRef) {
+    String clientAddress = binding.clientAddress().orElse(null);
+    String named = record.subject().map(SubjectId::value).orElse(null);
+    Result<WebAuthnCeremonies.ParsedAssertion, CeremonyError> parsed =
+        ceremonies.parseAssertion(credentialJson);
+    if (parsed instanceof Result.Failure<WebAuthnCeremonies.ParsedAssertion, CeremonyError> no) {
+      return refused(no.error(), named, null, use, clientAddress, sessionRef);
+    }
+    WebAuthnCeremonies.ParsedAssertion assertion = parsed.getOrThrow();
+    String keyRef = assertion.credentialId().reference();
+    Optional<WebAuthnCredentialRecord> found;
+    try {
+      found = credentials.find(tenant, configuration.rpId(), assertion.credentialId());
+    } catch (RuntimeException storeFailure) {
+      return Result.failure(new Refusal(unavailableError("sign-in finish", storeFailure), false));
+    }
+    if (found == null || found.isEmpty()
+        || record.subject().filter(expected -> !expected.equals(found.get().subject())).isPresent()) {
+      if (record.kind() == CeremonyKind.PASSWORDLESS) {
+        checkAgainstDummy(record, binding, assertion);
+      }
+      return refused(new CeremonyError.CredentialUnknown(), named, keyRef, use, clientAddress,
+          sessionRef);
+    }
+    WebAuthnCredentialRecord key = found.get();
+    SubjectId subject = key.subject();
+    if (!key.usable()) {
+      return refused(new CeremonyError.CredentialNotUsable(key.status()), subject.value(), keyRef,
+          use, clientAddress, sessionRef);
+    }
+    Result<EffectiveSecurityKeyRule, CeremonyError> ruled = ruleOf(subject, sessionRef);
+    if (ruled instanceof Result.Failure<EffectiveSecurityKeyRule, CeremonyError> no) {
+      return refused(no.error(), subject.value(), keyRef, use, clientAddress, sessionRef);
+    }
+    EffectiveSecurityKeyRule rule = ruled.getOrThrow();
+    if (record.kind() == CeremonyKind.PASSWORDLESS && !rule.allowsPasswordless()) {
+      publish(new SecurityKeyRequirementUnmet(clock.instant(), subject.value(), null,
+          SecurityKeyRequirementUnmet.Reason.MODE_NOT_ALLOWED, sessionRef));
+      return refused(new CeremonyError.KeyClassRejected(), subject.value(), keyRef, use,
+          clientAddress, sessionRef);
+    }
+    if (!StoreSecondFactorInventorySource.accepts(rule.acceptedKeys(), key)) {
+      return refused(new CeremonyError.KeyClassRejected(), subject.value(), keyRef, use,
+          clientAddress, sessionRef);
+    }
+    return Result.success(new Checked(assertion, key));
+  }
+
+  private Result<Checked, Refusal> refused(CeremonyError error, String subjectId, String keyRef,
+                                           ProofUse use, String clientAddress,
+                                           String sessionRef) {
+    failed(error, subjectId, keyRef, use, clientAddress, sessionRef);
+    return Result.failure(new Refusal(error, !(error instanceof CeremonyError.Unavailable)));
+  }
+
+  /**
+   * Architecture 6.7: an unknown credential id of a passwordless sign-in is checked against a
+   * dummy key with the same signature check as a stored one, inside the credential-check gate
+   * of the security-key path. Its outcome is discarded; a deferred gate skips it.
+   */
+  private void checkAgainstDummy(CeremonyRecord record, CeremonyBinding binding,
+                                 WebAuthnCeremonies.ParsedAssertion assertion) {
+    try {
+      CredentialCheckGate.Admission entry =
+          paths.credentialCheckGate(SignInPath.SECURITY_KEY).enter();
+      if (entry instanceof CredentialCheckGate.Admission.Entered entered) {
+        try (entered) {
+          ceremonies.verifyAgainstDummyKey(pending(record, binding), assertion);
+        }
+      }
+    } catch (RuntimeException dummyFailure) {
+      logger().debug("webauthn: the dummy check failed: {}", dummyFailure.getClass().getName());
+    }
+  }
+
+  /** Admission on the security-key path, the signature check inside the gate, one report. */
+  private Result<VerifiedAssertion, CeremonyError> verifyThrottled(
+      CeremonyRecord record, CeremonyBinding binding, WebAuthnCeremonies.ParsedAssertion assertion,
+      WebAuthnCredentialRecord key, ProofUse use, String sessionRef) {
+    SubjectId subject = key.subject();
+    String clientAddress = binding.clientAddress().orElse(null);
+    LoginAttemptContext attempt = LoginAttemptContext.now(subject.value(), clientAddress, null);
+    SignInPathDecision admission;
+    try {
+      admission = paths.admit(SignInPath.SECURITY_KEY, attempt, tenant, subject);
+    } catch (RuntimeException counterFailure) {
+      return unavailable("sign-in admission", counterFailure);
+    }
+    if (!admission.admitted()) {
+      return failed(refusalOf(admission), subject.value(), key.keyRef(), use, clientAddress,
+          sessionRef);
+    }
+    CredentialCheckGate.Admission entry;
+    try {
+      entry = paths.credentialCheckGate(SignInPath.SECURITY_KEY).enter();
+    } catch (RuntimeException gateFailure) {
+      giveBack(attempt);
+      return unavailable("credential-check gate", gateFailure);
+    }
+    if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
+      giveBack(attempt);
+      return Result.failure(new CeremonyError.Throttled(atLeastOneSecond(deferred.retryAfter())));
+    }
+    Result<eu.jsentinel.jcustos.webauthn.VerifiedAssertion, CeremonyError> verified;
+    try (CredentialCheckGate.Admission.Entered ignored =
+             (CredentialCheckGate.Admission.Entered) entry) {
+      verified = ceremonies.verifyAssertion(pending(record, binding), assertion,
+          SecurityKeyCredentials.of(key));
+    } catch (RuntimeException checkFailure) {
+      giveBack(attempt);
+      return unavailable("signature check", checkFailure);
+    }
+    if (verified instanceof Result.Failure<eu.jsentinel.jcustos.webauthn.VerifiedAssertion, CeremonyError> no) {
+      CeremonyError error = no.error();
+      if (error instanceof CeremonyError.SignCountRegressed) {
+        suspend(key, assertion.signCount(), sessionRef);
+      }
+      try {
+        paths.recordFailure(SignInPath.SECURITY_KEY, attempt, FAILURE_REASON_PREFIX + error.code());
+      } catch (RuntimeException counterFailure) {
+        logger().warn("webauthn/counter-failed: the failure could not be counted: {}",
+            counterFailure.getClass().getName());
+      }
+      return failed(error, subject.value(), key.keyRef(), use, clientAddress, sessionRef);
+    }
+    eu.jsentinel.jcustos.webauthn.VerifiedAssertion ok = verified.getOrThrow();
+    SecurityKeyCredential after = ok.credential();
+    Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> updated;
+    try {
+      updated = credentials.update(key, key.afterAssertion(after.signCount(),
+          after.backupState() && key.backupEligible(), ok.at()));
+    } catch (RuntimeException storeFailure) {
+      giveBack(attempt);
+      return unavailable("counter update", storeFailure);
+    }
+    if (updated instanceof Result.Failure<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> no) {
+      // a parallel sign-in moved the key on, or it was removed: fail closed, nothing counted
+      logger().warn("webauthn/counter-update-refused: the key {} was not updated: {}",
+          key.keyRef(), no.error().code());
+      giveBack(attempt);
+      return Result.failure(new CeremonyError.Unavailable());
+    }
+    SignInPathDecision confirmed;
+    try {
+      confirmed = paths.confirmSuccess(SignInPath.SECURITY_KEY, attempt, tenant, subject);
+    } catch (RuntimeException counterFailure) {
+      return unavailable("sign-in confirmation", counterFailure);
+    }
+    if (!confirmed.admitted()) {
+      return failed(refusalOf(confirmed), subject.value(), key.keyRef(), use, clientAddress,
+          sessionRef);
+    }
+    publish(new SecurityKeySignInSucceeded(ok.at(), subject.value(), key.keyRef(), use,
+        ok.userVerified(), sessionRef));
+    return Result.success(new VerifiedAssertion(tenant, subject, key.credentialId(), record.kind(),
+        ok.userVerified(), key.deviceBound(), ok.at()));
+  }
+
+  /**
+   * Suspends a key whose counter went back, and raises the alarm (Architecture 6.3). The
+   * suspension is a compare-and-set: when it loses against a parallel change of the key - a
+   * sign-in that moved the counter on, a renaming -, the key is read again and the suspension
+   * tried once more, at most {@value #MAX_SUSPEND_ATTEMPTS} times. A key that is gone or no
+   * longer active needs no suspension. A suspension that still fails leaves a usable key that
+   * may be a clone: it is logged as an error, besides the audit event of the regression.
+   */
+  private void suspend(WebAuthnCredentialRecord key, long presented, String sessionRef) {
+    boolean suspended = suspendWithRetry(key);
+    if (!suspended) {
+      logger().error("webauthn/suspend-failed: the key {} of a possibly cloned authenticator "
+          + "could not be suspended after {} attempts and stays usable; suspend or remove it "
+          + "by hand", key.keyRef(), MAX_SUSPEND_ATTEMPTS);
+    }
+    if (key.signCount() > 0 && presented <= key.signCount()) {
+      publish(new SecurityKeySignCountRegressed(clock.instant(), key.subject().value(),
+          key.keyRef(), key.signCount(), presented, sessionRef));
+    }
+  }
+
+  /** @return {@code true} when the key is suspended, gone or no longer active */
+  private boolean suspendWithRetry(WebAuthnCredentialRecord key) {
+    WebAuthnCredentialRecord current = key;
+    for (int attempt = 1; attempt <= MAX_SUSPEND_ATTEMPTS; attempt++) {
+      if (current.status() != KeyStatus.ACTIVE) {
+        return true;
+      }
+      try {
+        Result<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> updated = credentials.update(
+            current, current.withStatus(KeyStatus.SUSPENDED_COUNTER_REGRESSION));
+        if (updated != null && updated.isSuccess()) {
+          return true;
+        }
+        if (updated instanceof Result.Failure<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> no) {
+          logger().warn("webauthn/suspend-refused: the suspension of the key {} was refused "
+              + "(attempt {}): {}", key.keyRef(), attempt, no.error().code());
+        }
+        Optional<WebAuthnCredentialRecord> reread =
+            credentials.find(tenant, configuration.rpId(), key.credentialId());
+        if (reread == null || reread.isEmpty()) {
+          return true;
+        }
+        current = reread.get();
+      } catch (RuntimeException storeFailure) {
+        logger().warn("webauthn/suspend-failed: the key {} could not be suspended (attempt {}): "
+            + "{}", key.keyRef(), attempt, storeFailure.getClass().getName());
+      }
+    }
+    return current.status() != KeyStatus.ACTIVE;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // shared
+
+  private Optional<CeremonyError> refuseRequest(TenantId requested, CeremonyBinding binding) {
+    if (!tenant.equals(requested)) {
+      logger().warn("webauthn/foreign-tenant: a ceremony for another tenant was refused");
+      return Optional.of(new CeremonyError.AccountRefused());
+    }
+    if (!originAllowed(binding)) {
+      return Optional.of(new CeremonyError.OriginRejected());
+    }
+    return Optional.empty();
+  }
+
+  /** The adapter's origin must be one of the configured origins, compared exactly (6.1). */
+  private boolean originAllowed(CeremonyBinding binding) {
+    return configuration.origins().contains(binding.origin());
+  }
+
+  private Result<EffectiveSecurityKeyRule, CeremonyError> ruleOf(SubjectId subject,
+                                                                 String sessionRef) {
+    Result<EffectiveSecurityKeyRule, String> rule;
+    try {
+      rule = rules.ruleOf(tenant, subject);
+    } catch (RuntimeException ruleFailure) {
+      rule = Result.failure("the rule source failed: " + ruleFailure.getClass().getName());
+    }
+    if (rule == null) {
+      rule = Result.failure("the rule source answered null");
+    }
+    if (rule instanceof Result.Failure<EffectiveSecurityKeyRule, String> failure) {
+      logger().warn("webauthn/rule-undecidable: the security-key rule of an account cannot be "
+          + "decided; the ceremony is refused: {}", failure.error());
+      publish(new SecurityKeyRequirementUnmet(clock.instant(), subject.value(), null,
+          SecurityKeyRequirementUnmet.Reason.POLICY_CONFLICT, sessionRef));
+      return Result.failure(new CeremonyError.AccountRefused());
+    }
+    return Result.success(rule.getOrThrow());
+  }
+
+  private Result<CeremonyOptions, CeremonyError> open(
+      CeremonySpec spec, CeremonyBinding binding,
+      Function<CeremonyRecord, String> optionsJson) {
+    Result<OpenedCeremony, CeremonyError> opened = ceremonyStore.open(tenant, binding, spec);
+    if (opened instanceof Result.Failure<OpenedCeremony, CeremonyError> failure) {
+      return Result.failure(failure.error());
+    }
+    OpenedCeremony ceremony = opened.getOrThrow();
+    return Result.success(new CeremonyOptions(ceremony.id(), optionsJson.apply(ceremony.record()),
+        ceremony.record().expiresAt()));
+  }
+
+  /**
+   * Consumes the ceremony as the first of {@code kinds} it was opened for. A presentation as
+   * another kind does not consume it ({@link WebAuthnCeremonyStore#consume}), so trying the
+   * kinds in turn uses the ceremony at most once.
+   */
+  private Result<CeremonyRecord, CeremonyError> consume(CeremonyId id, CeremonyBinding binding,
+                                                        CeremonyKind... kinds) {
+    Result<CeremonyRecord, CeremonyError> last =
+        Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
+    for (CeremonyKind kind : kinds) {
+      last = ceremonyStore.consume(tenant, id, binding, kind);
+      if (!(last instanceof Result.Failure<CeremonyRecord, CeremonyError> failure)
+          || !(failure.error() instanceof CeremonyError.ChallengeUnknownOrUsed)) {
+        return last;
+      }
+    }
+    return last;
+  }
+
+  /** The spike's view of a consumed ceremony record. */
+  private static PendingCeremony pending(CeremonyRecord record, CeremonyBinding binding) {
+    return new PendingCeremony(record.kind().isRegistration() ? CeremonyKind.REGISTRATION : record.kind(),
+        record.challenge(), binding.digest(), record.expiresAt(), record.userHandle(),
+        record.acceptedKeys().orElse(null), record.userVerification(), record.credentialIds());
+  }
+
+  private static ProofUse useOf(CeremonyKind kind) {
+    return switch (kind) {
+      case PASSWORDLESS -> ProofUse.PASSWORDLESS;
+      case STEP_UP -> ProofUse.STEP_UP;
+      default -> ProofUse.SECOND_FACTOR;
+    };
+  }
+
+  private static CeremonyError refusalOf(SignInPathDecision decision) {
+    return switch (decision) {
+      case SignInPathDecision.LockedOut lockedOut ->
+          new CeremonyError.Throttled(atLeastOneSecond(lockedOut.remaining()));
+      default -> new CeremonyError.AccountRefused();
+    };
+  }
+
+  private static Duration atLeastOneSecond(Duration duration) {
+    return duration.compareTo(MIN_RETRY_AFTER) < 0 ? MIN_RETRY_AFTER : duration;
+  }
+
+  private void giveBack(LoginAttemptContext attempt) {
+    try {
+      paths.abandonAttempt(SignInPath.SECURITY_KEY, attempt);
+    } catch (RuntimeException counterFailure) {
+      logger().warn("webauthn/counter-failed: the attempt could not be given back: {}",
+          counterFailure.getClass().getName());
+    }
+  }
+
+  private <T> Result<T, CeremonyError> failed(CeremonyError error, String subjectId, String keyRef,
+                                              ProofUse use, String clientAddress,
+                                              String sessionRef) {
+    logger().debug("webauthn: {} refused with {}", use, error.code());
+    publish(new SecurityKeySignInFailed(clock.instant(), subjectId, keyRef, use, error.code(),
+        clientAddress, sessionRef));
+    return Result.failure(error);
+  }
+
+  private <T> Result<T, CeremonyError> unavailable(String step, RuntimeException failure) {
+    return Result.failure(unavailableError(step, failure));
+  }
+
+  private CeremonyError unavailableError(String step, RuntimeException failure) {
+    logger().warn("webauthn/unavailable: {} failed, the ceremony is refused: {}", step,
+        failure.getClass().getName());
+    return new CeremonyError.Unavailable();
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // volume throttle (Architecture 6.6)
+
+  /**
+   * Runs a ceremony start behind the volume throttle: admitted as
+   * {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} before anything is read or stored, and
+   * reported back exactly once - completed when it produced an outcome, given back when the
+   * throttle asked for a check this service cannot perform.
+   */
+  private Result<CeremonyOptions, CeremonyError> throttledStart(
+      CeremonyBinding binding, SubjectId subject,
+      Supplier<Result<CeremonyOptions, CeremonyError>> start) {
+    AbuseAttemptContext attempt = abuseAttempt(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
+        subject, binding);
+    Optional<CeremonyError> throttled = admitAbuse(attempt);
+    if (throttled.isPresent()) {
+      logger().debug("webauthn: a ceremony start was throttled");
+      return Result.failure(throttled.get());
+    }
+    AttemptOutcome outcome = AttemptOutcome.FAILURE;
+    try {
+      Result<CeremonyOptions, CeremonyError> started = start.get();
+      if (started.isSuccess()) {
+        outcome = AttemptOutcome.SUCCESS;
+      }
+      return started;
+    } finally {
+      completeAbuse(attempt, outcome);
+    }
+  }
+
+  private AbuseAttemptContext abuseAttempt(AbuseAttemptType type, SubjectId subject,
+                                           CeremonyBinding binding) {
+    return new AbuseAttemptContext(type, Optional.ofNullable(subject).map(SubjectId::value),
+        binding.clientAddress().filter(address -> !address.isBlank()), tenant, clock.instant());
+  }
+
+  /**
+   * Admits an attempt. A block refuses it; a demanded additional check - which no ceremony can
+   * perform - gives it back and refuses it; a delay lets it pass, as the other admitted flows
+   * of the core do. A throttle that fails refuses (fail closed).
+   *
+   * @return the refusal, or empty when the attempt is admitted and must be reported back
+   */
+  private Optional<CeremonyError> admitAbuse(AbuseAttemptContext attempt) {
+    AbuseDecision decision;
+    try {
+      decision = abuse.admit(attempt);
+    } catch (RuntimeException throttleFailure) {
+      return Optional.of(unavailableError("volume admission", throttleFailure));
+    }
+    return switch (decision) {
+      case AbuseDecision.Block block ->
+          Optional.of(new CeremonyError.Throttled(atLeastOneSecond(block.retryAfter())));
+      case AbuseDecision.RequireAdditionalCheck ignored -> {
+        giveBackAbuse(attempt);
+        yield Optional.of(new CeremonyError.Throttled(MIN_RETRY_AFTER));
+      }
+      case null -> Optional.of(new CeremonyError.Unavailable());
+      default -> Optional.empty();
+    };
+  }
+
+  private void completeAbuse(AbuseAttemptContext attempt, AttemptOutcome outcome) {
+    try {
+      abuse.complete(attempt, outcome);
+    } catch (RuntimeException throttleFailure) {
+      logger().warn("webauthn/throttle-failed: an attempt could not be reported: {}",
+          throttleFailure.getClass().getName());
+    }
+  }
+
+  private void giveBackAbuse(AbuseAttemptContext attempt) {
+    try {
+      abuse.abandon(attempt);
+    } catch (RuntimeException throttleFailure) {
+      logger().warn("webauthn/throttle-failed: an attempt could not be given back: {}",
+          throttleFailure.getClass().getName());
+    }
+  }
+
+  private void publish(AuditEvent event) {
+    try {
+      audit.get().publish(event);
+    } catch (RuntimeException auditFailure) {
+      logger().warn("webauthn/audit-failed: {} could not be audited: {}",
+          event.getClass().getSimpleName(), auditFailure.getClass().getName());
+    }
+  }
+
+  /** Architecture 6.9: the reference of the session, without the scope within it. */
+  private static String sessionRefOf(CeremonyBinding binding) {
+    return binding.sessionRef();
+  }
+
+  /**
+   * The audit sink of the default volume throttle: resolved on every call, as the service
+   * resolves its own sink, so that a sink registered after the service was built is used.
+   */
+  private record DeferredAudit(Supplier<JCustosAuditService> sink)
+      implements JCustosAuditService {
+
+    @Override
+    public void publish(AuditEvent event) {
+      sink.get().publish(event);
+    }
+
+    @Override
+    public List<AuditEvent> query(AuditQuery query) {
+      return sink.get().query(query);
+    }
+  }
+
+  private static String aaguidText(Optional<UUID> aaguid) {
+    return aaguid.map(UUID::toString).orElse(null);
+  }
+
+  /**
+   * Builds a {@link DefaultWebAuthnCeremonyService}. Not thread-safe; build once at start-up.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static final class Builder {
+
+    private final WebAuthnConfiguration configuration;
+    private final WebAuthnCredentialStore credentials;
+    private final SecurityKeyAccountStateStore accounts;
+    private final SecurityKeyRules rules;
+    private TenantId tenant = TenantId.DEFAULT;
+    private WebAuthnCeremonyStore ceremonyStore;
+    private SignInPathPolicies paths;
+    private FreshProofCheck freshProof = FreshProofCheck.refuseAll();
+    private Duration freshProofMaxAge = DEFAULT_FRESH_PROOF_MAX_AGE;
+    private EnrolmentLinkStore enrolmentLinks;
+    private Supplier<JCustosAuditService> audit = JCustosServiceResolver::securityAuditService;
+    private AbuseDetectionService abuse;
+    private Clock clock = Clock.systemUTC();
+    private SecureRandom random = new SecureRandom();
+
+    private Builder(WebAuthnConfiguration configuration, WebAuthnCredentialStore credentials,
+                    SecurityKeyAccountStateStore accounts, SecurityKeyRules rules) {
+      this.configuration = Objects.requireNonNull(configuration, "configuration must not be null");
+      this.credentials = Objects.requireNonNull(credentials, "credentials must not be null");
+      this.accounts = Objects.requireNonNull(accounts, "accounts must not be null");
+      this.rules = Objects.requireNonNull(rules, "rules must not be null");
+    }
+
+    /**
+     * @param tenant the tenant this instance serves; default {@link TenantId#DEFAULT}
+     * @return this builder
+     */
+    public Builder tenant(TenantId tenant) {
+      this.tenant = Objects.requireNonNull(tenant, "tenant must not be null");
+      return this;
+    }
+
+    /**
+     * @param store the challenge store - in a cluster one over a shared
+     *              {@code SingleUseTokenStore}; default an in-memory store with the capacity
+     *              and lifetime of the configuration
+     * @return this builder
+     */
+    public Builder ceremonyStore(WebAuthnCeremonyStore store) {
+      this.ceremonyStore = Objects.requireNonNull(store, "store must not be null");
+      return this;
+    }
+
+    /**
+     * The sign-in path policies. <strong>Configure them</strong> with the account gate of the
+     * application: the default asks no account gate, so an administratively locked or
+     * disabled account still signs in with its key unless the application refuses it
+     * elsewhere (for example in the {@code SubjectLookup} of the Vaadin passkey button).
+     *
+     * <pre>{@code
+     * .signInPaths(SignInPathPolicies.builder(JCustosServiceResolver.loginAttemptPolicy())
+     *     .signInGate(new CredentialStatusSignInGate(credentialStore))
+     *     .build())
+     * }</pre>
+     *
+     * @param paths the sign-in path policies; default
+     *              {@code SignInPathPolicies.of(JCustosServiceResolver.loginAttemptPolicy())},
+     *              which throttles the security-key path in memory and asks no account gate
+     *              ({@link SignInPathPolicies#hasAccountAwareSignInGate()} is {@code false})
+     * @return this builder
+     */
+    public Builder signInPaths(SignInPathPolicies paths) {
+      this.paths = Objects.requireNonNull(paths, "paths must not be null");
+      return this;
+    }
+
+    /**
+     * @param check  the fresh-proof check of a registration from a session; default
+     *               {@link FreshProofCheck#refuseAll()}
+     * @param maxAge the maximum age of the proof; positive; default
+     *               {@link #DEFAULT_FRESH_PROOF_MAX_AGE}
+     * @return this builder
+     */
+    public Builder freshProof(FreshProofCheck check, Duration maxAge) {
+      this.freshProof = Objects.requireNonNull(check, "check must not be null");
+      Objects.requireNonNull(maxAge, "maxAge must not be null");
+      if (maxAge.isZero() || maxAge.isNegative()) {
+        throw new IllegalArgumentException("maxAge must be positive");
+      }
+      this.freshProofMaxAge = maxAge;
+      return this;
+    }
+
+    /**
+     * @param store the enrolment-link store that confirms the link of an
+     *              {@link CeremonyKind#ENROLMENT}; without one an enrolment is refused
+     * @return this builder
+     */
+    public Builder enrolmentLinks(EnrolmentLinkStore store) {
+      this.enrolmentLinks = Objects.requireNonNull(store, "store must not be null");
+      return this;
+    }
+
+    /**
+     * @param auditService the audit sink; default the registered
+     *                     {@link JCustosServiceResolver#securityAuditService()}
+     * @return this builder
+     */
+    public Builder audit(JCustosAuditService auditService) {
+      Objects.requireNonNull(auditService, "auditService must not be null");
+      this.audit = () -> auditService;
+      return this;
+    }
+
+    /**
+     * The volume throttle of the ceremony starts ({@link AbuseAttemptType#WEBAUTHN_CEREMONY_START}
+     * per client address and globally) and of the passwordless finishes
+     * ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per client address). In a cluster, or to
+     * share the counters with the other flows of the application, pass the application's
+     * service.
+     *
+     * @param abuseDetection the throttle; default an {@link InMemoryAbuseDetectionService} of
+     *                       this instance with {@link AbuseLimitsPolicy#defaults()}
+     * @return this builder
+     */
+    public Builder abuseDetection(AbuseDetectionService abuseDetection) {
+      this.abuse = Objects.requireNonNull(abuseDetection, "abuseDetection must not be null");
+      return this;
+    }
+
+    /**
+     * @param clock the time source; default UTC system clock
+     * @return this builder
+     */
+    public Builder clock(Clock clock) {
+      this.clock = Objects.requireNonNull(clock, "clock must not be null");
+      return this;
+    }
+
+    /**
+     * @param random the source of challenges, ids and user handles
+     * @return this builder
+     */
+    public Builder random(SecureRandom random) {
+      this.random = Objects.requireNonNull(random, "random must not be null");
+      return this;
+    }
+
+    /** @return the service */
+    public DefaultWebAuthnCeremonyService build() {
+      return new DefaultWebAuthnCeremonyService(this);
+    }
+  }
+}

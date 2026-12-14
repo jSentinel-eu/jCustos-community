@@ -42,6 +42,7 @@ import com.webauthn4j.data.attestation.AttestationObject;
 import com.webauthn4j.data.attestation.authenticator.AAGUID;
 import com.webauthn4j.data.attestation.authenticator.AttestedCredentialData;
 import com.webauthn4j.data.attestation.authenticator.AuthenticatorData;
+import com.webauthn4j.data.attestation.authenticator.EC2COSEKey;
 import com.webauthn4j.data.attestation.statement.AttestationStatement;
 import com.webauthn4j.data.attestation.statement.COSEAlgorithmIdentifier;
 import com.webauthn4j.data.attestation.statement.CertificateBaseAttestationStatement;
@@ -77,10 +78,14 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.TrustAnchor;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.EnumSet;
@@ -155,6 +160,8 @@ public final class WebAuthnCeremonies implements HasLogger {
   private final Set<Origin> origins;
   private final Set<TrustAnchor> trustAnchors;
   private final WebAuthnManager anyKeyManager;
+  /** COSE form of a public key whose private half was discarded (Architecture 6.7). */
+  private final byte[] dummyCoseKey;
 
   /**
    * Ceremonies with the system clock and a default {@link SecureRandom}.
@@ -200,6 +207,23 @@ public final class WebAuthnCeremonies implements HasLogger {
         new NullCertPathTrustworthinessVerifier(),
         new DefaultSelfAttestationTrustworthinessVerifier(true),
         objectConverter);
+    this.dummyCoseKey = dummyCoseKey(objectConverter, random);
+  }
+
+  /**
+   * A P-256 public key in COSE form whose private key is thrown away at once: no assertion can
+   * ever match it.
+   */
+  private static byte[] dummyCoseKey(ObjectConverter converter, SecureRandom random) {
+    try {
+      KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+      generator.initialize(new ECGenParameterSpec("secp256r1"), random);
+      ECPublicKey publicKey = (ECPublicKey) generator.generateKeyPair().getPublic();
+      return converter.getCborConverter().writeValueAsBytes(
+          EC2COSEKey.create(publicKey, COSEAlgorithmIdentifier.ES256));
+    } catch (GeneralSecurityException noEllipticCurves) {
+      throw new IllegalStateException("EC P-256 unavailable", noEllipticCurves);
+    }
   }
 
   /**
@@ -224,10 +248,44 @@ public final class WebAuthnCeremonies implements HasLogger {
     Set<CredentialId> excluded = request.existingCredentials().stream()
         .map(SecurityKeyCredential::credentialId)
         .collect(Collectors.toUnmodifiableSet());
+    PendingCeremony ceremony = new PendingCeremony(CeremonyKind.REGISTRATION, challenge,
+        digest(request.bindingKey()), expiresAt, Optional.of(request.userHandle()), request.acceptedKeys(),
+        request.userVerification(), excluded);
+    return admit(ceremony, creationOptions(challenge, request), expiresAt);
+  }
+
+  /**
+   * The options JSON of a registration with a challenge drawn elsewhere - by the ceremony
+   * store of {@link DefaultWebAuthnCeremonyService} (S4b).
+   *
+   * @param challenge the challenge the ceremony store keeps
+   * @param request   account, requirements and excluded keys
+   * @return the {@code PublicKeyCredentialCreationOptions} as JSON
+   */
+  String creationOptionsJson(byte[] challenge, RegistrationStart request) {
+    return objectConverter.getJsonMapper().writeValueAsString(creationOptions(challenge, request));
+  }
+
+  /**
+   * The options JSON of a sign-in with a challenge drawn elsewhere - by the ceremony store of
+   * {@link DefaultWebAuthnCeremonyService} (S4b).
+   *
+   * @param challenge        the challenge the ceremony store keeps
+   * @param allowed          the allowed keys; empty for a passwordless sign-in
+   * @param userVerification the UV requirement
+   * @return the {@code PublicKeyCredentialRequestOptions} as JSON
+   */
+  String requestOptionsJson(byte[] challenge, List<SecurityKeyCredential> allowed,
+                            UserVerification userVerification) {
+    return objectConverter.getJsonMapper().writeValueAsString(
+        requestOptions(challenge, allowed, userVerification));
+  }
+
+  private PublicKeyCredentialCreationOptions creationOptions(byte[] challenge, RegistrationStart request) {
     boolean attested = request.acceptedKeys() instanceof AcceptedKeyClass.AttestedHardware;
     AuthenticationExtensionsClientInputs<RegistrationExtensionClientInput> extensions =
         new AuthenticationExtensionsClientInputs.BuilderForRegistration().setCredProps(true).build();
-    PublicKeyCredentialCreationOptions options = new PublicKeyCredentialCreationOptions(
+    return new PublicKeyCredentialCreationOptions(
         new PublicKeyCredentialRpEntity(configuration.rpId(), configuration.rpName()),
         new PublicKeyCredentialUserEntity(request.userHandle().bytes(), request.userName(), request.displayName()),
         new DefaultChallenge(challenge),
@@ -241,10 +299,18 @@ public final class WebAuthnCeremonies implements HasLogger {
         attested ? AttestationConveyancePreference.DIRECT : AttestationConveyancePreference.NONE,
         null,
         extensions);
-    PendingCeremony ceremony = new PendingCeremony(CeremonyKind.REGISTRATION, challenge,
-        digest(request.bindingKey()), expiresAt, Optional.of(request.userHandle()), request.acceptedKeys(),
-        request.userVerification(), excluded);
-    return admit(ceremony, options, expiresAt);
+  }
+
+  private PublicKeyCredentialRequestOptions requestOptions(byte[] challenge, List<SecurityKeyCredential> allowed,
+                                                           UserVerification userVerification) {
+    return new PublicKeyCredentialRequestOptions(
+        new DefaultChallenge(challenge),
+        configuration.challengeTtl().toMillis(),
+        configuration.rpId(),
+        descriptors(allowed),
+        requirement(userVerification),
+        null,
+        null);
   }
 
   /**
@@ -279,14 +345,8 @@ public final class WebAuthnCeremonies implements HasLogger {
     Set<CredentialId> allowed = request.allowed().stream()
         .map(SecurityKeyCredential::credentialId)
         .collect(Collectors.toUnmodifiableSet());
-    PublicKeyCredentialRequestOptions options = new PublicKeyCredentialRequestOptions(
-        new DefaultChallenge(challenge),
-        configuration.challengeTtl().toMillis(),
-        configuration.rpId(),
-        descriptors(request.allowed()),
-        requirement(request.userVerification()),
-        null,
-        null);
+    PublicKeyCredentialRequestOptions options = requestOptions(challenge, request.allowed(),
+        request.userVerification());
     PendingCeremony ceremony = new PendingCeremony(request.kind(), challenge, digest(request.bindingKey()),
         expiresAt, request.userHandle(), null, request.userVerification(), allowed);
     return admit(ceremony, options, expiresAt);
@@ -325,8 +385,17 @@ public final class WebAuthnCeremonies implements HasLogger {
   // ---------------------------------------------------------------------------------------
   // registration
 
-  private Result<SecurityKeyCredential, CeremonyError> verifyRegistration(PendingCeremony ceremony,
-                                                                         String credentialJson) {
+  /**
+   * Verifies a registration response against a pending ceremony that has already been taken
+   * out of its store; shared by {@link #finishRegistration} and
+   * {@link DefaultWebAuthnCeremonyService}.
+   *
+   * @param ceremony       the consumed ceremony
+   * @param credentialJson the browser's response
+   * @return the new key, or why it was refused
+   */
+  Result<SecurityKeyCredential, CeremonyError> verifyRegistration(PendingCeremony ceremony,
+                                                                 String credentialJson) {
     WebAuthnManager manager = managerFor(ceremony.acceptedKeys());
     RegistrationData data;
     try {
@@ -423,9 +492,54 @@ public final class WebAuthnCeremonies implements HasLogger {
 
   private Result<VerifiedAssertion, CeremonyError> verifyAssertion(PendingCeremony ceremony, String credentialJson,
                                                                  CredentialLookup keys) {
-    if (ceremony.kind() == CeremonyKind.REGISTRATION) {
+    if (ceremony.kind().isRegistration()) {
       return Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
     }
+    Result<ParsedAssertion, CeremonyError> parsed = parseAssertion(credentialJson);
+    if (parsed instanceof Result.Failure<ParsedAssertion, CeremonyError> refused) {
+      return Result.failure(refused.error());
+    }
+    ParsedAssertion assertion = parsed.getOrThrow();
+    CredentialId credentialId = assertion.credentialId();
+    if (ceremony.kind().namesAccount() && !ceremony.credentialIds().contains(credentialId)) {
+      return Result.failure(new CeremonyError.CredentialUnknown());
+    }
+    Optional<SecurityKeyCredential> found;
+    try {
+      found = keys.find(credentialId);
+    } catch (RuntimeException storeFailure) {
+      logger().warn("webauthn: credential lookup failed, ceremony refused: {}", storeFailure.getClass().getName());
+      return Result.failure(new CeremonyError.Unavailable());
+    }
+    if (found == null || found.isEmpty()) {
+      return Result.failure(new CeremonyError.CredentialUnknown());
+    }
+    return verifyAssertion(ceremony, assertion, found.get());
+  }
+
+  /**
+   * A parsed assertion response and the credential id it names. The webauthn4j type stays
+   * inside the module.
+   *
+   * @param data         the parsed response
+   * @param credentialId the key the authenticator used
+   */
+  record ParsedAssertion(AuthenticationData data, CredentialId credentialId) {
+
+    /** @return the signature counter the authenticator reported */
+    long signCount() {
+      return data.getAuthenticatorData().getSignCount();
+    }
+  }
+
+  /**
+   * Parses an assertion response: well-formed, complete, not from a cross-origin frame.
+   *
+   * @param credentialJson the browser's response
+   * @return the parsed response, or {@link CeremonyError.Malformed} /
+   *         {@link CeremonyError.OriginRejected}
+   */
+  Result<ParsedAssertion, CeremonyError> parseAssertion(String credentialJson) {
     AuthenticationData data;
     try {
       data = anyKeyManager.parseAuthenticationResponseJSON(credentialJson);
@@ -439,31 +553,39 @@ public final class WebAuthnCeremonies implements HasLogger {
     if (crossOrigin(data.getCollectedClientData())) {
       return Result.failure(new CeremonyError.OriginRejected());
     }
-    CredentialId credentialId;
     try {
-      credentialId = new CredentialId(data.getCredentialId());
+      return Result.success(new ParsedAssertion(data, new CredentialId(data.getCredentialId())));
     } catch (IllegalArgumentException invalid) {
       return Result.failure(new CeremonyError.Malformed());
     }
-    if (ceremony.kind() == CeremonyKind.SECOND_FACTOR && !ceremony.credentialIds().contains(credentialId)) {
+  }
+
+  /**
+   * Verifies a parsed assertion against a consumed ceremony and the stored key it names:
+   * owner, user handle, allowed keys, origin, RP ID, challenge, flags, signature and counter.
+   * A second factor and a step-up ({@linkplain CeremonyKind#namesAccount() ceremonies that name
+   * the account}) accept only the account's allowed keys.
+   *
+   * @param ceremony   the consumed ceremony; never a registration
+   * @param assertion  the parsed response
+   * @param credential the stored key the response names
+   * @return the verified assertion with the updated key, or why it was refused
+   */
+  Result<VerifiedAssertion, CeremonyError> verifyAssertion(PendingCeremony ceremony, ParsedAssertion assertion,
+                                                          SecurityKeyCredential credential) {
+    AuthenticationData data = assertion.data();
+    CredentialId credentialId = assertion.credentialId();
+    if (ceremony.kind().isRegistration()) {
+      return Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
+    }
+    if (ceremony.kind().namesAccount() && !ceremony.credentialIds().contains(credentialId)) {
       return Result.failure(new CeremonyError.CredentialUnknown());
     }
-    Optional<SecurityKeyCredential> found;
-    try {
-      found = keys.find(credentialId);
-    } catch (RuntimeException storeFailure) {
-      logger().warn("webauthn: credential lookup failed, ceremony refused: {}", storeFailure.getClass().getName());
-      return Result.failure(new CeremonyError.Unavailable());
-    }
-    if (found == null || found.isEmpty()) {
-      return Result.failure(new CeremonyError.CredentialUnknown());
-    }
-    SecurityKeyCredential credential = found.get();
     if (!credential.rpId().equals(configuration.rpId()) || !credential.credentialId().equals(credentialId)) {
       return Result.failure(new CeremonyError.CredentialUnknown());
     }
     byte[] responseUserHandle = data.getUserHandle();
-    if (ceremony.kind() == CeremonyKind.SECOND_FACTOR) {
+    if (ceremony.kind().namesAccount()) {
       // The key must belong to the account whose password was accepted; a user handle in the
       // response, optional for non-discoverable keys, must name the same account.
       if (!credential.userHandle().equals(ceremony.userHandle().orElseThrow())
@@ -474,7 +596,7 @@ public final class WebAuthnCeremonies implements HasLogger {
       // Passwordless: the authenticator names the account; it must be the key's owner.
       return Result.failure(new CeremonyError.CredentialUnknown());
     }
-    List<byte[]> allowCredentials = ceremony.kind() == CeremonyKind.SECOND_FACTOR
+    List<byte[]> allowCredentials = ceremony.kind().namesAccount()
         ? ceremony.credentialIds().stream().map(CredentialId::bytes).toList()
         : null;
     CredentialRecordImpl record;
@@ -504,6 +626,36 @@ public final class WebAuthnCeremonies implements HasLogger {
     SecurityKeyCredential updated = credential.afterAssertion(authenticatorData.getSignCount(),
         authenticatorData.isFlagBS(), now);
     return Result.success(new VerifiedAssertion(ceremony.kind(), updated, authenticatorData.isFlagUV(), now));
+  }
+
+  /**
+   * The check of an assertion whose credential id names no stored key (Architecture 6.7): the
+   * same verification as for a stored key, against a dummy key with the presented credential
+   * id and - when the response carries a valid one - its user handle, so that the signature
+   * check runs as it would for a key that exists. The answer is always a refusal; the caller
+   * discards it and refuses with {@link CeremonyError.CredentialUnknown}.
+   *
+   * @param ceremony  the consumed ceremony
+   * @param assertion the parsed response
+   * @return the refusal of the dummy check - with a well-formed response, a bad signature
+   */
+  Result<VerifiedAssertion, CeremonyError> verifyAgainstDummyKey(PendingCeremony ceremony,
+                                                                ParsedAssertion assertion) {
+    byte[] presented = assertion.data().getUserHandle();
+    UserHandle handle = presented != null && presented.length > 0
+        && presented.length <= UserHandle.MAX_LENGTH
+        ? new UserHandle(presented)
+        : UserHandle.random(random);
+    SecurityKeyCredential dummy = new SecurityKeyCredential(configuration.rpId(),
+        assertion.credentialId(), handle, dummyCoseKey, 0, Optional.empty(), Set.of(), "none",
+        AttestationTrust.NONE, Optional.of(Boolean.TRUE), true, false, false, clock.instant(),
+        Optional.empty());
+    Result<VerifiedAssertion, CeremonyError> result = verifyAssertion(ceremony, assertion, dummy);
+    if (result.isSuccess()) {
+      // cannot happen: nobody holds the private key; never let it pass
+      return Result.failure(new CeremonyError.CredentialUnknown());
+    }
+    return result;
   }
 
   /** Rebuilds the webauthn4j view of a stored key: attested credential data and flags. */

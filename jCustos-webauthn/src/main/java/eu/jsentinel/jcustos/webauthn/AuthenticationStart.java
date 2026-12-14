@@ -58,8 +58,8 @@ public record AuthenticationStart(CeremonyKind kind,
       throw new IllegalArgumentException("use RegistrationStart for a registration");
     }
     if (kind != CeremonyKind.SECOND_FACTOR && kind != CeremonyKind.PASSWORDLESS) {
-      // CeremonyKind moved to the core in S2b and gained STEP_UP and ENROLMENT; the spike runs
-      // only the two sign-in kinds until it is wired to WebAuthnCeremonyService.
+      // CeremonyKind moved to the core in S2b and gained STEP_UP and ENROLMENT; this spike API
+      // runs only the two sign-in kinds - a step-up runs through DefaultWebAuthnCeremonyService.
       throw new IllegalArgumentException("the spike starts second-factor and passwordless sign-ins only");
     }
     if (kind == CeremonyKind.SECOND_FACTOR) {

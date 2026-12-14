@@ -1,0 +1,701 @@
+/**
+ * Copyright © 2017 Sven Ruppert (sven.ruppert@gmail.com)
+ *
+ * Licensed under the EUPL, Version 1.2 or - as soon they will be
+ * approved by the European Commission - subsequent versions of the
+ * EUPL (the "Licence"); You may not use this work except in
+ * compliance with the Licence. You may obtain a copy of the Licence at:
+ *
+ * https://joinup.ec.europa.eu/software/page/eupl
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the Licence is distributed on an "AS IS" basis,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the Licence for the specific language governing permissions and
+ * limitations under the Licence.
+ */
+package eu.jsentinel.jcustos.webauthn;
+
+import com.svenruppert.functional.result.Result;
+import com.webauthn4j.data.attestation.authenticator.AAGUID;
+import com.webauthn4j.test.TestAttestationUtil;
+import com.webauthn4j.test.authenticator.webauthn.PackedAuthenticator;
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SecurityKeyRegistered;
+import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
+import eu.jsentinel.jcustos.audit.SecurityKeySignCountRegressed;
+import eu.jsentinel.jcustos.audit.SecurityKeySignInFailed;
+import eu.jsentinel.jcustos.audit.SecurityKeySignInSucceeded;
+import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
+import eu.jsentinel.jcustos.authorization.api.roles.InMemoryRoleAssignmentStore;
+import eu.jsentinel.jcustos.authorization.api.roles.NoopRoleHierarchy;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentKey;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDimension;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
+import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.webauthn.AuthenticationRequest;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyOptions;
+import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
+import eu.jsentinel.jcustos.credential.webauthn.RegistrationRequest;
+import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
+import eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion;
+import eu.jsentinel.jcustos.credential.webauthn.policy.RoleSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
+import eu.jsentinel.jcustos.credential.webauthn.store.InMemorySecurityKeyAccountStateStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialStore;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.SessionId;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+/**
+ * S4b - the operational entry point {@link DefaultWebAuthnCeremonyService} against the
+ * webauthn4j-test emulators and the in-memory stores of the core: registration with a fresh
+ * proof, second factor, passwordless sign-in and step-up, with the rule of the account, the
+ * sign-in path and the audit trail. Real key pairs, real signatures, real stores and policies;
+ * no mocks.
+ */
+@DisplayName("S4b - DefaultWebAuthnCeremonyService over the core stores")
+class DefaultWebAuthnCeremonyServiceTest {
+
+  private static final String RP_ID = "example.com";
+  private static final String ORIGIN = "https://example.com";
+  private static final UUID MODEL = UUID.fromString("6a1b2c3d-0000-4000-8000-00000000c0de");
+  private static final RoleName ADMIN = new RoleName("admin");
+  private static final SubjectId ALICE = SubjectId.of("alice");
+  private static final SubjectId BOB = SubjectId.of("bob");
+  private static final CeremonyBinding SESSION =
+      new CeremonyBinding("session-4711", ORIGIN, Optional.of("203.0.113.7"));
+
+  private AdjustableClock clock;
+  private InMemoryWebAuthnCredentialStore credentials;
+  private InMemorySecurityKeyAccountStateStore accounts;
+  private InMemoryRoleAssignmentStore roles;
+  private InMemoryAuthenticationAssuranceStore assurances;
+  private RecordingAudit audit;
+  private SignInPathPolicies paths;
+  private DefaultWebAuthnCeremonyService service;
+
+  @BeforeEach
+  void setUp() {
+    clock = new AdjustableClock(Instant.parse("2026-12-14T10:00:00Z"));
+    credentials = new InMemoryWebAuthnCredentialStore();
+    accounts = new InMemorySecurityKeyAccountStateStore();
+    roles = new InMemoryRoleAssignmentStore();
+    assurances = new InMemoryAuthenticationAssuranceStore();
+    audit = new RecordingAudit();
+    paths = SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy()).clock(clock).build();
+    service = builder().build();
+  }
+
+  private DefaultWebAuthnCeremonyService.Builder builder() {
+    return builder(credentials);
+  }
+
+  private DefaultWebAuthnCeremonyService.Builder builder(WebAuthnCredentialStore keyStore) {
+    SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(
+        SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.required(ADMIN, Set.of(MODEL)))));
+    return DefaultWebAuthnCeremonyService.builder(
+            WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN)
+                .attestationTrustAnchor(TestAttestationUtil.load3tierTestRootCACertificate()).build(),
+            keyStore, accounts,
+            SecurityKeyRules.of(evaluator, roles, () -> NoopRoleHierarchy.INSTANCE))
+        .signInPaths(paths)
+        .freshProof(FreshProofCheck.fromAssuranceStore(assurances,
+            binding -> Optional.of(SessionId.of(binding.sessionRef()))),
+            Duration.ofMinutes(5))
+        .audit(audit)
+        .clock(clock)
+        .random(new SecureRandom());
+  }
+
+  private static EmulatedBrowser packedKey() {
+    return new EmulatedBrowser(ORIGIN, new PackedAuthenticator(new AAGUID(MODEL)));
+  }
+
+  private void passwordProof(SubjectId subject) {
+    passwordProof(subject, SESSION);
+  }
+
+  private void passwordProof(SubjectId subject, CeremonyBinding binding) {
+    success(assurances.recordProof(SessionId.of(binding.sessionRef()),
+        TenantId.DEFAULT, subject, AuthenticationProof.password(clock.instant()), clock.instant()));
+  }
+
+  private WebAuthnCredentialRecord register(SubjectId subject, EmulatedBrowser browser) {
+    return register(subject, browser, SESSION);
+  }
+
+  private WebAuthnCredentialRecord register(SubjectId subject, EmulatedBrowser browser,
+                                            CeremonyBinding binding) {
+    passwordProof(subject, binding);
+    CeremonyOptions options = success(service.startRegistration(
+        RegistrationRequest.forAccount(TenantId.DEFAULT, subject, subject.value(), binding)));
+    return success(service.finishRegistration(options.id(), browser.create(options), binding));
+  }
+
+  private CeremonyOptions startSecondFactor(SubjectId subject) {
+    return success(service.startAuthentication(
+        new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, subject, SESSION)));
+  }
+
+  private CeremonyOptions startPasswordless() {
+    return success(service.startAuthentication(
+        new AuthenticationRequest.Passwordless(TenantId.DEFAULT, SESSION)));
+  }
+
+  private static <T, E> T success(Result<T, E> result) {
+    if (result instanceof Result.Failure<T, E> failure) {
+      fail("expected success, got " + failure.error());
+    }
+    return result.getOrThrow();
+  }
+
+  private static <T> CeremonyError failure(Result<T, CeremonyError> result) {
+    if (result instanceof Result.Failure<T, CeremonyError> failure) {
+      return failure.error();
+    }
+    return fail("expected a refusal, got " + result.getOrThrow());
+  }
+
+  @Nested
+  @DisplayName("registration (Architecture 5.1)")
+  class Registration {
+
+    @Test
+    @DisplayName("without a fresh proof in the session a registration is refused")
+    void needsAFreshProof() {
+      CeremonyError error = failure(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION)));
+      assertEquals(new CeremonyError.FreshProofRequired(Duration.ofMinutes(5)), error);
+
+      passwordProof(ALICE);
+      clock.advance(Duration.ofMinutes(6));
+      assertInstanceOf(CeremonyError.FreshProofRequired.class, failure(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION))));
+    }
+
+    @Test
+    @DisplayName("the default fresh-proof check confirms nothing (fail closed)")
+    void defaultRefusesEveryRegistration() {
+      DefaultWebAuthnCeremonyService strict = DefaultWebAuthnCeremonyService.builder(
+              service.configuration(), credentials, new InMemorySecurityKeyAccountStateStore(),
+              (tenant, subject) -> Result.failure("unused"))
+          .signInPaths(paths).audit(audit).build();
+      passwordProof(ALICE);
+      // the rule source fails first: no rule, no key
+      assertInstanceOf(CeremonyError.AccountRefused.class, failure(strict.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION))));
+    }
+
+    @Test
+    @DisplayName("a registered key is stored active, with label, owner and an audit event")
+    void storesTheKey() {
+      WebAuthnCredentialRecord key = register(ALICE, packedKey());
+
+      assertEquals(ALICE, key.subject());
+      assertEquals(KeyStatus.ACTIVE, key.status());
+      assertEquals(DefaultWebAuthnCeremonyService.DEFAULT_LABEL, key.label());
+      assertEquals(List.of(key), credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID));
+      SecurityKeyRegistered event = audit.single(SecurityKeyRegistered.class);
+      assertEquals("alice", event.subjectId());
+      assertEquals(key.keyRef(), event.keyRef());
+      assertEquals(SessionRef.of(SESSION.bindingKey()), event.sessionRef());
+    }
+
+    @Test
+    @DisplayName("the options exclude the account's keys and ask for a discoverable key when passwordless is allowed")
+    void optionsExcludeExistingKeys() {
+      WebAuthnCredentialRecord first = register(ALICE, packedKey());
+      passwordProof(ALICE);
+      CeremonyOptions options = success(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, ALICE, "alice", SESSION)));
+      JsonNode tree = packedKey().tree(options);
+      assertEquals(1, tree.get("excludeCredentials").size());
+      assertEquals(first.credentialId().toBase64Url(),
+          tree.get("excludeCredentials").get(0).get("id").asString());
+      assertEquals("required", tree.get("authenticatorSelection").get("residentKey").asString());
+    }
+  }
+
+  @Nested
+  @DisplayName("sign-in")
+  class SignIn {
+
+    @Test
+    @DisplayName("second factor: the account's key proves the account; counter stored, success audited")
+    void secondFactor() {
+      EmulatedBrowser browser = packedKey();
+      WebAuthnCredentialRecord key = register(ALICE, browser);
+      CeremonyOptions options = startSecondFactor(ALICE);
+      JsonNode tree = browser.tree(options);
+      assertEquals(1, tree.get("allowCredentials").size());
+
+      VerifiedAssertion assertion = success(service.finishAuthentication(options.id(),
+          browser.get(options), SESSION));
+
+      assertEquals(ALICE, assertion.subject());
+      assertEquals(key.credentialId(), assertion.key());
+      assertEquals(CeremonyKind.SECOND_FACTOR, assertion.kind());
+      WebAuthnCredentialRecord stored = credentials.find(TenantId.DEFAULT, RP_ID, key.credentialId())
+          .orElseThrow();
+      assertEquals(1, stored.version());
+      assertTrue(stored.lastUsedAt().isPresent());
+      assertEquals(1, audit.of(SecurityKeySignInSucceeded.class).size());
+    }
+
+    @Test
+    @DisplayName("passwordless: the discoverable key names the account")
+    void passwordless() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      CeremonyOptions options = startPasswordless();
+      assertFalse(browser.tree(options).has("allowCredentials")
+          && browser.tree(options).get("allowCredentials").size() > 0, "no keys for an anonymous sign-in");
+
+      VerifiedAssertion assertion = success(service.finishAuthentication(options.id(),
+          browser.get(options), SESSION));
+
+      assertEquals(ALICE, assertion.subject());
+      assertEquals(CeremonyKind.PASSWORDLESS, assertion.kind());
+      assertTrue(assertion.userVerified());
+    }
+
+    @Test
+    @DisplayName("passwordless is refused for an account whose rule allows the second factor only")
+    void passwordlessRefusedByTheRule() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      roles.setRoles(new RoleAssignmentKey(TenantId.DEFAULT, ALICE), Set.of(ADMIN));
+      CeremonyOptions options = startPasswordless();
+
+      CeremonyError error = failure(service.finishAuthentication(options.id(), browser.get(options),
+          SESSION));
+
+      assertInstanceOf(CeremonyError.KeyClassRejected.class, error);
+      assertEquals(SecurityKeyRequirementUnmet.Reason.MODE_NOT_ALLOWED,
+          audit.single(SecurityKeyRequirementUnmet.class).reason());
+    }
+
+    @Test
+    @DisplayName("step-up: a fresh proof with the signed-in account's key")
+    void stepUp() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      CeremonyOptions options = success(service.startAuthentication(new AuthenticationRequest.StepUp(
+          TenantId.DEFAULT, ALICE, SESSION, UserVerification.REQUIRED)));
+      assertEquals("required", browser.tree(options).get("userVerification").asString());
+
+      VerifiedAssertion assertion = success(service.finishAuthentication(options.id(),
+          browser.get(options), SESSION));
+      assertEquals(CeremonyKind.STEP_UP, assertion.kind());
+    }
+
+    @Test
+    @DisplayName("an account without a key gets no options")
+    void noKeyNoOptions() {
+      assertInstanceOf(CeremonyError.CredentialUnknown.class, failure(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, BOB, SESSION))));
+    }
+
+    @Test
+    @DisplayName("the key of another account never completes this account's second factor")
+    void foreignKeyIsRefused() {
+      EmulatedBrowser alice = packedKey();
+      EmulatedBrowser bob = packedKey();
+      register(ALICE, alice);
+      register(BOB, bob, CeremonyBinding.of("session-bob", ORIGIN));
+      CeremonyOptions options = startSecondFactor(ALICE);
+
+      // bob's authenticator answers alice's challenge with his discoverable key
+      String json = bob.get(options, node -> node.remove("allowCredentials"));
+
+      assertInstanceOf(CeremonyError.CredentialUnknown.class,
+          failure(service.finishAuthentication(options.id(), json, SESSION)));
+    }
+  }
+
+  @Nested
+  @DisplayName("challenge, binding, origin and tenant")
+  class Binding {
+
+    @Test
+    @DisplayName("a challenge is used once")
+    void singleUse() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      CeremonyOptions options = startSecondFactor(ALICE);
+      String json = browser.get(options);
+      success(service.finishAuthentication(options.id(), json, SESSION));
+      assertInstanceOf(CeremonyError.ChallengeUnknownOrUsed.class,
+          failure(service.finishAuthentication(options.id(), json, SESSION)));
+    }
+
+    @Test
+    @DisplayName("another session cannot finish the ceremony, and does not burn it")
+    void otherBinding() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      CeremonyOptions options = startSecondFactor(ALICE);
+      String json = browser.get(options);
+      assertInstanceOf(CeremonyError.BindingMismatch.class, failure(service.finishAuthentication(
+          options.id(), json, CeremonyBinding.of("session-other", ORIGIN))));
+      success(service.finishAuthentication(options.id(), json, SESSION));
+    }
+
+    @Test
+    @DisplayName("an origin outside the configuration and another tenant are refused")
+    void originAndTenant() {
+      assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT,
+              CeremonyBinding.of("session-4711", "https://evil.example.net")))));
+      assertInstanceOf(CeremonyError.AccountRefused.class, failure(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(new TenantId("other"), SESSION))));
+    }
+  }
+
+  @Nested
+  @DisplayName("sign-in path, gate and counter (Architecture 5.9, 6.3, 6.6)")
+  class Path {
+
+    @Test
+    @DisplayName("five rejected assertions lock the security-key path of the account")
+    void failuresLockThePath() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      for (int i = 0; i < 5; i++) {
+        CeremonyOptions options = startSecondFactor(ALICE);
+        assertInstanceOf(CeremonyError.SignatureInvalid.class, failure(service.finishAuthentication(
+            options.id(), browser.getWithBrokenSignature(options), SESSION)));
+      }
+      CeremonyOptions options = startSecondFactor(ALICE);
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
+          options.id(), browser.get(options), SESSION)));
+      assertEquals(6, audit.of(SecurityKeySignInFailed.class).size());
+    }
+
+    @Test
+    @DisplayName("an account the sign-in gate refuses cannot sign in with its key")
+    void gateRefuses() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      paths = SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy())
+          .signInGate((tenant, subject) -> !subject.equals(ALICE)).build();
+      service = builder().build();
+      CeremonyOptions options = startPasswordless();
+
+      assertInstanceOf(CeremonyError.AccountRefused.class, failure(service.finishAuthentication(
+          options.id(), browser.get(options), SESSION)));
+    }
+
+    @Test
+    @DisplayName("a counter that went back suspends the key and raises the alarm")
+    void counterRegressionSuspends() {
+      EmulatedBrowser browser = packedKey();
+      WebAuthnCredentialRecord key = register(ALICE, browser);
+      success(credentials.update(key, key.afterAssertion(1_000_000, false, clock.instant())));
+      CeremonyOptions options = startSecondFactor(ALICE);
+
+      assertInstanceOf(CeremonyError.SignCountRegressed.class, failure(service.finishAuthentication(
+          options.id(), browser.get(options), SESSION)));
+
+      assertEquals(KeyStatus.SUSPENDED_COUNTER_REGRESSION,
+          credentials.find(TenantId.DEFAULT, RP_ID, key.credentialId()).orElseThrow().status());
+      assertEquals(1, audit.of(SecurityKeySignCountRegressed.class).size());
+      assertInstanceOf(CeremonyError.CredentialUnknown.class, failure(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION))),
+          "a suspended key is no longer offered");
+    }
+
+    @Test
+    @DisplayName("a rule source that cannot decide refuses the ceremony (fail closed)")
+    void undecidableRule() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      DefaultWebAuthnCeremonyService broken = DefaultWebAuthnCeremonyService.builder(
+              service.configuration(), credentials, new InMemorySecurityKeyAccountStateStore(),
+              (tenant, subject) -> {
+                throw new IllegalStateException("role store down");
+              })
+          .signInPaths(paths).audit(audit).build();
+      CeremonyOptions options = broken.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, SESSION)).getOrThrow();
+
+      assertInstanceOf(CeremonyError.AccountRefused.class, failure(broken.finishAuthentication(
+          options.id(), browser.get(options), SESSION)));
+      assertEquals(SecurityKeyRequirementUnmet.Reason.POLICY_CONFLICT,
+          audit.single(SecurityKeyRequirementUnmet.class).reason());
+    }
+  }
+
+  @Nested
+  @DisplayName("volume throttle of starts and passwordless finishes (Architecture 5.3, 6.6)")
+  class Volume {
+
+    private static final String THROW_AWAY = "throw-away-";
+
+    private AbuseLimitsPolicy limit(AbuseAttemptType type, AbuseDimension dimension, int blockAt) {
+      return AbuseLimitsPolicy.builder().with(type, dimension, new AbuseLimitsPolicy.Limit(
+          Duration.ofHours(1), 0, 0, blockAt, Duration.ofSeconds(1), Duration.ofMinutes(10)))
+          .build();
+    }
+
+    private DefaultWebAuthnCeremonyService throttledBy(AbuseLimitsPolicy policy) {
+      return builder().abuseDetection(new InMemoryAbuseDetectionService(policy, audit)).build();
+    }
+
+    private Result<CeremonyOptions, CeremonyError> passwordlessIn(
+        DefaultWebAuthnCeremonyService target, String session, String address) {
+      return target.startAuthentication(new AuthenticationRequest.Passwordless(TenantId.DEFAULT,
+          new CeremonyBinding(session, ORIGIN, Optional.ofNullable(address))));
+    }
+
+    @Test
+    @DisplayName("throw-away sessions cannot open passwordless ceremonies without limit from one address")
+    void startsArePerAddress() {
+      service = throttledBy(limit(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
+          AbuseDimension.CLIENT_ADDRESS, 3));
+      for (int i = 0; i < 3; i++) {
+        success(passwordlessIn(service, THROW_AWAY + i, "198.51.100.1"));
+      }
+
+      assertInstanceOf(CeremonyError.Throttled.class,
+          failure(passwordlessIn(service, THROW_AWAY + "next", "198.51.100.1")));
+      success(passwordlessIn(service, "another-visitor", "198.51.100.2"));
+    }
+
+    @Test
+    @DisplayName("every kind of start counts: a second factor from the same address is throttled too")
+    void everyStartCounts() {
+      register(ALICE, packedKey());
+      service = throttledBy(limit(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
+          AbuseDimension.CLIENT_ADDRESS, 2));
+      success(passwordlessIn(service, THROW_AWAY + 1, "203.0.113.7"));
+      success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION)));
+
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION))));
+    }
+
+    @Test
+    @DisplayName("without a client address the global limit still bounds the starts")
+    void globalLimit() {
+      service = throttledBy(limit(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
+          AbuseDimension.GLOBAL, 2));
+      success(passwordlessIn(service, THROW_AWAY + 1, null));
+      success(passwordlessIn(service, THROW_AWAY + 2, null));
+
+      assertInstanceOf(CeremonyError.Throttled.class,
+          failure(passwordlessIn(service, THROW_AWAY + 3, "192.0.2.44")));
+    }
+
+    @Test
+    @DisplayName("the default service throttles passwordless starts per address before the ceremony store fills")
+    void defaultThrottle() {
+      DefaultWebAuthnCeremonyService defaults = DefaultWebAuthnCeremonyService.builder(
+              service.configuration(), credentials, new InMemorySecurityKeyAccountStateStore(),
+              (tenant, subject) -> Result.failure("unused"))
+          .signInPaths(paths).audit(audit).clock(clock).build();
+      int opened = 0;
+      CeremonyError refusal = null;
+      while (refusal == null && opened < 1_000) {
+        Result<CeremonyOptions, CeremonyError> started =
+            passwordlessIn(defaults, THROW_AWAY + opened, "198.51.100.9");
+        if (started instanceof Result.Failure<CeremonyOptions, CeremonyError> no) {
+          refusal = no.error();
+        } else {
+          opened++;
+        }
+      }
+
+      assertInstanceOf(CeremonyError.Throttled.class, refusal, "opened " + opened);
+      assertTrue(opened >= 100 && opened <= 120, "opened " + opened);
+      assertTrue(opened < service.configuration().maxPendingCeremonies());
+    }
+
+    @Test
+    @DisplayName("refusals before the signature check of a passwordless finish count on the client address")
+    void passwordlessRefusalsCountOnTheAddress() {
+      EmulatedBrowser alice = packedKey();
+      EmulatedBrowser stranger = packedKey();
+      register(ALICE, alice);
+      register(BOB, stranger, CeremonyBinding.of("session-bob", ORIGIN));
+      credentials.removeAllFor(TenantId.DEFAULT, BOB, RP_ID);
+      service = throttledBy(limit(AbuseAttemptType.WEBAUTHN_ASSERTION,
+          AbuseDimension.CLIENT_ADDRESS, 2));
+      // verified sign-ins give their admission back: they do not use up the address
+      for (int i = 0; i < 3; i++) {
+        CeremonyOptions options = startPasswordless();
+        success(service.finishAuthentication(options.id(), alice.get(options), SESSION));
+      }
+      for (int i = 0; i < 2; i++) {
+        CeremonyOptions options = startPasswordless();
+        assertInstanceOf(CeremonyError.CredentialUnknown.class, failure(
+            service.finishAuthentication(options.id(), stranger.get(options), SESSION)));
+      }
+
+      CeremonyOptions options = startPasswordless();
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
+          options.id(), alice.get(options), SESSION)), "the address has used up its refusals");
+      CeremonyBinding otherAddress =
+          new CeremonyBinding("session-other-address", ORIGIN, Optional.of("192.0.2.200"));
+      CeremonyOptions elsewhere = success(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, otherAddress)));
+      success(service.finishAuthentication(elsewhere.id(), alice.get(elsewhere), otherAddress));
+    }
+  }
+
+  @Nested
+  @DisplayName("session reference, dummy key and suspension (Architecture 6.3, 6.7, 6.9)")
+  class Hardening {
+
+    @Test
+    @DisplayName("the audit carries the session reference of the session, whatever scope the binding has")
+    void sessionReferenceWithoutScope() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      CeremonyBinding scoped = SESSION.withScope("vaadin|ui-3|passwordless");
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, scoped)));
+
+      success(service.finishAuthentication(options.id(), browser.get(options), scoped));
+
+      assertEquals(SessionRef.of("session-4711"),
+          audit.single(SecurityKeySignInSucceeded.class).sessionRef(),
+          "the SessionRef of the HTTP session id, as login, rotation and logout carry it");
+      assertInstanceOf(CeremonyError.BindingMismatch.class, failure(service.finishAuthentication(
+              success(service.startAuthentication(
+                  new AuthenticationRequest.Passwordless(TenantId.DEFAULT, scoped))).id(),
+              "{}", SESSION.withScope("vaadin|ui-4|passwordless"))),
+          "another scope of the same session is another binding");
+    }
+
+    @Test
+    @DisplayName("an unknown credential id is checked against a dummy key up to the signature")
+    void unknownKeyMeetsTheDummy() {
+      EmulatedBrowser stranger = packedKey();
+      register(BOB, stranger);
+      credentials.removeAllFor(TenantId.DEFAULT, BOB, RP_ID);
+      CeremonyOptions options = startPasswordless();
+      String json = stranger.get(options);
+      WebAuthnCeremonies ceremonies = new WebAuthnCeremonies(service.configuration());
+      byte[] challenge = Base64.getUrlDecoder().decode(
+          stranger.tree(options).get("challenge").asString());
+      PendingCeremony pending = new PendingCeremony(CeremonyKind.PASSWORDLESS, challenge,
+          SESSION.digest(), options.expiresAt(), Optional.empty(), null,
+          UserVerification.REQUIRED, Set.of());
+
+      Result<eu.jsentinel.jcustos.webauthn.VerifiedAssertion, CeremonyError> dummy =
+          ceremonies.verifyAgainstDummyKey(pending,
+              ceremonies.parseAssertion(json).getOrThrow());
+
+      assertInstanceOf(CeremonyError.SignatureInvalid.class, failure(dummy),
+          "the dummy check ran the signature check, as for a stored key");
+      assertInstanceOf(CeremonyError.CredentialUnknown.class, failure(
+          service.finishAuthentication(options.id(), json, SESSION)),
+          "the service still refuses the unknown key as unknown");
+    }
+
+    @Test
+    @DisplayName("a suspension that loses its compare-and-set is re-read and retried (clone stays out)")
+    void suspensionSurvivesALostRace() {
+      EmulatedBrowser browser = packedKey();
+      WebAuthnCredentialRecord key = register(ALICE, browser);
+      success(credentials.update(key, key.afterAssertion(1_000_000, false, clock.instant())));
+      AtomicBoolean raced = new AtomicBoolean();
+      // a real store; the proxy only lets a parallel sign-in move the key on first
+      WebAuthnCredentialStore racing = (WebAuthnCredentialStore) Proxy.newProxyInstance(
+          WebAuthnCredentialStore.class.getClassLoader(),
+          new Class<?>[] {WebAuthnCredentialStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("update")
+                && ((WebAuthnCredentialRecord) args[1]).status()
+                == KeyStatus.SUSPENDED_COUNTER_REGRESSION
+                && raced.compareAndSet(false, true)) {
+              WebAuthnCredentialRecord current = credentials.find(TenantId.DEFAULT, RP_ID,
+                  key.credentialId()).orElseThrow();
+              success(credentials.update(current, current.withLabel("renamed meanwhile")));
+            }
+            try {
+              return method.invoke(credentials, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      DefaultWebAuthnCeremonyService racingService = builder(racing).build();
+      CeremonyOptions options = success(racingService.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION)));
+
+      assertInstanceOf(CeremonyError.SignCountRegressed.class, failure(
+          racingService.finishAuthentication(options.id(), browser.get(options), SESSION)));
+
+      assertTrue(raced.get(), "the parallel change happened");
+      assertEquals(KeyStatus.SUSPENDED_COUNTER_REGRESSION,
+          credentials.find(TenantId.DEFAULT, RP_ID, key.credentialId()).orElseThrow().status());
+      assertEquals(1, audit.of(SecurityKeySignCountRegressed.class).size());
+    }
+  }
+
+  /** Records every audit event; a real sink, not a mock. */
+  private static final class RecordingAudit implements JCustosAuditService {
+    private final List<AuditEvent> events = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void publish(AuditEvent event) {
+      events.add(event);
+    }
+
+    @Override
+    public List<AuditEvent> query(AuditQuery query) {
+      return List.copyOf(events);
+    }
+
+    <T extends AuditEvent> List<T> of(Class<T> type) {
+      return events.stream().filter(type::isInstance).map(type::cast).toList();
+    }
+
+    <T extends AuditEvent> T single(Class<T> type) {
+      List<T> found = of(type);
+      assertEquals(1, found.size(), "expected one " + type.getSimpleName() + ": " + events);
+      return found.getFirst();
+    }
+  }
+}

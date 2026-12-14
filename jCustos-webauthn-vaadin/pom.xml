@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Copyright © 2018 Sven Ruppert (sven.ruppert@gmail.com)
+
+    Licensed under the EUPL, Version 1.2 or - as soon they will be
+    approved by the European Commission - subsequent versions of the
+    EUPL (the "Licence"); You may not use this work except in
+    compliance with the Licence. You may obtain a copy of the Licence at:
+
+    https://joinup.ec.europa.eu/software/page/eupl
+
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <parent>
+    <groupId>eu.jsentinel</groupId>
+    <artifactId>jCustos-community-parent</artifactId>
+    <version>00.86.00-SNAPSHOT</version>
+  </parent>
+  <modelVersion>4.0.0</modelVersion>
+
+  <artifactId>jCustos-webauthn-vaadin</artifactId>
+  <name>jCustos WebAuthn — Vaadin adapter</name>
+  <description>
+    00.86.00 opt-in module: security keys and passkeys in Vaadin Flow. The JavaScript
+    bridge to navigator.credentials (WebAuthnBridge), the security key as second factor
+    of the sign-in (SecurityKeySecondFactor) and the passwordless sign-in button
+    (SecurityKeyLoginSupport). Its main code knows only the ceremony SPI of
+    jCustos-core; webauthn4j reaches the application through jCustos-webauthn, which
+    implements it. Vaadin applications without this module carry no webauthn4j.
+  </description>
+
+  <dependencies>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-vaadin</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <!-- The implementation of WebAuthnCeremonyService (DefaultWebAuthnCeremonyService). The
+         main code of this module uses the core SPI only; WebAuthnModuleBoundaryTest in
+         jCustos-webauthn refuses any com.webauthn4j import here. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-webauthn</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <!-- VaadinSession's attribute API references jakarta.servlet types; provided. -->
+    <dependency>
+      <groupId>jakarta.servlet</groupId>
+      <artifactId>jakarta.servlet-api</artifactId>
+      <scope>provided</scope>
+    </dependency>
+
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-test</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!--
+      Authenticator and client emulators: the browserless tests answer the bridge's
+      JavaScript call with the JSON a real browser would post, built from real key pairs
+      and signatures. Test scope only.
+    -->
+    <dependency>
+      <groupId>com.webauthn4j</groupId>
+      <artifactId>webauthn4j-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.vaadin</groupId>
+      <artifactId>browserless-test-junit6</artifactId>
+      <version>1.0.0</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- EUPL 1.2 headers are maintained directly in the source files, as in
+           the other library modules. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>license-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>first</id>
+            <phase>none</phase>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

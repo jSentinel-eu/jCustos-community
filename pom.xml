@@ -111,6 +111,7 @@
         <module>jCustos-identity-vendor-github</module>
         <module>jCustos-dpop</module>
         <module>jCustos-webauthn</module>
+        <module>jCustos-webauthn-vaadin</module>
         <module>demo-rest-shared</module>
         <module>demo-vaadin</module>
         <module>demo-rest</module>

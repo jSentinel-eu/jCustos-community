@@ -472,6 +472,106 @@ short. The texts:
 `remaining` and `running-low` take the number as parameter `{0}`; the keys are the constants
 `RecoveryCodesPanel.KEY_*` and `RecoveryCodeSecondFactor.KEY_*`.
 
+#### Security keys and passkeys (00.86.00, experimental)
+
+Add the opt-in module `eu.jsentinel:jCustos-webauthn-vaadin` (it brings `jCustos-webauthn` and
+with it webauthn4j). The operational entry point is `DefaultWebAuthnCeremonyService`, the
+implementation of the core SPI `WebAuthnCeremonyService`; the Vaadin components receive it
+together with the tenant and the configured origin as `SecurityKeyCeremonies`:
+
+```java
+WebAuthnConfiguration relyingParty = WebAuthnConfiguration
+    .builder("login.example.org", "Example")
+    .origin("https://login.example.org")          // configured, never taken from request headers
+    .build();
+SignInPathPolicies signInPathPolicies = SignInPathPolicies
+    .builder(JCustosServiceResolver.loginAttemptPolicy())
+    .signInGate(new CredentialStatusSignInGate(credentialStore)) // administrative lock (G07)
+    .build();
+WebAuthnCeremonyService ceremonies = DefaultWebAuthnCeremonyService
+    .builder(relyingParty, credentialStore, accountStateStore,
+        SecurityKeyRules.of(evaluator, roleAssignmentStore, JCustosServiceResolver::roleHierarchy))
+    .signInPaths(signInPathPolicies)              // SignInPath.SECURITY_KEY: lockout + account gate
+    .abuseDetection(abuseDetectionService)        // optional: share the volume counters
+    .build();
+SecurityKeyCeremonies keys = SecurityKeyCeremonies.of(ceremonies, "https://login.example.org");
+```
+
+**Do not leave out `.signInPaths(...)`.** Without it the service uses
+`SignInPathPolicies.of(JCustosServiceResolver.loginAttemptPolicy())`: the security-key path is
+throttled, but **no account gate is asked** (`SubjectSignInGate.allowAll()`, gap G07). An
+account that an administrator has locked or disabled then still signs in with its passkey,
+unless the application's `SubjectLookup` of `SecurityKeyLoginSupport` refuses it. Configure a
+gate over the credential store as above, or your own `SubjectSignInGate`.
+
+Every ceremony start - also the passwordless one, which nobody has signed in for yet - passes a
+volume throttle per client address and globally (`AbuseAttemptType.WEBAUTHN_CEREMONY_START`), and
+the refusals of a passwordless sign-in before the signature check count on the client address
+(`WEBAUTHN_ASSERTION`). The default is an in-memory `InMemoryAbuseDetectionService` with
+`AbuseLimitsPolicy.defaults()` per service instance; in a cluster pass a shared one with
+`.abuseDetection(...)`. The client address comes from the registered `ClientAddressResolver`.
+
+A registration from a session needs a fresh proof of the account. The ceremonies of this module
+are bound to the HTTP session id (the UI and the pending login form the scope within it), so the
+session assurance is found by the session reference of the binding:
+
+```java
+.freshProof(FreshProofCheck.fromAssuranceStore(assuranceStore,
+    binding -> Optional.of(SessionId.of(binding.sessionRef()))), Duration.ofMinutes(5))
+```
+
+The second factor: extend `SecurityKeySecondFactorView` instead of `SecondFactorView`; it shows
+the security-key button for `SECURITY_KEY` and asks `otherFactorComponent(...)` for the rest.
+
+```java
+@PublicRoute
+@Route("second-factor")
+public final class MySecondFactorView extends SecurityKeySecondFactorView {
+  @Override protected SecurityKeyCeremonies securityKeyCeremonies() { return KEYS; }
+  @Override protected Optional<Component> otherFactorComponent(ProofMethod factor,
+                                                              PendingSecondFactor pending) {
+    return factor == ProofMethod.RECOVERY_CODE
+        ? Optional.of(recoveryCodeComponent(recoveryCodes, pending)) : Optional.empty();
+  }
+  @Override protected Class<? extends Component> loginNavigationTarget() { return MyLoginView.class; }
+  @Override public void navigateToApp() { UI.getCurrent().navigate(DashboardView.class); }
+}
+```
+
+The passwordless sign-in: add `SecurityKeyLoginSupport` to the login form. It needs the
+application's subject object of the account the passkey proves - what `checkCredentials()`
+binds after a password:
+
+```java
+public MyLoginView() {
+  setCustomElements(new SecurityKeyLoginSupport(KEYS,
+      (tenant, account) -> users.findById(account.value()), this::navigateToApp));
+}
+```
+
+The browser talks to the server only through Vaadin's own channel (`WebAuthnBridge`, JavaScript
+module `./jcustos/webauthn.js`); there is no extra endpoint. WebAuthn needs a secure context:
+HTTPS, or `http://localhost` during development. A passwordless sign-in is allowed only for
+accounts whose rule permits it (`SecurityKeyMode.PASSWORDLESS` or `EITHER`); every refusal shows
+the same message, and the precise reason is in the audit trail. Texts:
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.webauthn.login.passkey` | Sign in with a passkey | Mit Passkey anmelden |
+| `jcustos.webauthn.second-factor.use-key` | Use security key | Mit Sicherheitsschlüssel bestätigen |
+| `jcustos.webauthn.error.cancelled` | The confirmation with the security key was cancelled. | Die Bestätigung mit dem Sicherheitsschlüssel wurde abgebrochen. |
+| `jcustos.webauthn.error.rejected` | The security key was not accepted. | Der Sicherheitsschlüssel wurde nicht angenommen. |
+| `jcustos.webauthn.error.not-registered` | No usable security key is registered. | Es ist kein verwendbarer Sicherheitsschlüssel registriert. |
+| `jcustos.webauthn.error.unsupported` | This browser does not support security keys. | Dieser Browser unterstützt keine Sicherheitsschlüssel. |
+| `jcustos.webauthn.error.insecure-context` | Security keys need a secure connection (HTTPS). | Sicherheitsschlüssel erfordern eine sichere Verbindung (HTTPS). |
+| `jcustos.webauthn.error.already-registered` | This security key is already registered. | Dieser Sicherheitsschlüssel ist bereits registriert. |
+| `jcustos.webauthn.error.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
+| `jcustos.webauthn.error.expired` | The confirmation took too long. Please try again. | Die Bestätigung hat zu lange gedauert. Bitte versuchen Sie es erneut. |
+| `jcustos.webauthn.error.unavailable` | Security keys cannot be checked at the moment. Please try again later. | Sicherheitsschlüssel können derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
+
+None takes a parameter; the keys are `SecurityKeyLoginSupport.KEY_PASSKEY`,
+`SecurityKeySecondFactor.KEY_USE_KEY` and the constants of `SecurityKeyMessages`.
+
 ## 4. Guard a route
 
 ```java

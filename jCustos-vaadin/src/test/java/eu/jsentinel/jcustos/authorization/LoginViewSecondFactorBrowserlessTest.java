@@ -205,6 +205,23 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     assertTrue(assurance.proof(ProofMethod.TOTP).isEmpty());
   }
 
+  @Test
+  @DisplayName("a refused login removes the assurance the session held (S5a hand-over, Architecture 6.10)")
+  void refusedLogin_forgetsTheAssurance() {
+    VaadinAuthenticationAssurance.useStore(assurances);
+    navigate(PlainLoginView.class);
+    submit("alice", PASSWORD);
+    String aliceSession = liveId();
+    assertTrue(assurances.find(SessionId.of(SessionRef.of(aliceSession))).isPresent());
+
+    TwoFactorLoginView.answer = LoginContinuation.refused("test/refused");
+    navigate(TwoFactorLoginView.class);
+    submitEndingTheSession("bob", PASSWORD);
+
+    assertEquals(Optional.empty(), assurances.find(SessionId.of(SessionRef.of(aliceSession))),
+        "no proof of the earlier login survives the refused one");
+  }
+
   // ── with a second factor: no binding before it ──
 
   @Test

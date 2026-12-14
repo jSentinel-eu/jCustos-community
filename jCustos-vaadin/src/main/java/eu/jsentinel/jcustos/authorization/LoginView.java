@@ -684,7 +684,9 @@ public abstract class LoginView
    * afterwards, or that {@link #afterCredentialsVerified()} refused. The view cannot know what a subclass or its {@code AuthenticationService}
    * put into the session, so with a Vaadin session it ends that session - subject,
    * security-version snapshot and token credential cleared, {@code SessionInvalidated}
-   * audited, HTTP session invalidated. Without one (a view driven outside a request) the
+   * audited, HTTP session invalidated. The assurance of the session is removed first
+   * ({@link VaadinAuthenticationAssurance#forgetCurrent()}, since 00.86.00). Without a
+   * Vaadin session (a view driven outside a request) the
    * subject and the token credential are removed from their stores. A {@code LoginFailed}
    * event with {@code auditReason} records the refusal first - an
    * {@code AuthenticationService} that audits {@code LoginSucceeded} itself has already
@@ -698,6 +700,10 @@ public abstract class LoginView
       // never keep a refused login alive because the audit sink failed
     }
     try {
+      // Architecture 6.10 (S5a hand-over, S4b): the assurance of the session goes with the
+      // refused login - also one recorded by an earlier login of the same session, which the
+      // ended session would otherwise leave in the store until its purge
+      VaadinAuthenticationAssurance.forgetCurrent();
       if (VaadinSessionRevocation.endCurrentSession(REASON_LOGIN_NOT_CONFIRMED)) {
         return;
       }

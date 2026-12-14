@@ -119,6 +119,28 @@ class WebAuthnCeremonyTypesTest {
   }
 
   @Test
+  @DisplayName("the scope narrows the digest, not the session reference (Architecture 6.9)")
+  void bindingScope() {
+    CeremonyBinding scoped = BINDING.withScope("ui-1|login-7");
+    assertFalse(java.util.Arrays.equals(BINDING.digest(), scoped.digest()),
+        "the scope is part of the digest");
+    assertFalse(java.util.Arrays.equals(scoped.digest(), BINDING.withScope("ui-2|login-7")
+        .digest()), "another scope of the same session is another binding");
+    assertArrayEquals(BINDING.digest(), BINDING.withScope("").digest(),
+        "no scope keeps the digest of the key alone");
+    assertFalse(java.util.Arrays.equals(
+            CeremonyBinding.of("ab", BINDING.origin()).withScope("c").digest(),
+            CeremonyBinding.of("a", BINDING.origin()).withScope("bc").digest()),
+        "key and scope cannot be shifted into each other");
+    assertEquals(SessionRef.of("session-secret-1234"), scoped.sessionRef(),
+        "the session reference is the one of the key - the HTTP session id");
+    assertEquals(BINDING.sessionRef(), scoped.sessionRef());
+    assertFalse(scoped.toString().contains("login-7"), scoped.toString());
+    assertThrows(IllegalArgumentException.class, () -> BINDING.withScope(
+        "s".repeat(CeremonyBinding.MAX_SCOPE_LENGTH + 1)));
+  }
+
+  @Test
   @DisplayName("the binding never shows its key")
   void bindingToString() {
     String text = BINDING.toString();
