@@ -72,7 +72,12 @@ public record EnrolmentLinkRejected(
      */
     PASSWORD_MISMATCH,
     /** The attempt limit of the enrolment-link path refused the attempt. */
-    THROTTLED
+    THROTTLED,
+    /**
+     * The account may not sign in - locked, disabled or compromised - so its link is refused
+     * (the sign-in gate of every path but the password, Architecture 5.9).
+     */
+    ACCOUNT_REFUSED
   }
 
   /** Validates the record components. */

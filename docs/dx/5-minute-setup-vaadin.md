@@ -702,6 +702,135 @@ StepUpGuard.installForEveryUi(event.getSource(), (requirement, route, onSatisfie
 
 The refusals use the `jcustos.webauthn.error.*` texts above.
 
+##### Administration and the enrolment link (S6)
+
+An administrator removes a key of another account or resets all its keys; the reset issues a
+one-time enrolment link, with which the holder registers new keys. Wire the administration over
+the account service of the account page and give the holder a page for the link:
+
+```java
+EnrolmentLinkStore links = EnrolmentLinkStore.inMemory(Clock.systemUTC());   // or the Eclipse Store adapter
+DefaultSecurityKeyAdministration administration =
+    new DefaultSecurityKeyAdministration(keyAccounts, stepUpService, links,
+        recoveryCodeService)                        // a reset retires the open recovery codes
+        .withAccountExistence((tenant, subject) ->  // optional: no link for an unknown subject id
+            Result.success(credentialStore.findByUsername(subject.value()).isPresent()));
+// an application that issues no recovery codes says so explicitly:
+// DefaultSecurityKeyAdministration.withoutRecoveryCodes(keyAccounts, stepUpService, links)
+EnrolmentLinkRedemption redemption = new EnrolmentLinkRedemption(links, signInPaths,
+    accountStateStore,
+    EnrolmentPasswordCheck.over(credentialStore, passwordHashing, SubjectId::value),
+    "login.example.org")
+    .withChangeListener(revokingCredentialChangeListener)    // the redemption ends sessions and tokens
+    .withAbuseDetection(abuseDetection, AbuseAttemptType.RESET_CONSUME);   // limit per client address
+// the ceremony service admits ENROLMENT registrations only with the link store:
+DefaultWebAuthnCeremonyService.builder(...).enrolmentLinks(links) ...
+
+@Route("admin/security-keys")
+@RequiresPermission(SecurityKeyAdministration.PERMISSION)
+public class AdminSecurityKeysView extends SecurityKeyAdministrationView {
+  public AdminSecurityKeysView() { super(ADMINISTRATION, KEYS); }
+  @Override protected Optional<String> enrolmentUrlOf(String token) {
+    return Optional.of("https://login.example.org/enrolment?token=" + token);
+  }
+}
+
+@Route("enrolment")
+@PublicRoute
+public class MyEnrolmentView extends EnrolmentLinkView {
+  @Override protected EnrolmentLinkRedemption enrolmentLinkRedemption() { return REDEMPTION; }
+  @Override protected SecurityKeyCeremonies securityKeyCeremonies() { return KEYS; }
+  @Override protected SecurityKeyAccountService securityKeyAccounts() { return KEY_ACCOUNTS; }
+  @Override protected Class<? extends Component> loginNavigationTarget() { return MyLoginView.class; }
+}
+```
+
+- **Four-eyes rule:** an administrator cannot change the own keys here; another administrator
+  does it (the last administrator has the emergency access of the host command).
+- **Fresh proof:** every change needs a security key of the administrator from the last five
+  minutes; the view offers the confirmation and repeats the change. **Reason:** every change
+  needs the reason field; it goes into the audit record.
+- **Guard:** every read of another account and every change re-checks the permission
+  `admin:security-keys` of the current subject (a refusal is audited as `AccessDenied`), in
+  addition to the route annotation. A change is bound to the account it was confirmed for;
+  showing another account drops it.
+- **Recovery codes:** a reset retires the account's open recovery codes, so that the password
+  and an old code no longer sign in. The constructor takes the `RecoveryCodeService`; there is
+  no silent default, `withoutRecoveryCodes(...)` is the explicit opt-out. When a reset fails half
+  way, its link is withdrawn, codes already retired stay retired, and repeating the reset
+  completes it.
+- **Last key:** the last key a role requires, and the last key of a passwordless account, are
+  only taken by the reset.
+- **The link** is valid once for 24 hours (`withEnrolmentLinkLifetime`, at most 7 days); a newer
+  link retires the older one. The view shows it once; pass it on outside the system. The text
+  stays on the page, and with it in the session state, until "Hide link" or until the view is
+  left. The
+  holder's page removes the token from the address bar at once, asks for the password when the
+  account has a usable one (a passwordless account redeems the link alone), and registers the
+  keys the role demands - two for a two-key rule. Then the holder signs in as usual.
+- **Volume:** the holder's page is public, and every invalid link is audited.
+  `withAbuseDetection` on the redemption limits the presented links per client address before
+  they are checked; a blocked attempt touches neither the store nor the audit trail.
+- Audit: `SecurityKeyRemoved`, `SecurityKeysReset`, `EnrolmentLinkIssued`,
+  `EnrolmentLinkRedeemed`, `EnrolmentLinkRejected` (with the precise reason, never the token).
+
+| Key | English fallback | German (example for `translations_de.properties`) |
+|---|---|---|
+| `jcustos.webauthn.admin.title` | Security keys of accounts | Sicherheitsschlüssel der Konten |
+| `jcustos.webauthn.admin.account` | Account (subject id) | Konto (Subject-ID) |
+| `jcustos.webauthn.admin.show` | Show | Anzeigen |
+| `jcustos.webauthn.admin.account-row` | {0} - {1} key(s) - {2} | {0} – {1} Schlüssel – {2} |
+| `jcustos.webauthn.admin.shown-account` | Account: {0} | Konto: {0} |
+| `jcustos.webauthn.admin.empty` | The account has no security key. | Das Konto hat keinen Sicherheitsschlüssel. |
+| `jcustos.webauthn.admin.status.satisfied` | The account meets its requirement. | Das Konto erfüllt seine Vorgabe. |
+| `jcustos.webauthn.admin.status.not-required` | No security key is required. | Kein Sicherheitsschlüssel verlangt. |
+| `jcustos.webauthn.admin.status.pending` | {0} more security key(s) required by {1}. | Noch {0} Sicherheitsschlüssel bis {1} verlangt. |
+| `jcustos.webauthn.admin.status.overdue` | The enrolment period has ended; the role is withheld. | Die Einrichtungsfrist ist abgelaufen; die Rolle ist zurückgehalten. |
+| `jcustos.webauthn.admin.status.undecided` | The requirement of the account cannot be decided. | Die Vorgabe des Kontos lässt sich nicht bestimmen. |
+| `jcustos.webauthn.admin.link-open` | An enrolment link is open until {0}. | Ein Einrichtungslink ist bis {0} offen. |
+| `jcustos.webauthn.admin.remove` | Remove | Entfernen |
+| `jcustos.webauthn.admin.reason` | Reason (required) | Begründung (Pflichtfeld) |
+| `jcustos.webauthn.admin.reset` | Reset all security keys | Alle Sicherheitsschlüssel zurücksetzen |
+| `jcustos.webauthn.admin.issue-link` | Issue enrolment link | Einrichtungslink ausstellen |
+| `jcustos.webauthn.admin.remove.question` | Remove the security key “{0}” of {1}? | Den Sicherheitsschlüssel „{0}“ von {1} entfernen? |
+| `jcustos.webauthn.admin.reset.question` | Reset all security keys of {0}? Every key and recovery code is withdrawn, every session ends, and an enrolment link is issued. | Alle Sicherheitsschlüssel von {0} zurücksetzen? Alle Schlüssel und Wiederherstellungscodes werden entzogen, alle Sitzungen enden, und ein Einrichtungslink wird ausgestellt. |
+| `jcustos.webauthn.admin.confirm` | Confirm | Bestätigen |
+| `jcustos.webauthn.admin.cancel` | Cancel | Abbrechen |
+| `jcustos.webauthn.admin.removed` | The security key was removed. | Der Sicherheitsschlüssel wurde entfernt. |
+| `jcustos.webauthn.admin.reset.done` | {0} security key(s) were reset. | {0} Sicherheitsschlüssel wurden zurückgesetzt. |
+| `jcustos.webauthn.admin.link` | Enrolment link, valid once until {1} - pass it on outside this system: {0} | Einrichtungslink, einmal gültig bis {1} – außerhalb dieses Systems weitergeben: {0} |
+| `jcustos.webauthn.admin.hide-link` | Hide link | Link ausblenden |
+| `jcustos.webauthn.admin.reason-required` | Enter a reason (up to 500 characters, one line). | Geben Sie eine Begründung ein (bis zu 500 Zeichen, einzeilig). |
+| `jcustos.webauthn.admin.account-required` | Enter the account's subject id. | Geben Sie die Subject-ID des Kontos ein. |
+| `jcustos.webauthn.admin.self-refused` | You cannot change your own security keys here. Another administrator does it. | Ihre eigenen Sicherheitsschlüssel können Sie hier nicht ändern. Das übernimmt ein anderer Administrator. |
+| `jcustos.webauthn.admin.fresh-proof-required` | Confirm with your security key first. | Bestätigen Sie zuerst mit Ihrem Sicherheitsschlüssel. |
+| `jcustos.webauthn.admin.confirm-with-key` | Confirm with security key | Mit Sicherheitsschlüssel bestätigen |
+| `jcustos.webauthn.admin.refused-last` | This is the last security key the account's role requires. Reset all keys instead; the holder receives an enrolment link. | Dies ist der letzte Sicherheitsschlüssel, den die Rolle des Kontos verlangt. Setzen Sie stattdessen alle Schlüssel zurück; der Inhaber erhält einen Einrichtungslink. |
+| `jcustos.webauthn.admin.refused-passwordless` | This is the last security key of a passwordless account. Reset all keys instead. | Dies ist der letzte Sicherheitsschlüssel eines passwortlosen Kontos. Setzen Sie stattdessen alle Schlüssel zurück. |
+| `jcustos.webauthn.admin.unknown-account` | This account is not known. Check the subject id. | Dieses Konto ist nicht bekannt. Prüfen Sie die Subject-ID. |
+| `jcustos.webauthn.admin.not-permitted` | You may not administer security keys. | Sie dürfen keine Sicherheitsschlüssel verwalten. |
+| `jcustos.webauthn.admin.not-signed-in` | Sign in to administer security keys. | Melden Sie sich an, um Sicherheitsschlüssel zu verwalten. |
+| `jcustos.webauthn.admin.unavailable` | The security keys cannot be administered at the moment. | Die Sicherheitsschlüssel lassen sich zurzeit nicht verwalten. |
+| `jcustos.webauthn.enrolment.title` | Set up security keys | Sicherheitsschlüssel einrichten |
+| `jcustos.webauthn.enrolment.link` | Enrolment link or code | Einrichtungslink oder -code |
+| `jcustos.webauthn.enrolment.check` | Check | Prüfen |
+| `jcustos.webauthn.enrolment.intro` | Set up the security keys of {0}. The link is valid once, until {1}. | Richten Sie die Sicherheitsschlüssel von {0} ein. Der Link gilt einmal, bis {1}. |
+| `jcustos.webauthn.enrolment.password` | Your password | Ihr Passwort |
+| `jcustos.webauthn.enrolment.continue` | Continue | Weiter |
+| `jcustos.webauthn.enrolment.label` | Name of the new key (optional) | Name des neuen Schlüssels (optional) |
+| `jcustos.webauthn.enrolment.register` | Register security key | Sicherheitsschlüssel registrieren |
+| `jcustos.webauthn.enrolment.register-now` | Register {0} security key(s) now. | Registrieren Sie jetzt {0} Sicherheitsschlüssel. |
+| `jcustos.webauthn.enrolment.next` | The key was registered. Register another security key now - a different one. {0} more required. | Der Schlüssel wurde registriert. Registrieren Sie jetzt einen weiteren, anderen Sicherheitsschlüssel. Noch {0} verlangt. |
+| `jcustos.webauthn.enrolment.done` | Your security keys are set up. Sign in with one of them. | Ihre Sicherheitsschlüssel sind eingerichtet. Melden Sie sich mit einem davon an. |
+| `jcustos.webauthn.enrolment.sign-in` | Sign in | Anmelden |
+| `jcustos.webauthn.enrolment.invalid` | This enrolment link is not valid. Ask your administrator for a new one. | Dieser Einrichtungslink ist nicht gültig. Bitten Sie Ihren Administrator um einen neuen. |
+| `jcustos.webauthn.enrolment.rejected` | The link or the password was not accepted. | Der Link oder das Passwort wurde nicht angenommen. |
+| `jcustos.webauthn.enrolment.password-required` | Enter your password. | Geben Sie Ihr Passwort ein. |
+| `jcustos.webauthn.enrolment.expired` | The enrolment link has expired. Ask your administrator for a new one. | Der Einrichtungslink ist abgelaufen. Bitten Sie Ihren Administrator um einen neuen. |
+
+The keys are the `KEY_…` constants of `SecurityKeyAdministrationView` and `EnrolmentLinkView`;
+the parameters are noted in their Javadoc.
+
 ## 4. Guard a route
 
 ```java

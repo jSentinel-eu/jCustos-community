@@ -24,6 +24,13 @@
  * requirement; a removal that leaves the account short of its rule starts the replacement
  * period.
  *
+ * <p>The administration of other accounts' keys (work package S6, Architecture 4.5, 5.8) lives
+ * here as well, because it applies the same removal rules:
+ * {@link eu.jsentinel.jcustos.credential.webauthn.account.SecurityKeyAdministration} and
+ * {@link eu.jsentinel.jcustos.credential.webauthn.account.DefaultSecurityKeyAdministration} -
+ * overview, removal of one key, reset of all keys with a one-time enrolment link, and a link on
+ * its own; four-eyes rule, a fresh proof of the administrator and a mandatory reason.</p>
+ *
  * @since 00.86.00
  */
 package eu.jsentinel.jcustos.credential.webauthn.account;

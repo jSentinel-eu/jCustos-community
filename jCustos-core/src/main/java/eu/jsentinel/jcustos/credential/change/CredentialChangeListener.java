@@ -95,6 +95,9 @@ public interface CredentialChangeListener {
     /**
      * An administrator reset all security keys of the account (Architecture
      * 5.8 of 00.86.00): every key is revoked and an enrolment link issued.
+     * The redemption of that enrolment link reports the same cause, so that
+     * the sessions and tokens of the account are revoked once more when the
+     * holder starts the new enrolment (open point 10).
      *
      * @since 00.86.00
      */

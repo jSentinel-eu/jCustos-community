@@ -28,7 +28,9 @@
     bridge to navigator.credentials (WebAuthnBridge), the security key as second factor
     of the sign-in (SecurityKeySecondFactor), the passwordless sign-in button
     (SecurityKeyLoginSupport), the keys on the account page
-    (SecurityKeyManagementPanel) and the step-up dialog (StepUpDialog). Its main code knows only the ceremony SPI of
+    (SecurityKeyManagementPanel), the step-up dialog (StepUpDialog), the administration of
+    other accounts' keys (SecurityKeyAdministrationView) and the page behind a one-time
+    enrolment link (EnrolmentLinkView). Its main code knows only the ceremony SPI of
     jCustos-core; webauthn4j reaches the application through jCustos-webauthn, which
     implements it. Vaadin applications without this module carry no webauthn4j.
   </description>

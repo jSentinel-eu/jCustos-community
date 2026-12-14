@@ -107,6 +107,11 @@ import java.util.function.Supplier;
  * reference; a refused removal is logged, not audited. Neither carries a credential id or a
  * label (Architecture 6.8).</p>
  *
+ * <p><strong>Administration</strong> (S6). {@link DefaultSecurityKeyAdministration} works over
+ * this service: it removes keys of other accounts with the same rules (the administrator's fresh
+ * proof replaces the holder's) and uses this service's stores, clock, audit sink and change
+ * listener for the reset.</p>
+ *
  * <p>Immutable and thread-safe as far as the stores are; the {@code with…} methods return a
  * configured copy.</p>
  *
@@ -436,6 +441,56 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
     Objects.requireNonNull(subject, "subject must not be null");
     Objects.requireNonNull(key, "key must not be null");
     Objects.requireNonNull(freshSession, "freshSession must not be null");
+    return removeKey(tenant, subject, key, () -> holderProofMissing(freshSession, tenant, subject),
+        subject.value(), null, freshSession.value());
+  }
+
+  /**
+   * The removal of a key by an administrator (00.86.00, S6; Architecture 4.5, 5.6): every rule
+   * of {@link #remove} - ownership, a decidable rule, the last required key, the last key of a
+   * passwordless account, the atomic count of the store and the replacement period - except the
+   * holder's own fresh proof, which {@link DefaultSecurityKeyAdministration} replaces with the
+   * administrator's fresh proof and the four-eyes rule before it calls this method. Audited as
+   * {@link SecurityKeyRemoved} with the administrator as actor and the reason.
+   *
+   * @param tenant     the account's tenant; non-null
+   * @param subject    the account; non-null
+   * @param key        the key; non-null
+   * @param actor      the administrator's subject id; non-blank
+   * @param reason     the administrator's justification; non-blank
+   * @param sessionRef the administrator's session id for the audit trail; may be {@code null}
+   * @return as {@link #remove}, never {@link KeyChangeError.FreshProofRequired}
+   */
+  Result<KeyRemoved, KeyChangeError> removeOnBehalf(TenantId tenant, SubjectId subject,
+                                                    CredentialId key, String actor,
+                                                    String reason, String sessionRef) {
+    Objects.requireNonNull(tenant, "tenant must not be null");
+    Objects.requireNonNull(subject, "subject must not be null");
+    Objects.requireNonNull(key, "key must not be null");
+    return removeKey(tenant, subject, key, Optional::empty, actor, reason, sessionRef);
+  }
+
+  /** The holder's fresh proof: empty when the session holds it, the refusal otherwise. */
+  private Optional<KeyChangeError> holderProofMissing(SessionId freshSession, TenantId tenant,
+                                                      SubjectId subject) {
+    StepUpCheck check;
+    try {
+      check = stepUp.check(freshSession, tenant, subject, removalProof);
+    } catch (RuntimeException stepUpFailure) {
+      logger().warn("webauthn/unavailable: the fresh proof could not be checked: {}",
+          stepUpFailure.getClass().getName());
+      return Optional.of(new KeyChangeError.Unavailable());
+    }
+    return check instanceof StepUpCheck.Satisfied
+        ? Optional.empty()
+        : Optional.of(new KeyChangeError.FreshProofRequired(removalProof));
+  }
+
+  private Result<KeyRemoved, KeyChangeError> removeKey(TenantId tenant, SubjectId subject,
+                                                       CredentialId key,
+                                                       Supplier<Optional<KeyChangeError>> proof,
+                                                       String actor, String reason,
+                                                       String sessionRef) {
     WebAuthnCredentialRecord target;
     List<WebAuthnCredentialRecord> keys;
     Optional<SecurityKeyAccountState> state;
@@ -469,14 +524,9 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
           target.keyRef());
       return Result.failure(new KeyChangeError.LastPasswordlessKey());
     }
-    StepUpCheck check;
-    try {
-      check = stepUp.check(freshSession, tenant, subject, removalProof);
-    } catch (RuntimeException stepUpFailure) {
-      return unavailable("the fresh proof could not be checked", stepUpFailure);
-    }
-    if (!(check instanceof StepUpCheck.Satisfied)) {
-      return Result.failure(new KeyChangeError.FreshProofRequired(removalProof));
+    Optional<KeyChangeError> proofMissing = proof.get();
+    if (proofMissing.isPresent()) {
+      return Result.failure(proofMissing.get());
     }
     Instant now = clock.instant();
     boolean metBefore = statusOf(rule, inventoryOf(tenant, subject, rule),
@@ -495,8 +545,8 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
       });
     }
     WebAuthnCredentialRecord gone = removed.getOrThrow();
-    publish(new SecurityKeyRemoved(now, subject.value(), gone.keyRef(), subject.value(), null,
-        freshSession.value()));
+    publish(new SecurityKeyRemoved(now, subject.value(), gone.keyRef(), actor, reason,
+        sessionRef));
     Optional<Instant> deadline = Optional.empty();
     SecondFactorInventory after = inventoryOf(tenant, subject, rule);
     if (rule.isRequired() && metBefore
@@ -507,9 +557,36 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
         ? deadline
         : stateOf(tenant, subject).flatMap(SecurityKeyAccountState::enrolmentDeadline);
     AccountKeyStatus statusAfter = statusOf(rule, after, recorded, now);
-    notifyListener(subject, now);
+    notifyListener(subject, now, CredentialChangeListener.Cause.SECURITY_KEY_REMOVED);
     return Result.success(new KeyRemoved(SecurityKeySummary.of(gone, removal.compliant()),
         Optional.of(statusAfter), deadline, now));
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // shared with DefaultSecurityKeyAdministration (S6)
+
+  /**
+   * Removes every key of the account at the RP ID - the administrative reset.
+   *
+   * @return the number of keys removed; a failing store propagates
+   */
+  int removeAllKeys(TenantId tenant, SubjectId subject) {
+    return credentials.removeAllFor(tenant, subject, rpId);
+  }
+
+  /** @return the current instant of this service's clock */
+  Instant now() {
+    return clock.instant();
+  }
+
+  /** Publishes to this service's audit sink; a failing sink is logged. */
+  void publishAudit(AuditEvent event) {
+    publish(event);
+  }
+
+  /** Informs this service's change listener; a failing listener is logged. */
+  void notifyChange(SubjectId subject, Instant at, CredentialChangeListener.Cause cause) {
+    notifyListener(subject, at, cause);
   }
 
   @Override
@@ -677,7 +754,8 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
   }
 
   /** Informs the change listener; a failing listener is logged and never fails the removal. */
-  private void notifyListener(SubjectId subject, Instant at) {
+  private void notifyListener(SubjectId subject, Instant at,
+                              CredentialChangeListener.Cause cause) {
     try {
       String username = usernameResolver.apply(subject);
       if (username == null || username.isBlank()) {
@@ -685,8 +763,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
             LogFieldScrubber.scrub(subject.value()));
         return;
       }
-      changeListener.credentialChanged(username,
-          CredentialChangeListener.Cause.SECURITY_KEY_REMOVED, at);
+      changeListener.credentialChanged(username, cause, at);
     } catch (RuntimeException listenerFailure) {
       logger().warn("webauthn/change-listener-failed: {}", listenerFailure.getClass().getName());
     }
