@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.authorization.api.StepUpChallengeHints;
 import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
 import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
@@ -40,9 +41,11 @@ import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Method;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
@@ -437,13 +440,15 @@ public final class RestAuthorizationFilter {
     AccessContext context = contextFactory.create(
         request, subject, operation, attributes, federatedLogin);
     // S10a (S5a-D2): the assurance lookup reaches the request being decided through this scope
-    AuthorizationDecision decision = RestAuthenticationAssurance.withRequest(request,
+    Evaluated evaluated = RestAuthenticationAssurance.withRequest(request,
         () -> evaluate(pair.get().evaluatorClass(), context, pair.get().annotation()));
+    AuthorizationDecision decision = evaluated.decision();
     audit(decision, context, subject);
     // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision
-    // can reach the handler, and the mapper may still veto it with false.
+    // can reach the handler, and the mapper may still veto it with false. B4 (00.86.00): a
+    // step-up carries the hints its evaluator named (StepUpChallengeHints), e.g. acr_values.
     RestDecisionMapping mapper = decisionMapper();
-    boolean proceed = mapper.apply(decision, response);
+    boolean proceed = mapper.apply(decision, response, evaluated.stepUpHints());
     boolean granted = decision instanceof AuthorizationDecision.Granted;
     if (granted && proceed) {
       handler.handle(request, response);
@@ -539,8 +544,12 @@ public final class RestAuthorizationFilter {
     }
   }
 
+  /** A decision and the hints of its step-up challenge (empty unless a step-up was named). */
+  private record Evaluated(AuthorizationDecision decision, SequencedMap<String, String> stepUpHints) {
+  }
+
   @SuppressWarnings("unchecked")
-  private static AuthorizationDecision evaluate(
+  private static Evaluated evaluate(
       Class<?> evaluatorClass,
       AccessContext context,
       Annotation annotation) {
@@ -549,7 +558,32 @@ public final class RestAuthorizationFilter {
       throw new IllegalStateException(
           "REST security requires AuthorizationEvaluator: " + evaluatorClass.getName());
     }
-    return ((AuthorizationEvaluator<Annotation>) authorizationEvaluator).evaluate(context, annotation);
+    AuthorizationDecision decision =
+        ((AuthorizationEvaluator<Annotation>) authorizationEvaluator).evaluate(context, annotation);
+    return new Evaluated(decision, stepUpHints(evaluator, context, annotation, decision));
+  }
+
+  /**
+   * B4 (00.86.00): the auth-params a {@link StepUpChallengeHints} evaluator names for its
+   * step-up. A failing or misbehaving evaluator gives no hints; the decision stands.
+   */
+  @SuppressWarnings("unchecked")
+  private static SequencedMap<String, String> stepUpHints(Object evaluator, AccessContext context,
+                                                          Annotation annotation,
+                                                          AuthorizationDecision decision) {
+    if (!(decision instanceof AuthorizationDecision.StepUpRequired stepUp)
+        || !(evaluator instanceof StepUpChallengeHints<?> hints)) {
+      return new LinkedHashMap<>();
+    }
+    try {
+      SequencedMap<String, String> named =
+          ((StepUpChallengeHints<Annotation>) hints).stepUpHints(context, annotation, stepUp);
+      return named == null ? new LinkedHashMap<>() : new LinkedHashMap<>(named);
+    } catch (RuntimeException hintFailure) {
+      HasLogger.staticLogger().warn("rest/step-up-hints-failed: the step-up challenge is sent "
+          + "without hints ({})", hintFailure.getClass().getName());
+      return new LinkedHashMap<>();
+    }
   }
 
   /**

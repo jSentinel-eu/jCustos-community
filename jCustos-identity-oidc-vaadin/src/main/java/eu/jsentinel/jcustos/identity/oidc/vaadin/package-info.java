@@ -16,7 +16,9 @@
  */
 /**
  * V00.78 Vaadin-side OIDC glue: the RP-initiated logout route and the OIDC
- * login-listener integration over the V00.77 Vaadin callback machinery.
+ * login-listener integration over the V00.77 Vaadin callback machinery. Since 00.86.00 also
+ * {@code FederatedStepUpGuard}, which sends a federated session that misses an
+ * {@code @OidcAuthenticated} requirement back to its identity provider.
  *
  * @since 00.78.00
  */

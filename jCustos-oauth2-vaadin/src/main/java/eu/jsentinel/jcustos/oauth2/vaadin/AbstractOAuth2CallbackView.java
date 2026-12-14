@@ -43,16 +43,19 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+import eu.jsentinel.jcustos.oidc.api.FederatedSubject;
 import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
@@ -62,11 +65,17 @@ import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterObserver;
+import com.vaadin.flow.router.InvalidLocationException;
+import com.vaadin.flow.router.Location;
+import com.vaadin.flow.server.VaadinSession;
+import com.vaadin.flow.server.WrappedSession;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Reusable base for the Vaadin OAuth2 redirect-callback route (Konzept §6.5,
@@ -140,6 +149,24 @@ import java.util.Objects;
  * {@code UpstreamAssuranceMapper.byIssuer(...)}). A proof that cannot be recorded is logged with
  * its code and never undoes the login: without it the session simply holds no federated proof
  * (fail closed for every policy that asks for one).
+ *
+ * <p><strong>Step-up at the identity provider (bridge concept B.1, item 4, since 00.86.00).</strong>
+ * A callback whose {@code state} belongs to a step-up started with {@link FederatedStepUp} is
+ * handled as a step-up: after {@link #onTokens(CallbackResult)} the {@code iss}/{@code sub} of the
+ * validated ID token ({@link #recordFederatedLogin(ValidatedIdToken)} keeps them) are compared with
+ * those of the session's federated login. Only when both are equal does the callback go on as a
+ * login - rotation, facts and {@code FEDERATED} proof replaced - and forward to the route the
+ * step-up started from instead of {@link #successTarget()}. Any other subject ends the session:
+ * {@code FederatedStepUpSubjectMismatch} is audited, then the session is ended with
+ * {@value #REASON_STEP_UP_SUBJECT_MISMATCH}, and the view forwards to {@link #errorTarget()}. A
+ * step-up callback that hands the view no facts or no {@code sub} cannot be compared and ends the
+ * session with {@value #REASON_STEP_UP_UNVERIFIED}. The callback of a step-up that no longer waits
+ * in the session - older than {@link FederatedStepUp#PENDING_TTL}, dropped beyond
+ * {@link FederatedStepUp#MAX_PENDING}, or begun in another session - is recognised by the step-up
+ * nonce the flow returns with its {@code state}; it is refused before
+ * {@link #onTokens(CallbackResult)} runs, leaves the session as it was and forwards to
+ * {@link #errorTarget()}, never to {@link #successTarget()}. Callbacks of ordinary logins are
+ * unchanged.
  */
 public abstract class AbstractOAuth2CallbackView extends Div
     implements BeforeEnterObserver, HasLogger {
@@ -164,10 +191,38 @@ public abstract class AbstractOAuth2CallbackView extends Div
   public static final String REASON_ID_TOKEN_REFUSED = "IdTokenRefused";
 
   /**
+   * Audit reason when the session is ended because a step-up at the identity provider came back
+   * for another {@code iss}/{@code sub} than the session's federated login (bridge concept B.1,
+   * item 4); {@code FederatedStepUpSubjectMismatch} is audited before.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_STEP_UP_SUBJECT_MISMATCH = "FederatedStepUpSubjectMismatch";
+
+  /**
+   * Audit reason when the session is ended because the callback of a step-up at the identity
+   * provider handed the view no validated ID token to compare the subject with: an
+   * {@link #onTokens(CallbackResult)} that called neither
+   * {@link #validateIdToken(CallbackResult, IdTokenValidator, String, String)} nor
+   * {@link #recordFederatedLogin(ValidatedIdToken)}, or a token without {@code sub}.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_STEP_UP_UNVERIFIED = "FederatedStepUpUnverified";
+
+  /**
    * SB82: the facts {@link #recordFederatedLogin(ValidatedIdToken)} handed over in this callback.
    * Lives only for one {@code beforeEnter}; transient, so a serialised UI never carries it.
    */
   private transient FederatedLoginFacts pendingFacts;
+
+  /**
+   * B4: the {@code iss}/{@code sub} of the token {@link #recordFederatedLogin(ValidatedIdToken)}
+   * handed over in this callback; transient like {@link #pendingFacts}.
+   */
+  private transient FederatedSubject pendingUpstream;
 
   /** @return the configured authorization-code flow (state store + token client). */
   protected abstract AuthorizationCodeFlow flow();
@@ -189,7 +244,10 @@ public abstract class AbstractOAuth2CallbackView extends Div
    * {@link FederatedLoginFacts} with the session once the session id has rotated (SB82). Call it
    * from {@link #onTokens(CallbackResult)}, with a token returned by an {@code IdTokenValidator}
    * for the nonce of {@code result.nonce()}, and bind the subject in the same method. A later
-   * call within the same callback replaces the facts of an earlier one.
+   * call within the same callback replaces the facts of an earlier one. Since 00.86.00 the
+   * {@code iss}/{@code sub} of the token are kept with the facts
+   * ({@link VaadinFederatedLogin#record(FederatedLoginFacts, FederatedSubject)}), so that a later
+   * step-up at the identity provider ({@link FederatedStepUp}) can compare its subject.
    *
    * @param token the validated ID token; non-null
    * @return the facts that will be recorded, or a failure when the token carries no
@@ -199,6 +257,9 @@ public abstract class AbstractOAuth2CallbackView extends Div
   protected final Result<FederatedLoginFacts, String> recordFederatedLogin(ValidatedIdToken token) {
     Result<FederatedLoginFacts, String> facts = FederatedLoginFacts.from(token);
     pendingFacts = facts.toOptional().orElse(null);
+    pendingUpstream = pendingFacts == null
+        ? null
+        : FederatedSubject.from(token).toOptional().orElse(null);
     return facts;
   }
 
@@ -259,6 +320,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
   private Result<ValidatedIdToken, String> refuse(String code) {
     idTokenRefused = true;
     pendingFacts = null;
+    pendingUpstream = null;
     logger().warn("OAuth2 login refused: the ID token does not meet the expectations of the "
         + "request ({})", code);
     return Result.failure(code);
@@ -318,10 +380,27 @@ public abstract class AbstractOAuth2CallbackView extends Div
     }
 
     pendingFacts = null;
+    pendingUpstream = null;
     idTokenRefused = false;
-    Result<CallbackResult, OAuth2Error> result = flow().handleCallback(callback.getOrThrow());
+    AuthorizationCodeFlow.CallbackParams params = callback.getOrThrow();
+    // B4: a step-up started with FederatedStepUp is recognised by its state; it is taken before
+    // the flow runs, so it is gone whatever the callback turns out to be
+    Optional<FederatedStepUp.Entry> stepUp =
+        FederatedStepUp.take(VaadinSession.getCurrent(), params.state());
+    Result<CallbackResult, OAuth2Error> result = flow().handleCallback(params);
     if (result.isSuccess()) {
-      onTokens(result.toOptional().orElseThrow());
+      CallbackResult tokens = result.toOptional().orElseThrow();
+      if (stepUp.isEmpty() && FederatedStepUp.isStepUpNonce(tokens.nonce())) {
+        // B4: the callback of a step-up that is no longer remembered (expired after PENDING_TTL,
+        // dropped beyond MAX_PENDING, or begun in another session) while the flow still accepted
+        // its state. Its subject cannot be compared, so it must not become an ordinary login:
+        // refused before onTokens, nothing reaches the session.
+        logger().warn("step-up/federated-expired: the callback belongs to a step-up that no "
+            + "longer waits in this session; refused, the session is left as it was");
+        event.forwardTo(errorTarget());
+        return;
+      }
+      onTokens(tokens);
       if (idTokenRefused) {
         // G17: a refused ID token is a failed login. Fail closed like a failed rotation: the base
         // cannot know whether onTokens bound a subject before validating or ignored the refusal,
@@ -329,7 +408,13 @@ public abstract class AbstractOAuth2CallbackView extends Div
         // fixation (JS-SEC-146, CWE-384). No rotation, no facts, no success target.
         idTokenRefused = false;
         pendingFacts = null;
+        pendingUpstream = null;
         VaadinSessionRevocation.endCurrentSession(REASON_ID_TOKEN_REFUSED);
+        event.forwardTo(errorTarget());
+        return;
+      }
+      if (stepUp.isPresent() && !sameSubject(stepUp.get())) {
+        // B4 (bridge concept B.1, item 4): a step-up never changes the subject of a session
         event.forwardTo(errorTarget());
         return;
       }
@@ -342,11 +427,16 @@ public abstract class AbstractOAuth2CallbackView extends Div
         logger().warn("OAuth2 login aborted: the session id could not be rotated after the "
             + "callback, so the login would have stayed on its pre-login session id.");
         pendingFacts = null;
+        pendingUpstream = null;
         VaadinSessionRevocation.endCurrentSession(REASON_ROTATION_FAILED);
         event.forwardTo(errorTarget());
         return;
       }
       recordPendingFacts();
+      if (stepUp.isPresent()) {
+        returnAfterStepUp(stepUp.get(), event);
+        return;
+      }
       event.forwardTo(successTarget());
     } else {
       event.forwardTo(errorTarget());
@@ -359,11 +449,15 @@ public abstract class AbstractOAuth2CallbackView extends Div
    */
   private void recordPendingFacts() {
     FederatedLoginFacts facts = pendingFacts;
+    FederatedSubject upstream = pendingUpstream;
     pendingFacts = null;
+    pendingUpstream = null;
     if (facts == null) {
       return;
     }
-    Result<FederatedLoginFacts, String> recorded = VaadinFederatedLogin.record(facts);
+    Result<FederatedLoginFacts, String> recorded = upstream == null
+        ? VaadinFederatedLogin.record(facts)
+        : VaadinFederatedLogin.record(facts, upstream);
     if (recorded.isFailure()) {
       String reason = recorded.fold(ok -> "", e -> e);
       logger().warn("The facts of the federated login were not recorded ({}); "
@@ -393,6 +487,70 @@ public abstract class AbstractOAuth2CallbackView extends Div
     } catch (RuntimeException recordFailure) {
       logger().warn("Recording the federated proof of the login failed ({})",
           recordFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * B4: whether the step-up came back for the subject of the session. Otherwise the session is
+   * ended - after the audit {@code FederatedStepUpSubjectMismatch} when the token named another
+   * subject - and nothing of this callback is recorded.
+   */
+  private boolean sameSubject(FederatedStepUp.Entry stepUp) {
+    FederatedSubject expected = stepUp.expected();
+    FederatedSubject presented = pendingFacts == null ? null : pendingUpstream;
+    if (presented == null) {
+      logger().warn("step-up/federated-unverified: the step-up callback handed over no validated "
+          + "ID token with iss and sub; the session is ended");
+      pendingFacts = null;
+      pendingUpstream = null;
+      VaadinSessionRevocation.endCurrentSession(REASON_STEP_UP_UNVERIFIED);
+      return false;
+    }
+    if (expected.sameAs(presented)) {
+      return true;
+    }
+    logger().warn("step-up/federated-subject-mismatch: the identity provider answered the step-up "
+        + "for another subject; the session is ended");
+    pendingFacts = null;
+    pendingUpstream = null;
+    auditSubjectMismatch(stepUp, expected, presented);
+    VaadinSessionRevocation.endCurrentSession(REASON_STEP_UP_SUBJECT_MISMATCH);
+    return false;
+  }
+
+  private void auditSubjectMismatch(FederatedStepUp.Entry stepUp, FederatedSubject expected,
+                                    FederatedSubject presented) {
+    try {
+      JCustosServiceResolver.securityAuditService().publish(new FederatedStepUpSubjectMismatch(
+          Instant.now(),
+          stepUp.subjectId(),
+          expected.issuer(),
+          expected.issuer().equals(presented.issuer()) ? null : presented.issuer(),
+          expected.subject(),
+          presented.subject(),
+          currentSessionId()));
+    } catch (RuntimeException auditFailure) {
+      // the session is ended regardless
+      logger().warn("step-up/audit-failed: FederatedStepUpSubjectMismatch could not be published "
+          + "({})", auditFailure.getClass().getName());
+    }
+  }
+
+  private static String currentSessionId() {
+    VaadinSession session = VaadinSession.getCurrent();
+    WrappedSession wrapped = session == null ? null : session.getSession();
+    return wrapped == null ? null : wrapped.getId();
+  }
+
+  /** B4: forwards to the route the step-up started from, remembered with the session. */
+  private void returnAfterStepUp(FederatedStepUp.Entry stepUp, BeforeEnterEvent event) {
+    FederatedStepUp.completed(VaadinSession.getCurrent(), stepUp.returnLocation());
+    try {
+      Location location = new Location(stepUp.returnLocation());
+      event.forwardTo(location.getPath(), location.getQueryParameters());
+    } catch (InvalidLocationException invalid) {
+      // checked when the step-up started; never sends the user anywhere but the success target
+      event.forwardTo(successTarget());
     }
   }
 }

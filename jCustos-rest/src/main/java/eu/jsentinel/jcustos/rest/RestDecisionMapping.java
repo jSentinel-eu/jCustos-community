@@ -1,6 +1,9 @@
 package eu.jsentinel.jcustos.rest;
 
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.SequencedMap;
 
 /**
  * Turns an {@link AuthorizationDecision} into an HTTP response.
@@ -46,4 +49,26 @@ public interface RestDecisionMapping {
    *     for a {@code Granted} decision only
    */
   boolean apply(AuthorizationDecision decision, RestResponse response);
+
+  /**
+   * Applies a decision together with the hints of a step-up challenge (00.86.00, TOTP/bridge
+   * concept B.1, item 4): for a {@code StepUpRequired} whose evaluator implements
+   * {@code StepUpChallengeHints}, {@code RestAuthorizationFilter} passes the auth-params the
+   * client needs to meet the step-up, such as {@code acr_values} for a step-up at the identity
+   * provider. {@link HttpStatusDecisionMapper} adds them to its {@code WWW-Authenticate: StepUp}
+   * challenge. The default ignores the hints and calls {@link #apply(AuthorizationDecision,
+   * RestResponse)}, so a mapper written before 00.86.00 renders exactly as before.
+   *
+   * @param decision    the decision to render
+   * @param response    the response to write to
+   * @param stepUpHints the auth-params of the step-up challenge, in order; empty for every other
+   *                    decision; non-null
+   * @return as {@link #apply(AuthorizationDecision, RestResponse)}
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  default boolean apply(AuthorizationDecision decision, RestResponse response,
+                        SequencedMap<String, String> stepUpHints) {
+    return apply(decision, response);
+  }
 }

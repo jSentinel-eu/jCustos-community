@@ -20,6 +20,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+import eu.jsentinel.jcustos.oidc.api.FederatedSubject;
 import com.vaadin.flow.server.VaadinSession;
 
 import java.io.Serial;
@@ -60,6 +61,14 @@ import java.util.Optional;
  * <p><strong>Serialisation.</strong> The session attribute is {@link Serializable}; a persisted
  * or replicated session keeps the facts.
  *
+ * <p><strong>Subject at the identity provider (since 00.86.00, TOTP/bridge concept B.1, item 4).</strong>
+ * {@link #record(FederatedLoginFacts, FederatedSubject)} keeps the {@code iss}/{@code sub} of the
+ * login next to the facts, and {@link #currentSubject()} returns them under the same rule as
+ * {@link #current()}. A step-up at the identity provider compares the {@code iss}/{@code sub} of
+ * its new ID token with them and replaces the facts only when both are equal. Facts recorded with
+ * {@link #record(FederatedLoginFacts)} alone - or a session serialised by an earlier version -
+ * carry no subject, and a step-up at the identity provider is then not offered (fail closed).
+ *
  * <p>Applications normally do not call {@link #record(FederatedLoginFacts)} themselves:
  * {@code AbstractOAuth2CallbackView.recordFederatedLogin(ValidatedIdToken)} records the facts
  * once the session id has rotated. A callback that does not extend that view records them
@@ -87,6 +96,34 @@ public final class VaadinFederatedLogin {
    */
   public static Result<FederatedLoginFacts, String> record(FederatedLoginFacts facts) {
     Objects.requireNonNull(facts, "facts");
+    return store(facts, null);
+  }
+
+  /**
+   * Records {@code facts} together with the {@code iss}/{@code sub} the identity provider
+   * named, for the subject bound right now, replacing anything recorded before. The subject is
+   * what a step-up at the identity provider compares its new ID token with.
+   *
+   * @param facts    the facts of the login; non-null
+   * @param upstream the {@code iss}/{@code sub} of the validated ID token; non-null, with the
+   *                 issuer of {@code facts}
+   * @return the recorded facts, or a failure when no session or no subject is bound or when
+   *     {@code upstream} names another issuer than {@code facts} - then nothing is recorded
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Result<FederatedLoginFacts, String> record(FederatedLoginFacts facts,
+                                                           FederatedSubject upstream) {
+    Objects.requireNonNull(facts, "facts");
+    Objects.requireNonNull(upstream, "upstream");
+    if (!facts.issuer().equals(upstream.issuer())) {
+      return Result.failure("the subject names another issuer than the facts");
+    }
+    return store(facts, upstream.subject());
+  }
+
+  private static Result<FederatedLoginFacts, String> store(FederatedLoginFacts facts,
+                                                          String upstreamSubject) {
     VaadinSession session = VaadinSession.getCurrent();
     if (session == null) {
       return Result.failure("no VaadinSession is bound to the thread");
@@ -96,7 +133,7 @@ public final class VaadinFederatedLogin {
       return Result.failure("no subject is bound to the session");
     }
     session.setAttribute(SESSION_ATTRIBUTE,
-        new Binding(CurrentSubject.subjectIdOf(subject.get()), facts));
+        new Binding(CurrentSubject.subjectIdOf(subject.get()), facts, upstreamSubject));
     return Result.success(facts);
   }
 
@@ -108,6 +145,24 @@ public final class VaadinFederatedLogin {
    *     the facts belong to another subject
    */
   public static Optional<FederatedLoginFacts> current() {
+    return currentBinding().map(Binding::facts);
+  }
+
+  /**
+   * The {@code iss}/{@code sub} of the current session's federated login, provided they were
+   * recorded - with {@link #record(FederatedLoginFacts, FederatedSubject)} - for the subject that
+   * is bound now.
+   *
+   * @return the subject at the identity provider; empty under the conditions of
+   *     {@link #current()} and when the facts were recorded without a subject
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<FederatedSubject> currentSubject() {
+    return currentBinding().flatMap(Binding::upstream);
+  }
+
+  private static Optional<Binding> currentBinding() {
     VaadinSession session = VaadinSession.getCurrent();
     if (session == null) {
       return Optional.empty();
@@ -118,7 +173,7 @@ public final class VaadinFederatedLogin {
     return CurrentSubject.current()
         .map(CurrentSubject::subjectIdOf)
         .filter(binding.subjectId()::equals)
-        .map(ignored -> binding.facts());
+        .map(ignored -> binding);
   }
 
   /**
@@ -158,13 +213,26 @@ public final class VaadinFederatedLogin {
     private final String acr;
     private final ArrayList<String> amr;
     private final Instant authTime;
+    /**
+     * The {@code sub} at the identity provider (since 00.86.00); {@code null} when the facts were
+     * recorded without it or by an earlier version, whose serialised form lacks the field.
+     */
+    private final String upstreamSubject;
 
-    Binding(String subjectId, FederatedLoginFacts facts) {
+    Binding(String subjectId, FederatedLoginFacts facts, String upstreamSubject) {
       this.subjectId = Objects.requireNonNull(subjectId, "subjectId");
       this.issuer = facts.issuer();
       this.acr = facts.acr().orElse(null);
       this.amr = new ArrayList<>(facts.amr());
       this.authTime = facts.authTime().orElse(null);
+      this.upstreamSubject = upstreamSubject;
+    }
+
+    Optional<FederatedSubject> upstream() {
+      if (upstreamSubject == null || upstreamSubject.isBlank()) {
+        return Optional.empty();
+      }
+      return Optional.of(new FederatedSubject(issuer, upstreamSubject));
     }
 
     String subjectId() {

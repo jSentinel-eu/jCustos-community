@@ -233,6 +233,17 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
      assurance store the base view records a `FEDERATED` proof after the facts, rated by the
      same registered mapper (no per-view mapper; combine providers with
      `UpstreamAssuranceMapper.byIssuer(...)`); without `auth_time` that proof is never fresh
+   - since 00.86.00 (B4) `validateIdToken`/`recordFederatedLogin` also keep the `iss`/`sub` of
+     the token; with `FederatedStepUpGuard.installForEveryUi(service, new FederatedStepUp(flow)
+     .forIssuer(issuer))` (in the `VaadinServiceInitListener`) a session that misses
+     `minimumLevel`/`maxAge`/`acrValues` is sent back to the provider with `acr_values`,
+     `max_age` and `prompt=login`, and the callback returns it to the route. It replaces the facts
+     only for the same `iss` and `sub`; another subject ends the session
+     (`FederatedStepUpSubjectMismatch`). The requested `acr_values` are enforced: for a provider
+     that does not know `urn:jcustos:acr:mfa`/`phr`/`phrh`, pass an `acrForLevel` with its values
+     (or `level -> Optional.empty()`); without it the guard logs
+     `step-up/federated-standard-vocabulary` once. A step-up answered after `PENDING_TTL`
+     (10 minutes) is refused before `onTokens` and leaves the session as it was
    - stash the raw ID token in the session for the logout's `id_token_hint`
 
    After `onTokens` the base view runs `LoginSessionRotation.afterLogin(...)`: the HTTP

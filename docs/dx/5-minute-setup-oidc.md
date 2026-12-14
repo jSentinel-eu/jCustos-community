@@ -137,6 +137,30 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   proof is never fresh for a step-up policy, and `maxAge` refuses it. Keycloak:
   `KeycloakProfile.assuranceTable(issuer, loaMapping)` refuses a mapping that rates the
   SSO-session `acr` `"0"` above `SINGLE_FACTOR`.
+- **Step-up at the identity provider (00.86.00, B4):** install the guard once per UI, and a
+  federated session that misses `minimumLevel`, `maxAge` or `acrValues` is sent back to its
+  provider instead of to the step-up route; the callback returns it to the route it was going to:
+
+  ```java
+  // in a VaadinServiceInitListener
+  FederatedStepUpGuard.installForEveryUi(event.getSource(),
+      new FederatedStepUp(flow).forIssuer(issuer));            // optional third argument: acrForLevel
+  ```
+
+  The request carries `acr_values` (the annotation's `acrValues`, otherwise the `acr` of the
+  required level and the stronger ones - by default `urn:jcustos:acr:mfa`, `phr`, `phrh`),
+  `max_age` for `maxAge`, and `prompt=login` for freshness. The callback must validate with
+  `validateIdToken(...)` (or call `recordFederatedLogin(...)`): it replaces the facts only when the
+  new ID token names the same `iss` **and** `sub`; any other subject ends the session (audit
+  `FederatedStepUpSubjectMismatch`, reason `FederatedStepUpSubjectMismatch`). The requested
+  `acr_values` are enforced, so for a provider that does not know the default values pass an
+  `acrForLevel` with its own values - or `level -> Optional.empty()`, which sends only
+  `prompt=login` and `max_age` (without the third argument the guard logs
+  `step-up/federated-standard-vocabulary` once as a warning). A step-up answered after
+  `FederatedStepUp.PENDING_TTL` (10 minutes) is refused and leaves the session as it was. REST: the `401` names the request for the client,
+  `WWW-Authenticate: StepUp method="MFA", acr_values="urn:jcustos:acr:mfa phr phrh"`, and a
+  callback built with `OAuth2CallbackHandler.validatingStepUp(..., federatedSession, sink)` refuses
+  (`403`) and ends a session whose step-up came back for another subject.
 - **Issuer binding for hand-built flows:**
   `config.withExpectedIssuer(metadata.issuer(), metadata.authorizationResponseIssParameterSupported())`
   on the `OAuth2ClientConfig`; one redirect URI per IdP.

@@ -16,7 +16,10 @@
  */
 /**
  * V00.77 Vaadin-side OAuth2 RP glue: the {@code @Route("oauth2/callback")}
- * authorization-code callback view and {@code VaadinSessionStateStore}.
+ * authorization-code callback view and {@code VaadinSessionStateStore}. Since 00.86.00 also
+ * {@code FederatedStepUp}, the step-up at the identity provider whose callback the view accepts
+ * only for the same {@code iss}/{@code sub}; the callback of a step-up that no longer waits in the
+ * session is refused, never taken for an ordinary login.
  *
  * @since 00.77.00
  */

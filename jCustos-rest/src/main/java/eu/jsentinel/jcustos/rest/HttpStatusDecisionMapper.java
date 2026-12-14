@@ -16,8 +16,14 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.SequencedMap;
 
 /**
  * Maps semantic authorization decisions to generic HTTP response behavior.
@@ -28,6 +34,13 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
  * {@code 401} with an RFC&nbsp;7235 {@code WWW-Authenticate: StepUp} challenge
  * rather than a Vaadin reroute or a thrown exception, because HTTP has a
  * first-class challenge mechanism the other adapters lack.
+ * <p>
+ * <strong>Step-up hints (since 00.86.00).</strong> With
+ * {@link #apply(AuthorizationDecision, RestResponse, SequencedMap)} the challenge carries the
+ * auth-params the evaluator named ({@code StepUpChallengeHints}) after {@code method}, each as a
+ * quoted string: {@code StepUp method="MFA", acr_values="urn:jcustos:acr:mfa"}. A hint whose
+ * name is not an RFC 9110 token or is {@code method}, or whose value contains a double quote, a
+ * backslash or a control character, is left out (CWE-113); the challenge is never split.
  */
 public final class HttpStatusDecisionMapper implements RestDecisionMapping {
 
@@ -40,6 +53,9 @@ public final class HttpStatusDecisionMapper implements RestDecisionMapping {
    * {@link AuthorizationDecision.StepUpRequired#method()}.
    */
   public static final String STEP_UP_SCHEME = "StepUp";
+
+  /** The auth-param of the step-up challenge that carries the method token. */
+  static final String METHOD_PARAM = "method";
 
   /** JS-SEC-086: challenge sent with every {@code Unauthenticated} 401. */
   public static final String BEARER_CHALLENGE = "Bearer";
@@ -71,6 +87,24 @@ public final class HttpStatusDecisionMapper implements RestDecisionMapping {
    */
   @Override
   public boolean apply(AuthorizationDecision decision, RestResponse response) {
+    return apply(decision, response, new LinkedHashMap<>());
+  }
+
+  /**
+   * Applies a decision to the response; a {@code StepUpRequired} challenge carries
+   * {@code stepUpHints} after its {@code method}.
+   *
+   * @param decision    decision
+   * @param response    response
+   * @param stepUpHints auth-params of the step-up challenge; non-null
+   * @return true if the protected handler may continue
+   * @since 00.86.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public boolean apply(AuthorizationDecision decision, RestResponse response,
+                       SequencedMap<String, String> stepUpHints) {
+    java.util.Objects.requireNonNull(stepUpHints, "stepUpHints");
     return switch (decision) {
       case AuthorizationDecision.Granted() -> true;
       case AuthorizationDecision.Unauthenticated(String ignored) -> {
@@ -94,10 +128,69 @@ public final class HttpStatusDecisionMapper implements RestDecisionMapping {
         response.status(HttpStatus.UNAUTHORIZED.code());
         response.header(
             RestHeaders.WWW_AUTHENTICATE,
-            STEP_UP_SCHEME + " method=\"" + stepUp.method() + "\"");
+            stepUpChallenge(stepUp.method(), stepUpHints));
         response.body(errorBodies.bodyFor(decision));
         yield false;
       }
     };
+  }
+
+  /**
+   * The value of the {@code WWW-Authenticate} header of a step-up: the scheme, the method and the
+   * hints that are safe to write.
+   *
+   * @param method the method token of the decision (an RFC 9110 token, checked by the decision)
+   * @param hints  further auth-params; non-null
+   * @return the challenge
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static String stepUpChallenge(String method, SequencedMap<String, String> hints) {
+    StringBuilder challenge = new StringBuilder(STEP_UP_SCHEME)
+        .append(' ').append(METHOD_PARAM).append("=\"").append(method).append('"');
+    for (Map.Entry<String, String> hint : hints.entrySet()) {
+      if (isToken(hint.getKey()) && !METHOD_PARAM.equalsIgnoreCase(hint.getKey())
+          && isQuotable(hint.getValue())) {
+        challenge.append(", ").append(hint.getKey()).append("=\"").append(hint.getValue())
+            .append('"');
+      } else {
+        HasLogger.staticLogger().warn("rest/step-up-hint-dropped: a step-up hint that cannot be "
+            + "written safely into the challenge was left out");
+      }
+    }
+    return challenge.toString();
+  }
+
+  /** An RFC 9110 token: one or more tchar. */
+  private static boolean isToken(String name) {
+    if (name == null || name.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < name.length(); i++) {
+      char c = name.charAt(i);
+      boolean tchar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+          || "!#$%&'*+-.^_`|~".indexOf(c) >= 0;
+      if (!tchar) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Content of a quoted string that needs no escaping: visible ASCII and the space, without the
+   * double quote and the backslash. No CR/LF, so the header cannot be split (CWE-113).
+   */
+  private static boolean isQuotable(String value) {
+    if (value == null) {
+      return false;
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\') {
+        return false;
+      }
+    }
+    return true;
   }
 }

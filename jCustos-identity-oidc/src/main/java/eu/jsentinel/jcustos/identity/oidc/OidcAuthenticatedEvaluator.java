@@ -53,6 +53,7 @@ import eu.jsentinel.jcustos.authentication.assurance.UpstreamAuthentication;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.StepUpChallengeHints;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers;
@@ -67,6 +68,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.SequencedMap;
 import java.util.Set;
 
 /**
@@ -105,13 +107,20 @@ import java.util.Set;
  * security key or passkey meets them), {@value StepUpRequirement#METHOD_MFA} for
  * {@link AssuranceLevel#MULTI_FACTOR}, {@value #METHOD_STRONG} for a login that is only too old.
  *
+ * <p><strong>Step-up hints (since 00.86.00, TOTP/bridge concept B.1, item 4).</strong> As a
+ * {@link StepUpChallengeHints} the evaluator names, for a {@code StepUpRequired} it returned, the
+ * {@code acr_values}, {@code max_age} and {@code prompt} of a step-up at the identity provider
+ * ({@link FederatedStepUpRequest#forAnnotation(OidcAuthenticated)}, standard vocabulary). The REST
+ * adapter sends them with the challenge; the decision itself is unchanged.
+ *
  * <p>SB82 (CWE-863): the {@code oidc.*} attributes are the {@link FederatedLoginFacts} the
  * adapters take from the session of the login - see {@link OidcAuthenticated}. Until 00.85.00
  * the evaluator checked only for a subject, so any login method satisfied the annotation, and
  * no shipped adapter supplied the {@code acr}.
  */
 public final class OidcAuthenticatedEvaluator
-    implements AuthorizationEvaluator<OidcAuthenticated>, HasLogger {
+    implements AuthorizationEvaluator<OidcAuthenticated>, StepUpChallengeHints<OidcAuthenticated>,
+    HasLogger {
 
   /**
    * The {@link AccessContext} attribute holding the {@code acr} of the OIDC login; the same key
@@ -206,6 +215,33 @@ public final class OidcAuthenticatedEvaluator
       return AuthorizationDecision.granted();
     }
     return AuthorizationDecision.stepUpRequired(String.join("; ", unmet), method);
+  }
+
+  /**
+   * The {@code acr_values}, {@code max_age} and {@code prompt} of a step-up at the identity
+   * provider that meets {@code annotation} - {@link FederatedStepUpRequest#forAnnotation(OidcAuthenticated)}
+   * with the standard vocabulary - as auth-params of the step-up challenge. Never throws.
+   *
+   * @param context    the context of the decision; not read
+   * @param annotation the annotation the decision was made for; non-null
+   * @param decision   the step-up decision; not read beyond its presence
+   * @return the hints; empty when the annotation asks for nothing a step-up could deliver
+   * @since 00.86.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public SequencedMap<String, String> stepUpHints(AccessContext context,
+                                                  OidcAuthenticated annotation,
+                                                  AuthorizationDecision.StepUpRequired decision) {
+    try {
+      return FederatedStepUpRequest.forAnnotation(annotation)
+          .map(FederatedStepUpRequest::challengeHints)
+          .orElseGet(java.util.LinkedHashMap::new);
+    } catch (RuntimeException hintFailure) {
+      logger().warn("step-up/hints-failed: the step-up challenge is sent without hints ({})",
+          hintFailure.getClass().getName());
+      return new java.util.LinkedHashMap<>();
+    }
   }
 
   /**

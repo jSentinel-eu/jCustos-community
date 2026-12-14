@@ -200,6 +200,34 @@ class OidcAssuranceLevelRestHttpTest {
     assertEquals(HttpStatus.OK.code(), get("transfer", PWD_PLUS_TOTP).statusCode());
   }
 
+  @Test
+  @DisplayName("B4: the step-up challenge names acr_values, max_age and prompt for the client's own request")
+  void challengeCarriesTheHints() throws Exception {
+    HttpResponse<String> transfer = get("transfer", PWD);
+    assertEquals("StepUp method=\"MFA\", acr_values=\"urn:jcustos:acr:mfa phr phrh\", "
+            + "max_age=\"600\", prompt=\"login\"",
+        transfer.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
+
+    HttpResponse<String> keys = get("keys", MFA_FRESH);
+    assertEquals("StepUp method=\"HARDWARE\", acr_values=\"phrh\"",
+        keys.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
+    assertEquals(0, handled.get(), "a hint is advice, never a grant");
+  }
+
+  @Test
+  @DisplayName("B4: a configured mapper that predates the hints renders its own challenge unchanged")
+  void legacyMapperKeepsItsChallenge() throws Exception {
+    RestDecisionContext.publish((decision, response) -> {
+      response.status(HttpStatus.UNAUTHORIZED.code());
+      response.header(RestHeaders.WWW_AUTHENTICATE, "Custom");
+      return false;
+    });
+
+    HttpResponse<String> response = get("transfer", PWD);
+
+    assertEquals("Custom", response.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
+  }
+
   private static void assertChallenge(HttpResponse<String> response, String method) {
     String challenge = response.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse("");
     assertTrue(challenge.contains("method=\"" + method + "\""), challenge);

@@ -44,10 +44,13 @@ package eu.jsentinel.jcustos.oauth2.rest;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
+import eu.jsentinel.jcustos.oidc.api.FederatedSubject;
 import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
@@ -56,6 +59,7 @@ import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 
+import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -113,6 +117,20 @@ import java.util.Optional;
  * that validates the token itself builds its expectations with the same factory; up to 00.85.00
  * this class recommended {@code IdTokenExpectations.of(issuer, audience, result.nonce())}, which
  * checks neither.
+ *
+ * <p><strong>Step-up at the identity provider (bridge concept B.1, item 4, since 00.86.00).</strong>
+ * A REST client meets a {@code 401} with {@code WWW-Authenticate: StepUp method="...",
+ * acr_values="..."} by running a new authorisation request itself. A handler built with
+ * {@link #validatingStepUp(AuthorizationCodeFlow, IdTokenValidator, String, String, FederatedSession, ValidatedTokenSink)}
+ * then makes sure that such a callback never changes the subject of a session: when the callback
+ * belongs to a session with a federated login ({@link FederatedSession#federatedSubject(RestRequest)}),
+ * the validated ID token must name the same {@code iss} and {@code sub}. Only then does the sink
+ * receive it - and replaces the facts of the login. Any other subject is audited as
+ * {@code FederatedStepUpSubjectMismatch}, the session is ended ({@link FederatedSession#end(RestRequest)})
+ * and the callback is answered with {@code 403}; the sink is not called. A validated token without
+ * {@code iss} or {@code sub} cannot be compared and is treated the same way, without the audit
+ * event (it names a presented subject) but logged as {@code oauth2/step-up-unverified}. A callback
+ * without such a session is an ordinary login.
  */
 public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
 
@@ -146,6 +164,54 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     void accept(CallbackResult result, ValidatedIdToken idToken, RestRequest request);
   }
 
+  /**
+   * The application's view of the session a callback belongs to, for a step-up at the identity
+   * provider ({@link #validatingStepUp(AuthorizationCodeFlow, IdTokenValidator, String, String, FederatedSession, ValidatedTokenSink)}).
+   * Implementations answer from their own session or token store - typically the store that also
+   * answers {@code RestSubjectResolver.resolveFederatedLoginFacts}. They should not throw; an
+   * exception refuses the callback with {@code 403} and leaves the session as it is.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public interface FederatedSession {
+    /**
+     * The {@code iss}/{@code sub} of the federated login of the session the callback belongs to.
+     *
+     * @param request the callback request
+     * @return the subject at the identity provider; empty when the request belongs to no
+     *     signed-in session (an ordinary login)
+     */
+    Optional<FederatedSubject> federatedSubject(RestRequest request);
+
+    /**
+     * Ends the session the callback belongs to, after a step-up came back for another subject.
+     *
+     * @param request the callback request
+     */
+    void end(RestRequest request);
+
+    /**
+     * The account of the session, for the audit.
+     *
+     * @param request the callback request
+     * @return the subject id; empty by default
+     */
+    default Optional<String> subjectId(RestRequest request) {
+      return Optional.empty();
+    }
+
+    /**
+     * The id of the session, for the audit; reduced to its {@code SessionRef} there.
+     *
+     * @param request the callback request
+     * @return the session id; empty by default
+     */
+    default Optional<String> sessionId(RestRequest request) {
+      return Optional.empty();
+    }
+  }
+
   static final String INVALID_CALLBACK_BODY = "Invalid callback";
   /** Body of the {@code 403} for a refused ID token; names no reason (G17). */
   static final String LOGIN_REFUSED_BODY = "Login refused";
@@ -156,14 +222,18 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   /** G17: the ID-token step of a validating handler; empty for a plain {@link TokenSink}. */
   private final Optional<IdTokenStep> idTokenStep;
 
-  /** The ID-token validation of a handler built by {@code validatingIdToken}. */
+  /**
+   * The ID-token validation of a handler built by {@code validatingIdToken} or
+   * {@code validatingStepUp}; the latter carries the application's session view.
+   */
   private record IdTokenStep(IdTokenValidator validator, String issuer, String audience,
-                             ValidatedTokenSink sink) {
+                             ValidatedTokenSink sink, Optional<FederatedSession> session) {
     private IdTokenStep {
       Objects.requireNonNull(validator, "validator");
       Objects.requireNonNull(issuer, "issuer");
       Objects.requireNonNull(audience, "audience");
       Objects.requireNonNull(sink, "sink");
+      Objects.requireNonNull(session, "session");
     }
   }
 
@@ -280,7 +350,66 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
                                                         String issuer, String audience,
                                                         ValidatedTokenSink sink,
                                                         CallbackStateBinding stateBinding) {
-    IdTokenStep step = new IdTokenStep(validator, issuer, audience, sink);
+    return validating(flow, new IdTokenStep(validator, issuer, audience, sink, Optional.empty()),
+        stateBinding);
+  }
+
+  /**
+   * As {@link #validatingIdToken(AuthorizationCodeFlow, IdTokenValidator, String, String, ValidatedTokenSink)},
+   * and a callback that belongs to a session with a federated login must name the same
+   * {@code iss}/{@code sub} as that login (bridge concept B.1, item 4): the callback of a step-up
+   * at the identity provider. Otherwise {@code FederatedStepUpSubjectMismatch} is audited, the
+   * session is ended through {@code session}, the callback is answered with {@code 403} and the
+   * sink is not called. Binds the callback to the user-agent with
+   * {@link CallbackStateBinding#hostCookie()}.
+   *
+   * @param flow      the authorization-code flow
+   * @param validator the ID-token validator of the identity provider
+   * @param issuer    the issuer the ID token must carry
+   * @param audience  the client id the ID token must be addressed to
+   * @param session   the application's view of the session the callback belongs to
+   * @param sink      receives the callback outcome with the validated ID token of a login or of a
+   *                  step-up for the same subject
+   * @return the handler
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static OAuth2CallbackHandler validatingStepUp(AuthorizationCodeFlow flow,
+                                                       IdTokenValidator validator,
+                                                       String issuer, String audience,
+                                                       FederatedSession session,
+                                                       ValidatedTokenSink sink) {
+    return validatingStepUp(flow, validator, issuer, audience, session, sink,
+        CallbackStateBinding.hostCookie());
+  }
+
+  /**
+   * As {@link #validatingStepUp(AuthorizationCodeFlow, IdTokenValidator, String, String, FederatedSession, ValidatedTokenSink)},
+   * with an explicit user-agent binding.
+   *
+   * @param flow         the authorization-code flow
+   * @param validator    the ID-token validator of the identity provider
+   * @param issuer       the issuer the ID token must carry
+   * @param audience     the client id the ID token must be addressed to
+   * @param session      the application's view of the session the callback belongs to
+   * @param sink         receives the callback outcome with the validated ID token
+   * @param stateBinding binds the callback to the user-agent that started the flow
+   * @return the handler
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static OAuth2CallbackHandler validatingStepUp(AuthorizationCodeFlow flow,
+                                                       IdTokenValidator validator,
+                                                       String issuer, String audience,
+                                                       FederatedSession session,
+                                                       ValidatedTokenSink sink,
+                                                       CallbackStateBinding stateBinding) {
+    return validating(flow, new IdTokenStep(validator, issuer, audience, sink,
+        Optional.of(Objects.requireNonNull(session, "session"))), stateBinding);
+  }
+
+  private static OAuth2CallbackHandler validating(AuthorizationCodeFlow flow, IdTokenStep step,
+                                                  CallbackStateBinding stateBinding) {
     TokenSink unreachable = (result, request) -> {
       throw new IllegalStateException("a validating handler hands tokens to its ValidatedTokenSink");
     };
@@ -360,8 +489,76 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
       refuse(validated.fold(ok -> "", IdTokenValidationError::code), response);
       return;
     }
-    step.sink().accept(outcome, validated.getOrThrow(), request);
+    ValidatedIdToken token = validated.getOrThrow();
+    if (step.session().isPresent() && !sameSubject(step.session().get(), token, request)) {
+      response.status(HttpStatus.FORBIDDEN.code());
+      response.body(LOGIN_REFUSED_BODY);
+      return;
+    }
+    step.sink().accept(outcome, token, request);
     response.status(HttpStatus.NO_CONTENT.code());
+  }
+
+  /**
+   * B4: whether a callback within a session with a federated login names the same
+   * {@code iss}/{@code sub}. A callback without such a session is a login and passes. A change of
+   * subject is audited and ends the session. A token without {@code iss} or {@code sub} cannot be
+   * compared: the session is ended as well, logged as {@code oauth2/step-up-unverified} and
+   * without {@code FederatedStepUpSubjectMismatch}, which names a presented subject. A session
+   * view that fails refuses the callback and leaves the session as it is.
+   */
+  private boolean sameSubject(FederatedSession session, ValidatedIdToken token,
+                              RestRequest request) {
+    Optional<FederatedSubject> expected;
+    try {
+      expected = Objects.requireNonNull(session.federatedSubject(request), "federatedSubject");
+    } catch (RuntimeException sessionFailure) {
+      logger().warn("oauth2/step-up-session-unreadable: the callback is refused ({})",
+          sessionFailure.getClass().getName());
+      return false;
+    }
+    if (expected.isEmpty()) {
+      return true;
+    }
+    Result<FederatedSubject, String> presented = FederatedSubject.from(token);
+    if (presented.isFailure()) {
+      // the validated token names no iss or no sub: nothing to compare and no presented subject
+      // to audit (FederatedStepUpSubjectMismatch names one) - fail closed, as the Vaadin callback
+      // view does with REASON_STEP_UP_UNVERIFIED
+      logger().warn("oauth2/step-up-unverified: the validated ID token of a callback within a "
+          + "federated session carries no iss or sub; the session is ended");
+    } else if (expected.get().sameAs(presented.getOrThrow())) {
+      return true;
+    } else {
+      logger().warn("oauth2/step-up-subject-mismatch: the identity provider answered for another "
+          + "subject than the session's federated login; the session is ended");
+      auditSubjectMismatch(session, request, expected.get(), presented.getOrThrow());
+    }
+    try {
+      session.end(request);
+    } catch (RuntimeException endFailure) {
+      logger().warn("oauth2/step-up-session-not-ended: ending the session failed ({})",
+          endFailure.getClass().getName());
+    }
+    return false;
+  }
+
+  private void auditSubjectMismatch(FederatedSession session, RestRequest request,
+                                    FederatedSubject expected, FederatedSubject presented) {
+    try {
+      JCustosServiceResolver.securityAuditService().publish(new FederatedStepUpSubjectMismatch(
+          Clock.systemUTC().instant(),
+          session.subjectId(request).orElse(null),
+          expected.issuer(),
+          expected.issuer().equals(presented.issuer()) ? null : presented.issuer(),
+          expected.subject(),
+          presented.subject(),
+          session.sessionId(request).orElse(null)));
+    } catch (RuntimeException auditFailure) {
+      // the session is ended regardless
+      logger().warn("oauth2/step-up-audit-failed: FederatedStepUpSubjectMismatch could not be "
+          + "published ({})", auditFailure.getClass().getName());
+    }
   }
 
   private void refuse(String code, RestResponse response) {
