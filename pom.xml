@@ -238,13 +238,34 @@
         </snapshotRepository>
     </distributionManagement>
 
-    <!-- Maven Central is the only repository this build and its published
-         parent POM declare. Everything the reactor needs, Vaadin included, is
-         released there; a third-party host listed here would be asked for every
-         artefact Central does not know, in this build and in every consumer
-         that inherits or resolves this POM. The enforcer execution
-         enforce-repository-hygiene keeps it that way. -->
+    <!-- Resolution order (decision 5b74b40e of 15.12.2026, global rule of
+         19.11.2026): the project's own registry first, Maven Central second,
+         for dependencies and plugins alike. Every release of the project's own
+         artefacts appears on repo.jsentinel.eu/releases first; Maven Central
+         receives one deploy a month at most.
+
+         jsentinel-releases may deliver the project's own groups only:
+         .mvn/maven.config enables the resolver's groupId filter and
+         .mvn/rrf/groupId-jsentinel-releases.txt lists the permitted groups, so
+         every third-party artefact still comes from Central and is never asked
+         for at repo.jsentinel.eu. A repository without a rules file (Central)
+         is not filtered and stays the fallback for the own groups as well.
+         .mvn/maven.config also makes checksum mismatches fatal.
+
+         The enforcer execution enforce-repository-hygiene fails the build when a
+         module or an active profile adds a host other than Central or
+         repo.jsentinel.eu. -->
     <repositories>
+        <repository>
+            <id>jsentinel-releases</id>
+            <url>https://repo.jsentinel.eu/releases</url>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+        </repository>
         <repository>
             <id>central</id>
             <url>https://repo.maven.apache.org/maven2</url>
@@ -255,6 +276,16 @@
     </repositories>
 
     <pluginRepositories>
+        <pluginRepository>
+            <id>jsentinel-releases</id>
+            <url>https://repo.jsentinel.eu/releases</url>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+        </pluginRepository>
         <pluginRepository>
             <id>central</id>
             <url>https://repo.maven.apache.org/maven2</url>

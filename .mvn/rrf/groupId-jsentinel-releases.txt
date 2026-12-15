@@ -1,0 +1,8 @@
+# Remote repository filter of the resolver (decision 5b74b40e): the groups the
+# repository jsentinel-releases (https://repo.jsentinel.eu/releases) may deliver.
+# Enabled in .mvn/maven.config. An entry permits the group and all groups below
+# it. Any other artefact requested from jsentinel-releases is refused there and
+# taken from Maven Central. Repositories without a file of their own (central)
+# are not filtered.
+eu.jsentinel
+com.svenruppert
