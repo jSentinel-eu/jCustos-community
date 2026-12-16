@@ -31,12 +31,14 @@ import eu.jsentinel.jcustos.authorization.api.roles.VersionBumpingRoleAssignment
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import eu.jsentinel.jcustos.credential.webauthn.policy.RoleSecurityKeyRule;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemorySecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
@@ -240,6 +242,46 @@ class SecurityKeyBootstrapTest {
       assertTrue(errorCodes(runtime.warnings()).isEmpty(), runtime.warnings().toString());
     } finally {
       openStorage = null;
+    }
+  }
+
+  @Test
+  @DisplayName("RF05: an in-memory recovery-code store refuses STRICT with webauthn/in-memory-store, the persistent one boots")
+  void inMemoryRecoveryCodeStoreRefusesStrict() {
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      WebAuthnServices volatileCodes = bundle(RP_ID, Set.of(ORIGIN), adminHardwarePolicy(),
+          storage.webAuthnCredentialStore(), storage.securityKeyAccountStateStore(),
+          storage.roleAssignmentStore(), gatedPaths())
+          .recoveryCodes(new InMemorySingleUseTokenStore<RecoveryCodeRecord>())
+          .build();
+
+      JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+          () -> strict(storage).securityKeys(volatileCodes,
+              k -> k.configurationKeys(NO_KEYS).currentAssurance(Optional::empty)).install());
+
+      assertEquals(List.of(SecurityKeyDiagnosticCodes.IN_MEMORY_STORE),
+          errorCodes(refused.warnings()), refused.warnings().toString());
+      String message = warning(refused.warnings(), SecurityKeyDiagnosticCodes.IN_MEMORY_STORE)
+          .orElseThrow().message();
+      assertTrue(message.contains("recovery codes (InMemorySingleUseTokenStore)"), message);
+    }
+    JCustosServiceResolver.resetAll();
+    SecurityKeyCheckInputs.reset();
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      WebAuthnServices durableCodes = bundle(RP_ID, Set.of(ORIGIN), adminHardwarePolicy(),
+          storage.webAuthnCredentialStore(), storage.securityKeyAccountStateStore(),
+          storage.roleAssignmentStore(), gatedPaths())
+          .recoveryCodes(storage.recoveryCodeStore())
+          .build();
+
+      JCustosRuntime runtime = strict(storage)
+          .securityKeys(durableCodes,
+              k -> k.configurationKeys(NO_KEYS).currentAssurance(Optional::empty))
+          .install();
+
+      assertEquals(Optional.empty(),
+          severity(runtime.warnings(), SecurityKeyDiagnosticCodes.IN_MEMORY_STORE));
+      assertTrue(WebAuthnServices.registered().orElseThrow().recoveryCodes().isPresent());
     }
   }
 

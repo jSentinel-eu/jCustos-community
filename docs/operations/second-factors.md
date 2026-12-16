@@ -111,7 +111,7 @@ them again at run time):
 | `webauthn/no-version-store` | ERROR | WARNING | WARNING | Register a `JCustosVersionStore`; without it a role change does not end the sessions of the subject. |
 | `webauthn/config-key-invalid` | ERROR | WARNING | WARNING | Correct the named configuration key. |
 | `webauthn/config-keys-ignored` | ERROR | WARNING | WARNING | Build the configuration and the policy from `WebAuthnConfigurationKeys`, or remove the keys. |
-| `webauthn/in-memory-store` | ERROR | WARNING | INFO | Keys, account states or TOTP credentials are kept in memory and lost with the process; use persistent stores. |
+| `webauthn/in-memory-store` | ERROR | WARNING | INFO | Keys, account states, TOTP credentials or recovery codes (the store named with `WebAuthnServices.Builder.recoveryCodes`) are kept in memory and lost with the process; use persistent stores. |
 | `webauthn/mds-stale` | WARNING | WARNING | WARNING | See "Attestation and trust anchors". |
 | `webauthn/requiring-role-implied` | WARNING | WARNING | WARNING | A role with a requirement is implied by another role; that role is withheld as well until the account meets the rule. Intended or not - check the hierarchy. |
 | `webauthn/withholding-without-assurance` | WARNING | WARNING | WARNING | The role withholding has no source of the session's proofs, so roles with a requirement never apply; publish an assurance store. |
@@ -191,6 +191,45 @@ KDF), labelled `RECOVERY_CODE`. Roles with a hardware requirement have none (dec
 for them the administrative reset and the emergency access remain. The number per generation is
 `jcustos.webauthn.recovery-code-count`. A pepper rotation needs no action for the codes: like
 passwords, they stay verifiable as long as the retired pepper key is kept.
+
+The codes are kept in the single-use table of the purpose `RECOVERY_CODE`, not in the credential
+store. Use `EclipseStoreJCustosStorage.recoveryCodeStore(codesPerGeneration)` with the configured
+number of codes: the codes survive a restart, and the purpose holds the storage's bound
+(`maxEntriesPerStore`, 100 000 by default) times `codesPerGeneration` codes - room for that many
+accounts with a full generation each, whatever the codes' ten-year lifetime. A full table drops
+used, retired and expired codes first; only then is a generation refused
+(`RecoveryCodeError.Unavailable`, log `recovery-code/issue-refused` with
+`credential/single-use-token-store-capacity-exceeded`). An account that holds codes can replace
+them - its new generation retires the old one and takes its room - as long as two conditions
+hold: no more accounts hold codes than `maxEntriesPerStore`, and `codesPerGeneration` is at least
+the number of codes the service issues. Beyond that an account that has used some of its codes
+can be refused as well: a full table purges the used codes, a further account takes the freed
+room, and the full new generation no longer fits into what the old one leaves. Neither condition
+is checked at start-up - the store cannot see the service's number of codes, the bootstrap not
+the store's - so pass the same `policy.recoveryCodeCount()` to both, and raise
+`maxEntriesPerStore` before the accounts that hold codes reach it. The generic
+`singleUseTokenStore(RecoveryCodeRecord.class)` and the `InMemorySingleUseTokenStore` count codes
+instead of accounts - with ten codes per generation they hold codes for a tenth of their bound -
+and the in-memory store loses every code with the process; name the store in the bundle
+(`WebAuthnServices.Builder.recoveryCodes`) and the bootstrap reports an in-memory one as
+`webauthn/in-memory-store`.
+
+**Sizing.** The codes are kept in the heap like every table of the storage, each with its KDF
+envelope (about 160 bytes with the default PBKDF2 pipeline, more with Argon2 or a pepper key id).
+Measured with the default envelope, a stored code takes about 1.5 to 1.8 KB of heap including the
+table, and the storage files grow by 1 to 2 KB per code until the Eclipse-Store housekeeping
+reclaims superseded blocks:
+
+| `maxEntriesPerStore` | Codes at the bound (ten per generation) | Heap at the bound |
+|---|---|---|
+| 10 000 | 100 000 | about 150 to 180 MB |
+| 100 000 (default) | 1 000 000 | about 1.5 to 1.8 GB |
+
+Plan the heap for the whole bound, not for the accounts you expect: retired codes stay in the
+table until a full table purges them, and `regenerate` has no throttle of its own - an account
+with a fresh second factor may issue several generations within the five minutes the proof
+counts as fresh, ten records each. If the heap cannot hold the bound, lower `maxEntriesPerStore`;
+that also lowers the number of accounts that can hold codes.
 
 ## Emergency access and the PUK
 
@@ -316,7 +355,7 @@ from then on 00.85.00 refuses to open the storage ("Missing runtime type"). The 
 | The first use of `singleUseTokenStore(...)` or `resetTokenStore()` (it moves open password-reset and e-mail-verification links out of the earlier tables) | ER07-B.3 |
 | The first activated TOTP credential through `totpCredentialStore()` | T2 |
 | The first key, account state or session assurance through `webAuthnCredentialStore()`, `securityKeyAccountStateStore()` or `authenticationAssuranceStore()` | S7 |
-| The first recovery code (password-hash envelope `RECOVERY_CODE`, in the credential store) or PUK (`EMERGENCY_PUK`, in the `FileEmergencyAccessStore` file, not in the Eclipse-Store storage) - after a rollback to 00.85.00 these envelopes are unreadable: recovery codes and the PUK stop working, passwords are not affected | S8, S12 |
+| The first recovery code (password-hash envelope `RECOVERY_CODE`, in the single-use table of the purpose `RECOVERY_CODE`, `recoveryCodeStore(...)`) or PUK (`EMERGENCY_PUK`, in the `FileEmergencyAccessStore` file, not in the Eclipse-Store storage) - after a rollback to 00.85.00 these envelopes are unreadable: recovery codes and the PUK stop working, passwords are not affected | S8, S12 |
 
 **Back up every storage before the first start with 00.86.00** (`docs/operations/backup-and-restore.md`)
 and keep that backup until the decision to stay on 00.86.00 is final. Do not serve one token

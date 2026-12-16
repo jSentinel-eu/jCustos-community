@@ -448,7 +448,9 @@ apply on top:
   CredentialStatusSignInGate(credentialStore))`, so that a locked,
   disabled or compromised account is refused on the key, TOTP and
   recovery-code paths as well), `webauthn/in-memory-store` (persistent
-  key, account-state and TOTP stores) and `webauthn/config-keys-ignored`
+  key, account-state and TOTP stores, and for recovery codes
+  `storage.recoveryCodeStore(policy.recoveryCodeCount())`, named in the
+  bundle with `.recoveryCodes(...)`) and `webauthn/config-keys-ignored`
   (build the configuration from `WebAuthnConfigurationKeys`).
 - **Role changes go through the version-raising store.** Next to the
   `VersionBumper` of this layer, `.securityKeys(...)` wraps the role

@@ -123,7 +123,7 @@ JDK `HttpServer`.
 | `.roles(...)` | `.hierarchy(...)` only (V00.73 deliberately keeps `RolePermissionMapping` out) |
 | `.credentials(...)` | `.passwordHasher(...)` wires the legacy `PasswordHasher` slot; `.hashing(...)`, `.modern()` and `.pbkdf2Defaults()` wire the V00.71 pipeline into `JCustosServiceResolver.credentialHashingService()` (00.84.00, JS-SEC-073). `.pepper(...)` is composed into the pipeline of `.modern()` or `.pbkdf2Defaults()` (00.84.00; next to `.hashing(...)` it is reported as `dx/credential-pepper-recorded-not-wired`). `.credentialStore(...)`, `.passwordChange(...)` and `.passwordReset(...)` are recorded only and reported as `dx/credential-<entry>-recorded-not-wired` (WARNING; STRICT → ERROR) — hand them to your own wiring. `.modern()` requires `jCustos-crypto-bc` |
 | `.sessions(...)` | `SessionPolicy` / `JCustosVersionStore` / `SubjectIdResolver`; `.storeBacked(...)` publishes the store to `RestSessionRevocation` (00.84.00, JS-SEC-131). Effective only with a resolver that overrides `resolveSessionMetadata` / `resolveJCustosVersionContext` / `resolveSessionId` — the bootstrap reports a missing one (00.84.30, SB60) |
-| `.securityKeys(services, k -> ...)` | 00.86.00 (S9, experimental). Checks the `WebAuthnServices` bundle and wires it as in Vaadin (`docs/dx/5-minute-setup-vaadin.md`, "Wiring through the bootstrap"): version-raising role store with the requirement tracker, role withholding around the authorization service, registration for `WebAuthnServices.registered()`. REST has no session assurance of its own: pass the assurance of the current request with `k.currentAssurance(...)`, otherwise every role with a requirement is withheld from every request (`webauthn/withholding-without-assurance`, WARNING). STRICT refuses `webauthn/rp-id-origin-mismatch`, `webauthn/insecure-origin`, `webauthn/in-memory-store`, `webauthn/required-role-without-allowlist`, `webauthn/policy-conflict`, `webauthn/sign-in-gate-allow-all` and `webauthn/config-keys-ignored`; `webauthn/mds-stale` stays a WARNING |
+| `.securityKeys(services, k -> ...)` | 00.86.00 (S9, experimental). Checks the `WebAuthnServices` bundle and wires it as in Vaadin (`docs/dx/5-minute-setup-vaadin.md`, "Wiring through the bootstrap"): version-raising role store with the requirement tracker, role withholding around the authorization service, registration for `WebAuthnServices.registered()`. Name the store of the recovery-code service in the bundle with `.recoveryCodes(recoveryCodeStore)`, built with `storage.recoveryCodeStore(policy.recoveryCodeCount())`: the bootstrap then reports an in-memory store under `webauthn/in-memory-store` (see "Own keys, recovery codes, enrolment links and administration"). REST has no session assurance of its own: pass the assurance of the current request with `k.currentAssurance(...)`, otherwise every role with a requirement is withheld from every request (`webauthn/withholding-without-assurance`, WARNING). STRICT refuses `webauthn/rp-id-origin-mismatch`, `webauthn/insecure-origin`, `webauthn/in-memory-store`, `webauthn/required-role-without-allowlist`, `webauthn/policy-conflict`, `webauthn/sign-in-gate-allow-all` and `webauthn/config-keys-ignored`; `webauthn/mds-stale` stays a WARNING |
 
 ## Session store and revocation (00.84.00)
 
@@ -500,8 +500,11 @@ DefaultSecurityKeyAccountService keys = new DefaultSecurityKeyAccountService(
         .refreshTokens(tokenService)
         .failClosed()                               // a failed revocation fails the reset
         .build());                                  // required for the reset below
+SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore =     // EclipseStoreJCustosStorage:
+    storage.recoveryCodeStore(policy.recoveryCodeCount());       // survives a restart
 DefaultRecoveryCodeService codes = new DefaultRecoveryCodeService(recoveryCodeStore, hashing,
-    RecoveryCodeEligibility.byRoles(evaluator, roleStore), stepUp, signInPaths);
+    RecoveryCodeEligibility.byRoles(evaluator, roleStore), stepUp, signInPaths)
+    .withCodeCount(policy.recoveryCodeCount());                  // the SecurityKeyPolicy of the rules
 EnrolmentLinkStore links = ...;                     // also given to the ceremony service:
                                                     // .enrolmentLinks(links)
 EnrolmentLinkRedemption redemption = new EnrolmentLinkRedemption(links, signInPaths,
@@ -545,6 +548,26 @@ RestHandler webauthn = WebAuthnRestHandler.builder(ceremonies, "https://login.ex
   same node (sticky sessions), or the holder redeems a new link.
 - **Recovery codes after the password only.** The code replaces the key in the two-factor sign-in;
   a refused code counts against the interim token like a refused key.
+
+**Recovery-code store.** The codes have to survive a restart: the holder wrote them down and needs
+them exactly when the key is lost, typically long after the next deployment.
+`recoveryCodeStore(codesPerGeneration)` keeps them in the Eclipse-Store storage and has room for as many accounts as the storage's bound
+(`openAt(path, maxEntriesPerStore)`, 100 000 by default), each with a full generation, as long as
+you pass the number of codes the service issues (`policy.recoveryCodeCount()`, the same value as
+`.withCodeCount(...)`). A `new InMemorySingleUseTokenStore<>()` loses every code with the process
+and holds 100 000 codes, that is 10 000 accounts: use it in tests only. Name the store in the
+bundle as well, so that the bootstrap reports an in-memory store as `webauthn/in-memory-store`
+(refused in `STRICT`):
+
+```java
+.securityKeys(ceremonies.services()
+        .recoveryCodes(recoveryCodeStore)        // optional: checked for persistence
+        .build(),
+    k -> k.currentAssurance(...))
+```
+
+Capacity, sizing and the conditions under which a new generation always fits are described in
+`docs/operations/second-factors.md`, section "Recovery codes".
 
 ## TOTP over REST (00.86.00, experimental)
 

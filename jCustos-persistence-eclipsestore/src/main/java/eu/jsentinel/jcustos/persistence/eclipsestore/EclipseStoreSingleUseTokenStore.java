@@ -64,7 +64,10 @@ import java.util.Optional;
  * The purge is gated as in {@link InMemorySingleUseTokenStore}: a purpose full of open,
  * unexpired records refuses without a scan (CWE-400). A purpose filling up never refuses
  * another. A view may further bound the open records per owner and purpose
- * ({@link EclipseStoreJCustosStorage#singleUseTokenStore(Class, int)}).</p>
+ * ({@link EclipseStoreJCustosStorage#singleUseTokenStore(Class, int)}). The view of the
+ * recovery codes ({@link EclipseStoreJCustosStorage#recoveryCodeStore(int)}) has a bound of
+ * its own on the records of the purpose, so that the storage's bound counts accounts rather
+ * than codes (RF05).</p>
  *
  * <p><strong>Record types.</strong> A table holds records of exactly one class, the one of the
  * view that created it. A view of another record type refuses to touch it with
@@ -84,8 +87,11 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
   private final EclipseStoreJCustosStorage storage;
   private final Class<R> recordType;
   private final int maxOpenPerOwner;
+  private final int maxRecordsPerPurpose;
 
   /**
+   * A view whose purposes hold at most {@link EclipseStoreJCustosStorage#maxEntries()} records.
+   *
    * @param storage         the storage whose tables the view works on
    * @param recordType      the class of the records; final, so that every record is exactly
    *                        of it
@@ -94,9 +100,28 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
    */
   EclipseStoreSingleUseTokenStore(EclipseStoreJCustosStorage storage, Class<R> recordType,
                                   int maxOpenPerOwner) {
+    this(storage, recordType, maxOpenPerOwner, storage.maxEntries());
+  }
+
+  /**
+   * A view with a bound of its own on the records of a purpose - for a purpose whose records
+   * are issued in generations of several records per owner and live for years, such as the
+   * recovery codes (RF05): there the storage's bound counts records, not accounts.
+   *
+   * @param storage              the storage whose tables the view works on
+   * @param recordType           the class of the records; final, so that every record is
+   *                             exactly of it
+   * @param maxOpenPerOwner      upper bound on the open, unexpired records one owner may hold of
+   *                             one purpose after an issue; at least 1
+   * @param maxRecordsPerPurpose upper bound on the records of every state that one purpose
+   *                             holds when an issue through this view ends; at least 1
+   */
+  EclipseStoreSingleUseTokenStore(EclipseStoreJCustosStorage storage, Class<R> recordType,
+                                  int maxOpenPerOwner, int maxRecordsPerPurpose) {
     this.storage = Objects.requireNonNull(storage, "storage");
     this.recordType = Objects.requireNonNull(recordType, "recordType");
     this.maxOpenPerOwner = CapacityBound.requirePositiveCapacity(maxOpenPerOwner);
+    this.maxRecordsPerPurpose = CapacityBound.requirePositiveCapacity(maxRecordsPerPurpose);
   }
 
   /**
@@ -140,7 +165,7 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
                 InMemorySingleUseTokenStore.OWNER_CAPACITY_NAMESPACE),
             TokenCapacityExceeded.Scope.OWNER));
       }
-      int maxEntries = storage.maxEntries();
+      int maxEntries = maxRecordsPerPurpose;
       if (sizeOf(table) - freedBy(retire, open) + fresh.size() > maxEntries) {
         if (table != null && table.purgeCanFree(now)) {
           table.purge(now, true);

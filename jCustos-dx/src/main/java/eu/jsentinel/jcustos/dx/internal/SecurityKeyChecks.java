@@ -15,6 +15,7 @@ import eu.jsentinel.jcustos.authentication.totp.InMemoryTotpCredentialStore;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
@@ -284,12 +285,18 @@ public final class SecurityKeyChecks {
     if (services.totpCredentials().orElse(null) instanceof InMemoryTotpCredentialStore) {
       volatileStores.add("TOTP credentials (InMemoryTotpCredentialStore)");
     }
+    if (services.recoveryCodes().orElse(null) instanceof InMemorySingleUseTokenStore<?>) {
+      // RF05: codes the holder wrote down would be unknown after a restart - exactly when a
+      // holder who lost the key needs them
+      volatileStores.add("recovery codes (InMemorySingleUseTokenStore)");
+    }
     if (!volatileStores.isEmpty()) {
       findings.add(new Finding(IN_MEMORY_STORE, Gravity.NOT_DURABLE,
           "Security-key data is kept in memory only and lost with the process: "
               + String.join(", ", volatileStores) + ".",
-          "Use the Eclipse Store adapters of jCustos-persistence-eclipsestore or a store of the "
-              + "application that passes the jCustos-persistence-testkit contracts."));
+          "Use the Eclipse Store adapters of jCustos-persistence-eclipsestore (for the "
+              + "recovery codes EclipseStoreJCustosStorage.recoveryCodeStore(int)) or a store of "
+              + "the application that passes the jCustos-persistence-testkit contracts."));
     }
   }
 

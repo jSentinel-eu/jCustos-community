@@ -419,13 +419,28 @@ Recovery codes replace a lost security key or authenticator app once. One
 serves both; accounts whose rule has a hardware requirement get none (decision WebAuthn-5):
 
 ```java
+SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore =
+    storage.recoveryCodeStore(policy.recoveryCodeCount());     // EclipseStoreJCustosStorage: survives a restart
 RecoveryCodeService recoveryCodes = new DefaultRecoveryCodeService(
-    new InMemorySingleUseTokenStore<>(),                       // or the Eclipse Store adapter
+    recoveryCodeStore,
     PasswordHashingServices.defaults(),                        // the codes are KDF-hashed
     RecoveryCodeEligibility.byRoles(evaluator, roleAssignmentStore),
     stepUpService,                                             // a new generation needs a fresh proof
-    signInPathPolicies);                                       // own counter: SignInPath.RECOVERY_CODE
+    signInPathPolicies)                                        // own counter: SignInPath.RECOVERY_CODE
+    .withCodeCount(policy.recoveryCodeCount());
 ```
+
+The codes have to survive a restart: the holder wrote them down, and needs them exactly when the
+key is lost - typically long after the next deployment. `recoveryCodeStore(codesPerGeneration)`
+keeps them in the Eclipse-Store storage with room for as many accounts as the storage's bound
+(`openAt(path, maxEntriesPerStore)`, 100 000 by default), each with a full generation; pass the
+number of codes the service issues. A `new InMemorySingleUseTokenStore<>()` loses every code with
+the process and holds 100 000 codes, that is 10 000 accounts: use it in tests only. Name the store
+in the bundle as well (`WebAuthnServices.Builder.recoveryCodes(recoveryCodeStore)`, see "Wiring
+through the bootstrap"), so that the bootstrap reports an in-memory store as
+`webauthn/in-memory-store` (refused in `STRICT`). Capacity, heap sizing and the conditions under
+which an account can always replace its codes are described in
+`docs/operations/second-factors.md`, section "Recovery codes".
 
 The second-factor view offers the shipped component for the recovery-code factor; the account
 page embeds `RecoveryCodesPanel`, which creates a new generation (ten codes by default, shown
@@ -1008,6 +1023,7 @@ VaadinSecurity.bootstrap()
     .sessions(s -> s.securityVersion(versionStore).subjectIdResolver(subjectIds))
     .securityKeys(ceremonies.services()                  // the evaluator of the rules above
             .notificationSender(notificationSender)     // optional (open point 16)
+            .recoveryCodes(recoveryCodeStore)           // optional: checked for persistence
             .build(),
         k -> { })
     // ... the other sub-builders

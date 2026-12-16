@@ -22,8 +22,10 @@ import eu.jsentinel.jcustos.authentication.totp.TotpCredentialStore;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeRecord;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
@@ -76,6 +78,7 @@ public final class WebAuthnServices {
   private final SignInPathPolicies signInPaths;
   private final AuthenticationAssuranceStore assurances;
   private final TotpCredentialStore totpCredentials;
+  private final SingleUseTokenStore<RecoveryCodeRecord> recoveryCodes;
   private final Instant metadataNextUpdate;
   private final JCustosNotificationSender notificationSender;
 
@@ -91,6 +94,7 @@ public final class WebAuthnServices {
     this.signInPaths = builder.signInPaths;
     this.assurances = builder.assurances;
     this.totpCredentials = builder.totpCredentials;
+    this.recoveryCodes = builder.recoveryCodes;
     this.metadataNextUpdate = builder.metadataNextUpdate;
     this.notificationSender = builder.notificationSender;
   }
@@ -176,6 +180,19 @@ public final class WebAuthnServices {
   }
 
   /**
+   * The store of the recovery codes, when the application offers them (RF05). The bundle only
+   * names it, so that the bootstrap can judge whether the codes survive a restart
+   * ({@code webauthn/in-memory-store}); the {@code DefaultRecoveryCodeService} takes the same
+   * instance.
+   *
+   * @return the recovery-code store, when one is part of the bundle
+   * @since 00.86.00
+   */
+  public Optional<SingleUseTokenStore<RecoveryCodeRecord>> recoveryCodes() {
+    return Optional.ofNullable(recoveryCodes);
+  }
+
+  /**
    * The {@code nextUpdate} of the FIDO Metadata Service BLOB the ceremony service uses (open
    * point 13: a BLOB provided by operations, read from a file).
    *
@@ -240,6 +257,7 @@ public final class WebAuthnServices {
         .signInPaths(signInPaths);
     builder.assurances = assurances;
     builder.totpCredentials = totpCredentials;
+    builder.recoveryCodes = recoveryCodes;
     builder.metadataNextUpdate = metadataNextUpdate;
     builder.notificationSender = notificationSender;
     return builder;
@@ -278,6 +296,7 @@ public final class WebAuthnServices {
     return "WebAuthnServices[rpId=" + rpId + ", origins=" + origins + ", trustAnchors="
         + attestationTrustAnchorCount + ", rules=" + evaluator.policy().rules().size()
         + ", assurances=" + (assurances != null) + ", totp=" + (totpCredentials != null)
+        + ", recoveryCodes=" + (recoveryCodes != null)
         + ", notifications=" + (notificationSender != null) + "]";
   }
 
@@ -300,6 +319,7 @@ public final class WebAuthnServices {
     private SignInPathPolicies signInPaths;
     private AuthenticationAssuranceStore assurances;
     private TotpCredentialStore totpCredentials;
+    private SingleUseTokenStore<RecoveryCodeRecord> recoveryCodes;
     private Instant metadataNextUpdate;
     private JCustosNotificationSender notificationSender;
 
@@ -408,6 +428,22 @@ public final class WebAuthnServices {
     public Builder totpCredentials(TotpCredentialStore totpCredentials) {
       this.totpCredentials = Objects.requireNonNull(totpCredentials,
           "totpCredentials must not be null");
+      return this;
+    }
+
+    /**
+     * Names the store of the recovery codes (RF05), the instance the
+     * {@code DefaultRecoveryCodeService} works on, so that the bootstrap reports a store that
+     * loses the codes with the process ({@code webauthn/in-memory-store}, refused in
+     * {@code STRICT}). The bundle does not use the store otherwise.
+     *
+     * @param recoveryCodes the recovery-code store; non-null; optional
+     * @return this builder
+     * @since 00.86.00
+     */
+    public Builder recoveryCodes(SingleUseTokenStore<RecoveryCodeRecord> recoveryCodes) {
+      this.recoveryCodes = Objects.requireNonNull(recoveryCodes,
+          "recoveryCodes must not be null");
       return this;
     }
 

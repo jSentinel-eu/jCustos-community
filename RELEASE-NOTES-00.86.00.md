@@ -378,6 +378,27 @@ deploying, check:
   the install audits the tenant of the wrapped service, as before. Nothing changes for hosts
   without a bus; the DX bootstrap does not create a bus and therefore does not install the
   bridge.
+- **Persistent recovery codes, bounded by accounts (RF05).** The setup guide wired
+  `DefaultRecoveryCodeService` over `new InMemorySingleUseTokenStore<>()`, so every code a holder
+  had written down was unknown after a restart, and the only persistent route,
+  `singleUseTokenStore(RecoveryCodeRecord.class)`, bounded the codes like any other token: ten codes
+  per generation, valid for ten years, made account 10 001 of a default storage get no generation
+  (`RecoveryCodeError.Unavailable`) for as long as the others kept theirs. The new
+  `EclipseStoreJCustosStorage.recoveryCodeStore()` / `recoveryCodeStore(codesPerGeneration)` keeps
+  the codes in the storage with room for the storage's bound times `codesPerGeneration` codes -
+  that many accounts with a full generation each - and at most 100 open codes per account; a full
+  purpose still never displaces an open code. Wire it with the configured number of codes
+  (`policy.recoveryCodeCount()`) and name the same store in the bundle with
+  `WebAuthnServices.Builder.recoveryCodes(...)`: the bootstrap then reports an in-memory store as
+  `webauthn/in-memory-store` (ERROR in `STRICT`). An account that holds codes can replace them as
+  long as no more accounts hold codes than the storage's bound and `codesPerGeneration` is at least
+  the service's number of codes; neither is checked at start-up. Plan the heap for the whole
+  bound: about 1.5 to 1.8 KB per code with the default envelope, about 1.5 to 1.8 GB at the
+  default bound of 1 000 000 codes (`docs/operations/second-factors.md`, "Recovery codes"). The
+  REST and Vaadin setup guides wire the new store. `SingleUseTokenStoreContract` runs against it
+  and gains the hooks `purpose()` and `recordsOfOtherPurposes()` for record types with a single
+  purpose; existing bindings are unaffected. Existing wirings keep working unchanged; the
+  operations guide no longer claims the codes live in the credential store.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

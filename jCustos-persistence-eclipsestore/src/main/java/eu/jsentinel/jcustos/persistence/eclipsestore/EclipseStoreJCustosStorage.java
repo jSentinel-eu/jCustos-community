@@ -41,6 +41,8 @@ import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
+import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
@@ -127,8 +129,9 @@ import static java.util.Objects.requireNonNull;
  * tokens, refresh tokens, rate-limit keys, login-attempt keys — hold at most
  * {@link #DEFAULT_MAX_ENTRIES_PER_STORE} entries each unless
  * {@link #openAt(Path, int)} says otherwise; the single-use tokens (since
- * 00.86.00) hold that many per purpose. What a full store does is
- * documented with the store accessor.</p>
+ * 00.86.00) hold that many per purpose, the recovery codes of
+ * {@link #recoveryCodeStore(int)} that many times the codes of a generation
+ * (RF05). What a full store does is documented with the store accessor.</p>
  *
  * <h2>Single-use tokens (ER07-B.3, since 00.86.00)</h2>
  * <p>{@link #singleUseTokenStore(Class)} and {@link #resetTokenStore()} keep
@@ -154,8 +157,10 @@ import static java.util.Objects.requireNonNull;
  * opening it creates none. The indexes these stores read by - the keys of an account, the
  * account of a user handle - are working state, rebuilt from the tables when the storage is
  * opened. An empty table does not keep V00.85.00 from opening the storage; the first stored
- * entry does ("Missing runtime type"). {@link #webAuthnCeremonyStore(Clock)} and
- * {@link #enrolmentLinkStore(Clock)} keep theirs in the single-use tables above.</p>
+ * entry does ("Missing runtime type"). {@link #webAuthnCeremonyStore(Clock)},
+ * {@link #enrolmentLinkStore(Clock)} and {@link #recoveryCodeStore(int)} keep theirs in the
+ * single-use tables above; the recovery codes with a bound that counts accounts rather than
+ * codes (RF05).</p>
  *
  * <h2>Foreign content (JS-SEC-136)</h2>
  * <p>A storage directory whose root object is not a jCustos security root
@@ -1266,6 +1271,10 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * earlier stores retire or consume is closed here as well. A view of another record type does
    * not move them.</p>
    *
+   * <p>For recovery codes use {@link #recoveryCodeStore(int)}: this view bounds the records
+   * of the purpose, and the codes, issued ten at a time for years, would cap the accounts at a
+   * tenth of that bound.</p>
+   *
    * @param recordType the class of the records; a final class such as a record
    * @param <R>        the record type
    * @return single-use token store
@@ -1486,6 +1495,91 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
             WebAuthnCeremonyStore.DEFAULT_MAX_PENDING_PER_BINDING),
         WebAuthnCeremonyStore.DEFAULT_TTL, requireNonNull(clock, "clock must not be null"),
         new SecureRandom());
+  }
+
+  /**
+   * Returns the store of the recovery codes (S8, RF05):
+   * {@link #recoveryCodeStore(int)} with
+   * {@value SecurityKeyPolicy#DEFAULT_RECOVERY_CODE_COUNT} codes per generation.
+   *
+   * @return recovery-code store
+   * @see #recoveryCodeStore(int)
+   * @since 00.86.00
+   */
+  public SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore() {
+    return recoveryCodeStore(SecurityKeyPolicy.DEFAULT_RECOVERY_CODE_COUNT);
+  }
+
+  /**
+   * Returns the store of the recovery codes (S8, RF05): {@link RecoveryCodeRecord}s of
+   * {@link TokenPurpose#RECOVERY_CODE} in the single-use table of that purpose, the store that
+   * {@code DefaultRecoveryCodeService} takes. The codes survive a restart: a code the holder
+   * wrote down stays redeemable until it is used, a new generation retires it or it expires.
+   *
+   * <p><strong>Bound.</strong> A generation holds several codes, and the codes live for years
+   * ({@code DefaultRecoveryCodeService.DEFAULT_VALIDITY}), so a bound that counts records
+   * would cap the number of accounts at a fraction of the storage's bound: with
+   * {@link #singleUseTokenStore(Class)} and the defaults, account 10 001 would be refused a
+   * generation for as long as the others keep theirs. This view therefore lets the purpose hold
+   * the bound of {@link #openAt(Path, int)} times {@code codesPerGeneration} records - room for
+   * that many accounts with a full generation each - and one account at most
+   * {@value SecurityKeyPolicy#MAX_RECOVERY_CODE_COUNT} open codes, the largest generation a
+   * service can issue. The product is capped at {@link Integer#MAX_VALUE}. A full purpose drops
+   * used, retired and expired codes before it refuses with
+   * {@code TokenCapacityExceeded.Scope.STORE}; it never displaces an open, unexpired code.
+   * Every new generation needs a fresh second factor of its account, so the bound is reached by
+   * accounts, not by anonymous requests.</p>
+   *
+   * <p><strong>When a new generation fits.</strong> A new generation of an account that holds
+   * codes retires the old one, whose records then make room. It therefore always fits as long as
+   * two conditions hold: no more accounts hold open codes than the bound of
+   * {@link #openAt(Path, int)}, and the service issues at most {@code codesPerGeneration} codes
+   * per generation. Beyond that the guarantee is gone even for an account that holds codes:
+   * when accounts have used some of their codes, a full purpose purges those records and a
+   * further account may take the room, after which an account that regenerates a full
+   * generation from fewer open codes is refused with {@code Scope.STORE} like a new account.
+   * Raise the storage's bound before the accounts that hold codes reach it.</p>
+   *
+   * <p>Pass the number of codes the service issues ({@code SecurityKeyPolicy.recoveryCodeCount()},
+   * configuration key {@code jcustos.webauthn.recovery-code-count}): with a smaller number the
+   * purpose holds room for fewer accounts than the bound of the storage, and the second condition
+   * above does not hold. The view cannot see the service's number, and the bootstrap cannot see
+   * the view's, so a mismatch is not reported. Every view works on the same table; the bounds
+   * belong to the view. Like every store of this facade it belongs to one process and is no store
+   * for several nodes.</p>
+   *
+   * <p><strong>Memory.</strong> The records hold KDF envelopes and stay in the heap: measured with
+   * the default PBKDF2 envelope, about 1.5 to 1.8 KB of heap per code including the table, so
+   * the default bound of 1 000 000 codes amounts to roughly 1.5 to 1.8 GB. Retired codes stay
+   * until a full purpose purges them, and an account may regenerate several times within the
+   * window of one fresh proof, so plan the heap for the whole bound or lower it with
+   * {@link #openAt(Path, int)}; see {@code docs/operations/second-factors.md}.</p>
+   *
+   * <p>The first stored code adds a type that V00.85.00 does not know, after which it refuses
+   * the storage (rollback boundary, see {@code rollback-boundaries.md}).</p>
+   *
+   * @param codesPerGeneration the number of codes of one generation; 1 to
+   *                           {@value SecurityKeyPolicy#MAX_RECOVERY_CODE_COUNT}
+   * @return recovery-code store
+   * @throws IllegalArgumentException when {@code codesPerGeneration} is out of range
+   * @since 00.86.00
+   */
+  public SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore(int codesPerGeneration) {
+    if (codesPerGeneration < 1 || codesPerGeneration > SecurityKeyPolicy.MAX_RECOVERY_CODE_COUNT) {
+      throw new IllegalArgumentException("codesPerGeneration must be between 1 and "
+          + SecurityKeyPolicy.MAX_RECOVERY_CODE_COUNT + ", was " + codesPerGeneration);
+    }
+    return new EclipseStoreSingleUseTokenStore<>(this, RecoveryCodeRecord.class,
+        SecurityKeyPolicy.MAX_RECOVERY_CODE_COUNT,
+        recoveryCodeBound(maxEntries, codesPerGeneration));
+  }
+
+  /**
+   * The bound on the records of the recovery-code purpose: {@code accounts} times
+   * {@code codesPerGeneration}, capped at {@link Integer#MAX_VALUE}.
+   */
+  static int recoveryCodeBound(int accounts, int codesPerGeneration) {
+    return (int) Math.min(Integer.MAX_VALUE, (long) accounts * codesPerGeneration);
   }
 
   /**

@@ -68,7 +68,7 @@ public final class SecurityKeyDiagnosticCodes {
   /** An RP ID that is not a lower-case domain name. */
   public static final String INVALID_RP_ID = "webauthn/invalid-rp-id";
 
-  /** Keys, account states or TOTP credentials kept in memory only - lost with the process. */
+  /** Keys, account states, TOTP credentials or recovery codes kept in memory only - lost with the process. */
   public static final String IN_MEMORY_STORE = "webauthn/in-memory-store";
 
   /** A role with a hardware requirement whose key class names no AAGUID allow list. */
