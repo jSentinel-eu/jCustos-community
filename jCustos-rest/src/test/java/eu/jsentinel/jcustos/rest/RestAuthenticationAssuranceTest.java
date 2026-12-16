@@ -21,6 +21,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceStoreRefusal;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookup;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
@@ -43,6 +44,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -208,6 +210,33 @@ class RestAuthenticationAssuranceTest {
     assertSame(lookup, AuthenticationAssuranceLookups.current().orElseThrow());
     lookup.uninstall();
     assertTrue(AuthenticationAssuranceLookups.current().isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF03: install keeps another adapter's lookup and replaces only an earlier REST one")
+  void install_keepsOtherAdaptersLookups() {
+    AuthenticationAssuranceLookup otherAdapter = context -> Optional.empty();
+    AuthenticationAssuranceLookups.add(otherAdapter);
+    RestAuthenticationAssurance earlier =
+        new RestAuthenticationAssurance(store, sessions, OTHER_TENANT);
+    earlier.install();
+    assertEquals(List.of(otherAdapter, earlier), AuthenticationAssuranceLookups.registered());
+
+    lookup.install();
+    assertEquals(List.of(otherAdapter, lookup), AuthenticationAssuranceLookups.registered(),
+        "one REST lookup per JVM, the other adapter's lookup stays");
+    lookup.install();
+    assertEquals(List.of(otherAdapter, lookup), AuthenticationAssuranceLookups.registered());
+
+    record(TenantId.DEFAULT, "alice");
+    assertTrue(RestAuthenticationAssurance.forgetSessionOf(request(TOKEN)),
+        "the REST lookup is found among several registered lookups");
+    assertTrue(store.find(RestAuthenticationAssurance.sessionKey(SessionId.of(TOKEN))).isEmpty());
+
+    lookup.uninstall();
+    assertEquals(List.of(otherAdapter), AuthenticationAssuranceLookups.registered(),
+        "uninstall removes only the REST lookup");
+    assertFalse(RestAuthenticationAssurance.forgetSessionOf(request(TOKEN)));
   }
 
   @Test

@@ -306,9 +306,10 @@ public final class RestAuthenticationAssurance implements AuthenticationAssuranc
   public static boolean forgetSessionOf(RestRequest request) {
     Objects.requireNonNull(request, "request must not be null");
     try {
-      return AuthenticationAssuranceLookups.current()
+      return AuthenticationAssuranceLookups.registered().stream()
           .filter(RestAuthenticationAssurance.class::isInstance)
           .map(RestAuthenticationAssurance.class::cast)
+          .findFirst()
           .map(lookup -> lookup.endSessionOf(request))
           .orElse(false);
     } catch (RuntimeException failure) {
@@ -352,16 +353,21 @@ public final class RestAuthenticationAssurance implements AuthenticationAssuranc
     return Optional.ofNullable(CURRENT.get());
   }
 
-  /** Registers this lookup process-wide with {@link AuthenticationAssuranceLookups#use}. */
+  /**
+   * Registers this lookup process-wide with
+   * {@link AuthenticationAssuranceLookups#addReplacing}: it takes the place of a
+   * {@code RestAuthenticationAssurance} installed before - one REST lookup per JVM, as until
+   * now - while the lookups of other adapters stay registered, so a Vaadin UI in the same JVM
+   * keeps finding the assurance of its sessions (RF03).
+   */
   public void install() {
-    AuthenticationAssuranceLookups.use(this);
+    AuthenticationAssuranceLookups.addReplacing(RestAuthenticationAssurance.class::isInstance,
+        this);
   }
 
-  /** Removes this lookup again, when it is the registered one. */
+  /** Removes this lookup again, when it is registered; other lookups stay. */
   public void uninstall() {
-    if (AuthenticationAssuranceLookups.current().filter(this::equals).isPresent()) {
-      AuthenticationAssuranceLookups.reset();
-    }
+    AuthenticationAssuranceLookups.remove(this);
   }
 
   /** @return the tenant the assurances must belong to */

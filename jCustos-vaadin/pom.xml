@@ -71,6 +71,20 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- RF03: the Vaadin and the REST assurance lookup registered side by side in one JVM.
+         Only VaadinAndRestAssuranceLookupsTest sees this jar at run time (own surefire
+         execution below): jCustos-rest registers a second TokenCredentialStore service, and
+         the resolver refuses two implementations, so it must stay off the classpath of the
+         other tests of this module. PIT ignores the surefire setting and is configured below
+         with the same exclusion. An IDE that runs the tests of this module puts the jar on
+         every test's classpath; run VaadinAndRestAssuranceLookupsTest through Maven, or run
+         the other tests with the jar removed from the run configuration. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-rest</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-annotations</artifactId>
@@ -96,6 +110,57 @@
           <execution>
             <id>first</id>
             <phase>none</phase>
+          </execution>
+        </executions>
+      </plugin>
+      <!-- RF03: pitest-maven does not honour surefire's classpathDependencyExcludes and the
+           parent selects every test under eu.jsentinel.jcustos.*, so without this the REST jar
+           reaches the mutation run and the duplicate TokenCredentialStore service turns the
+           baseline suite red. The mutation run therefore leaves out the jar and the one test
+           that needs it. The registry it exercises is covered by the mutation run of
+           jCustos-core (AuthenticationAssuranceLookupsRegistryTest), the Vaadin side of it by
+           the other tests of this module. -->
+      <plugin>
+        <groupId>org.pitest</groupId>
+        <artifactId>pitest-maven</artifactId>
+        <configuration>
+          <classpathDependencyExcludes>
+            <param>eu.jsentinel:jCustos-rest</param>
+          </classpathDependencyExcludes>
+          <excludedTestClasses>
+            <param>eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAndRestAssuranceLookupsTest</param>
+          </excludedTestClasses>
+        </configuration>
+      </plugin>
+      <!-- RF03: VaadinAndRestAssuranceLookupsTest runs in an execution of its own with
+           jCustos-rest on the classpath; every other test runs without it (see the dependency
+           above). -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>default-test</id>
+            <configuration>
+              <classpathDependencyExcludes>
+                <classpathDependencyExclude>eu.jsentinel:jCustos-rest</classpathDependencyExclude>
+              </classpathDependencyExcludes>
+              <excludes>
+                <exclude>**/*$*</exclude>
+                <exclude>**/VaadinAndRestAssuranceLookupsTest.java</exclude>
+              </excludes>
+            </configuration>
+          </execution>
+          <execution>
+            <id>vaadin-and-rest-in-one-jvm</id>
+            <goals>
+              <goal>test</goal>
+            </goals>
+            <configuration>
+              <includes>
+                <include>**/VaadinAndRestAssuranceLookupsTest.java</include>
+              </includes>
+            </configuration>
           </execution>
         </executions>
       </plugin>

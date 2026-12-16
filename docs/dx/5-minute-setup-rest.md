@@ -365,6 +365,10 @@ assurance.install();
 logoutService.addListener(assurance.logoutListener());   // logout of all sessions of a subject
 ```
 
+`install()` adds the REST lookup next to the lookup of a Vaadin UI in the same JVM
+(`VaadinAuthenticationAssurance.useStore`), so the fresh-proof routes of both find the assurance
+of their own sessions (RF03); it replaces only a `RestAuthenticationAssurance` installed before.
+
 **The session's assurance ends with the session (RF02).** Every sign-in with a second factor, a
 passkey or a federated login stores the session's proofs in the bounded assurance store, and REST
 has no session-destroy event that would remove them. Remove them where the session ends:

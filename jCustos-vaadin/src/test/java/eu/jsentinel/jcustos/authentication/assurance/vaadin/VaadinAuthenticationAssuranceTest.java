@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceStoreRefusal;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookup;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
@@ -391,6 +392,32 @@ class VaadinAuthenticationAssuranceTest extends BrowserlessTest {
     VaadinAuthenticationAssurance.reset();
     assertEquals(Optional.empty(), AuthenticationAssuranceLookups.current());
     assertInstanceOf(PolicyDecision.StepUpRequired.class, policy.evaluate(context));
+  }
+
+  @Test
+  @DisplayName("RF03: useStore adds the lookup next to another adapter's; reset removes only its own")
+  void useStoreAndReset_leaveOtherLookupsInPlace() {
+    AuthenticationAssurance bobs = AuthenticationAssurance.first(SessionId.of("sref-bob"),
+        TenantId.DEFAULT, SubjectId.of("bob"), AuthenticationProof.password(Instant.now()),
+        Instant.now());
+    AuthenticationAssuranceLookup otherAdapter = context -> context.subject()
+        .filter(subject -> subject.subjectId().equals("bob")).map(subject -> bobs);
+    AuthenticationAssuranceLookups.add(otherAdapter);
+
+    VaadinAuthenticationAssurance.useStore(store);
+    VaadinAuthenticationAssurance.useStore(store);
+    assertEquals(2, AuthenticationAssuranceLookups.registered().size(),
+        "the Vaadin lookup is added once, next to the other adapter's");
+    assertEquals(otherAdapter, AuthenticationAssuranceLookups.registered().getFirst());
+
+    VaadinAuthenticationAssurance.reset();
+    assertEquals(Optional.empty(), VaadinAuthenticationAssurance.store(),
+        "reset forgets the store");
+    assertEquals(List.of(otherAdapter), AuthenticationAssuranceLookups.registered(),
+        "reset removes the Vaadin lookup only");
+    assertEquals(Optional.of(bobs), AuthenticationAssuranceLookups.find(new AccessContext(
+        Optional.of(new JCustosSubject("bob", "Bob", Set.of(), Set.of())), "rest-endpoint",
+        "/api/payments", "POST", Map.of())));
   }
 
   /** A real session of {@code service} with its own lock, outside the test's request. */

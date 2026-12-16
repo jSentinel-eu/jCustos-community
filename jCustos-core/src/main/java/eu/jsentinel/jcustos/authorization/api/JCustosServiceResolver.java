@@ -948,7 +948,7 @@ public final class JCustosServiceResolver {
    * hand it to the next test on the same thread. Other threads are not touched.
    * <p>
    * Since 00.86.00 (S5a) it also removes the registered
-   * {@link AuthenticationAssuranceLookups assurance lookup}, and (S9) the registered
+   * {@link AuthenticationAssuranceLookups assurance lookups}, and (S9) the registered
    * {@link eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices security-key bundle}, and
    * (B3) the registered
    * {@link eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers upstream assurance mapper}

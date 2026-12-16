@@ -76,11 +76,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * The login records its own proofs after the rotation, so the mark costs it nothing.
  *
  * <p><strong>Wiring.</strong> {@link #useStore(AuthenticationAssuranceStore)} publishes the
- * store and registers the lookup with {@link AuthenticationAssuranceLookups}; without a store
- * every method here is inert and a policy sees no proof. {@link #install(VaadinService)} adds a
- * session-destroy listener that removes the assurance of an ended session; without it, the
- * store's purge ({@link AuthenticationAssuranceStore#purgeUpdatedBefore}) catches the
- * leftovers.
+ * store and adds the lookup to {@link AuthenticationAssuranceLookups}, next to the lookup of a
+ * REST adapter in the same JVM (RF03); without a store every method here is inert and a policy
+ * sees no proof. {@link #install(VaadinService)} adds a session-destroy listener that removes
+ * the assurance of an ended session; without it, the store's purge
+ * ({@link AuthenticationAssuranceStore#purgeUpdatedBefore}) catches the leftovers.
  *
  * <p>Failures are logged with their exception class only, never with a session id
  * (CWE-532), and never break a login.
@@ -173,13 +173,15 @@ public final class VaadinAuthenticationAssurance {
 
   /**
    * Publishes the store and registers the lookup behind
-   * {@code PolicyContext.authenticationAssurance()}.
+   * {@code PolicyContext.authenticationAssurance()}. The lookup is added next to the lookups of
+   * other adapters - a REST API in the same JVM keeps its own (RF03); it answers only for a
+   * request with a current {@code VaadinSession}.
    *
    * @param store the store; non-null
    */
   public static void useStore(AuthenticationAssuranceStore store) {
     STORE.set(Objects.requireNonNull(store, "store must not be null"));
-    AuthenticationAssuranceLookups.use(LOOKUP);
+    AuthenticationAssuranceLookups.add(LOOKUP);
   }
 
   /**
@@ -191,12 +193,13 @@ public final class VaadinAuthenticationAssurance {
     return Optional.ofNullable(STORE.get());
   }
 
-  /** Forgets the store and removes the lookup when it is this class's. For tests. */
+  /**
+   * Forgets the store and removes this class's lookup; the lookups of other adapters stay
+   * registered (RF03). For tests.
+   */
   public static void reset() {
     STORE.set(null);
-    if (AuthenticationAssuranceLookups.current().filter(LOOKUP::equals).isPresent()) {
-      AuthenticationAssuranceLookups.reset();
-    }
+    AuthenticationAssuranceLookups.remove(LOOKUP);
   }
 
   /**

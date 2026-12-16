@@ -25,8 +25,10 @@ import java.util.Optional;
  * Finds the {@link AuthenticationAssurance} of the session an access decision is made for - the
  * hook through which {@code PolicyContext.authenticationAssurance()} reaches the session
  * (Architecture 4.3 of 00.86.00, S5a). An adapter registers its implementation with
- * {@link AuthenticationAssuranceLookups#use}; the Vaadin adapter reads the assurance of the
- * current {@code VaadinSession}.
+ * {@link AuthenticationAssuranceLookups#add}; the Vaadin adapter reads the assurance of the
+ * current {@code VaadinSession}, the REST adapter that of the request being decided. Several
+ * lookups may be registered at once (RF03): each answers empty outside the requests of its own
+ * adapter, so the first non-empty answer is the one of the request's session.
  *
  * <p>An implementation answers only with the assurance of the session the request belongs to,
  * and only when it belongs to the subject bound to that session (CWE-384). Empty is the

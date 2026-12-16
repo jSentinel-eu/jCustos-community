@@ -341,6 +341,20 @@ deploying, check:
   after 100 000 of them, and with the Eclipse-Store-backed store the outage outlived a restart.
   `AuthenticationAssuranceStoreContract` gains `newBoundedStore(int, Duration)` (default: no age
   bound, the two new cases are skipped).
+- **Vaadin and REST in one JVM find their own assurance (RF03).** `AuthenticationAssuranceLookups`
+  holds a registry of lookups instead of a single one: `add(lookup)`, `remove(lookup)` (both by
+  identity), `addReplacing(predicate, lookup)` and `registered()` are new, and
+  `PolicyContext.authenticationAssurance()` takes the first non-empty answer of the registered
+  lookups, in registration order; the subject and tenant check applies to that answer as before.
+  `VaadinAuthenticationAssurance.useStore` and `RestAuthenticationAssurance.install()` now add
+  their lookup next to the other adapter's instead of replacing it - `install()` still replaces an
+  earlier `RestAuthenticationAssurance` - and `VaadinAuthenticationAssurance.reset()` and
+  `RestAuthenticationAssurance.uninstall()` remove only their own. Until this fix the adapter
+  registered last won, and every `requireFreshProof` route of the other one answered
+  `StepUpRequired` even after a successful step-up. `use(lookup)` keeps its meaning (replaces every
+  registered lookup) and now logs a warning when it displaces a different one; `current()` answers
+  the last lookup in asking order. Every change to the registry is published in one write, so a
+  concurrent request never sees it empty while `use(...)` or `addReplacing(...)` swaps a lookup.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.
