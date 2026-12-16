@@ -56,6 +56,7 @@ import eu.jsentinel.jcustos.audit.TotpVerified;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventMetadata;
+import eu.jsentinel.jcustos.events.api.EventType;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
 import eu.jsentinel.jcustos.events.api.JCustosEventSeverity;
 import eu.jsentinel.jcustos.events.types.EmergencyAccessIssuedEvent;
@@ -87,6 +88,7 @@ import eu.jsentinel.jcustos.events.types.TotpVerifiedEvent;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Turns the {@link MultiFactorAuditEvent} records of 00.86.00 into their bus events, with the
@@ -101,6 +103,10 @@ import java.util.Objects;
  * <p>The {@code switch} is exhaustive over the sealed group, so every audit record of the
  * group has an event; a record added to the group without an event does not compile.</p>
  *
+ * <p>The security flows only audit; {@link MultiFactorAuditBusBridge} is the wiring that applies
+ * this mapping to every record published through the audit service and puts the event on the
+ * bus.</p>
+ *
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -108,6 +114,34 @@ public final class MultiFactorEvents {
 
   /** Subject of the event when the audit record names no account. */
   public static final SubjectId UNKNOWN_SUBJECT = SubjectId.of("unknown");
+
+  private static final Set<EventType> EVENT_TYPES = Set.of(
+      SecurityKeyRegisteredEvent.TYPE,
+      SecurityKeyRegistrationRejectedEvent.TYPE,
+      SecurityKeyRemovedEvent.TYPE,
+      SecurityKeySignInSucceededEvent.TYPE,
+      SecurityKeySignInFailedEvent.TYPE,
+      SecondFactorFailedAfterPasswordEvent.TYPE,
+      SecurityKeySignCountRegressedEvent.TYPE,
+      SecurityKeyRequirementAddedEvent.TYPE,
+      SecurityKeyRequirementUnmetEvent.TYPE,
+      StepUpSatisfiedEvent.TYPE,
+      RecoveryCodesGeneratedEvent.TYPE,
+      RecoveryCodeUsedEvent.TYPE,
+      RecoveryCodeRejectedEvent.TYPE,
+      SecurityKeysResetEvent.TYPE,
+      EnrolmentLinkIssuedEvent.TYPE,
+      EnrolmentLinkRedeemedEvent.TYPE,
+      EnrolmentLinkRejectedEvent.TYPE,
+      EmergencyAccessIssuedEvent.TYPE,
+      EmergencyAccessRedeemedEvent.TYPE,
+      EmergencyAccessRejectedEvent.TYPE,
+      TotpEnrolledEvent.TYPE,
+      TotpEnrolmentRejectedEvent.TYPE,
+      TotpVerifiedEvent.TYPE,
+      TotpRejectedEvent.TYPE,
+      TotpResetEvent.TYPE,
+      FederatedStepUpSubjectMismatchEvent.TYPE);
 
   private MultiFactorEvents() {
     throw new AssertionError("no instances");
@@ -172,6 +206,18 @@ public final class MultiFactorEvents {
       case TotpReset e -> TotpResetEvent.from(metadata, e, correlationId);
       case FederatedStepUpSubjectMismatch e -> FederatedStepUpSubjectMismatchEvent.from(metadata, e, correlationId);
     };
+  }
+
+  /**
+   * The event types {@link #from(MultiFactorAuditEvent, TenantId)} produces, one per record of
+   * the group - for the producer policy of the bus the {@link MultiFactorAuditBusBridge}
+   * publishes on ({@code AllowListProducerPolicy.builder().allow(producer, type)} for each).
+   *
+   * @return the 26 event types; unmodifiable
+   * @since 00.86.00
+   */
+  public static Set<EventType> eventTypes() {
+    return EVENT_TYPES;
   }
 
   /**

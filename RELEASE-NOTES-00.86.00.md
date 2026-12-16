@@ -355,6 +355,29 @@ deploying, check:
   registered lookup) and now logs a warning when it displaces a different one; `current()` answers
   the last lookup in asking order. Every change to the registry is published in one write, so a
   concurrent request never sees it empty while `use(...)` or `addReplacing(...)` swaps a lookup.
+- **Multi-factor audit records on the event bus (RF04).** The 26 `MultiFactorAuditEvent`
+  records, `FederatedStepUpSubjectMismatch` and the emergency access records with severity
+  `CRITICAL` among them, were audited through `JCustosServiceResolver.securityAuditService()` only; nothing
+  applied `MultiFactorEvents.from(...)`, so they reached the audit sinks and the integrity chain
+  but no SIEM or webhook subscriber of the bus, although the `EmergencyAlarm` Javadoc said they
+  did. The new `MultiFactorAuditBusBridge` (`jCustos-events`) decorates the audit service and
+  publishes one bus event per record with the severity of Architecture 6.9, the `sessionRef` and
+  the correlation id of the request; a failing bus is isolated and counted. A host that runs a bus
+  installs it once, after its audit service is set (after the DX bootstrap):
+  `MultiFactorAuditBusBridge.install(bus)` (or `install(bus, tenant)`), with
+  `jcustos.events.bus.enabled=true` and a producer policy that allows
+  `MultiFactorEvents.eventTypes()`. Without a configured audit service `install(...)` throws
+  `IllegalStateException` (`events/mfa-bridge-no-audit`) and registers nothing, so
+  `audit/noop-fallback` keeps being reported; `wrap(...)` refuses the `NoopJCustosAuditService`.
+  The security-key requirement tracker and the role withholding that the DX bootstrap wires now
+  look the audit service up for every record instead of capturing it at bootstrap, so their
+  records reach the bridge (and an audit service set after the bootstrap) as well. A component
+  that was handed a fixed audit service (constructor argument, `withAudit(...)`,
+  `Builder.auditService(...)`) keeps it and needs the bridge passed explicitly; `install(...)`
+  returns it. A single-service `AuditEventBusListener` built from `securityAuditService()` after
+  the install audits the tenant of the wrapped service, as before. Nothing changes for hosts
+  without a bus; the DX bootstrap does not create a bus and therefore does not install the
+  bridge.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

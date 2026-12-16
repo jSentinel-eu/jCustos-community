@@ -24,8 +24,11 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * Raises the alarm of the emergency access beyond the audit trail (Architecture-WebAuthn 8.2
  * of 00.86.00): for example a notice to every other administrator, a page to the on-call team
  * or a webhook. The audit records themselves already reach every audit sink, the integrity
- * chain included, and become {@code CRITICAL} events of the event bus; this hook is for the
- * channels the application adds.
+ * chain included. They become {@code CRITICAL} events of the event bus once the host runs a bus
+ * and has installed the audit-to-bus bridge of {@code jCustos-events}
+ * ({@code MultiFactorAuditBusBridge.install(bus)}, with {@code jcustos.events.bus.enabled=true});
+ * without that bridge they reach no bus subscriber. This hook is for the channels the
+ * application adds.
  *
  * <p>The host command raises the alarm for every {@code EmergencyAccessIssued} and every
  * {@code EmergencyAccessRejected}. The records carry no secret - no PUK and no link token -

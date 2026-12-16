@@ -66,7 +66,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *       another listener.</li>
  *   <li>The single-service constructors — single-tenant installations. They
  *       audit only the tenant the service is bound to:
- *       {@link StoreBackedJCustosAuditService#tenant()} for that service, and
+ *       {@link StoreBackedJCustosAuditService#tenant()} for that service (also
+ *       when a {@link MultiFactorAuditBusBridge} wraps it, since 00.86.00), and
  *       {@link TenantId#DEFAULT} for any other implementation. Events of other
  *       tenants are dropped, counted and reported like unresolved events.
  *       <b>Behaviour change in 00.84.30:</b> until then these constructors
@@ -107,8 +108,8 @@ public final class AuditEventBusListener
 
   /**
    * Single-tenant wiring: audits the events of the tenant the service is bound
-   * to ({@link StoreBackedJCustosAuditService#tenant()}, otherwise
-   * {@link TenantId#DEFAULT}) and drops, counts and reports the events of every
+   * to ({@link StoreBackedJCustosAuditService#tenant()}, also behind a
+   * {@link MultiFactorAuditBusBridge}, otherwise {@link TenantId#DEFAULT}) and drops, counts and reports the events of every
    * other tenant. Multi-tenant hosts use {@link #resolving(AuditServiceResolver)}
    * or {@link #forTenant(TenantId, JCustosAuditService)}.
    *
@@ -218,7 +219,13 @@ public final class AuditEventBusListener
 
   private static TenantId boundTenant(JCustosAuditService auditService) {
     Objects.requireNonNull(auditService, "auditService");
-    return auditService instanceof StoreBackedJCustosAuditService storeBacked
+    // RF04: after MultiFactorAuditBusBridge.install(...) the resolver hands out the bridge. The
+    // listener binds to the tenant of the service the bridge wraps, exactly as it did before the
+    // bridge was installed; the bridge does not change which events reach the audit trail.
+    JCustosAuditService base = auditService instanceof MultiFactorAuditBusBridge bridge
+        ? bridge.delegate()
+        : auditService;
+    return base instanceof StoreBackedJCustosAuditService storeBacked
         ? storeBacked.tenant()
         : TenantId.DEFAULT;
   }

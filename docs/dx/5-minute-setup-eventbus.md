@@ -184,6 +184,60 @@ throws is isolated like a failing audit sink (`events/audit-resolver-failed`).
 > `forTenant(...)`; otherwise those events are now missing from the audit trail
 > (with the `WARN` above).
 
+### 4a. Multi-factor audit records onto the bus (since 00.86.00)
+
+The other direction: the security-key, TOTP, recovery-code, enrolment-link,
+emergency-access and federated step-up flows audit through
+`JCustosServiceResolver.securityAuditService()` only. To see their records on the
+bus (SIEM, webhook), install the audit-to-bus bridge once, after the audit
+service is in place (after the DX bootstrap, if one is used):
+
+```java
+AllowListProducerPolicy.Builder policy = AllowListProducerPolicy.builder();
+MultiFactorEvents.eventTypes().forEach(type -> policy.allow(producer, type));
+// ... build the PublishPipeline / bus with policy.build() as in section 2 ...
+
+MultiFactorAuditBusBridge.install(bus);           // tenant of the current audit service
+// or MultiFactorAuditBusBridge.install(bus, TenantId.of("tenant-a"));
+```
+
+With `jcustos.events.bus.enabled=true` (section 7) every `MultiFactorAuditEvent`
+is recorded in the wrapped audit service first and then published once as its
+bus event, with the severity of Architecture 6.9 (`CRITICAL` for
+`FederatedStepUpSubjectMismatch`, `SecurityKeySignCountRegressed` and the
+emergency access records), the `sessionRef` and the correlation id of the
+request. A bus that refuses or fails the event never reaches the security flow:
+`forwardFailures()` counts it and `events/mfa-bridge-failed` (`WARN`) names the
+exception class and the record type only. Installing again replaces the
+earlier bridge.
+
+Order and wiring:
+
+- **After the audit service is set.** `install(...)` wraps the audit service
+  registered at that moment. Without one (nothing set through the resolver,
+  nothing in `META-INF/services`) it throws an `IllegalStateException`
+  (`events/mfa-bridge-no-audit`) and registers nothing, so the bootstrap keeps
+  reporting `audit/noop-fallback`. A service registered after `install(...)`
+  replaces the bridge.
+- **Components built earlier are covered.** The multi-factor producers of the
+  community modules, the security-key wiring of the DX bootstrap and the
+  enterprise authorisation server (without `auditService(...)`) look the audit
+  service up for every record, so they reach the bridge whenever they were
+  built.
+- **Fixed audit services are not.** A component that was handed an audit
+  service of its own (a constructor argument, `withAudit(...)`,
+  `Builder.auditService(...)`) keeps it. Pass it the bridge instead -
+  `install(...)` returns it - or its multi-factor records stay off the bus.
+- **Integrity chain twice.** An enterprise host that runs the integrity chain
+  both as an audit sink and as an `AuditIntegrityListener` on the bus (the
+  default `AuditRelevancePolicy` chains `NOTICE` and above and the
+  `AUTHENTICATION`/`ADMIN` categories) chains each forwarded multi-factor
+  record twice: once as audit record, once as bus event. That is the same as
+  for every other event that reaches both the bus and the audit trail.
+- **Single-service `AuditEventBusListener`.** Built from
+  `JCustosServiceResolver.securityAuditService()` after `install(...)` (section
+  4), it audits the tenant of the service the bridge wraps, exactly as before.
+
 ## 5. Verify an incoming envelope (consumer side)
 
 A remote consumer (e.g. a Vaadin app) verifies envelopes it receives:

@@ -38,6 +38,16 @@
  *       + {@link eu.jsentinel.jcustos.events.integration.FeatureFlaggedEventPublisher}
  *       — gate event emission behind {@code jcustos.events.bus.enabled} so
  *       legacy direct-audit deployments are unaffected.</li>
+ *   <li>{@link eu.jsentinel.jcustos.events.integration.MultiFactorEvents}
+ *       + {@link eu.jsentinel.jcustos.events.integration.MultiFactorAuditBusBridge}
+ *       — since 00.86.00 the opposite direction for the multi-factor audit
+ *       records: the bridge decorates the audit service the security flows
+ *       publish to and forwards every {@code MultiFactorAuditEvent} as its bus
+ *       event (severity, correlation id, {@code SessionRef}), behind the same
+ *       flag and failure-isolated. Install it with
+ *       {@code MultiFactorAuditBusBridge.install(bus)} after the audit service
+ *       is set; without one it refuses, so the {@code audit/noop-fallback}
+ *       diagnostics stay visible.</li>
  * </ul>
  *
  * <p>These live in {@code jCustos-events} rather than {@code jCustos-core}

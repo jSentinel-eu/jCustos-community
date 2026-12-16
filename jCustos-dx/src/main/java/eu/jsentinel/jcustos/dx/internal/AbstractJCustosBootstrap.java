@@ -10,6 +10,8 @@
  */
 package eu.jsentinel.jcustos.dx.internal;
 
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.AuditSink;
 import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
@@ -1711,10 +1713,31 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
     decorated.addListener(new SecurityKeyRequirementTracker(bundle.evaluator(),
         bundle.accountStates(), bundle.inventory(), bundle.rpId(),
-        JCustosServiceResolver.securityAuditService(), clock, new SecureRandom()));
+        auditResolvedPerRecord(), clock, new SecureRandom()));
     services.add(new RegisteredJCustosService(RoleAssignmentStore.class,
         VersionBumpingRoleAssignmentStore.class, "bootstrap-security-keys", false));
     return decorated;
+  }
+
+  /**
+   * RF04: an audit service that resolves {@link JCustosServiceResolver#securityAuditService()}
+   * for every record instead of capturing the service once at bootstrap. The security-key
+   * requirement records then reach a decorator registered after the bootstrap - such as the
+   * multi-factor audit bus bridge of {@code jCustos-events} - and an audit service configured
+   * later, like the records of every other multi-factor producer.
+   */
+  private static JCustosAuditService auditResolvedPerRecord() {
+    return new JCustosAuditService() {
+      @Override
+      public void publish(AuditEvent event) {
+        JCustosServiceResolver.securityAuditService().publish(event);
+      }
+
+      @Override
+      public List<AuditEvent> query(AuditQuery query) {
+        return JCustosServiceResolver.securityAuditService().query(query);
+      }
+    };
   }
 
   /** Wraps the authorization service in effect in a {@link WithholdingAuthorizationService}. */
@@ -1740,7 +1763,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     RoleWithholdingService withholding = new RoleWithholdingService(bundle.evaluator(),
         bundle.accountStates(), bundle.inventory(),
         assuranceStore != null ? assuranceStore : new InMemoryAuthenticationAssuranceStore(),
-        bundle.rpId(), JCustosServiceResolver.securityAuditService(), clock);
+        bundle.rpId(), auditResolvedPerRecord(), clock);
     SecurityKeyState securityKeys = state.securityKeyState();
     WithholdingAuthorizationService<?> wrapped = new WithholdingAuthorizationService(
         authorization, withholding,

@@ -10,6 +10,11 @@
  */
 package eu.jsentinel.jcustos.dx.bootstrap;
 
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
+import eu.jsentinel.jcustos.audit.SecurityKeyRequirementAdded;
+import eu.jsentinel.jcustos.audit.StoreBackedJCustosAuditService;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
@@ -591,6 +596,38 @@ class SecurityKeyBootstrapTest {
     SecurityKeyAccountState state = accounts.find(TenantId.DEFAULT, alice, RP_ID).orElseThrow();
     assertEquals(Optional.of(now.plus(SecurityKeyPolicy.DEFAULT_ENROLMENT_GRACE_PERIOD)),
         state.enrolmentDeadline());
+  }
+
+  @Test
+  @DisplayName("RF04: the requirement tracker audits through the service registered after the bootstrap, not one captured at bootstrap")
+  void trackerResolvesTheAuditServicePerRecord() {
+    JCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    Instant now = Instant.parse("2026-12-14T10:00:00Z");
+    StoreBackedJCustosAuditService atBootstrap =
+        new StoreBackedJCustosAuditService(new InMemoryAuditEventStore());
+    JCustosServiceResolver.setJCustosAuditService(atBootstrap);
+    new TestBootstrap()
+        .sessions(s -> s.securityVersion(versions).subjectIdResolver(SUBJECT_IDS))
+        .securityKeys(bundle(RP_ID, Set.of(ORIGIN), adminHardwarePolicy(),
+                new InMemoryWebAuthnCredentialStore(), new InMemorySecurityKeyAccountStateStore(),
+                new InMemoryRoleAssignmentStore(), gatedPaths()).build(),
+            k -> k.configurationKeys(NO_KEYS).clock(Clock.fixed(now, ZoneOffset.UTC)))
+        .install();
+    // A decorator registered after the bootstrap, as MultiFactorAuditBusBridge.install(...) does.
+    StoreBackedJCustosAuditService registeredLater =
+        new StoreBackedJCustosAuditService(new InMemoryAuditEventStore());
+    JCustosServiceResolver.setJCustosAuditService(registeredLater);
+
+    RoleAssignmentStore wired = WebAuthnServices.registered().orElseThrow().roleStore();
+    assertTrue(wired.assignRole(new RoleAssignmentKey(TenantId.DEFAULT, SubjectId.of("alice")),
+        ADMIN));
+
+    List<AuditEvent> recorded = registeredLater.query(AuditQuery.all());
+    assertTrue(recorded.stream().anyMatch(SecurityKeyRequirementAdded.class::isInstance),
+        "the requirement record reaches the service registered later: " + recorded);
+    assertTrue(atBootstrap.query(AuditQuery.all()).stream()
+        .noneMatch(SecurityKeyRequirementAdded.class::isInstance),
+        "nothing goes to the service captured at bootstrap");
   }
 
   @Test
