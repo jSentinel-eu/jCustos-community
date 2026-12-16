@@ -46,6 +46,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -95,6 +97,18 @@ class RecoveryCodeSecondFactorBrowserlessTest extends BrowserlessTest {
     SecondFactorLogin.begin("alice", factors, SecondFactorLogin.DEFAULT_TIMEOUT).getOrThrow();
   }
 
+  /** A pending login that expires one second after it began (RF06). */
+  private static PendingSecondFactor shortLivedLogin(Set<ProofMethod> factors) {
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    return SecondFactorLogin.begin("alice", factors, Duration.ofSeconds(1)).getOrThrow();
+  }
+
+  private static void waitUntilExpired(PendingSecondFactor pending) throws InterruptedException {
+    while (!Instant.now().isAfter(pending.expiresAt())) {
+      Thread.sleep(20);
+    }
+  }
+
   private RecoveryCodeTestSecondFactorView open() {
     UI.getCurrent().navigate(RecoveryCodeTestSecondFactorView.class);
     return assertInstanceOf(RecoveryCodeTestSecondFactorView.class, getCurrentView());
@@ -127,6 +141,83 @@ class RecoveryCodeSecondFactorBrowserlessTest extends BrowserlessTest {
     assertEquals(9, view.redemptions.getFirst().remaining());
     assertEquals(9, kit.service.remaining(TenantId.DEFAULT, ALICE));
     assertEquals(1, kit.audit.all(RecoveryCodeUsed.class).size());
+  }
+
+  @Test
+  @DisplayName("RF06: an expired pending login does not use up a valid code; the view reacts with not-pending")
+  void expiredLoginConsumesNoCode() throws InterruptedException {
+    IssuedRecoveryCodes issued = kit.issueFor(ALICE);
+    PendingSecondFactor started = shortLivedLogin(Set.of(ProofMethod.RECOVERY_CODE));
+    RecoveryCodeTestSecondFactorView view = open();
+    assertTrue(view.pendingLogin().isPresent(), "precondition: the view shows the login");
+    waitUntilExpired(started);
+
+    enter(code(issued, 0));
+
+    assertEquals(List.of(SecondFactorLogin.NOT_PENDING), view.refusals);
+    assertFalse(view.navigated);
+    assertEquals(10, kit.service.remaining(TenantId.DEFAULT, ALICE), "the code is not used up");
+    assertTrue(kit.audit.all(RecoveryCodeUsed.class).isEmpty());
+    assertTrue(kit.audit.all(RecoveryCodeRejected.class).isEmpty(), "the code was not checked");
+    assertTrue(view.redemptions.isEmpty());
+    assertTrue(loginAudit.all(SecondFactorFailedAfterPassword.class).isEmpty(),
+        "no failure is counted");
+    assertTrue(view.pendingLogin().isEmpty());
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty());
+
+    // the same code still completes the next login
+    pendingLogin(Set.of(ProofMethod.RECOVERY_CODE));
+    RecoveryCodeTestSecondFactorView next = open();
+    enter(code(issued, 0));
+    assertTrue(next.navigated);
+    assertEquals(9, kit.service.remaining(TenantId.DEFAULT, ALICE));
+  }
+
+  @Test
+  @DisplayName("RF06: a login replaced by another tab does not use up a valid code; the replacing login is dropped")
+  void replacedLoginConsumesNoCode() {
+    IssuedRecoveryCodes issued = kit.issueFor(ALICE);
+    pendingLogin(Set.of(ProofMethod.RECOVERY_CODE));
+    RecoveryCodeTestSecondFactorView view = open();
+    // another tab of the same session signs in again and replaces the pending login
+    pendingLogin(Set.of(ProofMethod.RECOVERY_CODE));
+
+    enter(code(issued, 0));
+
+    assertEquals(List.of(SecondFactorLogin.PENDING_MISMATCH), view.refusals);
+    assertFalse(view.navigated);
+    assertEquals(10, kit.service.remaining(TenantId.DEFAULT, ALICE), "the code is not used up");
+    assertTrue(kit.audit.all(RecoveryCodeUsed.class).isEmpty());
+    assertTrue(kit.audit.all(RecoveryCodeRejected.class).isEmpty(), "the code was not checked");
+    assertTrue(loginAudit.all(SecondFactorFailedAfterPassword.class).isEmpty());
+    assertEquals(Optional.empty(), SecondFactorLogin.pending(),
+        "the replacing login is dropped, as completeLogin would drop it");
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF06: the component created without the view checks the live login itself")
+  void standaloneComponentChecksTheLiveLogin() throws InterruptedException {
+    IssuedRecoveryCodes issued = kit.issueFor(ALICE);
+    PendingSecondFactor started = shortLivedLogin(Set.of(ProofMethod.RECOVERY_CODE));
+    List<Object> completed = new ArrayList<>();
+    List<String> failures = new ArrayList<>();
+    RecoveryCodeSecondFactor component = new RecoveryCodeSecondFactor(kit.service, started,
+        proof -> completed.add(proof),
+        (factor, failure) -> failures.add(failure),
+        redemption -> completed.add(redemption));
+    UI.getCurrent().add(component);
+    waitUntilExpired(started);
+
+    test($(TextField.class).id(RecoveryCodeSecondFactor.TF_CODE_ID)).setValue(code(issued, 0));
+    test($(Button.class).id(RecoveryCodeSecondFactor.BTN_CONFIRM_ID)).click();
+
+    assertTrue(completed.isEmpty());
+    assertTrue(failures.isEmpty());
+    assertEquals(10, kit.service.remaining(TenantId.DEFAULT, ALICE));
+    assertTrue(kit.audit.all(RecoveryCodeUsed.class).isEmpty());
+    assertEquals("The sign-in has expired. Please sign in again.",
+        $(Span.class).id(RecoveryCodeSecondFactor.MESSAGE_ID).getText());
   }
 
   @Test
@@ -225,6 +316,7 @@ class RecoveryCodeSecondFactorBrowserlessTest extends BrowserlessTest {
     static RecoveryCodeService service;
     boolean navigated;
     final List<RecoveryRedemption> redemptions = new ArrayList<>();
+    final List<String> refusals = new ArrayList<>();
 
     @Override
     protected Optional<Component> factorComponent(ProofMethod factor,
@@ -238,6 +330,12 @@ class RecoveryCodeSecondFactorBrowserlessTest extends BrowserlessTest {
     protected void onRecoveryCodeRedeemed(RecoveryRedemption redemption) {
       redemptions.add(redemption);
       super.onRecoveryCodeRedeemed(redemption);
+    }
+
+    @Override
+    protected void reactOnSecondFactorRefused(String code) {
+      refusals.add(code);
+      super.reactOnSecondFactorRefused(code);
     }
 
     @Override

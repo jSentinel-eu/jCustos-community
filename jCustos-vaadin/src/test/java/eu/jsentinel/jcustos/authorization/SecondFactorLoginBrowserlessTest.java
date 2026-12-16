@@ -484,6 +484,58 @@ class SecondFactorLoginBrowserlessTest extends BrowserlessTest {
     assertTrue(failedAfterPassword().isEmpty());
   }
 
+  // ── stillPending (RF06) ──
+
+  @Test
+  @DisplayName("RF06: stillPending answers the live login with its failures and changes nothing")
+  void stillPending_live() {
+    PendingSecondFactor pending = begin("alice");
+    SecondFactorLogin.recordFailure(pending, ProofMethod.TOTP, TOTP_INVALID).getOrThrow();
+    int auditedBefore = audit.events().size();
+
+    PendingSecondFactor current = SecondFactorLogin.stillPending(pending).getOrThrow();
+
+    assertTrue(current.isSameLoginAs(pending));
+    assertEquals(1, current.failures());
+    assertEquals(1, SecondFactorLogin.pending().orElseThrow().failures(), "nothing counted");
+    assertEquals(auditedBefore, audit.events().size(), "nothing audited");
+    assertTrue(boundSubject().isEmpty(), "nothing bound");
+  }
+
+  @Test
+  @DisplayName("RF06: stillPending refuses an expired login with not-pending and removes it")
+  void stillPending_expired() {
+    PendingSecondFactor pending = begin("alice");
+
+    assertEquals(Optional.of(SecondFactorLogin.NOT_PENDING),
+        failureOf(SecondFactorLogin.stillPending(pending, pending.expiresAt())));
+    assertNull(sessionAttribute(), "an expired state is removed when it is found");
+    assertTrue(failedAfterPassword().isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF06: stillPending refuses a replaced login with pending-mismatch and drops the replacing one, as complete does")
+  void stillPending_replaced() {
+    PendingSecondFactor alice = begin("alice");
+    begin("bob");
+
+    assertEquals(Optional.of(SecondFactorLogin.PENDING_MISMATCH),
+        failureOf(SecondFactorLogin.stillPending(alice)));
+    assertEquals(Optional.empty(), SecondFactorLogin.pending(), "fail closed");
+    assertTrue(failedAfterPassword().isEmpty());
+    assertTrue(boundSubject().isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF06: stillPending without a pending login answers not-pending")
+  void stillPending_nothingPending() {
+    PendingSecondFactor pending = begin("alice");
+    SecondFactorLogin.abandon();
+
+    assertEquals(Optional.of(SecondFactorLogin.NOT_PENDING),
+        failureOf(SecondFactorLogin.stillPending(pending)));
+  }
+
   @Test
   @DisplayName("each pending login gets a random login id that toString does not reveal")
   void loginIdIsRandomAndHidden() {

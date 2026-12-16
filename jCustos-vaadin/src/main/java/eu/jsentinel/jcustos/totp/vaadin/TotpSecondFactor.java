@@ -33,6 +33,7 @@ import eu.jsentinel.jcustos.authentication.totp.service.TotpVerification;
 import eu.jsentinel.jcustos.authentication.totp.service.TotpVerificationError;
 import eu.jsentinel.jcustos.authentication.totp.service.TotpVerificationService;
 import eu.jsentinel.jcustos.authorization.PendingSecondFactor;
+import eu.jsentinel.jcustos.authorization.SecondFactorLogin;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
@@ -41,6 +42,7 @@ import java.io.Serial;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -68,6 +70,14 @@ import java.util.function.Function;
  *       pending login, the TOTP path itself refuses.</li>
  *   <li>Anything else: a message that the code cannot be checked; nothing is counted.</li>
  * </ul>
+ *
+ * <p><strong>Live login first (RF06).</strong> Before the code is checked, the component asks
+ * whether the pending login is still the session's live one - not expired, not replaced by
+ * another tab ({@code SecondFactorView.confirmStillPending()}, or
+ * {@link SecondFactorLogin#stillPending(PendingSecondFactor)} for a component created without
+ * the view). If it is not, the code is not checked: the account's last accepted time step does
+ * not advance and no {@code TotpVerified} is audited for a login that cannot complete. The view
+ * returns to the login, and the component shows {@link #KEY_EXPIRED}.</p>
  *
  * <p><strong>Lost app.</strong> When the pending login also offers
  * {@link ProofMethod#RECOVERY_CODE}, the button {@link #BTN_USE_RECOVERY_CODE_ID} switches the
@@ -115,6 +125,13 @@ public class TotpSecondFactor extends Composite<VerticalLayout>
    * moment. Please try again later.".
    */
   public static final String KEY_UNAVAILABLE = "jcustos.totp.second-factor.unavailable";
+  /**
+   * Translation key when the pending login is no longer valid and the code was not checked;
+   * fallback "The sign-in has expired. Please sign in again.".
+   *
+   * @since 00.86.00
+   */
+  public static final String KEY_EXPIRED = "jcustos.totp.second-factor.login-expired";
 
   private static final String FALLBACK_CODE = "Code from your authenticator app";
   private static final String FALLBACK_CONFIRM = "Confirm";
@@ -123,12 +140,14 @@ public class TotpSecondFactor extends Composite<VerticalLayout>
   private static final String FALLBACK_THROTTLED = "Too many attempts. Please try again later.";
   private static final String FALLBACK_UNAVAILABLE =
       "The code cannot be checked at the moment. Please try again later.";
+  private static final String FALLBACK_EXPIRED = "The sign-in has expired. Please sign in again.";
 
   private final transient TotpVerificationService service;
   private final transient PendingSecondFactor pending;
   private final transient Function<AuthenticationProof, ?> complete;
   private final transient BiFunction<ProofMethod, String, ?> reportFailure;
   private final transient Consumer<ProofMethod> switchTo;
+  private final transient BooleanSupplier stillPending;
   private final TextField code = TotpUi.codeField(TF_CODE_ID);
   private final Button btnConfirm = new Button();
   private final Button btnUseRecoveryCode = new Button();
@@ -152,11 +171,37 @@ public class TotpSecondFactor extends Composite<VerticalLayout>
                           Function<AuthenticationProof, ?> complete,
                           BiFunction<ProofMethod, String, ?> reportFailure,
                           Consumer<ProofMethod> switchTo) {
+    this(service, pending, complete, reportFailure, switchTo,
+        () -> SecondFactorLogin.stillPending(pending).isSuccess());
+  }
+
+  /**
+   * The factor for one pending login, with the check that runs before a code is checked.
+   *
+   * @param service       the TOTP verification service; non-null
+   * @param pending       the pending login the view shows; non-null
+   * @param complete      completes the login with the proof - the view's
+   *                      {@code completeLogin}; non-null
+   * @param reportFailure reports a refused code - the view's {@code reportFailedFactor};
+   *                      non-null
+   * @param switchTo      switches the view to another offered factor - the view's
+   *                      {@code selectFactor}; non-null
+   * @param stillPending  answers whether {@code pending} is still the session's live pending
+   *                      login and reacts when it is not - the view's
+   *                      {@code confirmStillPending}; non-null. On {@code false} no code is
+   *                      checked
+   * @since 00.86.00
+   */
+  public TotpSecondFactor(TotpVerificationService service, PendingSecondFactor pending,
+                          Function<AuthenticationProof, ?> complete,
+                          BiFunction<ProofMethod, String, ?> reportFailure,
+                          Consumer<ProofMethod> switchTo, BooleanSupplier stillPending) {
     this.service = Objects.requireNonNull(service, "service must not be null");
     this.pending = Objects.requireNonNull(pending, "pending must not be null");
     this.complete = Objects.requireNonNull(complete, "complete must not be null");
     this.reportFailure = Objects.requireNonNull(reportFailure, "reportFailure must not be null");
     this.switchTo = Objects.requireNonNull(switchTo, "switchTo must not be null");
+    this.stillPending = Objects.requireNonNull(stillPending, "stillPending must not be null");
     code.setWidthFull();
     btnConfirm.setId(BTN_CONFIRM_ID);
     btnConfirm.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
@@ -175,7 +220,10 @@ public class TotpSecondFactor extends Composite<VerticalLayout>
     applyTexts();
   }
 
-  /** Checks the entered code, as the button does. */
+  /**
+   * Checks the entered code, as the button does - but only while the pending login is still the
+   * session's live one; otherwise the code is not checked.
+   */
   public void confirm() {
     String typed = code.getValue();
     code.clear();
@@ -184,6 +232,12 @@ public class TotpSecondFactor extends Composite<VerticalLayout>
       return;
     }
     SecretValue presented = entered.get();
+    if (!stillPending.getAsBoolean()) {
+      // RF06: a check would advance the last accepted step for a login that cannot complete
+      presented.destroy();
+      show(KEY_EXPIRED, FALLBACK_EXPIRED);
+      return;
+    }
     Result<TotpVerification, TotpVerificationError> verified;
     try {
       verified = service.verifySecondFactor(pending.tenant(), pending.subject(),

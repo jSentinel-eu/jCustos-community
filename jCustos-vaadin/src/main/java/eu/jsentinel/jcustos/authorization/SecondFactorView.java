@@ -82,7 +82,9 @@ import java.util.Optional;
  * ({@code SignInPathPolicies}, Architecture 5.9, 6.6; TOTP concept A.5) before it verifies a
  * factor, informs it after each attempt, and reports every failed attempt through
  * {@link #reportFailedFactor(ProofMethod, String)}, which publishes the audit event
- * {@code SecondFactorFailedAfterPassword} - the adapter does not publish it itself.
+ * {@code SecondFactorFailedAfterPassword} - the adapter does not publish it itself. An adapter
+ * whose check uses the factor up (a recovery code, a TOTP time step) calls
+ * {@link #confirmStillPending()} first, so that an expired or replaced login consumes nothing.
  *
  * <p><strong>Without a pending login</strong> - none was started, it expired, it was created
  * under another session id, or a login completed meanwhile - the view forwards to
@@ -271,7 +273,7 @@ public abstract class SecondFactorView
   protected final Component recoveryCodeComponent(RecoveryCodeService service,
                                                   PendingSecondFactor pending) {
     return new RecoveryCodeSecondFactor(service, pending, this::completeLogin,
-        this::reportFailedFactor, this::onRecoveryCodeRedeemed);
+        this::reportFailedFactor, this::onRecoveryCodeRedeemed, this::confirmStillPending);
   }
 
   /**
@@ -296,7 +298,7 @@ public abstract class SecondFactorView
   protected final Component totpComponent(TotpVerificationService service,
                                           PendingSecondFactor pending) {
     return new TotpSecondFactor(service, pending, this::completeLogin, this::reportFailedFactor,
-        this::selectFactor);
+        this::selectFactor, this::confirmStillPending);
   }
 
   /**
@@ -343,6 +345,36 @@ public abstract class SecondFactorView
       react(code);
     }
     return completed;
+  }
+
+  /**
+   * Confirms, before a factor is checked, that the pending login this view shows is still the
+   * live pending login of the session ({@link SecondFactorLogin#stillPending(PendingSecondFactor)}).
+   * A factor whose check uses it up - a recovery code, a TOTP time step - must not be checked
+   * for a login that can no longer complete (RF06 of 00.86.00). When the login expired or is
+   * gone, the view drops it and calls {@link #reactOnSecondFactorRefused(String)} with
+   * {@link SecondFactorLogin#NOT_PENDING} (or {@link SecondFactorLogin#NO_SESSION}); when
+   * another tab replaced it, the session's pending login is dropped as by
+   * {@link #completeLogin(AuthenticationProof)} and the code is
+   * {@link SecondFactorLogin#PENDING_MISMATCH}. The adapter then checks nothing. The
+   * recovery-code and the TOTP components call it; an adapter of the application may do the
+   * same.
+   *
+   * @return {@code true} when the login is still pending and the factor may be checked
+   * @since 00.86.00
+   */
+  protected final boolean confirmStillPending() {
+    Result<PendingSecondFactor, String> current = pending == null
+        ? Result.failure(SecondFactorLogin.NOT_PENDING)
+        : SecondFactorLogin.stillPending(pending);
+    if (current.isSuccess()) {
+      return true;
+    }
+    pending = null;
+    String code = current.fold(ignored -> SecondFactorLogin.NOT_PENDING, failure -> failure);
+    logger().info("The pending login is no longer valid; the factor is not checked: {}", code);
+    react(code);
+    return false;
   }
 
   /**

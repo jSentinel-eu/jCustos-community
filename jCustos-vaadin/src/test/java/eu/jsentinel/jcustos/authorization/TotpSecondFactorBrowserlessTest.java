@@ -46,6 +46,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -102,6 +104,22 @@ class TotpSecondFactorBrowserlessTest extends BrowserlessTest {
     SecondFactorLogin.begin("alice", factors, SecondFactorLogin.DEFAULT_TIMEOUT).getOrThrow();
   }
 
+  /** A pending login that expires one second after it began (RF06). */
+  private static PendingSecondFactor shortLivedLogin(Set<ProofMethod> factors) {
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    return SecondFactorLogin.begin("alice", factors, Duration.ofSeconds(1)).getOrThrow();
+  }
+
+  private static void waitUntilExpired(PendingSecondFactor pending) throws InterruptedException {
+    while (!Instant.now().isAfter(pending.expiresAt())) {
+      Thread.sleep(20);
+    }
+  }
+
+  private long lastAcceptedStep() {
+    return kit.credentials.find(TenantId.DEFAULT, ALICE).orElseThrow().lastAcceptedStep();
+  }
+
   private TotpTestSecondFactorView open() {
     UI.getCurrent().navigate(TotpTestSecondFactorView.class);
     return assertInstanceOf(TotpTestSecondFactorView.class, getCurrentView());
@@ -139,6 +157,81 @@ class TotpSecondFactorBrowserlessTest extends BrowserlessTest {
         .proof(ProofMethod.TOTP).isPresent(), "the TOTP proof is recorded");
     assertTrue(VaadinAuthenticationAssurance.current().orElseThrow()
         .proof(ProofMethod.PASSWORD).isPresent());
+  }
+
+  @Test
+  @DisplayName("RF06: an expired pending login checks no code - the last accepted step stays, no TotpVerified")
+  void expiredLoginChecksNoCode() throws InterruptedException {
+    TotpTestKit.App app = kit.enrolOutsideTheUi(ALICE);
+    kit.nextStep();
+    long stepBefore = lastAcceptedStep();
+    PendingSecondFactor started = shortLivedLogin(TOTP_OR_RECOVERY);
+    TotpTestSecondFactorView view = open();
+    assertTrue(view.pendingLogin().isPresent(), "precondition: the view shows the login");
+    waitUntilExpired(started);
+    String code = app.code(kit.clock.instant());
+
+    enter(code);
+
+    assertEquals(List.of(SecondFactorLogin.NOT_PENDING), view.refusals);
+    assertFalse(view.navigated);
+    assertEquals(stepBefore, lastAcceptedStep(), "the time step is not used up");
+    assertTrue(kit.audit.all(TotpVerified.class).isEmpty());
+    assertTrue(kit.audit.all(TotpRejected.class).isEmpty(), "the code was not checked");
+    assertTrue(kit.audit.all(SecondFactorFailedAfterPassword.class).isEmpty());
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty());
+
+    // the same code still completes the next login within its time step
+    pendingLogin(TOTP_OR_RECOVERY);
+    TotpTestSecondFactorView next = open();
+    enter(code);
+    assertTrue(next.navigated);
+  }
+
+  @Test
+  @DisplayName("RF06: a login replaced by another tab checks no code; the replacing login is dropped")
+  void replacedLoginChecksNoCode() {
+    TotpTestKit.App app = kit.enrolOutsideTheUi(ALICE);
+    kit.nextStep();
+    long stepBefore = lastAcceptedStep();
+    pendingLogin(TOTP_OR_RECOVERY);
+    TotpTestSecondFactorView view = open();
+    // another tab of the same session signs in again and replaces the pending login
+    pendingLogin(TOTP_OR_RECOVERY);
+
+    enter(app.code(kit.clock.instant()));
+
+    assertEquals(List.of(SecondFactorLogin.PENDING_MISMATCH), view.refusals);
+    assertFalse(view.navigated);
+    assertEquals(stepBefore, lastAcceptedStep(), "the time step is not used up");
+    assertTrue(kit.audit.all(TotpVerified.class).isEmpty());
+    assertTrue(kit.audit.all(TotpRejected.class).isEmpty(), "the code was not checked");
+    assertEquals(Optional.empty(), SecondFactorLogin.pending(),
+        "the replacing login is dropped, as completeLogin would drop it");
+  }
+
+  @Test
+  @DisplayName("RF06: the component created without the view checks the live login itself")
+  void standaloneComponentChecksTheLiveLogin() throws InterruptedException {
+    TotpTestKit.App app = kit.enrolOutsideTheUi(ALICE);
+    kit.nextStep();
+    long stepBefore = lastAcceptedStep();
+    PendingSecondFactor started = shortLivedLogin(TOTP_OR_RECOVERY);
+    List<Object> calls = new ArrayList<>();
+    TotpSecondFactor component = new TotpSecondFactor(kit.verification, started,
+        proof -> calls.add(proof), (factor, failure) -> calls.add(failure), calls::add);
+    UI.getCurrent().add(component);
+    waitUntilExpired(started);
+
+    test($(TextField.class).id(TotpSecondFactor.TF_CODE_ID))
+        .setValue(app.code(kit.clock.instant()));
+    test($(Button.class).id(TotpSecondFactor.BTN_CONFIRM_ID)).click();
+
+    assertTrue(calls.isEmpty());
+    assertEquals(stepBefore, lastAcceptedStep());
+    assertTrue(kit.audit.all(TotpVerified.class).isEmpty());
+    assertEquals("The sign-in has expired. Please sign in again.",
+        $(Span.class).id(TotpSecondFactor.MESSAGE_ID).getText());
   }
 
   @Test

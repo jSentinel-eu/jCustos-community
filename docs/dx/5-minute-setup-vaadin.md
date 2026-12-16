@@ -460,7 +460,9 @@ add(new RecoveryCodesPanel(recoveryCodes));
 ```
 
 `onRecoveryCodeRedeemed(redemption)` runs before the login completes (default: a notification
-when fewer than three codes are left); `RecoveryCodesPanel.onFreshProofRequired(...)` is the
+when fewer than three codes are left). The component redeems a code only while the pending
+login is still valid: after its two minutes, or once another tab replaced it, the code is not
+checked and stays unused, and the view returns to the login; `RecoveryCodesPanel.onFreshProofRequired(...)` is the
 place to open the step-up dialog. Until the holder clicks "Done" (or the panel is detached),
 the new codes sit as text in the session's server-side component tree; an application that
 persists or replicates sessions serialises them with the session, so it should keep that window
@@ -483,6 +485,7 @@ short. The texts:
 | `jcustos.webauthn.recovery.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
 | `jcustos.webauthn.recovery.check-unavailable` | The recovery code cannot be checked at the moment. Please try again later. | Der Wiederherstellungscode kann derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
 | `jcustos.webauthn.recovery.running-low` | Only {0} recovery codes are left. Create new ones on your account page. | Es sind nur noch {0} Wiederherstellungscodes übrig. Erzeugen Sie auf Ihrer Kontoseite neue. |
+| `jcustos.webauthn.recovery.login-expired` | The sign-in has expired. Please sign in again. | Die Anmeldung ist abgelaufen. Bitte melden Sie sich erneut an. |
 
 `remaining` and `running-low` take the number as parameter `{0}`; the keys are the constants
 `RecoveryCodesPanel.KEY_*` and `RecoveryCodeSecondFactor.KEY_*`.
@@ -548,6 +551,7 @@ add(new TotpEnrolmentPanel(totpEnrolment, bound -> emailOf(bound.subject())) {
 - **Sign-in.** The TOTP component checks the code for the pending login's account; a wrong or
   replayed code shows one generic message and counts against the pending login and on the TOTP
   path (five failures per account in 15 minutes, independent of password and security key).
+  An expired or replaced pending login checks no code; the view returns to the login.
   When the pending login offers recovery codes, "Lost your app? Use a recovery code" switches
   to them.
 - **Step-up.** `TotpStepUpDialog` fits `StepUpGuard.installForEveryUi(service, ...)` like
@@ -595,6 +599,7 @@ add(new TotpEnrolmentPanel(totpEnrolment, bound -> emailOf(bound.subject())) {
 | `jcustos.totp.second-factor.rejected` | The code was not accepted. | Der Code wurde nicht angenommen. |
 | `jcustos.totp.second-factor.throttled` | Too many attempts. Please try again later. | Zu viele Versuche. Bitte versuchen Sie es später erneut. |
 | `jcustos.totp.second-factor.unavailable` | The code cannot be checked at the moment. Please try again later. | Der Code kann derzeit nicht geprüft werden. Bitte versuchen Sie es später erneut. |
+| `jcustos.totp.second-factor.login-expired` | The sign-in has expired. Please sign in again. | Die Anmeldung ist abgelaufen. Bitte melden Sie sich erneut an. |
 | `jcustos.totp.step-up.title` | Confirmation required | Bestätigung erforderlich |
 | `jcustos.totp.step-up.prompt` | Confirm this step with a code from your authenticator app. | Bestätigen Sie diesen Schritt mit einem Code aus Ihrer Authenticator-App. |
 | `jcustos.totp.step-up.code` | Code from your authenticator app | Code aus Ihrer Authenticator-App |
