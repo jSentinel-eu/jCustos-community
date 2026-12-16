@@ -269,6 +269,106 @@ class WebAuthnRestSignInHttpTest {
     }
 
     @Test
+    @DisplayName("RF07: an account locked after the right password: 401 assertion-rejected, not audited, not counted")
+    void lockedAccount_isNotAFailedFactor() {
+      EmulatedBrowser key = newKey();
+      fixture.register("alice", key);
+      String interim = fixture.interimFor("alice");
+      HttpResponse<String> options = optionsWith(interim);
+      fixture.lockedAccounts.add("alice");
+
+      for (int i = 0; i < RestSecondFactorTokens.MAX_FAILURES; i++) {
+        HttpResponse<String> again = i == 0 ? options : optionsWith(interim);
+        HttpResponse<String> refused = fixture.post(PATH_AUTHENTICATION,
+            withInterim(answer(ceremonyId(again), key.get(publicKey(again))), interim), null);
+        assertProblem(refused, HttpStatus.UNAUTHORIZED, "webauthn/assertion-rejected");
+        assertEquals(MFA_CHALLENGE, refused.headers().firstValue("WWW-Authenticate")
+            .orElseThrow());
+      }
+
+      assertTrue(fixture.audit.all(SecondFactorFailedAfterPassword.class).isEmpty(),
+          "a locked account is no sign of a known password");
+      assertTrue(fixture.interim.peek(interim).isSuccess(),
+          "the refusals did not use up the interim token");
+      fixture.lockedAccounts.remove("alice");
+      assertFullFailureBudget(key, interim);
+    }
+
+    @Test
+    @DisplayName("RF07: an already consumed ceremony sent again: 401 assertion-rejected, not audited, not counted")
+    void consumedCeremony_isNotAFailedFactor() {
+      EmulatedBrowser key = newKey();
+      fixture.register("alice", key);
+      String interim = fixture.interimFor("alice");
+      HttpResponse<String> options = optionsWith(interim);
+      String broken = withInterim(answer(ceremonyId(options),
+          key.getWithBrokenSignature(publicKey(options))), interim);
+      assertProblem(fixture.post(PATH_AUTHENTICATION, broken, null), HttpStatus.UNAUTHORIZED,
+          "webauthn/assertion-rejected");
+      assertEquals(1, fixture.audit.all(SecondFactorFailedAfterPassword.class).size(),
+          "a signature that does not verify is a failed factor");
+
+      // the client submits the consumed ceremony again, as many times as the token's budget
+      for (int i = 0; i < RestSecondFactorTokens.MAX_FAILURES; i++) {
+        HttpResponse<String> resubmitted = fixture.post(PATH_AUTHENTICATION, broken, null);
+        assertProblem(resubmitted, HttpStatus.UNAUTHORIZED, "webauthn/assertion-rejected");
+        assertEquals(MFA_CHALLENGE, resubmitted.headers().firstValue("WWW-Authenticate")
+            .orElseThrow());
+      }
+
+      List<SecondFactorFailedAfterPassword> failed =
+          fixture.audit.all(SecondFactorFailedAfterPassword.class);
+      assertEquals(1, failed.size(), "a double submit is not audited as a failed factor");
+      assertEquals("webauthn/signature-invalid", failed.getFirst().failureCode());
+      assertTrue(fixture.interim.peek(interim).isSuccess(),
+          "the resubmissions did not use up the interim token");
+      HttpResponse<String> retry = optionsWith(interim);
+      assertEquals(HttpStatus.OK.code(), fixture.post(PATH_AUTHENTICATION,
+          withInterim(answer(ceremonyId(retry), key.get(publicKey(retry))), interim), null)
+          .statusCode(), "the second factor still signs in");
+    }
+
+    @Test
+    @DisplayName("RF07: a ceremony of another interim token is not counted against the presented one")
+    void foreignCeremony_isNotAFailedFactor() {
+      EmulatedBrowser key = newKey();
+      fixture.register("alice", key);
+      String first = fixture.interimFor("alice");
+      String second = fixture.interimFor("alice");
+      for (int i = 0; i < RestSecondFactorTokens.MAX_FAILURES; i++) {
+        HttpResponse<String> options = optionsWith(first);
+        assertProblem(fixture.post(PATH_AUTHENTICATION,
+                withInterim(answer(ceremonyId(options), key.get(publicKey(options))), second),
+                null),
+            HttpStatus.UNAUTHORIZED, "webauthn/assertion-rejected");
+      }
+      assertTrue(fixture.audit.all(SecondFactorFailedAfterPassword.class).isEmpty());
+      assertTrue(fixture.interim.peek(second).isSuccess());
+      assertFullFailureBudget(key, second);
+    }
+
+    /**
+     * The token's whole budget is still there: {@code MAX_FAILURES - 1} wrong signatures leave
+     * it open, each audited; the next one uses it up.
+     */
+    private void assertFullFailureBudget(EmulatedBrowser key, String interim) {
+      int before = fixture.audit.all(SecondFactorFailedAfterPassword.class).size();
+      for (int i = 1; i <= RestSecondFactorTokens.MAX_FAILURES; i++) {
+        assertTrue(fixture.interim.peek(interim).isSuccess(),
+            "open before failure " + i + " of the full budget");
+        HttpResponse<String> options = optionsWith(interim);
+        assertProblem(fixture.post(PATH_AUTHENTICATION, withInterim(answer(ceremonyId(options),
+                key.getWithBrokenSignature(publicKey(options))), interim), null),
+            HttpStatus.UNAUTHORIZED, "webauthn/assertion-rejected");
+      }
+      assertTrue(fixture.interim.peek(interim).isFailure(),
+          "used up after the fifth counted failure");
+      assertEquals(before + RestSecondFactorTokens.MAX_FAILURES,
+          fixture.audit.all(SecondFactorFailedAfterPassword.class).size(),
+          "every wrong signature is audited");
+    }
+
+    @Test
     @DisplayName("an account without a key gets the uniform refusal at the start")
     void accountWithoutKey() {
       assertProblem(optionsWith(fixture.interimFor("bob")), HttpStatus.UNAUTHORIZED,

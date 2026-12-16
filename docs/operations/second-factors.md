@@ -329,7 +329,7 @@ decided: session affinity, no cluster store in 00.86.00):
 | Pending ceremonies (challenges) | `WebAuthnCeremonyStore` over a `SingleUseTokenStore<CeremonyRecord>`, in memory, 2 minutes | the key answer is refused; the user starts again |
 | Session assurance (proofs, withheld roles) | `AuthenticationAssuranceStore`, in memory | the session holds no proof: every role with a requirement is withheld and step-ups ask again (fail closed) |
 | Pending Vaadin second factor | `PendingSecondFactor` in the Vaadin session | the user signs in again |
-| REST interim token of the 2FA login | `RestSecondFactorTokens.inMemory()` | the second factor is refused; the user signs in again |
+| REST interim token of the 2FA login and its failure count | `RestSecondFactorTokens.inMemory()` - token and failure count in the same `SingleUseTokenStore<BasicSingleUseToken>` (purposes `rest-second-factor` and `rest-second-factor-failure`) | the second factor is refused; the user signs in again. With a shared store (`RestSecondFactorTokens.builder().store(...)`) token and failure count move together: the five failures of a token are counted across all nodes and across a restart |
 | REST enrolment session after a redeemed link | the bounded map of `WebAuthnRestHandler` (15 minutes) | the registration is refused; an administrator issues a new link |
 
 Run several nodes with **session affinity**: Vaadin applications pin the HTTP session to its node

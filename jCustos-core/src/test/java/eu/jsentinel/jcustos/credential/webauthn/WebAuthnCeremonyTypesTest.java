@@ -103,6 +103,42 @@ class WebAuthnCeremonyTypesTest {
   }
 
   @Test
+  @DisplayName("RF07: only a key that was checked and refused counts as a failed second factor")
+  void countsAsFailedFactor() {
+    List<CeremonyError> notCounted = List.of(
+        new CeremonyError.Throttled(Duration.ofSeconds(1)),
+        new CeremonyError.Unavailable(),
+        new CeremonyError.ChallengeExpired(),
+        new CeremonyError.ChallengeUnknownOrUsed(),
+        new CeremonyError.BindingMismatch(),
+        new CeremonyError.AccountRefused());
+    for (CeremonyError error : notCounted) {
+      assertFalse(error.countsAsFailedFactor(), error.code());
+    }
+    List<CeremonyError> counted = List.of(
+        new CeremonyError.ChallengeMismatch(),
+        new CeremonyError.OriginRejected(),
+        new CeremonyError.RpIdMismatch(),
+        new CeremonyError.SignatureInvalid(),
+        new CeremonyError.UserVerificationMissing(),
+        new CeremonyError.UserPresenceMissing(),
+        new CeremonyError.SignCountRegressed(new CredentialId(new byte[] {1, 2, 3, 4})),
+        new CeremonyError.CredentialUnknown(),
+        new CeremonyError.AttestationRejected("untrusted chain"),
+        new CeremonyError.KeyClassRejected(),
+        new CeremonyError.DuplicateCredential(),
+        new CeremonyError.Malformed(),
+        new CeremonyError.CredentialNotUsable(KeyStatus.SUSPENDED_COUNTER_REGRESSION),
+        new CeremonyError.FreshProofRequired(Duration.ofMinutes(5)),
+        new CeremonyError.EnrolmentLinkRejected());
+    for (CeremonyError error : counted) {
+      assertTrue(error.countsAsFailedFactor(), error.code());
+    }
+    assertEquals(CeremonyError.class.getPermittedSubclasses().length,
+        notCounted.size() + counted.size(), "every variant is classified by the test");
+  }
+
+  @Test
   @DisplayName("the binding digest is a domain-separated SHA-256 of the binding key only")
   void bindingDigest() throws Exception {
     byte[] digest = BINDING.digest();

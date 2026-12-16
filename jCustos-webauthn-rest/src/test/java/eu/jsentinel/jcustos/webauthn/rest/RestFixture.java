@@ -139,8 +139,12 @@ final class RestFixture implements AutoCloseable {
           RoleSecurityKeyRule.required(AUDITOR, Set.of(MODEL)))));
   final WebAuthnConfiguration configuration =
       WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN).build();
+  /** RF07: accounts the sign-in gate refuses - an administrative lock set by a test. */
+  final Set<String> lockedAccounts = ConcurrentHashMap.newKeySet();
   final SignInPathPolicies paths =
-      SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy()).build();
+      SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy())
+          .signInGate((tenant, subject) -> !lockedAccounts.contains(subject.value()))
+          .build();
   final DefaultWebAuthnCeremonyService service;
   final TokenService tokens;
   final RestSecondFactorTokens interim;

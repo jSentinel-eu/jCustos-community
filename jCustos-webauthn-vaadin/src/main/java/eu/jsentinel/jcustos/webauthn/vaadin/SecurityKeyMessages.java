@@ -115,11 +115,14 @@ public record SecurityKeyMessages(String key, String fallback) {
   /**
    * Whether a refusal counts as a failed attempt of the pending second factor: a key that was
    * presented and refused, not a lock, a store that is down or a challenge that expired.
+   * Delegates to {@link CeremonyError#countsAsFailedFactor()}, the one predicate of every
+   * channel (REST, Vaadin, OAuth2 server).
    *
    * @param error the refusal; non-null
    * @return {@code true} when the factor failed
    */
   public static boolean countsAsFailedFactor(CeremonyError error) {
-    return of(error) == REJECTED && !(error instanceof CeremonyError.AccountRefused);
+    Objects.requireNonNull(error, "error must not be null");
+    return error.countsAsFailedFactor();
   }
 }

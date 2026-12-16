@@ -138,7 +138,11 @@ import java.util.function.Function;
  * the ceremony is bound to it, every failed key counts against it, and it is used up when the
  * key is proved. Only then does {@link TokenService} issue the token pair, and the session's
  * assurance receives the {@code PASSWORD} proof (dated when the password was verified) and the
- * key proof. A passwordless sign-in records the key proof alone.</p>
+ * key proof. A passwordless sign-in records the key proof alone. A failed key is a key that was
+ * checked and refused ({@link CeremonyError#countsAsFailedFactor()}); a locked account, a
+ * throttle, a store that is down and a stale, used or foreign ceremony - a double submit, for
+ * instance - are refused with their usual answers but neither counted against the interim token
+ * nor audited as {@code SecondFactorFailedAfterPassword}.</p>
  *
  * <p><strong>Sessions.</strong> A signed-in endpoint runs behind a {@link RestAuthenticationFilter}
  * over the configured {@link RestSubjectResolver}: session revocation and lifetime apply as on
@@ -962,8 +966,10 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     Result<VerifiedAssertion, CeremonyError> finished = ceremonies.finishAuthentication(id.get(),
         answer.credentialJson(), interimBinding(request, token));
     if (finished instanceof Result.Failure<VerifiedAssertion, CeremonyError> failure) {
-      if (countsAgainstInterimToken(failure.error())) {
-        // Architecture 5.2: the password was right and the key is not - counted and audited
+      if (failure.error().countsAsFailedFactor()) {
+        // Architecture 5.2: the password was right and the key is not - counted and audited.
+        // A lock, a throttle, a store that is down or a stale or foreign ceremony judged no key
+        // (CeremonyError#countsAsFailedFactor, the predicate of Vaadin and the OAuth2 server).
         interim.recordFailure(pending.get(), ProofMethod.SECURITY_KEY, failure.error().code(),
             clientAddress);
       }
@@ -1089,18 +1095,6 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
           json.append(",\"").append(FIELD_RECOVERY_CODES_RUNNING_LOW).append("\":")
               .append(redemption.runningLow());
         });
-  }
-
-  /**
-   * Whether a refused second factor is a failed key, counted against the interim token and
-   * audited as {@code SecondFactorFailedAfterPassword}. A throttle and an unavailable store
-   * judged no key: counting them would use up the token's failure budget, and report the
-   * password as known to someone else, for a refusal the key had no part in. The bound across
-   * attempts is then the login-attempt policy of the key path, which produced the throttle.
-   */
-  static boolean countsAgainstInterimToken(CeremonyError error) {
-    return !(error instanceof CeremonyError.Unavailable)
-        && !(error instanceof CeremonyError.Throttled);
   }
 
   /** Issues the token pair, opens the application's session and records its proofs; fails closed. */

@@ -51,6 +51,40 @@ public sealed interface CeremonyError {
    */
   String code();
 
+  /**
+   * Whether this refusal is a failed second factor: a key that was presented, checked and
+   * refused after a right password. Only such a refusal is counted against the attempts of the
+   * pending sign-in and audited as {@code SecondFactorFailedAfterPassword} - a sign that the
+   * password is known to someone else (Architecture 5.2, 6.9).
+   *
+   * <p>Not a failed factor are the refusals the key had no part in: a throttle
+   * ({@link Throttled}), a store that is down ({@link Unavailable}), a challenge that expired,
+   * is unknown or was used already, or belongs to another sign-in ({@link ChallengeExpired},
+   * {@link ChallengeUnknownOrUsed}, {@link BindingMismatch} - a double submit, for instance), and
+   * an account the sign-in gate refused or could not decide ({@link AccountRefused}): a locked
+   * account is no sign of a known password. Counting them would use up the attempts of the
+   * pending sign-in, and raise the alarm, for a refusal the key had no part in; the bound across
+   * attempts is then the login-attempt policy of the key path.</p>
+   *
+   * <p>The one predicate for every channel - REST, Vaadin and the OAuth2 server - so that the
+   * same factor leaves the same audit trail whichever way the sign-in came. The switch names
+   * every variant: a later variant has to be classified here.</p>
+   *
+   * @return {@code true} when the refusal counts as a failed second factor
+   * @since 00.86.00
+   */
+  default boolean countsAsFailedFactor() {
+    return switch (this) {
+      case Throttled _, Unavailable _, ChallengeExpired _, ChallengeUnknownOrUsed _,
+           BindingMismatch _, AccountRefused _ -> false;
+      case ChallengeMismatch _, OriginRejected _, RpIdMismatch _, SignatureInvalid _,
+           UserVerificationMissing _, UserPresenceMissing _, SignCountRegressed _,
+           CredentialUnknown _, AttestationRejected _, KeyClassRejected _,
+           DuplicateCredential _, Malformed _, CredentialNotUsable _, FreshProofRequired _,
+           EnrolmentLinkRejected _ -> true;
+    };
+  }
+
   /** No pending ceremony under that id, or it was used already (single use). */
   record ChallengeUnknownOrUsed() implements CeremonyError {
     @Override

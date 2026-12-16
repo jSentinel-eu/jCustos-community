@@ -37,8 +37,10 @@ import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
 import eu.jsentinel.jcustos.credential.token.single.OpaqueHashTokenFormat;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
 import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseState;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenService;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenCapacityExceeded;
 import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -47,9 +49,9 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -76,9 +78,11 @@ import java.util.function.Supplier;
  *   <li>for one redemption ({@link SingleUseTokenStore#claim}; of concurrent redemptions exactly
  *       one succeeds);</li>
  *   <li>for at most {@link #MAX_FAILURES} failed second-factor attempts
- *       ({@link #recordFailure}); the last one uses the token up. The bound across sign-ins is
- *       the login-attempt policy of the factor's sign-in path, which every factor endpoint
- *       consults.</li>
+ *       ({@link #recordFailure}); the last one uses the token up. The count lives in the same
+ *       store as the token (under {@link #FAILURE_PURPOSE}), so the bound holds across every
+ *       node that shares the store and across a restart of a persistent store. The bound across
+ *       sign-ins is the login-attempt policy of the factor's sign-in path, which every factor
+ *       endpoint consults.</li>
  * </ul>
  * <p>Only the SHA-256 of a token is stored ({@link OpaqueHashTokenFormat}); a token of another
  * tenant, an unknown, used, expired or retired token are refused alike with
@@ -90,8 +94,9 @@ import java.util.function.Supplier;
  * reference of the event is the {@link SessionRef} of the interim token, never the token
  * itself.</p>
  *
- * <p>The tokens live in a {@link SingleUseTokenStore} under the purpose {@link #PURPOSE}; the
- * default is in memory and per node (open point 14). Instances are thread-safe.</p>
+ * <p>The tokens live in a {@link SingleUseTokenStore} under the purpose {@link #PURPOSE}, their
+ * failure counts under {@link #FAILURE_PURPOSE}; the default is in memory and per node (open
+ * point 14), a shared store serves several nodes. Instances are thread-safe.</p>
  *
  * @since 00.86.00
  */
@@ -107,11 +112,15 @@ public final class RestSecondFactorTokens implements HasLogger {
   /** The longest an interim token may be valid: ten minutes. */
   public static final Duration MAX_TTL = Duration.ofMinutes(10);
 
+  /**
+   * The purpose under which the failed attempts of an interim token are counted, in the same
+   * store as the token: one record per failure, keyed by the token's lookup key and the number
+   * of the attempt, expiring with the token.
+   */
+  public static final TokenPurpose FAILURE_PURPOSE = new TokenPurpose("rest-second-factor-failure");
+
   /** Failed second-factor attempts after which an interim token is used up. */
   public static final int MAX_FAILURES = 5;
-
-  /** Upper bound on the interim tokens whose failures are counted at the same time. */
-  public static final int MAX_TRACKED_FAILURES = 100_000;
 
   /** Error code of the challenge: the password was right, a second factor is required. */
   public static final String CODE_SECOND_FACTOR_REQUIRED = "authentication/second-factor-required";
@@ -145,7 +154,6 @@ public final class RestSecondFactorTokens implements HasLogger {
   private final Duration ttl;
   private final Clock clock;
   private final Supplier<JCustosAuditService> audit;
-  private final ConcurrentHashMap<String, FailureCount> failures = new ConcurrentHashMap<>();
 
   private RestSecondFactorTokens(Builder builder) {
     this.tenant = builder.tenant;
@@ -257,22 +265,28 @@ public final class RestSecondFactorTokens implements HasLogger {
           storeFailure.getClass().getName());
       return Result.failure(CODE_UNAVAILABLE);
     }
-    return redeemed.fold(record -> {
-      failures.remove(record.lookupKey());
-      return Result.success(pendingOf(record, presented));
-    }, refusal -> Result.failure(CODE_REJECTED));
+    return redeemed.fold(record -> Result.success(pendingOf(record, presented)),
+        refusal -> Result.failure(CODE_REJECTED));
   }
 
   /**
    * Counts a failed second-factor attempt against an interim token and publishes
    * {@link SecondFactorFailedAfterPassword}. The {@value #MAX_FAILURES}th failure uses the token
-   * up, as does a failure that finds no room among {@value #MAX_TRACKED_FAILURES} counted
-   * tokens (fail closed).
+   * up, as does a failure that cannot be counted - a full or failing store (fail closed,
+   * CWE-770).
    *
-   * <p>Report a factor that was checked and refused. A throttle or an unavailable store judged
-   * no factor: counting it would use up the token for a refusal the factor had no part in and
-   * report the password as known to someone else; the bound across attempts is then the
-   * login-attempt policy of the factor's sign-in path.</p>
+   * <p>The count is kept in the token's store: the failure stores a record under
+   * {@link #FAILURE_PURPOSE} for the first attempt number not yet taken.
+   * {@link SingleUseTokenStore#issueReplacingOpen} refuses a lookup key that is already stored,
+   * atomically, so concurrent failures - on this node or on another node of a shared store -
+   * each take a number of their own, and the token is used up after the
+   * {@value #MAX_FAILURES}th failure in total.</p>
+   *
+   * <p>Report a factor that was checked and refused. A throttle, an unavailable store, a locked
+   * account and a stale, used or foreign ceremony judged no factor (for a security key:
+   * {@code CeremonyError.countsAsFailedFactor()}): counting them would use up the token for a
+   * refusal the factor had no part in and report the password as known to someone else; the
+   * bound across attempts is then the login-attempt policy of the factor's sign-in path.</p>
    *
    * @param pending       the pending sign-in the factor was tried for; non-null
    * @param factor        the factor that failed: {@code SECURITY_KEY}, {@code TOTP} or
@@ -290,24 +304,68 @@ public final class RestSecondFactorTokens implements HasLogger {
     Instant now = clock.instant();
     publish(new SecondFactorFailedAfterPassword(now, pending.subject().value(), factor,
         failureCode, clientAddress, pending.reference()));
-    boolean usedUp;
-    if (failures.size() >= MAX_TRACKED_FAILURES && !failures.containsKey(pending.lookupKey)) {
-      failures.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
-    }
-    if (failures.size() >= MAX_TRACKED_FAILURES && !failures.containsKey(pending.lookupKey)) {
-      // CWE-770: no room to count - the token is used up rather than left uncounted
-      usedUp = true;
-    } else {
-      FailureCount count = failures.merge(pending.lookupKey,
-          new FailureCount(1, pending.expiresAt()),
-          (old, ignored) -> new FailureCount(old.failures() + 1, old.expiresAt()));
-      usedUp = count.failures() >= MAX_FAILURES;
-    }
+    boolean usedUp = countFailure(pending, now);
     if (usedUp) {
-      failures.remove(pending.lookupKey);
       burn(pending, now);
     }
     return usedUp;
+  }
+
+  /**
+   * Stores the failure under the first free attempt number of the token.
+   *
+   * @return {@code true} when the token is used up: the {@value #MAX_FAILURES}th failure, an
+   *         expired token, or a failure that could not be counted (fail closed)
+   */
+  private boolean countFailure(Pending pending, Instant now) {
+    if (!pending.expiresAt().isAfter(now)) {
+      return true;
+    }
+    TokenOwner owner = new TokenOwner(pending.tenant(), pending.subject().value());
+    for (int attempt = 1; attempt <= MAX_FAILURES; attempt++) {
+      String key = failureKey(pending.lookupKey, attempt);
+      BasicSingleUseToken failure = new BasicSingleUseToken(FAILURE_PURPOSE, owner, key,
+          new byte[0], now, pending.expiresAt(), SingleUseState.OPEN, 0L);
+      Result<Integer, TokenCapacityExceeded> stored;
+      try {
+        stored = store.issueReplacingOpen(owner, List.of(failure), now, SiblingRule.NONE);
+      } catch (IllegalStateException taken) {
+        if (failureStored(key)) {
+          // this attempt number is counted already, here or on another node: the next one
+          continue;
+        }
+        return uncounted(taken);
+      } catch (RuntimeException storeFailure) {
+        return uncounted(storeFailure);
+      }
+      if (stored instanceof Result.Failure<Integer, TokenCapacityExceeded> full) {
+        // CWE-770: no room to count - the token is used up rather than left uncounted
+        logger().warn("{}: a failed second factor could not be counted ({}); the interim "
+            + "token is used up", CODE_UNAVAILABLE, full.error().code());
+        return true;
+      }
+      return attempt >= MAX_FAILURES;
+    }
+    return true;
+  }
+
+  private boolean failureStored(String key) {
+    try {
+      return store.find(FAILURE_PURPOSE, key).isPresent();
+    } catch (RuntimeException storeFailure) {
+      return false;
+    }
+  }
+
+  private boolean uncounted(RuntimeException storeFailure) {
+    logger().warn("{}: a failed second factor could not be counted ({}); the interim token is "
+        + "used up", CODE_UNAVAILABLE, storeFailure.getClass().getName());
+    return true;
+  }
+
+  /** The lookup key of the {@code attempt}th failure of the token with {@code lookupKey}. */
+  static String failureKey(String lookupKey, int attempt) {
+    return lookupKey + "#" + attempt;
   }
 
   /**
@@ -353,13 +411,12 @@ public final class RestSecondFactorTokens implements HasLogger {
   }
 
   /**
-   * Removes expired and used interim tokens from the store; for a periodic clean-up.
+   * Removes expired records from the store - interim tokens and their failure counts; for a
+   * periodic clean-up.
    *
    * @return the number of records removed
    */
   public int purgeExpired() {
-    Instant now = clock.instant();
-    failures.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
     return tokens.purgeExpired();
   }
 
@@ -393,9 +450,6 @@ public final class RestSecondFactorTokens implements HasLogger {
     json.append('"').append(name).append("\":\"");
     RestLockoutAdministrationHandler.escape(json, value);
     return json.append('"');
-  }
-
-  private record FailureCount(int failures, Instant expiresAt) {
   }
 
   /**
@@ -482,6 +536,11 @@ public final class RestSecondFactorTokens implements HasLogger {
      */
     public String reference() {
       return reference;
+    }
+
+    /** @return the lookup key of the interim token in the store; never the token */
+    String lookupKey() {
+      return lookupKey;
     }
 
     @Override

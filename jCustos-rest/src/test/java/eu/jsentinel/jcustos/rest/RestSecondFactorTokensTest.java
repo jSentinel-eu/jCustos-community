@@ -202,6 +202,104 @@ class RestSecondFactorTokensTest {
   }
 
   @Test
+  @DisplayName("RF07: two nodes over one shared store share the failure budget of a token")
+  void failures_areCountedInTheSharedStore() {
+    RestSecondFactorTokens nodeA = tokens(TenantId.DEFAULT);
+    RestSecondFactorTokens nodeB = tokens(TenantId.DEFAULT);
+    String token = plain(success(nodeA.issue(ALICE, null)));
+    for (int i = 1; i < RestSecondFactorTokens.MAX_FAILURES; i++) {
+      RestSecondFactorTokens node = i % 2 == 1 ? nodeA : nodeB;
+      RestSecondFactorTokens.Pending pending = success(node.peek(token));
+      assertFalse(node.recordFailure(pending, ProofMethod.SECURITY_KEY,
+          "webauthn/signature-invalid", null), "failure " + i);
+      assertTrue(nodeA.peek(token).isSuccess(), "still open on node A after failure " + i);
+      assertTrue(nodeB.peek(token).isSuccess(), "still open on node B after failure " + i);
+    }
+    RestSecondFactorTokens.Pending pending = success(nodeB.peek(token));
+    assertTrue(nodeB.recordFailure(pending, ProofMethod.SECURITY_KEY,
+        "webauthn/signature-invalid", null), "the fifth failure in total uses the token up");
+    assertEquals(RestSecondFactorTokens.CODE_REJECTED, failure(nodeA.peek(token)));
+    assertEquals(RestSecondFactorTokens.CODE_REJECTED, failure(nodeB.redeem(token)));
+
+    // a node started afterwards, say after a restart, sees the same count
+    RestSecondFactorTokens restarted = tokens(TenantId.DEFAULT);
+    assertTrue(restarted.recordFailure(pending, ProofMethod.SECURITY_KEY,
+        "webauthn/signature-invalid", null), "no fresh budget on another instance");
+    for (int attempt = 1; attempt <= RestSecondFactorTokens.MAX_FAILURES; attempt++) {
+      assertTrue(store.find(RestSecondFactorTokens.FAILURE_PURPOSE,
+          RestSecondFactorTokens.failureKey(pending.lookupKey(), attempt)).isPresent(),
+          "failure " + attempt + " is stored with the token");
+    }
+    assertTrue(store.find(RestSecondFactorTokens.FAILURE_PURPOSE, RestSecondFactorTokens
+        .failureKey(pending.lookupKey(), RestSecondFactorTokens.MAX_FAILURES + 1)).isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF07: concurrent failures on two nodes take one attempt number each")
+  void concurrentFailures_onTwoNodes_areAllCounted() throws Exception {
+    RestSecondFactorTokens nodeA = tokens(TenantId.DEFAULT);
+    RestSecondFactorTokens nodeB = tokens(TenantId.DEFAULT);
+    String token = plain(success(nodeA.issue(ALICE, null)));
+    RestSecondFactorTokens.Pending pending = success(nodeA.peek(token));
+    int threads = RestSecondFactorTokens.MAX_FAILURES - 1;
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<Boolean>> results = new ArrayList<>();
+    try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+      for (int i = 0; i < threads; i++) {
+        RestSecondFactorTokens node = i % 2 == 0 ? nodeA : nodeB;
+        results.add(pool.submit(() -> {
+          start.await();
+          return node.recordFailure(pending, ProofMethod.TOTP, "totp/rejected", null);
+        }));
+      }
+      start.countDown();
+      for (Future<Boolean> result : results) {
+        assertFalse(result.get(), "below the bound the token stays open");
+      }
+    }
+    for (int attempt = 1; attempt < RestSecondFactorTokens.MAX_FAILURES; attempt++) {
+      assertTrue(store.find(RestSecondFactorTokens.FAILURE_PURPOSE,
+          RestSecondFactorTokens.failureKey(pending.lookupKey(), attempt)).isPresent(),
+          "every concurrent failure took a number of its own: " + attempt);
+    }
+    assertTrue(nodeB.peek(token).isSuccess());
+    assertTrue(nodeB.recordFailure(pending, ProofMethod.TOTP, "totp/rejected", null),
+        "the next failure is the fifth in total");
+    assertTrue(nodeA.peek(token).isFailure());
+  }
+
+  @Test
+  @DisplayName("RF07: a failure that finds no room in the store uses the token up (fail closed)")
+  void failure_withoutRoom_usesTheTokenUp() {
+    InMemorySingleUseTokenStore<BasicSingleUseToken> full = new InMemorySingleUseTokenStore<>(1);
+    RestSecondFactorTokens small = RestSecondFactorTokens.builder().store(full).clock(clock)
+        .audit(audit).build();
+    String token = plain(success(small.issue(ALICE, null)));
+    RestSecondFactorTokens.Pending pending = success(small.peek(token));
+    assertTrue(small.recordFailure(pending, ProofMethod.SECURITY_KEY,
+        "webauthn/signature-invalid", null));
+    assertEquals(RestSecondFactorTokens.CODE_REJECTED, failure(small.peek(token)));
+    assertEquals(1, audit.all(SecondFactorFailedAfterPassword.class).size(),
+        "the failure is audited although it could not be counted");
+  }
+
+  @Test
+  @DisplayName("RF07: the failure counts expire with the token and are purged with it")
+  void failureCounts_arePurgedWithTheToken() {
+    RestSecondFactorTokens tokens = tokens(TenantId.DEFAULT);
+    String token = plain(success(tokens.issue(ALICE, null)));
+    RestSecondFactorTokens.Pending pending = success(tokens.peek(token));
+    tokens.recordFailure(pending, ProofMethod.TOTP, "totp/rejected", null);
+    assertEquals(2, store.size());
+    clock.advance(RestSecondFactorTokens.DEFAULT_TTL);
+    assertEquals(2, tokens.purgeExpired());
+    assertEquals(0, store.size());
+    assertTrue(tokens.recordFailure(pending, ProofMethod.TOTP, "totp/rejected", null),
+        "a failure on an expired token counts nothing and leaves it used up");
+    assertEquals(0, store.size());
+  }
+
+  @Test
   @DisplayName("the challenge: 401, StepUp MFA, no-store, JSON with code, token, expiry and factors")
   void writeChallenge() {
     RestSecondFactorTokens tokens = tokens(TenantId.DEFAULT);
