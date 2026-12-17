@@ -44,7 +44,12 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.audit.StepUpSatisfied;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
@@ -112,6 +117,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -256,6 +262,7 @@ class FederatedStepUpCallbackTest {
     assertEquals(AbstractOAuth2CallbackView.REASON_STEP_UP_SUBJECT_MISMATCH, invalidated.reason());
     assertTrue(audit.events().indexOf(mismatch) < audit.events().indexOf(invalidated),
         "the mismatch is audited before the session ends");
+    assertTrue(audit.all(StepUpSatisfied.class).isEmpty(), "RF16: a mismatch is never satisfied");
     assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is closed");
     assertEquals(Optional.empty(), SubjectStores.subjectStore().currentSubject(String.class),
         "neither alice nor mallory stays signed in");
@@ -310,6 +317,107 @@ class FederatedStepUpCallbackTest {
     assertEquals(Optional.of("pwd"), VaadinFederatedLogin.current().orElseThrow().acr());
     assertFalse(stepUp.isPending(request.get("state")), "the step-up is gone with its callback");
     assertTrue(audit.all(SessionInvalidated.class).isEmpty());
+  }
+
+  // ── RF16: StepUpSatisfied and the retry guard after a failed step-up ──────
+
+  @Test
+  @DisplayName("RF16: a step-up without a challenge is audited as satisfied with the path of the route and FEDERATED")
+  void sameSubject_withoutChallenge_auditsSatisfied() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(
+        StartRequestParams.empty().withAcrValues("phr"), RETURN).getOrThrow());
+
+    answer("alice", "phr", request);
+
+    assertInstanceOf(TargetView.class, activeView());
+    StepUpSatisfied satisfied = audit.single(StepUpSatisfied.class);
+    assertEquals("alice", satisfied.subjectId());
+    assertEquals("b4-target", satisfied.route(), "the path of the return location, never its query");
+    assertEquals(FederatedStepUp.FEDERATED_METHOD, satisfied.method());
+    assertEquals(ProofMethod.FEDERATED, satisfied.proof());
+    assertEquals(SessionRef.of(session.getSession().getId()), satisfied.sessionRef(),
+        "the reference of the rotated session");
+  }
+
+  @Test
+  @DisplayName("RF16: a step-up begun with a challenge is audited with the challenge's route and method")
+  void sameSubject_withChallenge_auditsItsRouteAndMethod() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(StartRequestParams.empty()
+        .withAcrValues("phr"), RETURN, new FederatedStepUp.Challenge("TargetView", "HARDWARE"))
+        .getOrThrow());
+
+    answer("alice", "phr", request);
+
+    StepUpSatisfied satisfied = audit.single(StepUpSatisfied.class);
+    assertEquals("TargetView", satisfied.route());
+    assertEquals("HARDWARE", satisfied.method());
+    assertEquals(ProofMethod.FEDERATED, satisfied.proof());
+  }
+
+  @Test
+  @DisplayName("RF16: a failing audit sink never undoes the step-up")
+  void failingAuditSink_stepUpStands() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(
+        StartRequestParams.empty().withAcrValues("phr"), RETURN).getOrThrow());
+    JCustosServiceResolver.setJCustosAuditService(new JCustosAuditService() {
+      @Override public void publish(AuditEvent event) {
+        if (event instanceof StepUpSatisfied) {
+          throw new IllegalStateException("sink down");
+        }
+      }
+
+      @Override public List<AuditEvent> query(AuditQuery query) {
+        return List.of();
+      }
+    });
+
+    answer("alice", "phr", request);
+
+    assertInstanceOf(TargetView.class, activeView(), "the step-up stands");
+    assertEquals(Optional.of("phr"), VaadinFederatedLogin.current().orElseThrow().acr());
+  }
+
+  @Test
+  @DisplayName("RF16: after an error answer no step-up is begun in the session within the retry interval")
+  void providerError_refusesStepUpsForTheRetryInterval() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(
+        StartRequestParams.empty().withAcrValues("phr"), RETURN).getOrThrow());
+
+    UI.getCurrent().navigate("b4-callback?error=access_denied&state=" + request.get("state"));
+
+    assertInstanceOf(ErrorLandingView.class, activeView());
+    assertTrue(audit.all(StepUpSatisfied.class).isEmpty(), "a cancelled step-up is not satisfied");
+    assertTrue(stepUp.begin(StartRequestParams.empty(), RETURN).isFailure(),
+        "the same route would send the browser round in a loop");
+    assertTrue(stepUp.begin(StartRequestParams.empty(), "b4-other").isFailure(),
+        "so would a guarded error target, whichever route it is");
+    FederatedStepUp later = new FederatedStepUp(flow, Clock.fixed(
+        Instant.now().plus(FederatedStepUp.RETRY_INTERVAL).plusSeconds(1), ZoneOffset.UTC));
+    assertTrue(later.begin(StartRequestParams.empty(), RETURN).isSuccess(),
+        "after the retry interval a step-up is offered again");
+  }
+
+  @Test
+  @DisplayName("RF16: an error answer to an ordinary login does not block step-ups")
+  void ordinaryLoginError_doesNotBlockStepUps() {
+    login("alice", "pwd");
+    String state = flow.startRequest(StartRequestParams.empty()).stateKey();
+
+    UI.getCurrent().navigate("b4-callback?error=access_denied&state=" + state);
+
+    assertTrue(stepUp.begin(StartRequestParams.empty(), RETURN).isSuccess());
+  }
+
+  @Test
+  @DisplayName("RF16: a challenge needs a method; a blank route is no route")
+  void challengeValidation() {
+    assertThrows(IllegalArgumentException.class, () -> new FederatedStepUp.Challenge("r", " "));
+    assertThrows(NullPointerException.class, () -> new FederatedStepUp.Challenge("r", null));
+    assertNull(new FederatedStepUp.Challenge(" ", "MFA").route());
   }
 
   @Test

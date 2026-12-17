@@ -438,6 +438,27 @@ deploying, check:
   to wait after a refusal at the step-up threshold. The default returns nothing, and the ceremony
   service then falls back on one hour. Nothing to migrate; an own implementation with configured
   limits should override it.
+- **A federated step-up is audited as satisfied, and a failed one does not loop (RF16).** The
+  callback of a step-up at the identity provider rotated the session and recorded the `FEDERATED`
+  proof but published no `StepUpSatisfied`, so every completed federated step-up left its
+  `StepUpChallenged` unpaired in the audit trail, indistinguishable from an abandoned one.
+  `AbstractOAuth2CallbackView` now audits `StepUpSatisfied` once the id has rotated and the facts
+  are recorded: proof `FEDERATED`, the `SessionRef` of the rotated session, and the route and
+  method of the challenge, which `FederatedStepUpGuard` hands over through the new
+  `FederatedStepUp.Challenge` (`begin(params, returnLocation, challenge)`,
+  `redirect(ui, params, returnLocation, challenge)`); without a challenge the record names the path
+  of the return location and `FEDERATED`. `OAuth2CallbackHandler.validatingStepUp` audits the same
+  record once the sink took the token of a same-subject step-up (method `FEDERATED`, route = raw
+  path of the `resumeTarget`, scrubbed and bounded like any caller-supplied audit value), provided `FederatedSession.subjectId(request)` names the account. Both
+  audits are failure-isolated. In addition, an error answer of the provider to a step-up
+  (`access_denied` after the user cancelled, `login_required`,
+  `unmet_authentication_requirements`) used to forward to the error target without a trace; when
+  that target required the level as well (the whole application requires MFA), the guard sent the
+  browser straight back to the provider, and the user could never cancel - with a provider that
+  answers at once with an error, a tight redirect loop. The failure is now remembered with the
+  session, and for `FederatedStepUp.RETRY_INTERVAL` (one minute) no step-up at the provider is
+  begun in it; the `AuthorizationListener` reroutes to the step-up route instead. No access check
+  is relaxed. Nothing to migrate; implement `FederatedSession.subjectId` to get the REST record.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

@@ -96,17 +96,30 @@ import java.util.Optional;
  *   <li>a refused ID token - for example without the requested {@code acr} - ends the session as
  *       for every callback ({@value AbstractOAuth2CallbackView#REASON_ID_TOKEN_REFUSED}); an error
  *       answer of the provider ({@code access_denied}, the user cancelled) leaves the session as
- *       it was and forwards to the error target.</li>
+ *       it was and forwards to the error target. Since RF16 the failed step-up is remembered with
+ *       the session: for {@link #RETRY_INTERVAL} no step-up at the identity provider is begun in
+ *       it, whichever route asks, so a guarded error target cannot send the browser straight back
+ *       to the provider.</li>
  * </ul>
+ *
+ * <p><strong>Audit (RF16).</strong> A step-up that returned for the same subject and whose facts
+ * were recorded is audited as {@code StepUpSatisfied} with the proof {@code FEDERATED} and the
+ * reference of the session after its rotation - the counterpart of the {@code StepUpChallenged}
+ * the caller audited when it began the step-up. Its {@code route} and {@code method} are those of
+ * the {@link Challenge} handed to {@link #begin(StartRequestParams, String, Challenge)}, so both
+ * records name the same route and method; without one they are the path of the return location
+ * and {@value #FEDERATED_METHOD}.
  *
  * <p><strong>When a step-up is not offered.</strong> {@code begin} fails - and the caller leaves
  * the step-up to the {@code AuthorizationListener}, which reroutes to the step-up route as
  * before - without a session, without a federated login recorded with its subject, with
  * {@code prompt=none} (a provider answers it with {@code login_required}, never with a new
- * login), with a return location that is not a relative route of the application, and when a
- * step-up for the same return location completed less than {@link #RETRY_INTERVAL} ago: a
- * provider that cannot deliver what the route asks for would otherwise send the browser round in
- * a loop.
+ * login), with a return location that is not a relative route of the application, when a
+ * step-up for the same return location completed less than {@link #RETRY_INTERVAL} ago, and when a
+ * step-up of the session failed less than {@link #RETRY_INTERVAL} ago (the provider answered with
+ * an error, for example because the user cancelled): a provider that cannot deliver what the route
+ * asks for, or that answers at once with an error, would otherwise send the browser round in a
+ * loop.
  *
  * <p><strong>Several identity providers.</strong> One {@code FederatedStepUp} sends to the provider
  * of its flow. {@link #forIssuer(String)} binds it to that provider's issuer, and {@code begin}
@@ -150,8 +163,16 @@ public final class FederatedStepUp implements HasLogger {
   /**
    * How long after a completed step-up a new step-up for the same return location is refused, so
    * that a provider that cannot meet the requirement does not send the browser round in a loop.
+   * Since RF16 a failed step-up (an error answer of the provider) refuses every new step-up of the
+   * session for the same time.
    */
   public static final Duration RETRY_INTERVAL = Duration.ofMinutes(1);
+
+  /**
+   * The {@code method} of the {@code StepUpSatisfied} record of a step-up begun without a
+   * {@link Challenge}.
+   */
+  public static final String FEDERATED_METHOD = "FEDERATED";
 
   /** The {@link VaadinSession} attribute that holds the waiting step-ups. */
   public static final String SESSION_ATTRIBUTE = FederatedStepUp.class.getName() + ".pending";
@@ -231,6 +252,26 @@ public final class FederatedStepUp implements HasLogger {
    * @return where the browser must go, or the reason why no step-up is offered
    */
   public Result<URI, String> begin(StartRequestParams params, String returnLocation) {
+    return start(params, returnLocation, Optional.empty());
+  }
+
+  /**
+   * As {@link #begin(StartRequestParams, String)}, and remembers the challenge the caller audited
+   * as {@code StepUpChallenged}, so that the {@code StepUpSatisfied} of a successful return names
+   * the same route and method (RF16).
+   *
+   * @param params         see {@link #begin(StartRequestParams, String)}
+   * @param returnLocation see {@link #begin(StartRequestParams, String)}
+   * @param challenge      the route and method of the audited challenge; non-null
+   * @return where the browser must go, or the reason why no step-up is offered
+   */
+  public Result<URI, String> begin(StartRequestParams params, String returnLocation,
+                                   Challenge challenge) {
+    return start(params, returnLocation, Optional.of(Objects.requireNonNull(challenge, "challenge")));
+  }
+
+  private Result<URI, String> start(StartRequestParams params, String returnLocation,
+                                    Optional<Challenge> challenge) {
     Objects.requireNonNull(params, "params");
     Objects.requireNonNull(returnLocation, "returnLocation");
     VaadinSession session = VaadinSession.getCurrent();
@@ -259,13 +300,21 @@ public final class FederatedStepUp implements HasLogger {
       return Result.failure("a step-up for this route completed less than "
           + RETRY_INTERVAL.toSeconds() + " seconds ago");
     }
+    if (waiting.recentlyFailed(now)) {
+      // RF16: the provider answered the last step-up with an error (the user cancelled, or it
+      // cannot deliver); another one at once would send the browser round in a loop
+      return Result.failure("a step-up of this session failed less than "
+          + RETRY_INTERVAL.toSeconds() + " seconds ago");
+    }
     StartRequestParams request = new StartRequestParams(params.additionalScopes(),
         params.additionalParams(), Optional.of(newNonce()),
         Optional.of(URI.create(location.get())), params.acrValues(), params.maxAge(),
         params.prompt());
     AuthorizationCodeFlow.AuthorizationRequest started = flow.startRequest(request);
     waiting.add(started.stateKey(), new Entry(upstream.get().issuer(), upstream.get().subject(),
-        CurrentSubject.subjectIdOf(subject.get()), location.get(), now), now);
+        CurrentSubject.subjectIdOf(subject.get()), location.get(), now,
+        challenge.map(Challenge::route).orElse(null),
+        challenge.map(Challenge::method).orElse(null)), now);
     session.setAttribute(SESSION_ATTRIBUTE, waiting);
     logger().info("step-up/federated: the session is sent to its identity provider for a step-up "
         + "(acr_values={}, max_age={}, prompt={})", request.acrValues(),
@@ -287,6 +336,25 @@ public final class FederatedStepUp implements HasLogger {
   public Result<URI, String> redirect(UI ui, StartRequestParams params, String returnLocation) {
     Objects.requireNonNull(ui, "ui");
     Result<URI, String> started = begin(params, returnLocation);
+    started.toOptional().ifPresent(uri -> ui.getPage().setLocation(uri));
+    return started;
+  }
+
+  /**
+   * {@link #begin(StartRequestParams, String, Challenge)} and, on success, sends the browser of
+   * {@code ui} to the identity provider.
+   *
+   * @param ui             the UI whose browser leaves for the identity provider; non-null
+   * @param params         see {@link #begin(StartRequestParams, String)}
+   * @param returnLocation see {@link #begin(StartRequestParams, String)}
+   * @param challenge      the route and method of the audited challenge; non-null
+   * @return the address the browser was sent to, or the reason why no step-up is offered - then
+   *     nothing happened
+   */
+  public Result<URI, String> redirect(UI ui, StartRequestParams params, String returnLocation,
+                                      Challenge challenge) {
+    Objects.requireNonNull(ui, "ui");
+    Result<URI, String> started = begin(params, returnLocation, challenge);
     started.toOptional().ifPresent(uri -> ui.getPage().setLocation(uri));
     return started;
   }
@@ -338,6 +406,27 @@ public final class FederatedStepUp implements HasLogger {
   }
 
   /**
+   * RF16: records that a step-up of the session failed - the provider answered its callback with an
+   * error - so that no new step-up is begun in the session for {@link #RETRY_INTERVAL}, dated with
+   * the clock of the session's step-ups.
+   */
+  static void failed(VaadinSession session) {
+    if (session == null) {
+      return;
+    }
+    Pending waiting = pending(session);
+    waiting.fail(waiting.now());
+    session.setAttribute(SESSION_ATTRIBUTE, waiting);
+  }
+
+  /** The time on the clock of the session's step-ups; the UTC system clock without one. */
+  static Instant now(VaadinSession session) {
+    return session != null && session.getAttribute(SESSION_ATTRIBUTE) instanceof Pending waiting
+        ? waiting.now()
+        : Instant.now();
+  }
+
+  /**
    * Whether {@code nonce} - the nonce the flow returned with the {@code state} of a callback - is
    * the nonce of a step-up request built by this class.
    */
@@ -383,14 +472,57 @@ public final class FederatedStepUp implements HasLogger {
   }
 
   /**
+   * The challenge a caller audited as {@code StepUpChallenged} before it began a step-up at the
+   * identity provider (RF16). The {@code StepUpSatisfied} of a successful return names the same
+   * route and method, so that an audit reader can pair both records.
+   *
+   * @param route  the route or REST path the challenge named, as the audit names routes (the
+   *               simple name of the navigation target in Vaadin); blank becomes {@code null}
+   * @param method the step-up method token of the challenge, for example {@code MFA}; non-blank
+   */
+  public record Challenge(String route, String method) implements Serializable {
+
+    /** Validates the components. */
+    public Challenge {
+      route = route == null || route.isBlank() ? null : route;
+      Objects.requireNonNull(method, "method");
+      if (method.isBlank()) {
+        throw new IllegalArgumentException("method must not be blank");
+      }
+    }
+  }
+
+  /**
    * One step-up that waits for its callback: the {@code iss}/{@code sub} the new ID token must
-   * name, the subject id of the account, the route to return to and when it started.
+   * name, the subject id of the account, the route to return to, when it started and - since
+   * RF16 - the route and method of the audited challenge ({@code null} without one).
    */
   record Entry(String issuer, String subject, String subjectId, String returnLocation,
-               Instant startedAt) implements Serializable {
+               Instant startedAt, String challengeRoute, String challengeMethod)
+      implements Serializable {
 
     FederatedSubject expected() {
       return new FederatedSubject(issuer, subject);
+    }
+
+    /**
+     * The route for {@code StepUpSatisfied}: that of the challenge, otherwise the path of the
+     * return location - never its query string, which may carry values the audit must not hold.
+     */
+    String auditRoute() {
+      if (challengeRoute != null) {
+        return challengeRoute;
+      }
+      try {
+        return new Location(returnLocation).getPath();
+      } catch (InvalidLocationException invalid) {
+        return null;
+      }
+    }
+
+    /** The method for {@code StepUpSatisfied}: that of the challenge, otherwise FEDERATED. */
+    String auditMethod() {
+      return challengeMethod != null ? challengeMethod : FEDERATED_METHOD;
     }
   }
 
@@ -402,6 +534,8 @@ public final class FederatedStepUp implements HasLogger {
 
     private final LinkedHashMap<String, Entry> byState = new LinkedHashMap<>();
     private final LinkedHashMap<String, Instant> completedAt = new LinkedHashMap<>();
+    /** RF16: when a step-up of the session last failed; {@code null} when none did. */
+    private Instant failedAt;
     /** The clock of the step-up last begun; not serialised (a clock need not be serialisable). */
     private transient Clock clock;
     /** The same clock when it is serialisable, so that it travels with the session. */
@@ -456,9 +590,22 @@ public final class FederatedStepUp implements HasLogger {
       return at != null && !now.isAfter(at.plus(RETRY_INTERVAL)) && !now.isBefore(at);
     }
 
+    void fail(Instant now) {
+      purge(now);
+      failedAt = now;
+    }
+
+    boolean recentlyFailed(Instant now) {
+      Instant at = failedAt;
+      return at != null && !now.isAfter(at.plus(RETRY_INTERVAL)) && !now.isBefore(at);
+    }
+
     private void purge(Instant now) {
       byState.values().removeIf(entry -> !isAlive(entry, now));
       completedAt.values().removeIf(at -> now.isAfter(at.plus(RETRY_INTERVAL)));
+      if (failedAt != null && now.isAfter(failedAt.plus(RETRY_INTERVAL))) {
+        failedAt = null;
+      }
     }
 
     private static boolean isAlive(Entry entry, Instant now) {

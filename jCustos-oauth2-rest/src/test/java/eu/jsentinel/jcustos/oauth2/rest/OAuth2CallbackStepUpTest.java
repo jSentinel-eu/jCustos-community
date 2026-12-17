@@ -50,7 +50,10 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.audit.StepUpSatisfied;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.identity.oidc.DefaultIdTokenValidator;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmProfile;
@@ -75,6 +78,7 @@ import eu.jsentinel.jcustos.test.oidc.MockClock;
 import eu.jsentinel.jcustos.test.oidc.StubIdentityProvider;
 
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -111,6 +115,7 @@ class OAuth2CallbackStepUpTest {
   private StubIdentityProvider idp;
   private HttpAuthorizationCodeFlow flow;
   private OAuth2CallbackHandler handler;
+  private DefaultIdTokenValidator validator;
   private String issuer;
 
   @BeforeEach
@@ -139,7 +144,7 @@ class OAuth2CallbackStepUpTest {
         new HttpTokenEndpointClient(idp.tokenEndpoint(),
             new ClientAuthentication.NoneAuthentication(CLIENT_ID), http, clock),
         new JdkInMemoryStateStore(100, clock), clock);
-    DefaultIdTokenValidator validator = new DefaultIdTokenValidator(new NimbusJwtValidator(
+    validator = new DefaultIdTokenValidator(new NimbusJwtValidator(
         AlgorithmProfile.STRICT_MODERN.toAllowList(),
         new HttpJwksClient(idp.jwksUri(), http, clock),
         new ClaimExpectations(Optional.of(issuer), Set.of(CLIENT_ID),
@@ -281,6 +286,129 @@ class OAuth2CallbackStepUpTest {
     assertTrue(sessions.ended.contains("s-1"), "the session is ended (fail closed)");
     assertTrue(audit.stream().noneMatch(FederatedStepUpSubjectMismatch.class::isInstance),
         "no subject was presented, so no mismatch is claimed");
+  }
+
+  // ── RF16: a step-up for the same subject is audited as StepUpSatisfied ──────
+
+  @Test
+  @DisplayName("RF16: a step-up for the same subject is audited as StepUpSatisfied (FEDERATED, route of the resume target)")
+  void sameSubject_auditsStepUpSatisfied() {
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+    StartRequestParams params = new StartRequestParams(Set.of(), Map.of(), Optional.of(NONCE),
+        Optional.of(URI.create("/api/transfer?amount=100"))).withAcrValues("phr");
+
+    CapturingResponse response = callback(handler, "s-1", claims("alice", "phr"), params);
+
+    assertEquals(HttpStatus.NO_CONTENT.code(), response.status);
+    List<StepUpSatisfied> satisfied = audit.stream()
+        .filter(StepUpSatisfied.class::isInstance).map(StepUpSatisfied.class::cast).toList();
+    assertEquals(1, satisfied.size(), "one step-up, one record: " + audit);
+    assertEquals("alice", satisfied.getFirst().subjectId());
+    assertEquals(ProofMethod.FEDERATED, satisfied.getFirst().proof());
+    assertEquals(OAuth2CallbackHandler.FEDERATED_METHOD, satisfied.getFirst().method());
+    assertEquals("/api/transfer", satisfied.getFirst().route(), "the path, never the query");
+    assertEquals(SessionRef.of("s-1"), satisfied.getFirst().sessionRef());
+  }
+
+  @Test
+  @DisplayName("RF16: an encoded line break in the resume target never reaches the route as a raw character (CWE-117)")
+  void encodedLineBreakInResumeTarget_routeStaysOneField() {
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+    StartRequestParams params = new StartRequestParams(Set.of(), Map.of(), Optional.of(NONCE),
+        Optional.of(URI.create("/api/tr%0d%0aansfer%20now?return_to=x"))).withAcrValues("phr");
+
+    CapturingResponse response = callback(handler, "s-1", claims("alice", "phr"), params);
+
+    assertEquals(HttpStatus.NO_CONTENT.code(), response.status);
+    StepUpSatisfied satisfied = audit.stream()
+        .filter(StepUpSatisfied.class::isInstance).map(StepUpSatisfied.class::cast)
+        .findFirst().orElseThrow(() -> new AssertionError("no StepUpSatisfied: " + audit));
+    assertEquals("/api/tr%0d%0aansfer%20now", satisfied.route(),
+        "the raw path, never decoded, never the query");
+    assertTrue(satisfied.route().chars().noneMatch(c -> Character.isISOControl(c) || c == ' '),
+        satisfied.route());
+  }
+
+  @Test
+  @DisplayName("RF16: the route of the resume target is scrubbed and cut to the bounded length")
+  void auditRoute_scrubsAndBounds() {
+    String longPath = "/" + "a".repeat(300);
+    assertEquals(LogFieldScrubber.MAX_BOUNDED_LENGTH,
+        OAuth2CallbackHandler.auditRoute(Optional.of(URI.create(longPath))).length());
+    assertEquals("/api/tr%0D%0Aansfer",
+        OAuth2CallbackHandler.auditRoute(Optional.of(URI.create("/api/tr%0D%0Aansfer?q=1"))));
+    // the multi-argument constructor leaves non-ASCII "other" characters unquoted, so a raw path
+    // can still carry a format character such as U+202E (right-to-left override); the scrub
+    // replaces it
+    URI withFormatCharacter = uriOfPath("/api/a\u202eb");
+    assertEquals("/api/a\u202eb", withFormatCharacter.getRawPath(), "precondition: left unquoted");
+    assertEquals("/api/a?b", OAuth2CallbackHandler.auditRoute(Optional.of(withFormatCharacter)));
+    assertNull(OAuth2CallbackHandler.auditRoute(Optional.empty()));
+    assertNull(OAuth2CallbackHandler.auditRoute(Optional.of(URI.create("mailto:alice@example.org"))),
+        "an opaque URI has no path");
+  }
+
+  private static URI uriOfPath(String path) {
+    try {
+      return new URI(null, null, path, null);
+    } catch (URISyntaxException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  @Test
+  @DisplayName("RF16: without FederatedSession.subjectId the step-up stands (204) but is not audited")
+  void sessionWithoutAccount_stepUpUnaudited() {
+    OAuth2CallbackHandler.FederatedSession anonymous = new OAuth2CallbackHandler.FederatedSession() {
+      @Override public Optional<FederatedSubject> federatedSubject(RestRequest request) {
+        return sessions.federatedSubject(request);
+      }
+
+      @Override public void end(RestRequest request) {
+        sessions.end(request);
+      }
+    };
+    OAuth2CallbackHandler withoutAccount = OAuth2CallbackHandler.validatingStepUp(flow,
+        validator, issuer, CLIENT_ID, anonymous,
+        (CallbackResult result, ValidatedIdToken idToken, RestRequest request) ->
+            delivered.add(idToken));
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+
+    CapturingResponse response = callback(withoutAccount, "s-1", "alice", "phr");
+
+    assertEquals(HttpStatus.NO_CONTENT.code(), response.status);
+    assertEquals(1, delivered.size());
+    assertTrue(audit.stream().noneMatch(StepUpSatisfied.class::isInstance), audit.toString());
+  }
+
+  @Test
+  @DisplayName("RF16: an ordinary login and a change of subject are never audited as StepUpSatisfied")
+  void loginAndMismatch_noStepUpSatisfied() {
+    callback("fresh", "bob", "pwd");
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+    callback("s-1", "mallory", "phr");
+
+    assertTrue(audit.stream().noneMatch(StepUpSatisfied.class::isInstance), audit.toString());
+  }
+
+  @Test
+  @DisplayName("RF16: a failing audit sink never undoes the step-up (204)")
+  void failingAuditSink_stepUpStands() {
+    JCustosServiceResolver.setJCustosAuditService(new JCustosAuditService() {
+      @Override public void publish(AuditEvent event) {
+        throw new IllegalStateException("sink down");
+      }
+
+      @Override public List<AuditEvent> query(AuditQuery query) {
+        return List.of();
+      }
+    });
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+
+    CapturingResponse response = callback("s-1", "alice", "phr");
+
+    assertEquals(HttpStatus.NO_CONTENT.code(), response.status);
+    assertEquals(1, delivered.size());
   }
 
   // ── RF15: max_age = Long.MAX_VALUE seconds ─────────────────────────────

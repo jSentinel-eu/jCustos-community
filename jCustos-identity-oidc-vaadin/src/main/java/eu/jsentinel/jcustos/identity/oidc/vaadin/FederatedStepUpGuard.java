@@ -84,13 +84,20 @@ import java.util.function.Function;
  *       route and audits {@code StepUpChallenged} once - while the browser leaves.</li>
  * </ol>
  *
+ * <p><strong>Audit pairs (RF16).</strong> The guard hands the route and method of the challenge to
+ * {@link FederatedStepUp} ({@link FederatedStepUp.Challenge}); a step-up that comes back for the
+ * same subject is audited by the callback as {@code StepUpSatisfied} with the same route and method
+ * and the proof {@code FEDERATED}, so every {@code StepUpChallenged} of a completed step-up has its
+ * counterpart in the audit trail.
+ *
  * <p><strong>The guard decides nothing.</strong> It never grants a navigation: after the return the
  * {@code AuthorizationListener} evaluates the route with the new facts. A navigation the guard does
  * not recognise - a restriction that refuses for another reason, an {@code @OidcAuthenticated} that
  * refuses because there is no federated login or the issuer is not accepted, a failure - is left to
  * the {@code AuthorizationListener} unchanged, and so is every case in which
  * {@link FederatedStepUp#begin(StartRequestParams, String)} offers no step-up (no recorded
- * subject, another identity provider, a step-up for the same route that just completed). Because
+ * subject, another identity provider, a step-up for the same route that just completed, a step-up
+ * of the session that just failed). Because
  * the callback enforces the requested {@code acr_values}, the {@code acrForLevel} function must name
  * values the identity provider knows; see {@link FederatedStepUpRequest}.
  *
@@ -284,8 +291,12 @@ public final class FederatedStepUpGuard
     String returnLocation = event.getLocation().getPathWithQueryParameters();
     Result<URI, String> started;
     try {
+      // RF16: the callback audits StepUpSatisfied with the route and method of this challenge,
+      // the values StepUpChallenged carries (here or in the AuthorizationListener)
       started = current.get().stepUp().redirect(ui,
-          need.request().applyTo(StartRequestParams.empty()), returnLocation);
+          need.request().applyTo(StartRequestParams.empty()), returnLocation,
+          new FederatedStepUp.Challenge(event.getNavigationTarget().getSimpleName(),
+              need.decision().method()));
     } catch (RuntimeException startFailure) {
       logger().warn("step-up/federated-start-failed: {} is left to the AuthorizationListener ({})",
           event.getNavigationTarget().getName(), startFailure.getClass().getName());

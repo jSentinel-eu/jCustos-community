@@ -243,7 +243,11 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
      that does not know `urn:jcustos:acr:mfa`/`phr`/`phrh`, pass an `acrForLevel` with its values
      (or `level -> Optional.empty()`); without it the guard logs
      `step-up/federated-standard-vocabulary` once. A step-up answered after `PENDING_TTL`
-     (10 minutes) is refused before `onTokens` and leaves the session as it was
+     (10 minutes) is refused before `onTokens` and leaves the session as it was. A completed
+     step-up is audited as `StepUpSatisfied` (proof `FEDERATED`, paired with the
+     `StepUpChallenged`); after an error answer (`access_denied`) no new step-up at the provider
+     is begun in the session for `RETRY_INTERVAL` (one minute), so a guarded error target shows
+     the step-up route instead of looping back to the provider
    - stash the raw ID token in the session for the logout's `id_token_hint`
 
    After `onTokens` the base view runs `LoginSessionRotation.afterLogin(...)`: the HTTP

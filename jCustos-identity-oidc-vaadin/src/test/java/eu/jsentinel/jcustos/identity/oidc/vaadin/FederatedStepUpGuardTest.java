@@ -18,9 +18,13 @@ package eu.jsentinel.jcustos.identity.oidc.vaadin;
 
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
+import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.StepUpChallenged;
+import eu.jsentinel.jcustos.audit.StepUpSatisfied;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
@@ -63,6 +67,7 @@ import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.internal.PendingJavaScriptInvocation;
 import com.vaadin.flow.function.DeploymentConfiguration;
 import com.vaadin.flow.router.Route;
+import com.vaadin.flow.router.RouterLayout;
 import com.vaadin.flow.server.ServiceException;
 import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinServletContext;
@@ -165,7 +170,7 @@ class FederatedStepUpGuardTest {
     Routes routes = new Routes();
     routes.getRoutes().addAll(List.of(CallbackView.class, LandingView.class, ErrorLandingView.class,
         HomeView.class, TransferView.class, IssuerBoundView.class, SigninView.class,
-        StepUpView.class));
+        StepUpView.class, GuardedErrorCallbackView.class, MfaAreaView.class));
     MockVaadin.setup(MockedUI::new, new PlainSessionServlet(routes));
     session = VaadinSession.getCurrent();
   }
@@ -215,6 +220,99 @@ class FederatedStepUpGuardTest {
     assertEquals(Optional.of(new FederatedSubject(issuer, "alice")),
         VaadinFederatedLogin.currentSubject());
     assertTrue(audit.all(FederatedStepUpSubjectMismatch.class).isEmpty());
+  }
+
+  // ── RF16: the challenge has its counterpart in the audit trail ──────────
+
+  @Test
+  @DisplayName("RF16: a step-up round trip audits StepUpChallenged, then StepUpSatisfied (FEDERATED, rotated session)")
+  void stepUpRoundTrip_auditsSatisfiedAfterChallenged() {
+    oidcLogin("alice", "pwd");
+    UI.getCurrent().navigate("b4g/home");
+    FederatedStepUpGuard.install(UI.getCurrent(), new FederatedStepUp(flow).forIssuer(issuer));
+    audit.clear();
+    UI.getCurrent().navigate("b4g/transfer");
+    Map<String, String> request = query(redirectTarget());
+    String beforeRotation = session.getSession().getId();
+
+    answer("alice", ACR_MFA, request);
+
+    assertInstanceOf(TransferView.class, activeView());
+    String afterRotation = session.getSession().getId();
+    assertNotEquals(beforeRotation, afterRotation, "precondition: the step-up rotated the session");
+    StepUpChallenged challenged = audit.single(StepUpChallenged.class);
+    StepUpSatisfied satisfied = audit.single(StepUpSatisfied.class);
+    List<AuditEvent> events = audit.events();
+    assertTrue(events.indexOf(challenged) < events.indexOf(satisfied),
+        "StepUpSatisfied follows StepUpChallenged: " + events);
+    assertEquals("alice", satisfied.subjectId());
+    assertEquals(ProofMethod.FEDERATED, satisfied.proof());
+    assertEquals(challenged.route(), satisfied.route(), "both records name the same route");
+    assertEquals(challenged.method(), satisfied.method(), "both records name the same method");
+    assertEquals(SessionRef.of(afterRotation), satisfied.sessionRef(),
+        "the reference of the session after the rotation");
+  }
+
+  @Test
+  @DisplayName("RF16: a first-navigation step-up pairs the listener's StepUpChallenged with StepUpSatisfied")
+  void firstNavigationRoundTrip_auditsSatisfied() {
+    oidcLogin("alice", "pwd");
+    UI fresh = freshUi();
+    FederatedStepUpGuard.install(fresh, new FederatedStepUp(flow));
+    fresh.navigate("b4g/transfer");
+    Map<String, String> request = query(redirectTarget());
+
+    answer("alice", ACR_MFA, request);
+
+    StepUpChallenged challenged = audit.single(StepUpChallenged.class);
+    StepUpSatisfied satisfied = audit.single(StepUpSatisfied.class);
+    assertEquals("TransferView", satisfied.route());
+    assertEquals(challenged.route(), satisfied.route());
+    assertEquals(challenged.method(), satisfied.method());
+    assertEquals(ProofMethod.FEDERATED, satisfied.proof());
+    assertEquals(SessionRef.of(session.getSession().getId()), satisfied.sessionRef());
+  }
+
+  @Test
+  @DisplayName("RF16: a step-up the IdP answers for another subject is never audited as satisfied")
+  void otherSubject_noSatisfied() {
+    oidcLogin("alice", "pwd");
+    UI.getCurrent().navigate("b4g/home");
+    FederatedStepUpGuard.install(UI.getCurrent(), new FederatedStepUp(flow));
+    UI.getCurrent().navigate("b4g/transfer");
+    Map<String, String> request = query(redirectTarget());
+
+    answer("mallory", ACR_MFA, request);
+
+    assertTrue(audit.all(StepUpSatisfied.class).isEmpty());
+  }
+
+  // ── RF16: a failed step-up does not send the browser round in a loop ──────
+
+  @Test
+  @DisplayName("RF16: access_denied with a guarded error target leads to the step-up route, not back to the IdP")
+  void failedStepUp_guardedErrorTarget_noSecondRequest() {
+    oidcLogin("alice", "pwd");
+    UI.getCurrent().navigate("b4g/home");
+    FederatedStepUpGuard.install(UI.getCurrent(), new FederatedStepUp(flow));
+    UI.getCurrent().navigate("b4g/transfer");
+    Map<String, String> request = query(redirectTarget());
+
+    // the browser returns from the identity provider in a page load of its own: a fresh UI
+    UI fresh = freshUi();
+    FederatedStepUpGuard.install(fresh, new FederatedStepUp(flow));
+    fresh.navigate("b4g/callback-guarded?error=access_denied&state=" + request.get("state"));
+
+    assertInstanceOf(StepUpView.class, activeView(),
+        "the guarded error target is refused by the listener as before");
+    assertTrue(redirects().isEmpty(), "no second authorisation request is started");
+    assertTrue(audit.all(StepUpSatisfied.class).isEmpty(), "a cancelled step-up is not satisfied");
+
+    // the next navigation within RETRY_INTERVAL is not sent to the identity provider either
+    fresh.navigate("b4g/transfer");
+
+    assertInstanceOf(StepUpView.class, activeView());
+    assertTrue(redirects().isEmpty(), "no step-up at the identity provider within RETRY_INTERVAL");
   }
 
   // ── acceptance: a change of subject ends the session ──────────────────
@@ -348,6 +446,16 @@ class FederatedStepUpGuardTest {
 
   // ── helpers ────────────────────────────────────────────────────
 
+  /** A new UI of the session, as a page load creates it: UI-init listeners attached, no view. */
+  private UI freshUi() {
+    UI fresh = new MockedUI();
+    fresh.getInternals().setSession(session);
+    UI.setCurrent(fresh);
+    session.getService().fireUIInitListeners(fresh);
+    assertTrue(fresh.getInternals().getActiveRouterTargetsChain().isEmpty(), "precondition");
+    return fresh;
+  }
+
   /** A full authorization-code flow against the loopback identity provider. */
   private void oidcLogin(String subject, String acr) {
     idp.withIdTokenClaims(Map.of("sub", subject, "acr", acr,
@@ -424,6 +532,23 @@ class FederatedStepUpGuardTest {
     @Override protected String errorTarget() {
       return "b4g/error";
     }
+  }
+
+  /** A callback route whose error target lies in an area that requires a multi-factor login. */
+  @Route("b4g/callback-guarded")
+  public static class GuardedErrorCallbackView extends CallbackView {
+    @Override protected String errorTarget() {
+      return "b4g/mfa/home";
+    }
+  }
+
+  /** The whole area requires a multi-factor login: the restriction sits on the layout. */
+  @OidcAuthenticated(minimumLevel = AssuranceLevel.MULTI_FACTOR)
+  public static class MfaLayout extends Div implements RouterLayout {
+  }
+
+  @Route(value = "b4g/mfa/home", layout = MfaLayout.class)
+  public static class MfaAreaView extends Div {
   }
 
   @Route("b4g/home")

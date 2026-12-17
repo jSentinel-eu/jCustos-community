@@ -157,10 +157,18 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   `acrForLevel` with its own values - or `level -> Optional.empty()`, which sends only
   `prompt=login` and `max_age` (without the third argument the guard logs
   `step-up/federated-standard-vocabulary` once as a warning). A step-up answered after
-  `FederatedStepUp.PENDING_TTL` (10 minutes) is refused and leaves the session as it was. REST: the `401` names the request for the client,
+  `FederatedStepUp.PENDING_TTL` (10 minutes) is refused and leaves the session as it was. A
+  step-up that returns for the same subject is audited as `StepUpSatisfied` (proof `FEDERATED`,
+  the route and method of the `StepUpChallenged`, the reference of the rotated session). When the
+  provider answers with an error (`access_denied` after the user cancelled), no new step-up at the
+  provider is begun in the session for `FederatedStepUp.RETRY_INTERVAL` (one minute): an error
+  target that itself requires the level leads to the step-up route instead of back to the
+  provider. REST: the `401` names the request for the client,
   `WWW-Authenticate: StepUp method="MFA", acr_values="urn:jcustos:acr:mfa phr phrh"`, and a
   callback built with `OAuth2CallbackHandler.validatingStepUp(..., federatedSession, sink)` refuses
-  (`403`) and ends a session whose step-up came back for another subject.
+  (`403`) and ends a session whose step-up came back for another subject; a step-up for the same
+  subject is audited as `StepUpSatisfied` when `federatedSession.subjectId(request)` names the
+  account.
 - **Issuer binding for hand-built flows:**
   `config.withExpectedIssuer(metadata.issuer(), metadata.authorizationResponseIssParameterSupported())`
   on the `OAuth2ClientConfig`; one redirect URI per IdP.

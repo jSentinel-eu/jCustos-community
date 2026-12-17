@@ -44,8 +44,10 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
+import eu.jsentinel.jcustos.audit.StepUpSatisfied;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -167,6 +169,18 @@ import java.util.Optional;
  * {@link #onTokens(CallbackResult)} runs, leaves the session as it was and forwards to
  * {@link #errorTarget()}, never to {@link #successTarget()}. Callbacks of ordinary logins are
  * unchanged.
+ *
+ * <p><strong>Audit and retry guard of the step-up (RF16, since 00.86.00).</strong> A step-up that
+ * came back for the same subject is audited as {@code StepUpSatisfied} once the session id has
+ * rotated and the facts of the login are recorded: proof {@link ProofMethod#FEDERATED}, the
+ * reference of the rotated session, and the route and method of the challenge the step-up was
+ * begun with ({@link FederatedStepUp.Challenge}), so that the record pairs with the
+ * {@code StepUpChallenged} audited when the browser left. The audit is failure-isolated: a sink
+ * that fails is logged and never undoes the step-up. An error answer of the provider to a step-up
+ * ({@code access_denied} after the user cancelled, {@code login_required},
+ * {@code unmet_authentication_requirements}) is remembered with the session
+ * ({@link FederatedStepUp#RETRY_INTERVAL}), so that a guarded {@link #errorTarget()} leads to the
+ * step-up route instead of straight back to the identity provider.
  */
 public abstract class AbstractOAuth2CallbackView extends Div
     implements BeforeEnterObserver, HasLogger {
@@ -432,13 +446,26 @@ public abstract class AbstractOAuth2CallbackView extends Div
         event.forwardTo(errorTarget());
         return;
       }
-      recordPendingFacts();
+      boolean factsRecorded = recordPendingFacts();
       if (stepUp.isPresent()) {
+        if (factsRecorded) {
+          // RF16: the counterpart of the StepUpChallenged audited when the browser left
+          auditStepUpSatisfied(stepUp.get());
+        }
         returnAfterStepUp(stepUp.get(), event);
         return;
       }
       event.forwardTo(successTarget());
     } else {
+      if (stepUp.isPresent()) {
+        // RF16: the provider answered the step-up with an error (the user cancelled, or it cannot
+        // deliver). Remember it, so that a guarded error target does not send the browser straight
+        // back to the provider: for RETRY_INTERVAL the AuthorizationListener reroutes instead.
+        logger().info("step-up/federated-failed: the identity provider answered the step-up with "
+            + "an error; no new step-up at the provider is begun for {} seconds",
+            FederatedStepUp.RETRY_INTERVAL.toSeconds());
+        FederatedStepUp.failed(VaadinSession.getCurrent());
+      }
       event.forwardTo(errorTarget());
     }
   }
@@ -446,14 +473,16 @@ public abstract class AbstractOAuth2CallbackView extends Div
   /**
    * SB82 (CWE-863): stores the facts of this login with the session - after the rotation, so
    * they belong to the surviving session id, and bound to the subject {@code onTokens} bound.
+   *
+   * @return whether facts were recorded
    */
-  private void recordPendingFacts() {
+  private boolean recordPendingFacts() {
     FederatedLoginFacts facts = pendingFacts;
     FederatedSubject upstream = pendingUpstream;
     pendingFacts = null;
     pendingUpstream = null;
     if (facts == null) {
-      return;
+      return false;
     }
     Result<FederatedLoginFacts, String> recorded = upstream == null
         ? VaadinFederatedLogin.record(facts)
@@ -462,9 +491,30 @@ public abstract class AbstractOAuth2CallbackView extends Div
       String reason = recorded.fold(ok -> "", e -> e);
       logger().warn("The facts of the federated login were not recorded ({}); "
           + "@OidcAuthenticated will refuse this session", reason);
-      return;
+      return false;
     }
     recordFederatedProof(facts);
+    return true;
+  }
+
+  /**
+   * RF16: audits the step-up that came back for the same subject as {@code StepUpSatisfied}, with
+   * the reference of the rotated session. Failure-isolated: the step-up stands regardless.
+   */
+  private void auditStepUpSatisfied(FederatedStepUp.Entry stepUp) {
+    try {
+      JCustosServiceResolver.securityAuditService().publish(new StepUpSatisfied(
+          FederatedStepUp.now(VaadinSession.getCurrent()),
+          stepUp.subjectId(),
+          stepUp.auditRoute(),
+          stepUp.auditMethod(),
+          ProofMethod.FEDERATED,
+          currentSessionId()));
+    } catch (RuntimeException auditFailure) {
+      // the step-up stands regardless
+      logger().warn("step-up/audit-failed: StepUpSatisfied could not be published ({})",
+          auditFailure.getClass().getName());
+    }
   }
 
   /**

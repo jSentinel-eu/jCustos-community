@@ -45,6 +45,9 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.StepUpSatisfied;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
@@ -59,6 +62,7 @@ import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 
+import java.net.URI;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
@@ -131,6 +135,19 @@ import java.util.Optional;
  * {@code iss} or {@code sub} cannot be compared and is treated the same way, without the audit
  * event (it names a presented subject) but logged as {@code oauth2/step-up-unverified}. A callback
  * without such a session is an ordinary login.
+ *
+ * <p><strong>Audit of the step-up (RF16, since 00.86.00).</strong> Once the sink has received the
+ * token of a callback whose session named the same {@code iss}/{@code sub}, the step-up is audited
+ * as {@code StepUpSatisfied}: proof {@code FEDERATED}, method
+ * {@value #FEDERATED_METHOD} (the handler does not know the method of the {@code 401} that sent
+ * the client), the raw path of the request's {@code resumeTarget} as route - without its query,
+ * scrubbed and cut to 128 characters like any caller-supplied audit value - and the account and
+ * session the {@link FederatedSession} names - asked after the sink returned, so a sink that
+ * rotates the session is audited with the new id. The audit is failure-isolated, and it needs
+ * {@link FederatedSession#subjectId(RestRequest)}: without an account it is skipped and logged as
+ * {@code oauth2/step-up-unaudited}. The handler cannot tell a step-up from a renewed sign-in of the
+ * same subject, so every such callback is audited, also one that no {@code StepUpChallenged}
+ * preceded; the proof is recorded either way, as with a local step-up.
  */
 public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
 
@@ -192,7 +209,8 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     void end(RestRequest request);
 
     /**
-     * The account of the session, for the audit.
+     * The account of the session, for the audit: {@code FederatedStepUpSubjectMismatch} and, since
+     * RF16, {@code StepUpSatisfied}, which is skipped without an account.
      *
      * @param request the callback request
      * @return the subject id; empty by default
@@ -215,6 +233,25 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   static final String INVALID_CALLBACK_BODY = "Invalid callback";
   /** Body of the {@code 403} for a refused ID token; names no reason (G17). */
   static final String LOGIN_REFUSED_BODY = "Login refused";
+
+  /**
+   * The {@code method} of the {@code StepUpSatisfied} record of a step-up at the identity provider
+   * (RF16); the same token as {@code FederatedStepUp.FEDERATED_METHOD} in the Vaadin adapter.
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static final String FEDERATED_METHOD = "FEDERATED";
+
+  /** B4: the outcome of the subject comparison of a callback. */
+  private enum SubjectCheck {
+    /** No session with a federated login: an ordinary login. */
+    LOGIN,
+    /** A session with a federated login, and the token names the same subject: a step-up. */
+    SAME_SUBJECT,
+    /** Refused: another subject, no subject, or an unreadable session. */
+    REFUSED
+  }
 
   private final AuthorizationCodeFlow flow;
   private final TokenSink tokenSink;
@@ -490,13 +527,63 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
       return;
     }
     ValidatedIdToken token = validated.getOrThrow();
-    if (step.session().isPresent() && !sameSubject(step.session().get(), token, request)) {
+    SubjectCheck check = step.session().isPresent()
+        ? sameSubject(step.session().get(), token, request)
+        : SubjectCheck.LOGIN;
+    if (check == SubjectCheck.REFUSED) {
       response.status(HttpStatus.FORBIDDEN.code());
       response.body(LOGIN_REFUSED_BODY);
       return;
     }
     step.sink().accept(outcome, token, request);
+    if (check == SubjectCheck.SAME_SUBJECT) {
+      auditStepUpSatisfied(step.session().orElseThrow(), outcome, request);
+    }
     response.status(HttpStatus.NO_CONTENT.code());
+  }
+
+  /**
+   * RF16: audits a step-up for the same subject as {@code StepUpSatisfied}, after the sink took the
+   * token. Failure-isolated; skipped without an account.
+   */
+  private void auditStepUpSatisfied(FederatedSession session, CallbackResult outcome,
+                                    RestRequest request) {
+    try {
+      Optional<String> subjectId = Objects.requireNonNull(session.subjectId(request), "subjectId")
+          .filter(id -> !id.isBlank());
+      if (subjectId.isEmpty()) {
+        logger().warn("oauth2/step-up-unaudited: the session names no account "
+            + "(FederatedSession.subjectId); StepUpSatisfied is not published");
+        return;
+      }
+      String sessionId = Objects.requireNonNull(session.sessionId(request), "sessionId")
+          .orElse(null);
+      JCustosServiceResolver.securityAuditService().publish(new StepUpSatisfied(
+          Clock.systemUTC().instant(),
+          subjectId.get(),
+          auditRoute(outcome.resumeTarget()),
+          FEDERATED_METHOD,
+          ProofMethod.FEDERATED,
+          sessionId));
+    } catch (RuntimeException auditFailure) {
+      // the step-up stands regardless
+      logger().warn("oauth2/step-up-audit-failed: StepUpSatisfied could not be published ({})",
+          auditFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * The route of a {@code StepUpSatisfied} record: the raw (still percent-encoded) path of the
+   * resume target, without its query, scrubbed and bounded ({@link LogFieldScrubber#scrubAndBound(String)}).
+   * The resume target may stem from client input, such as a {@code return_to} parameter of the
+   * start endpoint, so it is neither decoded - {@link URI#getPath()} would turn {@code %0d%0a}
+   * into a raw line break - nor trusted for its length (CWE-117; the boundary rule of
+   * JS-SEC-031/JS-SEC-045 that the route of the paired {@code StepUpChallenged} follows).
+   */
+  static String auditRoute(Optional<URI> resumeTarget) {
+    return resumeTarget.map(URI::getRawPath)
+        .map(LogFieldScrubber::scrubAndBound)
+        .orElse(null);
   }
 
   /**
@@ -507,18 +594,18 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
    * without {@code FederatedStepUpSubjectMismatch}, which names a presented subject. A session
    * view that fails refuses the callback and leaves the session as it is.
    */
-  private boolean sameSubject(FederatedSession session, ValidatedIdToken token,
-                              RestRequest request) {
+  private SubjectCheck sameSubject(FederatedSession session, ValidatedIdToken token,
+                                   RestRequest request) {
     Optional<FederatedSubject> expected;
     try {
       expected = Objects.requireNonNull(session.federatedSubject(request), "federatedSubject");
     } catch (RuntimeException sessionFailure) {
       logger().warn("oauth2/step-up-session-unreadable: the callback is refused ({})",
           sessionFailure.getClass().getName());
-      return false;
+      return SubjectCheck.REFUSED;
     }
     if (expected.isEmpty()) {
-      return true;
+      return SubjectCheck.LOGIN;
     }
     Result<FederatedSubject, String> presented = FederatedSubject.from(token);
     if (presented.isFailure()) {
@@ -528,7 +615,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
       logger().warn("oauth2/step-up-unverified: the validated ID token of a callback within a "
           + "federated session carries no iss or sub; the session is ended");
     } else if (expected.get().sameAs(presented.getOrThrow())) {
-      return true;
+      return SubjectCheck.SAME_SUBJECT;
     } else {
       logger().warn("oauth2/step-up-subject-mismatch: the identity provider answered for another "
           + "subject than the session's federated login; the session is ended");
@@ -540,7 +627,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
       logger().warn("oauth2/step-up-session-not-ended: ending the session failed ({})",
           endFailure.getClass().getName());
     }
-    return false;
+    return SubjectCheck.REFUSED;
   }
 
   private void auditSubjectMismatch(FederatedSession session, RestRequest request,
