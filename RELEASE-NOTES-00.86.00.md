@@ -73,7 +73,7 @@ recorded until the second factor completes the login.
 | Area | Change |
 |---|---|
 | Core (ER07-B.1) | `credential.token.single`: `SingleUseTokenStore<R>` with the atomic operations `issueReplacingOpen` and `claim`, `SiblingRule` (`RETIRE_ON_ISSUE_AND_CLAIM`, `RETIRE_ON_ISSUE`, `NONE`), `ClaimOutcome`, `InMemorySingleUseTokenStore` (bounded, never displaces another owner's open token), `SingleUseTokenService` (throttle, constant-time verifier check, audit per purpose, `issueGeneration` for recovery codes); `SingleUseTokenStoreContract` in the testkit with race tests. |
-| Services (ER07-B.2) | `credential.reset.PasswordResetService`, `accountlifecycle.PasswordResetService` and `EmailVerificationService` run on the core: redemption and sibling retirement happen in one step, two concurrent redemptions of sibling links consume exactly one, refusals are audited (`PasswordResetRejected`, new `EmailVerificationRejected`). `accountlifecycle.PasswordResetService`, the old account-lifecycle stores and the old-store constructors of `EmailVerificationService` are deprecated (decision ER07-B-1, option a). |
+| Services (ER07-B.2) | `credential.reset.PasswordResetService`, `accountlifecycle.PasswordResetService` and `EmailVerificationService` run on the core: redemption and sibling retirement happen in one step, two concurrent redemptions of sibling links consume exactly one, refusals are audited (`PasswordResetRejected`, new `EmailVerificationRejected`). `accountlifecycle.PasswordResetService` is deprecated (decision ER07-B-1, option a); the old account-lifecycle stores and the constructors over them were removed before the release (RF08-D3, see "Upgrading"). |
 | Eclipse Store (ER07-B.3) | `EclipseStoreJCustosStorage.singleUseTokenStore(Class<R>[, int])` with one table per purpose, and `resetTokenStore()`, the first persistent `ResetTokenStore`. Open tokens of the earlier account-lifecycle tables are moved, not copied, on the first use of the matching view (decision ER07-B-2, option a, refined); `persistence/single-use-tokens-adopted` logs the result. |
 
 ### Security keys and passkeys (S1–S12)
@@ -204,6 +204,8 @@ Decided by the maintainer:
 | WebAuthn-OP (`bf5912fa`) | Open points 3–17 of the architecture | (a) As proposed; conservative reading of 13, 14, 16, 17 |
 | TOTP-1 (`e9292702`) | Combination of TOTP with keys | (a) TOTP for roles without a hardware requirement |
 | B1-D4 (`4ce6b04e`) | Spelling of identifiers: `ENROLMENT` or `ENROLLMENT` | `ENROLMENT`, as the existing API |
+| RF08-D2 (`0b3523ba`) | Keep the key-based `SingleUseTokenStore.claim` as a default method? | (b) Remove it; security before backward compatibility |
+| RF08-D3 (`ef3d8bc8`) | Keep the deprecated account-lifecycle token-store interfaces? | (a) Remove them and everything that exists only for them |
 
 Implemented with option (a) of the implementation plan; the decision items are in the tracker:
 ER07-B-1 (`e37105c2`, deprecate `accountlifecycle.PasswordResetService`, no removal date), ER07-B-2
@@ -269,8 +271,8 @@ deploying, check:
   e-mail-verification links out of the earlier tables - and from then on 00.85.00 can no longer open
   the storage. **Take a backup of every storage directory before the first use of
   `singleUseTokenStore(...)` or `resetTokenStore()`**, and keep it until the decision to stay on
-  00.86.00 is final. Do not serve one purpose through both wirings (the deprecated account-lifecycle
-  stores and `singleUseTokenStore(...)`) at the same time.
+  00.86.00 is final. The earlier tables stay in the layout; since RF08-D3 nothing but this move
+  reads them.
 - **Storage: further one-way steps.** The first **activated TOTP credential**
   (`totpCredentialStore()`, T2) is the rollback limit for TOTP: from then on 00.85.00 refuses the
   storage. The same holds for the first key, account state or session assurance
@@ -505,14 +507,54 @@ deploying, check:
   verified one inside the atomic step (`SingleUseTokenRecords.isSameRecord`: purpose, owner,
   lookup key, issue and expiry time, verifier digest, version not older) and answers the new
   `ClaimOutcome.Stale` without changing anything when they differ. The service, the WebAuthn
-  ceremony store, the in-memory and Eclipse-Store stores and the adapters of the old token stores
+  ceremony store, the in-memory and Eclipse-Store stores and the adapter of `ResetTokenStore`
   claim the verified record; the service reports a stale claim as `RedeemRefusal.Unknown` and logs
-  `credential/single-use-token-claim-stale`. `claim(purpose, lookupKey, now, siblings)` stays as a
-  default method that claims the record `find` returns. `SingleUseTokenStoreContract` checks the
-  sequence find, purge, reissue, claim (after `purgeExpired` and after the purge of a full store).
-  **Migration:** a `SingleUseTokenStore` of its own implements the new method (and may drop its
-  key-based `claim`, which now has a default); an exhaustive `switch` over `ClaimOutcome` needs a
-  case for `Stale`.
+  `credential/single-use-token-claim-stale`. The key-based `claim(purpose, lookupKey, now,
+  siblings)` was removed as well (RF08-D2, see the next item). `SingleUseTokenStoreContract`
+  checks the sequence find, purge, reissue, claim (after `purgeExpired` and after the purge of a
+  full store).
+  **Migration:** a `SingleUseTokenStore` of its own implements the new method and drops its
+  key-based `claim`; an exhaustive `switch` over `ClaimOutcome` needs a case for `Stale`.
+- **Removed: key-based claims and the old account-lifecycle token stores (RF08-D2, RF08-D3).**
+  A claim by lookup key alone, and every store interface that can only change a token by its key
+  or hash, cannot bind the redemption to the record whose secret was verified (RF08): a record
+  purged and issued again under the same key in between would be consumed instead. Since nothing
+  of 00.86.00 has been released, the following are removed without a deprecation period
+  (maintainer decisions `0b3523ba`, RF08-D2 option b, and `ef3d8bc8`, RF08-D3 option a):
+  - `SingleUseTokenStore.claim(TokenPurpose purpose, String lookupKey, Instant now, SiblingRule
+    siblings)`; only `claim(R verified, Instant now, SiblingRule siblings)` remains.
+    `RestSecondFactorTokens` now closes a used-up interim token by claiming the record its pending
+    sign-in was read from.
+  - In `eu.jsentinel.jcustos.accountlifecycle`: `PasswordResetTokenStore`,
+    `EmailVerificationTokenStore`, `InMemoryPasswordResetTokenStore`,
+    `InMemoryEmailVerificationTokenStore`, `AccountLifecycleTokenStores` (with `asSingleUse` and
+    `isAtomic`), `LegacySubjectTokenStoreAdapter`, and every constructor of `PasswordResetService`
+    and `EmailVerificationService` that takes one of these stores or a `PasswordHasher` (the
+    four-argument convenience constructors included). The diagnostic
+    `accountlifecycle/legacy-token-store-not-atomic` is gone with them. `PasswordResetTokenRecord`
+    and `EmailVerificationTokenRecord` stay: `validate` and `consume` still answer with them.
+  - In `jCustos-persistence-eclipsestore`: `EclipseStoreJCustosStorage.passwordResetTokenStore()`
+    and `emailVerificationTokenStore()` with their implementations and the write-through into the
+    single-use tables. The storage layout is unchanged: the earlier tables stay in the root, so a
+    storage written by 00.85.00 still opens, and their open, unexpired tokens are still moved into
+    the single-use tables on the first use of the purpose (ER07-B-2 a).
+  - In `jCustos-persistence-testkit`: `PasswordResetTokenStoreContract` and
+    `EmailVerificationTokenStoreContract`. `SingleUseTokenStoreContract` claims every record it
+    read with `find`; its RF08 cases are unchanged.
+
+  `credential.reset.ResetTokenStore` with `InMemoryResetTokenStore`, `ResetTokenStores` and the
+  adapter behind it stays: the reset service of the credential store has no other store yet, and
+  the status before a reset (JS-SEC-121) lives there.
+  **Migration:** build `accountlifecycle.PasswordResetService` and `EmailVerificationService` over
+  a `SingleUseTokenStore` - `new InMemorySingleUseTokenStore<>()` or
+  `EclipseStoreJCustosStorage.singleUseTokenStore(BasicSingleUseToken.class)` /
+  `singleUseTokenStore(EmailVerificationToken.class)` - with the constructor
+  `(store, tokenHasher, auditService, notificationSender, tenant, clock)`. A store of your own
+  implements `SingleUseTokenStore` with an atomic, record-bound `claim` and runs
+  `SingleUseTokenStoreContract`. A caller that held only a lookup key looks the record up and
+  claims exactly that record:
+  `store.find(purpose, lookupKey).map(record -> store.claim(record, now, siblings))`; an empty
+  result means there is nothing to claim, as `ClaimOutcome.Unknown` did before.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.
@@ -522,10 +564,9 @@ deploying, check:
   `VERIFIER_MISMATCH` in any state; siblings are retired when a token is redeemed. A custom
   `ResetTokenStore` that keeps the default of the new method `consumeRetiringOpenTokens` redeems in
   two steps, fails the new race cases of `ResetTokenStoreContract` and is logged once as
-  `credential/legacy-reset-store-not-atomic`; override it atomically. Move the account-lifecycle
-  services to the new constructors over `InMemorySingleUseTokenStore` (or the Eclipse-Store store);
-  the old stores and constructors are deprecated (ER07-B-1 a) and keep the earlier two-step
-  semantics. `consume()` over an old store now returns the stored `consumedAt`. `TokenFormat` and
+  `credential/legacy-reset-store-not-atomic`; override it atomically. The account-lifecycle
+  services run over `InMemorySingleUseTokenStore` (or the Eclipse-Store store) only; the old stores
+  and constructors were removed (RF08-D3, item above). `TokenFormat` and
   `SingleUseAuditMapper` gain default methods.
 - **Lockout administration (S3).** Exhaustive switches over `AbuseAttemptType` need
   `WEBAUTHN_CEREMONY_START`, `WEBAUTHN_ASSERTION`, `WEBAUTHN_REGISTRATION`, `RECOVERY_CODE` and

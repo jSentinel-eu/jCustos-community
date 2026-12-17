@@ -25,6 +25,11 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -37,8 +42,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -64,23 +67,28 @@ class TokenRequestThrottleTest {
   private final CollectingAuditService audit = new CollectingAuditService();
   private final RecordingNotificationSender sender = new RecordingNotificationSender();
 
-  private static Supplier<String> tokens(String prefix) {
-    AtomicLong counter = new AtomicLong();
-    return () -> prefix + "-" + counter.incrementAndGet();
-  }
+  /** The capacity code of a full {@link InMemorySingleUseTokenStore}. */
+  private static final String STORE_FULL =
+      InMemorySingleUseTokenStore.CAPACITY_NAMESPACE + "-capacity-exceeded";
 
   private InMemoryAbuseDetectionService throttle() {
     return new InMemoryAbuseDetectionService(AbuseLimitsPolicy.defaults(), audit);
   }
 
-  private PasswordResetService resetService(PasswordResetTokenStore store) {
+  private PasswordResetService resetService(SingleUseTokenStore<BasicSingleUseToken> store) {
     return new PasswordResetService(store, new Sha256TokenHasher(), audit, sender,
-        TenantId.DEFAULT, clock, tokens("reset"));
+        TenantId.DEFAULT, clock);
   }
 
-  private EmailVerificationService verificationService(EmailVerificationTokenStore store) {
+  private EmailVerificationService verificationService(
+      SingleUseTokenStore<EmailVerificationToken> store) {
     return new EmailVerificationService(store, new Sha256TokenHasher(), audit, sender,
-        TenantId.DEFAULT, clock, tokens("verify"));
+        TenantId.DEFAULT, clock);
+  }
+
+  private static int openLinks(SingleUseTokenStore<?> store, TokenPurpose purpose,
+                               SubjectId subject) {
+    return store.openFor(new TokenOwner(TenantId.DEFAULT, subject.value()), purpose, T0).size();
   }
 
   private static <T> T issued(Result<T, TokenRequestRefusal> result) {
@@ -99,7 +107,7 @@ class TokenRequestThrottleTest {
   @Test
   @DisplayName("reset: once the per-subject budget is spent, a request is Throttled and the delivered link stays valid")
   void resetThrottleKeepsTheOpenLink() {
-    InMemoryPasswordResetTokenStore store = new InMemoryPasswordResetTokenStore();
+    InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
     PasswordResetService service = resetService(store).withAbuseDetection(throttle());
 
     PasswordResetService.IssuedToken last = null;
@@ -126,13 +134,14 @@ class TokenRequestThrottleTest {
     assertEquals(notifications, sender.received.size(), "a throttled request sends nothing");
     assertEquals(requested, requestedEvents(), "a throttled request is not audited as issued");
     assertEquals(size, store.size(), "a throttled request stores nothing");
-    assertEquals(1, store.size(), "only the newest link is kept");
+    assertEquals(1, openLinks(store, TokenPurpose.PASSWORD_RESET_SUBJECT, VICTIM),
+        "only the newest link is open");
   }
 
   @Test
   @DisplayName("reset: the throttle is asked per client address as well")
   void resetThrottleCountsTheClientAddress() {
-    InMemoryPasswordResetTokenStore store = new InMemoryPasswordResetTokenStore();
+    InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
     PasswordResetService service = resetService(store).withAbuseDetection(throttle());
     int accepted = 0;
     for (int i = 0; i < 40; i++) {
@@ -148,7 +157,7 @@ class TokenRequestThrottleTest {
   @Test
   @DisplayName("the old overload applies the configured throttle too and throws on a refusal")
   void legacyOverloadIsThrottledAsWell() {
-    PasswordResetService service = resetService(new InMemoryPasswordResetTokenStore())
+    PasswordResetService service = resetService(new InMemorySingleUseTokenStore<>())
         .withAbuseDetection(throttle());
     for (int i = 0; i < 6; i++) {
       service.request(VICTIM, TTL);
@@ -165,10 +174,11 @@ class TokenRequestThrottleTest {
   @DisplayName("verification: VERIFICATION_REQUEST throttles on its own budget; a spent one does not block reset requests")
   void verificationThrottleHasItsOwnBudget() {
     InMemoryAbuseDetectionService throttle = throttle();
-    InMemoryEmailVerificationTokenStore verificationStore = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> verificationStore =
+        new InMemorySingleUseTokenStore<>();
     EmailVerificationService verification = verificationService(verificationStore)
         .withAbuseDetection(throttle);
-    PasswordResetService reset = resetService(new InMemoryPasswordResetTokenStore())
+    PasswordResetService reset = resetService(new InMemorySingleUseTokenStore<>())
         .withAbuseDetection(throttle);
 
     EmailVerificationService.IssuedToken last = null;
@@ -199,7 +209,7 @@ class TokenRequestThrottleTest {
   @Test
   @DisplayName("reset: a store full of other subjects' links answers CapacityExceeded, throws nothing and sends nothing")
   void resetFullStoreRefusesNewSubject() {
-    InMemoryPasswordResetTokenStore store = new InMemoryPasswordResetTokenStore(3, clock);
+    InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(3);
     PasswordResetService service = resetService(store);
     for (String other : List.of("a", "b", "c")) {
       issued(service.request(new SubjectId(other), TTL, CLIENT));
@@ -209,7 +219,7 @@ class TokenRequestThrottleTest {
     TokenRequestRefusal refused = refusal(service.request(new SubjectId("d"), TTL, CLIENT));
     TokenRequestRefusal.CapacityExceeded capacity =
         assertInstanceOf(TokenRequestRefusal.CapacityExceeded.class, refused);
-    assertEquals("accountlifecycle/password-reset-token-store-capacity-exceeded", capacity.code());
+    assertEquals(STORE_FULL, capacity.code());
     assertEquals(notifications, sender.received.size());
     assertEquals(3, store.size());
 
@@ -221,7 +231,8 @@ class TokenRequestThrottleTest {
   @Test
   @DisplayName("verification: a store full of other subjects' links answers CapacityExceeded")
   void verificationFullStoreRefusesNewSubject() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore(3, clock);
+    InMemorySingleUseTokenStore<EmailVerificationToken> store =
+        new InMemorySingleUseTokenStore<>(3);
     EmailVerificationService service = verificationService(store);
     for (String other : List.of("a", "b", "c")) {
       issued(service.request(new SubjectId(other), other + "@example.org", TTL, CLIENT));
@@ -229,7 +240,7 @@ class TokenRequestThrottleTest {
     int notifications = sender.received.size();
     TokenRequestRefusal refused =
         refusal(service.request(new SubjectId("d"), "d@example.org", TTL, CLIENT));
-    assertEquals("accountlifecycle/email-verification-token-store-capacity-exceeded",
+    assertEquals(STORE_FULL,
         assertInstanceOf(TokenRequestRefusal.CapacityExceeded.class, refused).code());
     assertEquals(notifications, sender.received.size());
     assertEquals(3, store.size());
@@ -240,7 +251,7 @@ class TokenRequestThrottleTest {
   @Test
   @DisplayName("reset: in a full store a subject with a link replaces it; the old link dies, the new one works")
   void resetFullStoreReplacesTheSubjectsLink() {
-    InMemoryPasswordResetTokenStore store = new InMemoryPasswordResetTokenStore(3, clock);
+    InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(3);
     PasswordResetService service = resetService(store);
     PasswordResetService.IssuedToken first = issued(service.request(VICTIM, TTL, CLIENT));
     issued(service.request(new SubjectId("b"), TTL, CLIENT));
@@ -255,7 +266,8 @@ class TokenRequestThrottleTest {
   @Test
   @DisplayName("verification: in a full store a subject with a link replaces it")
   void verificationFullStoreReplacesTheSubjectsLink() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore(3, clock);
+    InMemorySingleUseTokenStore<EmailVerificationToken> store =
+        new InMemorySingleUseTokenStore<>(3);
     EmailVerificationService service = verificationService(store);
     EmailVerificationService.IssuedToken first =
         issued(service.request(VICTIM, "victim@example.org", TTL, CLIENT));
@@ -275,7 +287,7 @@ class TokenRequestThrottleTest {
   @DisplayName("reset: concurrent requests for A and a new subject B in a full store never leave A without a link")
   void concurrentReplacementKeepsExactlyOneLink() throws InterruptedException {
     for (int round = 0; round < 300; round++) {
-      InMemoryPasswordResetTokenStore store = new InMemoryPasswordResetTokenStore(3, clock);
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(3);
       PasswordResetService service = resetService(store);
       issued(service.request(VICTIM, TTL, CLIENT));
       issued(service.request(new SubjectId("x"), TTL, CLIENT));

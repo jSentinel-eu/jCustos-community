@@ -23,7 +23,6 @@ import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.PasswordResetCompleted;
 import eu.jsentinel.jcustos.audit.PasswordResetRejected;
 import eu.jsentinel.jcustos.audit.PasswordResetRequested;
-import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
@@ -31,7 +30,6 @@ import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
-import eu.jsentinel.jcustos.credential.token.TokenHashers;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
 import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
@@ -48,7 +46,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -91,9 +88,9 @@ import static java.util.Objects.requireNonNull;
  * JCustosNotificationSender, TenantId, Clock)}). Over such a store, issuing a link and
  * redeeming one are each one atomic step that retires the subject's other open links
  * ({@link SiblingRule#RETIRE_ON_ISSUE_AND_CLAIM}); a displaced link stays stored as retired
- * and is refused as such. The constructors that take a {@link PasswordResetTokenStore} reach
- * it through {@link AccountLifecycleTokenStores#asSingleUse(PasswordResetTokenStore)} and keep
- * its behaviour - see there for what the old interface cannot do.</p>
+ * and is refused as such. Since 00.86.00 (RF08-D3) this is the only store the service takes:
+ * the constructors over the earlier {@code PasswordResetTokenStore} are removed, because that
+ * interface cannot bind a claim to the record whose token was verified.</p>
  *
  * <h2>Audit</h2>
  * <p>An issued link publishes {@link PasswordResetRequested}, a redeemed one
@@ -155,60 +152,6 @@ public final class PasswordResetService implements HasLogger {
   private final LifecycleRefusalAudit<PasswordResetRejected.Reason> refusalAudit;
 
   /**
-   * Convenience constructor: tenant {@link TenantId#DEFAULT},
-   * system clock, 256-bit token source.
-   *
-   * @param store              backing token store; non-null
-   * @param hasher             deterministic token hasher; non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @deprecated since 00.86.00 - the store reaches the single-use core through
-   *     {@link AccountLifecycleTokenStores#asSingleUse(PasswordResetTokenStore)}; pass a
-   *     {@link SingleUseTokenStore} to
-   *     {@link #PasswordResetService(SingleUseTokenStore, TokenHasher, JCustosAuditService,
-   *     JCustosNotificationSender, TenantId, Clock)} instead.
-   */
-  @Deprecated(since = "00.86.00")
-  public PasswordResetService(PasswordResetTokenStore store,
-                              TokenHasher hasher,
-                              JCustosAuditService auditService,
-                              JCustosNotificationSender notificationSender) {
-    this(store, hasher, auditService, notificationSender,
-        TenantId.DEFAULT, Clock.systemUTC(), SuppliedTokenFormat.secureSource());
-  }
-
-  /**
-   * Full constructor over a token store of the old interface.
-   *
-   * @param store              backing token store; non-null
-   * @param hasher             deterministic token hasher used to hash tokens
-   *                           before persistence; non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @param tenant             tenant scope; {@code null} becomes
-   *                           {@link TenantId#DEFAULT}
-   * @param clock              time source; non-null
-   * @param tokenSource        supplier producing plain token strings
-   *                           handed to the notification sender;
-   *                           non-null, must return non-blank values
-   * @deprecated since 00.86.00 - see
-   *     {@link #PasswordResetService(PasswordResetTokenStore, TokenHasher, JCustosAuditService,
-   *     JCustosNotificationSender)}.
-   */
-  @Deprecated(since = "00.86.00")
-  public PasswordResetService(PasswordResetTokenStore store,
-                              TokenHasher hasher,
-                              JCustosAuditService auditService,
-                              JCustosNotificationSender notificationSender,
-                              TenantId tenant,
-                              Clock clock,
-                              Supplier<String> tokenSource) {
-    this(AccountLifecycleTokenStores.asSingleUse(store),
-        new SuppliedTokenFormat(hasher, tokenSource), auditService, notificationSender,
-        tenant, clock, null);
-  }
-
-  /**
    * Constructor over the single-use token core (ER07-B): issuing and redeeming are atomic in
    * {@code store}, and a displaced link stays stored as retired. Tokens are 256 bits from
    * {@link java.security.SecureRandom}.
@@ -254,49 +197,6 @@ public final class PasswordResetService implements HasLogger {
         (at, reason, subjectId, tokenHash, refusals) ->
             new PasswordResetRejected(at, subjectId, tokenHash, reason, refusals),
         auditService);
-  }
-
-  /**
-   * @param store              backing token store; non-null
-   * @param hasher             <strong>deterministic</strong> password hasher;
-   *                           non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @deprecated since 00.75.10 — pass a {@link TokenHasher} (e.g.
-   *     {@link eu.jsentinel.jcustos.credential.token.Sha256TokenHasher}).
-   *     A salted KDF is rejected at construction (CWE-208 / CWE-640).
-   */
-  @Deprecated(forRemoval = true)
-  public PasswordResetService(PasswordResetTokenStore store,
-                              PasswordHasher hasher,
-                              JCustosAuditService auditService,
-                              JCustosNotificationSender notificationSender) {
-    this(store, TokenHashers.fromPasswordHasher(hasher), auditService, notificationSender);
-  }
-
-  /**
-   * @param store              backing token store; non-null
-   * @param hasher             <strong>deterministic</strong> password hasher;
-   *                           non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @param tenant             tenant scope; {@code null} becomes
-   *                           {@link TenantId#DEFAULT}
-   * @param clock              time source; non-null
-   * @param tokenSource        plain-token supplier; non-null
-   * @deprecated since 00.75.10 — pass a {@link TokenHasher}; a salted
-   *     {@link PasswordHasher} is rejected at construction.
-   */
-  @Deprecated(forRemoval = true)
-  public PasswordResetService(PasswordResetTokenStore store,
-                              PasswordHasher hasher,
-                              JCustosAuditService auditService,
-                              JCustosNotificationSender notificationSender,
-                              TenantId tenant,
-                              Clock clock,
-                              Supplier<String> tokenSource) {
-    this(store, TokenHashers.fromPasswordHasher(hasher), auditService, notificationSender,
-        tenant, clock, tokenSource);
   }
 
   /**
@@ -482,14 +382,11 @@ public final class PasswordResetService implements HasLogger {
       auditRefusedRedemption(refused.error(), now);
       return Optional.empty();
     }
-    // Over an old store the record keeps the time of the claim; the answer carries the same.
     BasicSingleUseToken consumed = redeemed.getOrThrow();
-    Instant at = LegacySubjectTokenStoreAdapter.storedConsumedAt(store, consumed.lookupKey())
-        .orElse(now);
-    PasswordResetTokenRecord record = legacy(consumed, at);
-    publishCompleted(at, record.subjectId(), record.tokenHash());
+    PasswordResetTokenRecord record = legacy(consumed, now);
+    publishCompleted(now, record.subjectId(), record.tokenHash());
     notify(JCustosNotification.Kind.PASSWORD_RESET_COMPLETED,
-        record.subjectId(), at, Map.of());
+        record.subjectId(), now, Map.of());
     return Optional.of(record);
   }
 
@@ -518,11 +415,9 @@ public final class PasswordResetService implements HasLogger {
 
   /**
    * Retires every open token of {@code subjectId} in this service's tenant.
-   * Over a store of the old interface the subject's tokens are deleted, consumed
-   * ones included, as before 00.86.00.
    *
    * @param subjectId subject; non-null
-   * @return number of tokens retired (or, over a store of the old interface, removed)
+   * @return number of tokens retired
    */
   public int revokeAll(SubjectId subjectId) {
     requireNonNull(subjectId, "subjectId must not be null");
@@ -567,9 +462,10 @@ public final class PasswordResetService implements HasLogger {
   }
 
   /**
-   * The record in the form of the old interface. {@code consumedAt} is {@code null} for an open
-   * record; the old record wants it strictly after the creation, which a clock that did not move
-   * between issue and redemption cannot give, so it is then the creation plus one nanosecond.
+   * The consumed token in the form of the record the service answers with. {@code consumedAt}
+   * is {@code null} for an open record; the record wants it strictly after the creation, which a
+   * clock that did not move between issue and redemption cannot give, so it is then the creation
+   * plus one nanosecond.
    */
   private static PasswordResetTokenRecord legacy(BasicSingleUseToken record, Instant consumedAt) {
     Optional<Instant> consumed = consumedAt == null ? Optional.empty()

@@ -154,7 +154,7 @@ class EclipseStoreSingleUseTokenStoreTest extends EclipseStoreContractTestBase {
     assertEquals(0, table.scanCount(), "nothing could be freed, so nothing was scanned");
 
     assertInstanceOf(ClaimOutcome.Claimed.class,
-        store.claim(CEREMONY, "c1", T0, SiblingRule.NONE));
+        store.claim(stored(store, CEREMONY, "c1"), T0, SiblingRule.NONE));
     assertEquals(0, issue(store, CEREMONY, TokenOwner.of("dave"), "d1", SiblingRule.NONE),
         "the consumed record made room");
     assertEquals(1, table.scanCount());
@@ -173,7 +173,7 @@ class EclipseStoreSingleUseTokenStoreTest extends EclipseStoreContractTestBase {
 
     for (Runnable call : List.<Runnable>of(
         () -> verifications.find(TokenPurpose.EMAIL_VERIFICATION, "e1"),
-        () -> verifications.claim(TokenPurpose.EMAIL_VERIFICATION, "e1", T0,
+        () -> verifications.claim(verification(ALICE, "e1", "a@x.test"), T0,
             SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
         () -> verifications.openFor(ALICE, TokenPurpose.EMAIL_VERIFICATION, T0),
         () -> verifications.retireOpen(ALICE, TokenPurpose.EMAIL_VERIFICATION, T0),
@@ -220,8 +220,8 @@ class EclipseStoreSingleUseTokenStoreTest extends EclipseStoreContractTestBase {
     assertEquals(List.of("e1", "e2"), after.openFor(ALICE, TokenPurpose.EMAIL_VERIFICATION, T0)
         .stream().map(EmailVerificationToken::lookupKey).toList(), "issue order is kept");
 
-    ClaimOutcome<EmailVerificationToken> claimed = after.claim(TokenPurpose.EMAIL_VERIFICATION,
-        "e2", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+    ClaimOutcome<EmailVerificationToken> claimed = after.claim(stored(after,
+        TokenPurpose.EMAIL_VERIFICATION, "e2"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
     assertEquals(1, assertInstanceOf(ClaimOutcome.Claimed.class, claimed).retiredSiblings(),
         "the rebuilt owner index finds the sibling");
     assertEquals(SingleUseState.RETIRED,
@@ -232,10 +232,10 @@ class EclipseStoreSingleUseTokenStoreTest extends EclipseStoreContractTestBase {
 
     SingleUseTokenStore<EmailVerificationToken> again =
         restart().singleUseTokenStore(EmailVerificationToken.class);
-    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, again.claim(TokenPurpose.EMAIL_VERIFICATION,
-        "e2", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
-    assertInstanceOf(ClaimOutcome.Retired.class, again.claim(TokenPurpose.EMAIL_VERIFICATION,
-        "e1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, again.claim(stored(again,
+        TokenPurpose.EMAIL_VERIFICATION, "e2"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    assertInstanceOf(ClaimOutcome.Retired.class, again.claim(stored(again,
+        TokenPurpose.EMAIL_VERIFICATION, "e1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
     assertEquals(3, again.purgeExpired(T0.plus(TTL)), "expired records go, of every state");
     assertFalse(again.find(TokenPurpose.EMAIL_VERIFICATION, "e3").isPresent());
   }
@@ -250,8 +250,19 @@ class EclipseStoreSingleUseTokenStoreTest extends EclipseStoreContractTestBase {
     issue(first, RESET, ALICE, "a1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
 
     assertInstanceOf(ClaimOutcome.Claimed.class,
-        second.claim(RESET, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+        second.claim(stored(second, RESET, "a1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
     assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
-        first.claim(RESET, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+        first.claim(stored(first, RESET, "a1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+  }
+
+  /**
+   * The record stored under {@code lookupKey} now, as a caller reads it before it claims it:
+   * a claim always names a record read with {@code find} (RF08-D2).
+   */
+  private static <R extends SingleUseTokenRecord<R>> R stored(SingleUseTokenStore<R> store,
+                                                             TokenPurpose purpose,
+                                                             String lookupKey) {
+    return store.find(purpose, lookupKey)
+        .orElseThrow(() -> new AssertionError("no record stored under " + lookupKey));
   }
 }

@@ -239,8 +239,8 @@ class SecurityKeyStoresLayoutCompatibilityTest {
       assertTrue(ceremonies.consume(TenantId.DEFAULT, opened.id(), binding,
           CeremonyKind.SECOND_FACTOR).isFailure(), "a ceremony is consumed once");
 
-      assertTrue(storage.passwordResetTokenStore().findByHash(
-              new Sha256TokenHasher().hash("reset-alice".toCharArray())).isPresent(),
+      assertTrue(storage.tables().passwordResetTokens.containsKey(
+              new Sha256TokenHasher().hash("reset-alice".toCharArray())),
           "the data of the release are untouched");
     }
 

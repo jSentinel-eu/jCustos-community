@@ -323,7 +323,7 @@ public final class RestSecondFactorTokens implements HasLogger {
     }
     TokenOwner owner = new TokenOwner(pending.tenant(), pending.subject().value());
     for (int attempt = 1; attempt <= MAX_FAILURES; attempt++) {
-      String key = failureKey(pending.lookupKey, attempt);
+      String key = failureKey(pending.lookupKey(), attempt);
       BasicSingleUseToken failure = new BasicSingleUseToken(FAILURE_PURPOSE, owner, key,
           new byte[0], now, pending.expiresAt(), SingleUseState.OPEN, 0L);
       Result<Integer, TokenCapacityExceeded> stored;
@@ -420,10 +420,16 @@ public final class RestSecondFactorTokens implements HasLogger {
     return tokens.purgeExpired();
   }
 
+  /**
+   * Closes the interim token the pending sign-in was read from. The claim is bound to that
+   * record (RF08): when its lookup key names another record by now - the token was purged and
+   * the key issued again - the newer record stays open and the outcome is
+   * {@link ClaimOutcome.Stale}.
+   */
   private void burn(Pending pending, Instant now) {
     try {
       ClaimOutcome<BasicSingleUseToken> outcome =
-          store.claim(PURPOSE, pending.lookupKey, now, SiblingRule.NONE);
+          store.claim(pending.record, now, SiblingRule.NONE);
       logger().info("{}: interim token used up after failed second factors ({})",
           CODE_REJECTED, outcome.getClass().getSimpleName());
     } catch (RuntimeException storeFailure) {
@@ -434,7 +440,7 @@ public final class RestSecondFactorTokens implements HasLogger {
 
   private Pending pendingOf(BasicSingleUseToken record, String presented) {
     return new Pending(record.owner().tenant(), SubjectId.of(record.owner().key()),
-        record.issuedAt(), record.expiresAt(), SessionRef.of(presented), record.lookupKey());
+        record.issuedAt(), record.expiresAt(), SessionRef.of(presented), record);
   }
 
   private void publish(SecondFactorFailedAfterPassword event) {
@@ -491,16 +497,17 @@ public final class RestSecondFactorTokens implements HasLogger {
     private final Instant passwordVerifiedAt;
     private final Instant expiresAt;
     private final String reference;
-    private final String lookupKey;
+    /** The record the interim token was verified against; never shown (RF08). */
+    private final BasicSingleUseToken record;
 
     private Pending(TenantId tenant, SubjectId subject, Instant passwordVerifiedAt,
-                    Instant expiresAt, String reference, String lookupKey) {
+                    Instant expiresAt, String reference, BasicSingleUseToken record) {
       this.tenant = tenant;
       this.subject = subject;
       this.passwordVerifiedAt = passwordVerifiedAt;
       this.expiresAt = expiresAt;
       this.reference = reference;
-      this.lookupKey = lookupKey;
+      this.record = record;
     }
 
     /** @return the tenant of the account */
@@ -540,7 +547,7 @@ public final class RestSecondFactorTokens implements HasLogger {
 
     /** @return the lookup key of the interim token in the store; never the token */
     String lookupKey() {
-      return lookupKey;
+      return record.lookupKey();
     }
 
     @Override

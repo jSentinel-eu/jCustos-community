@@ -21,7 +21,6 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -107,7 +106,10 @@ public interface SingleUseTokenStore<R extends SingleUseTokenRecord<R>> {
    * and left unchanged - whatever state {@code verified} was read in.</p>
    *
    * <p>The store does not check the presented secret; the caller looks the record up with
-   * {@link #find}, verifies the secret against it and then claims exactly that record.</p>
+   * {@link #find}, verifies the secret against it and then claims exactly that record. A
+   * caller that holds no verified record - closing a token that is used up, for instance -
+   * claims the record it read earlier; there is no claim by lookup key alone (RF08-D2): it
+   * would consume a record issued under the key after the one the caller knew was purged.</p>
    *
    * @param verified the record the caller looked up with {@link #find} and verified; non-null
    * @param now      the time of the redemption; non-null
@@ -116,36 +118,6 @@ public interface SingleUseTokenStore<R extends SingleUseTokenRecord<R>> {
    * @since 00.86.00
    */
   ClaimOutcome<R> claim(R verified, Instant now, SiblingRule siblings);
-
-  /**
-   * Consumes whatever record of {@code purpose} is stored under {@code lookupKey} now: looks it
-   * up with {@link #find} and claims exactly that record with
-   * {@link #claim(SingleUseTokenRecord, Instant, SiblingRule)}. For callers that hold no
-   * verified record - closing a token that is used up, for instance. A caller that verified a
-   * secret against a record claims that record instead; this method would claim a record issued
-   * under the same key after that one was purged (RF08).
-   *
-   * <p>A key issued again between the lookup and the claim yields {@link ClaimOutcome.Stale}
-   * rather than the consumption of the newer record.</p>
-   *
-   * @param purpose   the purpose; non-null
-   * @param lookupKey the lookup key; non-null
-   * @param now       the time of the redemption; non-null
-   * @param siblings  what happens to the owner's other open records; non-null
-   * @return what the claim did; {@link ClaimOutcome.Unknown} when no record has the key
-   */
-  default ClaimOutcome<R> claim(TokenPurpose purpose, String lookupKey, Instant now,
-                                SiblingRule siblings) {
-    Objects.requireNonNull(purpose, "purpose");
-    Objects.requireNonNull(lookupKey, "lookupKey");
-    Objects.requireNonNull(now, "now");
-    Objects.requireNonNull(siblings, "siblings");
-    Optional<R> found = find(purpose, lookupKey);
-    if (found.isEmpty()) {
-      return new ClaimOutcome.Unknown<>();
-    }
-    return claim(found.get(), now, siblings);
-  }
 
   /**
    * The record of {@code purpose} with {@code lookupKey}, in whatever state it is.

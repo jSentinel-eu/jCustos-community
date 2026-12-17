@@ -23,7 +23,6 @@ import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
 import eu.jsentinel.jcustos.audit.EmailVerified;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
-import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
@@ -31,7 +30,6 @@ import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
-import eu.jsentinel.jcustos.credential.token.TokenHashers;
 import eu.jsentinel.jcustos.credential.token.single.IssueRefusal;
 import eu.jsentinel.jcustos.credential.token.single.RedeemRefusal;
 import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
@@ -47,7 +45,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -84,9 +81,9 @@ import static java.util.Objects.requireNonNull;
  * JCustosNotificationSender, TenantId, Clock)}). Over such a store, issuing and verifying are
  * each one atomic step that retires the subject's other open links
  * ({@link SiblingRule#RETIRE_ON_ISSUE_AND_CLAIM}); a displaced link stays stored as retired and
- * is refused as such. The constructors that take an {@link EmailVerificationTokenStore} reach
- * it through {@link AccountLifecycleTokenStores#asSingleUse(EmailVerificationTokenStore)} and
- * keep its behaviour.</p>
+ * is refused as such. Since 00.86.00 (RF08-D3) this is the only store the service takes: the
+ * constructors over the earlier {@code EmailVerificationTokenStore} are removed, because that
+ * interface cannot bind a claim to the record whose token was verified.</p>
  *
  * <h2>Audit</h2>
  * <p>An issued link publishes {@link EmailVerificationRequested}, a verification
@@ -128,58 +125,6 @@ public final class EmailVerificationService implements HasLogger {
   private final SingleUseTokenService<EmailVerificationToken> links;
   /** ER07-B (CWE-778, CWE-779): the throttled refusal audit of this instance. */
   private final LifecycleRefusalAudit<EmailVerificationRejected.Reason> refusalAudit;
-
-  /**
-   * Convenience constructor: tenant {@link TenantId#DEFAULT},
-   * system clock, 256-bit token source.
-   *
-   * @param store              backing token store; non-null
-   * @param hasher             deterministic token hasher; non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @deprecated since 00.86.00 - the store reaches the single-use core through
-   *     {@link AccountLifecycleTokenStores#asSingleUse(EmailVerificationTokenStore)}; pass a
-   *     {@link SingleUseTokenStore} to
-   *     {@link #EmailVerificationService(SingleUseTokenStore, TokenHasher, JCustosAuditService,
-   *     JCustosNotificationSender, TenantId, Clock)} instead.
-   */
-  @Deprecated(since = "00.86.00")
-  public EmailVerificationService(EmailVerificationTokenStore store,
-                                  TokenHasher hasher,
-                                  JCustosAuditService auditService,
-                                  JCustosNotificationSender notificationSender) {
-    this(store, hasher, auditService, notificationSender,
-        TenantId.DEFAULT, Clock.systemUTC(), SuppliedTokenFormat.secureSource());
-  }
-
-  /**
-   * Full constructor over a token store of the old interface.
-   *
-   * @param store              backing token store; non-null
-   * @param hasher             deterministic token hasher used to hash tokens;
-   *                           non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @param tenant             tenant scope; {@code null} becomes
-   *                           {@link TenantId#DEFAULT}
-   * @param clock              time source; non-null
-   * @param tokenSource        plain-token supplier; non-null, non-blank
-   * @deprecated since 00.86.00 - see
-   *     {@link #EmailVerificationService(EmailVerificationTokenStore, TokenHasher,
-   *     JCustosAuditService, JCustosNotificationSender)}.
-   */
-  @Deprecated(since = "00.86.00")
-  public EmailVerificationService(EmailVerificationTokenStore store,
-                                  TokenHasher hasher,
-                                  JCustosAuditService auditService,
-                                  JCustosNotificationSender notificationSender,
-                                  TenantId tenant,
-                                  Clock clock,
-                                  Supplier<String> tokenSource) {
-    this(AccountLifecycleTokenStores.asSingleUse(store),
-        new SuppliedTokenFormat(hasher, tokenSource), auditService, notificationSender,
-        tenant, clock, null);
-  }
 
   /**
    * Constructor over the single-use token core (ER07-B): issuing and verifying are atomic in
@@ -227,49 +172,6 @@ public final class EmailVerificationService implements HasLogger {
         (at, reason, subjectId, tokenHash, refusals) ->
             new EmailVerificationRejected(at, subjectId, tokenHash, reason, refusals),
         auditService);
-  }
-
-  /**
-   * @param store              backing token store; non-null
-   * @param hasher             <strong>deterministic</strong> password hasher;
-   *                           non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @deprecated since 00.75.10 — pass a {@link TokenHasher} (e.g.
-   *     {@link eu.jsentinel.jcustos.credential.token.Sha256TokenHasher}).
-   *     A salted KDF is rejected at construction (CWE-208 / CWE-640).
-   */
-  @Deprecated(forRemoval = true)
-  public EmailVerificationService(EmailVerificationTokenStore store,
-                                  PasswordHasher hasher,
-                                  JCustosAuditService auditService,
-                                  JCustosNotificationSender notificationSender) {
-    this(store, TokenHashers.fromPasswordHasher(hasher), auditService, notificationSender);
-  }
-
-  /**
-   * @param store              backing token store; non-null
-   * @param hasher             <strong>deterministic</strong> password hasher;
-   *                           non-null
-   * @param auditService       audit sink; non-null
-   * @param notificationSender notification dispatcher; non-null
-   * @param tenant             tenant scope; {@code null} becomes
-   *                           {@link TenantId#DEFAULT}
-   * @param clock              time source; non-null
-   * @param tokenSource        plain-token supplier; non-null, non-blank
-   * @deprecated since 00.75.10 — pass a {@link TokenHasher}; a salted
-   *     {@link PasswordHasher} is rejected at construction.
-   */
-  @Deprecated(forRemoval = true)
-  public EmailVerificationService(EmailVerificationTokenStore store,
-                                  PasswordHasher hasher,
-                                  JCustosAuditService auditService,
-                                  JCustosNotificationSender notificationSender,
-                                  TenantId tenant,
-                                  Clock clock,
-                                  Supplier<String> tokenSource) {
-    this(store, TokenHashers.fromPasswordHasher(hasher), auditService, notificationSender,
-        tenant, clock, tokenSource);
   }
 
   /**
@@ -448,14 +350,11 @@ public final class EmailVerificationService implements HasLogger {
       auditRefusedVerification(refused.error(), now);
       return Optional.empty();
     }
-    // Over an old store the record keeps the time of the claim; the answer carries the same.
     EmailVerificationToken consumed = redeemed.getOrThrow();
-    Instant at = LegacySubjectTokenStoreAdapter.storedConsumedAt(store, consumed.lookupKey())
-        .orElse(now);
-    EmailVerificationTokenRecord record = legacy(consumed, at);
-    publishVerified(at, record.subjectId(), record.email(), record.tokenHash());
+    EmailVerificationTokenRecord record = legacy(consumed, now);
+    publishVerified(now, record.subjectId(), record.email(), record.tokenHash());
     notify(JCustosNotification.Kind.EMAIL_VERIFIED,
-        record.subjectId(), at,
+        record.subjectId(), now,
         Map.of("email", record.email()));
     return Optional.of(record);
   }
@@ -486,11 +385,9 @@ public final class EmailVerificationService implements HasLogger {
 
   /**
    * Retires every open token of {@code subjectId} in this service's tenant.
-   * Over a store of the old interface the subject's tokens are deleted, consumed
-   * ones included, as before 00.86.00.
    *
    * @param subjectId subject; non-null
-   * @return number of tokens retired (or, over a store of the old interface, removed)
+   * @return number of tokens retired
    */
   public int revokeAll(SubjectId subjectId) {
     requireNonNull(subjectId, "subjectId must not be null");
@@ -532,7 +429,8 @@ public final class EmailVerificationService implements HasLogger {
   }
 
   /**
-   * The record in the form of the old interface; see the reset service for {@code consumedAt}.
+   * The consumed token in the form of the record the service answers with; see the reset
+   * service for {@code consumedAt}.
    */
   private static EmailVerificationTokenRecord legacy(EmailVerificationToken record,
                                                      Instant consumedAt) {

@@ -184,10 +184,17 @@ final class EclipseStoreJCustosRoot {
     final StoredTable<String, RememberMeTokenStore.RotatedToken> rememberMeRotated =
         new StoredTable<>();
 
-    /** token hash → password-reset record. */
+    /**
+     * token hash → password-reset record of the earlier account-lifecycle store. No store
+     * writes here since 00.86.00 (RF08-D3); kept in the layout so that a storage written by an
+     * earlier release opens and its open tokens are moved into {@link #singleUseTokens}.
+     */
     final StoredTable<String, PasswordResetTokenRecord> passwordResetTokens = new StoredTable<>();
 
-    /** token hash → email-verification record. */
+    /**
+     * token hash → email-verification record of the earlier account-lifecycle store; kept in
+     * the layout for the same reason as {@link #passwordResetTokens} (RF08-D3).
+     */
     final StoredTable<String, EmailVerificationTokenRecord> emailVerificationTokens =
         new StoredTable<>();
 

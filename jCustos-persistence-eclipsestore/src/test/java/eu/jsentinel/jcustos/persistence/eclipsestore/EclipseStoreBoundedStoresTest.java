@@ -16,10 +16,6 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
-import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenStore;
-import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
 import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
 import eu.jsentinel.jcustos.authentication.RefreshTokenStore;
 import eu.jsentinel.jcustos.authentication.RememberMeTokenRecord;
@@ -180,63 +176,6 @@ class EclipseStoreBoundedStoresTest {
       assertTrue(store.findRotated("t2").isPresent());
       assertTrue(store.findRotated("t3").isPresent());
     }
-  }
-
-  @Test
-  @DisplayName("password reset: consumed and expired records make room; a store full of open tokens refuses the next one")
-  void passwordResetTokensAreBounded() {
-    try (EclipseStoreJCustosStorage storage = open(3)) {
-      PasswordResetTokenStore store = storage.passwordResetTokenStore();
-      store.save(resetToken("open-1", T0.plusSeconds(100)));
-      store.save(resetToken("open-2", T0.plusSeconds(900)));
-      store.save(resetToken("open-3", T0.plusSeconds(900)));
-
-      IllegalStateException full = assertThrows(IllegalStateException.class,
-          () -> store.save(resetToken("open-4", T0.plusSeconds(900))));
-      assertTrue(full.getMessage().startsWith(
-          "accountlifecycle/password-reset-token-store-capacity-exceeded"), full.getMessage());
-      assertTrue(store.findByHash("open-4").isEmpty());
-      assertTrue(store.findByHash("open-1").isPresent(), "an open token is never pushed out");
-
-      // using a token at the bound is not a new entry
-      assertTrue(store.markConsumed("open-2", T0.plusSeconds(5)));
-      store.save(resetToken("open-4", T0.plusSeconds(900)));
-      assertTrue(store.findByHash("open-2").isEmpty(), "the consumed record made room");
-
-      clock.now = T0.plusSeconds(100);
-      store.save(resetToken("open-5", T0.plusSeconds(900)));
-      assertTrue(store.findByHash("open-1").isEmpty(), "the expired record made room");
-      assertEquals(3, storage.tables().passwordResetTokens.size());
-      assertThrows(IllegalStateException.class,
-          () -> store.save(resetToken("open-6", T0.plusSeconds(900))));
-    }
-  }
-
-  private static PasswordResetTokenRecord resetToken(String hash, Instant expiresAt) {
-    return new PasswordResetTokenRecord(hash, TenantId.DEFAULT, ALICE, T0, expiresAt, Optional.empty());
-  }
-
-  @Test
-  @DisplayName("email verification: the same rule, with its own code")
-  void emailVerificationTokensAreBounded() {
-    try (EclipseStoreJCustosStorage storage = open(2)) {
-      EmailVerificationTokenStore store = storage.emailVerificationTokenStore();
-      store.save(verificationToken("open-1"));
-      store.save(verificationToken("open-2"));
-      IllegalStateException full = assertThrows(IllegalStateException.class,
-          () -> store.save(verificationToken("open-3")));
-      assertTrue(full.getMessage().startsWith(
-          "accountlifecycle/email-verification-token-store-capacity-exceeded"), full.getMessage());
-      assertTrue(store.markConsumed("open-1", T0.plusSeconds(5)));
-      store.save(verificationToken("open-3"));
-      assertTrue(store.findByHash("open-1").isEmpty());
-      assertEquals(2, storage.tables().emailVerificationTokens.size());
-    }
-  }
-
-  private static EmailVerificationTokenRecord verificationToken(String hash) {
-    return new EmailVerificationTokenRecord(hash, TenantId.DEFAULT, ALICE, "alice@example.org",
-        T0, T0.plusSeconds(900), Optional.empty());
   }
 
   @Test

@@ -68,7 +68,7 @@ Operating rules that follow from it:
 
 The same holds for every store that consumes a token once or rotates it: `RefreshTokenFamilyStore`
 (`RefreshTokenRotator`), `RememberMeTokenStore` (`StoreBackedRememberMeService`),
-`PasswordResetTokenStore`, `EmailVerificationTokenStore` and `ResetTokenStore`. A single-use token
+the `SingleUseTokenStore` of the account-lifecycle services and `ResetTokenStore`. A single-use token
 held per node can be used once on every node.
 
 Two notes on sessions:

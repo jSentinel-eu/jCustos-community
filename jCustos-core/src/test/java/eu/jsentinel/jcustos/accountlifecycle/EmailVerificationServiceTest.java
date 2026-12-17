@@ -22,9 +22,12 @@ import eu.jsentinel.jcustos.audit.EmailVerificationRejected;
 import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
 import eu.jsentinel.jcustos.audit.EmailVerified;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
-import eu.jsentinel.jcustos.authentication.PasswordHasher;
-import eu.jsentinel.jcustos.authentication.Pbkdf2PasswordHasher;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseState;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
@@ -38,8 +41,6 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -76,29 +77,25 @@ class EmailVerificationServiceTest {
   }
 
   @Test
-  @DisplayName("the deprecated ctor rejects a salted PasswordHasher at construction (H2)")
-  void saltedPasswordHasherRejected() {
-    PasswordHasher salted = new Pbkdf2PasswordHasher(); // real, salted per call — no mock
-    assertThrows(IllegalArgumentException.class,
-        () -> new EmailVerificationService(new InMemoryEmailVerificationTokenStore(), salted,
-            new CollectingAuditService(), new RecordingNotificationSender()));
-  }
-
-  @Test
   @DisplayName("a non-deterministic TokenHasher makes validate() silently fail — why the guard exists (H2)")
   void nonDeterministicHasherBreaksValidate() {
     EmailVerificationService service = new EmailVerificationService(
-        new InMemoryEmailVerificationTokenStore(), new SaltedTokenHasher(),
-        new CollectingAuditService(), new RecordingNotificationSender());
+        newStore(), new SaltedTokenHasher(),
+        new CollectingAuditService(), new RecordingNotificationSender(), TenantId.DEFAULT,
+        Clock.systemUTC());
     EmailVerificationService.IssuedToken issued =
         service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(5));
     assertTrue(service.validate(issued.plainToken()).isEmpty(),
         "a fresh salt per hash() means the stored hash can never be looked up");
   }
 
-  private static Supplier<String> sequentialSource(String prefix) {
-    AtomicLong c = new AtomicLong();
-    return () -> prefix + c.incrementAndGet();
+  private static InMemorySingleUseTokenStore<EmailVerificationToken> newStore() {
+    return new InMemorySingleUseTokenStore<>();
+  }
+
+  private static Optional<EmailVerificationToken> stored(
+      InMemorySingleUseTokenStore<EmailVerificationToken> store, String hash) {
+    return store.find(TokenPurpose.EMAIL_VERIFICATION, hash);
   }
 
   private static Clock fixed(Instant at) { return Clock.fixed(at, ZoneOffset.UTC); }
@@ -118,23 +115,22 @@ class EmailVerificationServiceTest {
   @Test
   @DisplayName("request stores only the hash, emits audit + notification with email + tokenPlain")
   void requestHashesAndNotifies() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     CollectingAuditService audit = new CollectingAuditService();
     RecordingNotificationSender sender = new RecordingNotificationSender();
     TokenHasher hasher = new FakeHasher();
 
     EmailVerificationService service = new EmailVerificationService(
-        store, hasher, audit, sender, TenantId.DEFAULT, fixed(T0),
-        sequentialSource("tok-"));
+        store, hasher, audit, sender, TenantId.DEFAULT, fixed(T0));
 
     EmailVerificationService.IssuedToken issued =
         service.request(ALICE, ALICE_EMAIL, Duration.ofHours(24));
 
-    assertEquals("tok-1", issued.plainToken());
+    String plain = issued.plainToken();
     assertEquals(ALICE_EMAIL, issued.record().email());
-    assertEquals(hasher.hash("tok-1".toCharArray()), issued.record().tokenHash());
-    assertTrue(store.findByHash("tok-1").isEmpty());
-    assertTrue(store.findByHash(hasher.hash("tok-1".toCharArray())).isPresent());
+    assertEquals(hasher.hash(plain.toCharArray()), issued.record().tokenHash());
+    assertTrue(stored(store, plain).isEmpty());
+    assertTrue(stored(store, hasher.hash(plain.toCharArray())).isPresent());
 
     EmailVerificationRequested event = (EmailVerificationRequested) audit.published.get(0);
     assertEquals("alice", event.subjectId());
@@ -142,42 +138,51 @@ class EmailVerificationServiceTest {
 
     JCustosNotification n = sender.received.get(0);
     assertEquals(JCustosNotification.Kind.EMAIL_VERIFICATION_REQUESTED, n.kind());
-    assertEquals("tok-1", n.attributes().get("tokenPlain"));
+    assertEquals(plain, n.attributes().get("tokenPlain"));
     assertEquals(ALICE_EMAIL, n.attributes().get("email"));
   }
 
   @Test
   @DisplayName("JS-SEC-074: a second request retires the first token; only the newest link works")
   void requestRetiresPredecessors() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     EmailVerificationService service = new EmailVerificationService(
         store, new FakeHasher(), new CollectingAuditService(), new RecordingNotificationSender(),
-        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)), sequentialSource("tok-"));
+        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)));
     EmailVerificationService.IssuedToken first = service.request(ALICE, ALICE_EMAIL, Duration.ofHours(24));
     EmailVerificationService.IssuedToken second = service.request(ALICE, ALICE_EMAIL, Duration.ofHours(24));
 
     assertTrue(service.validate(first.plainToken()).isEmpty(), "the older link must be dead");
     assertTrue(service.consume(second.plainToken()).isPresent());
-    assertEquals(1, store.size(), "only the consumed record remains");
+    assertEquals(SingleUseState.RETIRED,
+        stored(store, first.record().tokenHash()).orElseThrow().state(),
+        "the displaced link stays stored as retired");
+    assertEquals(SingleUseState.CONSUMED,
+        stored(store, second.record().tokenHash()).orElseThrow().state());
   }
 
   @Test
   @DisplayName("JS-SEC-074: consume retires every other token of the subject but keeps the consumed marker")
   void consumeRetiresSiblingsKeepsConsumed() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     FakeHasher hasher = new FakeHasher();
     EmailVerificationService service = new EmailVerificationService(
         store, hasher, new CollectingAuditService(), new RecordingNotificationSender(),
-        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)), sequentialSource("tok-"));
+        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)));
     EmailVerificationService.IssuedToken issued = service.request(ALICE, ALICE_EMAIL, Duration.ofHours(24));
     String strayHash = hasher.hash("stray".toCharArray());
-    store.save(new EmailVerificationTokenRecord(strayHash, TenantId.DEFAULT, ALICE, ALICE_EMAIL,
-        T0, T0.plus(Duration.ofHours(24)), Optional.empty()));
+    TokenOwner alice = new TokenOwner(TenantId.DEFAULT, ALICE.value());
+    store.issueReplacingOpen(alice, List.of(new EmailVerificationToken(
+            TokenPurpose.EMAIL_VERIFICATION, alice, strayHash, ALICE_EMAIL, T0.plusSeconds(1),
+            T0.plus(Duration.ofHours(24)), SingleUseState.OPEN, 0L)),
+        T0.plusSeconds(1), SiblingRule.NONE).getOrThrow();
 
     assertTrue(service.consume(issued.plainToken()).isPresent());
 
-    assertTrue(store.findByHash(strayHash).isEmpty(), "siblings are retired");
-    assertTrue(store.findByHash(hasher.hash(issued.plainToken().toCharArray())).orElseThrow().isConsumed(),
+    assertEquals(SingleUseState.RETIRED, stored(store, strayHash).orElseThrow().state(),
+        "siblings are retired");
+    assertEquals(SingleUseState.CONSUMED,
+        stored(store, hasher.hash(issued.plainToken().toCharArray())).orElseThrow().state(),
         "the consumed record stays as the single-use marker");
     assertTrue(service.consume(issued.plainToken()).isEmpty(), "still single-use");
   }
@@ -185,14 +190,14 @@ class EmailVerificationServiceTest {
   @Test
   @DisplayName("validate rejects unknown / wrong tenant / expired tokens")
   void validateNegativeCases() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     TokenHasher hasher = new FakeHasher();
     EmailVerificationService defaultSvc = new EmailVerificationService(
         store, hasher, new CollectingAuditService(), new RecordingNotificationSender(),
-        TenantId.DEFAULT, fixed(T0), sequentialSource("def-"));
+        TenantId.DEFAULT, fixed(T0));
     EmailVerificationService acmeSvc = new EmailVerificationService(
         store, hasher, new CollectingAuditService(), new RecordingNotificationSender(),
-        new TenantId("acme"), fixed(T0), sequentialSource("acme-"));
+        new TenantId("acme"), fixed(T0));
 
     String good = defaultSvc.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15)).plainToken();
     assertTrue(defaultSvc.validate(good).isPresent());
@@ -206,24 +211,24 @@ class EmailVerificationServiceTest {
 
     EmailVerificationService shortLived = new EmailVerificationService(
         store, hasher, new CollectingAuditService(), new RecordingNotificationSender(),
-        TenantId.DEFAULT, fixed(T0), sequentialSource("short-"));
+        TenantId.DEFAULT, fixed(T0));
     String shortPlain = shortLived.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(1)).plainToken();
     EmailVerificationService future = new EmailVerificationService(
         store, hasher, new CollectingAuditService(), new RecordingNotificationSender(),
-        TenantId.DEFAULT, fixed(T0.plus(Duration.ofMinutes(2))), sequentialSource("unused-"));
+        TenantId.DEFAULT, fixed(T0.plus(Duration.ofMinutes(2))));
     assertTrue(future.validate(shortPlain).isEmpty());
   }
 
   @Test
   @DisplayName("consume is single-use and emits EmailVerified")
   void consumeIsSingleUse() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     TokenHasher hasher = new FakeHasher();
     CollectingAuditService audit = new CollectingAuditService();
     RecordingNotificationSender sender = new RecordingNotificationSender();
     EmailVerificationService service = new EmailVerificationService(
         store, hasher, audit, sender, TenantId.DEFAULT,
-        steppingClock(T0, Duration.ofSeconds(1)), sequentialSource("tok-"));
+        steppingClock(T0, Duration.ofSeconds(1)));
 
     String plain = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15)).plainToken();
 
@@ -251,11 +256,11 @@ class EmailVerificationServiceTest {
   @Test
   @DisplayName("revokeAll removes only the subject's tokens within the tenant")
   void revokeAllScoped() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     TokenHasher hasher = new FakeHasher();
     EmailVerificationService service = new EmailVerificationService(
         store, hasher, new CollectingAuditService(), new RecordingNotificationSender(),
-        TenantId.DEFAULT, fixed(T0), sequentialSource("tok-"));
+        TenantId.DEFAULT, fixed(T0));
 
     String a1 = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15)).plainToken();
     String a2 = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15)).plainToken();
@@ -272,7 +277,7 @@ class EmailVerificationServiceTest {
   @Test
   @DisplayName("audit + notification failures do not block the lifecycle flow")
   void sinkFailuresSwallowed() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     JCustosAuditService throwingAudit = new JCustosAuditService() {
       @Override public void publish(AuditEvent event) { throw new RuntimeException("boom"); }
       @Override public List<AuditEvent> query(AuditQuery query) { return List.of(); }
@@ -280,11 +285,9 @@ class EmailVerificationServiceTest {
     JCustosNotificationSender throwingSender = n -> { throw new RuntimeException("boom"); };
     EmailVerificationService service = new EmailVerificationService(
         store, new FakeHasher(), throwingAudit, throwingSender,
-        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)),
-        sequentialSource("tok-"));
+        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)));
 
     var issued = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15));
-    assertEquals("tok-1", issued.plainToken());
     Optional<EmailVerificationTokenRecord> consumed = service.consume(issued.plainToken());
     assertTrue(consumed.isPresent());
   }
@@ -292,18 +295,21 @@ class EmailVerificationServiceTest {
   @Test
   @DisplayName("null / blank arguments + non-positive TTL are rejected")
   void rejectNulls() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     TokenHasher hasher = new FakeHasher();
     CollectingAuditService audit = new CollectingAuditService();
     RecordingNotificationSender sender = new RecordingNotificationSender();
 
+    Clock clock = fixed(T0);
     assertThrows(NullPointerException.class,
-        () -> new EmailVerificationService(null, hasher, audit, sender));
+        () -> new EmailVerificationService(null, hasher, audit, sender, TenantId.DEFAULT, clock));
     assertThrows(NullPointerException.class,
-        () -> new EmailVerificationService(store, (TokenHasher) null, audit, sender));
+        () -> new EmailVerificationService(store, null, audit, sender, TenantId.DEFAULT, clock));
+    assertThrows(NullPointerException.class,
+        () -> new EmailVerificationService(store, hasher, audit, sender, TenantId.DEFAULT, null));
 
     EmailVerificationService service = new EmailVerificationService(
-        store, hasher, audit, sender, TenantId.DEFAULT, fixed(T0), sequentialSource("tok-"));
+        store, hasher, audit, sender, TenantId.DEFAULT, fixed(T0));
 
     assertThrows(NullPointerException.class,
         () -> service.request(null, ALICE_EMAIL, Duration.ofMinutes(1)));
@@ -316,20 +322,15 @@ class EmailVerificationServiceTest {
     assertThrows(IllegalArgumentException.class,
         () -> service.request(ALICE, ALICE_EMAIL, Duration.ZERO));
     assertThrows(NullPointerException.class, () -> service.revokeAll(null));
-
-    EmailVerificationService bad = new EmailVerificationService(
-        store, hasher, audit, sender, TenantId.DEFAULT, fixed(T0), () -> "");
-    assertThrows(IllegalStateException.class,
-        () -> bad.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(1)));
   }
 
   @Test
-  @DisplayName("default constructor uses TenantId.DEFAULT and 256-bit token source")
+  @DisplayName("a null tenant becomes TenantId.DEFAULT; tokens come from a 256-bit source")
   void defaultConstructorSmoke() {
-    InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+    InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
     EmailVerificationService service = new EmailVerificationService(
         store, new FakeHasher(), new CollectingAuditService(),
-        new RecordingNotificationSender());
+        new RecordingNotificationSender(), null, Clock.systemUTC());
     var issued = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(5));
     assertEquals(TenantId.DEFAULT, issued.record().tenant());
     assertEquals(43, issued.plainToken().length());
@@ -355,7 +356,7 @@ class EmailVerificationServiceTest {
     ByteArrayOutputStream capture = new ByteArrayOutputStream();
     System.setErr(new PrintStream(capture, true, StandardCharsets.UTF_8));
     try {
-      InMemoryEmailVerificationTokenStore store = new InMemoryEmailVerificationTokenStore();
+      InMemorySingleUseTokenStore<EmailVerificationToken> store = newStore();
       RuntimeException auditBoom = new RuntimeException("audit-boom");
       RuntimeException senderBoom = new RuntimeException("sender-boom");
       JCustosAuditService throwingAudit = new JCustosAuditService() {
@@ -365,8 +366,7 @@ class EmailVerificationServiceTest {
       JCustosNotificationSender throwingSender = n -> { throw senderBoom; };
       EmailVerificationService service = new EmailVerificationService(
           store, new FakeHasher(), throwingAudit, throwingSender,
-          TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)),
-          sequentialSource("tok-"));
+          TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)));
 
       // request + consume both trigger publish + notify
       var issued = service.request(ALICE, ALICE_EMAIL, Duration.ofMinutes(15));

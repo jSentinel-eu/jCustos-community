@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationService;
+import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationToken;
 import eu.jsentinel.jcustos.accountlifecycle.JCustosNotification;
 import eu.jsentinel.jcustos.accountlifecycle.JCustosNotificationSender;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
@@ -27,6 +28,10 @@ import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,16 +46,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * SB17 (CWE-640, CWE-770): the Eclipse-Store token stores replace a subject's link in one write
- * transaction. A store full of other subjects' links refuses a newcomer with a typed
+ * SB17 (CWE-640, CWE-770): the Eclipse-Store single-use token store replaces a subject's link
+ * in one write transaction. A store full of other subjects' links refuses a newcomer with a typed
  * {@link TokenRequestRefusal.CapacityExceeded}, a subject with a link replaces it, and two
  * concurrent requests never leave a subject without its link. Real storages on a temp directory,
  * the real services and hasher, a fixed clock.
@@ -61,6 +64,8 @@ class EclipseStoreTokenReplacementTest {
   private static final Instant T0 = Instant.parse("2026-12-09T10:00:00Z");
   private static final Duration TTL = Duration.ofMinutes(15);
   private static final SubjectId VICTIM = new SubjectId("victim");
+  private static final TokenPurpose RESET = TokenPurpose.PASSWORD_RESET_SUBJECT;
+  private static final TokenPurpose VERIFY = TokenPurpose.EMAIL_VERIFICATION;
 
   @TempDir
   Path tempDir;
@@ -72,20 +77,22 @@ class EclipseStoreTokenReplacementTest {
     return EclipseStoreJCustosStorage.openAt(directory, bound, clock);
   }
 
-  private static Supplier<String> tokens(String prefix) {
-    AtomicLong counter = new AtomicLong();
-    return () -> prefix + "-" + counter.incrementAndGet();
-  }
-
   private PasswordResetService resetService(EclipseStoreJCustosStorage storage) {
-    return new PasswordResetService(storage.passwordResetTokenStore(), new Sha256TokenHasher(),
-        new NoAuditService(), sender, TenantId.DEFAULT, clock, tokens("reset"));
+    return new PasswordResetService(storage.singleUseTokenStore(BasicSingleUseToken.class),
+        new Sha256TokenHasher(), new NoAuditService(), sender, TenantId.DEFAULT, clock);
   }
 
   private EmailVerificationService verificationService(EclipseStoreJCustosStorage storage) {
-    return new EmailVerificationService(storage.emailVerificationTokenStore(),
-        new Sha256TokenHasher(), new NoAuditService(), sender, TenantId.DEFAULT, clock,
-        tokens("verify"));
+    return new EmailVerificationService(storage.singleUseTokenStore(EmailVerificationToken.class),
+        new Sha256TokenHasher(), new NoAuditService(), sender, TenantId.DEFAULT, clock);
+  }
+
+  /** The open links of {@code subject} for {@code purpose}. */
+  private static <R extends SingleUseTokenRecord<R>> int openLinks(
+      EclipseStoreJCustosStorage storage, Class<R> type, TokenPurpose purpose,
+      SubjectId subject) {
+    return storage.singleUseTokenStore(type)
+        .openFor(new TokenOwner(TenantId.DEFAULT, subject.value()), purpose, T0).size();
   }
 
   private static <T> T issued(Result<T, TokenRequestRefusal> result) {
@@ -101,6 +108,7 @@ class EclipseStoreTokenReplacementTest {
   @Test
   @DisplayName("password reset: a full store refuses a newcomer with CapacityExceeded; a subject with a link replaces it")
   void passwordResetReplacement() {
+    String secondPlain;
     try (EclipseStoreJCustosStorage storage = open(tempDir, 3)) {
       PasswordResetService service = resetService(storage);
       PasswordResetService.IssuedToken first = issued(service.request(VICTIM, TTL, null));
@@ -109,7 +117,7 @@ class EclipseStoreTokenReplacementTest {
       int notifications = sender.received.size();
 
       TokenRequestRefusal refused = refusal(service.request(new SubjectId("d"), TTL, null));
-      assertEquals("accountlifecycle/password-reset-token-store-capacity-exceeded",
+      assertEquals("credential/single-use-token-store-capacity-exceeded",
           assertInstanceOf(TokenRequestRefusal.CapacityExceeded.class, refused).code());
       assertEquals(notifications, sender.received.size(), "a refusal sends nothing");
       assertTrue(service.validate(first.plainToken()).isPresent());
@@ -117,11 +125,13 @@ class EclipseStoreTokenReplacementTest {
       PasswordResetService.IssuedToken second = issued(service.request(VICTIM, TTL, null));
       assertTrue(service.validate(first.plainToken()).isEmpty(), "only the newest link works");
       assertTrue(service.validate(second.plainToken()).isPresent());
-      assertEquals(3, storage.tables().passwordResetTokens.size());
+      assertEquals(1, openLinks(storage, BasicSingleUseToken.class, RESET, VICTIM));
+      secondPlain = second.plainToken();
     }
     // what the transaction stored survives a restart
     try (EclipseStoreJCustosStorage reopened = open(tempDir, 3)) {
-      assertEquals(3, reopened.tables().passwordResetTokens.size());
+      assertTrue(resetService(reopened).validate(secondPlain).isPresent());
+      assertEquals(1, openLinks(reopened, BasicSingleUseToken.class, RESET, VICTIM));
     }
   }
 
@@ -137,7 +147,7 @@ class EclipseStoreTokenReplacementTest {
 
       TokenRequestRefusal refused =
           refusal(service.request(new SubjectId("d"), "d@example.org", TTL, null));
-      assertEquals("accountlifecycle/email-verification-token-store-capacity-exceeded",
+      assertEquals("credential/single-use-token-store-capacity-exceeded",
           assertInstanceOf(TokenRequestRefusal.CapacityExceeded.class, refused).code());
       assertTrue(service.validate(first.plainToken()).isPresent());
 
@@ -145,7 +155,7 @@ class EclipseStoreTokenReplacementTest {
           issued(service.request(VICTIM, "victim@example.org", TTL, null));
       assertTrue(service.validate(first.plainToken()).isEmpty());
       assertTrue(service.validate(second.plainToken()).isPresent());
-      assertEquals(3, storage.tables().emailVerificationTokens.size());
+      assertEquals(1, openLinks(storage, EmailVerificationToken.class, VERIFY, VICTIM));
     }
   }
 
@@ -172,7 +182,10 @@ class EclipseStoreTokenReplacementTest {
         forVictim.join();
         forNewcomer.join();
 
-        assertEquals(3, storage.tables().passwordResetTokens.size(), "round " + round);
+        assertTrue(storage.tables().singleUseTokens.get(RESET.name()).size() <= 3,
+            "round " + round + ": the store keeps its bound");
+        assertEquals(1, openLinks(storage, BasicSingleUseToken.class, RESET, VICTIM),
+            "round " + round);
         long victimLinks;
         synchronized (sender.received) {
           victimLinks = sender.received.stream()

@@ -117,7 +117,8 @@ class ResetTokenStoreAdapterSingleUseContractTest
     issue(store, ALICE, "a1", SiblingRule.NONE);
     issue(store, ALICE, "a2", SiblingRule.NONE);
     issue(store, ALICE, "a3", SiblingRule.NONE);
-    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "a3", T0, SiblingRule.NONE));
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(stored(store, PURPOSE, "a3"), T0,
+        SiblingRule.NONE));
     issue(store, BOB, "b1", SiblingRule.NONE);
     assertThrows(IllegalArgumentException.class, () -> store.issueReplacingOpen(ALICE_ELSEWHERE,
         List.of(open(ALICE_ELSEWHERE, "x1")), T0, SiblingRule.NONE), "another tenant");
@@ -147,7 +148,7 @@ class ResetTokenStoreAdapterSingleUseContractTest
         .getOrThrow();
     issue(store, ALICE, "a1", SiblingRule.NONE);
     issue(store, ALICE, "a2", SiblingRule.NONE);
-    store.claim(PURPOSE, "a2", T0, SiblingRule.NONE);
+    store.claim(stored(store, PURPOSE, "a2"), T0, SiblingRule.NONE);
 
     assertEquals(List.of("a1", "short"), store.openFor(ALICE, PURPOSE, T0.plusSeconds(9))
         .stream().map(SingleUseTokenRecord::lookupKey).sorted().toList());
@@ -222,12 +223,13 @@ class ResetTokenStoreAdapterSingleUseContractTest
       issue(store, ALICE, "c3", SiblingRule.NONE);
 
       ClaimOutcome.Claimed<?> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
-          store.claim(PURPOSE, "c2", T0, rule), rule.name());
+          store.claim(stored(store, PURPOSE, "c2"), T0, rule), rule.name());
 
       assertEquals(0, claimed.retiredSiblings(), rule.name());
       assertEquals(SingleUseState.OPEN, stateOf(store, "c1"), rule.name());
       assertEquals(SingleUseState.OPEN, stateOf(store, "c3"), rule.name());
-      assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "c3", T0, rule),
+      assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(stored(store, PURPOSE, "c3"), T0,
+          rule),
           rule.name());
     }
   }
@@ -239,7 +241,7 @@ class ResetTokenStoreAdapterSingleUseContractTest
   public void fullStorePurgesDeadRecords() {
     SingleUseTokenStore<BasicSingleUseToken> store = StoreBound.requireBounded(newBoundedStore(2));
     issue(store, BOB, "b1", SiblingRule.NONE);
-    store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+    store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
     store.issueReplacingOpen(CAROL, List.of(
         newRecord(PURPOSE, CAROL, "c1", T0, T0.plusSeconds(10))), T0, SiblingRule.NONE)
         .getOrThrow();
@@ -277,17 +279,18 @@ class ResetTokenStoreAdapterSingleUseContractTest
     issue(store, BOB, "b1", SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
 
     ClaimOutcome.Expired<?> atExpiry = assertInstanceOf(ClaimOutcome.Expired.class,
-        store.claim(PURPOSE, "a1", T0.plus(TTL), SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+        store.claim(stored(store, PURPOSE, "a1"), T0.plus(TTL),
+            SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
     assertEquals(SingleUseState.EXPIRED, atExpiry.record().state());
     assertEquals(SingleUseState.EXPIRED, stateOf(store, "a1"));
     assertInstanceOf(ClaimOutcome.Expired.class,
-        store.claim(PURPOSE, "a1", T0.plus(TTL).plusSeconds(1),
+        store.claim(stored(store, PURPOSE, "a1"), T0.plus(TTL).plusSeconds(1),
             SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM), "an expired record stays expired");
     assertInstanceOf(ClaimOutcome.Retired.class,
-        store.claim(PURPOSE, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
+        store.claim(stored(store, PURPOSE, "a1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
         "before its expiry the old status EXPIRED reads as retired - refused all the same");
 
-    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "b1",
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(stored(store, PURPOSE, "b1"),
         T0.plus(TTL).minusMillis(1), SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM),
         "a millisecond before the expiry the record still works");
   }
@@ -314,7 +317,7 @@ class ResetTokenStoreAdapterSingleUseContractTest
     assertEquals(SingleUseState.RETIRED, stateOf(store, "a2"));
     assertEquals(SingleUseState.OPEN, stateOf(store, "a3"));
     assertInstanceOf(ClaimOutcome.Expired.class,
-        store.claim(PURPOSE, "a1", later, SiblingRule.NONE));
+        store.claim(stored(store, PURPOSE, "a1"), later, SiblingRule.NONE));
   }
 
   // ------------------------------------------------- no purge
@@ -334,7 +337,7 @@ class ResetTokenStoreAdapterSingleUseContractTest
     assertTrue(store.find(PURPOSE, "short-open").isPresent());
     assertEquals(SingleUseState.OPEN, stateOf(store, "long-open"));
     assertInstanceOf(ClaimOutcome.Expired.class,
-        store.claim(PURPOSE, "short-open", T0.plusSeconds(10), SiblingRule.NONE),
+        store.claim(stored(store, PURPOSE, "short-open"), T0.plusSeconds(10), SiblingRule.NONE),
         "a record that was not purged is refused as expired");
   }
 
@@ -352,7 +355,7 @@ class ResetTokenStoreAdapterSingleUseContractTest
     store.issueReplacingOpen(BOB, List.of(newRecord(PURPOSE, BOB, "b1", expiry,
         expiry.plus(TTL))), expiry, SiblingRule.NONE).getOrThrow();
     assertTrue(store.find(PURPOSE, "k1").isEmpty(), "the full store removed the expired record");
-    store.claim(PURPOSE, "b1", expiry, SiblingRule.NONE);
+    store.claim(stored(store, PURPOSE, "b1"), expiry, SiblingRule.NONE);
     store.issueReplacingOpen(ALICE, List.of(newRecord(PURPOSE, ALICE, "k1", expiry,
         expiry.plus(TTL))), expiry, rule).getOrThrow();
 
@@ -364,5 +367,16 @@ class ResetTokenStoreAdapterSingleUseContractTest
     assertEquals(expiry, stored.issuedAt());
     assertInstanceOf(ClaimOutcome.Claimed.class,
         store.claim(stored, expiry.plusSeconds(1), rule));
+  }
+
+  /**
+   * The record stored under {@code lookupKey} now, as a caller reads it before it claims it:
+   * a claim always names a record read with {@code find} (RF08-D2).
+   */
+  private static <R extends SingleUseTokenRecord<R>> R stored(SingleUseTokenStore<R> store,
+                                                             TokenPurpose purpose,
+                                                             String lookupKey) {
+    return store.find(purpose, lookupKey)
+        .orElseThrow(() -> new AssertionError("no record stored under " + lookupKey));
   }
 }

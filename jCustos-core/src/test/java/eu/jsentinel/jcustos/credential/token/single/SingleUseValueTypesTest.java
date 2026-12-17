@@ -314,7 +314,7 @@ class SingleUseValueTypesTest {
     InMemorySingleUseTokenStore<Faulty> store = new InMemorySingleUseTokenStore<>();
     store.issueReplacingOpen(ALICE, List.of(faulty("k", 6)), T0, SiblingRule.NONE).getOrThrow();
     assertThrows(IllegalStateException.class,
-        () -> store.claim(TokenPurpose.PASSWORD_RESET, "k", T0, SiblingRule.NONE));
+        () -> store.claim(stored(store, TokenPurpose.PASSWORD_RESET, "k"), T0, SiblingRule.NONE));
     assertEquals(SingleUseState.OPEN,
         store.find(TokenPurpose.PASSWORD_RESET, "k").orElseThrow().state());
   }
@@ -353,5 +353,16 @@ class SingleUseValueTypesTest {
     assertTrue(none.issueRefused(ALICE, new IssueRefusal.Throttled(), T0).isEmpty());
     assertTrue(none.redeemed(record, 0, T0).isEmpty());
     assertTrue(none.redeemRefused(new RedeemRefusal.Unknown<>(), T0).isEmpty());
+  }
+
+  /**
+   * The record stored under {@code lookupKey} now, as a caller reads it before it claims it:
+   * a claim always names a record read with {@code find} (RF08-D2).
+   */
+  private static <R extends SingleUseTokenRecord<R>> R stored(SingleUseTokenStore<R> store,
+                                                             TokenPurpose purpose,
+                                                             String lookupKey) {
+    return store.find(purpose, lookupKey)
+        .orElseThrow(() -> new AssertionError("no record stored under " + lookupKey));
   }
 }

@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.NoopJCustosAuditService;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
@@ -268,16 +269,17 @@ class EclipseStoreRecoveryCodeStoreTest {
     Path directory = tempDir.resolve("claimed");
     EclipseStoreJCustosStorage before = open(directory);
     assertTrue(issue(before.recoveryCodeStore(), "account", 3).isSuccess());
-    assertInstanceOf(ClaimOutcome.Claimed.class, before.recoveryCodeStore().claim(
-        TokenPurpose.RECOVERY_CODE, "account-0", T0, SiblingRule.RETIRE_ON_ISSUE));
+    assertInstanceOf(ClaimOutcome.Claimed.class,
+        before.recoveryCodeStore().claim(stored(before.recoveryCodeStore(),
+            TokenPurpose.RECOVERY_CODE, "account-0"), T0, SiblingRule.RETIRE_ON_ISSUE));
     before.close();
     opened.remove(before);
 
     SingleUseTokenStore<RecoveryCodeRecord> after = open(directory).recoveryCodeStore();
-    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, after.claim(TokenPurpose.RECOVERY_CODE,
-        "account-0", T0, SiblingRule.RETIRE_ON_ISSUE));
-    assertInstanceOf(ClaimOutcome.Claimed.class, after.claim(TokenPurpose.RECOVERY_CODE,
-        "account-1", T0, SiblingRule.RETIRE_ON_ISSUE));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, after.claim(stored(after,
+        TokenPurpose.RECOVERY_CODE, "account-0"), T0, SiblingRule.RETIRE_ON_ISSUE));
+    assertInstanceOf(ClaimOutcome.Claimed.class, after.claim(stored(after,
+        TokenPurpose.RECOVERY_CODE, "account-1"), T0, SiblingRule.RETIRE_ON_ISSUE));
   }
 
   // ---------------------------------------------------------------------------------------
@@ -331,5 +333,16 @@ class EclipseStoreRecoveryCodeStoreTest {
         .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, min)
         .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, max)
         .build();
+  }
+
+  /**
+   * The record stored under {@code lookupKey} now, as a caller reads it before it claims it:
+   * a claim always names a record read with {@code find} (RF08-D2).
+   */
+  private static <R extends SingleUseTokenRecord<R>> R stored(SingleUseTokenStore<R> store,
+                                                             TokenPurpose purpose,
+                                                             String lookupKey) {
+    return store.find(purpose, lookupKey)
+        .orElseThrow(() -> new AssertionError("no record stored under " + lookupKey));
   }
 }

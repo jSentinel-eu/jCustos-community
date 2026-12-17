@@ -16,9 +16,10 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
-import eu.jsentinel.jcustos.accountlifecycle.InMemoryPasswordResetTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.JCustosNotification;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.audit.InMemoryAuditEventStore;
 import eu.jsentinel.jcustos.audit.StoreBackedJCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -35,6 +36,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.util.Map;
 
 import static com.svenruppert.dependencies.core.net.HttpStatus.OK;
@@ -63,8 +65,8 @@ class DemoResetTokenEchoSwitchTest {
     DemoUserStore users = new DemoUserStore(PasswordHashingServices.defaults(),
         DemoUserStore.InsecureSeed.DEMO_ACCOUNTS_AND_ADMINISTRATOR);
     outbox = new DemoNotificationOutbox();
-    PasswordResetService reset = new PasswordResetService(new InMemoryPasswordResetTokenStore(),
-        new Sha256TokenHasher(), audit, outbox);
+    PasswordResetService reset = new PasswordResetService(new InMemorySingleUseTokenStore<>(),
+        new Sha256TokenHasher(), audit, outbox, TenantId.DEFAULT, Clock.systemUTC());
     handlers = new DemoHandlers(users, tokens, new DemoDocumentStore(),
         new DemoOperationRegistry(),
         new DemoSubjectResolver(tokens, new DemoRolePermissionMapping()),

@@ -242,9 +242,9 @@ from that version on.
   `publishDueRefusalAudit()` and call `flushRefusalAudit()` on
   shutdown. The account-lifecycle reset service is deprecated in
   favour of `credential.reset.PasswordResetService` (no removal
-  scheduled). The old store interfaces keep working through
-  `AccountLifecycleTokenStores.asSingleUse(...)`; over them a
-  displaced link is still deleted and refused as unknown.
+  scheduled). The earlier store interfaces `PasswordResetTokenStore`
+  and `EmailVerificationTokenStore` were removed in 00.86.00
+  (RF08-D3): they could not bind a claim to the verified record.
 - Persistent stores (since V00.86.00, ER07-B.3):
   `EclipseStoreJCustosStorage.singleUseTokenStore(BasicSingleUseToken.class)`
   for the account-lifecycle reset and

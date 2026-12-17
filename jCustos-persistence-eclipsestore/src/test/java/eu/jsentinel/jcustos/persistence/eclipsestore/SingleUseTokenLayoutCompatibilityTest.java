@@ -47,7 +47,6 @@ import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -55,6 +54,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -64,7 +64,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 00.85.00 opens with this version and receives the empty containers of the single-use tokens;
  * its open, unexpired password-reset and e-mail verification tokens are moved - not copied -
  * into the single-use tables when a single-use store first works on their purpose, and stay
- * redeemable exactly once, through whichever wiring. Opening alone keeps the storage readable
+ * redeemable exactly once. Opening alone keeps the storage readable
  * for 00.85.00; the first use of the single-use store is the point of no return.
  *
  * <p>The storage is written in the test, by {@link TokenTablesWriter0850} in a child JVM that
@@ -116,8 +116,8 @@ class SingleUseTokenLayoutCompatibilityTest {
       assertNotNull(storage.tables().singleUseTokens, "created for the layout of " + RELEASE);
       assertNotNull(storage.tables().resetStatusBeforeReset);
       assertEquals(0, storage.tables().singleUseTokens.size(), "opening moves nothing");
-      PasswordResetTokenRecord original =
-          storage.passwordResetTokenStore().findByHash(alice).orElseThrow();
+      PasswordResetTokenRecord original = storage.tables().passwordResetTokens.get(alice);
+      assertNotNull(original, "the open link of " + RELEASE + " is in the earlier table");
 
       SingleUseTokenStore<BasicSingleUseToken> resets =
           storage.singleUseTokenStore(BasicSingleUseToken.class);
@@ -156,7 +156,7 @@ class SingleUseTokenLayoutCompatibilityTest {
 
       assertEquals(2, storage.tables().passwordResetTokens.size(),
           "moved, not copied: only the consumed and the expired token stay behind");
-      assertTrue(storage.passwordResetTokenStore().findByHash(alice).isEmpty());
+      assertFalse(storage.tables().passwordResetTokens.containsKey(alice));
       assertEquals(2, storage.tables().emailVerificationTokens.size());
       assertEquals(EclipseStoreJCustosStorage.SingleUseAdoption.NONE,
           storage.write(() -> storage.moveEarlierTokens(TokenPurpose.PASSWORD_RESET_SUBJECT,
@@ -165,8 +165,8 @@ class SingleUseTokenLayoutCompatibilityTest {
   }
 
   @Test
-  @DisplayName("a moved link is redeemed once through the service on the single-use core, the"
-      + " earlier wiring refuses it, and the next start does not move it again")
+  @DisplayName("a moved link is redeemed once through the service on the single-use core, and"
+      + " the next start does not move it again")
   void movedLinksAreRedeemableOnceAndNotMovedAgain() {
     Sha256TokenHasher hasher = new Sha256TokenHasher();
     RecordingAudit audit = new RecordingAudit();
@@ -181,11 +181,6 @@ class SingleUseTokenLayoutCompatibilityTest {
       assertEquals(new SubjectId("alice"), consumed.get().subjectId());
       assertTrue(resets.consume("reset-alice").isEmpty(), "and works once");
       assertTrue(resets.consume("reset-bob").isEmpty(), "a consumed link was not moved");
-      @SuppressWarnings("deprecation")
-      PasswordResetService earlierWiring = new PasswordResetService(
-          storage.passwordResetTokenStore(), hasher, audit, quiet);
-      assertTrue(earlierWiring.consume("reset-alice").isEmpty(),
-          "a wiring rolled back to the earlier store cannot redeem it a second time");
 
       EmailVerificationService verifications = new EmailVerificationService(
           storage.singleUseTokenStore(EmailVerificationToken.class), hasher, audit, quiet,
@@ -193,10 +188,7 @@ class SingleUseTokenLayoutCompatibilityTest {
       Optional<EmailVerificationTokenRecord> verified = verifications.consume("verify-erin");
       assertTrue(verified.isPresent());
       assertEquals("erin@example.test", verified.get().email());
-      @SuppressWarnings("deprecation")
-      EmailVerificationService earlierVerifications = new EmailVerificationService(
-          storage.emailVerificationTokenStore(), hasher, audit, quiet);
-      assertTrue(earlierVerifications.consume("verify-erin").isEmpty());
+      assertTrue(verifications.consume("verify-erin").isEmpty(), "and works once");
     }
 
     try (EclipseStoreJCustosStorage reopened = EclipseStoreJCustosStorage.openAt(storageDir)) {
@@ -206,7 +198,7 @@ class SingleUseTokenLayoutCompatibilityTest {
       assertEquals(SingleUseState.CONSUMED,
           resets.find(TokenPurpose.PASSWORD_RESET_SUBJECT, alice).orElseThrow().state(),
           "the redemption survived the restart and the link was not moved a second time");
-      assertTrue(reopened.passwordResetTokenStore().findByHash(alice).isEmpty(),
+      assertFalse(reopened.tables().passwordResetTokens.containsKey(alice),
           "the earlier table does not hold it any more");
       assertNull(reopened.tables().singleUseTokens.get(TokenPurpose.PASSWORD_RESET.name()),
           "family A had no earlier table; nothing is invented for it");
@@ -214,62 +206,10 @@ class SingleUseTokenLayoutCompatibilityTest {
   }
 
   @Test
-  @DisplayName("review scenario: links consumed or displaced through the deprecated wiring are"
-      + " refused after the switch to the single-use store")
-  void deprecatedWiringThenSwitch() {
-    Sha256TokenHasher hasher = new Sha256TokenHasher();
-    RecordingAudit audit = new RecordingAudit();
-    JCustosNotificationSender quiet = new DiscardingSender();
-
-    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDir)) {
-      // the application is upgraded but keeps the deprecated stores
-      @SuppressWarnings("deprecation")
-      PasswordResetService earlier = new PasswordResetService(storage.passwordResetTokenStore(),
-          hasher, audit, quiet, TenantId.DEFAULT, Clock.systemUTC(), () -> "reset-alice-2");
-      assertTrue(earlier.consume("reset-alice").isPresent());
-      earlier.request(new SubjectId("alice"), Duration.ofHours(1));
-      @SuppressWarnings("deprecation")
-      PasswordResetService earlierAcme = new PasswordResetService(
-          storage.passwordResetTokenStore(), hasher, audit, quiet, new TenantId("acme"),
-          Clock.systemUTC(), () -> "reset-dave-2");
-      earlierAcme.request(new SubjectId("dave"), Duration.ofHours(1));
-      @SuppressWarnings("deprecation")
-      EmailVerificationService earlierVerifications = new EmailVerificationService(
-          storage.emailVerificationTokenStore(), hasher, audit, quiet);
-      assertTrue(earlierVerifications.consume("verify-erin").isPresent());
-
-      // within the links' lifetime the application switches to the single-use store
-      PasswordResetService resets = new PasswordResetService(
-          storage.singleUseTokenStore(BasicSingleUseToken.class), hasher, audit, quiet,
-          TenantId.DEFAULT, Clock.systemUTC());
-      PasswordResetService resetsAcme = new PasswordResetService(
-          storage.singleUseTokenStore(BasicSingleUseToken.class), hasher, audit, quiet,
-          new TenantId("acme"), Clock.systemUTC());
-      EmailVerificationService verifications = new EmailVerificationService(
-          storage.singleUseTokenStore(EmailVerificationToken.class), hasher, audit, quiet,
-          TenantId.DEFAULT, Clock.systemUTC());
-
-      assertTrue(resets.consume("reset-alice").isEmpty(), "consumed through the earlier store");
-      assertTrue(resetsAcme.consume("reset-dave").isEmpty(), "displaced through the earlier store");
-      assertTrue(verifications.consume("verify-erin").isEmpty(),
-          "verified through the earlier store");
-      assertTrue(resets.consume("reset-alice-2").isPresent(),
-          "the link the earlier store issued last keeps working, once");
-      assertTrue(resetsAcme.consume("reset-dave-2").isPresent());
-      assertTrue(resets.consume("reset-alice-2").isEmpty());
-    }
-  }
-
-  @Test
-  @DisplayName("rollback boundary: a storage only opened by this version, and used through the"
-      + " earlier stores, still opens with " + RELEASE)
+  @DisplayName("rollback boundary: a storage only opened by this version still opens with "
+      + RELEASE)
   void openingAloneKeepsTheStorageReadableForTheRelease() throws Exception {
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDir)) {
-      @SuppressWarnings("deprecation")
-      PasswordResetService earlier = new PasswordResetService(storage.passwordResetTokenStore(),
-          new Sha256TokenHasher(), new RecordingAudit(), new DiscardingSender());
-      earlier.request(new SubjectId("zoe"), Duration.ofHours(1));
-      assertTrue(earlier.consume("reset-bob").isEmpty());
       assertEquals(0, storage.tables().singleUseTokens.size());
     }
 

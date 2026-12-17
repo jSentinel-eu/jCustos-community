@@ -124,8 +124,8 @@ class TotpCredentialLayoutCompatibilityTest {
       assertEquals(42L, found.lastAcceptedStep());
       assertEquals(1L, found.version());
       assertArrayEquals(secret, cipher.open(found.sealed(), found.associatedData()).getOrThrow());
-      assertTrue(storage.passwordResetTokenStore().findByHash(
-              new Sha256TokenHasher().hash("reset-alice".toCharArray())).isPresent(),
+      assertTrue(storage.tables().passwordResetTokens.containsKey(
+              new Sha256TokenHasher().hash("reset-alice".toCharArray())),
           "the data of the release are untouched");
     }
 

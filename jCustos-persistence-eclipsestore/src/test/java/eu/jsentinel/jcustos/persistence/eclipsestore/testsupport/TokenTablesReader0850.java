@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore.testsupport;
 
+import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
 
@@ -39,14 +40,15 @@ public final class TokenTablesReader0850 {
   /**
    * @param args the storage directory
    */
-  @SuppressWarnings("deprecation")
   public static void main(String[] args) {
     System.out.println(ChildJvm.PREFIX + "storage-class " + EclipseStoreJCustosStorage.class
         .getProtectionDomain().getCodeSource().getLocation());
     String alice = new Sha256TokenHasher().hash("reset-alice".toCharArray());
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(Path.of(args[0]))) {
-      boolean open = storage.passwordResetTokenStore().findByHash(alice)
-          .map(record -> !record.isConsumed())
+      // RF08-D3: the store of the release is reached by name; the classes under test lack it
+      Object resets = ReleasedApi.call(storage, "passwordResetTokenStore");
+      boolean open = ((java.util.Optional<?>) ReleasedApi.call(resets, "findByHash", alice))
+          .map(record -> !((PasswordResetTokenRecord) record).isConsumed())
           .orElse(false);
       System.out.println(ChildJvm.PREFIX + "opened alice-open=" + open);
     } catch (RuntimeException refused) {

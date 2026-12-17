@@ -18,8 +18,6 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationToken;
-import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenStore;
-import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
 import eu.jsentinel.jcustos.audit.AuditEventStore;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.RefreshTokenRecord;
@@ -141,9 +139,10 @@ import static java.util.Objects.requireNonNull;
  * verification tables are moved into the table of their purpose when a
  * single-use store first works on that purpose, in the transaction of that
  * operation, logged with {@value #SINGLE_USE_TOKENS_ADOPTED_CODE}: they are
- * removed from the earlier table, so a link is never open in both. While the
- * stores of the earlier interfaces are still in use, what they retire or
- * consume is closed in the single-use table as well. Once a table of a
+ * removed from the earlier table, so a link is never open in both. Since
+ * RF08-D3 the earlier tables have no store of their own any more: they are
+ * kept in the root only so that a storage written by an earlier release
+ * still opens and its open tokens are moved. Once a table of a
  * purpose is stored - by such a move, by the first token issued through
  * {@link #singleUseTokenStore(Class)} or by the first reset link - releases
  * before 00.86.00 can no longer open the storage: they lack the stored types
@@ -729,14 +728,6 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     return false;
   }
 
-  /**
-   * Called by the stores of the earlier interfaces after they stored a token: the next move of
-   * {@code purpose} has to look at the earlier table again. Caller holds the write lock.
-   */
-  void noteEarlierTokenStored(TokenPurpose purpose) {
-    setEarlierTokensPending(purpose, true);
-  }
-
   private void setEarlierTokensPending(TokenPurpose purpose, boolean pending) {
     if (TokenPurpose.PASSWORD_RESET_SUBJECT.equals(purpose)) {
       passwordResetTokensPending = pending;
@@ -760,7 +751,8 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    *
    * <p>Lazy, not at start: a storage that no single-use store has worked on keeps its layout
    * readable for V00.85.00. A single-use table is created only when a token is moved into it.
-   * The move runs again after a store of the earlier interface has stored a token.</p>
+   * Since RF08-D3 nothing writes into the earlier tables any more, so the move happens at most
+   * once per purpose after the storage is opened.</p>
    *
    * <p>Only a view of the record type the services of the account lifecycle use for the purpose
    * ({@link #earlierRecordTypeOf}) moves; a view of another type cannot represent the earlier
@@ -849,52 +841,6 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
       }
     }
     return new SingleUseAdoption(moved, noRoom, notRepresentable);
-  }
-
-  /**
-   * Write-through of the stores of the earlier interfaces (CWE-613, CWE-640): closes the open
-   * records of {@code owner} in the single-use table of {@code purpose}, except the one with
-   * {@code keptKey}, when such a store retires or deletes the owner's links - so that a link
-   * the one store superseded is refused by the other as well. Expired records become EXPIRED,
-   * the others RETIRED. No table is created. Caller holds the write lock.
-   *
-   * @param purpose the purpose of the earlier store
-   * @param owner   the owner whose links were retired
-   * @param keptKey lookup key that stays open, or {@code null}
-   * @return the number of records closed
-   */
-  int closeSingleUseOpen(TokenPurpose purpose, TokenOwner owner, String keptKey) {
-    SingleUsePurposeTable table = root.tables.singleUseTokens.get(purpose.name());
-    if (table == null) {
-      return 0;
-    }
-    List<SingleUseTokenRecord<?>> open = new ArrayList<>();
-    for (SingleUseTokenRecord<?> record : table.openOf(owner)) {
-      if (!record.lookupKey().equals(keptKey)) {
-        open.add(record);
-      }
-    }
-    return table.close(open, now());
-  }
-
-  /**
-   * Write-through of the stores of the earlier interfaces: closes the record with
-   * {@code lookupKey} in the single-use table of {@code purpose} if it is still open, when such
-   * a store consumed the link. No table is created. Caller holds the write lock.
-   *
-   * @return whether a record was closed
-   */
-  boolean closeSingleUseKey(TokenPurpose purpose, String lookupKey) {
-    SingleUsePurposeTable table = root.tables.singleUseTokens.get(purpose.name());
-    if (table == null) {
-      return false;
-    }
-    SingleUseTokenRecord<?> record = table.get(lookupKey);
-    if (record == null || record.state() != SingleUseState.OPEN) {
-      return false;
-    }
-    table.close(List.of(record), now());
-    return true;
   }
 
   /**
@@ -1238,29 +1184,6 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   }
 
   /**
-   * Returns the Eclipse-Store-backed {@link PasswordResetTokenStore}. Bounded:
-   * at the bound consumed and expired records are dropped; when all records
-   * are open, {@code save} fails with
-   * {@code accountlifecycle/password-reset-token-store-capacity-exceeded}.
-   *
-   * @return password-reset token store
-   */
-  public PasswordResetTokenStore passwordResetTokenStore() {
-    return new EclipseStorePasswordResetTokenStore(this);
-  }
-
-  /**
-   * Returns the Eclipse-Store-backed {@link EmailVerificationTokenStore}.
-   * Bounded like the password-reset store; a full store fails {@code save}
-   * with {@code accountlifecycle/email-verification-token-store-capacity-exceeded}.
-   *
-   * @return email-verification token store
-   */
-  public EmailVerificationTokenStore emailVerificationTokenStore() {
-    return new EclipseStoreEmailVerificationTokenStore(this);
-  }
-
-  /**
    * Returns an Eclipse-Store-backed {@link SingleUseTokenStore} for records of
    * {@code recordType} (ER07-B.3), without a bound per owner.
    *
@@ -1278,14 +1201,13 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * {@link TokenPurpose#PASSWORD_RESET_SUBJECT} and {@code EmailVerificationToken} for
    * {@link TokenPurpose#EMAIL_VERIFICATION}.</p>
    *
-   * <p>The open, unexpired tokens of {@link #passwordResetTokenStore()} and
-   * {@link #emailVerificationTokenStore()} are moved into the table of their purpose the first
+   * <p>The open, unexpired tokens of the earlier password-reset and e-mail verification tables
+   * of a storage written before 00.86.00 are moved into the table of their purpose the first
    * time a view of {@code BasicSingleUseToken} or {@code EmailVerificationToken} works on it,
-   * and again after those stores stored a token, in the transaction of that operation; the
-   * numbers are logged with {@value #SINGLE_USE_TOKENS_ADOPTED_CODE} (decision ER07-B-2 a).
-   * They are removed from the earlier table, so a link is never open in both stores; what the
-   * earlier stores retire or consume is closed here as well. A view of another record type does
-   * not move them.</p>
+   * in the transaction of that operation; the numbers are logged with
+   * {@value #SINGLE_USE_TOKENS_ADOPTED_CODE} (decision ER07-B-2 a). They are removed from the
+   * earlier table, so a link is never open in both tables. A view of another record type does
+   * not move them. The stores of the earlier interfaces were removed in 00.86.00 (RF08-D3).</p>
    *
    * <p>For recovery codes use {@link #recoveryCodeStore(int)}: this view bounds the records
    * of the purpose, and the codes, issued ten at a time for years, would cap the accounts at a

@@ -17,9 +17,7 @@
 package eu.jsentinel.jcustos.persistence.eclipsestore.testsupport;
 
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -59,7 +57,6 @@ public final class TokenTablesWriter0850 {
   /**
    * @param args the empty storage directory
    */
-  @SuppressWarnings("deprecation")
   public static void main(String[] args) throws Exception {
     Path directory = Path.of(args[0]);
     Instant now = Instant.now();
@@ -70,25 +67,31 @@ public final class TokenTablesWriter0850 {
     Sha256TokenHasher hasher = new Sha256TokenHasher();
 
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(directory)) {
-      PasswordResetTokenStore resets = storage.passwordResetTokenStore();
-      resets.save(new PasswordResetTokenRecord(hasher.hash("reset-alice".toCharArray()),
+      // RF08-D3: the stores of the release are reached by name; the classes under test lack them
+      Object resets = ReleasedApi.call(storage, "passwordResetTokenStore");
+      ReleasedApi.call(resets, "save",
+          new PasswordResetTokenRecord(hasher.hash("reset-alice".toCharArray()),
           TenantId.DEFAULT, new SubjectId("alice"), openFrom, openUntil, Optional.empty()));
-      resets.save(new PasswordResetTokenRecord(hasher.hash("reset-dave".toCharArray()),
+      ReleasedApi.call(resets, "save",
+          new PasswordResetTokenRecord(hasher.hash("reset-dave".toCharArray()),
           new TenantId("acme"), new SubjectId("dave"), openFrom, openUntil, Optional.empty()));
-      resets.save(new PasswordResetTokenRecord(hasher.hash("reset-bob".toCharArray()),
+      ReleasedApi.call(resets, "save",
+          new PasswordResetTokenRecord(hasher.hash("reset-bob".toCharArray()),
           TenantId.DEFAULT, new SubjectId("bob"), openFrom, openUntil,
           Optional.of(now.minus(Duration.ofMinutes(1)))));
-      resets.save(new PasswordResetTokenRecord(hasher.hash("reset-carol".toCharArray()),
+      ReleasedApi.call(resets, "save",
+          new PasswordResetTokenRecord(hasher.hash("reset-carol".toCharArray()),
           TenantId.DEFAULT, new SubjectId("carol"), lapsedFrom, lapsedUntil, Optional.empty()));
 
-      EmailVerificationTokenStore verifications = storage.emailVerificationTokenStore();
-      verifications.save(new EmailVerificationTokenRecord(hasher.hash("verify-erin".toCharArray()),
+      Object verifications = ReleasedApi.call(storage, "emailVerificationTokenStore");
+      ReleasedApi.call(verifications, "save",
+          new EmailVerificationTokenRecord(hasher.hash("verify-erin".toCharArray()),
           TenantId.DEFAULT, new SubjectId("erin"), "erin@example.test", openFrom, openUntil,
           Optional.empty()));
-      verifications.save(new EmailVerificationTokenRecord(
+      ReleasedApi.call(verifications, "save", new EmailVerificationTokenRecord(
           hasher.hash("verify-frank".toCharArray()), TenantId.DEFAULT, new SubjectId("frank"),
           "frank@example.test", openFrom, openUntil, Optional.of(now.minus(Duration.ofMinutes(1)))));
-      verifications.save(new EmailVerificationTokenRecord(
+      ReleasedApi.call(verifications, "save", new EmailVerificationTokenRecord(
           hasher.hash("verify-grace".toCharArray()), TenantId.DEFAULT, new SubjectId("grace"),
           "grace@example.test", lapsedFrom, lapsedUntil, Optional.empty()));
     }

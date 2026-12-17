@@ -136,7 +136,7 @@ class InMemorySingleUseTokenStoreTest {
     void exactlyFullIsAdmitted() {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(3);
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       issue(store, CAROL, SiblingRule.NONE, "c1").getOrThrow();
 
       assertTrue(issue(store, ALICE, SiblingRule.NONE, "a1").isSuccess());
@@ -150,7 +150,7 @@ class InMemorySingleUseTokenStoreTest {
     void oneOverPurgesClosedRecords() {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(2);
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       issue(store, CAROL, SiblingRule.NONE, "c1").getOrThrow();
 
       assertTrue(issue(store, ALICE, SiblingRule.NONE, "a1").isSuccess());
@@ -200,7 +200,7 @@ class InMemorySingleUseTokenStoreTest {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(5);
       issue(store, ALICE, SiblingRule.NONE, "a1", "a2").getOrThrow();
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
 
       // 3 records - 2 retired + 2 fresh = 3 <= 5, and 3 + 2 = 5 after the retirement: no purge.
       assertEquals(2, issue(store, ALICE, SiblingRule.RETIRE_ON_ISSUE, "a3", "a4").getOrThrow());
@@ -216,7 +216,7 @@ class InMemorySingleUseTokenStoreTest {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(3);
       issue(store, ALICE, SiblingRule.NONE, "a1").getOrThrow();
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       issue(store, CAROL, SiblingRule.NONE, "c1").getOrThrow();
 
       // 3 - 1 + 2 = 4 > 3: purge b1; then 2 - 1 + 2 = 3 <= 3: admitted.
@@ -314,7 +314,7 @@ class InMemorySingleUseTokenStoreTest {
     void closedRecordOpensTheGateOnce() {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(2);
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       issue(store, CAROL, SiblingRule.NONE, "c1").getOrThrow();
 
       assertTrue(issue(store, ALICE, SiblingRule.NONE, "a1").isSuccess());
@@ -373,7 +373,7 @@ class InMemorySingleUseTokenStoreTest {
     void scanKeepsTheEarliestExpiry() {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(3);
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       Instant soon = T0.plusSeconds(5);
       store.issueReplacingOpen(CAROL, List.of(record(PURPOSE, CAROL, "c1", T0, soon)), T0,
           SiblingRule.NONE).getOrThrow();
@@ -396,14 +396,14 @@ class InMemorySingleUseTokenStoreTest {
       store.issueReplacingOpen(ALICE, List.of(record(PURPOSE, ALICE, "a1", T0, expiry)), T0,
           SiblingRule.NONE).getOrThrow();
       assertInstanceOf(ClaimOutcome.Expired.class,
-          store.claim(PURPOSE, "a1", expiry, SiblingRule.NONE));
+          store.claim(stored(store, PURPOSE, "a1"), expiry, SiblingRule.NONE));
       store.issueReplacingOpen(BOB, List.of(record(PURPOSE, BOB, "b1", expiry, expiry.plus(TTL))),
           expiry, SiblingRule.NONE).getOrThrow();
       // Full: the expired a1 is purged and must leave the closed count at zero, not below.
       store.issueReplacingOpen(CAROL,
           List.of(record(PURPOSE, CAROL, "c1", expiry, expiry.plus(TTL))), expiry,
           SiblingRule.NONE).getOrThrow();
-      store.claim(PURPOSE, "b1", expiry, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), expiry, SiblingRule.NONE);
 
       assertTrue(store.issueReplacingOpen(TokenOwner.of("dave"),
           List.of(record(PURPOSE, TokenOwner.of("dave"), "d1", expiry, expiry.plus(TTL))),
@@ -443,7 +443,7 @@ class InMemorySingleUseTokenStoreTest {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(2);
       store.issueReplacingOpen(BOB, List.of(record(PURPOSE, BOB, "b1", T0, T0.plusSeconds(1))),
           T0, SiblingRule.NONE).getOrThrow();
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       issue(store, CAROL, SiblingRule.NONE, "c1").getOrThrow();
 
       Instant later = T0.plusSeconds(1);
@@ -466,7 +466,7 @@ class InMemorySingleUseTokenStoreTest {
       issue(store, ALICE, SiblingRule.NONE, "a1").getOrThrow();
       issue(store, ALICE, SiblingRule.NONE, "a2").getOrThrow();
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
-      store.claim(PURPOSE, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+      store.claim(stored(store, PURPOSE, "a1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
 
       assertTrue(store.issueReplacingOpen(CAROL, List.of(open(CAROL, "c1"), open(CAROL, "c2")),
           T0, SiblingRule.NONE).isSuccess(), "the consumed and the retired record made room");
@@ -574,7 +574,7 @@ class InMemorySingleUseTokenStoreTest {
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
 
       ClaimOutcome.Claimed<?> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
-          store.claim(PURPOSE, "a1", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+          store.claim(stored(store, PURPOSE, "a1"), T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
 
       assertEquals(2, claimed.retiredSiblings());
       assertEquals(SingleUseState.CONSUMED, state(store, "a1"));
@@ -591,7 +591,7 @@ class InMemorySingleUseTokenStoreTest {
             new InMemorySingleUseTokenStore<>();
         issue(store, ALICE, SiblingRule.NONE, "a1", "a2").getOrThrow();
         ClaimOutcome.Claimed<?> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
-            store.claim(PURPOSE, "a1", T0, rule));
+            store.claim(stored(store, PURPOSE, "a1"), T0, rule));
         assertEquals(0, claimed.retiredSiblings(), rule.name());
         assertEquals(SingleUseState.OPEN, state(store, "a2"), rule.name());
       }
@@ -606,7 +606,8 @@ class InMemorySingleUseTokenStoreTest {
       issue(store, ALICE, SiblingRule.NONE, "a1").getOrThrow();
 
       ClaimOutcome.Claimed<?> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
-          store.claim(PURPOSE, "a1", T0.plusSeconds(1), SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+          store.claim(stored(store, PURPOSE, "a1"), T0.plusSeconds(1),
+              SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
 
       assertEquals(0, claimed.retiredSiblings());
       assertEquals(SingleUseState.EXPIRED, state(store, "old"));
@@ -617,25 +618,25 @@ class InMemorySingleUseTokenStoreTest {
     void claimReportsFinalStates() {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
       issue(store, ALICE, SiblingRule.NONE, "used", "retired").getOrThrow();
-      store.claim(PURPOSE, "used", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "used"), T0, SiblingRule.NONE);
       store.retireOpen(ALICE, PURPOSE, T0);
       store.issueReplacingOpen(BOB, List.of(record(PURPOSE, BOB, "expired", T0, T0.plusSeconds(1))),
           T0, SiblingRule.NONE).getOrThrow();
       ClaimOutcome.Expired<?> expired = assertInstanceOf(ClaimOutcome.Expired.class,
-          store.claim(PURPOSE, "expired", T0.plusSeconds(1), SiblingRule.NONE));
+          store.claim(stored(store, PURPOSE, "expired"), T0.plusSeconds(1), SiblingRule.NONE));
       assertEquals(SingleUseState.EXPIRED, expired.record().state());
       assertEquals(1L, expired.record().version());
       assertEquals(SingleUseState.EXPIRED, state(store, "expired"));
 
       BasicSingleUseToken usedBefore = store.find(PURPOSE, "used").orElseThrow();
       assertSame(usedBefore, assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
-          store.claim(PURPOSE, "used", T0, SiblingRule.NONE)).record());
+          store.claim(stored(store, PURPOSE, "used"), T0, SiblingRule.NONE)).record());
       BasicSingleUseToken retiredBefore = store.find(PURPOSE, "retired").orElseThrow();
       assertSame(retiredBefore, assertInstanceOf(ClaimOutcome.Retired.class,
-          store.claim(PURPOSE, "retired", T0, SiblingRule.NONE)).record());
+          store.claim(stored(store, PURPOSE, "retired"), T0, SiblingRule.NONE)).record());
       BasicSingleUseToken expiredBefore = store.find(PURPOSE, "expired").orElseThrow();
       assertSame(expiredBefore, assertInstanceOf(ClaimOutcome.Expired.class,
-          store.claim(PURPOSE, "expired", T0, SiblingRule.NONE)).record());
+          store.claim(stored(store, PURPOSE, "expired"), T0, SiblingRule.NONE)).record());
     }
   }
 
@@ -730,12 +731,6 @@ class InMemorySingleUseTokenStoreTest {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
       assertThrows(NullPointerException.class,
           () -> store.issueReplacingOpen(ALICE, List.of(open(ALICE, "a")), T0, null));
-      assertThrows(NullPointerException.class, () -> store.claim(null, "a", T0, SiblingRule.NONE));
-      assertThrows(NullPointerException.class,
-          () -> store.claim(PURPOSE, null, T0, SiblingRule.NONE));
-      assertThrows(NullPointerException.class,
-          () -> store.claim(PURPOSE, "a", null, SiblingRule.NONE));
-      assertThrows(NullPointerException.class, () -> store.claim(PURPOSE, "a", T0, null));
       assertThrows(NullPointerException.class, () -> store.find(null, "a"));
       assertThrows(NullPointerException.class, () -> store.find(PURPOSE, null));
       assertThrows(NullPointerException.class, () -> store.openFor(null, PURPOSE, T0));
@@ -816,7 +811,8 @@ class InMemorySingleUseTokenStoreTest {
             new InMemorySingleUseTokenStore<>();
         issue(store, ALICE, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM, "t").getOrThrow();
         List<ClaimOutcome<BasicSingleUseToken>> outcomes = race(32,
-            i -> () -> store.claim(PURPOSE, "t", T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+            i -> () -> store.claim(stored(store, PURPOSE, "t"), T0,
+                SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
         assertEquals(1, outcomes.stream().filter(o -> o instanceof ClaimOutcome.Claimed).count());
         assertEquals(31,
             outcomes.stream().filter(o -> o instanceof ClaimOutcome.AlreadyUsed).count());
@@ -867,7 +863,7 @@ class InMemorySingleUseTokenStoreTest {
       issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
       issue(store, BOB, SiblingRule.NONE, "b2").getOrThrow();
       assertTrue(store.find(PURPOSE, "k").isEmpty(), "the retired record was purged");
-      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      store.claim(stored(store, PURPOSE, "b1"), T0, SiblingRule.NONE);
       Instant later = T0.plusSeconds(5);
       BasicSingleUseToken reissued = record(PURPOSE, ALICE, "k", later, later.plus(TTL));
       store.issueReplacingOpen(ALICE, List.of(reissued), later,
@@ -913,5 +909,16 @@ class InMemorySingleUseTokenStoreTest {
       assertThrows(NullPointerException.class, () -> store.claim(stored, T0, null));
       assertEquals(SingleUseState.OPEN, state(store, "k"));
     }
+  }
+
+  /**
+   * The record stored under {@code lookupKey} now, as a caller reads it before it claims it:
+   * a claim always names a record read with {@code find} (RF08-D2).
+   */
+  private static <R extends SingleUseTokenRecord<R>> R stored(SingleUseTokenStore<R> store,
+                                                             TokenPurpose purpose,
+                                                             String lookupKey) {
+    return store.find(purpose, lookupKey)
+        .orElseThrow(() -> new AssertionError("no record stored under " + lookupKey));
   }
 }

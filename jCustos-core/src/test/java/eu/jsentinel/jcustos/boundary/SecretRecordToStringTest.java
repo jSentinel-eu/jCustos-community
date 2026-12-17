@@ -17,8 +17,6 @@
 package eu.jsentinel.jcustos.boundary;
 
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationService;
-import eu.jsentinel.jcustos.accountlifecycle.InMemoryEmailVerificationTokenStore;
-import eu.jsentinel.jcustos.accountlifecycle.InMemoryPasswordResetTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.JCustosNotification;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
 import eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore;
@@ -33,10 +31,12 @@ import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.OutboundCall;
 import eu.jsentinel.jcustos.credential.propagation.PassThroughStrategy;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -114,8 +114,9 @@ class SecretRecordToStringTest {
   void passwordResetIssuedTokenAndNotification() {
     List<JCustosNotification> delivered = new CopyOnWriteArrayList<>();
     PasswordResetService service = new PasswordResetService(
-        new InMemoryPasswordResetTokenStore(), new Sha256TokenHasher(),
-        new CredentialTestKit.RecordingAudit(), delivered::add);
+        new InMemorySingleUseTokenStore<>(), new Sha256TokenHasher(),
+        new CredentialTestKit.RecordingAudit(), delivered::add, TenantId.DEFAULT,
+        Clock.systemUTC());
 
     PasswordResetService.IssuedToken issued = service.request(ALICE, Duration.ofMinutes(15));
 
@@ -137,8 +138,9 @@ class SecretRecordToStringTest {
   void emailVerificationIssuedTokenAndNotification() {
     List<JCustosNotification> delivered = new CopyOnWriteArrayList<>();
     EmailVerificationService service = new EmailVerificationService(
-        new InMemoryEmailVerificationTokenStore(), new Sha256TokenHasher(),
-        new CredentialTestKit.RecordingAudit(), delivered::add);
+        new InMemorySingleUseTokenStore<>(), new Sha256TokenHasher(),
+        new CredentialTestKit.RecordingAudit(), delivered::add, TenantId.DEFAULT,
+        Clock.systemUTC());
 
     EmailVerificationService.IssuedToken issued =
         service.request(ALICE, "alice@example.org", Duration.ofHours(1));

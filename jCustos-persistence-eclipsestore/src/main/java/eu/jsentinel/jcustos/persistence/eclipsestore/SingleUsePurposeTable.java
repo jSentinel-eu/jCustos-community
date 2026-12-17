@@ -18,7 +18,6 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import eu.jsentinel.jcustos.credential.token.single.SingleUseState;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
-import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecords;
 import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 
 import java.time.Instant;
@@ -190,39 +189,6 @@ final class SingleUsePurposeTable {
     } else if (!wasOpen && isOpen) {
       closedCount--;
     }
-  }
-
-  /**
-   * Closes the given open records of this table: an expired one becomes
-   * {@link SingleUseState#EXPIRED}, any other {@link SingleUseState#RETIRED}, each with its
-   * version increased by one. Used for the write-through of the stores of the earlier
-   * interfaces, which do not know the record type.
-   *
-   * @param open the records to close; each stored in this table and still open
-   * @param now  the instant expiry is judged against
-   * @return the number of records retired
-   */
-  int close(List<? extends SingleUseTokenRecord<?>> open, Instant now) {
-    int retired = 0;
-    for (SingleUseTokenRecord<?> record : open) {
-      boolean expired = record.isExpiredAt(now);
-      replace(record, closed(record, expired ? SingleUseState.EXPIRED : SingleUseState.RETIRED));
-      if (!expired) {
-        retired++;
-      }
-    }
-    return retired;
-  }
-
-  /**
-   * The record in {@code target} state. Every record type of the single-use core is declared
-   * as {@code X implements SingleUseTokenRecord<X>}, so a record of {@code SingleUseTokenRecord<R>}
-   * is an {@code R}; the transition checks that only state and version change.
-   */
-  @SuppressWarnings("unchecked")
-  private static <R extends SingleUseTokenRecord<R>> SingleUseTokenRecord<?> closed(
-      SingleUseTokenRecord<R> record, SingleUseState target) {
-    return SingleUseTokenRecords.transition((R) record, target);
   }
 
   /**

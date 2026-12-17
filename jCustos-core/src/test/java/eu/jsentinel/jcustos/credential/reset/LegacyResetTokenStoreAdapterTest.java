@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.credential.reset;
 
+import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenRecord;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
@@ -103,8 +104,10 @@ class LegacyResetTokenStoreAdapterTest {
     SingleUseTokenStore<BasicSingleUseToken> store = adapter(new InMemoryResetTokenStore());
     issue(store, ALICE, "a1");
     issue(store, ALICE, "a2");
-    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(PURPOSE, "a2", T0, RULE));
-    assertInstanceOf(ClaimOutcome.Retired.class, store.claim(PURPOSE, "a1", T0, RULE));
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(stored(store, PURPOSE, "a2"), T0,
+        RULE));
+    assertInstanceOf(ClaimOutcome.Retired.class, store.claim(stored(store, PURPOSE, "a1"), T0,
+        RULE));
   }
 
   @Test
@@ -118,28 +121,32 @@ class LegacyResetTokenStoreAdapterTest {
         "a0", new byte[] {1}), "alice", T0, T0.plus(TTL), ResetTokenStatus.ISSUED, 1L));
 
     ClaimOutcome.Claimed<?> claimed = assertInstanceOf(ClaimOutcome.Claimed.class,
-        store.claim(PURPOSE, "a1", T0, RULE));
+        store.claim(stored(store, PURPOSE, "a1"), T0, RULE));
     assertEquals(1, claimed.retiredSiblings());
     assertEquals(SingleUseState.CONSUMED, stateOf(store, "a1"));
     assertEquals(1L, store.find(PURPOSE, "a1").orElseThrow().version());
     assertEquals(SingleUseState.RETIRED, stateOf(store, "a0"));
-    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, store.claim(PURPOSE, "a1", T0, RULE));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, store.claim(stored(store, PURPOSE, "a1"), T0,
+        RULE));
   }
 
   @Test
-  @DisplayName("a claim at or after the expiry is Expired; an unknown key or purpose is Unknown")
+  @DisplayName("a claim at or after the expiry is Expired; an unknown key or purpose finds no"
+      + " record")
   void expiryAndUnknown() {
     SingleUseTokenStore<BasicSingleUseToken> store = adapter(new InMemoryResetTokenStore());
     issue(store, ALICE, "a1");
-    assertInstanceOf(ClaimOutcome.Unknown.class, store.claim(PURPOSE, "nope", T0, RULE));
-    assertInstanceOf(ClaimOutcome.Unknown.class,
-        store.claim(TokenPurpose.EMAIL_VERIFICATION, "a1", T0, RULE));
+    // RF08-D2: a claim names a record read with find; an unknown key or purpose yields none.
+    assertTrue(store.find(PURPOSE, "nope").isEmpty());
+    assertTrue(store.find(TokenPurpose.EMAIL_VERIFICATION, "a1").isEmpty());
 
     Instant expiry = T0.plus(TTL);
     clock.advance(TTL);
-    assertInstanceOf(ClaimOutcome.Expired.class, store.claim(PURPOSE, "a1", expiry, RULE));
+    assertInstanceOf(ClaimOutcome.Expired.class, store.claim(stored(store, PURPOSE, "a1"), expiry,
+        RULE));
     assertEquals(SingleUseState.EXPIRED, stateOf(store, "a1"));
-    assertInstanceOf(ClaimOutcome.Expired.class, store.claim(PURPOSE, "a1", expiry, RULE));
+    assertInstanceOf(ClaimOutcome.Expired.class, store.claim(stored(store, PURPOSE, "a1"), expiry,
+        RULE));
   }
 
   @Test
@@ -155,7 +162,7 @@ class LegacyResetTokenStoreAdapterTest {
       Thread.ofPlatform().start(() -> {
         try {
           go.await();
-          outcomes.add(store.claim(PURPOSE, "a1", T0, RULE));
+          outcomes.add(store.claim(stored(store, PURPOSE, "a1"), T0, RULE));
         } catch (InterruptedException interrupted) {
           Thread.currentThread().interrupt();
         } finally {
@@ -211,5 +218,16 @@ class LegacyResetTokenStoreAdapterTest {
             T0.plus(TTL), SingleUseState.OPEN, 0L)), T0, RULE));
     assertThrows(IllegalArgumentException.class, () -> store.issueReplacingOpen(ALICE,
         List.of(open(ALICE, "g1"), open(ALICE, "g2")), T0, SiblingRule.RETIRE_ON_ISSUE));
+  }
+
+  /**
+   * The record stored under {@code lookupKey} now, as a caller reads it before it claims it:
+   * a claim always names a record read with {@code find} (RF08-D2).
+   */
+  private static <R extends SingleUseTokenRecord<R>> R stored(SingleUseTokenStore<R> store,
+                                                             TokenPurpose purpose,
+                                                             String lookupKey) {
+    return store.find(purpose, lookupKey)
+        .orElseThrow(() -> new AssertionError("no record stored under " + lookupKey));
   }
 }

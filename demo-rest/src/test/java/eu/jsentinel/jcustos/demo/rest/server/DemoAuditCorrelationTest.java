@@ -16,9 +16,9 @@
  */
 package eu.jsentinel.jcustos.demo.rest.server;
 
-import eu.jsentinel.jcustos.accountlifecycle.InMemoryPasswordResetTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.LoggingNotificationSender;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetService;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.AuditEnvelope;
 import eu.jsentinel.jcustos.audit.AuditQuery;
@@ -47,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -82,8 +83,9 @@ class DemoAuditCorrelationTest {
     DemoTokenStore tokens = new DemoTokenStore();
     DemoUserStore users = new DemoUserStore(PasswordHashingServices.defaults(),
         DemoUserStore.InsecureSeed.DEMO_ACCOUNTS_AND_ADMINISTRATOR);
-    PasswordResetService reset = new PasswordResetService(new InMemoryPasswordResetTokenStore(),
-        new Sha256TokenHasher(), audit, new LoggingNotificationSender());
+    PasswordResetService reset = new PasswordResetService(new InMemorySingleUseTokenStore<>(),
+        new Sha256TokenHasher(), audit, new LoggingNotificationSender(), TenantId.DEFAULT,
+            Clock.systemUTC());
     handlers = new DemoHandlers(users, tokens, new DemoDocumentStore(),
         new DemoOperationRegistry(),
         new DemoSubjectResolver(tokens, new DemoRolePermissionMapping()),

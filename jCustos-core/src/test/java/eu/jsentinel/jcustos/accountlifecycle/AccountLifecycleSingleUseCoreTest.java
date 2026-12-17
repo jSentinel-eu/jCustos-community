@@ -43,7 +43,6 @@ import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -52,7 +51,6 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -63,8 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * ER07-B.2: the password reset and the e-mail verification of the account lifecycle on the
  * single-use token core - acceptance criteria 1, 2, 3 and 6 of the ER07-B concept for families
- * B1 and B2, over the real {@link InMemorySingleUseTokenStore} and, for the constructors that
- * still take the old stores, over the real in-memory stores of the old interfaces. Real threads,
+ * B1 and B2, over the real {@link InMemorySingleUseTokenStore}. Real threads,
  * the real {@link Sha256TokenHasher}, a fixed clock.
  */
 @SuppressWarnings("deprecation")
@@ -246,48 +243,6 @@ class AccountLifecycleSingleUseCoreTest {
           events(PasswordResetRejected.class).getLast().reason());
     }
 
-    @Test
-    @DisplayName("over the old store: a displaced link is deleted and audited as UNKNOWN_SELECTOR")
-    void oldStoreKeepsItsBehaviour() throws InterruptedException {
-      InMemoryPasswordResetTokenStore old = new InMemoryPasswordResetTokenStore();
-      assertTrue(AccountLifecycleTokenStores.isAtomic(old));
-      PasswordResetService issuing = new PasswordResetService(old, new Sha256TokenHasher(),
-          audit, sender, TenantId.DEFAULT, clock, SuppliedTokenFormat.secureSource());
-      String first = issuing.request(ALICE, TTL).plainToken();
-      String second = issuing.request(ALICE, TTL).plainToken();
-      // The old record wants consumedAt strictly after createdAt.
-      PasswordResetService service = new PasswordResetService(old, new Sha256TokenHasher(),
-          audit, sender, TenantId.DEFAULT, Clock.fixed(T0.plusSeconds(1), ZoneOffset.UTC),
-          SuppliedTokenFormat.secureSource());
-
-      List<Optional<PasswordResetTokenRecord>> results = race(i -> service.consume(second));
-      assertEquals(1, results.stream().filter(Optional::isPresent).count());
-      assertTrue(service.consume(first).isEmpty());
-      assertTrue(events(PasswordResetRejected.class).stream().anyMatch(
-          event -> event.reason() == PasswordResetRejected.Reason.UNKNOWN_SELECTOR));
-      assertEquals(1, old.size(), "only the consumed record remains");
-    }
-
-    @Test
-    @DisplayName("over the old store the returned consumedAt is the stored one, also at the issue instant")
-    void oldStoreReturnsTheStoredConsumedAt() {
-      InMemoryPasswordResetTokenStore old = new InMemoryPasswordResetTokenStore();
-      PasswordResetService service = new PasswordResetService(old, new Sha256TokenHasher(),
-          audit, sender, TenantId.DEFAULT, steppingClock(), SuppliedTokenFormat.secureSource());
-      PasswordResetService.IssuedToken issued = service.request(ALICE, TTL);
-      PasswordResetTokenRecord consumed = service.consume(issued.plainToken()).orElseThrow();
-      assertEquals(old.findByHash(consumed.tokenHash()).orElseThrow().consumedAt(),
-          consumed.consumedAt(), "the answer carries the time the store recorded");
-
-      PasswordResetService frozen = new PasswordResetService(old, new Sha256TokenHasher(),
-          audit, sender, TenantId.DEFAULT, clock, SuppliedTokenFormat.secureSource());
-      PasswordResetTokenRecord atIssue =
-          frozen.consume(frozen.request(BOB, TTL).plainToken()).orElseThrow();
-      assertEquals(atIssue.createdAt().plusNanos(1), atIssue.consumedAt().orElseThrow(),
-          "a clock that did not move gives the old record one nanosecond");
-      assertEquals(old.findByHash(atIssue.tokenHash()).orElseThrow().consumedAt(),
-          atIssue.consumedAt());
-    }
   }
 
   @Nested
@@ -391,58 +346,6 @@ class AccountLifecycleSingleUseCoreTest {
           events(EmailVerificationRejected.class).getLast().reason());
       assertTrue(service(store).consume(plain).isPresent(), "the link still works at home");
     }
-
-    @Test
-    @DisplayName("over the old store: isAtomic, and a store that keeps the default is reported")
-    void oldStoreAtomicity() {
-      assertTrue(AccountLifecycleTokenStores.isAtomic(new InMemoryEmailVerificationTokenStore()));
-      assertFalse(AccountLifecycleTokenStores.isAtomic(
-          new ForwardingVerificationStore(new InMemoryEmailVerificationTokenStore())));
-      ForwardingVerificationStore old =
-          new ForwardingVerificationStore(new InMemoryEmailVerificationTokenStore());
-      String plain = new EmailVerificationService(old, new Sha256TokenHasher(), audit, sender,
-          TenantId.DEFAULT, clock, SuppliedTokenFormat.secureSource())
-          .request(ALICE, "alice@example.org", TTL).plainToken();
-      EmailVerificationService service = new EmailVerificationService(old,
-          new Sha256TokenHasher(), audit, sender, TenantId.DEFAULT,
-          Clock.fixed(T0.plusSeconds(1), ZoneOffset.UTC), SuppliedTokenFormat.secureSource());
-      assertTrue(service.consume(plain).isPresent(), "a store with the default still works");
-    }
-
-    @Test
-    @DisplayName("over the old store the returned consumedAt is the stored one")
-    void oldStoreReturnsTheStoredConsumedAt() {
-      InMemoryEmailVerificationTokenStore old = new InMemoryEmailVerificationTokenStore();
-      EmailVerificationService service = new EmailVerificationService(old,
-          new Sha256TokenHasher(), audit, sender, TenantId.DEFAULT, steppingClock(),
-          SuppliedTokenFormat.secureSource());
-      String plain = service.request(ALICE, "alice@example.org", TTL).plainToken();
-      EmailVerificationTokenRecord consumed = service.consume(plain).orElseThrow();
-      assertEquals(old.findByHash(consumed.tokenHash()).orElseThrow().consumedAt(),
-          consumed.consumedAt(), "the answer carries the time the store recorded");
-    }
-  }
-
-  /** A clock that moves one millisecond with every reading, as a busy server's would. */
-  private static Clock steppingClock() {
-    return new Clock() {
-      private final AtomicLong ticks = new AtomicLong();
-
-      @Override
-      public ZoneId getZone() {
-        return ZoneOffset.UTC;
-      }
-
-      @Override
-      public Clock withZone(ZoneId zone) {
-        return this;
-      }
-
-      @Override
-      public Instant instant() {
-        return T0.plusMillis(ticks.getAndIncrement());
-      }
-    };
   }
 
   private static <T> TokenRequestRefusal refusal(Result<T, TokenRequestRefusal> result) {
@@ -500,45 +403,6 @@ class AccountLifecycleSingleUseCoreTest {
     @Override
     public void send(JCustosNotification notification) {
       received.add(notification);
-    }
-  }
-
-  /**
-   * A real store that implements only the abstract methods of the old interface - by
-   * forwarding them to the real in-memory store - and keeps the default of
-   * {@code replaceForSubject}, like a store written before 00.84.30.
-   */
-  private static final class ForwardingVerificationStore implements EmailVerificationTokenStore {
-
-    private final InMemoryEmailVerificationTokenStore real;
-
-    private ForwardingVerificationStore(InMemoryEmailVerificationTokenStore real) {
-      this.real = real;
-    }
-
-    @Override
-    public Optional<EmailVerificationTokenRecord> findByHash(String tokenHash) {
-      return real.findByHash(tokenHash);
-    }
-
-    @Override
-    public void save(EmailVerificationTokenRecord record) {
-      real.save(record);
-    }
-
-    @Override
-    public boolean markConsumed(String tokenHash, Instant at) {
-      return real.markConsumed(tokenHash, at);
-    }
-
-    @Override
-    public int deleteBySubject(TenantId tenant, SubjectId subjectId) {
-      return real.deleteBySubject(tenant, subjectId);
-    }
-
-    @Override
-    public int purgeExpired(Instant now) {
-      return real.purgeExpired(now);
     }
   }
 }

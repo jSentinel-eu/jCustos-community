@@ -26,7 +26,10 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
 import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
+import eu.jsentinel.jcustos.credential.token.single.SingleUseState;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import eu.jsentinel.jcustos.util.json.BoundedJson;
@@ -232,6 +235,38 @@ class RestSecondFactorTokensTest {
     }
     assertTrue(store.find(RestSecondFactorTokens.FAILURE_PURPOSE, RestSecondFactorTokens
         .failureKey(pending.lookupKey(), RestSecondFactorTokens.MAX_FAILURES + 1)).isEmpty());
+  }
+
+  /**
+   * RF08-D2: a used-up token is closed by claiming the record the pending sign-in was read
+   * from, never by its lookup key. Here the token expires, is purged and its lookup key is
+   * issued again before the failure that uses it up is reported: a claim by key would consume
+   * the newer record, which nobody presented.
+   */
+  @Test
+  @DisplayName("RF08: using up a token claims the record it was read from; a record issued"
+      + " again under its key stays open")
+  void burn_claimsTheVerifiedRecordNotTheKey() {
+    RestSecondFactorTokens tokens = tokens(TenantId.DEFAULT);
+    String token = plain(success(tokens.issue(ALICE, null)));
+    RestSecondFactorTokens.Pending pending = success(tokens.peek(token));
+    String key = pending.lookupKey();
+
+    clock.advance(RestSecondFactorTokens.DEFAULT_TTL.plusSeconds(1));
+    Instant now = clock.instant();
+    assertEquals(1, store.purgeExpired(now), "the expired token was purged");
+    TokenOwner owner = new TokenOwner(TenantId.DEFAULT, ALICE.value());
+    BasicSingleUseToken reissued = new BasicSingleUseToken(RestSecondFactorTokens.PURPOSE, owner,
+        key, new byte[] {1, 2, 3}, now, now.plus(RestSecondFactorTokens.DEFAULT_TTL),
+        SingleUseState.OPEN, 0L);
+    store.issueReplacingOpen(owner, List.of(reissued), now, SiblingRule.NONE).getOrThrow();
+
+    assertTrue(tokens.recordFailure(pending, ProofMethod.TOTP, "totp/rejected", null),
+        "an expired pending sign-in is used up");
+
+    assertEquals(SingleUseState.OPEN,
+        store.find(RestSecondFactorTokens.PURPOSE, key).orElseThrow().state(),
+        "the record issued again under the key was not consumed");
   }
 
   @Test

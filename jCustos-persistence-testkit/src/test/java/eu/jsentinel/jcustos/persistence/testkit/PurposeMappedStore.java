@@ -37,7 +37,7 @@ import java.util.function.BiFunction;
 
 /**
  * Runs {@link SingleUseTokenStoreContract} against a store that keeps one fixed purpose - the
- * adapters of the old token-store interfaces (ER07-B.2). The contract issues and claims
+ * adapter of the {@code ResetTokenStore} interface (ER07-B.2). The contract issues and claims
  * {@link SingleUseTokenStoreContract#PURPOSE}; this wrapper hands those calls to the store under
  * test with its own purpose and maps the records back. Every other purpose passes unchanged, so
  * the store sees {@link SingleUseTokenStoreContract#OTHER_PURPOSE} as a purpose it does not keep.

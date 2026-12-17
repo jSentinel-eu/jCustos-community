@@ -18,7 +18,8 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenRecord;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.audit.AuditEnvelope;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
@@ -153,7 +154,10 @@ class LegacyStorageCompatibilityTest {
       storage.auditEventStore().append(TenantId.DEFAULT,
           new LoginFailed(later, "user-correlated", "192.0.2.98", "bad-credentials"),
           CORRELATION_ID);
-      assertTrue(storage.passwordResetTokenStore().markConsumed("pr-hash-open", later));
+      // RF08-D3: the earlier reset table has no store any more; its link of the fixture has
+      // expired long ago, so the single-use store of the purpose leaves it where it is
+      assertTrue(storage.singleUseTokenStore(BasicSingleUseToken.class)
+          .find(TokenPurpose.PASSWORD_RESET_SUBJECT, "pr-hash-open").isEmpty());
       assertTrue(storage.apiKeyStore().markUsed("ak-hash-1", later));
     }
 
@@ -182,8 +186,8 @@ class LegacyStorageCompatibilityTest {
       assertEquals(CORRELATION_ID, audit.get(5).correlationId(),
           "the correlation id of an envelope appended after the upgrade survives the restart");
       assertNull(audit.get(0).correlationId(), "a legacy envelope still loads without one");
-      assertTrue(reopened.passwordResetTokenStore().findByHash("pr-hash-open")
-          .orElseThrow().isConsumed());
+      assertFalse(reopened.tables().passwordResetTokens.get("pr-hash-open").isConsumed(),
+          "an expired link of the earlier table is neither moved nor changed");
       assertEquals(Optional.of(later),
           reopened.apiKeyStore().findByHash("ak-hash-1").orElseThrow().lastUsedAt());
     }
@@ -240,16 +244,17 @@ class LegacyStorageCompatibilityTest {
     assertTrue(storage.rememberMeTokenStore().findRotated("rm-hash-alice").isEmpty());
 
     // password-reset tokens: one open, one consumed
-    PasswordResetTokenStore reset = storage.passwordResetTokenStore();
-    assertEquals(Optional.of(new PasswordResetTokenRecord("pr-hash-open", TenantId.DEFAULT, ALICE,
-        T0, T0.plusSeconds(900), Optional.empty())), reset.findByHash("pr-hash-open"));
+    // (RF08-D3: read from the earlier table itself; its store was removed)
+    assertEquals(new PasswordResetTokenRecord("pr-hash-open", TenantId.DEFAULT, ALICE,
+        T0, T0.plusSeconds(900), Optional.empty()),
+        storage.tables().passwordResetTokens.get("pr-hash-open"));
     assertEquals(Optional.of(T0.plusSeconds(30)),
-        reset.findByHash("pr-hash-used").orElseThrow().consumedAt());
+        storage.tables().passwordResetTokens.get("pr-hash-used").consumedAt());
 
     // email-verification token
-    assertEquals(Optional.of(new EmailVerificationTokenRecord("ev-hash-open", TenantId.DEFAULT,
-            ALICE, "alice@example.org", T0, T0.plusSeconds(86_400), Optional.empty())),
-        storage.emailVerificationTokenStore().findByHash("ev-hash-open"));
+    assertEquals(new EmailVerificationTokenRecord("ev-hash-open", TenantId.DEFAULT,
+            ALICE, "alice@example.org", T0, T0.plusSeconds(86_400), Optional.empty()),
+        storage.tables().emailVerificationTokens.get("ev-hash-open"));
 
     // api keys, in insertion order; the second one revoked
     List<ApiKeyRecord> keys = storage.apiKeyStore().listBySubject(TenantId.DEFAULT, ALICE);

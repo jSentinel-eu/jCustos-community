@@ -18,9 +18,7 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationToken;
 import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.EmailVerificationTokenStore;
 import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenRecord;
-import eu.jsentinel.jcustos.accountlifecycle.PasswordResetTokenStore;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
 import eu.jsentinel.jcustos.credential.token.single.ClaimOutcome;
@@ -33,6 +31,7 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -47,13 +46,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * ER07-B.3, decision ER07-B-2 a as refined after the review: the open tokens of the earlier
- * account-lifecycle tables are moved, not copied, into the single-use tables - lazily, when a
- * single-use store first works on their purpose - and the stores of the earlier interfaces
- * write through, so that a link is never redeemable once through each store (CWE-613,
- * CWE-640). The storage runs on the system clock; the tokens are issued relative to it.
+ * account-lifecycle tables of a storage written before 00.86.00 are moved, not copied, into the
+ * single-use tables - lazily, when a single-use store first works on their purpose - so that a
+ * link is never open in both tables (CWE-613, CWE-640). Since RF08-D3 the earlier tables have
+ * no store of their own; the tests write them the way an earlier release left them and open
+ * the storage again. The storage runs on the system clock; the tokens are issued relative to
+ * it.
  */
-@SuppressWarnings("deprecation")
-@DisplayName("ER07-B.3 — earlier token stores and the single-use store never both honour a link")
+@DisplayName("ER07-B.3 — the open tokens of the earlier tables are moved once, never copied")
 class EarlierTokenStoreBridgeTest extends EclipseStoreContractTestBase {
 
   private static final TokenPurpose RESET = TokenPurpose.PASSWORD_RESET_SUBJECT;
@@ -69,6 +69,24 @@ class EarlierTokenStoreBridgeTest extends EclipseStoreContractTestBase {
   private PasswordResetTokenRecord earlierReset(String hash, SubjectId subject) {
     return new PasswordResetTokenRecord(hash, TenantId.DEFAULT, subject, issuedAt, expiresAt,
         Optional.empty());
+  }
+
+  /**
+   * Writes {@code record} into the earlier password-reset table, as a release before 00.86.00
+   * left it, and opens the storage again: only an opened storage notices pending tokens.
+   */
+  private EclipseStoreJCustosStorage withEarlierReset(EclipseStoreJCustosStorage target, Path dir,
+                                                      int maxEntries,
+                                                      PasswordResetTokenRecord record) {
+    target.update(() -> target.tables().passwordResetTokens.put(record.tokenHash(), record));
+    target.close();
+    return EclipseStoreJCustosStorage.openAt(dir, maxEntries);
+  }
+
+  private void reopenWithEarlierReset(PasswordResetTokenRecord record) {
+    storage.update(() -> storage.tables().passwordResetTokens.put(record.tokenHash(), record));
+    storage.close();
+    storage = EclipseStoreJCustosStorage.openAt(tempDir);
   }
 
   private SingleUseTokenStore<BasicSingleUseToken> resets() {
@@ -88,114 +106,64 @@ class EarlierTokenStoreBridgeTest extends EclipseStoreContractTestBase {
   @DisplayName("opening moves nothing and creates no purpose table; the first use of the"
       + " purpose moves the open token, which leaves the earlier table")
   void openTokenIsMovedLazilyNotCopied() {
-    storage.passwordResetTokenStore().save(earlierReset("h-alice", ALICE));
-    storage.close();
-    storage = EclipseStoreJCustosStorage.openAt(tempDir);
+    reopenWithEarlierReset(earlierReset("h-alice", ALICE));
     assertEquals(0, storage.tables().singleUseTokens.size(),
         "opening alone stores no purpose table, so V00.85.00 can still open the storage");
-    assertTrue(storage.passwordResetTokenStore().findByHash("h-alice").isPresent());
+    assertTrue(storage.tables().passwordResetTokens.containsKey("h-alice"));
 
     BasicSingleUseToken moved = resets().find(RESET, "h-alice").orElseThrow();
 
     assertEquals(SingleUseState.OPEN, moved.state());
     assertEquals(ALICE_OWNER, moved.owner());
-    assertTrue(storage.passwordResetTokenStore().findByHash("h-alice").isEmpty(),
+    assertFalse(storage.tables().passwordResetTokens.containsKey("h-alice"),
         "moved, not copied: the earlier table no longer holds the open token");
-    assertFalse(storage.passwordResetTokenStore().markConsumed("h-alice", now()),
-        "the earlier store cannot redeem it any more");
-    assertInstanceOf(ClaimOutcome.Claimed.class, resets().claim(RESET, "h-alice", now(), RULE));
+    assertInstanceOf(ClaimOutcome.Claimed.class, resets().claim(moved, now(), RULE));
     assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
-        resets().claim(RESET, "h-alice", now(), RULE));
+        resets().claim(resets().find(RESET, "h-alice").orElseThrow(), now(), RULE));
   }
 
   @Test
-  @DisplayName("a link consumed through the earlier store before the move is refused by the"
-      + " single-use store")
-  void consumedThroughEarlierStoreIsNeverMoved() {
-    PasswordResetTokenStore earlier = storage.passwordResetTokenStore();
-    earlier.save(earlierReset("h-alice", ALICE));
-    assertTrue(earlier.markConsumed("h-alice", now()));
+  @DisplayName("a link consumed before the update is never moved and stays refused")
+  void consumedEarlierTokenIsNeverMoved() {
+    reopenWithEarlierReset(new PasswordResetTokenRecord("h-alice", TenantId.DEFAULT, ALICE,
+        issuedAt, expiresAt, Optional.of(issuedAt.plusSeconds(1))));
 
-    assertInstanceOf(ClaimOutcome.Unknown.class, resets().claim(RESET, "h-alice", now(), RULE));
+    assertTrue(resets().find(RESET, "h-alice").isEmpty(), "nothing to claim");
     assertNull(storage.tables().singleUseTokens.get(RESET.name()), "nothing open was moved");
+    assertTrue(storage.tables().passwordResetTokens.get("h-alice").isConsumed(),
+        "the consumed record stays where it was");
   }
 
   @Test
-  @DisplayName("a link displaced through the earlier store after the move is refused by the"
-      + " single-use store, and the new link moves on the next use")
-  void displacedThroughEarlierStoreIsRefused() {
-    PasswordResetTokenStore earlier = storage.passwordResetTokenStore();
-    earlier.save(earlierReset("h-alice-1", ALICE));
-    assertTrue(resets().find(RESET, "h-alice-1").isPresent(), "moved");
-
-    // the application rolls its wiring back to the earlier store and requests a new link
-    assertTrue(earlier.replaceForSubject(earlierReset("h-alice-2", ALICE)).isSuccess());
-
-    assertInstanceOf(ClaimOutcome.Retired.class, resets().claim(RESET, "h-alice-1", now(), RULE),
-        "the displaced link is retired in the single-use table, too");
-    assertInstanceOf(ClaimOutcome.Claimed.class, resets().claim(RESET, "h-alice-2", now(), RULE),
-        "the link of the earlier store moved on the next use and is redeemed once");
-    assertTrue(earlier.findByHash("h-alice-2").isEmpty());
-  }
-
-  @Test
-  @DisplayName("deleting a subject's links through the earlier store retires them in the"
-      + " single-use table")
-  void deletedThroughEarlierStoreIsRefused() {
-    SingleUseTokenStore<BasicSingleUseToken> resets = resets();
-    resets.issueReplacingOpen(ALICE_OWNER, List.of(token(ALICE_OWNER, "k-alice")), now(), RULE)
-        .getOrThrow();
-
-    storage.passwordResetTokenStore().deleteBySubject(TenantId.DEFAULT, ALICE);
-
-    assertEquals(SingleUseState.RETIRED, resets.find(RESET, "k-alice").orElseThrow().state());
-    assertInstanceOf(ClaimOutcome.Retired.class, resets.claim(RESET, "k-alice", now(), RULE));
-  }
-
-  @Test
-  @DisplayName("a lookup key consumed through the earlier store is closed in the single-use"
-      + " table")
-  void consumedThroughEarlierStoreClosesTheSameKey() {
-    SingleUseTokenStore<BasicSingleUseToken> resets = resets();
-    resets.issueReplacingOpen(ALICE_OWNER, List.of(token(ALICE_OWNER, "k-alice")), now(), RULE)
-        .getOrThrow();
-    // the same link reaches the earlier table, as a wiring that writes both would leave it
-    PasswordResetTokenStore earlier = storage.passwordResetTokenStore();
-    earlier.save(earlierReset("k-alice", ALICE));
-
-    assertTrue(earlier.markConsumed("k-alice", now()));
-
-    assertInstanceOf(ClaimOutcome.Retired.class, resets.claim(RESET, "k-alice", now(), RULE),
-        "redeemed once through the earlier store, never again through the single-use store");
-  }
-
-  @Test
-  @DisplayName("a link redeemed through the single-use store is refused by the earlier store")
-  void consumedThroughSingleUseStoreIsRefusedByEarlierStore() {
-    EmailVerificationTokenStore earlier = storage.emailVerificationTokenStore();
-    earlier.save(new EmailVerificationTokenRecord("h-erin", TenantId.DEFAULT,
-        new SubjectId("erin"), "erin@example.test", issuedAt, expiresAt, Optional.empty()));
+  @DisplayName("a moved verification link is redeemed once and has left the earlier table")
+  void movedVerificationIsRedeemedOnce() {
+    EmailVerificationTokenRecord erin = new EmailVerificationTokenRecord("h-erin",
+        TenantId.DEFAULT, new SubjectId("erin"), "erin@example.test", issuedAt, expiresAt,
+        Optional.empty());
+    storage.update(() -> storage.tables().emailVerificationTokens.put("h-erin", erin));
+    storage.close();
+    storage = EclipseStoreJCustosStorage.openAt(tempDir);
     SingleUseTokenStore<EmailVerificationToken> verifications =
         storage.singleUseTokenStore(EmailVerificationToken.class);
 
-    assertInstanceOf(ClaimOutcome.Claimed.class,
-        verifications.claim(VERIFY, "h-erin", now(), RULE));
+    EmailVerificationToken moved = verifications.find(VERIFY, "h-erin").orElseThrow();
+    assertInstanceOf(ClaimOutcome.Claimed.class, verifications.claim(moved, now(), RULE));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, verifications.claim(moved, now(), RULE));
 
-    assertTrue(earlier.findByHash("h-erin").isEmpty());
-    assertFalse(earlier.markConsumed("h-erin", now()), "a wiring rolled back cannot redeem it");
+    assertFalse(storage.tables().emailVerificationTokens.containsKey("h-erin"));
   }
 
   @Test
   @DisplayName("a view of another record type does not move the earlier tokens")
   void viewOfAnotherTypeDoesNotMove() {
-    storage.passwordResetTokenStore().save(earlierReset("h-alice", ALICE));
+    reopenWithEarlierReset(earlierReset("h-alice", ALICE));
     SingleUseTokenStore<EmailVerificationToken> other =
         storage.singleUseTokenStore(EmailVerificationToken.class);
 
     assertTrue(other.find(RESET, "h-alice").isEmpty());
 
-    assertTrue(storage.passwordResetTokenStore().findByHash("h-alice").isPresent(),
-        "left with the store that can represent it");
+    assertTrue(storage.tables().passwordResetTokens.containsKey("h-alice"),
+        "left in the table that can represent it");
     assertTrue(storage.earlierTokensPending(RESET));
     assertTrue(resets().find(RESET, "h-alice").isPresent(), "the right view moves it");
     assertFalse(storage.earlierTokensPending(RESET));
@@ -205,26 +173,30 @@ class EarlierTokenStoreBridgeTest extends EclipseStoreContractTestBase {
   @DisplayName("tokens without room are withdrawn, counted apart from those that cannot be"
       + " represented")
   void withdrawnTokensAreCountedByCause() {
-    EclipseStoreJCustosStorage small = boundedStorage(1);
+    Path dir = tempDir.resolve("small");
+    EclipseStoreJCustosStorage small = EclipseStoreJCustosStorage.openAt(dir, 1);
     small.singleUseTokenStore(BasicSingleUseToken.class).issueReplacingOpen(TokenOwner.of("bob"),
         List.of(token(TokenOwner.of("bob"), "k-bob")), now(), RULE).getOrThrow();
-    small.passwordResetTokenStore().save(earlierReset("h-alice", ALICE));
+    small = withEarlierReset(small, dir, 1, earlierReset("h-alice", ALICE));
+    try {
+      EclipseStoreJCustosStorage full = small;
+      assertEquals(new EclipseStoreJCustosStorage.SingleUseAdoption(0, 1, 0),
+          full.write(() -> full.moveEarlierTokens(RESET, BasicSingleUseToken.class)));
+      assertFalse(full.tables().passwordResetTokens.containsKey("h-alice"),
+          "withdrawn: open in neither table");
+      assertTrue(full.singleUseTokenStore(BasicSingleUseToken.class)
+          .find(RESET, "h-alice").isEmpty());
 
-    EclipseStoreJCustosStorage.SingleUseAdoption full = small.write(
-        () -> small.moveEarlierTokens(RESET, BasicSingleUseToken.class));
-
-    assertEquals(new EclipseStoreJCustosStorage.SingleUseAdoption(0, 1, 0), full);
-    assertTrue(small.passwordResetTokenStore().findByHash("h-alice").isEmpty(),
-        "withdrawn: open in neither table");
-    assertTrue(small.singleUseTokenStore(BasicSingleUseToken.class)
-        .find(RESET, "h-alice").isEmpty());
-
-    small.passwordResetTokenStore().save(earlierReset("k-bob", new SubjectId("bob")));
-    assertEquals(new EclipseStoreJCustosStorage.SingleUseAdoption(0, 0, 1),
-        small.write(() -> small.moveEarlierTokens(RESET, BasicSingleUseToken.class)),
-        "a key the single-use table holds already is not represented twice");
-    assertEquals(EclipseStoreJCustosStorage.SingleUseAdoption.NONE,
-        small.write(() -> small.moveEarlierTokens(RESET, BasicSingleUseToken.class)),
-        "nothing pending");
+      small = withEarlierReset(full, dir, 1, earlierReset("k-bob", new SubjectId("bob")));
+      EclipseStoreJCustosStorage taken = small;
+      assertEquals(new EclipseStoreJCustosStorage.SingleUseAdoption(0, 0, 1),
+          taken.write(() -> taken.moveEarlierTokens(RESET, BasicSingleUseToken.class)),
+          "a key the single-use table holds already is not represented twice");
+      assertEquals(EclipseStoreJCustosStorage.SingleUseAdoption.NONE,
+          taken.write(() -> taken.moveEarlierTokens(RESET, BasicSingleUseToken.class)),
+          "nothing pending");
+    } finally {
+      small.close();
+    }
   }
 }

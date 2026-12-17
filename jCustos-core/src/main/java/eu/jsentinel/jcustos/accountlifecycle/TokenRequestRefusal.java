@@ -64,7 +64,7 @@ public sealed interface TokenRequestRefusal
    * (CWE-770). The store's other records stay untouched.
    *
    * @param code the store's capacity-exceeded code, e.g.
-   *             {@code accountlifecycle/password-reset-token-store-capacity-exceeded}
+   *             {@code credential/single-use-token-store-capacity-exceeded}
    * @since 00.84.30
    */
   @ExperimentalJCustosApi
