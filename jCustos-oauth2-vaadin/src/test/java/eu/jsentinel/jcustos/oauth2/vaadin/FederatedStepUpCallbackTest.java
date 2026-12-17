@@ -181,6 +181,7 @@ class FederatedStepUpCallbackTest {
 
     Routes routes = new Routes();
     routes.getRoutes().addAll(List.of(CallbackView.class, NoFactsCallbackView.class,
+        UnbindingCallbackView.class,
         LandingView.class, ErrorLandingView.class, TargetView.class, OtherTargetView.class));
     MockVaadin.setup(MockedUI::new, new PlainSessionServlet(routes));
     session = VaadinSession.getCurrent();
@@ -624,6 +625,90 @@ class FederatedStepUpCallbackTest {
         "the page is sent to " + redirect);
   }
 
+  @Test
+  @DisplayName("RF16: redirect with a challenge sends the browser and remembers the challenge for the audit")
+  void redirectWithChallenge_setsTheLocation() {
+    login("alice", "pwd");
+    UI ui = UI.getCurrent();
+    ui.getInternals().dumpPendingJavaScriptInvocations();
+
+    URI redirect = stepUp.redirect(ui, StartRequestParams.empty().withAcrValues("phr"), RETURN,
+        new FederatedStepUp.Challenge("TargetView", "HARDWARE")).getOrThrow();
+
+    assertTrue(ui.getInternals().dumpPendingJavaScriptInvocations().stream()
+            .anyMatch(invocation -> invocation.getInvocation().getParameters()
+                .contains(redirect.toString())),
+        "the page is sent to " + redirect);
+    answer("alice", "phr", query(redirect));
+    assertEquals("HARDWARE", audit.single(StepUpSatisfied.class).method());
+  }
+
+  @Test
+  @DisplayName("a refused redirect with a challenge leaves the page where it is")
+  void redirectWithChallenge_refused_staysPut() {
+    login("alice", "pwd");
+    UI ui = UI.getCurrent();
+    ui.getInternals().dumpPendingJavaScriptInvocations();
+
+    Result<URI, String> refused = stepUp.redirect(ui,
+        StartRequestParams.empty().withPrompt(AuthorizationCodeFlow.Prompt.NONE), RETURN,
+        new FederatedStepUp.Challenge("TargetView", "HARDWARE"));
+
+    assertEquals("prompt=none cannot step up a login", refused.fold(ok -> "", e -> e));
+    assertTrue(ui.getInternals().dumpPendingJavaScriptInvocations().isEmpty(),
+        "nothing happened");
+  }
+
+  @Test
+  @DisplayName("every step-up carries a nonce of its own")
+  void eachStepUp_hasItsOwnNonce() {
+    login("alice", "pwd");
+
+    String first = query(stepUp.begin(StartRequestParams.empty(), RETURN).getOrThrow())
+        .get("nonce");
+    String second = query(stepUp.begin(StartRequestParams.empty(), "b4-other").getOrThrow())
+        .get("nonce");
+
+    assertNotEquals(first, second, "a predictable nonce would not bind the token to its request");
+    assertTrue(second.length() > FederatedStepUp.NONCE_PREFIX.length() + 40,
+        "32 random bytes after the prefix: " + second);
+  }
+
+  @Test
+  @DisplayName("a remembered return location Vaadin cannot read leads to the success target, never elsewhere")
+  void unreadableReturnLocation_forwardsToTheSuccessTarget() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(
+        StartRequestParams.empty().withAcrValues("phr"), RETURN).getOrThrow());
+    FederatedStepUp.Pending waiting =
+        (FederatedStepUp.Pending) session.getAttribute(FederatedStepUp.SESSION_ATTRIBUTE);
+    Instant now = Instant.now();
+    waiting.add(request.get("state"), new FederatedStepUp.Entry(issuer, "alice", "alice",
+        "b4-target/../admin", now, null, null), now);
+    session.setAttribute(FederatedStepUp.SESSION_ATTRIBUTE, waiting);
+
+    answer("alice", "phr", request);
+
+    assertInstanceOf(LandingView.class, activeView());
+    assertEquals(Optional.of("phr"), VaadinFederatedLogin.current().orElseThrow().acr());
+  }
+
+  @Test
+  @DisplayName("RF16: a step-up whose facts could not be recorded is not audited as satisfied")
+  void factsNotRecorded_noStepUpSatisfied() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(
+        StartRequestParams.empty().withAcrValues("phr"), RETURN).getOrThrow());
+    idp.withIdTokenClaims(claims("alice", "phr", request.get("nonce")));
+
+    UI.getCurrent().navigate("b4-callback-unbinding?code=auth-code&state=" + request.get("state"));
+
+    assertInstanceOf(TargetView.class, activeView(), "the step-up still returns to its route");
+    assertTrue(audit.all(StepUpSatisfied.class).isEmpty(),
+        "without recorded facts nothing was satisfied: " + audit.events());
+    assertTrue(VaadinFederatedLogin.current().isEmpty());
+  }
+
   // ── helpers ────────────────────────────────────────────────────
 
   /**
@@ -738,6 +823,27 @@ class FederatedStepUpCallbackTest {
 
     @Override protected void onTokens(CallbackResult result) {
       SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    }
+
+    @Override protected String successTarget() {
+      return "b4-landing";
+    }
+
+    @Override protected String errorTarget() {
+      return "b4-error";
+    }
+  }
+
+  /** A callback that validates the token and then lets go of the subject, so no facts are recorded. */
+  @Route("b4-callback-unbinding")
+  public static class UnbindingCallbackView extends AbstractOAuth2CallbackView {
+    @Override protected AuthorizationCodeFlow flow() {
+      return flow;
+    }
+
+    @Override protected void onTokens(CallbackResult result) {
+      validateIdToken(result, validator, issuer, CLIENT_ID);
+      SubjectStores.subjectStore().deleteCurrentSubject(String.class);
     }
 
     @Override protected String successTarget() {

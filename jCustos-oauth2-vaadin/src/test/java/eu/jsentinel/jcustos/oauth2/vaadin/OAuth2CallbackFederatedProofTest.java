@@ -41,6 +41,8 @@ import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
 import eu.jsentinel.jcustos.jwt.api.JoseHeader;
 import eu.jsentinel.jcustos.jwt.api.ValidatedJwt;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceStoreRefusal;
 import eu.jsentinel.jcustos.oauth2.HttpAuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.HttpTokenEndpointClient;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
@@ -149,7 +151,8 @@ class OAuth2CallbackFederatedProofTest {
     CallbackView.token = null;
 
     Routes routes = new Routes();
-    routes.getRoutes().addAll(List.of(CallbackView.class, LandingView.class, ErrorLandingView.class));
+    routes.getRoutes().addAll(List.of(CallbackView.class, DefaultClockCallbackView.class,
+        LandingView.class, ErrorLandingView.class));
     MockVaadin.setup(MockedUI::new, new PlainSessionServlet(routes));
     session = VaadinSession.getCurrent();
   }
@@ -279,6 +282,51 @@ class OAuth2CallbackFederatedProofTest {
     assertFalse(log.contains("store down"), "no exception message in the log: " + log);
   }
 
+  @Test
+  @DisplayName("without an own assurance clock the record is dated by the UTC system clock")
+  void defaultAssuranceClock_isTheSystemClock() {
+    VaadinAuthenticationAssurance.useStore(store);
+    CallbackView.token = idToken("loa2", List.of("pwd"), Optional.of(AUTH_TIME));
+    Instant before = Instant.now();
+
+    String log = navigateCapturingLog("b3-proof/default-clock-callback");
+
+    assertInstanceOf(LandingView.class, activeView());
+    assertEquals(AUTH_TIME, federatedProof().at(), "the proof keeps the provider's auth_time");
+    Instant updatedAt = VaadinAuthenticationAssurance.current().orElseThrow().updatedAt();
+    assertFalse(updatedAt.isBefore(before), "dated now, not " + updatedAt);
+    assertFalse(updatedAt.isAfter(Instant.now()), "dated now, not " + updatedAt);
+    assertFalse(log.contains(NOT_RECORDED), log);
+  }
+
+  @Test
+  @DisplayName("a proof the store refuses is logged with the refusal's code and never undoes the login")
+  void storeRefusalIsLoggedWithItsCode() {
+    InMemoryAuthenticationAssuranceStore real = new InMemoryAuthenticationAssuranceStore();
+    // a real store that refuses every proof (JDK dynamic proxy, no mocking framework)
+    AuthenticationAssuranceStore refusing = (AuthenticationAssuranceStore) Proxy.newProxyInstance(
+        AuthenticationAssuranceStore.class.getClassLoader(),
+        new Class<?>[] {AuthenticationAssuranceStore.class},
+        (proxy, method, args) -> {
+          if (method.getName().equals("recordProof")) {
+            return Result.failure(new AssuranceStoreRefusal.SubjectMismatch());
+          }
+          try {
+            return method.invoke(real, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+    VaadinAuthenticationAssurance.useStore(refusing);
+    CallbackView.token = idToken("loa2", List.of("pwd"), Optional.of(AUTH_TIME));
+
+    String log = navigateCapturingLog();
+
+    assertInstanceOf(LandingView.class, activeView(), "the login proceeds");
+    assertTrue(VaadinFederatedLogin.current().isPresent());
+    assertTrue(log.contains(NOT_RECORDED + " (assurance/subject-mismatch)"), log);
+  }
+
   // ── helpers ────────────────────────────────────────────────────
 
   private AuthenticationProof federatedProof() {
@@ -289,12 +337,16 @@ class OAuth2CallbackFederatedProofTest {
   }
 
   private String navigateCapturingLog() {
+    return navigateCapturingLog("b3-proof/callback");
+  }
+
+  private String navigateCapturingLog(String route) {
     String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
     PrintStream original = System.err;
     ByteArrayOutputStream captured = new ByteArrayOutputStream();
     System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
     try {
-      UI.getCurrent().navigate("b3-proof/callback?code=auth-code&state=" + state);
+      UI.getCurrent().navigate(route + "?code=auth-code&state=" + state);
     } finally {
       System.setErr(original);
     }
@@ -335,6 +387,27 @@ class OAuth2CallbackFederatedProofTest {
 
     @Override protected Clock assuranceClock() {
       return Clock.fixed(CALLBACK_TIME, ZoneOffset.UTC);
+    }
+
+    @Override protected String successTarget() {
+      return "b3-proof/landing";
+    }
+
+    @Override protected String errorTarget() {
+      return "b3-proof/error";
+    }
+  }
+
+  /** The same callback route with the default assurance clock. */
+  @Route("b3-proof/default-clock-callback")
+  public static class DefaultClockCallbackView extends AbstractOAuth2CallbackView {
+    @Override protected AuthorizationCodeFlow flow() {
+      return flow;
+    }
+
+    @Override protected void onTokens(CallbackResult result) {
+      SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+      recordFederatedLogin(CallbackView.token);
     }
 
     @Override protected String successTarget() {

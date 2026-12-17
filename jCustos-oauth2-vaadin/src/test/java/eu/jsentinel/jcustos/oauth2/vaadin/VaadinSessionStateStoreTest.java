@@ -106,6 +106,45 @@ class VaadinSessionStateStoreTest {
     }
   }
 
+  @Test
+  @DisplayName("JS-SEC-078: an expired state is dropped on bind even below the bound")
+  void expiredDroppedBelowTheBound() {
+    InMemoryVaadinSession session = new InMemoryVaadinSession();
+    com.vaadin.flow.server.VaadinSession.setCurrent(session);
+    try {
+      Instant[] now = {T0};
+      VaadinSessionStateStore bounded = new VaadinSessionStateStore(() -> now[0], 5);
+      bounded.bind("short", entry(1), Duration.ofSeconds(1));
+      now[0] = T0.plus(Duration.ofMinutes(1));
+
+      bounded.bind("later", entry(2), Duration.ofMinutes(10));
+
+      assertEquals(1, bounded.pendingCount(), "the expired state does not stay in the session");
+      assertTrue(bounded.consume("later").isPresent());
+    } finally {
+      com.vaadin.flow.server.VaadinSession.setCurrent(null);
+    }
+  }
+
+  @Test
+  @DisplayName("clear drops every pending state of the session")
+  void clearDropsEveryState() {
+    InMemoryVaadinSession session = new InMemoryVaadinSession();
+    com.vaadin.flow.server.VaadinSession.setCurrent(session);
+    try {
+      VaadinSessionStateStore cleared = new VaadinSessionStateStore(() -> T0);
+      cleared.bind("state-1", entry(1), Duration.ofMinutes(10));
+      cleared.bind("state-2", entry(2), Duration.ofMinutes(10));
+
+      cleared.clear();
+
+      assertEquals(0, cleared.pendingCount());
+      assertTrue(cleared.consume("state-1").isEmpty(), "a cleared state never completes a login");
+    } finally {
+      com.vaadin.flow.server.VaadinSession.setCurrent(null);
+    }
+  }
+
   private final VaadinSessionStateStore store = new VaadinSessionStateStore();
 
   private static StateEntry entry() {
