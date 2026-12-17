@@ -399,6 +399,22 @@ deploying, check:
   and gains the hooks `purpose()` and `recordsOfOtherPurposes()` for record types with a single
   purpose; existing bindings are unaffected. Existing wirings keep working unchanged; the
   operations guide no longer claims the codes live in the credential store.
+- **A TOTP reset is not overtaken by a confirmation in flight (RF09).** `TotpAdministration.reset`
+  and the holder's `TotpEnrolmentService.remove` retired only open enrolments. A confirmation that
+  had already consumed its enrolment token but not yet activated the credential went on after the
+  reset and stored the new secret, although the reset had reported success and audited
+  `TotpReset`. `TotpCredentialStore` now has a removal epoch: every `remove` raises
+  `removalEpoch()`, also when it found nothing, and the confirmation reads it before it consumes
+  the token and activates with the new `activateIfNotRemovedSince(record, epoch)`, which checks
+  the epoch and replaces the credential in one atomic step. A removal in between refuses the
+  activation with `TotpStoreRefusal.Stale`; the confirmation answers `EnrolmentInvalid` and is
+  audited as `TotpEnrolmentRejected` with the new reason `REMOVED_DURING_CONFIRMATION`, and the
+  holder starts again. The epoch is one counter per store and is not persisted; a confirmation
+  that overlaps the removal of another account is refused as well (fails closed, rare).
+  `TotpCredentialStoreContract` checks the epoch and a confirmation racing removals.
+  **Migration:** an own `TotpCredentialStore` (new in 00.86.00) implements `removalEpoch()` and
+  `activateIfNotRemovedSince(...)` and raises the epoch in `remove`; an exhaustive `switch` over
+  `TotpEnrolmentRejected.Reason` needs the new value.
 - **The adapter's origin is compared in canonical form (RF10).** `WebAuthnConfiguration` stores
   its origins canonicalised (scheme and host in lower case, default port left out, a trailing `/`
   accepted), but `DefaultWebAuthnCeremonyService` compared the origin of the `CeremonyBinding` -

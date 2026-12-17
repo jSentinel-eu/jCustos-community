@@ -91,9 +91,11 @@ import java.util.function.Supplier;
  *       app. The code proves that the app holds the secret. It runs on {@link SignInPath#TOTP}
  *       with the path's own counter, as a sign-in does; a wrong code keeps the enrolment pending.
  *       A correct code consumes the token and activates the credential with
- *       {@link TotpCredentialStore#activate}, which replaces an older credential of the account
- *       atomically. The step of the confirming code becomes the last accepted step, so exactly
- *       this code cannot sign in afterwards.</li>
+ *       {@link TotpCredentialStore#activateIfNotRemovedSince}, which replaces an older credential
+ *       of the account atomically - and refuses when an administrator's reset or a removal by
+ *       the holder ran after the token was consumed; the confirmation then answers
+ *       {@link TotpEnrolmentError.EnrolmentInvalid} (RF09). The step of the confirming code
+ *       becomes the last accepted step, so exactly this code cannot sign in afterwards.</li>
  *   <li><strong>Removal</strong> ({@link #remove}): a fresh proof of a second factor, and only
  *       while the account meets its rule without TOTP ({@link TotpEligibility#mayRemove}).</li>
  * </ol>
@@ -673,12 +675,29 @@ public final class TotpEnrolmentService implements HasLogger {
     }
   }
 
-  /** Consumes the enrolment token, reports to the path and activates the credential. */
+  /**
+   * Consumes the enrolment token, reports to the path and activates the credential - unless a
+   * removal of the store ran after the token was claimed (RF09): the removal epoch is read before
+   * the claim and the activation is conditional on it, so that an administrator's reset or a
+   * removal by the holder that overlaps the confirmation is never overtaken by the new credential.
+   * A reset retires the open enrolments before it removes the credential; a reset that comes
+   * before the claim therefore makes the claim fail, and one that comes after it raises the epoch.
+   */
   private Result<TotpActivation, TotpEnrolmentError> activate(TenantId tenant, SubjectId subject,
                                                               LoginAttemptContext attempt,
                                                               SecretValue enrolmentToken,
                                                               TotpEnrolmentRecord record,
                                                               TotpMatch match, Instant now) {
+    // read before the claim: a removal after this point refuses the activation below
+    long removalEpoch;
+    try {
+      removalEpoch = credentials.removalEpoch();
+    } catch (RuntimeException storeFailure) {
+      logger().warn("totp/store-failed: the removal epoch could not be read: {}",
+          storeFailure.getClass().getName());
+      giveBack(attempt);
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
     Result<TotpEnrolmentRecord, RedeemRefusal<TotpEnrolmentRecord>> claimed =
         tokens.redeem(tenant, enrolmentToken, record::equals);
     if (claimed instanceof Result.Failure<TotpEnrolmentRecord,
@@ -713,20 +732,29 @@ public final class TotpEnrolmentService implements HasLogger {
         // the credential may be activated
       }
     }
-    // best effort: the store does not report what activate replaced, so a removal racing between
-    // the two calls can make the flag stale; it steers the audit and the listener only
+    // best effort: the store does not report what it replaced, so a concurrent activation between
+    // the two calls can make the flag stale; it steers the audit and the listener only (a removal
+    // in between refuses the activation through the removal epoch)
     boolean replacing;
     Result<TotpCredentialRecord, TotpStoreRefusal> stored;
     try {
       replacing = credentials.find(tenant, subject).isPresent();
-      stored = credentials.activate(TotpCredentialRecord.activated(tenant, subject,
-          record.credentialId(), record.parameters(0), record.sealed(), match.step(), now));
+      stored = credentials.activateIfNotRemovedSince(TotpCredentialRecord.activated(tenant,
+          subject, record.credentialId(), record.parameters(0), record.sealed(), match.step(),
+          now), removalEpoch);
     } catch (RuntimeException storeFailure) {
       // reported to the path already; the token is consumed and the holder starts again
       logger().warn("totp/activation-failed: {}", storeFailure.getClass().getName());
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
     if (stored instanceof Result.Failure<TotpCredentialRecord, TotpStoreRefusal> refused) {
+      if (refused.error() instanceof TotpStoreRefusal.Stale) {
+        // RF09: a reset or a removal ran since the claim; the enrolment is void, the holder
+        // starts again. Not counted: the code was right and is reported to the path already.
+        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.REMOVED_DURING_CONFIRMATION,
+            attempt.sessionId());
+        return Result.failure(new TotpEnrolmentError.EnrolmentInvalid());
+      }
       logger().warn("totp/activation-refused: {}", refused.error().code());
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
@@ -743,9 +771,10 @@ public final class TotpEnrolmentService implements HasLogger {
    * Removes the account's TOTP credential at the holder's request. Needs a fresh second factor
    * ({@link #withSecondFactorProof}) and an account that meets its rule without TOTP
    * ({@link TotpEligibility#mayRemove}). Pending enrolments are retired first, so that none can
-   * be confirmed after the removal; a refusal by the rule or for a missing proof is audited
-   * ({@link TotpEnrolmentRejected}); a removal calls the change listener
-   * ({@link #withChangeListener}).
+   * be confirmed after the removal, and a confirmation whose token was consumed before the removal
+   * is not activated after it (removal epoch of the {@link TotpCredentialStore}); a refusal by
+   * the rule or for a missing proof is audited ({@link TotpEnrolmentRejected}); a removal calls
+   * the change listener ({@link #withChangeListener}).
    *
    * @param tenant       the tenant of the subject bound to the session; non-null
    * @param subject      the subject bound to the session; non-null

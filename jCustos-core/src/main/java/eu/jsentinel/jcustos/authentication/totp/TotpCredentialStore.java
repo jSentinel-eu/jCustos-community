@@ -40,6 +40,11 @@ import java.util.Optional;
  *       code exactly one stores its step; the others receive {@link TotpStoreRefusal.Stale}
  *       (CWE-362, CWE-294).</li>
  *   <li><strong>Monotonic step.</strong> The last accepted step never goes back.</li>
+ *   <li><strong>Removal epoch.</strong> Every {@link #remove} raises the {@link #removalEpoch()},
+ *       whether or not it found a credential, and {@link #activateIfNotRemovedSince} refuses an
+ *       activation once the epoch moved on - in the same atomic step as the replacement. So an
+ *       administrator's reset or a removal by the holder that overlaps a confirmation is never
+ *       overtaken by the credential that confirmation activates (RF09 of 00.86.00).</li>
  *   <li><strong>Tenant separation</strong> on every read and write.</li>
  *   <li><strong>Only sealed secrets.</strong> The store keeps the {@link EncryptedSecret} as it
  *       receives it and never sees the plaintext.</li>
@@ -71,6 +76,35 @@ public interface TotpCredentialStore {
    * @throws IllegalArgumentException when the version of {@code record} is not 0
    */
   Result<TotpCredentialRecord, TotpStoreRefusal> activate(TotpCredentialRecord record);
+
+  /**
+   * The current removal epoch: a number that every call of {@link #remove} raises, whether or not
+   * it removed a credential. A caller reads it before it commits to an activation and passes it to
+   * {@link #activateIfNotRemovedSince}. The epoch only has to be comparable within the lifetime of
+   * the store; it need not survive a restart, and one epoch for the whole store is enough - an
+   * activation that overlaps the removal of another account is then refused as well, which fails
+   * closed.
+   *
+   * @return the epoch
+   * @since 00.86.00
+   */
+  long removalEpoch();
+
+  /**
+   * {@link #activate} under a condition: only if no {@link #remove} has run since
+   * {@link #removalEpoch()} returned {@code removalEpoch}. The check and the replacement are one
+   * atomic step, so a removal either happens before it - and the activation is refused - or
+   * after it, and removes the new credential.
+   *
+   * @param record       the record, version 0; non-null
+   * @param removalEpoch the epoch read before the caller committed to the activation
+   * @return the stored record; {@link TotpStoreRefusal.Stale} when a removal ran since; otherwise
+   *         as {@link #activate}
+   * @throws IllegalArgumentException when the version of {@code record} is not 0
+   * @since 00.86.00
+   */
+  Result<TotpCredentialRecord, TotpStoreRefusal> activateIfNotRemovedSince(
+      TotpCredentialRecord record, long removalEpoch);
 
   /**
    * Stores the step of an accepted code if the stored record is still {@code expected}
@@ -105,7 +139,7 @@ public interface TotpCredentialStore {
 
   /**
    * Removes the credential of an account - when its holder removes TOTP, an administrator
-   * resets it, or the account is deleted.
+   * resets it, or the account is deleted. Raises the {@link #removalEpoch()} in every case.
    *
    * @param tenant  the tenant; non-null
    * @param subject the account; non-null

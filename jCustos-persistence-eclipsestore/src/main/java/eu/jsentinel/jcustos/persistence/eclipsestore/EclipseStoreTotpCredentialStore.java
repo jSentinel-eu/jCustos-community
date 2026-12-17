@@ -37,8 +37,10 @@ import static java.util.Objects.requireNonNull;
  * {@code Tables.totpCredentials}: one slot per account, written as a whole by every change, so a
  * check writes a constant amount. Every write runs under the storage's write lock and is stored
  * in one transaction before the lock is released; the compare-and-set therefore holds across
- * concurrent callers and survives a restart. Bounded by the storage's bound of entries per
- * store.
+ * concurrent callers and survives a restart. The removal epoch lives in the storage as working
+ * state, read and raised under the same lock, so that every store obtained from one storage shares
+ * it; it starts again at 0 after a restart, which is enough to order a removal against a
+ * confirmation of the running process. Bounded by the storage's bound of entries per store.
  */
 final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
 
@@ -69,6 +71,23 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
 
   @Override
   public Result<TotpCredentialRecord, TotpStoreRefusal> activate(TotpCredentialRecord record) {
+    return activate(record, false, 0L);
+  }
+
+  @Override
+  public long removalEpoch() {
+    return storage.read(storage::totpRemovalEpoch);
+  }
+
+  @Override
+  public Result<TotpCredentialRecord, TotpStoreRefusal> activateIfNotRemovedSince(
+      TotpCredentialRecord record, long removalEpoch) {
+    return activate(record, true, removalEpoch);
+  }
+
+  private Result<TotpCredentialRecord, TotpStoreRefusal> activate(TotpCredentialRecord record,
+                                                                  boolean conditional,
+                                                                  long expectedEpoch) {
     requireNonNull(record, "record");
     if (record.version() != 0) {
       throw new IllegalArgumentException("an activated credential has version 0");
@@ -76,6 +95,9 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
     TotpAccountKey key = key(record.tenant(), record.subject());
     StoredTotpCredential stored = StoredTotpCredential.of(record);
     return storage.write(() -> {
+      if (conditional && storage.totpRemovalEpoch() != expectedEpoch) {
+        return Result.failure(new TotpStoreRefusal.Stale());
+      }
       StoredTotpCredential current = table().get(key);
       if (current != null && current.toRecord().sameCredential(record)) {
         return Result.failure(new TotpStoreRefusal.Duplicate());
@@ -113,7 +135,10 @@ final class EclipseStoreTotpCredentialStore implements TotpCredentialStore {
   @Override
   public boolean remove(TenantId tenant, SubjectId subject) {
     TotpAccountKey key = key(tenant, subject);
-    return storage.write(() -> table().remove(key) != null);
+    return storage.write(() -> {
+      storage.raiseTotpRemovalEpoch();
+      return table().remove(key) != null;
+    });
   }
 
   @Override

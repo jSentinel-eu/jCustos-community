@@ -259,6 +259,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    */
   private volatile boolean passwordResetTokensPending;
   private volatile boolean emailVerificationTokensPending;
+  /**
+   * RF09: the removal epoch of the TOTP credential store - raised by every removal, compared by
+   * a conditional activation. Working state, not persisted: it only has to order a removal
+   * against a confirmation running in this process. Guarded by the write lock.
+   */
+  private long totpRemovalEpoch;
 
   /**
    * Package-private constructor used by both {@link #openAt(Path)}
@@ -1054,6 +1060,16 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
   /** @return bound of each request-keyed store */
   int maxEntries() {
     return maxEntries;
+  }
+
+  /** @return the removal epoch of the TOTP credential store; caller holds a lock */
+  long totpRemovalEpoch() {
+    return totpRemovalEpoch;
+  }
+
+  /** Raises the removal epoch of the TOTP credential store; caller holds the write lock. */
+  void raiseTotpRemovalEpoch() {
+    totpRemovalEpoch++;
   }
 
   /** @return the instant a full store judges expiry against */

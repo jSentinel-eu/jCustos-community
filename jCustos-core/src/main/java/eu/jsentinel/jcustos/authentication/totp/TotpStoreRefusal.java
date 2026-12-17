@@ -49,8 +49,9 @@ public sealed interface TotpStoreRefusal
 
   /**
    * Compare-and-set lost: the stored record has another version, or belongs to another
-   * enrolment of the account. The caller reads again and decides anew; a code checked against
-   * the outdated record is not accepted.
+   * enrolment of the account; or, for {@link TotpCredentialStore#activateIfNotRemovedSince}, a
+   * removal ran since the caller read the removal epoch. The caller reads again and decides anew;
+   * a code checked against the outdated record is not accepted.
    */
   record Stale() implements TotpStoreRefusal {
     @Override

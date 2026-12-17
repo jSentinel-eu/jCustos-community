@@ -32,9 +32,10 @@ import java.util.function.Function;
 /**
  * In-memory {@link TotpCredentialStore} (00.86.00, T2): one lock per store, bounded to a number
  * of accounts (CWE-770). Every operation runs under the lock, so the replacement of
- * {@link #activate} and the compare-and-set of {@link #advanceLastStep} and {@link #reseal} are
- * atomic. The records live as long as the process; an application that restarts needs a
- * persistent store, or every account has to enrol again.
+ * {@link #activate}, the removal-epoch check of {@link #activateIfNotRemovedSince} and the
+ * compare-and-set of {@link #advanceLastStep} and {@link #reseal} are atomic. The removal epoch is
+ * one counter for the store, held in memory. The records live as long as the process; an
+ * application that restarts needs a persistent store, or every account has to enrol again.
  *
  * @since 00.86.00
  */
@@ -46,6 +47,7 @@ public final class InMemoryTotpCredentialStore implements TotpCredentialStore {
 
   private final Map<AccountKey, TotpCredentialRecord> records = new HashMap<>();
   private final int maxEntries;
+  private long removalEpoch;
 
   /** Bounded to {@link CapacityBound#DEFAULT_MAX_ENTRIES} accounts. */
   public InMemoryTotpCredentialStore() {
@@ -67,9 +69,23 @@ public final class InMemoryTotpCredentialStore implements TotpCredentialStore {
   @Override
   public synchronized Result<TotpCredentialRecord, TotpStoreRefusal> activate(
       TotpCredentialRecord record) {
+    return activateIfNotRemovedSince(record, removalEpoch);
+  }
+
+  @Override
+  public synchronized long removalEpoch() {
+    return removalEpoch;
+  }
+
+  @Override
+  public synchronized Result<TotpCredentialRecord, TotpStoreRefusal> activateIfNotRemovedSince(
+      TotpCredentialRecord record, long expectedEpoch) {
     Objects.requireNonNull(record, "record");
     if (record.version() != 0) {
       throw new IllegalArgumentException("an activated credential has version 0");
+    }
+    if (expectedEpoch != removalEpoch) {
+      return Result.failure(new TotpStoreRefusal.Stale());
     }
     AccountKey account = new AccountKey(record.tenant(), record.subject());
     TotpCredentialRecord current = records.get(account);
@@ -107,7 +123,9 @@ public final class InMemoryTotpCredentialStore implements TotpCredentialStore {
 
   @Override
   public synchronized boolean remove(TenantId tenant, SubjectId subject) {
-    return records.remove(new AccountKey(tenant, subject)) != null;
+    AccountKey account = new AccountKey(tenant, subject);
+    removalEpoch++;
+    return records.remove(account) != null;
   }
 
   /**

@@ -370,7 +370,10 @@ shared implementation of an application needs the same bound or a periodic purge
 The TOTP credentials (00.86.00, T2) have `TotpCredentialStoreContract`. They must be shared by
 every node: the last accepted step is the replay barrier, and only a store whose
 `advanceLastStep` is a compare-and-set across all nodes lets exactly one of two concurrent checks
-of the same code succeed. Every node needs the same keys of the `TotpSecretCipher`, and a key
+of the same code succeed. The removal epoch of the store (RF09) must be shared the same way: a
+`remove` on one node must refuse an `activateIfNotRemovedSince` on another that read the epoch
+before it, or an administrator's reset can be overtaken by a confirmation running on a second
+node. Every node needs the same keys of the `TotpSecretCipher`, and a key
 rotation reaches all nodes before the first secret is re-sealed with the new key.
 
 Since 00.85.00 (SB89) every binding also declares the bound of its store through

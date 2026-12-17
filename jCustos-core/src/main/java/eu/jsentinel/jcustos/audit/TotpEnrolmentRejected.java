@@ -93,7 +93,13 @@ public record TotpEnrolmentRejected(
      * The administrator's session holds no fresh proof (step-up) for the reset (T3 of
      * 00.86.00).
      */
-    RESET_FRESH_PROOF_MISSING
+    RESET_FRESH_PROOF_MISSING,
+    /**
+     * The enrolment token was consumed with a correct code, but an administrator's reset or a
+     * removal by the holder ran before the credential was activated; the enrolment is void and
+     * the credential is not activated (RF09 of 00.86.00).
+     */
+    REMOVED_DURING_CONFIRMATION
   }
 
   /** Validates the record components. */

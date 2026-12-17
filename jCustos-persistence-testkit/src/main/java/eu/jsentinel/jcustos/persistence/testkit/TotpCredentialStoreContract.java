@@ -49,6 +49,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -58,8 +59,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * CWE-294, CWE-362, CWE-770, CWE-532): one credential per account, replaced atomically on a new
  * enrolment and never re-activated; compare-and-set on enrolment and version with exactly one
  * winner among concurrent checks of the same code; a step that never goes back; tenant
- * separation; the sealed secret kept byte for byte, so that it opens for its own account only; a
- * bound that refuses and changes nothing; restart; no secret in {@code toString}.
+ * separation; a removal epoch that every removal raises and that a conditional activation checks
+ * in the same atomic step (RF09); the sealed secret kept byte for byte, so that it opens for its
+ * own account only; a bound that refuses and changes nothing; restart; no secret in
+ * {@code toString}.
  *
  * <p>A binding implements {@link #newStore()}, declares its bound ({@link #newBoundedStore(int)},
  * SB89) and its restart ({@link #reopen} or {@link #processScoped()}, SB90).</p>
@@ -333,6 +336,68 @@ public interface TotpCredentialStoreContract {
     refusal(store.advanceLastStep(v0, STEP, T0), TotpStoreRefusal.NotFound.class);
     assertTrue(store.find(TenantId.DEFAULT, BOB).isPresent(), "another account is untouched");
     stored(store, activated(TenantId.DEFAULT, ALICE, "e1"));
+  }
+
+  /**
+   * Every removal raises the removal epoch, also one that finds nothing, and a conditional
+   * activation is refused once the epoch moved on (RF09).
+   */
+  @Test
+  @DisplayName("a removal since the epoch was read refuses a conditional activation (RF09)")
+  default void removalRefusesConditionalActivation() {
+    TotpCredentialStore store = newStore();
+    long first = store.removalEpoch();
+    TotpCredentialRecord alice = store.activateIfNotRemovedSince(
+        activated(TenantId.DEFAULT, ALICE, "e1"), first).getOrThrow();
+    assertEquals(first, store.removalEpoch(), "an activation does not raise the epoch");
+    assertEquals(Optional.of(alice), store.find(TenantId.DEFAULT, ALICE));
+
+    long beforeReset = store.removalEpoch();
+    assertTrue(store.remove(TenantId.DEFAULT, ALICE));
+    assertNotEquals(beforeReset, store.removalEpoch(), "a removal raises the epoch");
+    refusal(store.activateIfNotRemovedSince(activated(TenantId.DEFAULT, ALICE, "e2"),
+        beforeReset), TotpStoreRefusal.Stale.class);
+    assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, ALICE),
+        "the refused activation stored nothing");
+
+    long beforeMiss = store.removalEpoch();
+    assertFalse(store.remove(TenantId.DEFAULT, BOB));
+    refusal(store.activateIfNotRemovedSince(activated(TenantId.DEFAULT, BOB, "e1"), beforeMiss),
+        TotpStoreRefusal.Stale.class);
+    assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, BOB),
+        "a removal that found nothing raises the epoch as well");
+
+    TotpCredentialRecord again = store.activateIfNotRemovedSince(
+        activated(TenantId.DEFAULT, ALICE, "e2"), store.removalEpoch()).getOrThrow();
+    assertEquals(Optional.of(again), store.find(TenantId.DEFAULT, ALICE),
+        "an epoch read after the removal activates");
+    refusal(store.activateIfNotRemovedSince(activated(TenantId.DEFAULT, ALICE, "e2"),
+        store.removalEpoch()), TotpStoreRefusal.Duplicate.class);
+    assertThrows(IllegalArgumentException.class, () -> store.activateIfNotRemovedSince(
+            activated(TenantId.DEFAULT, BOB, "e2").withAcceptedStep(1, T0), store.removalEpoch()),
+        "only version 0 is activated");
+  }
+
+  /**
+   * A conditional activation racing removals of the account never outlives them: the check of
+   * the epoch and the write are one atomic step (RF09).
+   *
+   * @throws Exception when a racing call failed
+   */
+  @Test
+  @DisplayName("a conditional activation racing a removal never leaves a credential (RF09)")
+  default void conditionalActivationRacingRemovalLeavesNothing() throws Exception {
+    TotpCredentialStore store = newStore();
+    for (int round = 0; round < 8; round++) {
+      SubjectId account = SubjectId.of("race-" + round);
+      TotpCredentialRecord record = activated(TenantId.DEFAULT, account, "e" + round);
+      long epoch = store.removalEpoch();
+      ContractRace.<Object>run(8, i -> i == 0
+          ? () -> store.activateIfNotRemovedSince(record, epoch)
+          : () -> store.remove(TenantId.DEFAULT, account));
+      assertEquals(Optional.empty(), store.find(TenantId.DEFAULT, account),
+          "round " + round + ": the credential outlived a removal that ran after the epoch read");
+    }
   }
 
   /** A full store refuses a new account and changes nothing. */

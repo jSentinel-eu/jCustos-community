@@ -51,7 +51,9 @@ import java.util.function.Supplier;
  * reset when a holder lost the app and has no recovery code left, or when the secret may have
  * leaked.
  *
- * <p>{@link #reset} retires the account's pending enrolments, removes its credential, publishes
+ * <p>{@link #reset} retires the account's pending enrolments, removes its credential - which raises
+ * the store's removal epoch, so that a confirmation already under way is not activated after the
+ * reset ({@link TotpCredentialStore#activateIfNotRemovedSince}) - publishes
  * {@link TotpReset} with the administrator and the reason, and calls the
  * {@link CredentialChangeListener} with {@link CredentialChangeListener.Cause#TOTP_RESET}. The
  * default listener is {@link CredentialChangeListener#noop()}: the sessions, remember-me and
@@ -256,7 +258,9 @@ public final class TotpAdministration implements HasLogger {
     boolean removed;
     int retired;
     try {
-      // pending enrolments first, so that none is confirmed after the credential is gone
+      // pending enrolments first, so that none is confirmed after the credential is gone; a
+      // confirmation that consumed its token before this point is refused by the removal epoch
+      // the store raises (RF09)
       retired = tokens.retireOpen(TotpServiceSupport.ownerOf(tenant, subject));
       removed = credentials.remove(tenant, subject);
     } catch (RuntimeException storeFailure) {

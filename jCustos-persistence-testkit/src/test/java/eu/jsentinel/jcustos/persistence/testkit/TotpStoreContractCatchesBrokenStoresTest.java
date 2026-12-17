@@ -31,6 +31,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -38,7 +39,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * Proves that {@link TotpCredentialStoreContract} recognises broken stores (T2): a store that
  * reads, compares and writes in separate steps, a store that ignores the enrolment in its
  * compare-and-set, a store that lets the step go back, a store that re-activates the active
- * enrolment, and a store whose {@code toString} prints its records with their sealed bytes. Each
+ * enrolment, a store whose {@code toString} prints its records with their sealed bytes, and two
+ * stores whose removal epoch does not hold (RF09): one raises it only when a removal found a
+ * credential, one checks it and writes in two steps. Each
  * passes the tests that do not concern its defect; the test aimed at the defect must fail.
  */
 @DisplayName("T2 - the TotpCredentialStore contract catches broken stores")
@@ -84,6 +87,21 @@ class TotpStoreContractCatchesBrokenStoresTest {
   }
 
   @Test
+  @DisplayName("a store whose removal raises the epoch only on a hit fails (RF09)")
+  void epochOnlyOnHitFails() {
+    TotpCredentialStoreContract contract = () -> new LooseStore(Defect.EPOCH_ONLY_ON_HIT);
+    assertThrows(AssertionError.class, contract::removalRefusesConditionalActivation);
+  }
+
+  @Test
+  @DisplayName("a store that checks the epoch, then writes, fails the removal race (RF09)")
+  void twoStepEpochCheckFails() {
+    TotpCredentialStoreContract contract = () -> new LooseStore(Defect.EPOCH_CHECK_THEN_WRITE);
+    contract.removalRefusesConditionalActivation();
+    assertThrows(AssertionError.class, contract::conditionalActivationRacingRemovalLeavesNothing);
+  }
+
+  @Test
   @DisplayName("a correct store passes the tests the broken ones fail")
   void correctStorePasses() throws Exception {
     TotpCredentialStoreContract contract = InMemoryTotpCredentialStore::new;
@@ -92,16 +110,20 @@ class TotpStoreContractCatchesBrokenStoresTest {
     contract.advanceIsCompareAndSet();
     contract.activateSameEnrolmentIsRefused();
     contract.toStringCarriesNoSecret();
+    contract.removalRefusesConditionalActivation();
+    contract.conditionalActivationRacingRemovalLeavesNothing();
   }
 
   private enum Defect {
-    SLOW_COMPARE_AND_SET, IGNORE_ENROLMENT, STEP_BACKWARDS, REACTIVATE, LEAKING_TO_STRING
+    SLOW_COMPARE_AND_SET, IGNORE_ENROLMENT, STEP_BACKWARDS, REACTIVATE, LEAKING_TO_STRING,
+    EPOCH_ONLY_ON_HIT, EPOCH_CHECK_THEN_WRITE
   }
 
   /** A store with one defect; otherwise it follows the contract sequentially. */
   private static final class LooseStore implements TotpCredentialStore {
 
     private final Map<String, TotpCredentialRecord> records = new ConcurrentHashMap<>();
+    private final AtomicLong removalEpoch = new AtomicLong();
     private final Defect defect;
 
     LooseStore(Defect defect) {
@@ -128,6 +150,26 @@ class TotpStoreContractCatchesBrokenStoresTest {
       }
       records.put(key(record.tenant(), record.subject()), record);
       return Result.success(record);
+    }
+
+    @Override
+    public long removalEpoch() {
+      return removalEpoch.get();
+    }
+
+    @Override
+    public Result<TotpCredentialRecord, TotpStoreRefusal> activateIfNotRemovedSince(
+        TotpCredentialRecord record, long expectedEpoch) {
+      if (record.version() != 0) {
+        throw new IllegalArgumentException("version 0 only");
+      }
+      if (removalEpoch.get() != expectedEpoch) {
+        return Result.failure(new TotpStoreRefusal.Stale());
+      }
+      if (defect == Defect.EPOCH_CHECK_THEN_WRITE) {
+        pause();
+      }
+      return activate(record);
     }
 
     @Override
@@ -179,7 +221,11 @@ class TotpStoreContractCatchesBrokenStoresTest {
 
     @Override
     public boolean remove(TenantId tenant, SubjectId subject) {
-      return records.remove(key(tenant, subject)) != null;
+      boolean removed = records.remove(key(tenant, subject)) != null;
+      if (removed || defect != Defect.EPOCH_ONLY_ON_HIT) {
+        removalEpoch.incrementAndGet();
+      }
+      return removed;
     }
 
     @Override
