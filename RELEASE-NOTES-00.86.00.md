@@ -206,6 +206,10 @@ Decided by the maintainer:
 | B1-D4 (`4ce6b04e`) | Spelling of identifiers: `ENROLMENT` or `ENROLLMENT` | `ENROLMENT`, as the existing API |
 | RF08-D2 (`0b3523ba`) | Keep the key-based `SingleUseTokenStore.claim` as a default method? | (b) Remove it; security before backward compatibility |
 | RF08-D3 (`ef3d8bc8`) | Keep the deprecated account-lifecycle token-store interfaces? | (a) Remove them and everything that exists only for them |
+| RF08-D1 (`076d957b`) | How is a stale claim signalled? | (a) `ClaimOutcome.Stale`, mapped to `RedeemRefusal.Unknown` by the service (no oracle towards the holder) |
+| RF08-D4 (`36410b82`) | What becomes of the `ResetTokenStore` family (`credential.reset`)? | (a) Kept for now: its adapter already claims by record; a replacement SPI is a later decision |
+| RF08-D5 (`4b088358`) | Keep the deprecated `accountlifecycle.PasswordResetService`? | (a) Kept until RF08-D4 is followed up |
+| RF09-D1 (`11a31406`) | Is the removal epoch kept per store or per account? | (a) One counter per store, not persisted |
 
 Implemented with option (a) of the implementation plan; the decision items are in the tracker:
 ER07-B-1 (`e37105c2`, deprecate `accountlifecycle.PasswordResetService`, no removal date), ER07-B-2
@@ -646,7 +650,28 @@ gains section MFA.
 
 ## Release gates
 
-*To be completed by the closing phase:* standards pass, exit review, findings and their fixes.
+**Standards pass** (HasLogger, HttpStatus, MediaType, Result, Vaadin i18n, constants) over the
+delta of the window: nine findings in this edition, SP01–SP09, all repeated contract literals moved
+into named constants (`821be998` … `2d3f04e6`); SP10–SP14 concern the enterprise edition. Logging,
+status codes, content types, result types and translations were checked and found in order.
+
+**Exit review** of the delivered state, every finding verified by a second reviewer who tried to
+refute it: 23 confirmed findings in 19 items, RF01–RF19, all fixed in this window before the release
+(none deferred). Seventeen touch this edition (RF01–RF17), RF04, RF07 and RF16 also the enterprise
+edition, RF18 and RF19 only the enterprise edition. They are described with their migration notes
+under *Upgrading*; the most important:
+
+- RF01: the administrative key reset ends the account's sessions.
+- RF02: the session assurance ends with the session; a full store no longer locks every sign-in.
+- RF04: the multi-factor audit records reach the event bus.
+- RF06/RF07: second-factor codes are checked against the pending sign-in; the failure budget of the
+  interim token counts only real failures and is shared.
+- RF08: a single-use claim consumes only the record whose secret was verified; the key-based claim
+  and the old account-lifecycle token stores are removed (RF08-D2, RF08-D3).
+- RF09: a TOTP reset is not overtaken by a confirmation in flight.
+- RF11: the WebAuthn registration and assertion limits are enforced.
+- RF13: emergency PUK writes are durable and atomic.
+
 
 **Outstanding: Sven's manual acceptance with two Nitrokey 3** (Architecture-WebAuthn §9, steps 0-8,
 on `localhost` and on an HTTPS test domain). It is Sven's step and not part of any automated gate;
@@ -672,15 +697,43 @@ result is recorded with Sven's quote in the tracker; the release is not final wi
 
 ## Mutation coverage
 
-*To be completed by the closing phase.* Measured so far in the window (pitest-maven 1.25.5, JUnit 5
-plugin 1.2.3, default mutators): single-use token core 244/251 (ER07-B.1), assurance package 83/83
-(B1), TOTP package 112/117 with 5 accepted survivors (T1), `KeyStorePepperService` as in PIT85.1
-above.
+Measured with pitest-maven 1.31.0 (JUnit 5 plugin 1.2.3, default mutators, 2 threads) on every non-demo community
+module with a substantial change under `src/main` in this window. The baseline is the 00.85.00 value where 00.85.00
+measured the module, otherwise the last recorded measurement.
+
+| Module | Baseline | 00.86.00 (killed/generated) | Line coverage | Against baseline |
+|---|---:|---:|---:|---|
+| `jCustos-core` | 83 % (00.85.00) | 83 % (8665/10381) | 90 % | flat |
+| `jCustos-vaadin` | 85 % (00.85.00) | 88 % (2269/2568), first run 78 % (2012/2568) | 90 % | +3 pp (first run −7 pp) |
+| `jCustos-rest` | 91 % (00.85.00) | 88 % (892/1018) | 89 % | −3 pp |
+| `jCustos-persistence-eclipsestore` | 87 % (00.85.00) | 84 % (1381/1637) | 93 % | −3 pp |
+| `jCustos-persistence-testkit` | 36 % (00.85.00) | 34 % (744/2214) | 98 % | −2 pp |
+| `jCustos-dx` | 72 % (00.85.00) | 75 % (806/1079) | 85 % | +3 pp |
+| `jCustos-identity-oidc` | 83 % (00.85.00) | 86 % (281/326) | 92 % | +3 pp |
+| `jCustos-oauth2-vaadin` | 94 % (00.85.00) | 98 % (193/197), first run 83 % (164/197) | 98 % | +4 pp (first run −11 pp) |
+| `jCustos-vaadin-starter` | 74 % (00.85.00) | 79 % (337/424) | 86 % | +5 pp |
+| `jCustos-events` | 86 % (00.84.00) | 90 % (1129/1260) | 93 % | +4 pp |
+| `jCustos-webauthn` | — | 78 % (379/488) | 86 % | first measurement |
+| `jCustos-webauthn-rest` | — | 83 % (535/642) | 86 % | first measurement |
+| `jCustos-webauthn-vaadin` | — | 55 % (510/919) | 78 % | first measurement |
+| `jCustos-admin-cli` | — | 65 % (210/323) | 83 % | first measurement |
+
+No module falls more than 3 pp under its baseline. The first runs of `jCustos-vaadin` and `jCustos-oauth2-vaadin`
+did: both modules grew several-fold in this window (TOTP and recovery-code views, the QR encoder; the federated
+step-up), and the new code was covered but not pinned. Tests were added before the release (`38a630b7`, 36 tests;
+`5b048bc3`, 22 tests; no production change). The remaining survivors are equivalent mutants (mask parity and
+symmetric patterns of the QR encoder, the wiping of secrets, a doubled label generator) or defensive branches that
+cannot be reached through the views; they are listed in the two commit bodies. `jCustos-rest` and
+`jCustos-persistence-eclipsestore` sit at the bar: their new code (TOTP and lockout handlers, the single-use tables)
+grew faster than its tests. `jCustos-webauthn-vaadin` is low because its browser bridge is exercised end to end
+with the authenticator emulators rather than per branch; it is a candidate for 00.87.00.
 
 ## Tests
 
-*To be completed by the closing phase* (community reactor, counted as `<testcase>` elements of the
-Surefire reports). New tests use real stores, servers on the loopback interface, real Eclipse-Store
+Full clean builds of the final state (17 December 2026), counted as `<testcase>` elements of the Surefire reports:
+the community reactor runs 10 431 tests in 55 modules, 52 of them skipped (the SoftHSM tests, which skip without a
+configured PKCS#11 library), none failing. The enterprise reactor runs 1 101 tests in 12 modules, none failing.
+New tests use real stores, servers on the loopback interface, real Eclipse-Store
 storages, released 00.85.00 jars in a child JVM for the layout compatibility tests, a
 self-provisioned SoftHSM token and the `webauthn4j-test` authenticator emulators; no mocking
 framework is used.
