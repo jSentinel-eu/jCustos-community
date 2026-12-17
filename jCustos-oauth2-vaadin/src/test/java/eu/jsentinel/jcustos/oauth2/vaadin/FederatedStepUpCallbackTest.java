@@ -50,6 +50,8 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
 import eu.jsentinel.jcustos.identity.oidc.DefaultIdTokenValidator;
+import eu.jsentinel.jcustos.identity.oidc.FederatedStepUpRequest;
+import eu.jsentinel.jcustos.identity.oidc.OidcAuthenticated;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmProfile;
 import eu.jsentinel.jcustos.jwt.api.ClaimExpectations;
 import eu.jsentinel.jcustos.jwt.api.ClockSkewPolicy;
@@ -337,6 +339,53 @@ class FederatedStepUpCallbackTest {
     assertEquals("the session holds no federated login with its subject",
         stepUp.begin(StartRequestParams.empty(), RETURN).fold(ok -> "", e -> e),
         "facts recorded without a subject cannot be compared");
+  }
+
+  // ── RF15: @OidcAuthenticated(maxAge = Long.MAX_VALUE) ─────────────────
+
+  /** A route that accepts any age of the login, but insists on a known auth_time. */
+  @OidcAuthenticated(maxAge = Long.MAX_VALUE)
+  private static final class UnlimitedFreshness {
+  }
+
+  private static StartRequestParams unlimitedFreshnessStepUp() {
+    return FederatedStepUpRequest.forAnnotation(
+            UnlimitedFreshness.class.getAnnotation(OidcAuthenticated.class))
+        .orElseThrow().applyTo(StartRequestParams.empty());
+  }
+
+  @Test
+  @DisplayName("RF15: a step-up with max_age = Long.MAX_VALUE and an auth_time completes and returns to the route")
+  void unlimitedMaxAge_withAuthTime_completes() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(unlimitedFreshnessStepUp(), RETURN)
+        .getOrThrow());
+    assertEquals(Long.toString(Long.MAX_VALUE), request.get("max_age"));
+
+    answer("alice", "pwd", request);
+
+    assertInstanceOf(TargetView.class, activeView(), "the step-up returns to the route");
+    assertEquals(VaadinSessionState.OPEN, session.getState());
+    assertTrue(audit.all(SessionInvalidated.class).stream().map(SessionInvalidated::reason)
+            .noneMatch(AbstractOAuth2CallbackView.REASON_ID_TOKEN_REFUSED::equals),
+        "the token is accepted: " + audit.events());
+  }
+
+  @Test
+  @DisplayName("RF15: a step-up with max_age = Long.MAX_VALUE but no auth_time is refused, never an exception")
+  void unlimitedMaxAge_withoutAuthTime_isRefused() {
+    login("alice", "pwd");
+    Map<String, String> request = query(stepUp.begin(unlimitedFreshnessStepUp(), RETURN)
+        .getOrThrow());
+    Map<String, Object> claims = claims("alice", "pwd", request.get("nonce"));
+    claims.remove("auth_time");
+    idp.withIdTokenClaims(claims);
+
+    UI.getCurrent().navigate("b4-callback?code=auth-code&state=" + request.get("state"));
+
+    assertInstanceOf(ErrorLandingView.class, activeView(), "refused like every stale token");
+    assertEquals(AbstractOAuth2CallbackView.REASON_ID_TOKEN_REFUSED,
+        audit.single(SessionInvalidated.class).reason());
   }
 
   @Test

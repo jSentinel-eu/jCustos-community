@@ -283,6 +283,37 @@ class OAuth2CallbackStepUpTest {
         "no subject was presented, so no mismatch is claimed");
   }
 
+  // ── RF15: max_age = Long.MAX_VALUE seconds ─────────────────────────────
+
+  private static StartRequestParams unlimitedMaxAge() {
+    return new StartRequestParams(Set.of(), Map.of(), Optional.of(NONCE), Optional.empty())
+        .withMaxAge(Duration.ofSeconds(Long.MAX_VALUE));
+  }
+
+  @Test
+  @DisplayName("RF15: max_age = Long.MAX_VALUE with an auth_time: the step-up is delivered (204), no exception")
+  void unlimitedMaxAge_withAuthTime_delivered() {
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+
+    CapturingResponse response = callback(handler, "s-1", claims("alice", "phr"), unlimitedMaxAge());
+
+    assertEquals(HttpStatus.NO_CONTENT.code(), response.status);
+    assertEquals(1, delivered.size());
+  }
+
+  @Test
+  @DisplayName("RF15: max_age = Long.MAX_VALUE without an auth_time: refused with 403, never a 500")
+  void unlimitedMaxAge_withoutAuthTime_refused() {
+    sessions.signedIn("s-1", "alice", new FederatedSubject(issuer, "alice"));
+    Map<String, Object> claims = claims("alice", "phr");
+    claims.remove("auth_time");
+
+    CapturingResponse response = callback(handler, "s-1", claims, unlimitedMaxAge());
+
+    assertEquals(HttpStatus.FORBIDDEN.code(), response.status);
+    assertTrue(delivered.isEmpty(), "a token without auth_time never reaches the sink");
+  }
+
   // ── helpers ────────────────────────────────────────────────────
 
   private CapturingResponse callback(String sessionId, String subject, String acr) {
@@ -291,14 +322,23 @@ class OAuth2CallbackStepUpTest {
 
   private CapturingResponse callback(OAuth2CallbackHandler target, String sessionId,
                                      String subject, String acr) {
+    return callback(target, sessionId, claims(subject, acr), new StartRequestParams(Set.of(),
+        Map.of(), Optional.of(NONCE), Optional.empty()).withAcrValues(acr));
+  }
+
+  private Map<String, Object> claims(String subject, String acr) {
     Map<String, Object> claims = new LinkedHashMap<>();
     claims.put("sub", subject);
     claims.put("nonce", NONCE);
     claims.put("acr", acr);
     claims.put("auth_time", clock.get().getEpochSecond());
+    return claims;
+  }
+
+  private CapturingResponse callback(OAuth2CallbackHandler target, String sessionId,
+                                     Map<String, Object> claims, StartRequestParams params) {
     idp.withIdTokenClaims(claims);
-    String state = flow.startRequest(new StartRequestParams(Set.of(), Map.of(),
-        Optional.of(NONCE), Optional.empty()).withAcrValues(acr)).stateKey();
+    String state = flow.startRequest(params).stateKey();
     String setCookie = CallbackStateBinding.hostCookieHeader(state);
     Map<String, String> headers = Map.of(
         "Cookie", setCookie.substring(0, setCookie.indexOf(';')),

@@ -246,6 +246,74 @@ class DefaultIdTokenValidatorTest {
     assertInstanceOf(IdTokenValidationError.AuthTimeStale.class, errorOf(validator.validate(token, exp)));
   }
 
+  // ── RF15: a max_age beyond the range of an Instant ───────────────────
+
+  private static IdTokenExpectations withMaxAge(Duration maxAge) {
+    return new IdTokenExpectations(ISSUER, CLIENT, Optional.empty(),
+        Optional.empty(), Optional.empty(), Optional.of(maxAge), Set.of(),
+        IdTokenExpectations.DEFAULT_CLOCK_SKEW);
+  }
+
+  @Test
+  @DisplayName("RF15: max_age of Long.MAX_VALUE seconds accepts a present auth_time instead of throwing")
+  void unlimitedMaxAgeAcceptsPresentAuthTime() {
+    String token = sign(new JWTClaimsSet.Builder().audience(CLIENT)
+        .claim("auth_time", NOW.minus(Duration.ofDays(365 * 30)).getEpochSecond()));
+    ValidatedIdToken vit = validator.validate(token, withMaxAge(Duration.ofSeconds(Long.MAX_VALUE)))
+        .toOptional().orElseThrow();
+    assertEquals(Optional.of(NOW.minus(Duration.ofDays(365 * 30))), vit.authTime());
+  }
+
+  @Test
+  @DisplayName("RF15: max_age of Long.MAX_VALUE seconds still refuses a missing auth_time (AuthTimeStale)")
+  void unlimitedMaxAgeRefusesMissingAuthTime() {
+    String token = sign(new JWTClaimsSet.Builder().audience(CLIENT));
+    assertInstanceOf(IdTokenValidationError.AuthTimeStale.class,
+        errorOf(validator.validate(token, withMaxAge(Duration.ofSeconds(Long.MAX_VALUE)))));
+  }
+
+  @Test
+  @DisplayName("RF15: a max_age reaching just past Instant.MIN only through the clock skew does not throw either")
+  void maxAgePastTheRangeOnlyThroughTheSkew() {
+    Duration reachable = Duration.between(Instant.MIN, NOW);
+    String present = sign(new JWTClaimsSet.Builder().audience(CLIENT)
+        .claim("auth_time", NOW.minusSeconds(10).getEpochSecond()));
+    assertTrue(validator.validate(present, withMaxAge(reachable)).toOptional().isPresent());
+    assertInstanceOf(IdTokenValidationError.AuthTimeStale.class,
+        errorOf(validator.validate(sign(new JWTClaimsSet.Builder().audience(CLIENT)),
+            withMaxAge(reachable))));
+  }
+
+  @Test
+  @DisplayName("RF15: the deadline is exact inside the range and saturates only outside it")
+  void saturatingMinusIsExactInsideTheRange() {
+    Duration reachable = Duration.between(Instant.MIN, NOW);
+    assertEquals(NOW.minusSeconds(300), DefaultIdTokenValidator.saturatingMinus(NOW, Duration.ofSeconds(300)));
+    assertEquals(Instant.MIN, DefaultIdTokenValidator.saturatingMinus(NOW, reachable));
+    assertEquals(Instant.MIN.plusNanos(1),
+        DefaultIdTokenValidator.saturatingMinus(NOW, reachable.minusNanos(1)));
+    assertEquals(Instant.MIN, DefaultIdTokenValidator.saturatingMinus(NOW, reachable.plusNanos(1)));
+    assertEquals(Instant.MIN,
+        DefaultIdTokenValidator.saturatingMinus(NOW, Duration.ofSeconds(Long.MAX_VALUE, 999_999_999)));
+    assertEquals(NOW.plusSeconds(60), DefaultIdTokenValidator.saturatingMinus(NOW, Duration.ofSeconds(-60)));
+    assertEquals(Instant.MAX,
+        DefaultIdTokenValidator.saturatingMinus(NOW, Duration.ofSeconds(Long.MIN_VALUE)));
+  }
+
+  @Test
+  @DisplayName("RF15: a stale auth_time is still refused with an ordinary max_age (the check is not relaxed)")
+  void ordinaryMaxAgeKeepsItsBoundary() {
+    // deadline = NOW - 300s - 60s skew; one second older is stale, exactly on it is fresh
+    String onTheDeadline = sign(new JWTClaimsSet.Builder().audience(CLIENT)
+        .claim("auth_time", NOW.minusSeconds(360).getEpochSecond()));
+    String oneSecondOlder = sign(new JWTClaimsSet.Builder().audience(CLIENT)
+        .claim("auth_time", NOW.minusSeconds(361).getEpochSecond()));
+    assertTrue(validator.validate(onTheDeadline, withMaxAge(Duration.ofSeconds(300)))
+        .toOptional().isPresent());
+    assertInstanceOf(IdTokenValidationError.AuthTimeStale.class,
+        errorOf(validator.validate(oneSecondOlder, withMaxAge(Duration.ofSeconds(300)))));
+  }
+
   @Test
   @DisplayName("an acr outside the requested set is rejected")
   void acrUnsatisfied() {

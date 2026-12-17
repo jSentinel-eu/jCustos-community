@@ -153,11 +153,15 @@ public final class DefaultIdTokenValidator implements IdTokenValidator {
       }
     }
 
-    // 6. auth_time vs max_age — re-authentication freshness.
+    // 6. auth_time vs max_age — re-authentication freshness. RF15: the deadline saturates at
+    // Instant.MIN for a max_age that reaches back further than an Instant can (such as the
+    // Long.MAX_VALUE seconds of an unlimited @OidcAuthenticated maxAge) instead of throwing a
+    // DateTimeException out of the callback; a missing auth_time is still refused.
     Optional<Instant> authTime = epochSecondClaim(jwt, "auth_time");
     if (expectations.maxAge().isPresent()) {
       Duration maxAge = expectations.maxAge().get();
-      Instant deadline = clock.get().minus(maxAge).minus(expectations.clockSkew());
+      Instant deadline = saturatingMinus(
+          saturatingMinus(clock.get(), maxAge), expectations.clockSkew());
       if (authTime.isEmpty() || authTime.get().isBefore(deadline)) {
         return Result.failure(new IdTokenValidationError.AuthTimeStale());
       }
@@ -178,6 +182,24 @@ public final class DefaultIdTokenValidator implements IdTokenValidator {
         amr(jwt),
         azp,
         jwt.claim("session_state", String.class)));
+  }
+
+  /**
+   * {@code instant} minus {@code amount}, saturated at {@link Instant#MIN} (or {@link Instant#MAX}
+   * for a negative {@code amount}) where the exact result lies outside the range of an
+   * {@link Instant}. Every value inside the range is computed exactly, so the freshness check
+   * stays as strict as before for every representable deadline.
+   */
+  static Instant saturatingMinus(Instant instant, Duration amount) {
+    if (amount.isNegative()) {
+      // between(MAX, instant) is <= 0: an amount below it would carry the result past MAX
+      return amount.compareTo(Duration.between(Instant.MAX, instant)) < 0
+          ? Instant.MAX
+          : instant.minus(amount);
+    }
+    return amount.compareTo(Duration.between(Instant.MIN, instant)) > 0
+        ? Instant.MIN
+        : instant.minus(amount);
   }
 
   /** OIDC §3.1.3.6: base64url(left-most half of HASH(ascii(value))), hash chosen by the JWS alg. */
