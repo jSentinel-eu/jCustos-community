@@ -22,15 +22,16 @@ import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
 import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
 /**
- * Server-side state of one pending ceremony (Architecture 3.5): the challenge and everything
- * it is bound to. Never leaves the module.
+ * The view of a consumed ceremony that {@link WebAuthnCeremonies} verifies a response against
+ * (Architecture 3.5): the challenge and everything it is bound to. Built by
+ * {@link DefaultWebAuthnCeremonyService} from the record of the ceremony store, which has
+ * already checked single use, expiry and binding. Never leaves the module.
  *
  * @param kind          what the challenge was issued for
  * @param challenge     32 random bytes
@@ -69,10 +70,6 @@ record PendingCeremony(CeremonyKind kind,
   @Override
   public byte[] challenge() {
     return challenge.clone();
-  }
-
-  boolean boundTo(byte[] otherDigest) {
-    return MessageDigest.isEqual(bindingDigest, otherDigest);
   }
 
   @Override

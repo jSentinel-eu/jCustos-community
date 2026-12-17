@@ -34,7 +34,8 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Relying-party configuration of {@link WebAuthnCeremonies} (Architecture 2.3, 6.1, 6.5).
+ * Relying-party configuration of {@link DefaultWebAuthnCeremonyService} (Architecture 2.3, 6.1,
+ * 6.5).
  *
  * <p>The RP ID and the origins are configured, never derived from request headers. The
  * constructor refuses a configuration that a browser would reject or that would weaken the

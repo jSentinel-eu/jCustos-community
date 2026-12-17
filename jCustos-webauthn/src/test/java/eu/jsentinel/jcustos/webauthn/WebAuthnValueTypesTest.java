@@ -20,7 +20,6 @@ import eu.jsentinel.jcustos.audit.SecurityKeyRef;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
-import eu.jsentinel.jcustos.credential.webauthn.CeremonyKind;
 import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
 import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
 import eu.jsentinel.jcustos.credential.webauthn.KeyTransport;
@@ -131,28 +130,11 @@ class WebAuthnValueTypesTest {
   }
 
   @Test
-  @DisplayName("requests refuse inconsistent shapes and keep the binding key out of toString")
+  @DisplayName("a registration start refuses inconsistent shapes and keeps the binding key out of toString")
   void requests() {
-    SecureRandom random = new SecureRandom();
-    UserHandle alice = UserHandle.random(random);
-    UserHandle bob = UserHandle.random(random);
-    SecurityKeyCredential bobsKey = new SecurityKeyCredential("example.com", new CredentialId(new byte[] {1}), bob,
-        new byte[] {1}, 0, Optional.empty(), Set.of(), "none", AttestationTrust.NONE, Optional.empty(), true, false,
-        false, Instant.EPOCH, Optional.empty());
-    assertThrows(IllegalArgumentException.class,
-        () -> AuthenticationStart.secondFactor("s", alice, List.of(bobsKey), UserVerification.REQUIRED));
-    assertThrows(IllegalArgumentException.class,
-        () -> AuthenticationStart.secondFactor("s", alice, List.of(), UserVerification.REQUIRED));
-    assertThrows(IllegalArgumentException.class, () -> new AuthenticationStart(CeremonyKind.PASSWORDLESS, "s",
-        Optional.empty(), List.of(), UserVerification.PREFERRED));
-    assertThrows(IllegalArgumentException.class, () -> new AuthenticationStart(CeremonyKind.REGISTRATION, "s",
-        Optional.empty(), List.of(), UserVerification.REQUIRED));
-    // S2b: the kinds the core added are refused until the spike is wired to the ceremony SPI
-    for (CeremonyKind kind : List.of(CeremonyKind.ENROLMENT, CeremonyKind.STEP_UP)) {
-      assertThrows(IllegalArgumentException.class, () -> new AuthenticationStart(kind, "s",
-          Optional.empty(), List.of(), UserVerification.REQUIRED));
-    }
-    assertFalse(AuthenticationStart.passwordless("secret-session-id").toString().contains("secret-session-id"));
+    // RF12: AuthenticationStart went with the public start/finish path of WebAuthnCeremonies;
+    // the sign-in requests are the core's AuthenticationRequest, run by the service
+    UserHandle alice = UserHandle.random(new SecureRandom());
     RegistrationStart registration = new RegistrationStart("secret-session-id", alice, "alice", "Alice",
         new AcceptedKeyClass.AnyAuthenticator(), UserVerification.PREFERRED, false, List.of());
     assertFalse(registration.toString().contains("secret-session-id"));

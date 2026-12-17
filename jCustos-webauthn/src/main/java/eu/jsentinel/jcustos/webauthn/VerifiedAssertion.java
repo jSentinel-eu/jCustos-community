@@ -28,7 +28,8 @@ import java.util.Objects;
  *
  * @param kind         second factor or passwordless
  * @param credential   the key, updated with the new signature counter, backup state and time
- *                     of use; the caller stores it with compare-and-set
+ *                     of use; {@link DefaultWebAuthnCeremonyService} stores it with
+ *                     compare-and-set
  * @param userVerified whether the authenticator verified the user (PIN, biometrics)
  * @param at           time of the verification
  * @since 00.86.00

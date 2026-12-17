@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.webauthn;
 
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +39,7 @@ import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -49,6 +52,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Second rule: the public surface of this module names no webauthn4j or Jackson type, so
  * that the integration modules can use it without importing either.</p>
+ *
+ * <p>Third rule (RF12, exit review 14.12.2026): {@link DefaultWebAuthnCeremonyService} is the
+ * only public way to start or finish a ceremony. The verification core
+ * {@link WebAuthnCeremonies} is package-private and has no start or finish path, so no
+ * integrator can finish an assertion without the key status, the lockout and throttling of the
+ * sign-in path, the stored counter and the suspension of a key whose counter went back
+ * (Architecture 6.3, 6.6).</p>
  */
 @DisplayName("S1 — webauthn4j stays inside jCustos-webauthn")
 class WebAuthnModuleBoundaryTest {
@@ -100,17 +110,7 @@ class WebAuthnModuleBoundaryTest {
   @Test
   @DisplayName("the public API of the module names no webauthn4j or Jackson type")
   void publicSurfaceIsLibraryFree() throws Exception {
-    Path classes = Path.of(WebAuthnCeremonies.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-    List<Class<?>> types = new ArrayList<>();
-    try (Stream<Path> files = Files.walk(classes)) {
-      for (Path file : files.filter(f -> f.toString().endsWith(".class")).toList()) {
-        String name = classes.relativize(file).toString().replace('/', '.').replace(".class", "");
-        if (name.endsWith("package-info")) {
-          continue;
-        }
-        types.add(Class.forName(name, false, WebAuthnCeremonies.class.getClassLoader()));
-      }
-    }
+    List<Class<?>> types = moduleTypes();
     Set<String> leaks = new TreeSet<>();
     int publicTypes = 0;
     for (Class<?> type : types) {
@@ -155,6 +155,91 @@ class WebAuthnModuleBoundaryTest {
     // the bannedDependencies rules keep them free of webauthn4j and Jackson.
     assertTrue(publicTypes >= 8, "expected the public types of the module, found " + publicTypes);
     assertTrue(leaks.isEmpty(), "public API exposes library types: " + leaks);
+  }
+
+  @Test
+  @DisplayName("RF12: the verification core is package-private and has no start or finish path")
+  void verificationCoreHasNoPublicCeremonyPath() {
+    Class<?> core = WebAuthnCeremonies.class;
+    assertFalse(Modifier.isPublic(core.getModifiers()) || Modifier.isProtected(core.getModifiers()),
+        "WebAuthnCeremonies must stay package-private: a finish path outside the service skips the key "
+            + "status, the lockout, the throttles and the counter persistence (Architecture 6.3, 6.6)");
+    Set<String> exposed = new TreeSet<>();
+    for (Method method : core.getDeclaredMethods()) {
+      String name = method.getName();
+      if (Modifier.isPublic(method.getModifiers()) || Modifier.isProtected(method.getModifiers())
+          || name.startsWith("start") || name.startsWith("finish")) {
+        exposed.add(name);
+      }
+    }
+    for (Constructor<?> constructor : core.getDeclaredConstructors()) {
+      if (Modifier.isPublic(constructor.getModifiers()) || Modifier.isProtected(constructor.getModifiers())) {
+        exposed.add("<init>");
+      }
+    }
+    assertTrue(exposed.isEmpty(), "WebAuthnCeremonies exposes a ceremony path: " + exposed);
+  }
+
+  @Test
+  @DisplayName("RF12: no public method outside the WebAuthnCeremonyService can start or finish a ceremony")
+  void onlyTheServiceRunsCeremonies() throws Exception {
+    Set<String> offenders = new TreeSet<>();
+    Set<String> serviceEntries = new TreeSet<>();
+    for (Class<?> type : moduleTypes()) {
+      if (!Modifier.isPublic(type.getModifiers())) {
+        continue;
+      }
+      boolean service = WebAuthnCeremonyService.class.isAssignableFrom(type);
+      for (Method method : type.getDeclaredMethods()) {
+        if (!Modifier.isPublic(method.getModifiers()) && !Modifier.isProtected(method.getModifiers())) {
+          continue;
+        }
+        if (ceremonyPath(method)) {
+          (service ? serviceEntries : offenders).add(type.getSimpleName() + "." + method.getName());
+        }
+      }
+    }
+    // Self-check: the detector recognises the service's own entry points.
+    assertTrue(serviceEntries.containsAll(Set.of("DefaultWebAuthnCeremonyService.finishAuthentication",
+            "DefaultWebAuthnCeremonyService.finishRegistration", "DefaultWebAuthnCeremonyService.startAuthentication",
+            "DefaultWebAuthnCeremonyService.startRegistration")),
+        "the detector no longer recognises the service's ceremony methods: " + serviceEntries);
+    assertTrue(offenders.isEmpty(), "only the WebAuthnCeremonyService may start or finish a ceremony (RF12): "
+        + offenders);
+  }
+
+  /**
+   * A method that starts or finishes a ceremony: by its name, by taking the client's response
+   * next to a {@link CeremonyId}, or by answering with a verified assertion.
+   */
+  private static boolean ceremonyPath(Method method) {
+    String name = method.getName();
+    if (name.startsWith("start") || name.startsWith("finish")) {
+      return true;
+    }
+    boolean takesCeremonyId = false;
+    for (Class<?> parameter : method.getParameterTypes()) {
+      takesCeremonyId |= parameter == CeremonyId.class;
+    }
+    String returned = method.getGenericReturnType().getTypeName();
+    return takesCeremonyId
+        || returned.contains(VerifiedAssertion.class.getName())
+        || returned.contains(eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion.class.getName());
+  }
+
+  private static List<Class<?>> moduleTypes() throws Exception {
+    Path classes = Path.of(WebAuthnCeremonies.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    List<Class<?>> types = new ArrayList<>();
+    try (Stream<Path> files = Files.walk(classes)) {
+      for (Path file : files.filter(f -> f.toString().endsWith(".class")).toList()) {
+        String name = classes.relativize(file).toString().replace('/', '.').replace(".class", "");
+        if (name.endsWith("package-info")) {
+          continue;
+        }
+        types.add(Class.forName(name, false, WebAuthnCeremonies.class.getClassLoader()));
+      }
+    }
+    return types;
   }
 
   private static void check(Set<String> leaks, Class<?> owner, String member, Type type) {

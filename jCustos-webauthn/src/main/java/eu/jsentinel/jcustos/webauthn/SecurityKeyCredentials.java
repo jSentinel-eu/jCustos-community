@@ -23,7 +23,8 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 
 /**
  * Converts between the stored key of the core ({@link WebAuthnCredentialRecord}) and the view
- * the verification of {@link WebAuthnCeremonies} works on ({@link SecurityKeyCredential}).
+ * the webauthn4j verification core ({@link WebAuthnCeremonies}) works on
+ * ({@link SecurityKeyCredential}).
  */
 final class SecurityKeyCredentials {
 

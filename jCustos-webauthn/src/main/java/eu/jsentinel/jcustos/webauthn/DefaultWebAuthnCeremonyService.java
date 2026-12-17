@@ -94,8 +94,10 @@ import java.util.stream.Collectors;
 /**
  * The implementation of {@link WebAuthnCeremonyService} - the operational entry point of the
  * WebAuthn ceremonies (00.86.00, S4b; Architecture 2.3, 4.1, 5.1-5.4; working name of the
- * architecture). It joins the webauthn4j verification of {@link WebAuthnCeremonies} with the
- * stores and rules of the core:
+ * architecture), and since RF12 the only public way to start or finish one: the webauthn4j
+ * verification core it builds on ({@code WebAuthnCeremonies}) is package-private and has no
+ * start or finish path of its own. The service joins that verification with the stores and rules
+ * of the core:
  *
  * <ul>
  *   <li><strong>Challenges</strong> live in the {@link WebAuthnCeremonyStore} (single use,

@@ -34,11 +34,12 @@
  * sign-in path {@code SECURITY_KEY}; a registration from a session needs a fresh proof
  * ({@link eu.jsentinel.jcustos.webauthn.FreshProofCheck}).</p>
  *
- * <p>{@link eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies}, configured through
- * {@link eu.jsentinel.jcustos.webauthn.WebAuthnConfiguration}, is the verification core of the
- * S1 spike that the service builds on; used on its own it keeps the pending challenges itself and
- * hands registered keys back to the caller as
- * {@link eu.jsentinel.jcustos.webauthn.SecurityKeyCredential}.</p>
+ * <p>The service is the only public way to start or finish a ceremony (RF12). The webauthn4j
+ * verification core of the S1 spike it builds on is package-private and has no start or finish
+ * path of its own: a finish path that skipped the key status, the lockout and throttling of the
+ * sign-in path, the stored counter and the suspension of a key whose counter went back would
+ * contradict Architecture 6.3 and 6.6. The relying party is configured through
+ * {@link eu.jsentinel.jcustos.webauthn.WebAuthnConfiguration}.</p>
  *
  * <p>Everything here is {@link eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi
  * experimental}.</p>

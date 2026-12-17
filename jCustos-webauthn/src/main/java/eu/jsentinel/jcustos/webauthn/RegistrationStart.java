@@ -25,11 +25,10 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Everything {@link WebAuthnCeremonies#startRegistration} needs for a new key.
- *
- * <p>The caller is responsible for the precondition of Architecture 5.1: registration happens
- * in a freshly authenticated session. Enforcing that belongs to the step-up layer (later work
- * package).</p>
+ * Everything the creation options of a new key are written from. Since RF12 only
+ * {@link DefaultWebAuthnCeremonyService} uses it, after it has checked the precondition of
+ * Architecture 5.1 (a fresh proof in the session, {@link FreshProofCheck}); the record starts
+ * no ceremony by itself.
  *
  * @param bindingKey          the session id or sign-in transaction the ceremony belongs to;
  *                            only its SHA-256 digest is kept

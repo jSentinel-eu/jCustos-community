@@ -33,8 +33,8 @@ import java.util.UUID;
  * {@code WebAuthnCredentialRecord} of Architecture 3.1; owner, label, status and version
  * follow with the store SPI). Holds the public key only; nothing in here is secret.
  *
- * <p>The record is immutable; {@link WebAuthnCeremonies#finishAuthentication} returns an
- * updated copy with the new signature counter, which the caller stores with compare-and-set
+ * <p>The record is immutable; a verified assertion yields an updated copy with the new
+ * signature counter, which {@link DefaultWebAuthnCeremonyService} stores with compare-and-set
  * so that parallel sign-ins can neither fake nor hide a counter regression.</p>
  *
  * @param rpId                        RP ID the key was registered under
