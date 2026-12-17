@@ -98,8 +98,8 @@ import java.util.stream.Collectors;
  *
  * <ul>
  *   <li><strong>Challenges</strong> live in the {@link WebAuthnCeremonyStore} (single use,
- *       bound to tenant, binding and kind; Architecture 6.5). The binding's origin must be one
- *       of the configured origins.</li>
+ *       bound to tenant, binding and kind; Architecture 6.5). The binding's origin must name
+ *       one of the configured origins ({@link WebAuthnConfiguration#allowsOrigin(String)}).</li>
  *   <li><strong>Keys</strong> live in the {@link WebAuthnCredentialStore}; the new signature
  *       counter is stored by compare-and-set (Architecture 6.3). A counter that went back
  *       suspends the key ({@link KeyStatus#SUSPENDED_COUNTER_REGRESSION}) and is audited.</li>
@@ -907,9 +907,13 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     return Optional.empty();
   }
 
-  /** The adapter's origin must be one of the configured origins, compared exactly (6.1). */
+  /**
+   * The adapter's origin must be one of the configured origins: scheme, host and port compared
+   * exactly (6.1), after the canonicalisation the configured origins went through, so that
+   * {@code https://Example.org:443/} names the configured {@code https://example.org}.
+   */
   private boolean originAllowed(CeremonyBinding binding) {
-    return configuration.origins().contains(binding.origin());
+    return configuration.allowsOrigin(binding.origin());
   }
 
   private Result<EffectiveSecurityKeyRule, CeremonyError> ruleOf(SubjectId subject,

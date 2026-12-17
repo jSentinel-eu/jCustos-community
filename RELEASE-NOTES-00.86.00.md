@@ -399,6 +399,17 @@ deploying, check:
   and gains the hooks `purpose()` and `recordsOfOtherPurposes()` for record types with a single
   purpose; existing bindings are unaffected. Existing wirings keep working unchanged; the
   operations guide no longer claims the codes live in the credential store.
+- **The adapter's origin is compared in canonical form (RF10).** `WebAuthnConfiguration` stores
+  its origins canonicalised (scheme and host in lower case, default port left out, a trailing `/`
+  accepted), but `DefaultWebAuthnCeremonyService` compared the origin of the `CeremonyBinding` -
+  the one handed to `SecurityKeyCeremonies`, `WebAuthnRestHandler.builder(...)` or the
+  authorisation server - as a raw string. `https://Example.org:443/` against a configured
+  `https://example.org` was accepted at construction and then refused every ceremony with
+  `webauthn/origin-rejected`. The service now asks the new `WebAuthnConfiguration.allowsOrigin(String)`,
+  which applies the same canonicalisation before the exact comparison of scheme, host and port.
+  An origin that is not configured, a different port or scheme, a subdomain, a path, a query or
+  user information are refused as before; the origin the browser signed is still checked by
+  webauthn4j against the configured origins. Nothing to migrate.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

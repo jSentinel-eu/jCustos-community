@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.webauthn;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
@@ -128,24 +129,50 @@ public record WebAuthnConfiguration(String rpId,
   }
 
   /**
+   * Whether {@code origin} names one of the configured {@linkplain #origins() origins} - the
+   * comparison the ceremony service applies to the origin an adapter reports in its
+   * {@code CeremonyBinding} (Architecture 6.1).
+   *
+   * <p>Scheme, host and port are compared exactly, after the same canonicalisation the
+   * configured origins went through: the scheme and the host in lower case, the default port of
+   * the scheme left out and a single trailing {@code /} ignored. {@code https://Example.org:443/}
+   * therefore names the configured {@code https://example.org}, while
+   * {@code https://example.org:8443}, {@code http://example.org} and
+   * {@code https://login.example.org} do not. Anything that is not of the form
+   * {@code scheme://host[:port]} - a path, a query, a fragment, user information, a scheme other
+   * than {@code https} or {@code http} - names no configured origin.</p>
+   *
+   * @param origin the origin to look up; {@code null} names no configured origin
+   * @return {@code true} if it names a configured origin
+   * @since 00.86.00
+   */
+  public boolean allowsOrigin(String origin) {
+    if (origin == null) {
+      return false;
+    }
+    if (origins.contains(origin)) {
+      return true;
+    }
+    Result<URI, String> parsed = parseOrigin(origin);
+    if (!parsed.isSuccess()) {
+      return false;
+    }
+    Result<String, String> canonical = canonicalForm(parsed.getOrThrow());
+    return canonical.isSuccess() && origins.contains(canonical.getOrThrow());
+  }
+
+  /**
    * Validates one configured origin and returns it as {@code scheme://host[:port]} with the
    * default port left out, which is how a browser reports it in the client data.
    */
   private static String canonicalOrigin(String rpId, String origin) {
     Objects.requireNonNull(origin, "origin must not be null");
-    URI uri;
-    try {
-      uri = new URI(origin.trim());
-    } catch (URISyntaxException e) {
-      throw new IllegalArgumentException("webauthn/invalid-origin: not a URI: '" + origin + "'", e);
+    Result<URI, String> parsed = parseOrigin(origin);
+    if (parsed instanceof Result.Failure<URI, String> failure) {
+      throw new IllegalArgumentException(failure.error());
     }
-    String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-    String path = uri.getRawPath() == null ? "" : uri.getRawPath();
-    if (host.isEmpty() || uri.getRawUserInfo() != null || uri.getRawQuery() != null
-        || uri.getRawFragment() != null || !(path.isEmpty() || "/".equals(path))) {
-      throw new IllegalArgumentException("webauthn/invalid-origin: an origin is scheme://host[:port] "
-          + "and nothing else: '" + origin + "'");
-    }
+    URI uri = parsed.getOrThrow();
+    String host = uri.getHost().toLowerCase(Locale.ROOT);
     // The one transport rule of jCustos (ER31): https, or http to a loopback host with
     // -Djcustos.dev=true. Browsers treat http://localhost as a secure context as well; jCustos
     // admits it for development only.
@@ -154,10 +181,48 @@ public record WebAuthnConfiguration(String rpId,
       throw new IllegalArgumentException("webauthn/rp-id-origin-mismatch: the host of '" + origin
           + "' is neither the RP ID '" + rpId + "' nor a subdomain of it");
     }
-    boolean https = EndpointSecurity.isHttpsEndpoint(uri);
+    return canonicalForm(uri).getOrThrow();
+  }
+
+  /**
+   * Parses an origin and checks its shape - {@code scheme://host[:port]}, optionally with a
+   * single trailing {@code /}, and nothing else. Transport and RP ID are not checked here.
+   */
+  private static Result<URI, String> parseOrigin(String origin) {
+    URI uri;
+    try {
+      uri = new URI(origin.trim());
+    } catch (URISyntaxException e) {
+      return Result.failure("webauthn/invalid-origin: not a URI: '" + origin + "'");
+    }
+    String host = uri.getHost() == null ? "" : uri.getHost();
+    String path = uri.getRawPath() == null ? "" : uri.getRawPath();
+    if (host.isEmpty() || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+        || uri.getRawFragment() != null || !(path.isEmpty() || "/".equals(path))) {
+      return Result.failure("webauthn/invalid-origin: an origin is scheme://host[:port] "
+          + "and nothing else: '" + origin + "'");
+    }
+    return Result.success(uri);
+  }
+
+  /**
+   * The canonical form of a parsed origin: scheme and host in lower case, the default port of
+   * the scheme left out. Only {@code https} and {@code http} have one.
+   */
+  private static Result<String, String> canonicalForm(URI uri) {
+    String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+    int defaultPort;
+    if (HTTPS_PREFIX.equals(scheme + "://")) {
+      defaultPort = HTTPS_DEFAULT_PORT;
+    } else if (HTTP_PREFIX.equals(scheme + "://")) {
+      defaultPort = HTTP_DEFAULT_PORT;
+    } else {
+      return Result.failure("webauthn/invalid-origin: the scheme of an origin is https or http");
+    }
+    String host = uri.getHost().toLowerCase(Locale.ROOT);
     int port = uri.getPort();
-    boolean defaultPort = port == -1 || port == (https ? HTTPS_DEFAULT_PORT : HTTP_DEFAULT_PORT);
-    return (https ? HTTPS_PREFIX : HTTP_PREFIX) + host + (defaultPort ? "" : ":" + port);
+    boolean omitPort = port == -1 || port == defaultPort;
+    return Result.success(scheme + "://" + host + (omitPort ? "" : ":" + port));
   }
 
   @Override

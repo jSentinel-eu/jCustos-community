@@ -163,6 +163,44 @@ class SecurityKeySecondFactorBrowserlessTest extends BrowserlessTest {
   }
 
   @Test
+  @DisplayName("RF10: ceremonies built with https://Example.com:443/ against https://example.com complete the login")
+  void canonicalSpellingOfTheOrigin_completesTheLogin() {
+    rewire(new SecurityKeyFixture("https://Example.com:443/"));
+    TestViews.KeySecondFactorView view = passwordStep();
+
+    answerWithKey(useKey(), aliceKey);
+
+    assertTrue(view.navigated, "the application is reached");
+    assertEquals(Optional.of("alice"), boundSubject());
+    assertEquals(1, audit.all(SecurityKeySignInSucceeded.class).size());
+  }
+
+  @Test
+  @DisplayName("RF10: ceremonies built with an origin that is not configured still bind nothing")
+  void unconfiguredOrigin_isStillRefused() {
+    rewire(new SecurityKeyFixture("https://login.example.com"));
+    TestViews.KeySecondFactorView view = passwordStep();
+
+    test($view(Button.class).id(SecurityKeySecondFactor.BTN_USE_KEY_ID)).click();
+
+    assertFalse(view.navigated);
+    assertEquals(Optional.empty(), boundSubject());
+    assertTrue(UI.getCurrent().getInternals().dumpPendingJavaScriptInvocations().stream()
+            .noneMatch(call -> call.getInvocation().getExpression().contains("jcustosWebAuthn")),
+        "no challenge reaches the browser");
+    assertEquals(0, audit.all(SecurityKeySignInSucceeded.class).size());
+  }
+
+  /** Replaces the fixture of {@link #wire()} and registers alice's key in the new stores. */
+  private void rewire(SecurityKeyFixture replacement) {
+    fixture = replacement;
+    TestViews.fixture = fixture;
+    fixture.grant("alice", SecurityKeyFixture.EDITOR);
+    registered = fixture.register("alice", aliceKey);
+    audit.clear();
+  }
+
+  @Test
   @DisplayName("a forged signature binds nothing, shows one generic message and counts a failed factor")
   void brokenSignature_isCountedAndRefused() {
     TestViews.KeySecondFactorView view = passwordStep();

@@ -173,14 +173,23 @@ final class RestFixture implements AutoCloseable {
 
   /** A fixture whose handler is configured further by {@code configure}. */
   RestFixture(UnaryOperator<WebAuthnRestHandler.Builder> configure) throws IOException {
-    this((fixture, builder) -> configure.apply(builder), false);
+    this((fixture, builder) -> configure.apply(builder), false, ORIGIN);
   }
 
   /** A fixture whose handler is configured further by {@code configure}, with the fixture at hand. */
   static RestFixture configured(
       BiFunction<RestFixture, WebAuthnRestHandler.Builder, WebAuthnRestHandler.Builder> configure)
       throws IOException {
-    return new RestFixture(configure, false);
+    return new RestFixture(configure, false, ORIGIN);
+  }
+
+  /**
+   * RF10: a fixture whose handler is built with {@code handlerOrigin} instead of
+   * {@link #ORIGIN}, against the configuration of {@link #ORIGIN}; browsers and requests still
+   * report {@link #ORIGIN}.
+   */
+  static RestFixture withHandlerOrigin(String handlerOrigin) throws IOException {
+    return new RestFixture((fixture, builder) -> builder, false, handlerOrigin);
   }
 
   /**
@@ -189,12 +198,12 @@ final class RestFixture implements AutoCloseable {
    * same resolver.
    */
   static RestFixture withManagement() throws IOException {
-    return new RestFixture((fixture, builder) -> builder, true);
+    return new RestFixture((fixture, builder) -> builder, true, ORIGIN);
   }
 
   private RestFixture(
       BiFunction<RestFixture, WebAuthnRestHandler.Builder, WebAuthnRestHandler.Builder> configure,
-      boolean management)
+      boolean management, String handlerOrigin)
       throws IOException {
     JCustosServiceResolver.resetAll();
     RestOriginGuard.reset();
@@ -231,7 +240,7 @@ final class RestFixture implements AutoCloseable {
         Instant.now(), Instant.now()));
     tokens = new TokenService(refreshTokens, new Sha256TokenHasher(), audit);
     interim = RestSecondFactorTokens.builder().audit(audit).build();
-    WebAuthnRestHandler.Builder builder = WebAuthnRestHandler.builder(service, ORIGIN)
+    WebAuthnRestHandler.Builder builder = WebAuthnRestHandler.builder(service, handlerOrigin)
         .subjectResolver(sessions)
         .signIn(tokens)
         .onSignIn(appSessions)

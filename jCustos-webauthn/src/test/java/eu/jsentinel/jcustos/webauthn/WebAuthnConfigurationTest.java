@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -47,6 +48,28 @@ class WebAuthnConfigurationTest {
     assertEquals(10_000, configuration.maxPendingCeremonies());
     assertEquals(8, configuration.maxPendingPerBinding());
     assertTrue(configuration.attestationTrustAnchors().isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF10: allowsOrigin compares scheme, host and port after the canonicalisation of the configured origins")
+  void allowsOrigin() {
+    WebAuthnConfiguration configuration = WebAuthnConfiguration.builder("example.com", "Example")
+        .origin("https://example.com")
+        .origin("https://office.example.com:8443")
+        .build();
+    for (String named : Set.of("https://example.com", "https://Example.com:443/",
+        "HTTPS://EXAMPLE.COM", "https://example.com/", " https://example.com ",
+        "https://office.example.com:8443", "https://OFFICE.example.com:8443/")) {
+      assertTrue(configuration.allowsOrigin(named), named);
+    }
+    for (String other : Set.of("https://example.com:8443", "http://example.com",
+        "http://example.com:443", "https://login.example.com", "https://office.example.com",
+        "https://example.com/login", "https://example.com?x=1", "https://example.com#x",
+        "https://user@example.com", "ftp://example.com", "example.com", "https://example.com.",
+        "https://exa mple.com", "")) {
+      assertFalse(configuration.allowsOrigin(other), other);
+    }
+    assertFalse(configuration.allowsOrigin(null));
   }
 
   @Test

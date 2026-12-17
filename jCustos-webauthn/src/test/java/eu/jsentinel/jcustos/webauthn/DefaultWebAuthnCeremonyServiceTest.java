@@ -387,6 +387,36 @@ class DefaultWebAuthnCeremonyServiceTest {
     }
 
     @Test
+    @DisplayName("RF10: a binding origin in another spelling of a configured origin runs registration and sign-in")
+    void canonicalSpellingOfAConfiguredOrigin() {
+      CeremonyBinding spelt = new CeremonyBinding("session-rf10", "https://Example.com:443/",
+          Optional.of("203.0.113.7"));
+      EmulatedBrowser browser = packedKey();
+      WebAuthnCredentialRecord key = register(ALICE, browser, spelt);
+
+      CeremonyOptions options = success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, spelt)));
+      VerifiedAssertion assertion = success(service.finishAuthentication(options.id(),
+          browser.get(options), spelt));
+
+      assertEquals(ALICE, assertion.subject());
+      assertEquals(key.credentialId(), assertion.key());
+    }
+
+    @Test
+    @DisplayName("RF10: an origin that does not name a configured origin is still refused")
+    void unconfiguredOriginsStayRefused() {
+      for (String origin : List.of("https://example.com:8443", "http://example.com",
+          "https://login.example.com", "https://example.com/login", "https://example.com?x=1",
+          "https://user@example.com", "ftp://example.com", "example.com", "https://example.com.",
+          "https://example.com:443/x")) {
+        assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.startAuthentication(
+            new AuthenticationRequest.Passwordless(TenantId.DEFAULT,
+                CeremonyBinding.of("session-4711", origin)))), origin);
+      }
+    }
+
+    @Test
     @DisplayName("an origin outside the configuration and another tenant are refused")
     void originAndTenant() {
       assertInstanceOf(CeremonyError.OriginRejected.class, failure(service.startAuthentication(

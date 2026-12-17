@@ -87,12 +87,24 @@ final class SecurityKeyFixture {
   }
 
   SecurityKeyFixture(SignInPathPolicies paths) {
+    this(paths, ORIGIN);
+  }
+
+  /**
+   * RF10: ceremonies built with {@code ceremoniesOrigin} instead of {@link #ORIGIN}, against the
+   * configuration of {@link #ORIGIN}; the emulated browsers still report {@link #ORIGIN}.
+   */
+  SecurityKeyFixture(String ceremoniesOrigin) {
+    this(SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy()).build(), ceremoniesOrigin);
+  }
+
+  private SecurityKeyFixture(SignInPathPolicies paths, String ceremoniesOrigin) {
     this.paths = paths;
     this.service = DefaultWebAuthnCeremonyService.builder(configuration, credentials, accounts,
             rules())
         .signInPaths(paths)
         .build();
-    this.ceremonies = SecurityKeyCeremonies.of(service, ORIGIN);
+    this.ceremonies = SecurityKeyCeremonies.of(service, ceremoniesOrigin);
   }
 
   SecurityKeyRules rules() {
