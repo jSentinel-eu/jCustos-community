@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceLevel;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.identity.oidc.FederatedStepUpRequest;
+import eu.jsentinel.jcustos.identity.oidc.OidcAuthenticated;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
 import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper;
 import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers;
@@ -42,6 +44,19 @@ import org.junit.jupiter.api.Test;
 class KeycloakProfileAssurancePresetTest {
 
   private static final String ISSUER = "https://kc.example/realms/app";
+
+  @OidcAuthenticated(minimumLevel = AssuranceLevel.MULTI_FACTOR)
+  private static final class MultiFactor {
+  }
+
+  @OidcAuthenticated(minimumLevel = AssuranceLevel.HARDWARE_BOUND)
+  private static final class HardwareBound {
+  }
+
+  private static FederatedStepUpRequest stepUp(UpstreamAssuranceMapper mapper, Class<?> holder) {
+    return FederatedStepUpRequest.forAnnotation(holder.getAnnotation(OidcAuthenticated.class),
+        level -> mapper.acrOf(ISSUER, level)).orElseThrow();
+  }
 
   @AfterEach
   void reset() {
@@ -104,5 +119,68 @@ class KeycloakProfileAssurancePresetTest {
         rate(mapper, "https://evil.example", "phrh", "mfa", "ngcmfa"));
     assertEquals(AssuranceLevel.SINGLE_FACTOR, rate(mapper, ISSUER, "unknown-acr", "unknown-amr"));
     assertTrue(KeycloakProfile.INSTANCE.assuranceMapper(" ").isEmpty(), "a blank issuer yields no preset");
+  }
+
+  @Test
+  @DisplayName("RF17: the way back follows the LoA mapping - a level with one value requests it, an ambiguous one none")
+  void wayBack() {
+    UpstreamAssuranceMapper plain = KeycloakProfile.INSTANCE.assuranceMapper(ISSUER).orElseThrow();
+    for (AssuranceLevel level : AssuranceLevel.values()) {
+      assertEquals(Optional.empty(), plain.acrOf(ISSUER, level),
+          "without a LoA mapping the realm's acr values are unknown: " + level);
+    }
+
+    UpstreamAssuranceMapper mapped = KeycloakProfile.assuranceTable(ISSUER, Map.of(
+            KeycloakProfile.ACR_SSO_SESSION, AssuranceLevel.SINGLE_FACTOR,
+            KeycloakProfile.ACR_ACTIVE_LOGIN, AssuranceLevel.SINGLE_FACTOR,
+            "2", AssuranceLevel.MULTI_FACTOR,
+            "3", AssuranceLevel.HARDWARE_BOUND,
+            "gold", AssuranceLevel.HARDWARE_BOUND))
+        .getOrThrow();
+    assertEquals(Optional.of("2"), mapped.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+    assertEquals(Optional.empty(), mapped.acrOf(ISSUER, AssuranceLevel.PHISHING_RESISTANT));
+    assertEquals(Optional.empty(), mapped.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND),
+        "two values for one level: which one the realm prefers cannot be told");
+    assertEquals(Optional.empty(), mapped.acrOf(ISSUER, AssuranceLevel.SINGLE_FACTOR),
+        "a step-up never asks for SINGLE_FACTOR");
+    assertEquals(Optional.empty(), mapped.acrOf("https://evil.example", AssuranceLevel.MULTI_FACTOR));
+
+    UpstreamAssuranceMapper unsafe = KeycloakProfile.assuranceTable(ISSUER,
+        Map.of("two words", AssuranceLevel.MULTI_FACTOR)).getOrThrow();
+    assertEquals(AssuranceLevel.MULTI_FACTOR, rate(unsafe, ISSUER, "two words"),
+        "a value that cannot be requested is still rated as before");
+    assertEquals(Optional.empty(), unsafe.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+  }
+
+  @Test
+  @DisplayName("RF17: an ambiguous required level asks for prompt=login only, even when a stronger level has one value")
+  void ambiguousRequiredLevelBelowAnUnambiguousOne() {
+    UpstreamAssuranceMapper mapped = KeycloakProfile.assuranceTable(ISSUER, Map.of(
+            "a", AssuranceLevel.MULTI_FACTOR,
+            "b", AssuranceLevel.MULTI_FACTOR,
+            "c", AssuranceLevel.HARDWARE_BOUND))
+        .getOrThrow();
+    assertEquals(Optional.empty(), mapped.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+    assertEquals(Optional.of("c"), mapped.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+
+    FederatedStepUpRequest multiFactor = stepUp(mapped, MultiFactor.class);
+    assertEquals(List.of(), multiFactor.acrValues(),
+        "asking for \"c\" alone would demand a hardware-bound login and refuse the realm's MFA acr");
+    assertEquals(Map.of("prompt", "login"), multiFactor.challengeHints());
+
+    assertEquals(Map.of("acr_values", "c"), stepUp(mapped, HardwareBound.class).challengeHints(),
+        "the unambiguous level itself is still requested");
+  }
+
+  @Test
+  @DisplayName("RF17: an ambiguous stronger level is left out of a weaker level's request")
+  void ambiguousStrongerLevelIsLeftOut() {
+    UpstreamAssuranceMapper mapped = KeycloakProfile.assuranceTable(ISSUER, Map.of(
+            "2", AssuranceLevel.MULTI_FACTOR,
+            "3", AssuranceLevel.HARDWARE_BOUND,
+            "gold", AssuranceLevel.HARDWARE_BOUND))
+        .getOrThrow();
+    assertEquals(Map.of("acr_values", "2"), stepUp(mapped, MultiFactor.class).challengeHints());
+    assertEquals(Map.of("prompt", "login"), stepUp(mapped, HardwareBound.class).challengeHints());
   }
 }

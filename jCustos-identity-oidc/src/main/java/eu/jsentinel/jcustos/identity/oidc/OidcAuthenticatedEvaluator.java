@@ -70,6 +70,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Evaluates {@link OidcAuthenticated} (V00.78): requires a subject whose session was
@@ -110,8 +111,15 @@ import java.util.Set;
  * <p><strong>Step-up hints (since 00.86.00, TOTP/bridge concept B.1, item 4).</strong> As a
  * {@link StepUpChallengeHints} the evaluator names, for a {@code StepUpRequired} it returned, the
  * {@code acr_values}, {@code max_age} and {@code prompt} of a step-up at the identity provider
- * ({@link FederatedStepUpRequest#forAnnotation(OidcAuthenticated)}, standard vocabulary). The REST
- * adapter sends them with the challenge; the decision itself is unchanged.
+ * ({@link FederatedStepUpRequest#forAnnotation(OidcAuthenticated, java.util.function.Function)}).
+ * The {@code acr} of a level is the one the registered mapper names for the session's issuer
+ * ({@link UpstreamAssuranceMappers#acrOf(String, AssuranceLevel)}, RF17): with the Okta preset
+ * registered, {@code minimumLevel = MULTI_FACTOR} asks for
+ * {@code urn:okta:loa:2fa:any phr phrh}. An issuer the mapper names no value for - also while no
+ * mapper is registered - is asked for {@code prompt=login} without {@code acr_values}, never for
+ * the jCustos vocabulary, which a provider that does not know it would answer with an
+ * {@code acr} the callback refuses. The {@code acrValues} of the annotation are named as they
+ * stand. The REST adapter sends the hints with the challenge; the decision itself is unchanged.
  *
  * <p>SB82 (CWE-863): the {@code oidc.*} attributes are the {@link FederatedLoginFacts} the
  * adapters take from the session of the login - see {@link OidcAuthenticated}. Until 00.85.00
@@ -219,10 +227,12 @@ public final class OidcAuthenticatedEvaluator
 
   /**
    * The {@code acr_values}, {@code max_age} and {@code prompt} of a step-up at the identity
-   * provider that meets {@code annotation} - {@link FederatedStepUpRequest#forAnnotation(OidcAuthenticated)}
-   * with the standard vocabulary - as auth-params of the step-up challenge. Never throws.
+   * provider that meets {@code annotation}, as auth-params of the step-up challenge. The
+   * {@code acr} of a level is the one the registered mapper names for the issuer of the session
+   * ({@link UpstreamAssuranceMappers#acrOf(String, AssuranceLevel)}); without one the hints ask
+   * for {@code prompt=login} (RF17). Never throws.
    *
-   * @param context    the context of the decision; not read
+   * @param context    the context of the decision; its issuer ({@link #ISSUER_ATTRIBUTE}) is read
    * @param annotation the annotation the decision was made for; non-null
    * @param decision   the step-up decision; not read beyond its presence
    * @return the hints; empty when the annotation asks for nothing a step-up could deliver
@@ -234,7 +244,11 @@ public final class OidcAuthenticatedEvaluator
                                                   OidcAuthenticated annotation,
                                                   AuthorizationDecision.StepUpRequired decision) {
     try {
-      return FederatedStepUpRequest.forAnnotation(annotation)
+      Function<AssuranceLevel, Optional<String>> acrForLevel =
+          context.attributes().get(ISSUER_ATTRIBUTE) instanceof String issuer && !issuer.isBlank()
+              ? level -> UpstreamAssuranceMappers.acrOf(issuer, level)
+              : level -> Optional.empty();
+      return FederatedStepUpRequest.forAnnotation(annotation, acrForLevel)
           .map(FederatedStepUpRequest::challengeHints)
           .orElseGet(java.util.LinkedHashMap::new);
     } catch (RuntimeException hintFailure) {

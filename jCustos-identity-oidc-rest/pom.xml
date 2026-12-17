@@ -44,6 +44,19 @@
       <artifactId>jCustos-oauth2-rest</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!-- RF17: the REST step-up hints against the Okta preset and a loopback stub provider -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-identity-vendor-okta</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-test-oidc</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>

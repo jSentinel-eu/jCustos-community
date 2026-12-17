@@ -47,6 +47,14 @@ import java.util.Set;
  * the exact {@code iss}. The vendor modules ({@code jCustos-identity-vendor-*}) offer presets
  * through {@link VendorProfile#assuranceMapper(String)}.
  *
+ * <p><strong>The way back (since 00.86.00, RF17).</strong> A step-up at the provider has to ask
+ * for an {@code acr} the provider knows. {@link #acrOf(String, AssuranceLevel)} names, for an
+ * issuer and a level, the value to request; the evaluator of {@code @OidcAuthenticated} sends it
+ * in the {@code acr_values} hint of the REST step-up challenge
+ * ({@link UpstreamAssuranceMappers#acrOf(String, AssuranceLevel)}). The vendor presets and
+ * {@link UpstreamAssuranceTable} answer it; a mapper that does not (the default) leaves the
+ * step-up with {@code prompt=login} and no {@code acr_values}.
+ *
  * <p>Implementations must be thread-safe and should not block; the evaluator of
  * {@code @OidcAuthenticated} calls the mapper for every access decision that asks for a minimum
  * level.
@@ -93,6 +101,30 @@ public interface UpstreamAssuranceMapper {
   }
 
   /**
+   * The {@code acr} value a step-up asks {@code issuer} for when it needs {@code level}: the way
+   * back from a level to the provider's own vocabulary (TOTP/bridge concept B.1, item 4; RF17).
+   * A value answered here must be one this mapper rates at exactly {@code level}, so that a
+   * provider which honours the request delivers a login that meets the requirement. The step-up
+   * request asks for the value of the required level and of every stronger one the mapper names.
+   *
+   * <p>The default names none: the step-up then requests no {@code acr} but {@code prompt=login},
+   * which every provider understands. Apply a mapper through
+   * {@link UpstreamAssuranceMappers#acrOf(UpstreamAssuranceMapper, String, AssuranceLevel)},
+   * which never throws.
+   *
+   * @param issuer the {@code iss} of the session's federated login; non-null
+   * @param level  the level the step-up has to reach; non-null
+   * @return the value, or empty when the mapper names none for this issuer and level
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<String> acrOf(String issuer, AssuranceLevel level) {
+    Objects.requireNonNull(issuer, "issuer");
+    Objects.requireNonNull(level, "level");
+    return Optional.empty();
+  }
+
+  /**
    * The mapper that knows nothing: every federated login is rated
    * {@link AssuranceLevel#SINGLE_FACTOR}. It is what {@link UpstreamAssuranceMappers#current()}
    * answers while no mapper is registered.
@@ -131,7 +163,8 @@ public interface UpstreamAssuranceMapper {
 
   /**
    * A mapper that hands each issuer to its own mapper, compared exactly; an issuer without a
-   * mapper is rated by nobody (empty, so {@link AssuranceLevel#SINGLE_FACTOR}).
+   * mapper is rated by nobody (empty, so {@link AssuranceLevel#SINGLE_FACTOR}) and is asked for
+   * no {@code acr} in a step-up ({@link #acrOf(String, AssuranceLevel)} is empty).
    *
    * @param mappers the mapper per issuer; non-null
    * @return the mapper, or a failure for a blank issuer or a {@code null} mapper
@@ -171,6 +204,13 @@ public interface UpstreamAssuranceMapper {
       public boolean recognizesAmr(String issuer, String amr) {
         UpstreamAssuranceMapper mapper = byIssuer.get(Objects.requireNonNull(issuer, "issuer"));
         return mapper != null && mapper.recognizesAmr(issuer, amr);
+      }
+
+      @Override
+      public Optional<String> acrOf(String issuer, AssuranceLevel level) {
+        Objects.requireNonNull(level, "level");
+        UpstreamAssuranceMapper mapper = byIssuer.get(Objects.requireNonNull(issuer, "issuer"));
+        return mapper == null ? Optional.empty() : mapper.acrOf(issuer, level);
       }
 
       @Override

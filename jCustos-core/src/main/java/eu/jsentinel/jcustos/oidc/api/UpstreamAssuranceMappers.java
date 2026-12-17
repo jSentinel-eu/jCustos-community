@@ -62,6 +62,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code minimumLevel} (which re-rates the session's facts). An application with several
  * providers combines their mappers with {@link UpstreamAssuranceMapper#byIssuer(java.util.Map)}.
  *
+ * <p><strong>The step-up request ({@link #acrOf(String, AssuranceLevel)}, since 00.86.00,
+ * RF17).</strong> The same registration names the {@code acr} a step-up asks the session's
+ * issuer for: the REST step-up challenge of {@code @OidcAuthenticated} carries those values, so
+ * with a vendor preset registered a client requests what the provider knows. An issuer the
+ * registered mapper names no value for is asked for {@code prompt=login} only - never for the
+ * jCustos vocabulary it may not know.
+ *
  * <p><strong>A login without {@code auth_time}.</strong> {@link #federatedProof} dates its proof
  * with {@link #UNKNOWN_AUTH_TIME}: a provider that does not say when the user authenticated may
  * have answered from an SSO session of any age, so such a proof is never fresh for a step-up
@@ -212,6 +219,50 @@ public final class UpstreamAssuranceMappers {
                                                    FederatedLoginFacts facts) {
     UpstreamAuthentication upstream = assess(mapper, facts);
     return AuthenticationProof.federated(facts.authTime().orElse(UNKNOWN_AUTH_TIME), upstream);
+  }
+
+  /**
+   * {@link #acrOf(UpstreamAssuranceMapper, String, AssuranceLevel)} with {@link #current()}: the
+   * {@code acr} a step-up requests from {@code issuer} for {@code level}.
+   *
+   * @param issuer the {@code iss} of the session's federated login; non-null
+   * @param level  the level the step-up has to reach; non-null
+   * @return the value, or empty when the registered mapper names none (also while none is
+   *     registered)
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<String> acrOf(String issuer, AssuranceLevel level) {
+    return acrOf(current(), issuer, level);
+  }
+
+  /**
+   * Asks a mapper for the {@code acr} a step-up requests from {@code issuer} for {@code level}
+   * ({@link UpstreamAssuranceMapper#acrOf(String, AssuranceLevel)}). Never throws for a
+   * misbehaving mapper: a failure, a {@code null} answer or a blank value give empty (the step-up
+   * then asks for {@code prompt=login}); a failure is logged with its exception class.
+   *
+   * @param mapper the mapper; non-null
+   * @param issuer the {@code iss} of the session's federated login; non-null
+   * @param level  the level the step-up has to reach; non-null
+   * @return the value, or empty
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<String> acrOf(UpstreamAssuranceMapper mapper, String issuer,
+                                       AssuranceLevel level) {
+    Objects.requireNonNull(mapper, "mapper");
+    Objects.requireNonNull(issuer, "issuer");
+    Objects.requireNonNull(level, "level");
+    try {
+      Optional<String> acr = mapper.acrOf(issuer, level);
+      return acr == null ? Optional.empty() : acr.filter(value -> !value.isBlank());
+    } catch (RuntimeException mapperFailure) {
+      HasLogger.staticLogger().warn("The upstream assurance mapper failed ({}) naming the acr of "
+          + "{} for issuer {}; the step-up requests none", mapperFailure.getClass().getName(),
+          level, printable(issuer));
+      return Optional.empty();
+    }
   }
 
   private static void logUnknown(UpstreamAssuranceMapper mapper, String issuer,

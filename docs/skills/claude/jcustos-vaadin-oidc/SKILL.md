@@ -241,7 +241,8 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
      only for the same `iss` and `sub`; another subject ends the session
      (`FederatedStepUpSubjectMismatch`). The requested `acr_values` are enforced: for a provider
      that does not know `urn:jcustos:acr:mfa`/`phr`/`phrh`, pass an `acrForLevel` with its values
-     (or `level -> Optional.empty()`); without it the guard logs
+     - the registered preset names them: `level -> UpstreamAssuranceMappers.acrOf(issuer, level)`
+     (RF17) - or `level -> Optional.empty()`; without it the guard logs
      `step-up/federated-standard-vocabulary` once. A step-up answered after `PENDING_TTL`
      (10 minutes) is refused before `onTokens` and leaves the session as it was. A completed
      step-up is audited as `StepUpSatisfied` (proof `FEDERATED`, paired with the

@@ -72,4 +72,16 @@ class Auth0ProfileAssurancePresetTest {
     assertEquals(AssuranceLevel.SINGLE_FACTOR, rate(mapper, ISSUER, "unknown-acr", "unknown-amr"));
     assertTrue(Auth0Profile.INSTANCE.assuranceMapper(" ").isEmpty(), "a blank issuer yields no preset");
   }
+
+  @Test
+  @DisplayName("RF17: a step-up for MULTI_FACTOR requests the PAPE multi-factor acr; the stronger levels none")
+  void wayBack() {
+    UpstreamAssuranceMapper mapper = Auth0Profile.INSTANCE.assuranceMapper(ISSUER).orElseThrow();
+    assertEquals(Optional.of(Auth0Profile.ACR_MULTI_FACTOR),
+        mapper.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+    assertEquals(Optional.empty(), mapper.acrOf(ISSUER, AssuranceLevel.PHISHING_RESISTANT));
+    assertEquals(Optional.empty(), mapper.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+    assertEquals(Optional.empty(),
+        mapper.acrOf("https://evil.example", AssuranceLevel.MULTI_FACTOR));
+  }
 }

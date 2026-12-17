@@ -298,6 +298,70 @@ class UpstreamAssuranceMappersTest {
     assertTrue(afterReset.contains("one-too-many"), "the reset forgets the memory: " + afterReset);
   }
 
+  @Test
+  @DisplayName("RF17: acrOf asks the registered mapper; without one, or for another issuer, it names nothing")
+  void acrOfUsesTheRegisteredMapper() {
+    assertEquals(Optional.empty(), UpstreamAssuranceMappers.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND),
+        "no mapper registered: no acr, never the jCustos vocabulary");
+    UpstreamAssuranceMappers.use(UpstreamAssuranceTable.forIssuer(ISSUER)
+        .acr("gold", AssuranceLevel.HARDWARE_BOUND)
+        .acrForLevel(AssuranceLevel.HARDWARE_BOUND, "gold")
+        .build().getOrThrow());
+    assertEquals(Optional.of("gold"),
+        UpstreamAssuranceMappers.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+    assertEquals(Optional.empty(),
+        UpstreamAssuranceMappers.acrOf("https://other.example", AssuranceLevel.HARDWARE_BOUND));
+    assertEquals(Optional.empty(), UpstreamAssuranceMappers.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+  }
+
+  @Test
+  @DisplayName("RF17: acrOf never throws for a failing mapper, a null or a blank answer")
+  void acrOfToleratesMisbehavingMappers() {
+    UpstreamAssuranceMapper failing = new UpstreamAssuranceMapper() {
+      @Override
+      public Optional<AssuranceLevel> levelOf(String issuer, Optional<String> acr, Set<String> amr) {
+        return Optional.empty();
+      }
+
+      @Override
+      public Optional<String> acrOf(String issuer, AssuranceLevel level) {
+        throw new IllegalStateException("mapper down");
+      }
+    };
+    String log = capturingLog(() -> assertEquals(Optional.empty(),
+        UpstreamAssuranceMappers.acrOf(failing, ISSUER, AssuranceLevel.MULTI_FACTOR)));
+    assertTrue(log.contains("IllegalStateException"), log);
+    assertFalse(log.contains("mapper down"), "only the exception class is logged: " + log);
+
+    UpstreamAssuranceMapper nullAnswer = new UpstreamAssuranceMapper() {
+      @Override
+      public Optional<AssuranceLevel> levelOf(String issuer, Optional<String> acr, Set<String> amr) {
+        return Optional.empty();
+      }
+
+      @Override
+      public Optional<String> acrOf(String issuer, AssuranceLevel level) {
+        return null;
+      }
+    };
+    assertEquals(Optional.empty(),
+        UpstreamAssuranceMappers.acrOf(nullAnswer, ISSUER, AssuranceLevel.MULTI_FACTOR));
+
+    UpstreamAssuranceMapper blankAnswer = new UpstreamAssuranceMapper() {
+      @Override
+      public Optional<AssuranceLevel> levelOf(String issuer, Optional<String> acr, Set<String> amr) {
+        return Optional.empty();
+      }
+
+      @Override
+      public Optional<String> acrOf(String issuer, AssuranceLevel level) {
+        return Optional.of("  ");
+      }
+    };
+    assertEquals(Optional.empty(),
+        UpstreamAssuranceMappers.acrOf(blankAnswer, ISSUER, AssuranceLevel.MULTI_FACTOR));
+  }
+
   private static String capturingLog(Runnable work) {
     PrintStream original = System.err;
     ByteArrayOutputStream captured = new ByteArrayOutputStream();

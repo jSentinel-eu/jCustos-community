@@ -459,6 +459,25 @@ deploying, check:
   session, and for `FederatedStepUp.RETRY_INTERVAL` (one minute) no step-up at the provider is
   begun in it; the `AuthorizationListener` reroutes to the step-up route instead. No access check
   is relaxed. Nothing to migrate; implement `FederatedSession.subjectId` to get the REST record.
+- **REST step-up hints in the provider's own `acr` vocabulary (RF17).** The `401` of
+  `@OidcAuthenticated` named the jCustos `acr` values (`urn:jcustos:acr:mfa phr phrh`) whatever
+  provider the session came from; a client that followed the hints against Okta, Keycloak, Entra
+  or Auth0 asked for values the provider does not know, and the callback refused the provider's
+  real `acr` with `403`. The mappers now offer the way back: `UpstreamAssuranceMapper.acrOf(issuer,
+  level)`, `UpstreamAssuranceTable.Builder.acrForLevel(level, value)` (checked against the table's
+  own rating) and `UpstreamAssuranceMappers.acrOf(issuer, level)`. The Okta preset requests
+  `urn:okta:loa:2fa:any`, `phr`, `phrh`, the Auth0 preset its PAPE multi-factor `acr`, the Keycloak
+  preset the values of its LoA mapping. `OidcAuthenticatedEvaluator` resolves the hints through the
+  registered mapper for the session's issuer: with the Okta preset,
+  `StepUp method="MFA", acr_values="urn:okta:loa:2fa:any phr phrh"`; for an issuer without a
+  mapping `prompt="login"` and no `acr_values`. `FederatedStepUpRequest` no longer requests a
+  stronger level on its own: when no `acr` is named for the required level itself (a Keycloak
+  level several LoA values are rated at), the step-up sends `prompt=login` without `acr_values`.
+  The hints stay advice; no access check changes.
+  **Migration:** an application whose provider does know the jCustos values registers
+  `UpstreamAssuranceMapper.standard(issuer, AssuranceVocabulary.standard())` (it names them again);
+  a table of its own gets `acrForLevel` entries. The Vaadin guard can use the same way back:
+  `level -> UpstreamAssuranceMappers.acrOf(issuer, level)` as `acrForLevel`.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.
@@ -505,7 +524,9 @@ deploying, check:
   custom decision mapper that wraps `HttpStatusDecisionMapper` overrides
   `apply(decision, response, hints)` and passes the hints on. A custom `AuthorizationCodeFlow`
   returns the request's nonce in `CallbackResult.nonce()`. For a provider that does not know the
-  BR-1 `acr` values, pass an `acrForLevel` to the federated step-up.
+  BR-1 `acr` values, pass an `acrForLevel` to the federated step-up (for example
+  `level -> UpstreamAssuranceMappers.acrOf(issuer, level)`); the REST hints follow the registered
+  mapper (RF17).
 - **Dependencies (S1).** Jackson 3 (`tools.jackson.*`) or webauthn4j on the compile or runtime
   path of `jCustos-core`, `-rest`, `-dx`, `-jwt`, `-oauth2`, `-events` or `-identity-oidc` now fails
   the enforcer. `jackson-dataformat-cbor` is pinned to `${jackson3.version}`, BouncyCastle to 1.86.

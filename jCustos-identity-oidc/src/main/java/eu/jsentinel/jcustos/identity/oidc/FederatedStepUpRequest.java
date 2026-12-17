@@ -74,8 +74,11 @@ import java.util.function.Function;
  *       level, weakest first, as the {@code acrForLevel} function names them (by default the
  *       standard vocabulary of decision BR-1: {@code urn:jcustos:acr:mfa}, {@code phr},
  *       {@code phrh}); a stronger answer of the provider is then not refused by the
- *       {@code acr} check of the callback. A level the function names no {@code acr} for is left
- *       out.</li>
+ *       {@code acr} check of the callback. A stronger level the function names no {@code acr} for
+ *       is left out. When it names none for the required level itself, no {@code acr_values} are
+ *       requested at all (RF17): asking only for a stronger level would demand more than the
+ *       annotation does, and the callback would refuse the provider's own {@code acr} for the
+ *       required level.</li>
  *   <li><strong>{@code max_age}.</strong> The annotation's {@code maxAge} in seconds when it asks
  *       for freshness ({@code maxAge >= 0}).</li>
  *   <li><strong>{@code prompt=login}.</strong> When freshness is asked for, and when a level is
@@ -185,9 +188,17 @@ public record FederatedStepUpRequest(List<String> acrValues, Optional<Duration> 
       }
     } else if (annotation.minimumLevel() != AssuranceLevel.SINGLE_FACTOR) {
       levelRequired = true;
-      for (AssuranceLevel level : AssuranceLevel.values()) {
-        if (level.satisfies(annotation.minimumLevel())) {
-          acrFor(acrForLevel, level).ifPresent(value -> addSafe(acr, value));
+      Set<String> requiredLevelAcr = new LinkedHashSet<>();
+      acrFor(acrForLevel, annotation.minimumLevel())
+          .ifPresent(value -> addSafe(requiredLevelAcr, value));
+      // RF17: no acr for the required level itself means no acr_values at all - a request for a
+      // stronger level alone over-demands, and the callback refuses the provider's real acr
+      if (!requiredLevelAcr.isEmpty()) {
+        acr.addAll(requiredLevelAcr);
+        for (AssuranceLevel level : AssuranceLevel.values()) {
+          if (level != annotation.minimumLevel() && level.satisfies(annotation.minimumLevel())) {
+            acrFor(acrForLevel, level).ifPresent(value -> addSafe(acr, value));
+          }
         }
       }
     }

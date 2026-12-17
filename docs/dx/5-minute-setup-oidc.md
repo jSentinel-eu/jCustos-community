@@ -154,8 +154,9 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   new ID token names the same `iss` **and** `sub`; any other subject ends the session (audit
   `FederatedStepUpSubjectMismatch`, reason `FederatedStepUpSubjectMismatch`). The requested
   `acr_values` are enforced, so for a provider that does not know the default values pass an
-  `acrForLevel` with its own values - or `level -> Optional.empty()`, which sends only
-  `prompt=login` and `max_age` (without the third argument the guard logs
+  `acrForLevel` with its own values - the registered preset names them:
+  `level -> UpstreamAssuranceMappers.acrOf(issuer, level)` - or `level -> Optional.empty()`,
+  which sends only `prompt=login` and `max_age` (without the third argument the guard logs
   `step-up/federated-standard-vocabulary` once as a warning). A step-up answered after
   `FederatedStepUp.PENDING_TTL` (10 minutes) is refused and leaves the session as it was. A
   step-up that returns for the same subject is audited as `StepUpSatisfied` (proof `FEDERATED`,
@@ -163,8 +164,11 @@ and then an ERROR in PRODUCTION and STRICT) and the redirect URI.
   provider answers with an error (`access_denied` after the user cancelled), no new step-up at the
   provider is begun in the session for `FederatedStepUp.RETRY_INTERVAL` (one minute): an error
   target that itself requires the level leads to the step-up route instead of back to the
-  provider. REST: the `401` names the request for the client,
-  `WWW-Authenticate: StepUp method="MFA", acr_values="urn:jcustos:acr:mfa phr phrh"`, and a
+  provider. REST: the `401` names the request for the client in the vocabulary of the provider
+  the session came from, as the registered mapper names it (RF17) - with the Okta preset
+  `WWW-Authenticate: StepUp method="MFA", acr_values="urn:okta:loa:2fa:any phr phrh"`, for an
+  issuer without a mapping `StepUp method="MFA", prompt="login"` (a table of your own names its
+  values with `UpstreamAssuranceTable.Builder.acrForLevel(level, value)`) - and a
   callback built with `OAuth2CallbackHandler.validatingStepUp(..., federatedSession, sink)` refuses
   (`403`) and ends a session whose step-up came back for another subject; a step-up for the same
   subject is audited as `StepUpSatisfied` when `federatedSession.subjectId(request)` names the

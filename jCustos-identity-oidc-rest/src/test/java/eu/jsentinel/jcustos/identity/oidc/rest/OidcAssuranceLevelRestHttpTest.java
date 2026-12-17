@@ -201,17 +201,37 @@ class OidcAssuranceLevelRestHttpTest {
   }
 
   @Test
-  @DisplayName("B4: the step-up challenge names acr_values, max_age and prompt for the client's own request")
+  @DisplayName("B4/RF17: the step-up challenge names max_age and prompt; a table without a way back names no acr_values")
   void challengeCarriesTheHints() throws Exception {
     HttpResponse<String> transfer = get("transfer", PWD);
-    assertEquals("StepUp method=\"MFA\", acr_values=\"urn:jcustos:acr:mfa phr phrh\", "
-            + "max_age=\"600\", prompt=\"login\"",
-        transfer.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
+    assertEquals("StepUp method=\"MFA\", max_age=\"600\", prompt=\"login\"",
+        transfer.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""),
+        "the registered table rates loa1/loa2/loa4 but names no acr to request: the jCustos "
+            + "values would be unknown to this provider");
 
     HttpResponse<String> keys = get("keys", MFA_FRESH);
-    assertEquals("StepUp method=\"HARDWARE\", acr_values=\"phrh\"",
+    assertEquals("StepUp method=\"HARDWARE\", prompt=\"login\"",
         keys.headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
     assertEquals(0, handled.get(), "a hint is advice, never a grant");
+  }
+
+  @Test
+  @DisplayName("RF17: with acrForLevel the challenge names the provider's own acr values")
+  void challengeNamesTheProvidersValues() throws Exception {
+    UpstreamAssuranceMappers.use(UpstreamAssuranceTable.forIssuer(ISSUER)
+        .acr("loa1", AssuranceLevel.SINGLE_FACTOR)
+        .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+        .acr("loa4", AssuranceLevel.HARDWARE_BOUND)
+        .amr("pwd", AssuranceLevel.SINGLE_FACTOR)
+        .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+        .acrForLevel(AssuranceLevel.HARDWARE_BOUND, "loa4")
+        .build().getOrThrow());
+
+    assertEquals("StepUp method=\"MFA\", acr_values=\"loa2 loa4\", max_age=\"600\", "
+            + "prompt=\"login\"",
+        get("transfer", PWD).headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
+    assertEquals("StepUp method=\"HARDWARE\", acr_values=\"loa4\"",
+        get("keys", MFA_FRESH).headers().firstValue(RestHeaders.WWW_AUTHENTICATE).orElse(""));
   }
 
   @Test

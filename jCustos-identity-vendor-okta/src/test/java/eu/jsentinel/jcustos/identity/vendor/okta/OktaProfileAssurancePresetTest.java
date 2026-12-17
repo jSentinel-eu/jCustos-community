@@ -84,4 +84,21 @@ class OktaProfileAssurancePresetTest {
     assertEquals(AssuranceLevel.SINGLE_FACTOR, rate(mapper, ISSUER, "unknown-acr", "unknown-amr"));
     assertTrue(OktaProfile.INSTANCE.assuranceMapper(" ").isEmpty(), "a blank issuer yields no preset");
   }
+
+  @Test
+  @DisplayName("RF17: a step-up requests 2fa:any, phr and phrh - never 2fa:any:ifpossible - and nothing of another issuer")
+  void wayBack() {
+    UpstreamAssuranceMapper mapper = OktaProfile.INSTANCE.assuranceMapper(ISSUER).orElseThrow();
+    assertEquals(Optional.of(OktaProfile.ACR_2FA_ANY),
+        mapper.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+    assertEquals(Optional.of("phr"), mapper.acrOf(ISSUER, AssuranceLevel.PHISHING_RESISTANT));
+    assertEquals(Optional.of("phrh"), mapper.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+    assertEquals(Optional.empty(), mapper.acrOf(ISSUER, AssuranceLevel.SINGLE_FACTOR));
+    assertEquals(Optional.empty(),
+        mapper.acrOf("https://evil.example", AssuranceLevel.MULTI_FACTOR));
+    for (AssuranceLevel level : AssuranceLevel.values()) {
+      mapper.acrOf(ISSUER, level).ifPresent(acr -> assertEquals(level, rate(mapper, ISSUER, acr),
+          "the requested acr is rated at its own level: " + acr));
+    }
+  }
 }

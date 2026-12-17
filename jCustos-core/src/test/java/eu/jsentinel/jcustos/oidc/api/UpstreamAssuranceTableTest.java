@@ -250,6 +250,129 @@ class UpstreamAssuranceTableTest {
     }
   }
 
+  @Nested
+  @DisplayName("RF17: the way back from a level to the acr a step-up requests")
+  class WayBack {
+
+    private UpstreamAssuranceTable requesting() {
+      return UpstreamAssuranceTable.forIssuer(ISSUER)
+          .acr("loa1", AssuranceLevel.SINGLE_FACTOR)
+          .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+          .acr("loa4", AssuranceLevel.HARDWARE_BOUND)
+          .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+          .acrForLevel(AssuranceLevel.HARDWARE_BOUND, "loa4")
+          .build()
+          .getOrThrow();
+    }
+
+    @Test
+    @DisplayName("acrForLevel names the value for its level, nothing for another level or issuer")
+    void explicitEntries() {
+      UpstreamAssuranceTable table = requesting();
+      assertEquals(Optional.of("loa2"), table.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+      assertEquals(Optional.of("loa4"), table.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+      assertEquals(Optional.empty(), table.acrOf(ISSUER, AssuranceLevel.PHISHING_RESISTANT));
+      assertEquals(Optional.empty(), table.acrOf(OTHER, AssuranceLevel.MULTI_FACTOR),
+          "B1-D2: no acr is named for another issuer");
+    }
+
+    @Test
+    @DisplayName("a table without acrForLevel or vocabulary names no acr")
+    void ratingOnlyTableNamesNothing() {
+      for (AssuranceLevel level : AssuranceLevel.values()) {
+        assertEquals(Optional.empty(), table().acrOf(ISSUER, level), level.name());
+      }
+    }
+
+    @Test
+    @DisplayName("a vocabulary table names the vocabulary's acr; an explicit entry rating it otherwise suppresses it")
+    void vocabularyFallback() {
+      UpstreamAssuranceMapper standard =
+          UpstreamAssuranceMapper.standard(ISSUER, AssuranceVocabulary.standard()).getOrThrow();
+      assertEquals(Optional.of("urn:jcustos:acr:mfa"),
+          standard.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+      assertEquals(Optional.of("phr"), standard.acrOf(ISSUER, AssuranceLevel.PHISHING_RESISTANT));
+      assertEquals(Optional.of("phrh"), standard.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+      assertEquals(Optional.empty(), standard.acrOf(OTHER, AssuranceLevel.HARDWARE_BOUND));
+
+      UpstreamAssuranceTable downgraded = UpstreamAssuranceTable.forIssuer(ISSUER)
+          .acr("phr", AssuranceLevel.MULTI_FACTOR)
+          .acrValuesOf(AssuranceVocabulary.standard())
+          .build()
+          .getOrThrow();
+      assertEquals(Optional.empty(), downgraded.acrOf(ISSUER, AssuranceLevel.PHISHING_RESISTANT),
+          "the table rates phr MULTI_FACTOR; requesting it for PHISHING_RESISTANT could never meet it");
+    }
+
+    @Test
+    @DisplayName("build() refuses a requested acr the table rates at another level or not at all")
+    void inconsistentEntryRefused() {
+      assertFailure("the requested acr value 'loa1' for MULTI_FACTOR is rated SINGLE_FACTOR by "
+              + "this table; a provider honouring the request would not meet the requirement",
+          UpstreamAssuranceTable.forIssuer(ISSUER)
+              .acr("loa1", AssuranceLevel.SINGLE_FACTOR)
+              .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa1")
+              .build());
+      assertFailure("the requested acr value 'gold' for HARDWARE_BOUND is rated by nothing by "
+              + "this table; a provider honouring the request would not meet the requirement",
+          UpstreamAssuranceTable.forIssuer(ISSUER)
+              .acrForLevel(AssuranceLevel.HARDWARE_BOUND, "gold")
+              .build());
+    }
+
+    @Test
+    @DisplayName("build() refuses an unsafe value, a null level and two values for one level")
+    void malformedEntriesRefused() {
+      String unsafe = "the requested acr value for MULTI_FACTOR must be visible ASCII without "
+          + "white space, double quotes or backslashes";
+      for (String value : new String[] {null, "", "a b", "a\"b", "a\\b", "a\nb", "\u00e9"}) {
+        assertFailure(unsafe, UpstreamAssuranceTable.forIssuer(ISSUER)
+            .acrForLevel(AssuranceLevel.MULTI_FACTOR, value).build());
+      }
+      assertFailure("the level of a requested acr value must not be null",
+          UpstreamAssuranceTable.forIssuer(ISSUER).acrForLevel(null, "loa2").build());
+      assertFailure("level MULTI_FACTOR is given both requested acr values 'loa2' and 'loa3'",
+          UpstreamAssuranceTable.forIssuer(ISSUER)
+              .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+              .acr("loa3", AssuranceLevel.MULTI_FACTOR)
+              .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+              .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa3")
+              .build());
+      assertTrue(UpstreamAssuranceTable.forIssuer(ISSUER)
+          .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+          .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+          .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+          .build().isSuccess(), "the same value twice is no conflict");
+    }
+
+    @Test
+    @DisplayName("byIssuer hands acrOf to the issuer's mapper; none() and a lambda name nothing")
+    void byIssuerAndDefaults() {
+      UpstreamAssuranceMapper combined = UpstreamAssuranceMapper.byIssuer(Map.of(
+          ISSUER, requesting(),
+          OTHER, UpstreamAssuranceMapper.none())).getOrThrow();
+      assertEquals(Optional.of("loa2"), combined.acrOf(ISSUER, AssuranceLevel.MULTI_FACTOR));
+      assertEquals(Optional.empty(), combined.acrOf(OTHER, AssuranceLevel.MULTI_FACTOR));
+      assertEquals(Optional.empty(),
+          combined.acrOf("https://unknown.example", AssuranceLevel.MULTI_FACTOR));
+      UpstreamAssuranceMapper lambda =
+          (issuer, acr, amr) -> Optional.of(AssuranceLevel.HARDWARE_BOUND);
+      assertEquals(Optional.empty(), lambda.acrOf(ISSUER, AssuranceLevel.HARDWARE_BOUND));
+      assertThrows(NullPointerException.class, () -> lambda.acrOf(ISSUER, null));
+    }
+
+    @Test
+    @DisplayName("isRequestableAcr admits visible ASCII without space, quote and backslash")
+    void requestable() {
+      assertTrue(UpstreamAssuranceTable.isRequestableAcr("urn:okta:loa:2fa:any"));
+      assertTrue(UpstreamAssuranceTable.isRequestableAcr(
+          "http://schemas.openid.net/pape/policies/2007/06/multi-factor"));
+      assertFalse(UpstreamAssuranceTable.isRequestableAcr(null));
+      assertFalse(UpstreamAssuranceTable.isRequestableAcr("two words"));
+      assertFalse(UpstreamAssuranceTable.isRequestableAcr("q\"uote"));
+    }
+  }
+
   @Test
   @DisplayName("none() knows nothing, and the default recognise methods follow levelOf")
   void noneKnowsNothing() {

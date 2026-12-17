@@ -120,6 +120,9 @@ public final class Auth0Profile implements VendorProfile {
    *   <li>anything else is unknown and gives {@link AssuranceLevel#SINGLE_FACTOR} (decision
    *       BR-2).</li>
    * </ul>
+   * A step-up for {@link AssuranceLevel#MULTI_FACTOR} requests {@value #ACR_MULTI_FACTOR}
+   * ({@link UpstreamAssuranceTable#acrOf}, RF17). Auth0 has no {@code acr} for the stronger
+   * levels, so a step-up for them requests {@code prompt=login} only.
    *
    * @param issuer the tenant's issuer, such as {@code https://<tenant>.auth0.com/}; non-blank
    * @return the preset, or a failure for a blank issuer
@@ -129,6 +132,7 @@ public final class Auth0Profile implements VendorProfile {
   public static Result<UpstreamAssuranceTable, String> assuranceTable(String issuer) {
     return UpstreamAssuranceTable.forIssuer(issuer)
         .acr(ACR_MULTI_FACTOR, AssuranceLevel.MULTI_FACTOR)
+        .acrForLevel(AssuranceLevel.MULTI_FACTOR, ACR_MULTI_FACTOR)
         .amrValuesOf(AssuranceVocabulary.standard())
         .build();
   }

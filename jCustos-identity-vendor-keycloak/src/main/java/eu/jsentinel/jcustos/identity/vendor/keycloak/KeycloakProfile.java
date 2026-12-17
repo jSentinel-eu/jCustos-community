@@ -25,6 +25,9 @@ import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper;
 import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceTable;
 import eu.jsentinel.jcustos.oidc.api.VendorProfile;
 
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -104,6 +107,18 @@ public final class KeycloakProfile implements VendorProfile {
    * session without a new authentication, so a mapping that rates it higher than
    * {@link AssuranceLevel#SINGLE_FACTOR} is refused.
    *
+   * <p>The way back for a step-up ({@link UpstreamAssuranceTable#acrOf}, RF17) comes from the same
+   * mapping: a level above {@link AssuranceLevel#SINGLE_FACTOR} that exactly one {@code acr} value
+   * is rated at requests that value (when it can be requested at all:
+   * {@link UpstreamAssuranceTable#isRequestableAcr}). A level several values are rated at
+   * requests none of them - which of them the realm's flows prefer cannot be told from the
+   * mapping. A step-up that requires such a level asks for {@code prompt=login} only, without
+   * {@code acr_values}, even when a stronger level has a value of its own
+   * ({@code FederatedStepUpRequest} never requests a stronger level alone); a step-up for a
+   * weaker level leaves the ambiguous level out of its {@code acr_values}, so a realm that
+   * answers with one of its values is refused by the callback. Name the value with
+   * {@link UpstreamAssuranceTable.Builder#acrForLevel} on a table of your own in that case.
+   *
    * @param issuer    the realm's issuer; non-blank
    * @param loaLevels the level per {@code acr} value; non-null
    * @return the preset, or a failure for a blank issuer, a blank value, a {@code null} level, or
@@ -121,6 +136,18 @@ public final class KeycloakProfile implements VendorProfile {
     }
     UpstreamAssuranceTable.Builder builder = UpstreamAssuranceTable.forIssuer(issuer);
     loaLevels.forEach(builder::acr);
+    Map<AssuranceLevel, List<String>> valuesByLevel = new EnumMap<>(AssuranceLevel.class);
+    loaLevels.forEach((value, level) -> {
+      if (UpstreamAssuranceTable.isRequestableAcr(value) && level != null
+          && level != AssuranceLevel.SINGLE_FACTOR) {
+        valuesByLevel.computeIfAbsent(level, unused -> new ArrayList<>()).add(value);
+      }
+    });
+    valuesByLevel.forEach((level, values) -> {
+      if (values.size() == 1) {
+        builder.acrForLevel(level, values.getFirst());
+      }
+    });
     return builder.amrValuesOf(AssuranceVocabulary.standard()).build();
   }
 }

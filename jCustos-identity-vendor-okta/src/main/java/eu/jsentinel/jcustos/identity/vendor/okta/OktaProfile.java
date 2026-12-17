@@ -108,6 +108,12 @@ public final class OktaProfile implements VendorProfile {
    * {@link AssuranceLevel#MULTI_FACTOR}. Anything else is unknown and gives
    * {@link AssuranceLevel#SINGLE_FACTOR} (decision BR-2).
    *
+   * <p>A step-up requests {@value #ACR_2FA_ANY} for {@link AssuranceLevel#MULTI_FACTOR},
+   * {@code phr} for {@link AssuranceLevel#PHISHING_RESISTANT} and {@code phrh} for
+   * {@link AssuranceLevel#HARDWARE_BOUND} ({@link UpstreamAssuranceTable#acrOf}, RF17), so a step-up
+   * for {@code MULTI_FACTOR} names {@code acr_values="urn:okta:loa:2fa:any phr phrh"}. Never
+   * {@value #ACR_2FA_ANY_IF_POSSIBLE}: Okta may skip its second factor.
+   *
    * @param issuer the Okta authorisation server's issuer, such as
    *               {@code https://<org>.okta.com/oauth2/default}; non-blank
    * @return the preset, or a failure for a blank issuer
@@ -122,6 +128,9 @@ public final class OktaProfile implements VendorProfile {
         .acr(ACR_2FA_ANY_IF_POSSIBLE, AssuranceLevel.SINGLE_FACTOR)
         .acr("phr", AssuranceLevel.PHISHING_RESISTANT)
         .acr("phrh", AssuranceLevel.HARDWARE_BOUND)
+        .acrForLevel(AssuranceLevel.MULTI_FACTOR, ACR_2FA_ANY)
+        .acrForLevel(AssuranceLevel.PHISHING_RESISTANT, "phr")
+        .acrForLevel(AssuranceLevel.HARDWARE_BOUND, "phrh")
         .amrValuesOf(AssuranceVocabulary.standard())
         .build();
   }

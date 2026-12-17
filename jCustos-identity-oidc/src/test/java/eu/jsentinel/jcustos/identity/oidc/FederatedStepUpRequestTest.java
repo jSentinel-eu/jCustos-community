@@ -31,7 +31,14 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow.StartRequestParams;
+import eu.jsentinel.jcustos.authentication.assurance.AssuranceVocabulary;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.oidc.api.FederatedLoginFacts;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMapper;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers;
+import eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceTable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -99,6 +106,12 @@ class FederatedStepUpRequestTest {
   private static final class PartlyUnsafeAcr {
   }
 
+  @BeforeEach
+  @AfterEach
+  void resetMapper() {
+    JCustosServiceResolver.resetAll();
+  }
+
   private static OidcAuthenticated annotation(Class<?> holder) {
     return holder.getAnnotation(OidcAuthenticated.class);
   }
@@ -154,6 +167,32 @@ class FederatedStepUpRequestTest {
 
     assertEquals(List.of(), request.acrValues());
     assertTrue(request.reauthenticate(), "the provider must at least authenticate again");
+  }
+
+  @Test
+  @DisplayName("RF17: no acr for the required level itself - stronger levels are not requested on their own, only prompt=login")
+  void noAcrForTheRequiredLevel() {
+    FederatedStepUpRequest request = FederatedStepUpRequest.forAnnotation(
+        annotation(MultiFactor.class),
+        level -> level == AssuranceLevel.MULTI_FACTOR ? Optional.empty() : Optional.of("c"))
+        .orElseThrow();
+
+    assertEquals(List.of(), request.acrValues(),
+        "asking for the stronger value alone would demand more than MULTI_FACTOR");
+    assertTrue(request.reauthenticate());
+    assertEquals(Map.of("prompt", "login"), request.challengeHints());
+
+    assertEquals(List.of(), FederatedStepUpRequest.forAnnotation(annotation(MultiFactor.class),
+        level -> {
+          if (level == AssuranceLevel.MULTI_FACTOR) {
+            throw new IllegalStateException("broken");
+          }
+          return Optional.of("phr");
+        }).orElseThrow().acrValues(), "a failure for the required level names nothing either");
+    assertEquals(List.of(), FederatedStepUpRequest.forAnnotation(annotation(MultiFactor.class),
+        level -> level == AssuranceLevel.MULTI_FACTOR
+            ? Optional.of("bad value") : Optional.of("phr")).orElseThrow().acrValues(),
+        "an unsafe value for the required level names nothing either");
   }
 
   @Test
@@ -225,15 +264,32 @@ class FederatedStepUpRequestTest {
         () -> new FederatedStepUpRequest(List.of(), Optional.of(Duration.ofSeconds(-1)), false));
   }
 
+  private static OidcAuthenticatedEvaluator evaluator() {
+    return new OidcAuthenticatedEvaluator(Clock.fixed(NOW, ZoneOffset.UTC));
+  }
+
+  private static AccessContext passwordLogin(String issuer) {
+    return new AccessContext(
+        Optional.of(new JCustosSubject("alice", "Alice", Set.of(), Set.of())), "route", "Secure",
+        "view", new FederatedLoginFacts(issuer, Optional.empty(), List.of("pwd"),
+        Optional.of(NOW.minusSeconds(3600))).toAttributes());
+  }
+
+  private static SequencedMap<String, String> hints(AccessContext context, Class<?> holder) {
+    OidcAuthenticatedEvaluator evaluator = evaluator();
+    OidcAuthenticated annotation = annotation(holder);
+    AuthorizationDecision.StepUpRequired decision = assertInstanceOf(
+        AuthorizationDecision.StepUpRequired.class, evaluator.evaluate(context, annotation));
+    return evaluator.stepUpHints(context, annotation, decision);
+  }
+
   @Test
   @DisplayName("the evaluator names the hints of its StepUpRequired; the decision is unchanged")
   void evaluatorHints() {
-    OidcAuthenticatedEvaluator evaluator =
-        new OidcAuthenticatedEvaluator(Clock.fixed(NOW, ZoneOffset.UTC));
-    AccessContext context = new AccessContext(
-        Optional.of(new JCustosSubject("alice", "Alice", Set.of(), Set.of())), "route", "Secure",
-        "view", new FederatedLoginFacts(ISSUER, Optional.empty(), List.of("pwd"),
-        Optional.of(NOW.minusSeconds(3600))).toAttributes());
+    UpstreamAssuranceMappers.use(
+        UpstreamAssuranceMapper.standard(ISSUER, AssuranceVocabulary.standard()).getOrThrow());
+    OidcAuthenticatedEvaluator evaluator = evaluator();
+    AccessContext context = passwordLogin(ISSUER);
     OidcAuthenticated annotation = annotation(HardwareRightNow.class);
 
     AuthorizationDecision.StepUpRequired decision = assertInstanceOf(
@@ -241,7 +297,66 @@ class FederatedStepUpRequestTest {
     SequencedMap<String, String> hints = evaluator.stepUpHints(context, annotation, decision);
 
     assertEquals("HARDWARE", decision.method());
-    assertEquals(request(HardwareRightNow.class).challengeHints(), hints);
+    assertEquals(request(HardwareRightNow.class).challengeHints(), hints,
+        "a provider registered with the standard vocabulary is asked for the jCustos acr values");
     assertTrue(evaluator.stepUpHints(context, annotation(OidcOnly.class), decision).isEmpty());
+  }
+
+  @Test
+  @DisplayName("RF17: the acr_values hint names what the registered mapper names for the session's issuer")
+  void hintsFollowTheRegisteredMapper() {
+    UpstreamAssuranceMappers.use(UpstreamAssuranceTable.forIssuer(ISSUER)
+        .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+        .acr("loa3", AssuranceLevel.PHISHING_RESISTANT)
+        .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+        .acrForLevel(AssuranceLevel.PHISHING_RESISTANT, "loa3")
+        .build().getOrThrow());
+
+    SequencedMap<String, String> hints = hints(passwordLogin(ISSUER), MultiFactor.class);
+
+    assertEquals(Map.of("acr_values", "loa2 loa3"), hints,
+        "the provider's own values, weakest first; HARDWARE_BOUND has none, and no prompt is "
+            + "needed while an acr is requested");
+  }
+
+  @Test
+  @DisplayName("RF17: an issuer without a mapping - also with no mapper registered - is asked for prompt=login, never the jCustos acr values")
+  void issuerWithoutMappingGetsPromptLogin() {
+    SequencedMap<String, String> unregistered = hints(passwordLogin(ISSUER), MultiFactor.class);
+    assertEquals(List.of("prompt"), List.copyOf(unregistered.keySet()), unregistered.toString());
+    assertEquals("login", unregistered.get("prompt"));
+
+    UpstreamAssuranceMappers.use(UpstreamAssuranceTable.forIssuer("https://other.example")
+        .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+        .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+        .build().getOrThrow());
+    assertEquals(Map.of("prompt", "login"), hints(passwordLogin(ISSUER), MultiFactor.class),
+        "the mapping of another issuer is never used");
+    assertEquals(Map.of("max_age", "0", "prompt", "login"),
+        hints(passwordLogin(ISSUER), HardwareRightNow.class));
+  }
+
+  @Test
+  @DisplayName("RF17: a mapper that names an acr for a stronger level only gives prompt=login, not the stronger value")
+  void strongerLevelOnlyGivesPromptLogin() {
+    UpstreamAssuranceMappers.use(UpstreamAssuranceTable.forIssuer(ISSUER)
+        .acr("loa3", AssuranceLevel.HARDWARE_BOUND)
+        .acrForLevel(AssuranceLevel.HARDWARE_BOUND, "loa3")
+        .build().getOrThrow());
+
+    assertEquals(Map.of("prompt", "login"), hints(passwordLogin(ISSUER), MultiFactor.class));
+    assertEquals(Map.of("acr_values", "loa3", "max_age", "0", "prompt", "login"),
+        hints(passwordLogin(ISSUER), HardwareRightNow.class),
+        "the required level itself has a value: it is requested (prompt for maxAge = 0)");
+  }
+
+  @Test
+  @DisplayName("RF17: the annotation's own acrValues are named as they stand, whatever the mapper names")
+  void exactAcrValuesUnchanged() {
+    UpstreamAssuranceMappers.use(UpstreamAssuranceTable.forIssuer(ISSUER)
+        .acr("loa2", AssuranceLevel.MULTI_FACTOR)
+        .acrForLevel(AssuranceLevel.MULTI_FACTOR, "loa2")
+        .build().getOrThrow());
+    assertEquals(Map.of("acr_values", "gold silver"), hints(passwordLogin(ISSUER), ExactAcr.class));
   }
 }

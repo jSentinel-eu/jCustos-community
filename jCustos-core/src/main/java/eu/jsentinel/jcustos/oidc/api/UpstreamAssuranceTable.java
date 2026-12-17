@@ -41,8 +41,16 @@ import java.util.Set;
  * {@link Builder#amrValuesOf(AssuranceVocabulary)} was given. When nothing is known, the answer
  * is empty and the caller applies {@link AssuranceLevel#SINGLE_FACTOR} (decision BR-2).
  *
- * <p>Claims of another issuer are never rated (decision B1-D2). Instances are immutable and
- * thread-safe.
+ * <p><strong>The way back (since 00.86.00, RF17).</strong> {@link #acrOf(String, AssuranceLevel)}
+ * names the {@code acr} a step-up requests for a level: the value given with
+ * {@link Builder#acrForLevel(AssuranceLevel, String)}, otherwise the value the vocabulary of
+ * {@link Builder#acrValuesOf(AssuranceVocabulary)} names for the level. Either value must be one
+ * the table rates at exactly that level; {@link Builder#build()} refuses an entry that is not,
+ * and a vocabulary value an explicit {@code acr} entry rates differently is not requested. A
+ * table without either names no {@code acr}, and the step-up asks for {@code prompt=login}.
+ *
+ * <p>Claims of another issuer are never rated, and no {@code acr} is named for another issuer
+ * (decision B1-D2). Instances are immutable and thread-safe.
  *
  * @since 00.86.00
  */
@@ -52,6 +60,7 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
   private final String issuer;
   private final Map<String, AssuranceLevel> acrLevels;
   private final Map<String, AssuranceLevel> amrLevels;
+  private final Map<AssuranceLevel, String> requestedAcr;
   private final Optional<AssuranceVocabulary> acrVocabulary;
   private final Optional<AssuranceVocabulary> amrVocabulary;
 
@@ -59,6 +68,7 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
     this.issuer = builder.issuer;
     this.acrLevels = Map.copyOf(builder.acrLevels);
     this.amrLevels = Map.copyOf(builder.amrLevels);
+    this.requestedAcr = Map.copyOf(builder.requestedAcr);
     this.acrVocabulary = Optional.ofNullable(builder.acrVocabulary);
     this.amrVocabulary = Optional.ofNullable(builder.amrVocabulary);
   }
@@ -125,11 +135,61 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
         || amrVocabulary.flatMap(v -> v.levelOfAmr(issuer, Set.of(amr))).isPresent());
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The value of {@link Builder#acrForLevel(AssuranceLevel, String)} for {@code level};
+   * otherwise the value the vocabulary of {@link Builder#acrValuesOf(AssuranceVocabulary)} names,
+   * when this table rates it at exactly {@code level}; empty for another issuer.
+   *
+   * @since 00.86.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Optional<String> acrOf(String issuer, AssuranceLevel level) {
+    Objects.requireNonNull(issuer, "issuer");
+    Objects.requireNonNull(level, "level");
+    if (!this.issuer.equals(issuer)) {
+      return Optional.empty();
+    }
+    String explicit = requestedAcr.get(level);
+    if (explicit != null) {
+      return Optional.of(explicit);
+    }
+    return acrVocabulary.flatMap(vocabulary -> vocabulary.acrOf(level))
+        .filter(UpstreamAssuranceTable::isRequestableAcr)
+        .filter(value -> acrLevelOf(issuer, value).filter(level::equals).isPresent());
+  }
+
   @Override
   public String toString() {
     return "UpstreamAssuranceTable[issuer=" + issuer + ", acr=" + acrLevels.keySet()
-        + ", amr=" + amrLevels.keySet() + ", acrVocabulary=" + acrVocabulary.isPresent()
+        + ", amr=" + amrLevels.keySet() + ", acrForLevel=" + requestedAcr.keySet()
+        + ", acrVocabulary=" + acrVocabulary.isPresent()
         + ", amrVocabulary=" + amrVocabulary.isPresent() + "]";
+  }
+
+  /**
+   * Whether a value can be requested as an {@code acr}: an element of {@code acr_values} (RFC 6749
+   * §3.3, visible ASCII without space) that can also be sent as a quoted string of a challenge -
+   * so without the double quote and the backslash (CWE-113).
+   *
+   * @param value the value; may be {@code null}
+   * @return {@code true} when the value can be requested
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean isRequestableAcr(String value) {
+    if (value == null || value.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (c <= 0x20 || c >= 0x7f || c == '"' || c == '\\') {
+        return false;
+      }
+    }
+    return true;
   }
 
   private Optional<AssuranceLevel> acrLevelOf(String issuer, String acr) {
@@ -152,6 +212,7 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
     private final String issuer;
     private final Map<String, AssuranceLevel> acrLevels = new LinkedHashMap<>();
     private final Map<String, AssuranceLevel> amrLevels = new LinkedHashMap<>();
+    private final Map<AssuranceLevel, String> requestedAcr = new LinkedHashMap<>();
     private AssuranceVocabulary acrVocabulary;
     private AssuranceVocabulary amrVocabulary;
     private String problem;
@@ -184,6 +245,40 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
     }
 
     /**
+     * Names the {@code acr} value a step-up requests from the issuer for {@code level}
+     * ({@link UpstreamAssuranceTable#acrOf(String, AssuranceLevel)}; RF17). The value must be
+     * one this table rates at exactly {@code level} - an entry of
+     * {@link #acr(String, AssuranceLevel)} or of the vocabulary of {@link #acrValuesOf(AssuranceVocabulary)} - so that a provider which
+     * honours the request delivers a login that meets the requirement; {@link #build()} checks
+     * that.
+     *
+     * @param level the level; non-null
+     * @param value the value as the provider expects it in {@code acr_values}; visible ASCII
+     *              without white space, double quote or backslash
+     * @return this builder
+     * @since 00.86.00
+     */
+    @ExperimentalJCustosApi
+    public Builder acrForLevel(AssuranceLevel level, String value) {
+      if (problem != null) {
+        return this;
+      }
+      if (level == null) {
+        problem = "the level of a requested acr value must not be null";
+      } else if (!isRequestableAcr(value)) {
+        problem = "the requested acr value for " + level + " must be visible ASCII without "
+            + "white space, double quotes or backslashes";
+      } else {
+        String previous = requestedAcr.putIfAbsent(level, value);
+        if (previous != null && !previous.equals(value)) {
+          problem = "level " + level + " is given both requested acr values '" + previous
+              + "' and '" + value + "'";
+        }
+      }
+      return this;
+    }
+
+    /**
      * Trusts the issuer with the {@code acr} values the vocabulary names
      * ({@link AssuranceVocabulary#levelOfAcr}).
      *
@@ -212,7 +307,9 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
      * Builds the table.
      *
      * @return the table, or a failure naming the first problem: a blank issuer, a blank value,
-     *     a {@code null} level, or one value given two different levels
+     *     a {@code null} level, one value given two different levels, or a requested {@code acr}
+     *     ({@link #acrForLevel(AssuranceLevel, String)}) that is unsafe, given twice for a level
+     *     or not rated at exactly its level by this table
      */
     public Result<UpstreamAssuranceTable, String> build() {
       if (issuer == null || issuer.isBlank()) {
@@ -221,7 +318,27 @@ public final class UpstreamAssuranceTable implements UpstreamAssuranceMapper {
       if (problem != null) {
         return Result.failure(problem);
       }
+      for (Map.Entry<AssuranceLevel, String> requested : requestedAcr.entrySet()) {
+        Optional<AssuranceLevel> rated = ratingOf(requested.getValue());
+        if (rated.filter(requested.getKey()::equals).isEmpty()) {
+          return Result.failure("the requested acr value '" + requested.getValue() + "' for "
+              + requested.getKey() + " is rated "
+              + rated.map(AssuranceLevel::name).orElse("by nothing") + " by this table; a "
+              + "provider honouring the request would not meet the requirement");
+        }
+      }
       return Result.success(new UpstreamAssuranceTable(this));
+    }
+
+    /** How the finished table rates an {@code acr} value: an entry first, then the vocabulary. */
+    private Optional<AssuranceLevel> ratingOf(String acr) {
+      AssuranceLevel level = acrLevels.get(acr);
+      if (level != null) {
+        return Optional.of(level);
+      }
+      return acrVocabulary == null
+          ? Optional.empty()
+          : acrVocabulary.levelOfAcr(issuer, acr);
     }
 
     private Builder put(Map<String, AssuranceLevel> table, String claim, String value,
