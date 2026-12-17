@@ -43,7 +43,9 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayDeque;
 import java.util.Base64;
+import java.util.Deque;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -66,6 +68,20 @@ import java.util.function.Function;
  * the change and writes the whole file anew: into a temporary file in the same directory, which
  * then replaces the file by an atomic move. A reader never sees a half-written file, and two
  * processes never interleave.</p>
+ *
+ * <p><strong>Durability.</strong> A write returns only once it survives an operating-system
+ * crash or a power loss: the temporary file is forced to the device before the move and, on a
+ * POSIX file system, the directory is forced after it, so that the new directory entry is on the
+ * device as well (a directory this store creates is made durable in its parent the same way).
+ * A file system that cannot replace the file by an atomic move is refused: the write throws an
+ * {@link UncheckedIOException} and leaves the file as it was, so that a caller never takes a PUK
+ * rotation for done that a crash could undo or that could leave no file at all - which would
+ * read as "no PUK set up" (RF13 of 00.86.00). A failing synchronisation of the directory throws
+ * as well; the file is then replaced, and a caller that reads it back sees the new content, but
+ * must not take it for durable: the host command reports such a PUK rotation as of unknown
+ * outcome and issues no link on it.
+ * Without POSIX attributes (Windows) the directory is not forced; there the atomic move is the
+ * only guarantee.</p>
  *
  * <p><strong>Trust.</strong> On a POSIX file system the file is created with {@code rw-------}
  * and is only read when it is a regular file (no symbolic link) that belongs to the user the
@@ -134,6 +150,7 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
   private final ReentrantLock jvmLock;
   private final boolean posix;
   private final int maxCounters;
+  private final FileSteps steps;
   /** The user this process runs as; resolved once per store, {@code null} until then. */
   private volatile UserPrincipal processUser;
 
@@ -158,7 +175,16 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
    * @since 00.86.00
    */
   public FileEmergencyAccessStore(Path file, int maxCounters) {
+    this(file, maxCounters, FileSteps.SYSTEM);
+  }
+
+  /**
+   * A store whose atomic move and directory synchronisation run through {@code steps}; the seam
+   * through which a test watches them or stands in for a file system without atomic moves.
+   */
+  FileEmergencyAccessStore(Path file, int maxCounters, FileSteps steps) {
     Objects.requireNonNull(file, "file must not be null");
+    this.steps = Objects.requireNonNull(steps, "steps must not be null");
     if (maxCounters < 1 || maxCounters > MAX_COUNTERS) {
       throw new IllegalArgumentException("maxCounters must be between 1 and " + MAX_COUNTERS);
     }
@@ -286,8 +312,24 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
 
   private void createDirectory() throws IOException {
     Path directory = file.getParent();
-    if (directory != null && !Files.isDirectory(directory)) {
-      Files.createDirectories(directory, ownerOnly(OWNER_RWX));
+    if (directory == null || Files.isDirectory(directory)) {
+      return;
+    }
+    // the levels that do not exist yet; pushed innermost first, so the deque runs outermost first
+    Deque<Path> created = new ArrayDeque<>();
+    for (Path level = directory; level != null && !Files.exists(level, LinkOption.NOFOLLOW_LINKS);
+         level = level.getParent()) {
+      created.push(level);
+    }
+    Files.createDirectories(directory, ownerOnly(OWNER_RWX));
+    if (posix) {
+      // outermost first: every new entry is durable in its parent before the next one counts
+      for (Path level : created) {
+        Path parent = level.getParent();
+        if (parent != null) {
+          steps.syncDirectory(parent);
+        }
+      }
     }
   }
 
@@ -395,12 +437,18 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
         channel.force(true);
       }
       try {
-        Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE,
-            StandardCopyOption.REPLACE_EXISTING);
+        steps.moveAtomically(temporary, file);
       } catch (AtomicMoveNotSupportedException notAtomic) {
-        Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+        // no fallback to a plain move: a crash during one could leave no file at all (RF13)
+        logger().warn("emergency/store-not-atomic: {} is not written because its file system "
+            + "cannot replace it by an atomic move", file);
+        throw notAtomic;
       }
       moved = true;
+      if (posix) {
+        // the move is in the directory entry: without this a crash can bring the old file back
+        steps.syncDirectory(file.getParent());
+      }
     } finally {
       if (!moved) {
         // the write failed already: the clean-up must not hide why
@@ -412,6 +460,45 @@ public final class FileEmergencyAccessStore implements EmergencyAccessStore, Has
         }
       }
     }
+  }
+
+  /**
+   * The file-system steps that decide whether a write is atomic and durable. The production
+   * steps are {@link #SYSTEM}; a test watches them or stands in for a file system that refuses
+   * atomic moves.
+   */
+  interface FileSteps {
+
+    /** The steps of the file system the path belongs to. */
+    FileSteps SYSTEM = new FileSteps() {
+      @Override
+      public void moveAtomically(Path source, Path target) throws IOException {
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING);
+      }
+
+      @Override
+      public void syncDirectory(Path directory) throws IOException {
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+          channel.force(true);
+        }
+      }
+    };
+
+    /**
+     * Replaces {@code target} by {@code source} in one atomic step.
+     *
+     * @throws java.nio.file.AtomicMoveNotSupportedException when the file system cannot
+     * @throws IOException                                   when the move fails
+     */
+    void moveAtomically(Path source, Path target) throws IOException;
+
+    /**
+     * Forces the entries of {@code directory} to the device.
+     *
+     * @throws IOException when the directory cannot be opened or forced
+     */
+    void syncDirectory(Path directory) throws IOException;
   }
 
   // ---------------------------------------------------------------------------------------

@@ -83,7 +83,8 @@ import java.util.function.Supplier;
  *       anything. When the store fails so that it is unknown whether the replacement was
  *       written, {@link EmergencyAccessError.PukUncertain} carries the candidate PUK, so that
  *       the operator keeps it beside the old one instead of losing a PUK that may be in
- *       effect.</li>
+ *       effect. The same holds when the store fails but the replacement reads back: it is not
+ *       known to survive a crash, so no link is issued on it.</li>
  *   <li>An enrolment link of purpose {@link EnrolmentLinkPurpose#EMERGENCY} is issued, valid for
  *       {@link #MAX_LINK_TTL} (30 minutes), replacing the account's open link. Should the link
  *       store fail now, {@link EmergencyAccessError.LinkFailed} carries the new PUK, so that it
@@ -251,7 +252,8 @@ public final class EmergencyAccessService implements HasLogger {
 
   /**
    * Generates the first PUK of a tenant. It is handed out exactly once; the store keeps only
-   * its hash.
+   * its hash. A store that throws while installing it is read back: when the record is
+   * stored all the same, the PUK is handed out rather than lost (RF13 of 00.86.00).
    *
    * @param tenant the tenant; non-null
    * @return the PUK, or {@link EmergencyAccessError.PukAlreadySet} when the tenant has one, or
@@ -272,12 +274,12 @@ public final class EmergencyAccessService implements HasLogger {
       return Result.failure(failed.error());
     }
     FreshPuk puk = fresh.getOrThrow();
+    EmergencyPukRecord first = EmergencyPukRecord.first(tenant, puk.hash(), now);
     boolean installed;
     try {
-      installed = store.installPuk(EmergencyPukRecord.first(tenant, puk.hash(), now));
+      installed = store.installPuk(first);
     } catch (RuntimeException storeFailure) {
-      puk.issued().destroy();
-      return unavailable("the PUK could not be stored", storeFailure);
+      return installFailed(first, puk, storeFailure);
     }
     if (!installed) {
       puk.issued().destroy();
@@ -286,6 +288,38 @@ public final class EmergencyAccessService implements HasLogger {
     logger().warn("emergency/puk-set-up: PUK generation 1 of tenant '{}' was set up",
         LogFieldScrubber.scrub(tenant.value()));
     return Result.success(puk.issued());
+  }
+
+  /**
+   * The store threw while installing the first PUK. It may have written the record all the
+   * same - a file store whose directory could not be forced after the move (RF13) - and a
+   * stored PUK that nobody saw would answer every later set-up with
+   * {@link EmergencyAccessError.PukAlreadySet}, because nothing removes a PUK. The record is
+   * therefore read back: when it is the one just installed, the PUK is handed out. Should a
+   * crash undo the write after all, the tenant has no PUK again, which the emergency command
+   * reports as {@link EmergencyAccessError.NoPuk} and the set-up repairs; no used PUK can come
+   * back, because there was none.
+   */
+  private Result<IssuedPuk, EmergencyAccessError> installFailed(EmergencyPukRecord first,
+                                                                FreshPuk puk,
+                                                                RuntimeException storeFailure) {
+    String detail = "the PUK could not be stored (" + storeFailure.getClass().getName() + ")";
+    Optional<EmergencyPukRecord> current;
+    try {
+      current = store.findPuk(first.tenant());
+    } catch (RuntimeException readFailure) {
+      puk.issued().destroy();
+      return Result.failure(unavailableError(detail + "; the store could not be read back ("
+          + readFailure.getClass().getName() + ")"));
+    }
+    if (current != null && current.filter(first::equals).isPresent()) {
+      logger().warn("emergency/puk-set-up-unconfirmed: PUK generation 1 of tenant '{}' reads "
+              + "back although the store failed after writing it ({}); it is handed out",
+          LogFieldScrubber.scrub(first.tenant().value()), storeFailure.getClass().getName());
+      return Result.success(puk.issued());
+    }
+    puk.issued().destroy();
+    return Result.failure(unavailableError(detail));
   }
 
   // ---------------------------------------------------------------------------------------
@@ -530,8 +564,12 @@ public final class EmergencyAccessService implements HasLogger {
   /**
    * Replaces the PUK record. A store that throws may have written the record all the same (a
    * file store between write and answer); the record is then read back, so that a PUK that is
-   * stored is never withheld from the operator. When the read-back fails as well, the outcome
-   * is uncertain.
+   * stored is never withheld from the operator. A rotation that reads back is still not taken
+   * for done: the store failed after writing it - for instance a file store whose directory
+   * could not be forced after the move (RF13 of 00.86.00) - so a crash may still bring back the
+   * used PUK and invalidate the new one. Its outcome is uncertain, like that of a rotation that
+   * cannot be read back at all: no link is issued, and the candidate PUK is shown beside the
+   * old one.
    */
   private Result<Boolean, RotationFailure> rotate(EmergencyPukRecord used,
                                                   EmergencyPukRecord replacement) {
@@ -551,7 +589,8 @@ public final class EmergencyAccessService implements HasLogger {
             + "when read back"));
       }
       if (current.filter(replacement::equals).isPresent()) {
-        return Result.success(true);
+        return Result.failure(new RotationFailure(true, detail + "; the replacement reads "
+            + "back, but it is not known to be durable"));
       }
       return Result.failure(new RotationFailure(false, detail));
     }

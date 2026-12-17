@@ -35,6 +35,7 @@ import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyAccessStore;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyAttemptLimit;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukFormat;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukHasher;
+import eu.jsentinel.jcustos.credential.webauthn.emergency.NonAtomicFileStores;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkRecord;
 import eu.jsentinel.jcustos.credential.webauthn.store.EnrolmentLinkStore;
@@ -201,6 +202,37 @@ class EmergencyAccessServiceTest {
       assertInstanceOf(EmergencyAccessError.PukAlreadySet.class,
           failure(service.setUpPuk(TENANT)));
       assertEquals(1, backend.store.findPuk(TENANT).orElseThrow().generation());
+    }
+
+    @Test
+    @DisplayName("RF13: the directory cannot be forced after the first PUK was written: the PUK is handed out and works")
+    void directorySyncFailsAfterInstall() {
+      EmergencyAccessStore nonDurable = NonAtomicFileStores.failingDirectorySync(
+          backend.store.file(), content -> true);
+
+      IssuedPuk first = success(service(nonDurable, backend.links, backend.policy,
+          backend.pukHashing()).setUpPuk(TENANT));
+
+      assertEquals(1, first.generation());
+      assertEquals(1, backend.store.findPuk(TENANT).orElseThrow().generation());
+      assertInstanceOf(EmergencyAccessError.PukAlreadySet.class,
+          failure(service.setUpPuk(TENANT)));
+      assertTrue(issue("root", new String(first.puk().asChars())).isSuccess(),
+          "the PUK handed out is the one in effect");
+    }
+
+    @Test
+    @DisplayName("RF13: a file system without atomic moves: UNAVAILABLE, no PUK stored, a later set-up works")
+    void installWithoutAtomicMove() {
+      EmergencyAccessStore nonAtomic = NonAtomicFileStores.refusingAtomicMoves(
+          backend.store.file(), content -> true);
+
+      assertInstanceOf(EmergencyAccessError.Unavailable.class, failure(
+          service(nonAtomic, backend.links, backend.policy, backend.pukHashing())
+              .setUpPuk(TENANT)));
+
+      assertTrue(backend.store.findPuk(TENANT).isEmpty(), "no PUK nobody knows");
+      assertTrue(issue("root", setUpPuk()).isSuccess());
     }
   }
 
@@ -549,17 +581,82 @@ class EmergencyAccessServiceTest {
     }
 
     @Test
-    @DisplayName("a store that throws after writing the rotation is read back: the link is issued")
+    @DisplayName("RF13: a store that throws after writing the rotation reads it back, but issues no link on it: PUK_UNCERTAIN")
     void rotationWrittenAndReadBack() {
       String puk = setUpPuk();
       EmergencyAccessService flaky = service(rotationFaults(true, new AtomicBoolean(false)),
           backend.links, backend.policy, backend.pukHashing());
 
-      EmergencyGrant grant = success(
-          flaky.issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk)));
+      EmergencyAccessError.PukUncertain uncertain = assertInstanceOf(
+          EmergencyAccessError.PukUncertain.class, failure(
+              flaky.issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk))));
 
-      assertEquals(2, grant.nextPuk().generation());
-      assertEquals(1, backend.audit.of(EmergencyAccessIssued.class).size());
+      assertEquals(2, uncertain.candidatePuk().generation());
+      assertTrue(uncertain.detail().contains("not known to be durable"), uncertain.detail());
+      assertRefusalAlarm(EmergencyAccessRejected.Reason.PUK_UNCERTAIN, "root");
+      assertTrue(backend.links.openFor(TENANT, SubjectId.of("root")).isEmpty(), "no link");
+      assertEquals(2, backend.store.findPuk(TENANT).orElseThrow().generation());
+      assertTrue(issue("root", new String(uncertain.candidatePuk().puk().asChars())).isSuccess(),
+          "the candidate reads back and is in effect");
+    }
+
+    @Test
+    @DisplayName("RF13: the directory cannot be forced after the rotation: PUK_UNCERTAIN Alarm, no link, the candidate is shown")
+    void rotationDirectorySyncFails() {
+      String puk = setUpPuk();
+      EmergencyAccessStore nonDurable = NonAtomicFileStores.failingDirectorySync(
+          backend.store.file(), content -> content.contains(".generation=2"));
+
+      EmergencyAccessError.PukUncertain uncertain = assertInstanceOf(
+          EmergencyAccessError.PukUncertain.class, failure(
+              service(nonDurable, backend.links, backend.policy, backend.pukHashing())
+                  .issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk))));
+
+      assertEquals(2, uncertain.candidatePuk().generation());
+      assertRefusalAlarm(EmergencyAccessRejected.Reason.PUK_UNCERTAIN, "root");
+      assertTrue(backend.links.openFor(TENANT, SubjectId.of("root")).isEmpty(),
+          "no link on a rotation a crash could undo");
+      assertEquals(2, backend.store.findPuk(TENANT).orElseThrow().generation(),
+          "the file was replaced before the directory sync failed");
+      assertInstanceOf(EmergencyAccessError.PukRejected.class, failure(issue("root", puk)));
+      assertTrue(issue("root", new String(uncertain.candidatePuk().puk().asChars())).isSuccess(),
+          "the candidate is in effect while the replaced file stands");
+    }
+
+    @Test
+    @DisplayName("RF13: a file system that refuses the atomic move of the rotation: UNAVAILABLE Alarm, no link, the old PUK still works")
+    void rotationRefusedWithoutAtomicMove() {
+      String puk = setUpPuk();
+      EmergencyAccessStore nonAtomic = NonAtomicFileStores.refusingAtomicMoves(
+          backend.store.file(), content -> content.contains(".generation=2"));
+
+      assertInstanceOf(EmergencyAccessError.Unavailable.class, failure(
+          service(nonAtomic, backend.links, backend.policy, backend.pukHashing())
+              .issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk))));
+
+      assertUnavailableAlarm("root");
+      assertTrue(backend.links.openFor(TENANT, SubjectId.of("root")).isEmpty(), "no link");
+      assertEquals(1, backend.store.findPuk(TENANT).orElseThrow().generation(),
+          "the rotation was not written non-atomically");
+      assertTrue(issue("root", puk).isSuccess(), "the old PUK is still in effect");
+    }
+
+    @Test
+    @DisplayName("RF13: a file system without atomic moves at all: UNAVAILABLE Alarm before the PUK is checked")
+    void storeWithoutAtomicMove() {
+      String puk = setUpPuk();
+      int kdfRuns = backend.kdf.leases.get();
+      EmergencyAccessStore nonAtomic = NonAtomicFileStores.refusingAtomicMoves(
+          backend.store.file(), content -> true);
+
+      assertInstanceOf(EmergencyAccessError.Unavailable.class, failure(
+          service(nonAtomic, backend.links, backend.policy, backend.pukHashing())
+              .issueEmergencyLink(TENANT, HOST, "root", SecretValue.ofString(puk))));
+
+      assertUnavailableAlarm(null);
+      assertEquals(kdfRuns, backend.kdf.leases.get(), "the PUK was not checked");
+      assertTrue(backend.links.openFor(TENANT, SubjectId.of("root")).isEmpty(), "no link");
+      assertEquals(1, backend.store.findPuk(TENANT).orElseThrow().generation());
     }
 
     @Test

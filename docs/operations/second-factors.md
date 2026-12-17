@@ -292,7 +292,8 @@ jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-output con
    - `emergency/puk-uncertain`: the PUK was correct, but it is unknown whether the replacement was
      written; no link was issued. A candidate PUK is shown. **Keep the candidate beside the old PUK
      and destroy neither** - exactly one of the two is in effect. Check the data store (is the
-     `FileEmergencyAccessStore` file readable, writable and owned by the service user?), then run
+     `FileEmergencyAccessStore` file readable, writable and owned by the service user, and can its
+     directory be forced to the device?), then run
      the command again: first with the old PUK; if that is rejected (`emergency/puk-rejected`),
      with the candidate. Once one of them is accepted, destroy the other sheet. Each try counts
      against the attempt limit below.

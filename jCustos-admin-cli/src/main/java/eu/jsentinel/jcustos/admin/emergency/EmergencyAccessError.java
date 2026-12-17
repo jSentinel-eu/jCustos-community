@@ -161,7 +161,8 @@ public sealed interface EmergencyAccessError
 
   /**
    * The PUK was correct, but the store failed while replacing it, and whether the replacement
-   * was written is unknown; no link was issued. The candidate PUK is carried here so that it
+   * was written - or, when it reads back, whether it survives a crash - is unknown; no link
+   * was issued. The candidate PUK is carried here so that it
    * can be shown: keep it beside the old PUK - exactly one of the two is in effect - and check
    * the data store before the next emergency. Withholding it could leave a stored PUK nobody
    * knows; showing it costs nothing, because the operator has just proved the old one.
