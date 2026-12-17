@@ -20,7 +20,7 @@
     <parent>
         <groupId>com.svenruppert</groupId>
         <artifactId>dependencies</artifactId>
-        <version>06.02.04</version>
+        <version>06.02.07</version>
     </parent>
 
     <groupId>eu.jsentinel</groupId>
@@ -171,6 +171,13 @@
         <jetty.version>12.1.15</jetty.version>
         <slf4j-api.version>2.0.17</slf4j-api.version>
         <junit-jupiter.version>6.1.0</junit-jupiter.version>
+        <!-- The parent 06.02.07 manages pre-releases (SLF4J 2.1.0-alpha1, JUnit 6.2.0-M1,
+             Log4j 3.0.0-beta3). Published jCustos POMs inherit that management, so pin the
+             stable lines through the parent's own properties (decision 17f615ad). -->
+        <slf4j.version>2.0.17</slf4j.version>
+        <junit-jupiter-api.version>6.1.1</junit-jupiter-api.version>
+        <junit-platform-launcher.version>6.1.1</junit-platform-launcher.version>
+        <log4j.version>2.26.0</log4j.version>
         <!-- Jackson 3 reaches the class path through Vaadin Flow and, since
              00.86.00, through webauthn4j in jCustos-webauthn (databind and the
              CBOR data format); Jackson 2 through test scope only. Both lines
