@@ -22,7 +22,8 @@ import java.util.Objects;
 
 /**
  * What {@link SingleUseTokenStore#claim} did (ER07-B). Exactly one of any number of concurrent
- * claims of one record is {@link Claimed}; every other one sees the record's final state.
+ * claims of one record is {@link Claimed}; every other one sees the record's final state. A
+ * claim never consumes a record other than the one it names ({@link Stale}).
  *
  * <p>All variants except {@link Claimed} must reach the client as one and the same generic
  * failure (CWE-203); the distinction is for the audit trail.</p>
@@ -33,7 +34,7 @@ import java.util.Objects;
 @ExperimentalJCustosApi
 public sealed interface ClaimOutcome<R extends SingleUseTokenRecord<R>>
     permits ClaimOutcome.Claimed, ClaimOutcome.Unknown, ClaimOutcome.AlreadyUsed,
-            ClaimOutcome.Expired, ClaimOutcome.Retired {
+            ClaimOutcome.Expired, ClaimOutcome.Retired, ClaimOutcome.Stale {
 
   /**
    * The record was open and unexpired and is now {@link SingleUseState#CONSUMED}.
@@ -54,7 +55,8 @@ public sealed interface ClaimOutcome<R extends SingleUseTokenRecord<R>>
   }
 
   /**
-   * No record of the purpose has the lookup key - never issued, or purged after its expiry.
+   * No record of the purpose has the lookup key - never issued, or purged after its expiry or
+   * after it was closed.
    *
    * @param <R> the record type
    */
@@ -99,5 +101,18 @@ public sealed interface ClaimOutcome<R extends SingleUseTokenRecord<R>>
     public Retired {
       Objects.requireNonNull(record, "record");
     }
+  }
+
+  /**
+   * The lookup key now names another record than the one the caller verified (RF08): the
+   * verified record was purged after it was closed or had expired, and the key was issued again
+   * before the claim. The stored record is left unchanged - it was never presented - and is not
+   * handed out. To the holder of the token this is the same as {@link Unknown}: the record the
+   * token belonged to no longer exists.
+   *
+   * @param <R> the record type
+   * @since 00.86.00
+   */
+  record Stale<R extends SingleUseTokenRecord<R>>() implements ClaimOutcome<R> {
   }
 }

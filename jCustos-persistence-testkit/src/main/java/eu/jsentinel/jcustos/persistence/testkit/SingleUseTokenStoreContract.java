@@ -49,7 +49,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  * retires siblings as the rule says, overlapping issues leave the records of exactly one call
  * open, overlapping claims of one token succeed exactly once, a full store refuses and changes
  * nothing while an owner may still replace its own open token, overlapping issues of different
- * owners never push a store past its bound, expiry, purge, restart and tenant separation.
+ * owners never push a store past its bound, expiry, purge, restart and tenant separation, and a
+ * claim consumes only the record the caller verified, never a record issued again under its
+ * lookup key after that one was purged (RF08).
  *
  * <p>A full store may purge records that are no longer open to make room, of any owner
  * ({@link #newBoundedStore(int)}). A replayed or displaced token whose record was purged that
@@ -427,6 +429,82 @@ public interface SingleUseTokenStoreContract<R extends SingleUseTokenRecord<R>> 
     assertInstanceOf(ClaimOutcome.Unknown.class,
         store.claim(OTHER_PURPOSE, "a1", T0, SiblingRule.NONE));
     assertEquals(SingleUseState.OPEN, stateOf(store, "a1"));
+  }
+
+  /**
+   * RF08: a claim names the record the caller verified. When that record has expired and been
+   * purged and its lookup key issued again, the claim with the first record must not consume the
+   * new one - its holder never presented it.
+   */
+  @Test
+  @DisplayName("RF08: find, purge, issue the key again - the claim of the first record is Stale")
+  default void claimOfAPurgedRecordIsStaleAfterItsKeyWasIssuedAgain() {
+    SingleUseTokenStore<R> store = newStore();
+    SiblingRule rule = SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM;
+    Instant expiry = T0.plusSeconds(10);
+    store.issueReplacingOpen(ALICE, List.of(newRecord(purpose(), ALICE, "k1", T0, expiry)), T0,
+        rule).getOrThrow();
+    R verified = store.find(purpose(), "k1").orElseThrow();
+
+    store.purgeExpired(expiry);
+    assertTrue(store.find(purpose(), "k1").isEmpty(), "the expired record is purged");
+    R reissued = newRecord(purpose(), ALICE, "k1", expiry, expiry.plus(TTL));
+    store.issueReplacingOpen(ALICE, List.of(reissued), expiry, rule).getOrThrow();
+
+    ClaimOutcome<R> outcome = store.claim(verified, expiry.plusSeconds(1), rule);
+
+    assertInstanceOf(ClaimOutcome.Stale.class, outcome,
+        "the claim must not consume the new record");
+    R stored = store.find(purpose(), "k1").orElseThrow();
+    assertEquals(SingleUseState.OPEN, stored.state(), "the new record is left unchanged");
+    assertEquals(expiry, stored.issuedAt());
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(stored, expiry.plusSeconds(1), rule),
+        "the new record is still redeemed by its own holder");
+  }
+
+  /**
+   * RF08 along the path of the finding: the owner regenerates, a full store purges the retired
+   * record to make room, and a later issue reuses its lookup key.
+   */
+  @Test
+  @DisplayName("RF08: a key freed by a full store and issued again is Stale for the first record")
+  default void claimOfARecordPurgedByAFullStoreIsStale() {
+    SingleUseTokenStore<R> store = StoreBound.requireBounded(newBoundedStore(2));
+    SiblingRule rule = SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM;
+    issue(store, ALICE, "k1", rule);
+    R verified = store.find(purpose(), "k1").orElseThrow();
+    store.retireOpen(ALICE, purpose(), T0);
+    issue(store, BOB, "b1", SiblingRule.NONE);
+    issue(store, BOB, "b2", SiblingRule.NONE);
+    assertTrue(store.find(purpose(), "k1").isEmpty(), "the full store purged the retired record");
+    store.claim(purpose(), "b1", T0, SiblingRule.NONE);
+    Instant later = T0.plusSeconds(5);
+    store.issueReplacingOpen(ALICE, List.of(newRecord(purpose(), ALICE, "k1", later,
+        later.plus(TTL))), later, rule).getOrThrow();
+
+    ClaimOutcome<R> outcome = store.claim(verified, later, rule);
+
+    assertInstanceOf(ClaimOutcome.Stale.class, outcome,
+        "the claim must not consume the new record");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "k1"), "the new record is left unchanged");
+    assertEquals(SingleUseState.OPEN, stateOf(store, "b2"), "no sibling was touched");
+  }
+
+  /** A record read before a state change is claimed in the state the store holds now. */
+  @Test
+  @DisplayName("RF08: a claim of a record read earlier sees the record's current state")
+  default void claimOfARecordReadEarlierSeesItsCurrentState() {
+    SingleUseTokenStore<R> store = newStore();
+    SiblingRule rule = SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM;
+    issue(store, ALICE, "a1", rule);
+    R read = store.find(purpose(), "a1").orElseThrow();
+
+    assertInstanceOf(ClaimOutcome.Claimed.class, store.claim(read, T0, rule));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class, store.claim(read, T0, rule));
+    assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
+        store.claim(store.find(purpose(), "a1").orElseThrow(), T0, rule));
+    assertInstanceOf(ClaimOutcome.Unknown.class,
+        store.claim(newRecord(purpose(), ALICE, "never-issued", T0, T0.plus(TTL)), T0, rule));
   }
 
   @Test

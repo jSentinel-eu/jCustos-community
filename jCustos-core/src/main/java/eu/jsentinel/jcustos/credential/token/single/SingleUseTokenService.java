@@ -50,7 +50,9 @@ import java.util.function.Supplier;
  * <p>One service serves one {@link TokenPurpose} with one {@link SiblingRule} and one
  * {@link TokenFormat}. The atomicity lives in the {@link SingleUseTokenStore}: issuing is one
  * {@link SingleUseTokenStore#issueReplacingOpen} call, redeeming one
- * {@link SingleUseTokenStore#claim} call, so the service holds no lock of its own.</p>
+ * {@link SingleUseTokenStore#claim(SingleUseTokenRecord, Instant, SiblingRule)} call
+ * of exactly the record the secret was verified against, so the service holds no lock of its
+ * own.</p>
  *
  * <ul>
  *   <li>{@link #issue} asks the throttle, if one is configured, before anything is touched;
@@ -90,6 +92,12 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
    * Only formats with short, owner-scoped lookup keys (recovery codes) ever collide.
    */
   static final int MAX_MINT_ATTEMPTS = 16;
+
+  /**
+   * Diagnostic code logged when a claim finds its lookup key issued again for another record
+   * after the secret was verified (RF08); the redemption is refused as unknown.
+   */
+  static final String STALE_CLAIM_CODE = "credential/single-use-token-claim-stale";
 
   private final SingleUseTokenStore<R> store;
   private final TokenPurpose purpose;
@@ -473,7 +481,9 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
     if (record.isRedeemableAt(now) && !check.test(record)) {
       return refuseRedeem(new RedeemRefusal.CheckFailed<>(record), now);
     }
-    ClaimOutcome<R> outcome = store.claim(purpose, record.lookupKey(), now, siblings);
+    // Claim exactly the record the secret was verified against (RF08): if its key names
+    // another record by now, the store consumes nothing.
+    ClaimOutcome<R> outcome = store.claim(record, now, siblings);
     return switch (outcome) {
       case ClaimOutcome.Claimed<R> claimed -> {
         publish("redeemed",
@@ -487,6 +497,12 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
           refuseRedeem(new RedeemRefusal.Expired<>(expired.record()), now);
       case ClaimOutcome.Retired<R> retired ->
           refuseRedeem(new RedeemRefusal.Retired<>(retired.record()), now);
+      case ClaimOutcome.Stale<R> stale -> {
+        // The verified record is gone; to its holder the token is unknown.
+        logger().warn("{}: {} the lookup key was issued again before the claim; nothing was"
+            + " consumed", STALE_CLAIM_CODE, purpose.name());
+        yield refuseRedeem(new RedeemRefusal.Unknown<>(), now);
+      }
     };
   }
 

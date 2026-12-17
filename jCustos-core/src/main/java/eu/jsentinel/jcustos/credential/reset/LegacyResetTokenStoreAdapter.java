@@ -101,22 +101,33 @@ final class LegacyResetTokenStoreAdapter
     return Result.success(0);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The comparison with {@code verified} runs on every read of the link. The old interface
+   * changes a link by its selector and status only, so a link purged and issued again under the
+   * same selector between that read and the store's compare-and-swap is not caught there; the
+   * selectors of the reset links are random and wide, so that needs a collision of them.</p>
+   */
   @Override
-  public ClaimOutcome<BasicSingleUseToken> claim(TokenPurpose purpose, String lookupKey,
-                                                 Instant now, SiblingRule siblings) {
-    Objects.requireNonNull(purpose, "purpose");
-    Objects.requireNonNull(lookupKey, "lookupKey");
+  public ClaimOutcome<BasicSingleUseToken> claim(BasicSingleUseToken verified, Instant now,
+                                                 SiblingRule siblings) {
+    Objects.requireNonNull(verified, "verified");
     Objects.requireNonNull(now, "now");
     Objects.requireNonNull(siblings, "siblings");
-    if (!PURPOSE.equals(purpose)) {
+    if (!PURPOSE.equals(verified.purpose())) {
       return new ClaimOutcome.Unknown<>();
     }
+    String lookupKey = verified.lookupKey();
     for (int attempt = 0; attempt < MAX_SETTLE_ATTEMPTS; attempt++) {
       Optional<ResetTokenRecord> found = store.findBySelector(lookupKey);
       if (found.isEmpty()) {
         return new ClaimOutcome.Unknown<>();
       }
       ResetTokenRecord current = found.get();
+      if (!SingleUseTokenRecords.isSameRecord(view(current, now), verified)) {
+        return new ClaimOutcome.Stale<>();
+      }
       if (current.status() != ResetTokenStatus.ISSUED) {
         return settled(current, now);
       }

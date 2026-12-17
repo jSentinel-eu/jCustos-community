@@ -57,7 +57,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       expiry reports a lapsed link as retired;</li>
  *   <li>{@code replaceOpenTokens} counts every link it marks, so an issue reports a sibling that
  *       had already expired as retired as well (the states are right);</li>
- *   <li>no purge - the bundled store removes dead records itself when it is full.</li>
+ *   <li>no purge - the bundled store removes dead records itself when it is full; the RF08 case
+ *       of a key issued again after the purge lets the full store remove the record.</li>
  * </ul>
  * The bound per owner does not exist; those cases are skipped.
  */
@@ -335,5 +336,33 @@ class ResetTokenStoreAdapterSingleUseContractTest
     assertInstanceOf(ClaimOutcome.Expired.class,
         store.claim(PURPOSE, "short-open", T0.plusSeconds(10), SiblingRule.NONE),
         "a record that was not purged is refused as expired");
+  }
+
+  @Override
+  @Test
+  @DisplayName("RF08: the full store removes the expired record, the key is issued again - the"
+      + " claim of the first record is Stale (no purge: the store removes it itself)")
+  public void claimOfAPurgedRecordIsStaleAfterItsKeyWasIssuedAgain() {
+    SingleUseTokenStore<BasicSingleUseToken> store = adapterOver(1);
+    SiblingRule rule = SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM;
+    Instant expiry = T0.plusSeconds(10);
+    store.issueReplacingOpen(ALICE, List.of(newRecord(PURPOSE, ALICE, "k1", T0, expiry)), T0,
+        rule).getOrThrow();
+    BasicSingleUseToken verified = store.find(PURPOSE, "k1").orElseThrow();
+    store.issueReplacingOpen(BOB, List.of(newRecord(PURPOSE, BOB, "b1", expiry,
+        expiry.plus(TTL))), expiry, SiblingRule.NONE).getOrThrow();
+    assertTrue(store.find(PURPOSE, "k1").isEmpty(), "the full store removed the expired record");
+    store.claim(PURPOSE, "b1", expiry, SiblingRule.NONE);
+    store.issueReplacingOpen(ALICE, List.of(newRecord(PURPOSE, ALICE, "k1", expiry,
+        expiry.plus(TTL))), expiry, rule).getOrThrow();
+
+    assertInstanceOf(ClaimOutcome.Stale.class,
+        store.claim(verified, expiry.plusSeconds(1), rule),
+        "the claim must not consume the new record");
+    BasicSingleUseToken stored = store.find(PURPOSE, "k1").orElseThrow();
+    assertEquals(SingleUseState.OPEN, stored.state(), "the new record is left unchanged");
+    assertEquals(expiry, stored.issuedAt());
+    assertInstanceOf(ClaimOutcome.Claimed.class,
+        store.claim(stored, expiry.plusSeconds(1), rule));
   }
 }

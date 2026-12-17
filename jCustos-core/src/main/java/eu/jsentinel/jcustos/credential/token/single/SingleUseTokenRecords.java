@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.credential.token.single;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
@@ -63,6 +64,33 @@ public final class SingleUseTokenRecords {
           + ".withState must change state and version only");
     }
     return next;
+  }
+
+  /**
+   * Whether {@code stored} is the record {@code expected} was read as, possibly in a later state
+   * (RF08). A record keeps its purpose, owner, lookup key, issue time, expiry and verifier digest
+   * through every state change, and its version only grows; a record issued again under the
+   * same lookup key after the first one was purged differs in at least one of them - a fresh
+   * record starts at version 0, and a fresh token has a fresh issue time and verifier digest.
+   * The stores call this before they claim, so that a claim never consumes a record whose
+   * secret the caller did not verify.
+   *
+   * @param stored   the record the store holds under the lookup key now; non-null
+   * @param expected the record the caller looked up and verified; non-null
+   * @param <R>      the record type
+   * @return {@code true} when both are the same record and {@code stored} is not older
+   * @since 00.86.00
+   */
+  public static <R extends SingleUseTokenRecord<R>> boolean isSameRecord(R stored, R expected) {
+    Objects.requireNonNull(stored, "stored");
+    Objects.requireNonNull(expected, "expected");
+    return stored.version() >= expected.version()
+        && stored.purpose().equals(expected.purpose())
+        && stored.owner().equals(expected.owner())
+        && stored.lookupKey().equals(expected.lookupKey())
+        && stored.issuedAt().equals(expected.issuedAt())
+        && stored.expiresAt().equals(expected.expiresAt())
+        && MessageDigest.isEqual(stored.verifierDigest(), expected.verifierDigest());
   }
 
   /**

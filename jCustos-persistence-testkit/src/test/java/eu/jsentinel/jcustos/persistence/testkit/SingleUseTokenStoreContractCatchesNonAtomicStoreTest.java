@@ -169,14 +169,13 @@ class SingleUseTokenStoreContractCatchesNonAtomicStoreTest {
     }
 
     @Override
-    public ClaimOutcome<BasicSingleUseToken> claim(TokenPurpose purpose, String lookupKey,
-                                                   Instant now, SiblingRule siblings) {
-      ClaimOutcome<BasicSingleUseToken> outcome =
-          inner.claim(purpose, lookupKey, now, SiblingRule.NONE);
+    public ClaimOutcome<BasicSingleUseToken> claim(BasicSingleUseToken verified, Instant now,
+                                                   SiblingRule siblings) {
+      ClaimOutcome<BasicSingleUseToken> outcome = inner.claim(verified, now, SiblingRule.NONE);
       if (outcome instanceof ClaimOutcome.Claimed<BasicSingleUseToken> claimed
           && siblings.retiresOnClaim()) {
         pause();
-        int retired = inner.retireOpen(claimed.record().owner(), purpose, now);
+        int retired = inner.retireOpen(claimed.record().owner(), verified.purpose(), now);
         return new ClaimOutcome.Claimed<>(claimed.record(), retired);
       }
       return outcome;
@@ -233,9 +232,9 @@ class SingleUseTokenStoreContractCatchesNonAtomicStoreTest {
     }
 
     @Override
-    public ClaimOutcome<BasicSingleUseToken> claim(TokenPurpose purpose, String lookupKey,
-                                                   Instant now, SiblingRule siblings) {
-      return inner.claim(purpose, lookupKey, now, siblings);
+    public ClaimOutcome<BasicSingleUseToken> claim(BasicSingleUseToken verified, Instant now,
+                                                   SiblingRule siblings) {
+      return inner.claim(verified, now, siblings);
     }
 
     @Override

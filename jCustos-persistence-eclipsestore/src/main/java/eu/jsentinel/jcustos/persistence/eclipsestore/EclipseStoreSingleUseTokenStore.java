@@ -195,22 +195,25 @@ final class EclipseStoreSingleUseTokenStore<R extends SingleUseTokenRecord<R>>
   /**
    * {@inheritDoc}
    *
-   * <p>Under the write lock and in one transaction: the state check, the transition and the
-   * retirement of the siblings are one step.</p>
+   * <p>Under the write lock and in one transaction: the comparison with {@code verified}, the
+   * state check, the transition and the retirement of the siblings are one step.</p>
    */
   @Override
-  public ClaimOutcome<R> claim(TokenPurpose purpose, String lookupKey, Instant now,
-                               SiblingRule siblings) {
-    Objects.requireNonNull(purpose, "purpose");
-    Objects.requireNonNull(lookupKey, "lookupKey");
+  public ClaimOutcome<R> claim(R verified, Instant now, SiblingRule siblings) {
+    Objects.requireNonNull(verified, "verified");
     Objects.requireNonNull(now, "now");
     Objects.requireNonNull(siblings, "siblings");
+    TokenPurpose purpose = verified.purpose();
+    String lookupKey = verified.lookupKey();
     return storage.write(() -> {
       storage.moveEarlierTokens(purpose, recordType);
       SingleUsePurposeTable table = tableOf(purpose);
       R current = table == null ? null : cast(table.get(lookupKey));
       if (current == null) {
         return new ClaimOutcome.Unknown<>();
+      }
+      if (!SingleUseTokenRecords.isSameRecord(current, verified)) {
+        return new ClaimOutcome.Stale<>();
       }
       return switch (current.state()) {
         case CONSUMED -> new ClaimOutcome.AlreadyUsed<>(current);

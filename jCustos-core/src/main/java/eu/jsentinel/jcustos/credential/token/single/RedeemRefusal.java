@@ -62,7 +62,9 @@ public sealed interface RedeemRefusal<R extends SingleUseTokenRecord<R>>
   }
 
   /**
-   * No record of the purpose in the caller's tenant has the presented lookup key.
+   * No record of the purpose in the caller's tenant has the presented lookup key - or the
+   * record the secret was verified against was purged before the claim and its key issued
+   * again for another record, which the claim leaves alone ({@link ClaimOutcome.Stale}, RF08).
    *
    * @param <R> the record type
    */

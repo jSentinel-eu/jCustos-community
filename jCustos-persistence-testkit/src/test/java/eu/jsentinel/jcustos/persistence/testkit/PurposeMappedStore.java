@@ -86,10 +86,9 @@ final class PurposeMappedStore<R extends SingleUseTokenRecord<R>>
   }
 
   @Override
-  public ClaimOutcome<R> claim(TokenPurpose purpose, String lookupKey, Instant now,
-                               SiblingRule siblings) {
+  public ClaimOutcome<R> claim(R verified, Instant now, SiblingRule siblings) {
     time.observe(now);
-    ClaimOutcome<R> outcome = inner.claim(toInner(purpose), lookupKey, now, siblings);
+    ClaimOutcome<R> outcome = inner.claim(toInner(verified), now, siblings);
     return switch (outcome) {
       case ClaimOutcome.Claimed<R> claimed ->
           new ClaimOutcome.Claimed<>(toContract(claimed.record()), claimed.retiredSiblings());
@@ -97,6 +96,7 @@ final class PurposeMappedStore<R extends SingleUseTokenRecord<R>>
       case ClaimOutcome.AlreadyUsed<R> used -> new ClaimOutcome.AlreadyUsed<>(toContract(used.record()));
       case ClaimOutcome.Expired<R> expired -> new ClaimOutcome.Expired<>(toContract(expired.record()));
       case ClaimOutcome.Retired<R> retired -> new ClaimOutcome.Retired<>(toContract(retired.record()));
+      case ClaimOutcome.Stale<R> stale -> stale;
     };
   }
 

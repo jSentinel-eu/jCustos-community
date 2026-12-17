@@ -824,6 +824,22 @@ class InMemorySingleUseTokenStoreTest {
     }
 
     @Test
+    @DisplayName("RF08: 32 concurrent claims of one verified record succeed exactly once")
+    void concurrentBoundClaims() throws Exception {
+      for (int run = 0; run < 20; run++) {
+        InMemorySingleUseTokenStore<BasicSingleUseToken> store =
+            new InMemorySingleUseTokenStore<>();
+        issue(store, ALICE, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM, "t").getOrThrow();
+        BasicSingleUseToken verified = store.find(PURPOSE, "t").orElseThrow();
+        List<ClaimOutcome<BasicSingleUseToken>> outcomes = race(32,
+            i -> () -> store.claim(verified, T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+        assertEquals(1, outcomes.stream().filter(o -> o instanceof ClaimOutcome.Claimed).count());
+        assertEquals(31,
+            outcomes.stream().filter(o -> o instanceof ClaimOutcome.AlreadyUsed).count());
+      }
+    }
+
+    @Test
     @DisplayName("a full store under 32 concurrent owners never exceeds its bound")
     void concurrentIssuesRespectTheBound() throws Exception {
       InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(8);
@@ -834,6 +850,68 @@ class InMemorySingleUseTokenStoreTest {
       assertEquals(8, store.size());
       assertFalse(results.stream().filter(Result::isFailure)
           .anyMatch(r -> refusal(r).scope() != TokenCapacityExceeded.Scope.STORE));
+    }
+  }
+  @Nested
+  @DisplayName("RF08 - the claim is bound to the verified record")
+  class BoundClaim {
+
+    @Test
+    @DisplayName("a key purged and issued again is Stale for the first record; the new one stays")
+    void keyIssuedAgainIsStale() {
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>(2);
+      issue(store, ALICE, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM, "k").getOrThrow();
+      BasicSingleUseToken verified = store.find(PURPOSE, "k").orElseThrow();
+      // The owner regenerates; a full store purges the retired record on the next issue.
+      store.retireOpen(ALICE, PURPOSE, T0);
+      issue(store, BOB, SiblingRule.NONE, "b1").getOrThrow();
+      issue(store, BOB, SiblingRule.NONE, "b2").getOrThrow();
+      assertTrue(store.find(PURPOSE, "k").isEmpty(), "the retired record was purged");
+      store.claim(PURPOSE, "b1", T0, SiblingRule.NONE);
+      Instant later = T0.plusSeconds(5);
+      BasicSingleUseToken reissued = record(PURPOSE, ALICE, "k", later, later.plus(TTL));
+      store.issueReplacingOpen(ALICE, List.of(reissued), later,
+          SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM).getOrThrow();
+
+      ClaimOutcome<BasicSingleUseToken> outcome =
+          store.claim(verified, later, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+
+      assertInstanceOf(ClaimOutcome.Stale.class, outcome);
+      assertSame(reissued, store.find(PURPOSE, "k").orElseThrow(), "nothing was changed");
+      assertInstanceOf(ClaimOutcome.Claimed.class,
+          store.claim(reissued, later, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    }
+
+    @Test
+    @DisplayName("a record read in an earlier state is claimed in its current state")
+    void earlierReadOfTheSameRecordIsClaimed() {
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
+      issue(store, ALICE, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM, "k").getOrThrow();
+      BasicSingleUseToken verified = store.find(PURPOSE, "k").orElseThrow();
+      assertInstanceOf(ClaimOutcome.Claimed.class,
+          store.claim(verified, T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+
+      assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
+          store.claim(verified, T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+      BasicSingleUseToken consumed = store.find(PURPOSE, "k").orElseThrow();
+      assertInstanceOf(ClaimOutcome.AlreadyUsed.class,
+          store.claim(consumed, T0, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM));
+    }
+
+    @Test
+    @DisplayName("a record that is not stored, or stored under another purpose, is Unknown")
+    void recordThatIsNotStoredIsUnknown() {
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
+      issue(store, ALICE, SiblingRule.NONE, "k").getOrThrow();
+      assertInstanceOf(ClaimOutcome.Unknown.class,
+          store.claim(open(ALICE, "nope"), T0, SiblingRule.NONE));
+      assertInstanceOf(ClaimOutcome.Unknown.class,
+          store.claim(record(OTHER, ALICE, "k", T0, T0.plus(TTL)), T0, SiblingRule.NONE));
+      assertThrows(NullPointerException.class, () -> store.claim(null, T0, SiblingRule.NONE));
+      BasicSingleUseToken stored = store.find(PURPOSE, "k").orElseThrow();
+      assertThrows(NullPointerException.class, () -> store.claim(stored, null, SiblingRule.NONE));
+      assertThrows(NullPointerException.class, () -> store.claim(stored, T0, null));
+      assertEquals(SingleUseState.OPEN, state(store, "k"));
     }
   }
 }

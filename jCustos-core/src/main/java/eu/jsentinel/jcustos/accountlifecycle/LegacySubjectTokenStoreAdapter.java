@@ -176,22 +176,32 @@ abstract class LegacySubjectTokenStoreAdapter<L, R extends SingleUseTokenRecord<
     return Result.success(0);
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The comparison with {@code verified} runs on every read of the link. The old interfaces
+   * consume a link by its hash only, so a link purged and issued again under the same hash
+   * between that read and the old store's consumption is not caught there; the hash is the
+   * digest of the whole token, so that needs the same token to be issued twice.</p>
+   */
   @Override
-  public ClaimOutcome<R> claim(TokenPurpose claimed, String lookupKey, Instant now,
-                               SiblingRule siblings) {
-    Objects.requireNonNull(claimed, "purpose");
-    Objects.requireNonNull(lookupKey, "lookupKey");
+  public ClaimOutcome<R> claim(R verified, Instant now, SiblingRule siblings) {
+    Objects.requireNonNull(verified, "verified");
     Objects.requireNonNull(now, "now");
     Objects.requireNonNull(siblings, "siblings");
-    if (!purpose.equals(claimed)) {
+    if (!purpose.equals(verified.purpose())) {
       return new ClaimOutcome.Unknown<>();
     }
+    String lookupKey = verified.lookupKey();
     for (int attempt = 0; attempt < MAX_SETTLE_ATTEMPTS; attempt++) {
       Optional<L> found = findByHash(lookupKey);
       if (found.isEmpty()) {
         return new ClaimOutcome.Unknown<>();
       }
       L current = found.get();
+      if (!SingleUseTokenRecords.isSameRecord(view(current), verified)) {
+        return new ClaimOutcome.Stale<>();
+      }
       if (isConsumed(current)) {
         return new ClaimOutcome.AlreadyUsed<>(toRecord(current, SingleUseState.CONSUMED, 1L));
       }
@@ -227,9 +237,14 @@ abstract class LegacySubjectTokenStoreAdapter<L, R extends SingleUseTokenRecord<
     if (!purpose.equals(found)) {
       return Optional.empty();
     }
-    return findByHash(lookupKey).map(record -> isConsumed(record)
+    return findByHash(lookupKey).map(this::view);
+  }
+
+  /** The single-use record of an old record as {@link #find} reports it. */
+  private R view(L record) {
+    return isConsumed(record)
         ? toRecord(record, SingleUseState.CONSUMED, 1L)
-        : toRecord(record, SingleUseState.OPEN, 0L));
+        : toRecord(record, SingleUseState.OPEN, 0L);
   }
 
   /**

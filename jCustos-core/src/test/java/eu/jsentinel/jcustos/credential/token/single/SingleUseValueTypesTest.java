@@ -257,6 +257,40 @@ class SingleUseValueTypesTest {
   }
 
   @Test
+  @DisplayName("RF08: isSameRecord accepts later states of the record and nothing else")
+  void isSameRecordComparesTheIssue() {
+    BasicSingleUseToken verified = token("k");
+    BasicSingleUseToken consumed =
+        SingleUseTokenRecords.transition(verified, SingleUseState.CONSUMED);
+    assertTrue(SingleUseTokenRecords.isSameRecord(verified, verified));
+    assertTrue(SingleUseTokenRecords.isSameRecord(consumed, verified), "a later state");
+    assertFalse(SingleUseTokenRecords.isSameRecord(verified, consumed), "an older version");
+
+    List<BasicSingleUseToken> others = List.of(
+        new BasicSingleUseToken(TokenPurpose.EMAIL_VERIFICATION, ALICE, "k", new byte[] {1, 2},
+            T0, T1, SingleUseState.OPEN, 0L),
+        new BasicSingleUseToken(TokenPurpose.PASSWORD_RESET, TokenOwner.of("bob"), "k",
+            new byte[] {1, 2}, T0, T1, SingleUseState.OPEN, 0L),
+        new BasicSingleUseToken(TokenPurpose.PASSWORD_RESET, ALICE, "k2", new byte[] {1, 2},
+            T0, T1, SingleUseState.OPEN, 0L),
+        new BasicSingleUseToken(TokenPurpose.PASSWORD_RESET, ALICE, "k", new byte[] {1, 2},
+            T0.plusSeconds(1), T1, SingleUseState.OPEN, 0L),
+        new BasicSingleUseToken(TokenPurpose.PASSWORD_RESET, ALICE, "k", new byte[] {1, 2},
+            T0, T1.plusSeconds(1), SingleUseState.OPEN, 0L),
+        new BasicSingleUseToken(TokenPurpose.PASSWORD_RESET, ALICE, "k", new byte[] {1, 3},
+            T0, T1, SingleUseState.OPEN, 0L),
+        new BasicSingleUseToken(TokenPurpose.PASSWORD_RESET, ALICE, "k", new byte[0],
+            T0, T1, SingleUseState.OPEN, 0L));
+    for (BasicSingleUseToken other : others) {
+      assertFalse(SingleUseTokenRecords.isSameRecord(other, verified), other::toString);
+    }
+    assertThrows(NullPointerException.class,
+        () -> SingleUseTokenRecords.isSameRecord(null, verified));
+    assertThrows(NullPointerException.class,
+        () -> SingleUseTokenRecords.isSameRecord(verified, null));
+  }
+
+  @Test
   @DisplayName("transition accepts a copy that changes state and version only")
   void transitionChecksTheCopy() {
     Faulty next = SingleUseTokenRecords.transition(faulty("k", 0), SingleUseState.RETIRED);

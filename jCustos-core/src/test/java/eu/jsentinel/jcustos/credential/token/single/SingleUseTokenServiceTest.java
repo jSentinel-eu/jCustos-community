@@ -52,6 +52,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 
@@ -610,6 +611,65 @@ class SingleUseTokenServiceTest {
       assertEquals("credential/single-use-token-unknown", refused.code());
     }
 
+    /**
+     * RF08: the record whose secret was verified expires and is purged while the secret is
+     * checked, and the owner is issued a new token under the same lookup key. The claim must not
+     * consume that new record: the presented token belonged to the purged one.
+     */
+    @Test
+    @DisplayName("RF08: a key issued again during the verification is not consumed by the claim")
+    void keyIssuedAgainDuringVerificationIsNotClaimed() {
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
+      InterleavingFormat format = new InterleavingFormat("reused-key");
+      SingleUseTokenService<BasicSingleUseToken> service =
+          service(store, format, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+      SecretValue first = service.issue(ALICE, Duration.ofMinutes(1), null, FACTORY)
+          .getOrThrow().token();
+      AtomicReference<SecretValue> second = new AtomicReference<>();
+      format.duringNextVerification(() -> {
+        clock.advance(Duration.ofMinutes(2));
+        assertEquals(1, service.purgeExpired(), "the first record has expired and is purged");
+        second.set(issue(service, ALICE));
+      });
+      audit.events.clear();
+
+      RedeemRefusal<BasicSingleUseToken> refused =
+          refusal(service.redeem(TenantId.DEFAULT, first));
+
+      assertInstanceOf(RedeemRefusal.Unknown.class, refused);
+      BasicSingleUseToken fresh = store.find(TokenPurpose.PASSWORD_RESET, "reused-key")
+          .orElseThrow();
+      assertEquals(SingleUseState.OPEN, fresh.state(), "the record nobody presented stays open");
+      assertEquals(T0.plus(Duration.ofMinutes(2)), fresh.issuedAt());
+      assertTrue(audit.events.stream().noneMatch(e -> e instanceof PasswordResetCompleted),
+          "no redemption is audited");
+      assertInstanceOf(PasswordResetRejected.class, audit.events.getLast());
+      assertTrue(service.redeem(TenantId.DEFAULT, second.get()).isSuccess(),
+          "the holder of the new token still redeems it");
+    }
+
+    @Test
+    @DisplayName("RF08: redeemFor does not consume a record issued again under the verified key")
+    void keyIssuedAgainDuringVerificationIsNotClaimedForTheOwner() {
+      InMemorySingleUseTokenStore<BasicSingleUseToken> store = new InMemorySingleUseTokenStore<>();
+      InterleavingFormat format = new InterleavingFormat("reused-key");
+      SingleUseTokenService<BasicSingleUseToken> service =
+          service(store, format, SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM);
+      SecretValue first = service.issue(ALICE, Duration.ofMinutes(1), null, FACTORY)
+          .getOrThrow().token();
+      format.duringNextVerification(() -> {
+        clock.advance(Duration.ofMinutes(2));
+        service.purgeExpired();
+        issue(service, ALICE);
+      });
+
+      RedeemRefusal<BasicSingleUseToken> refused = refusal(service.redeemFor(ALICE, first));
+
+      assertInstanceOf(RedeemRefusal.Unknown.class, refused);
+      assertEquals(SingleUseState.OPEN, store.find(TokenPurpose.PASSWORD_RESET, "reused-key")
+          .orElseThrow().state());
+    }
+
     @Test
     @DisplayName("a failing audit sink or mapper does not fail the flow")
     void failingAuditIsLogged() {
@@ -916,6 +976,46 @@ class SingleUseTokenServiceTest {
    * A real store over the in-memory store that purges every record right before a claim, as a
    * concurrent purge in another thread could.
    */
+  /**
+   * The selector/verifier format with one lookup key for every token, which runs a step of the
+   * test once while it verifies the next presented secret - the window of a slow verification
+   * in which another request changes the store (RF08).
+   */
+  private static final class InterleavingFormat implements TokenFormat {
+    private final TokenFormat delegate = TokenFormat.selectorVerifier();
+    private final String lookupKey;
+    private final AtomicReference<Runnable> interleaved = new AtomicReference<>();
+
+    InterleavingFormat(String lookupKey) {
+      this.lookupKey = lookupKey;
+    }
+
+    void duringNextVerification(Runnable step) {
+      interleaved.set(step);
+    }
+
+    @Override
+    public MintedToken mint() {
+      MintedToken token = delegate.mint();
+      return new MintedToken(token.token(), lookupKey, token.verifierDigest());
+    }
+
+    @Override
+    public Optional<PresentedToken> read(SecretValue value) {
+      return delegate.read(value)
+          .map(token -> new PresentedToken(lookupKey, token.secret()));
+    }
+
+    @Override
+    public boolean matches(PresentedToken token, byte[] verifierDigest) {
+      Runnable step = interleaved.getAndSet(null);
+      if (step != null) {
+        step.run();
+      }
+      return delegate.matches(token, verifierDigest);
+    }
+  }
+
   private static final class PurgeBeforeClaimStore
       implements SingleUseTokenStore<BasicSingleUseToken> {
 
@@ -932,10 +1032,10 @@ class SingleUseTokenServiceTest {
     }
 
     @Override
-    public ClaimOutcome<BasicSingleUseToken> claim(TokenPurpose purpose, String lookupKey,
-                                                   Instant now, SiblingRule siblings) {
+    public ClaimOutcome<BasicSingleUseToken> claim(BasicSingleUseToken verified, Instant now,
+                                                   SiblingRule siblings) {
       inner.purgeExpired(Instant.MAX);
-      return inner.claim(purpose, lookupKey, now, siblings);
+      return inner.claim(verified, now, siblings);
     }
 
     @Override

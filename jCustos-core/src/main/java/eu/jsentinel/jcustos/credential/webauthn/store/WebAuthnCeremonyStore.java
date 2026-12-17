@@ -200,8 +200,9 @@ public final class WebAuthnCeremonyStore implements HasLogger {
       if (record.kind() != expected) {
         return Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
       }
-      ClaimOutcome<CeremonyRecord> outcome = store.claim(TokenPurpose.WEBAUTHN_CEREMONY, key,
-          clock.instant(), SiblingRule.NONE);
+      // Claim exactly the record whose binding and kind were checked (RF08).
+      ClaimOutcome<CeremonyRecord> outcome = store.claim(record, clock.instant(),
+          SiblingRule.NONE);
       return switch (outcome) {
         case ClaimOutcome.Claimed<CeremonyRecord> claimed -> Result.success(claimed.record());
         case ClaimOutcome.Expired<CeremonyRecord> ignored ->
@@ -211,6 +212,8 @@ public final class WebAuthnCeremonyStore implements HasLogger {
         case ClaimOutcome.AlreadyUsed<CeremonyRecord> ignored ->
             Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
         case ClaimOutcome.Retired<CeremonyRecord> ignored ->
+            Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
+        case ClaimOutcome.Stale<CeremonyRecord> ignored ->
             Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
       };
     } catch (RuntimeException e) {

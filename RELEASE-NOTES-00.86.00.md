@@ -478,6 +478,25 @@ deploying, check:
   `UpstreamAssuranceMapper.standard(issuer, AssuranceVocabulary.standard())` (it names them again);
   a table of its own gets `acrForLevel` entries. The Vaadin guard can use the same way back:
   `level -> UpstreamAssuranceMappers.acrOf(issuer, level)` as `acrForLevel`.
+- **A single-use claim consumes only the record whose secret was verified (RF08).**
+  `SingleUseTokenService` looked a token up, verified its secret against the record it found and
+  then claimed by lookup key alone, and both stores consumed whatever open record held that key at
+  claim time. Lookup keys can be issued again within a purpose once their record is purged -
+  recovery codes use a 20-bit selector per account - so a code of a retired generation, verified
+  while its record was purged and the selector reissued, could consume the new, never-presented
+  code and report success. `SingleUseTokenStore` gains the abstract
+  `claim(R verified, Instant now, SiblingRule siblings)`: it compares the stored record with the
+  verified one inside the atomic step (`SingleUseTokenRecords.isSameRecord`: purpose, owner,
+  lookup key, issue and expiry time, verifier digest, version not older) and answers the new
+  `ClaimOutcome.Stale` without changing anything when they differ. The service, the WebAuthn
+  ceremony store, the in-memory and Eclipse-Store stores and the adapters of the old token stores
+  claim the verified record; the service reports a stale claim as `RedeemRefusal.Unknown` and logs
+  `credential/single-use-token-claim-stale`. `claim(purpose, lookupKey, now, siblings)` stays as a
+  default method that claims the record `find` returns. `SingleUseTokenStoreContract` checks the
+  sequence find, purge, reissue, claim (after `purgeExpired` and after the purge of a full store).
+  **Migration:** a `SingleUseTokenStore` of its own implements the new method (and may drop its
+  key-based `claim`, which now has a default); an exhaustive `switch` over `ClaimOutcome` needs a
+  case for `Stale`.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.
