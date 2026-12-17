@@ -37,7 +37,12 @@ import java.util.function.Consumer;
  * or segment it touched only (JS-SEC-125).
  *
  * <p>A stored type: its name and its non-transient fields - {@link #recordType} and
- * {@link #records} - are part of the stored format. Everything else is working state that
+ * {@link #records} - are part of the stored format, and so are the records it holds: the
+ * single-use records of {@code jCustos-core} are stored as they are, not through mirror types of
+ * this module, because {@code singleUseTokenStore(Class)} accepts any final record class. Their
+ * shape, and that of every jCustos type reachable from their components, is pinned by
+ * {@code SingleUseRecordLayoutGuardTest} (RF14), so that a change in {@code jCustos-core} fails
+ * the build of this module instead of the stored data. Everything else is working state that
  * {@link #attach} rebuilds after a restart from the records themselves:</p>
  * <ul>
  *   <li>the owner index (owner to lookup keys, in issue order), which keeps the handling of
