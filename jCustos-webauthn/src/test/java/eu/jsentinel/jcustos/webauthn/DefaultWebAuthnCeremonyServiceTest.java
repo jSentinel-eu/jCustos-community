@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SecurityKeyRegistered;
+import eu.jsentinel.jcustos.audit.SecurityKeyRegistrationRejected;
 import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
 import eu.jsentinel.jcustos.audit.SecurityKeySignCountRegressed;
 import eu.jsentinel.jcustos.audit.SecurityKeySignInFailed;
@@ -41,7 +42,12 @@ import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDimension;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
@@ -682,6 +688,335 @@ class DefaultWebAuthnCeremonyServiceTest {
       CeremonyOptions elsewhere = success(service.startAuthentication(
           new AuthenticationRequest.Passwordless(TenantId.DEFAULT, otherAddress)));
       success(service.finishAuthentication(elsewhere.id(), alice.get(elsewhere), otherAddress));
+    }
+  }
+
+  @Nested
+  @DisplayName("RF11 - the registration volume and the assertion failures of an account are throttled")
+  class AccountLimits {
+
+    private static final CeremonyBinding OTHER_ADDRESS =
+        new CeremonyBinding("session-0815", ORIGIN, Optional.of("192.0.2.200"));
+
+    private DefaultWebAuthnCeremonyService throttledBy(AbuseAttemptType type, int blockAt) {
+      return throttledBy(type, blockAt, credentials);
+    }
+
+    private DefaultWebAuthnCeremonyService throttledBy(AbuseAttemptType type, int blockAt,
+                                                       WebAuthnCredentialStore keyStore) {
+      AbuseLimitsPolicy policy = AbuseLimitsPolicy.builder().with(type, AbuseDimension.USERNAME,
+          new AbuseLimitsPolicy.Limit(Duration.ofHours(1), 0, 0, blockAt, Duration.ofSeconds(1),
+              Duration.ofMinutes(10))).build();
+      return builder(keyStore).abuseDetection(new InMemoryAbuseDetectionService(policy, audit))
+          .build();
+    }
+
+    private CeremonyOptions startRegistration(SubjectId subject) {
+      passwordProof(subject);
+      return success(service.startRegistration(
+          RegistrationRequest.forAccount(TenantId.DEFAULT, subject, subject.value(), SESSION)));
+    }
+
+    @Test
+    @DisplayName("the default limit: the twenty-first registration of an account within an hour is throttled for an hour")
+    void defaultRegistrationLimitPerAccount() {
+      for (int i = 0; i < 20; i++) {
+        register(ALICE, packedKey());
+      }
+      CeremonyOptions options = startRegistration(ALICE);
+
+      CeremonyError refusal = failure(service.finishRegistration(options.id(),
+          packedKey().create(options), SESSION));
+
+      assertEquals(new CeremonyError.Throttled(Duration.ofHours(1)), refusal);
+      assertEquals(20, credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID).size());
+      SecurityKeyRegistrationRejected rejected = audit.single(SecurityKeyRegistrationRejected.class);
+      assertEquals("alice", rejected.subjectId());
+      assertEquals("webauthn/throttled", rejected.failureCode());
+      // the limit is the account's: another account from the same address still registers
+      register(BOB, packedKey(),
+          new CeremonyBinding("session-bob", ORIGIN, SESSION.clientAddress()));
+
+      clock.advance(Duration.ofHours(1).plusSeconds(1));
+      register(ALICE, packedKey());
+      assertEquals(21, credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID).size());
+    }
+
+    @Test
+    @DisplayName("refused attestations count as well as accepted keys: the counter is a volume")
+    void refusedRegistrationsCount() {
+      service = throttledBy(AbuseAttemptType.WEBAUTHN_REGISTRATION, 2);
+      CeremonyOptions first = startRegistration(ALICE);
+      CeremonyOptions second = startRegistration(ALICE);
+      EmulatedBrowser browser = packedKey();
+      assertFalse(service.finishRegistration(first.id(), browser.create(second), SESSION)
+          .isSuccess(), "a credential for another ceremony is refused");
+      success(service.finishRegistration(second.id(), packedKey().create(second), SESSION));
+
+      CeremonyOptions third = startRegistration(ALICE);
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishRegistration(
+          third.id(), packedKey().create(third), SESSION)));
+      assertEquals(1, credentials.listFor(TenantId.DEFAULT, ALICE, RP_ID).size());
+    }
+
+    @Test
+    @DisplayName("an outage of the key store gives the admission back")
+    void storeOutageIsNotCounted() {
+      AtomicBoolean down = new AtomicBoolean(true);
+      // the real store; the proxy only lets it fail while it is down
+      WebAuthnCredentialStore failing = (WebAuthnCredentialStore) Proxy.newProxyInstance(
+          WebAuthnCredentialStore.class.getClassLoader(),
+          new Class<?>[] {WebAuthnCredentialStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("add") && down.get()) {
+              throw new IllegalStateException("store down");
+            }
+            try {
+              return method.invoke(credentials, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      service = throttledBy(AbuseAttemptType.WEBAUTHN_REGISTRATION, 1, failing);
+      CeremonyOptions during = startRegistration(ALICE);
+      assertInstanceOf(CeremonyError.Unavailable.class, failure(service.finishRegistration(
+          during.id(), packedKey().create(during), SESSION)));
+      down.set(false);
+
+      CeremonyOptions after = startRegistration(ALICE);
+      success(service.finishRegistration(after.id(), packedKey().create(after), SESSION));
+      CeremonyOptions next = startRegistration(ALICE);
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishRegistration(
+          next.id(), packedKey().create(next), SESSION)));
+    }
+
+    @Test
+    @DisplayName("failed signature checks count on the account, whatever the address and the kind of sign-in")
+    void assertionFailuresPerAccount() {
+      EmulatedBrowser alice = packedKey();
+      EmulatedBrowser bob = packedKey();
+      register(ALICE, alice);
+      register(BOB, bob, CeremonyBinding.of("session-bob", ORIGIN));
+      service = throttledBy(AbuseAttemptType.WEBAUTHN_ASSERTION, 2);
+      for (int i = 0; i < 2; i++) {
+        CeremonyOptions options = startSecondFactor(ALICE);
+        assertInstanceOf(CeremonyError.SignatureInvalid.class, failure(service.finishAuthentication(
+            options.id(), alice.getWithBrokenSignature(options), SESSION)));
+      }
+
+      CeremonyOptions elsewhere = success(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, OTHER_ADDRESS)));
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
+          elsewhere.id(), alice.get(elsewhere), OTHER_ADDRESS)),
+          "the account has used up its failures, also for a passkey from another address");
+      assertTrue(success(service.securityKeyLockout(ALICE, SESSION)).isEmpty(),
+          "the security-key path itself is not locked yet");
+      CeremonyOptions forBob = success(service.startAuthentication(
+          new AuthenticationRequest.Passwordless(TenantId.DEFAULT, SESSION)));
+      success(service.finishAuthentication(forBob.id(), bob.get(forBob), SESSION));
+    }
+
+    @Test
+    @DisplayName("a verified sign-in clears the failures of the account")
+    void verifiedSignInClears() {
+      EmulatedBrowser alice = packedKey();
+      register(ALICE, alice);
+      service = throttledBy(AbuseAttemptType.WEBAUTHN_ASSERTION, 2);
+      for (int round = 0; round < 3; round++) {
+        CeremonyOptions broken = startSecondFactor(ALICE);
+        assertInstanceOf(CeremonyError.SignatureInvalid.class, failure(service.finishAuthentication(
+            broken.id(), alice.getWithBrokenSignature(broken), SESSION)));
+        CeremonyOptions options = startSecondFactor(ALICE);
+        success(service.finishAuthentication(options.id(), alice.get(options), SESSION));
+      }
+    }
+
+    private DefaultWebAuthnCeremonyService limitedBy(AbuseDimension dimension,
+                                                     AbuseLimitsPolicy.Limit limit,
+                                                     WebAuthnCredentialStore keyStore) {
+      AbuseLimitsPolicy policy = AbuseLimitsPolicy.builder()
+          .with(AbuseAttemptType.WEBAUTHN_ASSERTION, dimension, limit).build();
+      return builder(keyStore).abuseDetection(new InMemoryAbuseDetectionService(policy, audit))
+          .build();
+    }
+
+    private AbuseDecision accountCounter() {
+      return service.abuseDetection().evaluate(new AbuseAttemptContext(
+          AbuseAttemptType.WEBAUTHN_ASSERTION, Optional.of(ALICE.value()), Optional.empty(),
+          TenantId.DEFAULT, clock.instant()));
+    }
+
+    private void brokenSignature(EmulatedBrowser browser) {
+      CeremonyOptions options = startSecondFactor(ALICE);
+      assertInstanceOf(CeremonyError.SignatureInvalid.class, failure(service.finishAuthentication(
+          options.id(), browser.getWithBrokenSignature(options), SESSION)));
+    }
+
+    @Test
+    @DisplayName("a refusal at the step-up threshold waits for the window of the limit, not one second, and counts nothing")
+    void stepUpRefusalCarriesTheWindow() {
+      EmulatedBrowser alice = packedKey();
+      register(ALICE, alice);
+      Duration window = Duration.ofMinutes(15);
+      service = limitedBy(AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(window, 0, 2, 3,
+          Duration.ofSeconds(1), Duration.ofHours(2)), credentials);
+      brokenSignature(alice);
+      brokenSignature(alice);
+
+      for (int i = 0; i < 3; i++) {
+        CeremonyOptions options = startSecondFactor(ALICE);
+        assertEquals(new CeremonyError.Throttled(window), failure(service.finishAuthentication(
+            options.id(), alice.get(options), SESSION)),
+            "refused at the step-up threshold, attempt " + (i + 1));
+      }
+      assertInstanceOf(AbuseDecision.RequireAdditionalCheck.class, accountCounter(),
+          "the refusals counted nothing, so the block threshold was not reached");
+
+      clock.advance(window.plusSeconds(1));
+      CeremonyOptions options = startSecondFactor(ALICE);
+      success(service.finishAuthentication(options.id(), alice.get(options), SESSION));
+    }
+
+    @Test
+    @DisplayName("the default limit names its window of 15 minutes for the step-up refusal of an account")
+    void defaultStepUpWindow() {
+      assertEquals(Optional.of(Duration.ofMinutes(15)), service.abuseDetection().limitWindow(
+          AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.USERNAME));
+    }
+
+    @Test
+    @DisplayName("a throttle that names no window: the step-up refusal waits an hour")
+    void stepUpRefusalFallsBackWithoutAWindow() {
+      EmulatedBrowser alice = packedKey();
+      register(ALICE, alice);
+      AbuseLimitsPolicy policy = AbuseLimitsPolicy.builder().with(
+          AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.USERNAME,
+          new AbuseLimitsPolicy.Limit(Duration.ofMinutes(15), 0, 1, 0, Duration.ofSeconds(1),
+              Duration.ofMinutes(15))).build();
+      InMemoryAbuseDetectionService counters = new InMemoryAbuseDetectionService(policy, audit);
+      // a real implementation written before 00.86.00: it does not override limitWindow
+      AbuseDetectionService older = new AbuseDetectionService() {
+        @Override
+        public AbuseDecision evaluate(AbuseAttemptContext context) {
+          return counters.evaluate(context);
+        }
+
+        @Override
+        public void recordOutcome(AbuseAttemptContext context, AttemptOutcome outcome) {
+          counters.recordOutcome(context, outcome);
+        }
+
+        @Override
+        public AbuseDecision admit(AbuseAttemptContext context) {
+          return counters.admit(context);
+        }
+
+        @Override
+        public void complete(AbuseAttemptContext context, AttemptOutcome outcome) {
+          counters.complete(context, outcome);
+        }
+
+        @Override
+        public void abandon(AbuseAttemptContext context) {
+          counters.abandon(context);
+        }
+      };
+      service = builder().abuseDetection(older).build();
+      brokenSignature(alice);
+
+      CeremonyOptions options = startSecondFactor(ALICE);
+      assertEquals(new CeremonyError.Throttled(
+              DefaultWebAuthnCeremonyService.STEP_UP_RETRY_AFTER_FALLBACK),
+          failure(service.finishAuthentication(options.id(), alice.get(options), SESSION)));
+      assertEquals(Duration.ofHours(1), DefaultWebAuthnCeremonyService.STEP_UP_RETRY_AFTER_FALLBACK);
+    }
+
+    @Test
+    @DisplayName("the assertions of an account are admitted without the client address: no volume cap on a shared address")
+    void accountAssertionsLeaveTheAddressCounterAlone() {
+      EmulatedBrowser alice = packedKey();
+      register(ALICE, alice);
+      service = limitedBy(AbuseDimension.CLIENT_ADDRESS, new AbuseLimitsPolicy.Limit(
+          Duration.ofHours(1), 0, 0, 2, Duration.ofSeconds(1), Duration.ofMinutes(30)),
+          credentials);
+
+      for (int i = 0; i < 3; i++) {
+        CeremonyOptions options = startSecondFactor(ALICE);
+        success(service.finishAuthentication(options.id(), alice.get(options), SESSION));
+      }
+      brokenSignature(alice);
+      CeremonyOptions passwordless = startPasswordless();
+      success(service.finishAuthentication(passwordless.id(), alice.get(passwordless), SESSION));
+
+      assertInstanceOf(AbuseDecision.Allow.class, service.abuseDetection().evaluate(
+          new AbuseAttemptContext(AbuseAttemptType.WEBAUTHN_ASSERTION, Optional.empty(),
+              SESSION.clientAddress(), TenantId.DEFAULT, clock.instant())),
+          "five assertions from one address, none of them on its counter");
+    }
+
+    @Test
+    @DisplayName("a locked security-key path, a refused counter update and a store outage give the account admission back")
+    void endsWithoutAVerdictAreGivenBack() {
+      EmulatedBrowser alice = packedKey();
+      WebAuthnCredentialRecord key = register(ALICE, alice);
+      AtomicBoolean down = new AtomicBoolean();
+      AtomicBoolean moveOn = new AtomicBoolean();
+      // the real store; the proxy lets an update fail or lose against a parallel change
+      WebAuthnCredentialStore unreliable = (WebAuthnCredentialStore) Proxy.newProxyInstance(
+          WebAuthnCredentialStore.class.getClassLoader(),
+          new Class<?>[] {WebAuthnCredentialStore.class},
+          (proxy, method, args) -> {
+            if (method.getName().equals("update")) {
+              if (down.get()) {
+                throw new IllegalStateException("store down");
+              }
+              if (moveOn.getAndSet(false)) {
+                WebAuthnCredentialRecord current = credentials.find(TenantId.DEFAULT, RP_ID,
+                    key.credentialId()).orElseThrow();
+                success(credentials.update(current, current.withLabel("renamed meanwhile")));
+              }
+            }
+            try {
+              return method.invoke(credentials, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      // one failure of the account is enough to block it: anything counted would show
+      service = limitedBy(AbuseDimension.USERNAME, new AbuseLimitsPolicy.Limit(
+          Duration.ofHours(1), 0, 0, 1, Duration.ofSeconds(1), Duration.ofHours(1)), unreliable);
+
+      down.set(true);
+      CeremonyOptions duringOutage = startSecondFactor(ALICE);
+      assertInstanceOf(CeremonyError.Unavailable.class, failure(service.finishAuthentication(
+          duringOutage.id(), alice.get(duringOutage), SESSION)));
+      down.set(false);
+      assertInstanceOf(AbuseDecision.Allow.class, accountCounter(), "an outage is no verdict");
+
+      moveOn.set(true);
+      CeremonyOptions raced = startSecondFactor(ALICE);
+      assertInstanceOf(CeremonyError.Unavailable.class, failure(service.finishAuthentication(
+          raced.id(), alice.get(raced), SESSION)));
+      assertFalse(moveOn.get(), "the parallel change happened");
+      assertInstanceOf(AbuseDecision.Allow.class, accountCounter(),
+          "a refused counter update is no verdict");
+
+      LoginAttemptContext lockedBy = LoginAttemptContext.now(ALICE.value(),
+          SESSION.clientAddress().orElseThrow(), null);
+      for (int i = 0; i < 5; i++) {
+        paths.recordFailure(SignInPath.SECURITY_KEY, lockedBy);
+      }
+      assertTrue(success(service.securityKeyLockout(ALICE, SESSION)).isPresent());
+      CeremonyOptions locked = startSecondFactor(ALICE);
+      assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
+          locked.id(), alice.get(locked), SESSION)));
+      assertInstanceOf(AbuseDecision.Allow.class, accountCounter(),
+          "a locked security-key path is no verdict of this counter");
+
+      clock.advance(Duration.ofHours(5));
+      brokenSignature(alice);
+      assertInstanceOf(AbuseDecision.Block.class, accountCounter(),
+          "a failed signature check does count");
     }
   }
 

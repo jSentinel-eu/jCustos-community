@@ -735,6 +735,21 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   /**
    * {@inheritDoc}
    *
+   * <p>The window of the limit the policy of this service configures for the key.</p>
+   *
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  @Override
+  public Optional<Duration> limitWindow(AbuseAttemptType attemptType, AbuseDimension dimension) {
+    Objects.requireNonNull(attemptType, "attemptType");
+    Objects.requireNonNull(dimension, "dimension");
+    return policy.limit(attemptType, dimension).map(AbuseLimitsPolicy.Limit::window);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
    * <p>Takes the attempt out of every counter with a limit: its reservation in a failure counter
    * and the event {@link #admit} added to a volume counter (the latest one at
    * {@link AbuseAttemptContext#at()}).</p>

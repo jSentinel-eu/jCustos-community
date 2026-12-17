@@ -669,7 +669,12 @@ gate over the credential store as above, or your own `SubjectSignInGate`.
 Every ceremony start - also the passwordless one, which nobody has signed in for yet - passes a
 volume throttle per client address and globally (`AbuseAttemptType.WEBAUTHN_CEREMONY_START`), and
 the refusals of a passwordless sign-in before the signature check count on the client address
-(`WEBAUTHN_ASSERTION`). The default is an in-memory `InMemoryAbuseDetectionService` with
+(`WEBAUTHN_ASSERTION`). Failed signature checks count on the account (`WEBAUTHN_ASSERTION` per
+user name), and every finished registration counts per account and client address
+(`WEBAUTHN_REGISTRATION`). A refusal is `CeremonyError.Throttled`: a block carries its block
+length, a refusal at the step-up threshold the window of the limit - with the defaults an account
+is refused from its tenth failed signature check within 15 minutes, for at most 15 minutes. The
+default is an in-memory `InMemoryAbuseDetectionService` with
 `AbuseLimitsPolicy.defaults()` per service instance; in a cluster pass a shared one with
 `.abuseDetection(...)`. The client address comes from the registered `ClientAddressResolver`.
 

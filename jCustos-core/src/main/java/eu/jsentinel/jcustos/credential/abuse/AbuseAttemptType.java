@@ -56,15 +56,18 @@ public enum AbuseAttemptType {
   WEBAUTHN_CEREMONY_START,
   /**
    * The check of a WebAuthn assertion - a sign-in or step-up with a security key or passkey.
-   * Its per-username counter counts failures; the sign-in path
-   * {@code bruteforce.SignInPath.SECURITY_KEY} has its own lockout besides.
+   * Its per-username counter counts failures: every assertion whose key names an account is
+   * admitted on that account, a failed signature check counts, a verified one clears it. The
+   * sign-in path {@code bruteforce.SignInPath.SECURITY_KEY} has its own lockout besides. Its
+   * per-address counter counts the passwordless finishes refused before the account is known.
    *
    * @since 00.86.00
    */
   WEBAUTHN_ASSERTION,
   /**
-   * The completion of a WebAuthn registration. A volume counter on every dimension: every
-   * registration stores a key, accepted ones included.
+   * The completion of a WebAuthn registration, admitted per account and client address before
+   * the attestation is verified. A volume counter on every dimension: every registration stores
+   * a key, accepted ones included.
    *
    * @since 00.86.00
    */

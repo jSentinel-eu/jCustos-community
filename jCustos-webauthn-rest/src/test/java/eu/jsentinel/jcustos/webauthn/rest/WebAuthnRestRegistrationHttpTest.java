@@ -166,6 +166,27 @@ class WebAuthnRestRegistrationHttpTest {
   }
 
   @Test
+  @DisplayName("RF11: the twenty-first registration of an account within an hour is 429 throttled with Retry-After")
+  void defaultRegistrationLimit_isEnforced() {
+    for (int i = 0; i < 20; i++) {
+      fixture.register("alice", newKey());
+    }
+    String token = fixture.session("alice");
+    HttpResponse<String> options = fixture.post(PATH_REGISTRATION_OPTIONS, "{}", token);
+    assertEquals(HttpStatus.OK.code(), options.statusCode(), options.body());
+
+    HttpResponse<String> throttled = fixture.post(PATH_REGISTRATION,
+        answer(ceremonyId(options), newKey().create(publicKey(options))), token);
+
+    assertProblem(throttled, HttpStatus.TOO_MANY_REQUESTS, "webauthn/throttled");
+    assertEquals(String.valueOf(Duration.ofHours(1).toSeconds()),
+        throttled.headers().firstValue("Retry-After").orElseThrow());
+    assertEquals(20, fixture.credentials.listFor(TenantId.DEFAULT, SubjectId.of("alice"),
+        RestFixture.RP_ID).size());
+    fixture.register("bob", newKey());
+  }
+
+  @Test
   @DisplayName("a store that fails: 503 unavailable on options (account state) and on finish (credential store)")
   void failingStores_areUnavailable() throws Exception {
     SecurityKeyAccountStateStore accounts = failing(SecurityKeyAccountStateStore.class,

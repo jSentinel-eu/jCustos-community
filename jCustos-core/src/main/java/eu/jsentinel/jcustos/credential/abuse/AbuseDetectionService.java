@@ -24,6 +24,9 @@ package eu.jsentinel.jcustos.credential.abuse;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
+import java.time.Duration;
+import java.util.Optional;
+
 /**
  * Multi-dimensional abuse detection contract.
  *
@@ -176,5 +179,29 @@ public interface AbuseDetectionService {
   @ExperimentalJCustosApi
   default void abandon(AbuseAttemptContext context) {
     // Nothing was reserved by the default admit.
+  }
+
+  /**
+   * The sliding window of the limit this service applies to an attempt type on a dimension, if
+   * it knows one.
+   *
+   * <p>A caller that cannot perform the check an {@link AbuseDecision.RequireAdditionalCheck}
+   * demands refuses the attempt and gives it back ({@link #abandon}); nothing is counted for the
+   * refusal, so the counter stays at the step-up threshold until its events leave the window.
+   * The window is therefore an upper bound on how long such a refusal lasts, and the caller can
+   * name it as the time to wait instead of a guess (RF11).</p>
+   *
+   * <p>The default knows no window and returns an empty {@code Optional}; the caller then falls
+   * back on a conservative wait of its own. An implementation that applies configured limits
+   * should return the window of the limit it applies.</p>
+   *
+   * @param attemptType the attempt type; non-null
+   * @param dimension   the dimension the decision named; non-null
+   * @return the window of the limit, or empty when there is none or it is not known
+   * @since 00.86.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<Duration> limitWindow(AbuseAttemptType attemptType, AbuseDimension dimension) {
+    return Optional.empty();
   }
 }

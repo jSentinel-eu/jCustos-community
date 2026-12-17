@@ -410,6 +410,34 @@ deploying, check:
   An origin that is not configured, a different port or scheme, a subdomain, a path, a query or
   user information are refused as before; the origin the browser signed is still checked by
   webauthn4j against the configured origins. Nothing to migrate.
+- **The registration and assertion limits are enforced (RF11).** `AbuseLimitsPolicy.defaults()`
+  carried limits for `WEBAUTHN_REGISTRATION` (10 / 20 per user name, 30 / 120 per address and hour)
+  and a failure counter per user name for `WEBAUTHN_ASSERTION`, but `DefaultWebAuthnCeremonyService`
+  never admitted a registration and admitted assertions only without an account, so tuning these
+  limits changed nothing. A registration finish is now admitted as `WEBAUTHN_REGISTRATION` on its
+  account and client address before the attestation is verified: every finish counts, accepted
+  keys included; an outage of the key store gives the admission back. Every assertion that reaches
+  the security-key path of an account - second factor, step-up and passwordless - is admitted as
+  `WEBAUTHN_ASSERTION` on that account (without the client address, so the per-address counter
+  still counts only the passwordless refusals before the account is known): a failed signature
+  check counts, a verified sign-in clears the counter. A refusal is `CeremonyError.Throttled`; the
+  REST adapter answers `429 webauthn/throttled` with `Retry-After`, a refused registration is
+  audited as `SecurityKeyRegistrationRejected` with the code `webauthn/throttled`. A block carries
+  its block length: with the defaults, the twenty-first registration of one account within an hour
+  is refused for an hour. A refusal at the step-up threshold carries the window of the limit, no
+  longer one second: no ceremony can perform the additional check, so the attempt is refused and
+  given back, counts nothing, and the refusal lasts until the counted events leave the window.
+  With the defaults an account is therefore refused from its tenth failed signature check within
+  15 minutes, with `Retry-After: 900`, for at most 15 minutes; the block threshold of 15 is not
+  reached on this path. `securityKeyLockout` still reports only the lockout of the security-key
+  path. Nothing to migrate; an application that shares its `AbuseDetectionService` with the
+  ceremony service sees the new counters there.
+- **`AbuseDetectionService.limitWindow` (RF11).** A new default method names the sliding window of
+  the limit a throttle applies to an attempt type on a dimension; `InMemoryAbuseDetectionService`
+  returns the window of its `AbuseLimitsPolicy`. The WebAuthn ceremony service sends it as the time
+  to wait after a refusal at the step-up threshold. The default returns nothing, and the ceremony
+  service then falls back on one hour. Nothing to migrate; an own implementation with configured
+  limits should override it.
 - **Credential types.** `CredentialType` gains `WEBAUTHN`, `RECOVERY_CODE` and `EMERGENCY_PUK`;
   exhaustive switches need them. The password hash validator still refuses every envelope that is
   not `PASSWORD`.

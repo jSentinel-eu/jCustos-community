@@ -77,6 +77,32 @@ class AbuseAttemptTypeSecondFactorTest {
     }
   }
 
+  @Test
+  @DisplayName("RF11: limitWindow names the window of the configured limit; the interface default knows none")
+  void limitWindow() {
+    InMemoryAbuseDetectionService service = service();
+    assertEquals(Optional.of(Duration.ofMinutes(15)), service.limitWindow(
+        AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.USERNAME));
+    assertEquals(Optional.of(Duration.ofHours(1)), service.limitWindow(
+        AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.CLIENT_ADDRESS));
+    assertEquals(Optional.empty(), service.limitWindow(
+        AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.GLOBAL), "no limit, no window");
+
+    AbuseDetectionService older = new AbuseDetectionService() {
+      @Override
+      public AbuseDecision evaluate(AbuseAttemptContext context) {
+        return service.evaluate(context);
+      }
+
+      @Override
+      public void recordOutcome(AbuseAttemptContext context, AttemptOutcome outcome) {
+        service.recordOutcome(context, outcome);
+      }
+    };
+    assertEquals(Optional.empty(), older.limitWindow(
+        AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.USERNAME));
+  }
+
   @ParameterizedTest(name = "{0}")
   @EnumSource(value = AbuseAttemptType.class, names = {"WEBAUTHN_CEREMONY_START",
       "WEBAUTHN_ASSERTION", "WEBAUTHN_REGISTRATION", "RECOVERY_CODE", "TOTP_VERIFICATION"})

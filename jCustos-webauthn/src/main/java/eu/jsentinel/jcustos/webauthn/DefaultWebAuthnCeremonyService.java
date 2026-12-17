@@ -44,6 +44,7 @@ import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
 import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDimension;
 import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
 import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
 import eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService;
@@ -126,7 +127,20 @@ import java.util.stream.Collectors;
  *       found, so it is admitted as {@link AbuseAttemptType#WEBAUTHN_ASSERTION} on the client
  *       address as well; a refusal before the signature check (unreadable response, unknown or
  *       unusable key, key class, rule) counts there as a failure, and an assertion that
- *       reaches the security-key path of its account gives the admission back.</li>
+ *       reaches the security-key path of its account gives the admission back. Every
+ *       assertion that reaches that path - second factor, step-up or passwordless - is
+ *       admitted as {@link AbuseAttemptType#WEBAUTHN_ASSERTION} on its account as well (a
+ *       failure counter per user name, without the client address): a failed signature check
+ *       counts, a verified sign-in clears it. Every registration finish is admitted as
+ *       {@link AbuseAttemptType#WEBAUTHN_REGISTRATION} per account and client address before
+ *       its attestation is verified (a volume counter, accepted keys included); an outage of
+ *       the key store gives the admission back. A refusal of the throttle is
+ *       {@link CeremonyError.Throttled}: a block carries its block length; a refusal at the
+ *       step-up threshold - which no ceremony can satisfy - counts nothing and lasts until the
+ *       counted events leave the window, so it carries the window of the limit
+ *       ({@link AbuseDetectionService#limitWindow}), and a block threshold above it is not
+ *       reached by refused attempts. With the defaults an account is refused from its tenth
+ *       failed signature check within 15 minutes, for at most 15 minutes (RF11).</li>
  *   <li><strong>Unknown keys</strong> of a passwordless sign-in are checked against a dummy
  *       key, so that the signature check runs whether or not the credential id exists
  *       (Architecture 6.7). The store lookups and the rule of a known key still take their
@@ -172,6 +186,13 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   static final String FAILURE_REASON_PREFIX = SignInPath.SECURITY_KEY.code() + ": ";
 
   private static final Duration MIN_RETRY_AFTER = Duration.ofSeconds(1);
+
+  /**
+   * The time to wait after a refusal at the step-up threshold of a throttle that names no window
+   * for its limit ({@link AbuseDetectionService#limitWindow}): the longest window of
+   * {@link AbuseLimitsPolicy#defaults()} (RF11).
+   */
+  static final Duration STEP_UP_RETRY_AFTER_FALLBACK = Duration.ofHours(1);
 
   /** How often a suspension that lost its compare-and-set is re-read and tried again. */
   static final int MAX_SUSPEND_ATTEMPTS = 3;
@@ -474,9 +495,33 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     CeremonyRecord record = consumed.getOrThrow();
     SubjectId subject = record.subject().orElseThrow();
     String sessionRef = sessionRefOf(binding);
+    // RF11: the registration volume per account and per client address (6.6), admitted before
+    // the attestation is verified and reported back exactly once
+    AbuseAttemptContext attempt = abuseAttempt(AbuseAttemptType.WEBAUTHN_REGISTRATION, subject,
+        binding);
+    Optional<CeremonyError> throttled = admitAbuse(attempt);
+    if (throttled.isPresent()) {
+      logger().debug("webauthn: a registration was throttled");
+      publish(new SecurityKeyRegistrationRejected(clock.instant(), subject.value(),
+          throttled.get().code(), null, sessionRef));
+      return Result.failure(throttled.get());
+    }
+    AbuseReport report = new AbuseReport();
+    try {
+      return registrationFinish(record, credentialJson, binding, subject, sessionRef, report);
+    } finally {
+      report.reportTo(this, attempt);
+    }
+  }
+
+  /** Verifies the attestation and stores the key of an admitted registration. */
+  private Result<WebAuthnCredentialRecord, CeremonyError> registrationFinish(
+      CeremonyRecord record, String credentialJson, CeremonyBinding binding, SubjectId subject,
+      String sessionRef, AbuseReport report) {
     Result<SecurityKeyCredential, CeremonyError> verified =
         ceremonies.verifyRegistration(pending(record, binding), credentialJson);
     if (verified instanceof Result.Failure<SecurityKeyCredential, CeremonyError> failure) {
+      report.outcome = AttemptOutcome.FAILURE;
       publish(new SecurityKeyRegistrationRejected(clock.instant(), subject.value(),
           failure.error().code(), null, sessionRef));
       return Result.failure(failure.error());
@@ -488,9 +533,12 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     try {
       added = credentials.add(stored);
     } catch (RuntimeException storeFailure) {
+      // an outage is no verdict on the registration: the admission is given back
       return unavailable("registration finish", storeFailure);
     }
     if (added instanceof Result.Failure<WebAuthnCredentialRecord, SecurityKeyStoreRefusal> no) {
+      // the store refused the key (duplicate, capacity): a verdict, counted
+      report.outcome = AttemptOutcome.FAILURE;
       CeremonyError error = no.error() instanceof SecurityKeyStoreRefusal.Duplicate
           ? new CeremonyError.DuplicateCredential()
           : new CeremonyError.Unavailable();
@@ -498,6 +546,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
           aaguidText(key.aaguid()), sessionRef));
       return Result.failure(error);
     }
+    report.outcome = AttemptOutcome.SUCCESS;
     WebAuthnCredentialRecord result = added.getOrThrow();
     publish(new SecurityKeyRegistered(clock.instant(), subject.value(), result.keyRef(),
         aaguidText(result.aaguid()), result.attestationFormat(), result.attestationTrust(),
@@ -758,10 +807,35 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
         : Optional.empty());
   }
 
-  /** Admission on the security-key path, the signature check inside the gate, one report. */
+  /**
+   * The failure counter of the account ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per user
+   * name, RF11) around the security-key path: admitted before the path, a failed signature
+   * check counted, a verified sign-in clearing it, every other end giving the admission back.
+   * The attempt names no client address, so that the volume counter per address keeps counting
+   * the refusals of passwordless finishes only, not every sign-in from a shared address.
+   */
   private Result<VerifiedAssertion, CeremonyError> verifyThrottled(
       CeremonyRecord record, CeremonyBinding binding, WebAuthnCeremonies.ParsedAssertion assertion,
       WebAuthnCredentialRecord key, ProofUse use, String sessionRef) {
+    AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.WEBAUTHN_ASSERTION,
+        Optional.of(key.subject().value()), Optional.empty(), tenant, clock.instant());
+    Optional<CeremonyError> throttled = admitAbuse(attempt);
+    if (throttled.isPresent()) {
+      return failed(throttled.get(), key.subject().value(), key.keyRef(), use,
+          binding.clientAddress().orElse(null), sessionRef);
+    }
+    AbuseReport report = new AbuseReport();
+    try {
+      return verifyOnPath(record, binding, assertion, key, use, sessionRef, report);
+    } finally {
+      report.reportTo(this, attempt);
+    }
+  }
+
+  /** Admission on the security-key path, the signature check inside the gate, one report. */
+  private Result<VerifiedAssertion, CeremonyError> verifyOnPath(
+      CeremonyRecord record, CeremonyBinding binding, WebAuthnCeremonies.ParsedAssertion assertion,
+      WebAuthnCredentialRecord key, ProofUse use, String sessionRef, AbuseReport report) {
     SubjectId subject = key.subject();
     String clientAddress = binding.clientAddress().orElse(null);
     LoginAttemptContext attempt = LoginAttemptContext.now(subject.value(), clientAddress, null);
@@ -796,6 +870,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
       return unavailable("signature check", checkFailure);
     }
     if (verified instanceof Result.Failure<eu.jsentinel.jcustos.webauthn.VerifiedAssertion, CeremonyError> no) {
+      report.outcome = AttemptOutcome.FAILURE;
       CeremonyError error = no.error();
       if (error instanceof CeremonyError.SignCountRegressed) {
         suspend(key, assertion.signCount(), sessionRef);
@@ -835,6 +910,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
       return failed(refusalOf(confirmed), subject.value(), key.keyRef(), use, clientAddress,
           sessionRef);
     }
+    report.outcome = AttemptOutcome.SUCCESS;
     publish(new SecurityKeySignInSucceeded(ok.at(), subject.value(), key.keyRef(), use,
         ok.userVerified(), sessionRef));
     return Result.success(new VerifiedAssertion(tenant, subject, key.credentialId(), record.kind(),
@@ -1061,9 +1137,16 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   }
 
   /**
-   * Admits an attempt. A block refuses it; a demanded additional check - which no ceremony can
-   * perform - gives it back and refuses it; a delay lets it pass, as the other admitted flows
-   * of the core do. A throttle that fails refuses (fail closed).
+   * Admits an attempt. A block refuses it with its block length; a demanded additional check -
+   * which no ceremony can perform - gives it back and refuses it; a delay lets it pass, as the
+   * other admitted flows of the core do. A throttle that fails refuses (fail closed).
+   *
+   * <p>A refusal at the step-up threshold counts nothing, so the counter stays at the threshold
+   * until its events leave the window: the refusal lasts as long as that, and a block threshold
+   * above it is not reached by refused attempts. Its time to wait is therefore the window of the
+   * limit, as the throttle names it, and {@link #STEP_UP_RETRY_AFTER_FALLBACK} when it names none
+   * (RF11) - not the minimum of one second, which would ask the client to come back while the
+   * refusal still holds.</p>
    *
    * @return the refusal, or empty when the attempt is admitted and must be reported back
    */
@@ -1077,13 +1160,33 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     return switch (decision) {
       case AbuseDecision.Block block ->
           Optional.of(new CeremonyError.Throttled(atLeastOneSecond(block.retryAfter())));
-      case AbuseDecision.RequireAdditionalCheck ignored -> {
+      case AbuseDecision.RequireAdditionalCheck check -> {
         giveBackAbuse(attempt);
-        yield Optional.of(new CeremonyError.Throttled(MIN_RETRY_AFTER));
+        yield Optional.of(new CeremonyError.Throttled(
+            stepUpRetryAfter(attempt.attemptType(), check.dimension())));
       }
       case null -> Optional.of(new CeremonyError.Unavailable());
       default -> Optional.empty();
     };
+  }
+
+  /**
+   * The time to wait after a refusal at the step-up threshold: the window of the limit, or the
+   * fallback when the throttle names none or fails to name one (RF11).
+   */
+  private Duration stepUpRetryAfter(AbuseAttemptType type, AbuseDimension dimension) {
+    Optional<Duration> window;
+    try {
+      window = abuse.limitWindow(type, dimension);
+    } catch (RuntimeException throttleFailure) {
+      logger().warn("webauthn/throttle-failed: the window of a limit could not be read: {}",
+          throttleFailure.getClass().getName());
+      window = Optional.empty();
+    }
+    Duration wait = window == null ? STEP_UP_RETRY_AFTER_FALLBACK
+        : window.filter(length -> !length.isNegative() && !length.isZero())
+            .orElse(STEP_UP_RETRY_AFTER_FALLBACK);
+    return atLeastOneSecond(wait);
   }
 
   private void completeAbuse(AbuseAttemptContext attempt, AttemptOutcome outcome) {
@@ -1101,6 +1204,24 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     } catch (RuntimeException throttleFailure) {
       logger().warn("webauthn/throttle-failed: an attempt could not be given back: {}",
           throttleFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * The outcome of an admitted attempt, set where the flow reaches a verdict and reported once
+   * when it ends: completed with the outcome, or given back when no verdict was reached (an
+   * outage, a refusal of another counter, an unexpected exception).
+   */
+  private static final class AbuseReport {
+
+    private AttemptOutcome outcome;
+
+    void reportTo(DefaultWebAuthnCeremonyService service, AbuseAttemptContext attempt) {
+      if (outcome == null) {
+        service.giveBackAbuse(attempt);
+      } else {
+        service.completeAbuse(attempt, outcome);
+      }
     }
   }
 
@@ -1254,8 +1375,11 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
 
     /**
      * The volume throttle of the ceremony starts ({@link AbuseAttemptType#WEBAUTHN_CEREMONY_START}
-     * per client address and globally) and of the passwordless finishes
-     * ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per client address). In a cluster, or to
+     * per client address and globally), of the passwordless finishes
+     * ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per client address), the failure counter of
+     * the assertions of an account ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per user name)
+     * and the registration volume ({@link AbuseAttemptType#WEBAUTHN_REGISTRATION} per user name
+     * and client address). In a cluster, or to
      * share the counters with the other flows of the application, pass the application's
      * service.
      *
