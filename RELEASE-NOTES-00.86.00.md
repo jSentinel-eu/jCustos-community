@@ -737,7 +737,7 @@ with the authenticator emulators rather than per branch; it is a candidate for 0
 ## Tests
 
 Full clean builds of the final state (17 December 2026), counted as `<testcase>` elements of the Surefire reports:
-the community reactor runs 10 431 tests in 55 modules, 52 of them skipped (the SoftHSM tests, which skip without a
+the community reactor runs 10 432 tests in 55 modules, 52 of them skipped (the SoftHSM tests, which skip without a
 configured PKCS#11 library), none failing. The enterprise reactor runs 1 101 tests in 12 modules, none failing.
 New tests use real stores, servers on the loopback interface, real Eclipse-Store
 storages, released 00.85.00 jars in a child JVM for the layout compatibility tests, a
