@@ -57,6 +57,8 @@ import com.vaadin.flow.server.VaadinSession;
 import java.io.Serial;
 import java.io.Serializable;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
@@ -436,7 +438,10 @@ public final class FederatedStepUp implements HasLogger {
 
   /**
    * A relative route of the application: no scheme, no authority, no leading slash, no
-   * backslash, no control character, no {@code ..} segment, and a valid Vaadin {@link Location}.
+   * backslash, no control character, no {@code .} or {@code ..} segment - also not
+   * percent-encoded, as {@code %2e%2e}, which a browser resolves as {@code ..} when it updates
+   * the address bar - no encoded slash or backslash in a segment, and a valid Vaadin
+   * {@link Location}.
    */
   static Optional<String> checkedReturnLocation(String returnLocation) {
     if (returnLocation.startsWith("/") || returnLocation.contains("\\")
@@ -445,7 +450,7 @@ public final class FederatedStepUp implements HasLogger {
     }
     try {
       Location location = new Location(returnLocation);
-      if (location.getSegments().stream().anyMatch(segment -> segment.equals(".."))) {
+      if (location.getSegments().stream().anyMatch(FederatedStepUp::isTraversingSegment)) {
         return Optional.empty();
       }
       String normalized = location.getPathWithQueryParameters();
@@ -457,6 +462,17 @@ public final class FederatedStepUp implements HasLogger {
     } catch (InvalidLocationException | IllegalArgumentException invalid) {
       return Optional.empty();
     }
+  }
+
+  /**
+   * Whether a path segment, once percent-decoded, is a dot segment or carries a path separator
+   * (f7b881e0). A malformed escape is rejected by the caller through the
+   * {@link IllegalArgumentException} of the decoder.
+   */
+  private static boolean isTraversingSegment(String segment) {
+    String decoded = URLDecoder.decode(segment.replace("+", "%2B"), StandardCharsets.UTF_8);
+    return decoded.equals(".") || decoded.equals("..")
+        || decoded.indexOf('/') >= 0 || decoded.indexOf('\\') >= 0;
   }
 
   private static Pending pending(VaadinSession session) {

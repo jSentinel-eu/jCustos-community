@@ -61,6 +61,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -216,6 +217,25 @@ class FederatedStepUpPendingTest {
         "a space is no control character; Vaadin encodes it in the query");
     assertTrue(FederatedStepUp.checkedReturnLocation("b4-target\u001f").isEmpty());
     assertTrue(FederatedStepUp.checkedReturnLocation("b4-target\u007f").isEmpty());
+  }
+
+  @Test
+  @DisplayName("f7b881e0: percent-encoded dot segments and separators are refused; a browser would resolve them")
+  void checkedReturnLocation_encodedTraversal() {
+    for (String traversal : List.of("b4-target/%2e%2e/admin", "b4-target/%2E%2E/admin",
+        "b4-target/.%2e/admin", "b4-target/%2e./admin", "%2e%2e/admin", "b4-target/%2e/admin",
+        "b4-target%2f..%2fadmin", "b4-target/%2F/admin", "b4-target/%5c/admin",
+        "b4-target/%zz/admin")) {
+      assertTrue(FederatedStepUp.checkedReturnLocation(traversal).isEmpty(), traversal);
+    }
+    assertEquals(Optional.of("b4-target/%2e%2ex/admin"),
+        FederatedStepUp.checkedReturnLocation("b4-target/%2e%2ex/admin"),
+        "a segment that merely starts with two dots is no dot segment");
+    assertEquals(Optional.of("b4-target/a+b"),
+        FederatedStepUp.checkedReturnLocation("b4-target/a+b"),
+        "a plus sign in a path is a plus sign, not a space");
+    assertTrue(FederatedStepUp.checkedReturnLocation("b4-target?next=%2e%2e").isPresent(),
+        "the query is not part of the path a browser normalises");
   }
 
   // ── Entry ──────────────────────────────────────────────────────────

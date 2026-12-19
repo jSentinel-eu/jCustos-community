@@ -481,6 +481,12 @@ deploying, check:
   session, and for `FederatedStepUp.RETRY_INTERVAL` (one minute) no step-up at the provider is
   begun in it; the `AuthorizationListener` reroutes to the step-up route instead. No access check
   is relaxed. Nothing to migrate; implement `FederatedSession.subjectId` to get the REST record.
+- **The return location of a federated step-up refuses encoded dot segments (`f7b881e0`).**
+  `FederatedStepUp.begin` accepted `b4-target/%2e%2e/admin`: Vaadin's `Location` sees no `..`
+  segment, but a browser resolves `%2e%2e` as `..` when it updates the address bar, so the user
+  could land on another route of the application than the one that was checked (never on another
+  host). Path segments are now percent-decoded before the check; a `.` or `..` segment, an encoded
+  `/` or `\` and a malformed escape are refused. The query is not affected.
 - **REST step-up hints in the provider's own `acr` vocabulary (RF17).** The `401` of
   `@OidcAuthenticated` named the jCustos `acr` values (`urn:jcustos:acr:mfa phr phrh`) whatever
   provider the session came from; a client that followed the hints against Okta, Keycloak, Entra
