@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPolicy;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
@@ -217,6 +218,35 @@ class RestPolicyIntegrationTest {
     assertFalse(executed.get(), "handler must not run when step-up is required");
   }
 
+  @Test
+  @DisplayName("ER39: allOf(role, requireMfa) yields the step-up challenge, a missing role 403")
+  void allOfStepUpChildReachesTheChallenge() throws NoSuchMethodException {
+    registry.register(JCustosPolicies.allOf("test.admin-with-mfa",
+        Policy.named("test.admin")
+            .allowIf(SubjectPredicates.hasRole("ADMIN"))
+            .deny("must be ADMIN")
+            .build(),
+        JCustosPolicies.requireMfa("test.mfa")));
+    Method combined = HandlerFixture.class.getDeclaredMethod("combined");
+
+    RecordingResponse admin = new RecordingResponse();
+    AtomicBoolean adminExecuted = new AtomicBoolean();
+    new RestAuthorizationFilter(request -> Optional.of(subject(Set.of(new RoleName("ADMIN")))))
+        .authorizeAndHandle(request(), admin, (req, res) -> adminExecuted.set(true), combined);
+    assertEquals(HttpStatus.UNAUTHORIZED.code(), admin.status);
+    assertEquals("StepUp method=\"MFA\"", admin.headers.get(RestHeaders.WWW_AUTHENTICATE));
+    assertFalse(adminExecuted.get(), "handler must not run when step-up is required");
+
+    RecordingResponse user = new RecordingResponse();
+    AtomicBoolean userExecuted = new AtomicBoolean();
+    new RestAuthorizationFilter(request -> Optional.of(subject(Set.of(new RoleName("USER")))))
+        .authorizeAndHandle(request(), user, (req, res) -> userExecuted.set(true), combined);
+    assertEquals(HttpStatus.FORBIDDEN.code(), user.status);
+    assertFalse(user.headers.containsKey(RestHeaders.WWW_AUTHENTICATE),
+        "a denying child is not turned into a step-up challenge");
+    assertFalse(userExecuted.get());
+  }
+
   private static Method securedMethod() throws NoSuchMethodException {
     return HandlerFixture.class.getDeclaredMethod("delete");
   }
@@ -271,6 +301,10 @@ class RestPolicyIntegrationTest {
 
     @RequiresPolicy("test.step-up")
     void sensitive() {
+    }
+
+    @RequiresPolicy("test.admin-with-mfa")
+    void combined() {
     }
   }
 

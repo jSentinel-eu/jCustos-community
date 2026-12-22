@@ -25,6 +25,7 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -563,6 +564,9 @@ public final class JCustosPolicies {
    *     .allowIf(ctx -&gt; true)
    *     .build();
    * </pre>
+   * Since 00.87.00 (ER39) the fresh-proof policy may also be a child of
+   * {@link #allOf(String, Policy...)}: the combination passes its
+   * {@code StepUpRequired} on unchanged, unless another child denies.
    *
    * @param policyName  non-blank policy name
    * @param requirement the requirement; non-null
@@ -697,59 +701,82 @@ public final class JCustosPolicies {
     Objects.requireNonNull(policy, "policy");
     return switch (policy) {
       case NamedPolicy named -> named.allowingAnonymous();
+      case CompositePolicy composite -> composite.allowingAnonymous();
     };
   }
 
   /**
    * Combinator: all sub-policies must pass.
-   * Each child policy is evaluated; the first child that does not
-   * return {@code Allowed} wins (deny or step-up).
+   *
+   * <p>The children are evaluated in order, each at most once, and their
+   * decision is passed on unchanged (ER39, CWE-684; decision ER39-D1):
+   * <ol>
+   *   <li>The first child that answers {@code Denied} ends the evaluation; its
+   *       decision, with its own reason, is the answer.</li>
+   *   <li>Otherwise, when a child answered {@code StepUpRequired}, the first such
+   *       decision is the answer - method, reason and
+   *       {@link PolicyDecision.StepUpRequired#requirement() requirement} included -
+   *       so the adapter starts the step-up instead of refusing the request.</li>
+   *   <li>Otherwise every child allowed, and the answer is {@code Allowed}.</li>
+   * </ol>
+   * A {@code Denied} takes precedence over a {@code StepUpRequired} regardless of
+   * the order of the children, just as a deny rule is checked before a step-up rule
+   * inside one policy: a subject that another child refuses is not asked for a
+   * step-up that could not open the door.
+   *
+   * <p>Until 00.87.00 every child decision other than {@code Allowed} became a
+   * generic {@code Denied("not all child policies passed")}, so a step-up child
+   * never reached the adapter's step-up route.
+   *
+   * <pre>
+   * registry.register(JCustosPolicies.allOf("account.delete",
+   *     JCustosPolicies.ownerOrAdmin("account", "ownerId"),
+   *     JCustosPolicies.requireFreshProof("account.delete.proof",
+   *         StepUpRequirement.securityKey(StepUpRequirement.DEFAULT_MAX_AGE))));
+   * </pre>
    *
    * @param policyName  non-blank policy name for the combined policy
-   * @param children    at least one child policy
+   * @param children    at least one child policy; none of them {@code null}
+   * @return the combined policy
+   * @throws IllegalArgumentException when no child is given or the name is blank
+   * @throws NullPointerException     when a child is {@code null}
    */
   public static Policy allOf(String policyName, Policy... children) {
     Objects.requireNonNull(policyName, "policyName");
     if (children == null || children.length == 0) {
       throw new IllegalArgumentException("allOf needs at least one child");
     }
-    Policy[] copy = children.clone();
-    Predicate<PolicyContext> allAllowed = ctx -> {
-      for (Policy child : copy) {
-        if (!(child.evaluate(ctx) instanceof PolicyDecision.Allowed)) {
-          return false;
-        }
-      }
-      return true;
-    };
-    return Policy.named(policyName)
-        .allowIf(allAllowed)
-        .deny("not all child policies passed")
-        .build();
+    return new CompositePolicy(policyName, CompositePolicy.Mode.ALL, List.of(children));
   }
 
   /**
    * Combinator: any sub-policy passing is enough.
-   * Children are tried in order; the first {@code Allowed} wins.
+   *
+   * <p>The children are tried in order, each at most once (ER39, CWE-684;
+   * decision ER39-D2):
+   * <ol>
+   *   <li>The first child that answers {@code Allowed} wins.</li>
+   *   <li>Otherwise, when a child answered {@code StepUpRequired}, the first such
+   *       decision is passed on unchanged - the step-up can still satisfy the
+   *       combination.</li>
+   *   <li>Otherwise the answer is {@code Denied("no child policy passed")}.</li>
+   * </ol>
+   *
+   * <p>Until 00.87.00 the combination answered {@code Denied} whenever no child
+   * allowed, so a step-up child could never satisfy it.
+   *
+   * @param policyName  non-blank policy name for the combined policy
+   * @param children    at least one child policy; none of them {@code null}
+   * @return the combined policy
+   * @throws IllegalArgumentException when no child is given or the name is blank
+   * @throws NullPointerException     when a child is {@code null}
    */
   public static Policy anyOf(String policyName, Policy... children) {
     Objects.requireNonNull(policyName, "policyName");
     if (children == null || children.length == 0) {
       throw new IllegalArgumentException("anyOf needs at least one child");
     }
-    Policy[] copy = children.clone();
-    Predicate<PolicyContext> anyAllowed = ctx -> {
-      for (Policy child : copy) {
-        if (child.evaluate(ctx) instanceof PolicyDecision.Allowed) {
-          return true;
-        }
-      }
-      return false;
-    };
-    return Policy.named(policyName)
-        .allowIf(anyAllowed)
-        .deny("no child policy passed")
-        .build();
+    return new CompositePolicy(policyName, CompositePolicy.Mode.ANY, List.of(children));
   }
 
   // ── IPv4-CIDR matching, deliberately minimal ───────────────────

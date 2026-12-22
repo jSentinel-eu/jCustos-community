@@ -31,13 +31,16 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  *       → {@code Allowed}.</li>
  *   <li>Otherwise → {@code Denied} with the configured default reason.</li>
  * </ol>
+ * The combinators {@link JCustosPolicies#allOf(String, Policy...)} and
+ * {@link JCustosPolicies#anyOf(String, Policy...)} pass on the decisions of
+ * their children instead; see there.
  *
  * <p>The sealed hierarchy keeps the public surface to two types: this
  * interface and the {@link PolicyBuilder}. Implementations stay
  * package-private.
  */
 @ExperimentalJCustosApi
-public sealed interface Policy permits NamedPolicy {
+public sealed interface Policy permits NamedPolicy, CompositePolicy {
 
   /**
    * Stable, unique name of this policy. Used as the lookup key in

@@ -11,6 +11,7 @@
 package eu.jsentinel.jcustos.policy.api;
 
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
+import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.InMemorySubjectStore;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
@@ -659,6 +660,184 @@ class JCustosPoliciesTest {
   void combinatorsRejectEmpty() {
     assertThrows(IllegalArgumentException.class, () -> JCustosPolicies.allOf("x"));
     assertThrows(IllegalArgumentException.class, () -> JCustosPolicies.anyOf("x"));
+  }
+
+  // ── ER39 (CWE-684): combinators pass the child's decision on ──────
+
+  private static Policy allowing(String name) {
+    return Policy.named(name).allowIf(c -> true).deny("never").build();
+  }
+
+  private static Policy denying(String name, String reason) {
+    return Policy.named(name).allowIf(c -> false).deny(reason).build();
+  }
+
+  private static Policy adminOnly() {
+    return Policy.named("admin-only")
+        .allowIf(SubjectPredicates.hasRole("ROLE_ADMIN"))
+        .deny("must be ROLE_ADMIN")
+        .build();
+  }
+
+  private static PolicyContext admin() {
+    return ctxWithSubject("alice", Set.of("ROLE_ADMIN"), Set.of(), Map.of());
+  }
+
+  @Test
+  @DisplayName("ER39: allOf(p, requireMfa, hasRole) answers the child's StepUpRequired(MFA)")
+  void allOfPassesStepUpOn() {
+    Policy combined = JCustosPolicies.allOf("combined.mfa",
+        allowing("ok"), JCustosPolicies.requireMfa("mfa"), adminOnly());
+
+    PolicyDecision.StepUpRequired stepUp =
+        assertInstanceOf(PolicyDecision.StepUpRequired.class, combined.evaluate(admin()));
+    assertEquals(PolicyDecision.StepUpMethod.MFA, stepUp.method());
+    assertEquals("Multi-factor authentication required", stepUp.reason());
+    assertEquals(Optional.empty(), stepUp.requirement());
+  }
+
+  @Test
+  @DisplayName("ER39: allOf keeps the requirement of a fresh-proof child")
+  void allOfKeepsFreshProofRequirement() {
+    StepUpRequirement requirement =
+        StepUpRequirement.securityKey(StepUpRequirement.DEFAULT_MAX_AGE);
+    Policy combined = JCustosPolicies.allOf("combined.fresh",
+        adminOnly(), JCustosPolicies.requireFreshProof("fresh", requirement));
+
+    PolicyDecision.StepUpRequired stepUp =
+        assertInstanceOf(PolicyDecision.StepUpRequired.class, combined.evaluate(admin()));
+    assertEquals(Optional.of(requirement), stepUp.requirement());
+    assertEquals(StepUpRequirement.METHOD_HARDWARE, stepUp.methodToken());
+  }
+
+  @Test
+  @DisplayName("ER39: allOf answers the reason of the first denying child")
+  void allOfKeepsDenyReason() {
+    Policy combined = JCustosPolicies.allOf("combined.all",
+        allowing("ok"), denying("first", "first refusal"), denying("second", "second refusal"));
+
+    PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class,
+        combined.evaluate(admin()));
+    assertEquals("first refusal", denied.reason());
+  }
+
+  @Test
+  @DisplayName("ER39-D1: in allOf a Denied takes precedence over an earlier StepUpRequired")
+  void allOfDenyBeatsStepUp() {
+    PolicyContext user = ctxWithSubject("bob", Set.of("ROLE_USER"), Set.of(), Map.of());
+
+    Policy stepUpFirst = JCustosPolicies.allOf("combined.order1",
+        JCustosPolicies.requireMfa("mfa"), adminOnly());
+    Policy denyFirst = JCustosPolicies.allOf("combined.order2",
+        adminOnly(), JCustosPolicies.requireMfa("mfa"));
+
+    for (Policy combined : new Policy[]{stepUpFirst, denyFirst}) {
+      PolicyDecision.Denied denied = assertInstanceOf(PolicyDecision.Denied.class,
+          combined.evaluate(user), combined.name());
+      assertEquals("must be ROLE_ADMIN", denied.reason(), combined.name());
+    }
+  }
+
+  @Test
+  @DisplayName("ER39: allOf answers the first of several StepUpRequired children")
+  void allOfFirstStepUpWins() {
+    Policy combined = JCustosPolicies.allOf("combined.two-step-ups",
+        JCustosPolicies.requireStepUp("reauth", PolicyDecision.StepUpMethod.REAUTH, "sign in again"),
+        JCustosPolicies.requireMfa("mfa"));
+
+    PolicyDecision.StepUpRequired stepUp =
+        assertInstanceOf(PolicyDecision.StepUpRequired.class, combined.evaluate(admin()));
+    assertEquals(PolicyDecision.StepUpMethod.REAUTH, stepUp.method());
+    assertEquals("sign in again", stepUp.reason());
+  }
+
+  @Test
+  @DisplayName("ER39: allOf evaluates each child once and stops at the first Denied")
+  void allOfEvaluatesChildrenOnce() {
+    int[] calls = new int[3];
+    Policy first = Policy.named("c1").allowIf(c -> ++calls[0] > 0).build();
+    Policy second = Policy.named("c2").allowIf(c -> ++calls[1] < 0).deny("no").build();
+    Policy third = Policy.named("c3").allowIf(c -> ++calls[2] > 0).build();
+
+    JCustosPolicies.allOf("combined.count", first, second, third).evaluate(admin());
+
+    assertEquals(1, calls[0]);
+    assertEquals(1, calls[1]);
+    assertEquals(0, calls[2], "after a Denied no further child is evaluated");
+  }
+
+  @Test
+  @DisplayName("ER39-D2: anyOf(deny, requireMfa) answers the child's StepUpRequired")
+  void anyOfPassesStepUpOn() {
+    Policy combined = JCustosPolicies.anyOf("combined.any",
+        denying("nope", "always"), JCustosPolicies.requireMfa("mfa"));
+
+    PolicyDecision.StepUpRequired stepUp =
+        assertInstanceOf(PolicyDecision.StepUpRequired.class, combined.evaluate(admin()));
+    assertEquals(PolicyDecision.StepUpMethod.MFA, stepUp.method());
+  }
+
+  @Test
+  @DisplayName("ER39-D2: anyOf prefers an allowing child to a step-up child")
+  void anyOfAllowBeatsStepUp() {
+    Policy combined = JCustosPolicies.anyOf("combined.any",
+        JCustosPolicies.requireMfa("mfa"), allowing("ok"));
+
+    PolicyDecision.Allowed allowed =
+        assertInstanceOf(PolicyDecision.Allowed.class, combined.evaluate(admin()));
+    assertEquals("policy 'combined.any' allow", allowed.reason());
+  }
+
+  @Test
+  @DisplayName("ER39: anyOf with only denying children keeps the generic reason")
+  void anyOfAllDenyKeepsReason() {
+    Policy combined = JCustosPolicies.anyOf("combined.any",
+        denying("n1", "one"), denying("n2", "two"));
+
+    PolicyDecision.Denied denied =
+        assertInstanceOf(PolicyDecision.Denied.class, combined.evaluate(admin()));
+    assertEquals(CompositePolicy.ANY_OF_DENY_REASON, denied.reason());
+  }
+
+  @Test
+  @DisplayName("ER39: allOf answers Allowed with the combined policy's name")
+  void allOfAllowedReason() {
+    PolicyDecision.Allowed allowed = assertInstanceOf(PolicyDecision.Allowed.class,
+        JCustosPolicies.allOf("combined.all", allowing("a"), allowing("b")).evaluate(admin()));
+    assertEquals("policy 'combined.all' allow", allowed.reason());
+  }
+
+  @Test
+  @DisplayName("ER39: combinators reject null children and a null context")
+  void combinatorsRejectNulls() {
+    assertThrows(NullPointerException.class,
+        () -> JCustosPolicies.allOf("x", allowing("a"), null));
+    assertThrows(NullPointerException.class,
+        () -> JCustosPolicies.anyOf("x", null, allowing("a")));
+    assertThrows(IllegalArgumentException.class,
+        () -> JCustosPolicies.allOf(" ", allowing("a")));
+    assertThrows(NullPointerException.class,
+        () -> JCustosPolicies.allOf("x", allowing("a")).evaluate(null));
+  }
+
+  @Test
+  @DisplayName("ER39 / JS-SEC-157: anonymous() opens a combined policy, its children's flags do not")
+  void anonymousCombinedPolicy() {
+    Policy openChild = JCustosPolicies.anonymous(allowing("open"));
+    Policy combined = JCustosPolicies.allOf("combined.all", openChild);
+    assertFalse(combined.allowsAnonymous(), "a child's opt-in does not open the combination");
+
+    Policy opened = JCustosPolicies.anonymous(combined);
+    assertTrue(opened.allowsAnonymous());
+    assertEquals("combined.all", opened.name());
+    assertInstanceOf(PolicyDecision.Allowed.class, opened.evaluate(admin()));
+    assertFalse(combined.allowsAnonymous(), "anonymous() returns a copy");
+
+    Policy openedAny = JCustosPolicies.anonymous(JCustosPolicies.anyOf("combined.any",
+        denying("nope", "always"), JCustosPolicies.requireMfa("mfa")));
+    assertTrue(openedAny.allowsAnonymous());
+    assertInstanceOf(PolicyDecision.StepUpRequired.class, openedAny.evaluate(admin()),
+        "the copy keeps the combination mode");
   }
 
   // ── helpers ─────────────────────────────────────────────────────

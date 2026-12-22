@@ -41,6 +41,7 @@ import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
+import eu.jsentinel.jcustos.policy.api.SubjectPredicates;
 import eu.jsentinel.jcustos.policy.impl.InMemoryPolicyRegistry;
 import eu.jsentinel.jcustos.policy.impl.InMemoryResourceResolverRegistry;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
@@ -380,6 +381,31 @@ class JCustosEnforcerTest {
         "without a resource the tenant policy denies");
     assertThrows(NullPointerException.class, () -> JCustosEnforcer.requirePolicy(
         "docs.tenant-and-owner", "document", "42", "read", null));
+  }
+
+  @Test
+  @DisplayName("ER39: requirePolicy over allOf(role, requireMfa) asks for the step-up, a missing role denies")
+  void requirePolicyAllOfPassesStepUpOn() {
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    registry.register(JCustosPolicies.allOf("docs.admin-with-mfa",
+        Policy.named("docs.admin")
+            .allowIf(SubjectPredicates.hasRole("ROLE_ADMIN"))
+            .deny("must be ROLE_ADMIN")
+            .build(),
+        JCustosPolicies.requireMfa("docs.mfa")));
+    JCustosServiceResolver.setPolicyRegistry(registry);
+
+    bind(new TestUser("alice", Set.of("ROLE_ADMIN"), Set.of()));
+    AccessDeniedException stepUp = assertThrows(AccessDeniedException.class,
+        () -> JCustosEnforcer.requirePolicy("docs.admin-with-mfa"));
+    assertTrue(stepUp.getMessage().contains("requires step-up: method=MFA"), stepUp.getMessage());
+    assertTrue(stepUp.getMessage().contains("Multi-factor authentication required"),
+        stepUp.getMessage());
+
+    bind(new TestUser("bob", Set.of(), Set.of()));
+    AccessDeniedException denied = assertThrows(AccessDeniedException.class,
+        () -> JCustosEnforcer.requirePolicy("docs.admin-with-mfa"));
+    assertTrue(denied.getMessage().contains("denied: must be ROLE_ADMIN"), denied.getMessage());
   }
 
   // ── JS-SEC-157 (CWE-306, CWE-684): requirePolicy requires a subject ──
