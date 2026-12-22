@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.abuse;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -701,5 +702,24 @@ class InMemoryAbuseDetectionServiceTest {
               Optional.of("10.0.0.9"), new TenantId("t5"), T0)));
       assertEquals(AbuseDimension.CLIENT_ADDRESS, block.dimension());
     }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink keeps the Block and leaves one audit/sink-failure WARN naming RateLimitExceeded")
+  void auditFailureIsReported() {
+    InMemoryAbuseDetectionService svc = new InMemoryAbuseDetectionService(
+        AbuseLimitsPolicy.defaults(), AuditSinkFailureProbe.throwingSink());
+    AbuseAttemptContext ctx = loginAttempt("mallory-er33", null, T0);
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> {
+      for (int i = 0; i < 15; i++) {
+        svc.recordOutcome(ctx, AttemptOutcome.FAILURE);
+      }
+      return svc.evaluate(ctx);
+    });
+
+    assertInstanceOf(AbuseDecision.Block.class, captured.result());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "RateLimitExceeded",
+        "InMemoryAbuseDetectionService", "mallory-er33");
   }
 }

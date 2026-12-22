@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.logout;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -223,6 +225,76 @@ class SubjectClearingLogoutServiceTest {
 
     @Override public void onLogout(SubjectId subjectId, String sessionId, LogoutScope scope) {
       invocations.add(new Invocation(subjectId, sessionId, scope));
+    }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink and a failing listener each leave a WARN, without subject or session")
+  void failuresAreReported() {
+    SubjectSessionRegistry registry = new InMemorySubjectSessionRegistry();
+    registry.register(SubjectId.of("alice-er33"), "sess-er33");
+    LogoutService service = new SubjectClearingLogoutService<>(
+        new RecordingSubjectStore(), String.class, registry, AuditSinkFailureProbe.throwingSink());
+    ThrowingListener throwing = new ThrowingListener();
+    RecordingListener after = new RecordingListener();
+    service.addListener(throwing);
+    service.addListener(after);
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> {
+      service.logout(SubjectId.of("alice-er33"), LogoutScope.AllSessionsOfSubject);
+      return null;
+    });
+
+    assertEquals(1, after.invocations.size(), "the logout went on after both failures");
+    String stderr = captured.stderr();
+    AuditSinkFailureProbe.assertOneSinkFailure(stderr, "LogoutPerformed",
+        "SubjectClearingLogoutService", "alice-er33", "sess-er33");
+    List<String> listenerLines = AuditSinkFailureProbe.linesWith(
+        stderr, SubjectClearingLogoutService.LISTENER_FAILED);
+    assertEquals(1, listenerLines.size(), stderr);
+    String line = listenerLines.getFirst();
+    assertTrue(line.contains(ThrowingListener.class.getName()), line);
+    assertTrue(line.contains(IllegalStateException.class.getName()), line);
+    assertTrue(line.contains("AllSessionsOfSubject"), line);
+    // SB26: neither the subject id nor the session id - nor the message that carries them
+    assertFalse(line.contains("alice-er33"), line);
+    assertFalse(line.contains("sess-er33"), line);
+  }
+
+  @Test
+  @DisplayName("ER33 (CWE-779): a permanently broken listener is logged once per interval, not per logout")
+  void listenerWarningIsRateLimited() {
+    SubjectSessionRegistry registry = new InMemorySubjectSessionRegistry();
+    LogoutService service = new SubjectClearingLogoutService<>(
+        new RecordingSubjectStore(), String.class, registry, AuditSinkFailureProbe.throwingSink());
+    service.addListener(new ThrowingListener());
+    service.addListener(new ThrowingListener());
+    RecordingListener after = new RecordingListener();
+    service.addListener(after);
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> {
+      for (int i = 0; i < 5; i++) {
+        String subject = "bob-er33-" + i;
+        registry.register(SubjectId.of(subject), "sess-a-" + i);
+        registry.register(SubjectId.of(subject), "sess-b-" + i);
+        service.logout(SubjectId.of(subject), LogoutScope.AllSessionsOfSubject);
+      }
+      return null;
+    });
+
+    // 5 logouts x 2 sessions x 2 broken listeners = 20 failures, one line
+    assertEquals(10, after.invocations.size(), "every logout reached the remaining listener");
+    List<String> listenerLines = AuditSinkFailureProbe.linesWith(
+        captured.stderr(), SubjectClearingLogoutService.LISTENER_FAILED);
+    assertEquals(1, listenerLines.size(), captured.stderr());
+    assertTrue(listenerLines.getFirst().contains("(1 listener failure(s) so far)"),
+        listenerLines.getFirst());
+  }
+
+  /** A listener whose failure message names the subject and the session. */
+  static final class ThrowingListener implements LogoutListener {
+    @Override public void onLogout(SubjectId subjectId, String sessionId, LogoutScope scope) {
+      throw new IllegalStateException("cannot end " + sessionId + " of " + subjectId.value());
     }
   }
 }

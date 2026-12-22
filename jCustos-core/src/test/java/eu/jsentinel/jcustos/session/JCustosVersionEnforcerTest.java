@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.session;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SessionStale;
@@ -150,5 +151,22 @@ class JCustosVersionEnforcerTest {
   void sessionStaleRecordRejectsNullStatus() {
     assertThrows(NullPointerException.class,
         () -> new JCustosVersionEnforcer.EnforcementOutcome.SessionStale(null));
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink on drift leaves exactly one audit/sink-failure WARN naming SessionStale")
+  void auditFailureIsReported() {
+    InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();
+    store.increment(ALICE_KEY);
+    JCustosVersionEnforcer enforcer =
+        new JCustosVersionEnforcer(store, AuditSinkFailureProbe.throwingSink());
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> enforcer.enforce(
+        ALICE, TenantId.DEFAULT, JCustosVersion.INITIAL, "sess-er33", "/er33-route"));
+
+    assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.SessionStale.class,
+        captured.result());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "SessionStale",
+        "JCustosVersionEnforcer", "alice", "sess-er33", "/er33-route");
   }
 }

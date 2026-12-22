@@ -57,6 +57,18 @@ deploy.
 | `StoreBackedBootstrapStateService.reset()` (CWE-778) | Every call now publishes the new audit event `BootstrapStateReset` (`tenant`, `recordRemoved`) through the configured audit service and logs a warning, whether or not a record existed (ER38-D3, option a). A failing audit sink does not stop the reset. `LoggingAuditSink`, `AuditQuery` (no subject) and the demo audit views know the new event. |
 | Tests | `BootstrapCompletionRecordTest` (core) covers the ER38 acceptance - `InitialAdminBootstrapService` with `StoreBackedBootstrapStateService` and `InMemoryBootstrapStateStore` reports `state().adminCreated()` after `Created` - as well as the combined service, the fail-closed paths and the audited reset. `EclipseStoreBootstrapStateRestartTest` shows that the record survives a close and reopen of the storage and that the reopened installation generates no token without an administrator. `BootstrapCompletionRestartTest` (`demo-jcustos-standalone-persistence`) restarts the demo CLI on the same storage directory: with an empty user directory the set-up is not offered and no token is emitted, an audited reset re-opens it, and an installation with an administrator but without the record gains it at the next start. |
 
+### Audit failures are reported instead of swallowed (ER33, decision ER33-D1)
+
+| Area | Change |
+|---|---|
+| `SafeAuditPublisher` (new, experimental, CWE-778) | Shared guard of the audit producers in `jCustos-core`. `publish(sink, event)` and `publish(sink, () -> event)` never throw; a `RuntimeException` of the sink, of the resolver (`null` sink) or - in the `Supplier` form - of the event's constructor is counted and logged as WARN `audit/sink-failure` - at most once a minute per producer, with the number of failures so far, the event type, the producing class and the exception class - never a field value of the event, and not the exception message, which a sink may fill with them (ER33-D1, option a). |
+| `RateLimitedWarning` (new, experimental, CWE-779) | The once-per-interval limiter behind every WARN this item adds (`audit/sink-failure`, `authentication/api-key-mark-used-failed`, `logout/listener-failed`): the first occurrence is reported, the rest of the interval is counted but not logged, and the next warning carries the count so far. Takes an optional monotonic time source. |
+| Producers that dropped a failing sink without a trace | `ApiKeyAuthenticationService` (`ApiKeyUsed`, `ApiKeyDenied`), `TokenService` (`TokenRotated`, refused rotations as `CredentialVerificationFailed`), `InMemoryAbuseDetectionService` and `InMemoryRateLimitPolicy` (`RateLimitExceeded`), `CredentialLifecycleService` (`CredentialStatusChanged`), `SubjectClearingLogoutService` (`LogoutPerformed`), `JCustosVersionEnforcer` (`SessionStale`), `SweepingSessionStore` (`SessionExpired`), `TimeoutSessionPolicy` (`SessionCreated`, `SessionExpired`, `SessionInvalidated`), `StaticActionAuthorizationService` (`ActionDenied`) and `InitialAdminBootstrapService` (`BootstrapAdminCreated`, `BootstrapTokenRejected`) now publish through it, each in the `Supplier` form, so an event constructor that rejects a field is reported instead of escaping - a sweep, a session decision or the reset-link retirement and shutdown notification after a credential transition go on. `SweepingSessionStore`, `TimeoutSessionPolicy` and `CredentialLifecycleService` derive the event's fields before the guard, as until now; only the constructor and the sink run inside it. Their decisions are unchanged: a failing sink still never turns a denial into a grant or the reverse. The login attempt policies keep their own key `bruteforce/audit-sink-failed` (JS-SEC-123). |
+| `ApiKeyAuthenticationService` | A failing `ApiKeyStore.markUsed` still leaves the authentication successful, but is now logged as WARN `authentication/api-key-mark-used-failed` (`MARK_USED_FAILED_CODE`), rate-limited like the sink failures, with the first eight characters of the key hash and the exception class only - `lastUsedAt` is stale in the store until the next successful use. |
+| `SubjectClearingLogoutService` | A `LogoutListener` that throws is logged as WARN `logout/listener-failed` (`LISTENER_FAILED`) with the listener class, the scope, the number of listener failures so far and the exception class - without the subject id, the session id or the exception message (SB26). The line is rate-limited like the sink failures, at most once a minute per service, because any authenticated user can trigger a logout and a permanently broken listener would otherwise write one line per listener and session of every logout (CWE-779). Such a listener may not have ended the session it was told about. The remaining listeners are still notified. |
+| `StoreBackedJCustosAuditService.query` (CWE-755, CWE-532) | Keeps the `JCustosAuditService` contract: a `RuntimeException` of `AuditEventStore.query` is logged as WARN `audit/store-query-failure` (`STORE_QUERY_FAILURE_CODE`) with the store class and the exception class only - no message and no stack trace, because a JDBC or Eclipse-Store store may echo the query and with it the subject filter (ER33-D1) - and the answer is an empty list. Until now the exception reached the caller, an audit view for example. A `null` query is still rejected. The append-failure key is now available as `STORE_APPEND_FAILURE_CODE`; the line itself is unchanged. |
+| Tests | `SafeAuditPublisherTest` covers the guard (no payload in the line, rate limit including the next warning once the interval has passed, event that cannot be built, resolver fallback); `RateLimitedWarningTest` drives the shared limiter on a controllable time source. Each producer listed above has a regression test with a throwing sink that asserts the unchanged decision and exactly one `audit/sink-failure` line naming the event type without payload values or exception message; `StoreBackedJCustosAuditServiceTest` covers the query path with a store whose message echoes the subject filter, which stays out of the line, `ApiKeyAuthenticationServiceTest` the `markUsed` failure, `SubjectClearingLogoutServiceTest` the listener failure and its rate limit over repeated logouts. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -72,6 +84,7 @@ maintainer's confirmation:
 | ER38-D1 (`869c3890`) | Which form does the shared contract of the two bootstrap-state services take? | (b) A new interface `BootstrapStateTracker`; `BootstrapStateService` stays a class |
 | ER38-D2 (`1a639856`) | May losing the last administrator re-open the set-up when a completion is recorded? | (a) No, the record wins; an audited `reset()` re-opens it |
 | ER38-D3 (`19eff207`) | Is resetting the bootstrap state audited? | (a) Yes, with the new event `BootstrapStateReset` |
+| ER33-D1 (`8038db13`) | Does the WARN line of a failed audit publication carry the exception message? | (a) No, the exception class only; a sink may echo event values in its message |
 
 ## Upgrading
 
@@ -134,6 +147,15 @@ deploying, check:
   administrator rows no longer forces a re-bootstrap; re-open the set-up deliberately with
   `StoreBackedBootstrapStateService.reset()` on the same store, or delete the whole storage
   directory.
+- **Audit failures are logged (ER33), behaviour change.** `StoreBackedJCustosAuditService.query`
+  no longer throws when its `AuditEventStore` fails; it answers an empty list and logs WARN
+  `audit/store-query-failure`. Code that caught the store's exception around `query` to show an
+  error must check for the WARN line or query the store directly; an empty answer is not proof that
+  nothing was recorded. The core producers named above, `ApiKeyAuthenticationService` on a failing
+  `markUsed` and `SubjectClearingLogoutService` on a failing listener now write WARN lines
+  (`audit/sink-failure`, `authentication/api-key-mark-used-failed`, `logout/listener-failed`) where
+  they were silent; alerting on these keys is recommended. The public signatures are unchanged;
+  `SafeAuditPublisher`, `RateLimitedWarning` and the new key constants are additions.
 - **New audit event `BootstrapStateReset` (ER38), source change.** `AuditEvent` permits one more
   record. An exhaustive `switch` over `AuditEvent` without a `default` branch needs a case for
   `BootstrapStateReset`; the event carries no subject.

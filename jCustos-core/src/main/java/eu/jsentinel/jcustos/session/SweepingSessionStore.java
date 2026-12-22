@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Lifetime-aware {@link SessionStore} decorator (V00.81) — closes the gap
@@ -104,6 +106,8 @@ public final class SweepingSessionStore implements SessionStore {
   private final Duration terminalRetention;
   private final Clock clock;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(SweepingSessionStore.class);
   private final boolean recordIdleExpiry;
 
   /**
@@ -252,8 +256,10 @@ public final class SweepingSessionStore implements SessionStore {
       // JS-SEC-117 (CWE-532): the event carries the reference of the record's key, never the
       // key itself - an application that keys records by the raw session id would otherwise
       // write a live credential into every audit sink.
-      publish(new SessionExpired(now, record.subjectId().value(),
-          SessionRef.of(record.sessionId().value()), reasonFor(decision)));
+      String subjectId = record.subjectId().value();
+      String sessionRef = SessionRef.of(record.sessionId().value());
+      String reason = reasonFor(decision);
+      publish(() -> new SessionExpired(now, subjectId, sessionRef, reason));
       return Optional.of(expired);
     }
     // terminal record — purge once the retention window has passed; the
@@ -284,14 +290,10 @@ public final class SweepingSessionStore implements SessionStore {
         : SessionExpired.REASON_IDLE_TIMEOUT;
   }
 
-  private void publish(AuditEvent event) {
-    JCustosAuditService sink = auditService != null
-        ? auditService
-        : JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(event);
-    } catch (RuntimeException auditFailure) {
-      // never let a sweep fail because the audit sink failed
-    }
+  private void publish(Supplier<? extends AuditEvent> event) {
+    // never let a sweep fail because the audit sink failed - but report it (ER33); the event is
+    // built inside the guard, so a constructor that rejects a field cannot fail the sweep
+    // either. A null audit service resolves the registered one on every call.
+    audit.publish(auditService, event);
   }
 }

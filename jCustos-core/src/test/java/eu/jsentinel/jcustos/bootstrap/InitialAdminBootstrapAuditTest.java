@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.bootstrap;
 
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingServices;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
@@ -180,5 +181,29 @@ class InitialAdminBootstrapAuditTest {
     @Override public synchronized void createAdministrator(NewAdministrator newAdministrator) {
       admins.add(newAdministrator);
     }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink keeps the creation and leaves one audit/sink-failure WARN naming BootstrapAdminCreated")
+  void auditFailureIsReported() {
+    JCustosServiceResolver.setJCustosAuditService(AuditSinkFailureProbe.throwingSink());
+    InMemoryAdminStore admins = new InMemoryAdminStore();
+    InMemoryBootstrapTokenStore tokens = new InMemoryBootstrapTokenStore();
+    BootstrapStateService state = new BootstrapStateService(admins, BootstrapMode.TRANSIENT_CONSOLE);
+    BootstrapStartup.initializeIfRequired(
+        state, tokens, new BootstrapTokenGenerator(),
+        new ConsoleBootstrapTokenOutput(new PrintStream(new ByteArrayOutputStream()), ""),
+        BootstrapConfiguration.transientConsole());
+    InitialAdminBootstrapService service = new InitialAdminBootstrapService(
+        state, tokens, admins, PasswordHashingServices.defaults(),
+        new MinimumLengthPasswordPolicy(8));
+    String token = tokens.load().orElseThrow().value();
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> service.createInitialAdmin(
+        new CreateInitialAdminCommand(token, "root-er33", OK_PASSWORD.toCharArray(), "Root", null)));
+
+    assertInstanceOf(InitialAdminCreationResult.Created.class, captured.result());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "BootstrapAdminCreated",
+        "InitialAdminBootstrapService", "root-er33", OK_PASSWORD);
   }
 }

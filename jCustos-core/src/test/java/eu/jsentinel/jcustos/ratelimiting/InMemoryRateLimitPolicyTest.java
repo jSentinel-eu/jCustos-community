@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.ratelimiting;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -313,5 +314,20 @@ class InMemoryRateLimitPolicyTest {
     final List<AuditEvent> published = new ArrayList<>();
     @Override public void publish(AuditEvent event) { published.add(event); }
     @Override public List<AuditEvent> query(AuditQuery query) { return List.copyOf(published); }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink leaves exactly one audit/sink-failure WARN naming RateLimitExceeded")
+  void auditFailureIsReported() {
+    InMemoryRateLimitPolicy policy = new InMemoryRateLimitPolicy(
+        new InMemoryRateLimitStore(), AuditSinkFailureProbe.throwingSink(), 1,
+        Duration.ofMinutes(1), fixed(T0));
+    assertInstanceOf(RateLimitDecision.Allowed.class, policy.tryAcquire(IP_KEY));
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> policy.tryAcquire(IP_KEY));
+
+    assertInstanceOf(RateLimitDecision.Throttled.class, captured.result());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "RateLimitExceeded",
+        "InMemoryRateLimitPolicy", IP_KEY.scope());
   }
 }

@@ -16,9 +16,13 @@
  */
 package eu.jsentinel.jcustos.authentication;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.ApiKeyDenied;
 import eu.jsentinel.jcustos.audit.ApiKeyUsed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.token.TokenHasher;
@@ -56,15 +60,37 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>Bound to one {@link TenantId} at construction. Multi-tenant
  * deployments instantiate one service per tenant.
+ *
+ * <p>Failures of the audit sink and of {@link ApiKeyStore#markUsed} never turn
+ * an authentication into a denial or the reverse. Until 00.87.00 both were
+ * dropped without a trace; since then a failing sink is reported through a
+ * {@link SafeAuditPublisher} ({@code audit/sink-failure}), a failing
+ * {@code markUsed} as WARN {@value #MARK_USED_FAILED_CODE} with the first
+ * {@value #HASH_PREFIX_LENGTH} characters of the key hash only - each at most
+ * once per {@link SafeAuditPublisher#WARNING_INTERVAL} (ER33, CWE-778).
  */
 @ExperimentalJCustosApi
-public final class ApiKeyAuthenticationService {
+public final class ApiKeyAuthenticationService implements HasLogger {
+
+  /**
+   * Key of the WARN line logged when {@link ApiKeyStore#markUsed} fails.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String MARK_USED_FAILED_CODE = "authentication/api-key-mark-used-failed";
+
+  /** Characters of the key hash the {@value #MARK_USED_FAILED_CODE} line shows. */
+  static final int HASH_PREFIX_LENGTH = 8;
 
   private final ApiKeyStore store;
   private final TokenHasher hasher;
   private final JCustosAuditService auditService;
   private final TenantId tenant;
   private final Clock clock;
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(ApiKeyAuthenticationService.class);
+  private final RateLimitedWarning markUsedWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -171,28 +197,38 @@ public final class ApiKeyAuthenticationService {
     // turn a successful authentication into a denial.
     try {
       store.markUsed(hash, now);
-    } catch (RuntimeException ignored) {
-      // store hiccup; carry on with the in-memory record
+    } catch (RuntimeException storeFailure) {
+      // store hiccup; carry on with the in-memory record - but say so (ER33)
+      markUsedFailed(hash, storeFailure);
     }
     publishUsed(now, record);
     return Optional.of(record.withLastUsedAt(now));
   }
 
   private void publishUsed(Instant at, ApiKeyRecord record) {
-    try {
-      auditService.publish(new ApiKeyUsed(
-          at, record.subjectId().value(), record.name(), record.keyHash()));
-    } catch (RuntimeException ignored) {
-      // sinks must not block authentication
-    }
+    // sinks must not block authentication; SafeAuditPublisher reports a failure (ER33)
+    audit.publish(auditService, () -> new ApiKeyUsed(
+        at, record.subjectId().value(), record.name(), record.keyHash()));
   }
 
   private void publishDenied(String hash, String subjectId, String reason) {
-    try {
-      auditService.publish(new ApiKeyDenied(
-          clock.instant(), subjectId, hash, reason));
-    } catch (RuntimeException ignored) {
-      // sinks must not block authentication
-    }
+    audit.publish(auditService, () -> new ApiKeyDenied(
+        clock.instant(), subjectId, hash, reason));
+  }
+
+  /**
+   * ER33 (CWE-778): a {@code markUsed} that fails leaves {@code lastUsedAt} stale in the store,
+   * which an operator who retires unused keys relies on. Logged rate-limited, with a hash
+   * prefix and the exception class only - never the subject, the key name, the full hash or the
+   * exception message, which a store may fill with them (decision ER33-D1).
+   */
+  private void markUsedFailed(String hash, RuntimeException failure) {
+    markUsedWarnings.occurred(failed -> {
+      String prefix = hash.length() > HASH_PREFIX_LENGTH ? hash.substring(0, HASH_PREFIX_LENGTH) : hash;
+      logger().warn("{}: the API-key store {} could not record the use of key {}... ({} failure(s)"
+              + " so far); the authentication succeeded, lastUsedAt is stale: {}",
+          MARK_USED_FAILED_CODE, store.getClass().getName(), LogFieldScrubber.scrub(prefix), failed,
+          failure.getClass().getName());
+    });
   }
 }

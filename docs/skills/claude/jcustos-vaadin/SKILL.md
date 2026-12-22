@@ -522,7 +522,10 @@ The `JCustosAuditService` calls in the templates wrap every
 This is deliberate — a logging-sink failure must never block login,
 role admin, or session creation. If the audit feed seems empty in
 the `/audit` grid, check the JVM logs first; the sink throw was
-caught and discarded.
+caught and discarded. The framework's own producers (sessions, logout,
+tokens, API keys, rate limiting, abuse detection, the credential
+lifecycle, bootstrap) do not discard silently: since 00.87.00 they log
+a rate-limited WARN `audit/sink-failure` naming the event type.
 
 ### `MainLayout` drawer entries
 

@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.session;
 
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SessionStale;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -44,8 +45,11 @@ import static java.util.Objects.requireNonNull;
  *       already published the audit event when this is returned.</li>
  * </ul>
  *
- * <p>Audit failures are swallowed — a misbehaving sink cannot turn a
- * drift into a "Continue".
+ * <p>Audit failures are caught — a misbehaving sink cannot turn a
+ * drift into a "Continue". Since 00.87.00 they are no longer dropped without
+ * a trace: a {@link SafeAuditPublisher} counts them and logs WARN
+ * {@code audit/sink-failure} naming the {@link SessionStale} event (ER33,
+ * CWE-778).
  *
  * <p>JS-SEC-117 (CWE-532, CWE-522): audit sinks keep events verbatim (ring
  * buffer, store-backed audit, integrity chain), so the {@link SessionStale}
@@ -61,6 +65,8 @@ public final class JCustosVersionEnforcer {
 
   private final JCustosVersionCheck check;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(JCustosVersionEnforcer.class);
   private final Clock clock;
 
   /**
@@ -131,19 +137,16 @@ public final class JCustosVersionEnforcer {
                             String sessionId,
                             String route,
                             JCustosVersionStatus.Drifted drifted) {
-    try {
-      // JS-SEC-117 (CWE-532): the producer reduces, whatever the caller passed. The REST filter
-      // hands in a reference already (idempotent); the Vaadin listener the servlet session id.
-      auditService.publish(new SessionStale(
-          clock.instant(),
-          subjectId.value(),
-          SessionRef.ofNullable(sessionId),
-          route,
-          drifted.snapshot().value(),
-          drifted.current().value()));
-    } catch (RuntimeException auditFailure) {
-      // sinks must never block enforcement
-    }
+    // JS-SEC-117 (CWE-532): the producer reduces, whatever the caller passed. The REST filter
+    // hands in a reference already (idempotent); the Vaadin listener the servlet session id.
+    // Sinks must never block enforcement; SafeAuditPublisher reports a failure (ER33).
+    audit.publish(auditService, () -> new SessionStale(
+        clock.instant(),
+        subjectId.value(),
+        SessionRef.ofNullable(sessionId),
+        route,
+        drifted.snapshot().value(),
+        drifted.current().value()));
   }
 
   /**

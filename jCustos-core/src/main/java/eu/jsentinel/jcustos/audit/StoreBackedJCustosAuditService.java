@@ -48,10 +48,16 @@ import static java.util.Objects.requireNonNull;
  * <p>Failures propagating from the underlying store are swallowed in
  * {@link #publish(AuditEvent)} so audit failure cannot break the
  * security flow that emitted the event — but they are logged at
- * {@code WARN} ({@code audit/store-append-failure}) because a failing
- * store is a persistent-audit-trail gap. {@link #query(AuditQuery)}
- * does propagate them — read-side failures are an explicit caller
- * concern. The {@code (Logger)} constructor is a test / injection seam
+ * {@code WARN} ({@value #STORE_APPEND_FAILURE_CODE}) because a failing
+ * store is a persistent-audit-trail gap. Since 00.87.00
+ * {@link #query(AuditQuery)} keeps the {@link JCustosAuditService} contract
+ * as well: a store that fails on the read side is logged at {@code WARN}
+ * ({@value #STORE_QUERY_FAILURE_CODE}, exception class only) and the query
+ * answers an empty list.
+ * Until then the exception reached the caller - an audit view, for example
+ * - although the interface forbids it (ER33, CWE-755). An empty answer is
+ * therefore not proof that nothing was recorded; the WARN line tells the two
+ * apart. The {@code (Logger)} constructor is a test / injection seam
  * mirroring {@link LoggingAuditSink}.
  *
  * <p>R5 (JS-SEC-066, CWE-778): every event is appended with the correlation id
@@ -66,6 +72,22 @@ import static java.util.Objects.requireNonNull;
  */
 @ExperimentalJCustosApi
 public final class StoreBackedJCustosAuditService implements JCustosAuditService {
+
+  /**
+   * Key of the WARN line logged when the store fails to append an event.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String STORE_APPEND_FAILURE_CODE = "audit/store-append-failure";
+
+  /**
+   * Key of the WARN line logged when the store fails to answer a query (ER33).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String STORE_QUERY_FAILURE_CODE = "audit/store-query-failure";
 
   private static final Logger DEFAULT_LOGGER = HasLogger.staticLogger();
 
@@ -96,7 +118,8 @@ public final class StoreBackedJCustosAuditService implements JCustosAuditService
   /**
    * Test / injection seam mirroring the {@link LoggingAuditSink}
    * {@code (Logger)} constructor: routes the
-   * {@code audit/store-append-failure} WARN through the supplied logger.
+   * {@value #STORE_APPEND_FAILURE_CODE} and {@value #STORE_QUERY_FAILURE_CODE}
+   * WARN lines through the supplied logger.
    *
    * @param store  backing store; must not be {@code null}
    * @param tenant tenant scope for every published / queried event;
@@ -122,15 +145,36 @@ public final class StoreBackedJCustosAuditService implements JCustosAuditService
       // at WARN. No secrets: only the store class, the event type and the
       // exception summary — never event field values.
       logger.warn(
-          "audit/store-append-failure: store {} threw on a {} event; the event was not persisted ({})",
-          store.getClass().getName(), event.getClass().getSimpleName(), ex.toString(), ex);
+          "{}: store {} threw on a {} event; the event was not persisted ({})",
+          STORE_APPEND_FAILURE_CODE, store.getClass().getName(), event.getClass().getSimpleName(),
+          ex.toString(), ex);
     }
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Never throws on a failing store (since 00.87.00, ER33): a {@link RuntimeException} of
+   * {@link AuditEventStore#query(TenantId, AuditQuery)} is logged at {@code WARN}
+   * ({@value #STORE_QUERY_FAILURE_CODE}, with the store class and the exception class only - not
+   * the message or the stack trace, which may echo the query's subject filter, decision ER33-D1)
+   * and the answer is an empty list. A {@code null} query is still rejected.</p>
+   */
   @Override
   public List<AuditEvent> query(AuditQuery query) {
     requireNonNull(query, "query must not be null");
-    List<AuditEnvelope> envelopes = store.query(tenant, query);
+    List<AuditEnvelope> envelopes;
+    try {
+      envelopes = store.query(tenant, query);
+    } catch (RuntimeException ex) {
+      // ER33 (CWE-755): the interface forbids throwing; an audit view shows nothing rather than
+      // failing, and the WARN keeps the read-side gap visible. ER33-D1 (CWE-532): the exception
+      // class only - no message and no stack trace, because a JDBC or Eclipse-Store store may
+      // echo the query, and with it the subject filter, in its message.
+      logger.warn("{}: store {} threw on a query; the answer is empty ({})",
+          STORE_QUERY_FAILURE_CODE, store.getClass().getName(), ex.getClass().getName());
+      return List.of();
+    }
     List<AuditEvent> events = new ArrayList<>(envelopes.size());
     for (AuditEnvelope envelope : envelopes) {
       events.add(envelope.event());

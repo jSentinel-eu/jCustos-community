@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 
@@ -29,6 +30,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Minimal {@link SessionPolicy} with idle timeout, absolute lifetime, and
@@ -152,6 +154,8 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
   private final Config config;
   private final Clock clock;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(TimeoutSessionPolicy.class);
 
   public TimeoutSessionPolicy() {
     this(Config.defaults(), Clock.systemUTC(), null);
@@ -171,8 +175,10 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
 
   @Override
   public SessionDecision onLogin(SessionContext<U> context) {
-    publish(new SessionCreated(
-        Instant.now(clock), subjectIdOf(context), sessionRefOf(context)));
+    Instant at = Instant.now(clock);
+    String subjectId = subjectIdOf(context);
+    String sessionRef = sessionRefOf(context);
+    publish(() -> new SessionCreated(at, subjectId, sessionRef));
     if (config.rotateSessionAfterLogin()) {
       return new SessionDecision.Invalidate("Session rotated after login", config.loginRoute());
     }
@@ -185,16 +191,12 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
     Instant now = Instant.now(clock);
 
     if (now.isAfter(context.createdAt().plus(config.absoluteLifetime()))) {
-      publish(new SessionExpired(
-          Instant.now(clock), subjectIdOf(context), sessionRefOf(context),
-          SessionExpired.REASON_ABSOLUTE_LIFETIME));
+      publishExpired(context, SessionExpired.REASON_ABSOLUTE_LIFETIME);
       return new SessionDecision.Invalidate("Session lifetime exceeded", config.loginRoute());
     }
     Instant lastActivity = context.lastActivity() == null ? context.createdAt() : context.lastActivity();
     if (now.isAfter(lastActivity.plus(config.idleTimeout()))) {
-      publish(new SessionExpired(
-          Instant.now(clock), subjectIdOf(context), sessionRefOf(context),
-          SessionExpired.REASON_IDLE_TIMEOUT));
+      publishExpired(context, SessionExpired.REASON_IDLE_TIMEOUT);
       return new SessionDecision.Invalidate("Session idle timeout", config.loginRoute());
     }
     return SessionDecision.Continue.INSTANCE;
@@ -235,8 +237,10 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
 
   @Override
   public void onLogout(SessionContext<U> context) {
-    publish(new SessionInvalidated(
-        Instant.now(clock), subjectIdOf(context), sessionRefOf(context), "Logout"));
+    Instant at = Instant.now(clock);
+    String subjectId = subjectIdOf(context);
+    String sessionRef = sessionRefOf(context);
+    publish(() -> new SessionInvalidated(at, subjectId, sessionRef, "Logout"));
   }
 
   /**
@@ -261,14 +265,22 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
     return subject == null ? "" : CurrentSubject.subjectIdOf(subject);
   }
 
-  private void publish(AuditEvent event) {
-    JCustosAuditService sink = auditService != null
-        ? auditService
-        : JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(event);
-    } catch (RuntimeException auditFailure) {
-      // never block a session decision because the audit sink failed
-    }
+  private void publishExpired(SessionContext<U> context, String reason) {
+    Instant at = Instant.now(clock);
+    String subjectId = subjectIdOf(context);
+    String sessionRef = sessionRefOf(context);
+    publish(() -> new SessionExpired(at, subjectId, sessionRef, reason));
+  }
+
+  /**
+   * The fields are derived by the caller, outside the guard, exactly as before 00.87.00 - only
+   * the event's constructor and the sink run inside it.
+   */
+  private void publish(Supplier<? extends AuditEvent> event) {
+    // never block a session decision because the audit sink failed - but report it (ER33); the
+    // event is built inside the guard, so a constructor that rejects a field cannot turn an
+    // Invalidate into an exception either. A null audit service resolves the registered one on
+    // every call.
+    audit.publish(auditService, event);
   }
 }

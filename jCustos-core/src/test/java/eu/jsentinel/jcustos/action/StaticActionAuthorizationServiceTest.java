@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.action;
 import eu.jsentinel.jcustos.audit.ActionDenied;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -210,5 +211,19 @@ class StaticActionAuthorizationServiceTest {
     public List<AuditEvent> query(AuditQuery query) {
       return List.of();
     }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink keeps the denial and leaves one audit/sink-failure WARN naming ActionDenied")
+  void auditFailureIsReported() {
+    StaticActionAuthorizationService<String> service = new StaticActionAuthorizationService<>(
+        permissionsFor("alice"), AuditSinkFailureProbe.throwingSink());
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> assertThrows(
+        AccessDeniedException.class, () -> service.requireAllowed("alice", deleteUser)));
+
+    assertTrue(captured.result().getMessage().contains(deleteUser.name()));
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "ActionDenied",
+        "StaticActionAuthorizationService", deleteUser.name());
   }
 }

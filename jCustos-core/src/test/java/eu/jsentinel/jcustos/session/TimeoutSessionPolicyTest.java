@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.session;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.SessionCreated;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
@@ -389,5 +390,20 @@ class TimeoutSessionPolicyTest {
     public List<AuditEvent> query(AuditQuery query) {
       return List.of();
     }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink leaves exactly one audit/sink-failure WARN naming SessionExpired")
+  void auditFailureIsReported() {
+    Instant t0 = Instant.parse("2026-05-08T10:00:00Z");
+    Instant now = t0.plus(CONFIG.absoluteLifetime()).plusSeconds(1);
+    TimeoutSessionPolicy<String> policy = new TimeoutSessionPolicy<>(
+        CONFIG, Clock.fixed(now, ZoneOffset.UTC), AuditSinkFailureProbe.throwingSink());
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> policy.beforeNavigation(ctx(t0, t0)));
+
+    assertInstanceOf(SessionDecision.Invalidate.class, captured.result());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "SessionExpired",
+        "TimeoutSessionPolicy", "alice", "sess-1", "10.0.0.1");
   }
 }

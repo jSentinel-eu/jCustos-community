@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
@@ -245,6 +246,8 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
 
   private final RateLimitStore store;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(InMemoryRateLimitPolicy.class);
   private final int limit;
   private final Duration window;
   private final Clock clock;
@@ -813,11 +816,8 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     String subjectId = scope.startsWith(SUBJECT_PREFIX)
         ? scope.substring(SUBJECT_PREFIX.length())
         : "";
-    try {
-      auditService.publish(new RateLimitExceeded(
-          at, scope, subjectId, limit, window, observed));
-    } catch (RuntimeException ignored) {
-      // sinks must not block rate-limiting decisions
-    }
+    // sinks must not block rate-limiting decisions; SafeAuditPublisher reports a failure (ER33)
+    audit.publish(auditService, () -> new RateLimitExceeded(
+        at, scope, subjectId, limit, window, observed));
   }
 }

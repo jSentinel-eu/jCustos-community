@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.lifecycle;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
@@ -253,5 +254,20 @@ class CredentialLifecycleServiceTest {
     String text = ev.toString();
     assertFalse(text.contains("encoded-v0"));
     assertTrue(text.contains("alice"));
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink leaves exactly one audit/sink-failure WARN naming CredentialStatusChanged")
+  void auditFailureIsReported() {
+    InMemoryCredentialStore store = storeWithAlice(CredentialStatus.ACTIVE);
+    CredentialLifecycleService svc = new CredentialLifecycleService(
+        store, AuditSinkFailureProbe.throwingSink(), FIXED);
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> svc.transition(
+        "alice", CredentialStatus.ACTIVE, CredentialStatus.LOCKED, "reason-er33"));
+
+    assertInstanceOf(CredentialUpdateResult.Updated.class, captured.result());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "CredentialStatusChanged",
+        "CredentialLifecycleService", "alice", "reason-er33");
   }
 }

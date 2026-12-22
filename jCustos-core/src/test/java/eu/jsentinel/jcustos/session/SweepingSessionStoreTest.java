@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.session;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -232,5 +233,22 @@ class SweepingSessionStoreTest {
     List<SessionRecord> all = store.findAll();
 
     assertEquals(SessionStatus.EXPIRED, all.get(0).status());
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink leaves exactly one audit/sink-failure WARN naming SessionExpired")
+  void auditFailureIsReported() {
+    InMemorySessionStore inner = new InMemorySessionStore();
+    inner.save(activeSession("sid-er33", "heidi-er33", LOGIN));
+    Instant later = LOGIN.plus(Duration.ofDays(1));
+    SweepingSessionStore store = new SweepingSessionStore(
+        inner, policy(fixed(later)), Duration.ofDays(30), fixed(later),
+        AuditSinkFailureProbe.throwingSink());
+
+    var captured = AuditSinkFailureProbe.captureStdErr(store::findAll);
+
+    assertEquals(SessionStatus.EXPIRED, captured.result().get(0).status());
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "SessionExpired",
+        "SweepingSessionStore", "heidi-er33", "sid-er33");
   }
 }

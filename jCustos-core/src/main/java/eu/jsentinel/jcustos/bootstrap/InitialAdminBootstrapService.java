@@ -19,8 +19,7 @@ package eu.jsentinel.jcustos.bootstrap;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.BootstrapAdminCreated;
 import eu.jsentinel.jcustos.audit.BootstrapTokenRejected;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 
@@ -59,6 +58,8 @@ public final class InitialAdminBootstrapService implements HasLogger {
   private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9._-]{1,64}");
 
   private final BootstrapStateTracker stateService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(InitialAdminBootstrapService.class);
   private final BootstrapTokenStore tokenStore;
   private final AdministratorAccountStore administratorStore;
   private final PasswordHashingService passwordHashingService;
@@ -193,20 +194,12 @@ public final class InitialAdminBootstrapService implements HasLogger {
   }
 
   private void auditAdminCreated(String username) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new BootstrapAdminCreated(Instant.now(clock), username, null));
-    } catch (RuntimeException ignored) {
-      // never block bootstrap because the audit sink failed
-    }
+    // never block bootstrap because the audit sink failed - but report it (ER33); null resolves
+    // JCustosServiceResolver.securityAuditService() on every call
+    audit.publish(null, () -> new BootstrapAdminCreated(Instant.now(clock), username, null));
   }
 
   private void auditTokenRejected(String reason) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new BootstrapTokenRejected(Instant.now(clock), reason, null));
-    } catch (RuntimeException ignored) {
-      // never block bootstrap because the audit sink failed
-    }
+    audit.publish(null, () -> new BootstrapTokenRejected(Instant.now(clock), reason, null));
   }
 }

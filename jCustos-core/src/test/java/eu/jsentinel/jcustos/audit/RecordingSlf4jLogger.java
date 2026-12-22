@@ -43,6 +43,8 @@ public class RecordingSlf4jLogger extends AbstractLogger {
 
   public final List<String> messages = new ArrayList<>();
   public final List<Level> levels = new ArrayList<>();
+  /** ER33: the throwable handed to each call, {@code null} where none was. */
+  public final List<Throwable> throwables = new ArrayList<>();
 
   /** SB67: whether {@code INFO} (and the finer levels) are enabled. */
   public volatile boolean infoEnabled = true;
@@ -64,6 +66,7 @@ public class RecordingSlf4jLogger extends AbstractLogger {
   protected void handleNormalizedLoggingCall(Level level, Marker marker,
       String messagePattern, Object[] arguments, Throwable throwable) {
     levels.add(level);
+    throwables.add(throwable);
     messages.add(arguments == null || arguments.length == 0
         ? messagePattern
         : MessageFormatter.basicArrayFormat(messagePattern, arguments));

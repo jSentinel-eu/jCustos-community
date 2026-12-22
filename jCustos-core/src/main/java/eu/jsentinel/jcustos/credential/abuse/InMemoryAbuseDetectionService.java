@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.net.AddressBucket;
@@ -183,7 +184,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Auditing is best-effort: block / step-up / delay decisions are
  * published as {@link RateLimitExceeded} events with the attempt type and the
  * dimension of the decision in the {@code scope} field
- * ({@code ATTEMPTTYPE/DIMENSION}). Sink failures are swallowed (CWE-778).</p>
+ * ({@code ATTEMPTTYPE/DIMENSION}). A failing sink never changes a decision; since 00.87.00 it is
+ * no longer swallowed without a trace but counted and logged as WARN {@code audit/sink-failure}
+ * through a {@link SafeAuditPublisher} (ER33, CWE-778).</p>
  *
  * <p>Audited at most once a second per counter and kind of decision (since 00.84.20,
  * RF11 follow-up, CWE-779): until then every evaluation with such a decision published
@@ -345,6 +348,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
 
   private final AbuseLimitsPolicy policy;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(InMemoryAbuseDetectionService.class);
   private final int maxEntries;
   private final SubjectKeyCanonicalizer canonicalizer;
   /** Serialises every access to {@link #counters} (SB03); held for O(log n) work only. */
@@ -854,11 +859,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (phase == null) {
       return;
     }
-    try {
-      auditService.publish(phase.event());
-    } catch (RuntimeException ignored) {
-      // Audit failure must not block the decision (CWE-778).
-    }
+    // Audit failure must not block the decision; SafeAuditPublisher reports it (CWE-778, ER33).
+    audit.publish(auditService, phase::event);
     logger().warn("{}: all {} tracked abuse counters are live blocks or attempts in flight; "
             + "attempts on further keys are blocked until {} at the latest.",
         CAPACITY_EXCEEDED_CODE, maxEntries, phase.firstRoomAt());
@@ -1274,17 +1276,14 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
     if (limit == null || threshold <= 0) {
       return;
     }
-    try {
-      auditService.publish(new RateLimitExceeded(
-          at,
-          attemptType.name() + "/" + dimension.name(),
-          subjectId,
-          threshold,
-          limit.window(),
-          decisions));
-    } catch (RuntimeException ignored) {
-      // Audit failure must not block the decision (CWE-778).
-    }
+    // Audit failure must not block the decision; SafeAuditPublisher reports it (CWE-778, ER33).
+    audit.publish(auditService, () -> new RateLimitExceeded(
+        at,
+        attemptType.name() + "/" + dimension.name(),
+        subjectId,
+        threshold,
+        limit.window(),
+        decisions));
   }
 
   /**

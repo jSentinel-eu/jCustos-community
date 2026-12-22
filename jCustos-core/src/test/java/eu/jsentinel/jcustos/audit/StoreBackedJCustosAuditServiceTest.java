@@ -26,6 +26,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -97,6 +98,53 @@ class StoreBackedJCustosAuditServiceTest {
     }
     @Override public List<AuditEnvelope> query(TenantId tenant, AuditQuery query) {
       return List.of();
+    }
+    @Override public int purgeOlderThan(Instant cutoff) { return 0; }
+  }
+
+  @Test
+  @DisplayName("ER33: a store that fails on query is logged at WARN and the answer is empty")
+  void queryKeepsTheNeverThrowContract() {
+    RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
+    StoreBackedJCustosAuditService service = new StoreBackedJCustosAuditService(
+        new QueryFailingAuditEventStore(), TenantId.DEFAULT, logger);
+
+    List<AuditEvent> answer = service.query(AuditQuery.forSubject(QUERIED_SUBJECT));
+
+    assertEquals(List.of(), answer);
+    String line = logger.firstMessage();
+    assertEquals(Level.WARN, logger.levels.getFirst());
+    assertTrue(line.startsWith(StoreBackedJCustosAuditService.STORE_QUERY_FAILURE_CODE + ":"), line);
+    assertTrue(line.contains(QueryFailingAuditEventStore.class.getName()), line);
+    assertTrue(line.endsWith("(" + IllegalStateException.class.getName() + ")"), line);
+    // ER33-D1 (CWE-532): the store echoes the bound subject filter in its message, as a JDBC or
+    // Eclipse-Store store may; neither the message nor the stack trace reaches the log
+    assertFalse(line.contains(QueryFailingAuditEventStore.MESSAGE_PREFIX), line);
+    assertFalse(line.contains(QUERIED_SUBJECT), line);
+    assertNull(logger.throwables.getFirst(), "no throwable, so no stack trace with the message");
+    // the premise: the store's message does carry the subject
+    IllegalStateException echoed = assertThrows(IllegalStateException.class,
+        () -> new QueryFailingAuditEventStore().query(TenantId.DEFAULT,
+            AuditQuery.forSubject(QUERIED_SUBJECT)));
+    assertTrue(echoed.getMessage().contains(QUERIED_SUBJECT), echoed.getMessage());
+    // a null query is still a caller error
+    assertThrows(NullPointerException.class, () -> service.query(null));
+  }
+
+  private static final String QUERIED_SUBJECT = "alice-er33-query";
+
+  /**
+   * Hand-written store double whose read side fails and echoes the query - with its subject
+   * filter - in the exception message (no mock framework).
+   */
+  private static final class QueryFailingAuditEventStore implements AuditEventStore {
+    static final String MESSAGE_PREFIX = "simulated query failure for ";
+
+    @Override public AuditEnvelope append(TenantId tenant, AuditEvent event) {
+      return new InMemoryAuditEventStore().append(tenant, event);
+    }
+    @Override public List<AuditEnvelope> query(TenantId tenant, AuditQuery query) {
+      throw new IllegalStateException(MESSAGE_PREFIX + query);
     }
     @Override public int purgeOlderThan(Instant cutoff) { return 0; }
   }

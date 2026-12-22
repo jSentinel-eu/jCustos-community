@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.audit.ApiKeyDenied;
 import eu.jsentinel.jcustos.audit.ApiKeyUsed;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -28,6 +29,8 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -38,6 +41,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -245,5 +249,64 @@ class ApiKeyAuthenticationServiceTest {
     final List<AuditEvent> published = new ArrayList<>();
     @Override public void publish(AuditEvent event) { published.add(event); }
     @Override public List<AuditEvent> query(AuditQuery query) { return List.copyOf(published); }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink leaves exactly one audit/sink-failure WARN naming ApiKeyUsed")
+  void auditFailureIsReported() {
+    InMemoryApiKeyStore store = new InMemoryApiKeyStore();
+    FakeHasher hasher = new FakeHasher();
+    ApiKeyRecord record = seed(store, hasher, "plain-er33", "key-er33");
+    ApiKeyAuthenticationService service = new ApiKeyAuthenticationService(
+        store, hasher, AuditSinkFailureProbe.throwingSink(), TenantId.DEFAULT,
+        fixed(T0.plusSeconds(60)));
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> service.authenticate("plain-er33"));
+
+    assertTrue(captured.result().isPresent(), "audit failure must not turn success into denial");
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "ApiKeyUsed",
+        "ApiKeyAuthenticationService", ALICE.value(), "key-er33", record.keyHash());
+  }
+
+  @Test
+  @DisplayName("ER33: a failing markUsed keeps the success and leaves one WARN with a hash prefix only")
+  void markUsedFailureIsReported() {
+    InMemoryApiKeyStore real = new InMemoryApiKeyStore();
+    FakeHasher hasher = new FakeHasher();
+    ApiKeyRecord record = seed(real, hasher, "plain-er33", "key-er33");
+    // JDK dynamic proxy over the real store: only markUsed fails
+    ApiKeyStore store = (ApiKeyStore) Proxy.newProxyInstance(
+        ApiKeyStore.class.getClassLoader(), new Class<?>[]{ApiKeyStore.class},
+        (proxy, method, args) -> {
+          if (method.getName().equals("markUsed")) {
+            // a store that echoes the hash in its message
+            throw new IllegalStateException("store offline for " + args[0]);
+          }
+          try {
+            return method.invoke(real, args);
+          } catch (InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+    CollectingAuditService audit = new CollectingAuditService();
+    ApiKeyAuthenticationService service = new ApiKeyAuthenticationService(
+        store, hasher, audit, TenantId.DEFAULT, fixed(T0.plusSeconds(60)));
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> service.authenticate("plain-er33"));
+
+    assertTrue(captured.result().isPresent(), "a markUsed failure must not deny the key");
+    assertEquals(1, audit.published.size(), "ApiKeyUsed is still audited");
+    var lines = AuditSinkFailureProbe.linesWith(captured.stderr(),
+        ApiKeyAuthenticationService.MARK_USED_FAILED_CODE);
+    assertEquals(1, lines.size(), captured.stderr());
+    String line = lines.getFirst();
+    assertTrue(line.contains("WARN"), line);
+    assertTrue(line.contains(record.keyHash().substring(0,
+        ApiKeyAuthenticationService.HASH_PREFIX_LENGTH) + "..."), line);
+    assertTrue(line.endsWith(IllegalStateException.class.getName()), line);
+    assertFalse(line.contains("store offline"), "ER33-D1, no exception message: " + line);
+    assertFalse(line.contains(record.keyHash()), "never the full hash: " + line);
+    assertFalse(line.contains(ALICE.value()), line);
+    assertFalse(line.contains("key-er33"), line);
   }
 }

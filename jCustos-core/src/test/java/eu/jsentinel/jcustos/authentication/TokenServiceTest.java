@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.authentication;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditSinkFailureProbe;
 import eu.jsentinel.jcustos.audit.CredentialVerificationFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.TokenRotated;
@@ -471,5 +472,22 @@ class TokenServiceTest {
     final List<AuditEvent> published = new ArrayList<>();
     @Override public void publish(AuditEvent event) { published.add(event); }
     @Override public List<AuditEvent> query(AuditQuery query) { return List.copyOf(published); }
+  }
+
+  @Test
+  @DisplayName("ER33: a failing sink on rotation leaves exactly one audit/sink-failure WARN naming TokenRotated")
+  void auditFailureOnRotationIsReported() {
+    FakeHasher hasher = new FakeHasher();
+    TokenService service = new TokenService(
+        new InMemoryRefreshTokenStore(), hasher, AuditSinkFailureProbe.throwingSink(),
+        TenantId.DEFAULT, steppingClock(T0, Duration.ofSeconds(1)), sequentialSource("t-"),
+        Duration.ofMinutes(15), Duration.ofDays(30));
+    TokenService.TokenPair pair = service.issue(ALICE);
+
+    var captured = AuditSinkFailureProbe.captureStdErr(() -> service.rotate(pair.refreshToken()));
+
+    assertTrue(captured.result().isPresent(), "the rotation is unaffected by the sink");
+    AuditSinkFailureProbe.assertOneSinkFailure(captured.stderr(), "TokenRotated", "TokenService",
+        ALICE.value(), hasher.hash(pair.refreshToken().toCharArray()));
   }
 }

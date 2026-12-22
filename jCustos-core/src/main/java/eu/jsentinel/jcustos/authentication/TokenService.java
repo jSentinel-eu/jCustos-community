@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.authentication;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.audit.TokenRotated;
 import eu.jsentinel.jcustos.audit.CredentialVerificationFailed;
@@ -214,6 +215,8 @@ public final class TokenService implements HasLogger {
   private final Duration refreshTtl;
   /** Asked before a pair is issued or rotated (SB08); allow-all by default. */
   private final SubjectSignInGate signInGate;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(TokenService.class);
 
   /**
    * Convenience constructor: tenant {@link TenantId#DEFAULT},
@@ -640,11 +643,8 @@ public final class TokenService implements HasLogger {
   }
 
   private void publishRefusal(Instant at, String subjectId, InternalAuditEventType type) {
-    try {
-      auditService.publish(new CredentialVerificationFailed(at, subjectId, null, type));
-    } catch (RuntimeException ignored) {
-      // sinks must not block the refusal
-    }
+    // sinks must not block the refusal; SafeAuditPublisher reports a failure (ER33)
+    audit.publish(auditService, () -> new CredentialVerificationFailed(at, subjectId, null, type));
   }
 
   /**
@@ -745,11 +745,8 @@ public final class TokenService implements HasLogger {
 
   private void publishRotated(Instant at, String subjectId,
                               String oldHash, String newHash) {
-    try {
-      auditService.publish(new TokenRotated(at, subjectId, oldHash, newHash));
-    } catch (RuntimeException ignored) {
-      // sinks must not block rotation
-    }
+    // sinks must not block rotation; SafeAuditPublisher reports a failure (ER33)
+    audit.publish(auditService, () -> new TokenRotated(at, subjectId, oldHash, newHash));
   }
 
   private static Duration requirePositive(Duration d, String name) {

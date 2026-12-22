@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.action;
 
 import eu.jsentinel.jcustos.audit.ActionDenied;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -50,6 +51,8 @@ public final class StaticActionAuthorizationService<U> implements ActionAuthoriz
 
   private final AuthorizationService<U> authorizationService;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(StaticActionAuthorizationService.class);
   private final SubjectIdResolver<U> subjectIdResolver;
 
   /**
@@ -121,15 +124,10 @@ public final class StaticActionAuthorizationService<U> implements ActionAuthoriz
   }
 
   private void auditDenied(U subject, String actionName) {
-    JCustosAuditService sink = auditService != null
-        ? auditService
-        : JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new ActionDenied(
-          Instant.now(Clock.systemUTC()), subjectIdOf(subject), actionName));
-    } catch (RuntimeException auditFailure) {
-      // never block the AccessDeniedException because the audit sink failed
-    }
+    // never block the AccessDeniedException because the audit sink failed - but report it
+    // (ER33); a null audit service resolves the registered one on every call
+    audit.publish(auditService, () -> new ActionDenied(
+        Instant.now(Clock.systemUTC()), subjectIdOf(subject), actionName));
   }
 
   /**

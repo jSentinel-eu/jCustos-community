@@ -19,7 +19,10 @@ package eu.jsentinel.jcustos.logout;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 
@@ -41,8 +44,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * notification out to every registered {@link LogoutListener}, and
  * emits a {@link LogoutPerformed} audit event per logged-out session.
  * <p>
- * Listener exceptions are swallowed — a misbehaving listener cannot
- * block the logout flow.
+ * Listener exceptions are caught — a misbehaving listener cannot
+ * block the logout flow. Since 00.87.00 they are logged as WARN
+ * {@value #LISTENER_FAILED} with the listener class, the exception class and
+ * the number of listener failures so far, without the subject id - at most
+ * once per {@link SafeAuditPublisher#WARNING_INTERVAL} and service, because
+ * any authenticated user can trigger a logout (CWE-779); a failing audit sink is reported through a
+ * {@link SafeAuditPublisher} as {@code audit/sink-failure} (ER33, CWE-778).
+ * A listener that throws may not have ended the session it was told about.
  *
  * <p><strong>This class ends no session itself (SB26, CWE-613, CWE-778).</strong> For
  * {@link LogoutScope#AllSessionsOfSubject} it only clears the registry and notifies the
@@ -71,12 +80,28 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    */
   public static final String ALL_SESSIONS_WITHOUT_REGISTRY = "logout/all-sessions-without-registry";
 
+  /**
+   * Key of the warning logged when a {@link LogoutListener} throws (ER33, CWE-778).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LISTENER_FAILED = "logout/listener-failed";
+
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
   private final SubjectSessionRegistry registry;
   private final JCustosAuditService auditService;
   private final List<LogoutListener> listeners = new CopyOnWriteArrayList<>();
   private final AtomicBoolean emptyLogoutReported = new AtomicBoolean();
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(SubjectClearingLogoutService.class);
+  /**
+   * ER33 (CWE-779): any authenticated user can trigger a logout, so a permanently broken
+   * listener must not write one line per listener, session and logout.
+   */
+  private final RateLimitedWarning listenerWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
 
   /**
    * Constructs a logout service that only clears the subject store;
@@ -166,7 +191,12 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
       try {
         listener.onLogout(subjectId, sessionId, scope);
       } catch (RuntimeException listenerFailure) {
-        // never block the logout because a listener threw
+        // never block the logout because a listener threw - but say so (ER33). SB26: no
+        // subject id, and no exception message, which may carry it.
+        listenerWarnings.occurred(failed -> HasLogger.staticLogger().warn("{}: LogoutListener {}"
+                + " threw on a {} logout ({} listener failure(s) so far); the session it was told"
+                + " about may still be live: {}", LISTENER_FAILED,
+            listener.getClass().getName(), scope, failed, listenerFailure.getClass().getName()));
       }
     }
   }
@@ -182,17 +212,11 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   }
 
   private void audit(SubjectId subjectId, String sessionId, LogoutScope scope) {
-    JCustosAuditService sink = auditService != null
-        ? auditService
-        : JCustosServiceResolver.securityAuditService();
-    try {
-      // JS-SEC-117 (CWE-532): listeners need the session id to end the session; the audit
-      // event gets its reference only.
-      sink.publish(new LogoutPerformed(
-          Instant.now(Clock.systemUTC()), subjectId.value(), SessionRef.ofNullable(sessionId), scope));
-    } catch (RuntimeException auditFailure) {
-      // never block the logout because the audit sink failed
-    }
+    // JS-SEC-117 (CWE-532): listeners need the session id to end the session; the audit
+    // event gets its reference only. Never block the logout because the audit sink failed;
+    // SafeAuditPublisher reports it (ER33). A null audit service resolves the registered one.
+    audit.publish(auditService, () -> new LogoutPerformed(
+        Instant.now(Clock.systemUTC()), subjectId.value(), SessionRef.ofNullable(sessionId), scope));
   }
 
   @Override

@@ -26,6 +26,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.CredentialStatusChanged;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Owns the lifecycle of stored credentials and the rules for moving
@@ -140,6 +142,8 @@ public final class CredentialLifecycleService implements HasLogger {
 
   private final CredentialStore store;
   private final JCustosAuditService auditService;
+  /** ER33 (CWE-778): a failing sink is reported, not dropped without a trace. */
+  private final SafeAuditPublisher audit = new SafeAuditPublisher(CredentialLifecycleService.class);
   private final Clock clock;
   /** Called after a transition to DISABLED, LOCKED or COMPROMISED (SB08); no-op by default. */
   private final CredentialChangeListener changeListener;
@@ -303,7 +307,7 @@ public final class CredentialLifecycleService implements HasLogger {
       result = store.updateStatusIfCurrent(username, expected, target, when);
     }
     if (result instanceof CredentialUpdateResult.Updated updated) {
-      safePublish(new CredentialStatusChanged(
+      safePublish(() -> new CredentialStatusChanged(
           when, username, expected, target, reason));
       // the stored spelling, so a listener keys on the account the store knows
       String account = updated.newRecord().username();
@@ -384,12 +388,11 @@ public final class CredentialLifecycleService implements HasLogger {
         || links.statusBeforeReset(username).orElse(null) != CredentialStatus.COMPROMISED;
   }
 
-  private void safePublish(CredentialStatusChanged event) {
-    try {
-      auditService.publish(event);
-    } catch (RuntimeException ignored) {
-      // Never let audit failure block a security-critical transition.
-    }
+  private void safePublish(Supplier<CredentialStatusChanged> event) {
+    // Never let audit failure block a security-critical transition - but report it (ER33). The
+    // event is built inside the guard: a constructor that rejects a field cannot skip the
+    // retirement of reset links and the shutdown notification that follow the publication.
+    audit.publish(auditService, event);
   }
 
   private static Map<CredentialStatus, Set<CredentialStatus>> buildAllowedTransitions() {
