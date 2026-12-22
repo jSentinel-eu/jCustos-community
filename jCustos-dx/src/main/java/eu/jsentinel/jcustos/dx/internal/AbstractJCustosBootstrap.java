@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.authentication.PasswordHasher;
 import eu.jsentinel.jcustos.authentication.Pbkdf2PasswordHasher;
 import eu.jsentinel.jcustos.authentication.TokenService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
+import eu.jsentinel.jcustos.authorization.api.JCustosContext;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
@@ -76,6 +77,8 @@ import eu.jsentinel.jcustos.dx.bootstrap.PolicyBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.RoleBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SecurityKeyBootstrap;
+import eu.jsentinel.jcustos.dx.diagnostics.OAuth2DiagnosticState;
+import eu.jsentinel.jcustos.dx.diagnostics.OidcDiagnosticState;
 import eu.jsentinel.jcustos.dx.diagnostics.SecurityKeyDiagnosticCodes;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
@@ -276,6 +279,91 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   public JCustosRuntime install() {
     throw new UnsupportedOperationException(
         "install() must be overridden by an adapter-specific bootstrap class");
+  }
+
+  /**
+   * ER46 (CWE-665): runs an adapter's {@code install()} body as a transaction. Several checks
+   * of the body read state the body has already published - the deny-by-default flag, an
+   * installed origin guard - so the findings cannot all be collected before the first
+   * publication. Instead, everything the body may change process-wide is captured first and
+   * put back when the body throws, so a refused start
+   * ({@link eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException} in
+   * {@code STRICT}, an extension that refuses in any mode, or any other
+   * {@link RuntimeException}) leaves the JVM as it found it, not half configured:
+   * <ul>
+   *   <li>every slot of the default {@link JCustosContext} behind
+   *       {@link JCustosServiceResolver} ({@link JCustosContext#snapshot()}) - authentication,
+   *       authorisation, audit, session policy, deny-by-default, hashers, registries, route
+   *       names, propagation and the JWT validator;</li>
+   *   <li>the bundle registered with {@link WebAuthnServices#register} and the diagnostic
+   *       holders the base publishes ({@link OAuth2DiagnosticState},
+   *       {@link OidcDiagnosticState}, {@link SecurityKeyCheckInputs});</li>
+   *   <li>the adapter's own holders, through {@link #captureAdapterState()}.</li>
+   * </ul>
+   * A restore that fails itself is attached to the thrown exception as suppressed; the other
+   * holders are restored all the same. Not undone: entries added to a registry instance that
+   * existed before {@code install()} (a policy or resource resolver registered into an
+   * application's own registry), and whatever a
+   * {@link eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapExtension} publishes on its own.
+   * The rollback does not close the window between a publication and the throw: requests must
+   * not be served before {@code install()} has returned.
+   *
+   * @param body the adapter's install body; non-null
+   * @return the runtime the body returned
+   * @since 00.87.00
+   */
+  protected final JCustosRuntime installAtomically(Supplier<JCustosRuntime> body) {
+    Objects.requireNonNull(body, "body");
+    List<Runnable> restorers = new ArrayList<>();
+    restorers.add(captureAdapterState());
+    JCustosContext context = JCustosServiceResolver.current();
+    JCustosContext.Snapshot contextState = context.snapshot();
+    restorers.add(() -> context.restore(contextState));
+    WebAuthnServices webAuthn = WebAuthnServices.registered().orElse(null);
+    restorers.add(() -> {
+      if (webAuthn == null) {
+        WebAuthnServices.clearRegistration();
+      } else {
+        WebAuthnServices.register(webAuthn);
+      }
+    });
+    OAuth2DiagnosticState.Snapshot oauth2 = OAuth2DiagnosticState.current().orElse(null);
+    restorers.add(() -> OAuth2DiagnosticState.publish(oauth2));
+    OidcDiagnosticState.Snapshot oidc = OidcDiagnosticState.current().orElse(null);
+    restorers.add(() -> OidcDiagnosticState.publish(oidc));
+    SecurityKeyCheckInputs.Snapshot keyInputs = SecurityKeyCheckInputs.current().orElse(null);
+    restorers.add(() -> {
+      if (keyInputs == null) {
+        SecurityKeyCheckInputs.reset();
+      } else {
+        SecurityKeyCheckInputs.publish(keyInputs);
+      }
+    });
+    try {
+      return body.get();
+    } catch (RuntimeException refused) {
+      for (Runnable restorer : restorers) {
+        try {
+          restorer.run();
+        } catch (RuntimeException restoreFailure) {
+          refused.addSuppressed(restoreFailure);
+        }
+      }
+      throw refused;
+    }
+  }
+
+  /**
+   * ER46: captures the process-wide holders an adapter publishes into beyond the shared ones
+   * {@link #installAtomically(Supplier)} captures itself, and returns what puts them back. Called
+   * once, before the install body runs; the returned action runs only when the body throws.
+   * The default captures nothing.
+   *
+   * @return the action that restores the captured holders; non-null
+   * @since 00.87.00
+   */
+  protected Runnable captureAdapterState() {
+    return () -> { };
   }
 
   /**

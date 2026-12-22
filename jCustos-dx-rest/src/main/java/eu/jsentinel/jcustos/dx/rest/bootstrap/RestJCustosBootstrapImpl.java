@@ -19,6 +19,8 @@ import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
+import eu.jsentinel.jcustos.rest.RestDecisionContext;
+import eu.jsentinel.jcustos.rest.RestDecisionMapping;
 import eu.jsentinel.jcustos.rest.RestOriginGuard;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestSessionRevocation;
@@ -95,6 +97,16 @@ final class RestJCustosBootstrapImpl
   static final String CODE_CREDENTIALED_CORS_ORIGIN_NOT_ACCEPTED =
       "rest/credentialed-cors-origin-not-accepted";
 
+  /**
+   * ER46 (CWE-665): {@code .cors(...)} differs from the configuration already published in the
+   * process-global {@link RestCorsContext}. ERROR, and the start is refused in every mode with
+   * {@link JCustosBootstrapException}; until 00.87.00 the holder's {@link IllegalStateException}
+   * escaped after most of the configuration was published.
+   *
+   * @since 00.87.00
+   */
+  static final String CODE_CORS_CONFLICTING_CONFIGURATION = "cors/conflicting-configuration";
+
   /** CORS origin values that are no origin; {@code cors/wildcard-with-credentials} reports them. */
   private static final String CORS_WILDCARD = "*";
   private static final String CORS_NULL_ORIGIN = "null";
@@ -114,6 +126,8 @@ final class RestJCustosBootstrapImpl
   private RestOpenApiMetadata openApiMetadata;
   private RestOriginGuard originGuard;
   private boolean installed;
+  /** ER46: whether this install published {@link #corsConfiguration}, for the rollback. */
+  private boolean corsPublished;
 
   @Override
   public RestJCustosBootstrap subjectResolver(RestSubjectResolver resolver) {
@@ -502,12 +516,110 @@ final class RestJCustosBootstrapImpl
     }
   }
 
+  /**
+   * Installs the configuration. ER46 (CWE-665): the body runs through
+   * {@link #installAtomically}, so a refused start - the {@code STRICT} gate, an extension that
+   * refuses, a conflicting CORS configuration ({@value #CODE_CORS_CONFLICTING_CONFIGURATION}) -
+   * restores every process-wide holder it published into, the REST ones included
+   * ({@link #captureAdapterState()}). Until 00.87.00 such a start left authentication,
+   * authorisation, audit, session policy, deny-by-default, decision mapper, session store,
+   * origin guard, CORS and OpenAPI metadata published behind the exception.
+   */
   @Override
   public JCustosRuntime install() {
     if (installed) {
       throw new IllegalStateException("install() may only be called once on the same builder");
     }
     installed = true;
+    return installAtomically(this::installOnce);
+  }
+
+  /**
+   * ER46: the REST holders {@code install()} publishes into - decision mapper, CORS
+   * configuration, OpenAPI metadata, origin guard and the session store of the revocation
+   * check (with its required-record flag) - captured so a refused start can put them back.
+   */
+  @Override
+  protected Runnable captureAdapterState() {
+    RestDecisionMapping mapper = RestDecisionContext.mapper().orElse(null);
+    RestCorsConfiguration cors = RestCorsContext.configuration().orElse(null);
+    RestOpenApiMetadata openApi = RestOpenApiContext.metadata().orElse(null);
+    RestOriginGuard guard = RestOriginGuard.installed().orElse(null);
+    SessionStore sessionStore = RestSessionRevocation.findSessionStore().orElse(null);
+    boolean recordRequired = RestSessionRevocation.isRecordRequired();
+    return () -> {
+      if (mapper == null) {
+        RestDecisionContext.reset();
+      } else {
+        RestDecisionContext.publish(mapper);
+      }
+      // only what this install published: a configuration another bootstrap published after
+      // the capture is not this install's to undo
+      if (corsPublished) {
+        RestCorsContext.reset();
+        if (cors != null) {
+          RestCorsContext.publish(cors);
+        }
+      }
+      RestOpenApiContext.reset();
+      if (openApi != null) {
+        RestOpenApiContext.publish(openApi);
+      }
+      if (guard == null) {
+        RestOriginGuard.reset();
+      } else {
+        RestOriginGuard.install(guard);
+      }
+      // only when it changed: registering a store forgets the records seen so far
+      if (RestSessionRevocation.findSessionStore().orElse(null) != sessionStore) {
+        RestSessionRevocation.useSessionStore(sessionStore);
+      }
+      RestSessionRevocation.requireRecord(recordRequired);
+    };
+  }
+
+  /**
+   * ER46: {@link RestCorsContext} is process-global and refuses a configuration that differs
+   * from the published one (R06). Checked before anything is published, and reported as
+   * {@value #CODE_CORS_CONFLICTING_CONFIGURATION} through {@link JCustosBootstrapException} in
+   * every mode - the documented exception of a refused start - instead of the holder's
+   * {@link IllegalStateException} halfway through {@code install()}. A configuration this
+   * bootstrap does not publish (the credentialed wildcard in {@code PRODUCTION}) does not
+   * conflict.
+   */
+  private void rejectConflictingCors() {
+    if (corsConfiguration == null || refusesCorsPublication()) {
+      return;
+    }
+    RestCorsContext.configuration()
+        .filter(published -> !published.equals(corsConfiguration))
+        .ifPresent(published -> {
+          throw new JCustosBootstrapException(List.of(conflictingCors()));
+        });
+  }
+
+  private static JCustosBootstrapWarning conflictingCors() {
+    return new JCustosBootstrapWarning(
+        Severity.ERROR,
+        CODE_CORS_CONFLICTING_CONFIGURATION,
+        "RestCorsContext already holds a different CORS configuration. The holder is "
+            + "process-global (one per JVM): two applications with different CORS "
+            + "configurations cannot share one JVM.",
+        "Run one bootstrap per JVM, pass the same .cors(...) configuration, or call "
+            + "RestCorsContext.reset() before an intentional re-initialisation.");
+  }
+
+  /**
+   * R15 (V00.76.10): in {@code PRODUCTION} a credentialed wildcard is reported, never
+   * published.
+   */
+  private boolean refusesCorsPublication() {
+    return corsConfiguration.isCredentialedWildcard()
+        && state.mode() == JCustosBootstrapMode.PRODUCTION;
+  }
+
+  private JCustosRuntime installOnce() {
+    rejectConflictingCors();
 
     List<RegisteredJCustosService> services = new ArrayList<>();
     List<JCustosBootstrapWarning> warnings = new ArrayList<>();
@@ -553,7 +665,7 @@ final class RestJCustosBootstrapImpl
     // JS-SEC-026: publish so the enforcing filter can pick it up. Until
     // V00.83 both values were recorded for diagnostics and never reached
     // RestAuthorizationFilter, which hard-wired its own mapper.
-    eu.jsentinel.jcustos.rest.RestDecisionContext.publish(effectiveDecisionMapper);
+    RestDecisionContext.publish(effectiveDecisionMapper);
 
     // R05-Rest (V00.76.10): the shared per-concern sub-builder consumption is
     // hoisted into the base. REST symmetry is preserved inside the applyX
@@ -588,14 +700,19 @@ final class RestJCustosBootstrapImpl
       // above, mirroring how the JWKS trust-root is refused in PRODUCTION (R11).
       // STRICT throws on the ERROR below; DEVELOPMENT / COMMUNITY_DEFAULTS still
       // publish so local cross-origin testing keeps working with the warning.
-      boolean refusePublish = credentialedWildcard
-          && state.mode() == JCustosBootstrapMode.PRODUCTION;
-      if (refusePublish) {
+      if (refusesCorsPublication()) {
         services.add(new RegisteredJCustosService(
             RestCorsContext.class, RestCorsConfiguration.class,
             "bootstrap-cors-refused-credentialed-wildcard", false));
       } else {
-        RestCorsContext.publish(corsConfiguration);
+        try {
+          RestCorsContext.publish(corsConfiguration);
+          corsPublished = true;
+        } catch (IllegalStateException publishedMeanwhile) {
+          // ER46: another bootstrap published a different configuration after the check above
+          warnings.add(conflictingCors());
+          throw new JCustosBootstrapException(warnings);
+        }
         services.add(new RegisteredJCustosService(
             RestCorsContext.class, RestCorsConfiguration.class,
             "bootstrap-cors", false));

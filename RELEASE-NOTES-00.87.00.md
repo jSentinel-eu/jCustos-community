@@ -81,6 +81,16 @@ deploy.
 | Eclipse-Store session store | `EclipseStoreJCustosStorage.sessionStore()` still returns a new view on every call; views onto the same storage are now `equals`, so an application that passes `storage.sessionStore()` to each bootstrap is not refused as a conflict. |
 | Tests | `VaadinHolderConflictBootstrapTest` (`jCustos-dx-vaadin`) runs two real `install()` calls with two in-memory session stores in one JVM: the second fails, the first store stays visible through `VaadinSessionRevocation.findSessionStore()`, the requirement and the login route stay; the same configuration twice and a re-init after `reset()` succeed; route hints and a store registered by hand are covered as well. `VaadinHolderConflictTest`, `VaadinSessionRevocationStoreConflictTest` and `LoginListenersCacheTest` cover the holders directly, `EclipseStoreSessionStoreViewEqualityTest` the equality of the store views. |
 
+### A refused bootstrap leaves no process-wide state behind (ER46, decisions ER46-D1 and ER46-D2)
+
+| Area | Change |
+|---|---|
+| `RestSecurity.bootstrap().install()` (CWE-665) | Runs as a transaction. When it throws - the `STRICT` gate, a `JCustosBootstrapExtension` that refuses the start, or any other `RuntimeException` - it puts back every process-wide holder it published into: the services and flags of `JCustosServiceResolver` (authentication, authorisation, audit, session policy, deny-by-default, hashers, registries, route names, propagation, JWT validator), the `WebAuthnServices` registration, the OAuth2, OIDC and security-key diagnostic holders, and the REST holders `RestDecisionContext`, `RestCorsContext`, `RestOpenApiContext`, `RestOriginGuard` and `RestSessionRevocation` (store and required-record flag). Until now a refused `STRICT` start left a half-configured JVM behind the exception: the decision mapper was published, the authentication service replaced, deny-by-default switched on. A failing restore is attached to the thrown exception as suppressed. Not undone: policies or resource resolvers registered into a registry instance that existed before `install()`, and what an extension publishes on its own. The rollback does not close the window between a publication and the throw - requests must not be served before `install()` has returned. |
+| CORS conflict | A `.cors(...)` configuration that differs from the one already published in the process-global `RestCorsContext` is now checked before anything is published and refused in every mode with `JCustosBootstrapException` carrying the ERROR finding `cors/conflicting-configuration`, instead of the holder's `IllegalStateException` escaping halfway through `install()`. An equal configuration is still accepted; the credentialed wildcard that `PRODUCTION` does not publish does not conflict. `RestCorsContext.publish` itself still throws `IllegalStateException`. |
+| `JCustosContext.snapshot()` / `restore(Snapshot)` (new, experimental) | Capture and restore every slot of a context - the slots `resetAll()` clears. A snapshot is opaque, holds references rather than copies, and is restored only into the context it was taken from (`IllegalArgumentException` otherwise). `JCustosResetAllGuardTest` now also fails the build when a slot is added to the context without being captured. |
+| `AbstractJCustosBootstrap.installAtomically(Supplier)` / `captureAdapterState()` (internal) | The shared rollback template and the hook through which an adapter adds its own holders. The REST bootstrap uses it; the Vaadin and standalone bootstraps do not yet (SBK222, SBK237, SBK246). |
+| Tests | `RestStrictInstallRollbackTest` (`jCustos-dx-rest`) runs real bootstraps: a refused `STRICT` start with mapper, CORS, OpenAPI metadata, origin guard, session store, session policy and deny-by-default configured restores every holder to its prior value; a conflicting CORS configuration is refused with `JCustosBootstrapException` in every mode and changes nothing; an equal one is no conflict; a green `STRICT` start still publishes everything. `InstallAtomicallyTest` (`jCustos-dx`) covers the template over the shared configuration pass, including a failing restore. `JCustosResetAllGuardTest` gains three snapshot tests. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -99,6 +109,8 @@ maintainer's confirmation:
 | ER33-D1 (`8038db13`) | Does the WARN line of a failed audit publication carry the exception message? | (a) No, the exception class only; a sink may echo event values in its message |
 | ER43-D1 (`999f329c`) | Do the process-global Vaadin holders get the R06 conflict protection, or does the configuration move to the `VaadinContext`? | (a) Conflict protection in the process-global holders; R038 stays |
 | ER43-D2 (`8c4a9222`) | Does the Vaadin bootstrap report a holder conflict as an exception or as an ERROR finding? | (a) The holder's `IllegalStateException`, checked before any global state changes |
+| ER46-D1 (`21c302f8`) | How does `RestSecurity.bootstrap().install()` avoid leaving a half-configured JVM behind a refused start? | (a) Install as a transaction with rollback (snapshot and restore), not a two-phase plan |
+| ER46-D2 (`efadb8d6`) | Which exception refuses a conflicting CORS configuration in the REST bootstrap? | (b) `JCustosBootstrapException` with the ERROR finding `cors/conflicting-configuration`, in every mode |
 
 ## Upgrading
 
@@ -187,6 +199,18 @@ deploying, check:
   loader cannot hold different Vaadin configurations; deploy them with separate class loaders
   (the default of Jetty and Tomcat) or in separate JVMs. The public signatures are unchanged;
   the three `requireCompatible...` methods are additions. Wire formats are not affected.
+- **Refused REST bootstrap (ER46), behaviour change.** A `RestSecurity.bootstrap().install()`
+  that throws now restores the process-wide state it found, so code that relied on services or
+  holders published by a failed `install()` - typically a test that catches the
+  `JCustosBootstrapException` and then inspects `JCustosServiceResolver` or `RestDecisionContext` -
+  sees the values from before the call. A `.cors(...)` configuration that conflicts with the one
+  already in `RestCorsContext` is now refused with `JCustosBootstrapException`
+  (`cors/conflicting-configuration`) in every mode instead of `IllegalStateException`; both are
+  `RuntimeException`s, but a `catch (IllegalStateException ...)` around `install()` no longer
+  catches it - catch `JCustosBootstrapException` or `RuntimeException`. `RestCorsContext.publish`
+  called directly still throws `IllegalStateException`. Do not serve requests before `install()`
+  has returned. The public signatures are unchanged; `JCustosContext.snapshot()` and
+  `restore(Snapshot)` are additions.
 - **New audit event `BootstrapStateReset` (ER38), source change.** `AuditEvent` permits one more
   record. An exhaustive `switch` over `AuditEvent` without a `default` branch needs a case for
   `BootstrapStateReset`; the event carries no subject.

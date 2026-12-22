@@ -82,7 +82,18 @@ public final class SecurityKeyCheckInputs {
         : Optional.empty();
   }
 
-  /** Forgets the published inputs; for tests. */
+  /**
+   * ER46: the inputs published last, whichever bundle they belong to, so a refused
+   * {@code install()} can put them back.
+   *
+   * @return the published inputs, or empty
+   * @since 00.87.00
+   */
+  static Optional<Snapshot> current() {
+    return Optional.ofNullable(current);
+  }
+
+  /** Forgets the published inputs; for tests and the rollback of a refused {@code install()}. */
   public static void reset() {
     current = null;
   }

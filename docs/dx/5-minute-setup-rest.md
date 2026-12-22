@@ -185,6 +185,19 @@ for that logger, ideally on its own appender:
 `META-INF/services` count: the bootstrap lists them as
 `spi-registered` instead of reporting `missing-authentication-service`.
 
+A refused start leaves nothing behind (00.87.00, ER46). When `install()`
+throws - the STRICT gate, a `JCustosBootstrapExtension` that refuses, or a
+`.cors(...)` configuration that differs from the one already published in the
+process-global `RestCorsContext` (`cors/conflicting-configuration`, ERROR,
+refused in every mode with `JCustosBootstrapException`) - the bootstrap puts
+back everything it published: the services of `JCustosServiceResolver`,
+deny-by-default, the decision mapper, the session store of the revocation
+check, the origin guard, CORS and OpenAPI metadata. Two things are not undone:
+policies or resource resolvers registered into a registry instance the
+application created before `install()`, and what an extension publishes on its
+own. The values are visible while `install()` runs, so do not accept requests
+before it has returned.
+
 ## Programmatic health (V00.74.10)
 
 For a minimal `/health` REST handler, use the V00.74.10 tooling methods

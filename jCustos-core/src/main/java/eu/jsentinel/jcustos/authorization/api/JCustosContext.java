@@ -53,6 +53,9 @@ import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceLoader;
@@ -1681,6 +1684,121 @@ public final class JCustosContext {
     return Optional.ofNullable(outboundStrategies.get(name));
   }
 
+  // ── Snapshot / restore (ER46) ──────────────────────────────────
+
+  /**
+   * ER46 (CWE-665): captures every slot of this context - the same slots {@link #resetAll()}
+   * clears: cached SPI lookups, services installed through the setters, the remembered secure
+   * defaults, the route names, the deny-by-default flag, the token credential store, the
+   * {@link eu.jsentinel.jcustos.jwt.api.JwtValidator} and the registered
+   * {@link OutboundTokenStrategy outbound token strategies}.
+   * <p>
+   * A bootstrap takes a snapshot before it publishes anything and hands it to
+   * {@link #restore(Snapshot)} when it refuses to start, so a failed {@code install()} leaves
+   * the context as it found it instead of half configured. The JVM-wide warn-once flags of the
+   * Noop fallbacks are not state of this context and are neither captured nor restored.
+   * <p>
+   * The snapshot holds references, not copies: a service whose own state changes after the
+   * snapshot (a registry that receives further entries, for instance) is restored as the same
+   * instance, with that state. Taking and restoring a snapshot is not atomic across slots; it is
+   * meant for the bootstrap phase, before requests are served.
+   *
+   * @return a snapshot that only this context can restore; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Snapshot snapshot() {
+    List<Runnable> restorers = new ArrayList<>();
+    keep(restorers, authenticationServiceRef);
+    keep(restorers, authorizationServiceRef);
+    keep(restorers, auditServiceRef);
+    keep(restorers, actionAuthServiceRef);
+    keep(restorers, loginAttemptPolicyRef);
+    LoginAttemptPolicy keptDefaultedLoginAttemptPolicy = defaultedLoginAttemptPolicy;
+    restorers.add(() -> defaultedLoginAttemptPolicy = keptDefaultedLoginAttemptPolicy);
+    LoginAttemptConfigurationLoader keptLoaderOverride = loginAttemptConfigurationLoaderOverride;
+    restorers.add(() -> loginAttemptConfigurationLoaderOverride = keptLoaderOverride);
+    keep(restorers, sessionPolicyRef);
+    SessionPolicy<?> keptDefaultedSessionPolicy = defaultedSessionPolicy;
+    restorers.add(() -> defaultedSessionPolicy = keptDefaultedSessionPolicy);
+    keep(restorers, passwordHasherRef);
+    keep(restorers, credentialHashingServiceRef);
+    PasswordHashingService keptDefaultedCredentialHashingService = defaultedCredentialHashingService;
+    restorers.add(() -> defaultedCredentialHashingService = keptDefaultedCredentialHashingService);
+    keep(restorers, credentialAuditPublisherRef);
+    keep(restorers, logoutServiceRef);
+    keep(restorers, policyRegistryRef);
+    keep(restorers, resourceResolverRegistryRef);
+    keep(restorers, roleHierarchyRef);
+    keep(restorers, securityVersionStoreRef);
+    keep(restorers, subjectIdResolverRef);
+    keep(restorers, subjectIdResolverAbsent);
+    keep(restorers, subjectIdResolverAmbiguityRef);
+    keep(restorers, clientAddressResolverRef);
+    keep(restorers, correlationIdResolverRef);
+    keep(restorers, defaultedCorrelationIdResolverRef);
+    keep(restorers, correlationIdResolverAmbiguityRef);
+    keep(restorers, stepUpRouteNameRef);
+    keep(restorers, loginRouteNameRef);
+    keep(restorers, denyByDefaultRef);
+    keep(restorers, tokenCredentialStoreRef);
+    Map<String, OutboundTokenStrategy> keptStrategies = Map.copyOf(outboundStrategies);
+    restorers.add(() -> {
+      outboundStrategies.clear();
+      outboundStrategies.putAll(keptStrategies);
+    });
+    keep(restorers, jwtValidatorRef);
+    return new Snapshot(this, restorers);
+  }
+
+  /**
+   * ER46 (CWE-665): puts every slot of this context back to the value it had when
+   * {@code snapshot} was taken - see {@link #snapshot()}. A snapshot can be restored more than
+   * once.
+   *
+   * @param snapshot a snapshot taken from this context; non-null
+   * @throws IllegalArgumentException if {@code snapshot} was taken from another context
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public void restore(Snapshot snapshot) {
+    Objects.requireNonNull(snapshot, "snapshot");
+    if (snapshot.owner != this) {
+      throw new IllegalArgumentException(
+          "The snapshot was taken from another JCustosContext and cannot be restored here.");
+    }
+    snapshot.restorers.forEach(Runnable::run);
+  }
+
+  private static <T> void keep(List<Runnable> restorers, AtomicReference<T> slot) {
+    T kept = slot.get();
+    restorers.add(() -> slot.set(kept));
+  }
+
+  private static void keep(List<Runnable> restorers, AtomicBoolean slot) {
+    boolean kept = slot.get();
+    restorers.add(() -> slot.set(kept));
+  }
+
+  /**
+   * The state of a {@link JCustosContext} at one point in time, taken by
+   * {@link JCustosContext#snapshot()} and put back by {@link JCustosContext#restore(Snapshot)}.
+   * Opaque: it exposes no slot.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final class Snapshot {
+
+    private final JCustosContext owner;
+    private final List<Runnable> restorers;
+
+    private Snapshot(JCustosContext owner, List<Runnable> restorers) {
+      this.owner = owner;
+      this.restorers = List.copyOf(restorers);
+    }
+  }
+
   // ── Reset (for testing) ────────────────────────────────────────
 
   /**
@@ -1697,8 +1815,9 @@ public final class JCustosContext {
    * and deliberately survive a reset, so a reset does not repeat the
    * warnings.
    * <p>
-   * ER29 (CWE-459): a slot added to this class must be cleared here as well;
-   * {@code JCustosResetAllGuardTest} fails the build otherwise.
+   * ER29 (CWE-459): a slot added to this class must be cleared here as well - and, since
+   * 00.87.00 (ER46), captured by {@link #snapshot()}; {@code JCustosResetAllGuardTest} fails the
+   * build otherwise.
    */
   public void resetAll() {
     authenticationServiceRef.set(null);

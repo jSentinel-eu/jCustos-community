@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.authorization.api;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -78,6 +79,9 @@ import org.junit.jupiter.api.Test;
  *   <li>every process-wide mutable static of jCustos-core lives in one of those classes or is a
  *       documented exception ({@link #DELIBERATE_EXCEPTIONS}), so a new holder class cannot
  *       escape the reset unnoticed.</li>
+ *   <li>ER46 (CWE-665): every instance slot is put back by
+ *       {@link JCustosContext#restore(JCustosContext.Snapshot)}, so a slot added to the context
+ *       cannot escape the rollback of a refused bootstrap either.</li>
  * </ul>
  * A {@link ThreadLocal} static counts as mutable state too (exit review RF21): the reset clears
  * the calling thread's value - the correlation scope of {@link AuditCorrelation}, the header
@@ -277,6 +281,69 @@ class JCustosResetAllGuardTest {
   void contextResetAllClearsEveryInstanceSlot() throws ReflectiveOperationException {
     JCustosContext context = JCustosContext.createIsolated();
     fillResetAndCompare(context, context::resetAll);
+  }
+
+  @Test
+  @DisplayName("ER46: restore(snapshot()) puts back every instance slot a bootstrap may have changed")
+  void snapshotRestoresEveryInstanceSlot() throws ReflectiveOperationException {
+    JCustosContext context = JCustosContext.createIsolated();
+    List<Field> slots = instanceSlots();
+    for (Field slot : slots) {
+      fill(slot, context);
+    }
+    Map<Field, Object> filled = new LinkedHashMap<>();
+    for (Field slot : slots) {
+      filled.put(slot, snapshot(slot, context));
+    }
+
+    JCustosContext.Snapshot taken = context.snapshot();
+    context.resetAll();
+    context.restore(taken);
+
+    List<String> notRestored = new ArrayList<>();
+    for (Field slot : slots) {
+      if (!filled.get(slot).equals(snapshot(slot, context))) {
+        notRestored.add(slot.getName());
+      }
+    }
+    assertEquals(List.of(), notRestored,
+        "restore(snapshot()) does not put these JCustosContext slots back; capture them in "
+            + "JCustosContext.snapshot()");
+  }
+
+  @Test
+  @DisplayName("ER46: restoring a snapshot of the fresh state undoes what was set after it")
+  void snapshotOfTheFreshStateUndoesLaterChanges() throws ReflectiveOperationException {
+    JCustosContext context = JCustosContext.createIsolated();
+    JCustosContext fresh = new JCustosContext();
+    JCustosContext.Snapshot taken = context.snapshot();
+    List<Field> slots = instanceSlots();
+    for (Field slot : slots) {
+      fill(slot, context);
+    }
+
+    context.restore(taken);
+
+    List<String> leftOver = new ArrayList<>();
+    for (Field slot : slots) {
+      if (!snapshot(slot, fresh).equals(snapshot(slot, context))) {
+        leftOver.add(slot.getName());
+      }
+    }
+    assertEquals(List.of(), leftOver, "these slots keep the value set after the snapshot");
+  }
+
+  @Test
+  @DisplayName("ER46: a snapshot is restored only into the context it was taken from")
+  void snapshotOfAnotherContextIsRefused() {
+    JCustosContext one = JCustosContext.createIsolated();
+    JCustosContext other = JCustosContext.createIsolated();
+    one.setDenyByDefault(true);
+    JCustosContext.Snapshot taken = one.snapshot();
+
+    assertThrows(IllegalArgumentException.class, () -> other.restore(taken));
+    assertFalse(other.isDenyByDefault(), "a refused restore changes nothing");
+    assertThrows(NullPointerException.class, () -> other.restore(null));
   }
 
   @Test

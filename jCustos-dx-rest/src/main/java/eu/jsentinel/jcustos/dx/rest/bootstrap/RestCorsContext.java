@@ -48,6 +48,12 @@ public final class RestCorsContext {
    * the holder per classloader, or call {@link #reset()} between intentional
    * re-inits.
    *
+   * <p>ER46 (00.87.00): {@code RestSecurity.bootstrap().install()} checks this before it
+   * publishes anything and refuses a conflicting configuration with
+   * {@code JCustosBootstrapException} ({@code cors/conflicting-configuration}) in every mode,
+   * restoring the state it found; this method itself still throws
+   * {@link IllegalStateException}.
+   *
    * @param config the configuration; non-null
    * @throws IllegalStateException if a different configuration is already published
    */
