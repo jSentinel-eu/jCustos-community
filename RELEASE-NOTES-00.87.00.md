@@ -69,6 +69,18 @@ deploy.
 | `StoreBackedJCustosAuditService.query` (CWE-755, CWE-532) | Keeps the `JCustosAuditService` contract: a `RuntimeException` of `AuditEventStore.query` is logged as WARN `audit/store-query-failure` (`STORE_QUERY_FAILURE_CODE`) with the store class and the exception class only - no message and no stack trace, because a JDBC or Eclipse-Store store may echo the query and with it the subject filter (ER33-D1) - and the answer is an empty list. Until now the exception reached the caller, an audit view for example. A `null` query is still rejected. The append-failure key is now available as `STORE_APPEND_FAILURE_CODE`; the line itself is unchanged. |
 | Tests | `SafeAuditPublisherTest` covers the guard (no payload in the line, rate limit including the next warning once the interval has passed, event that cannot be built, resolver fallback); `RateLimitedWarningTest` drives the shared limiter on a controllable time source. Each producer listed above has a regression test with a throwing sink that asserts the unchanged decision and exactly one `audit/sink-failure` line naming the event type without payload values or exception message; `StoreBackedJCustosAuditServiceTest` covers the query path with a store whose message echoes the subject filter, which stays out of the line, `ApiKeyAuthenticationServiceTest` the `markUsed` failure, `SubjectClearingLogoutServiceTest` the listener failure and its rate limit over repeated logouts. |
 
+### The process-global Vaadin holders refuse a conflicting configuration (ER43, decisions ER43-D1 and ER43-D2)
+
+| Area | Change |
+|---|---|
+| `VaadinSecurity.bootstrap().install()` (CWE-1108) | Before it changes any process-global state, `install()` checks the Vaadin holders it is about to publish into. A second bootstrap in the same JVM with a different session store, a different session-management requirement or a different `errorView`, `afterLoginRoute` or `passwordResetRoute` now throws `IllegalStateException`, and the first application keeps its configuration - including the login route and every other service the refused bootstrap would have registered. Until now the second bootstrap replaced the values silently, and `/session-management` of the first application listed the sessions of the second. Installing the same configuration again (an equal store, an equal requirement, equal route hints) still succeeds. This is the R06 protection the standalone and REST holders have had since 00.76.10. |
+| `SessionManagementContext.publish` | Process-global and conflict-protected: a store, revoke handler or requirement that is not `equals` to the published one (a store or handler without its own `equals` is compared by identity) throws `IllegalStateException` and changes neither this holder nor `VaadinSessionRevocation`; for an equal one the first instances stay. Publishing and `reset()` are serialised. The new `requireCompatible(store, revoke, requirement)` (experimental) performs the check without publishing. |
+| `VaadinRouteContext.publishErrorView` / `publishAfterLoginRoute` / `publishPasswordResetRoute` | An equal value is idempotent; a different value throws `IllegalStateException` and the first stays. A `null` argument is now refused with `NullPointerException`, as the Javadoc always required. The new `requireCompatible(errorView, afterLoginRoute, passwordResetRoute)` (experimental) checks without publishing; a `null` argument is not checked. |
+| `VaadinSessionRevocation.useSessionStore` | A store that is not `equals` to the registered one throws `IllegalStateException`; an equal store is idempotent and the registered instance stays. `useSessionStore(null)` still switches the per-request check off, and now logs a warning when a store was registered, so the check is never lost without a trace. The new `requireCompatibleSessionStore(store)` (experimental) checks without registering. |
+| `LoginListeners.setLoginListener` | Installing a different listener while one is cached - set programmatically or already loaded through the `ServiceLoader` - throws `IllegalStateException`; the same (or an equal) listener is idempotent. `reset()` or `setLoginListener(null)` clear the cache as before. |
+| Eclipse-Store session store | `EclipseStoreJCustosStorage.sessionStore()` still returns a new view on every call; views onto the same storage are now `equals`, so an application that passes `storage.sessionStore()` to each bootstrap is not refused as a conflict. |
+| Tests | `VaadinHolderConflictBootstrapTest` (`jCustos-dx-vaadin`) runs two real `install()` calls with two in-memory session stores in one JVM: the second fails, the first store stays visible through `VaadinSessionRevocation.findSessionStore()`, the requirement and the login route stay; the same configuration twice and a re-init after `reset()` succeed; route hints and a store registered by hand are covered as well. `VaadinHolderConflictTest`, `VaadinSessionRevocationStoreConflictTest` and `LoginListenersCacheTest` cover the holders directly, `EclipseStoreSessionStoreViewEqualityTest` the equality of the store views. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -85,6 +97,8 @@ maintainer's confirmation:
 | ER38-D2 (`1a639856`) | May losing the last administrator re-open the set-up when a completion is recorded? | (a) No, the record wins; an audited `reset()` re-opens it |
 | ER38-D3 (`19eff207`) | Is resetting the bootstrap state audited? | (a) Yes, with the new event `BootstrapStateReset` |
 | ER33-D1 (`8038db13`) | Does the WARN line of a failed audit publication carry the exception message? | (a) No, the exception class only; a sink may echo event values in its message |
+| ER43-D1 (`999f329c`) | Do the process-global Vaadin holders get the R06 conflict protection, or does the configuration move to the `VaadinContext`? | (a) Conflict protection in the process-global holders; R038 stays |
+| ER43-D2 (`8c4a9222`) | Does the Vaadin bootstrap report a holder conflict as an exception or as an ERROR finding? | (a) The holder's `IllegalStateException`, checked before any global state changes |
 
 ## Upgrading
 
@@ -156,6 +170,23 @@ deploying, check:
   (`audit/sink-failure`, `authentication/api-key-mark-used-failed`, `logout/listener-failed`) where
   they were silent; alerting on these keys is recommended. The public signatures are unchanged;
   `SafeAuditPublisher`, `RateLimitedWarning` and the new key constants are additions.
+- **Process-global Vaadin holders (ER43), behaviour change.** A second `VaadinSecurity.bootstrap()
+  .install()` in the same JVM whose session store, session-management requirement or route hints
+  differ from the first now throws `IllegalStateException` instead of replacing the first
+  configuration; so do `SessionManagementContext.publish`, the `VaadinRouteContext.publish...`
+  methods, `VaadinSessionRevocation.useSessionStore` and `LoginListeners.setLoginListener` when they
+  would replace a different value. Applications that bootstrap once per JVM, or install an equal
+  configuration again, see no change; a custom `SessionStore` that a factory creates anew for each
+  bootstrap is compared by identity unless it implements `equals`. Code or tests that re-bootstrap on purpose with other values
+  must clear the holders first: `SessionManagementContext.reset()` (which also switches the
+  revocation check off), `VaadinRouteContext.reset()`, `VaadinSessionRevocation.useSessionStore(null)`
+  and `LoginListeners.reset()`. Code that published a custom revoke handler over the bootstrap's
+  configuration must call `SessionManagementContext.reset()` before its own `publish`. Passing
+  `null` to a `VaadinRouteContext.publish...` method now throws `NullPointerException`; use
+  `reset()` to clear. Several web applications in one servlet container with a shared class
+  loader cannot hold different Vaadin configurations; deploy them with separate class loaders
+  (the default of Jetty and Tomcat) or in separate JVMs. The public signatures are unchanged;
+  the three `requireCompatible...` methods are additions. Wire formats are not affected.
 - **New audit event `BootstrapStateReset` (ER38), source change.** `AuditEvent` permits one more
   record. An exhaustive `switch` over `AuditEvent` without a `default` branch needs a case for
   `BootstrapStateReset`; the event carries no subject.

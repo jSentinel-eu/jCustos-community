@@ -51,7 +51,9 @@ import java.util.Optional;
 /**
  * Package-private implementation of {@link VaadinJCustosBootstrap}.
  * <p>
- * Single-use: a second {@code install()} call throws.
+ * Single-use: a second {@code install()} call throws. A second builder in the same JVM
+ * whose configuration conflicts with the one already published into the process-global
+ * Vaadin holders throws {@link IllegalStateException} before it changes anything (ER43).
  *
  * @since 00.72.00
  */
@@ -164,6 +166,11 @@ final class VaadinJCustosBootstrapImpl
       throw new IllegalStateException("install() may only be called once on the same builder");
     }
     installed = true;
+
+    // ER43 (CWE-1108): the Vaadin holders are process-global. A second bootstrap in the same
+    // JVM with a different session store, revoke handler, access requirement or route hint is
+    // refused here, before it changes any process-global state, so the first stays intact.
+    rejectConflictingHolders();
 
     List<RegisteredJCustosService> services = new ArrayList<>();
     List<JCustosBootstrapWarning> warnings = new ArrayList<>();
@@ -368,6 +375,27 @@ final class VaadinJCustosBootstrapImpl
               + "VaadinServiceInitListener."));
     }
     return Optional.of(new AdapterAssurance(store, VaadinAuthenticationAssurance::current));
+  }
+
+  /**
+   * ER43 (CWE-1108): checks every process-global Vaadin holder this {@code install()} publishes
+   * into - {@link VaadinSessionRevocation}, {@link SessionManagementContext} and
+   * {@link VaadinRouteContext} - before anything is changed. Publishing what is already
+   * published passes, so the same configuration may be installed twice; a different value
+   * throws the holder's {@link IllegalStateException}. Until 00.87.00 the second bootstrap
+   * replaced the first one's values silently, and {@code /session-management} of the first
+   * application listed the sessions of the second.
+   */
+  private void rejectConflictingHolders() {
+    SessionStore sessionStore = state.sessionState().sessionStore();
+    if (sessionStore != null) {
+      if (sessionManagementView) {
+        SessionManagementContext.requireCompatible(sessionStore, null, sessionManagementRequirement);
+      } else {
+        VaadinSessionRevocation.requireCompatibleSessionStore(sessionStore);
+      }
+    }
+    VaadinRouteContext.requireCompatible(errorView, afterLoginRoute, passwordResetRoute);
   }
 
   /**

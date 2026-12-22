@@ -123,7 +123,8 @@ import static java.util.Objects.requireNonNull;
  * <p>The holder is process-wide. {@code VaadinSecurity.bootstrap()} publishes the store
  * whenever store-backed sessions are configured ({@code .sessions(s -> s.storeBacked(...))});
  * applications that wire the pieces by hand call {@link #useSessionStore(SessionStore)}
- * themselves.
+ * themselves. Since 00.87.00 (ER43) a different store is refused while one is registered,
+ * instead of silently replacing it.
  *
  * @since 00.84.00
  */
@@ -162,10 +163,58 @@ public final class VaadinSessionRevocation {
    * Registers the store the per-request check consults. Passing {@code null} switches the
    * check off again.
    *
+   * <p><strong>Process-global, conflict-protected (ER43, CWE-1108, since 00.87.00).</strong>
+   * The holder is one per JVM. Registering the store that is already registered - or one
+   * {@linkplain Object#equals(Object) equal} to it - is idempotent, and the registered
+   * instance stays; registering a different store while one is registered throws instead of
+   * silently replacing it - until 00.87.00 a second bootstrap in the same JVM swapped the
+   * store, and the first application checked its sessions against the records of the second.
+   * Run one bootstrap per JVM, or switch the check off with {@code useSessionStore(null)}
+   * between intentional re-inits. Switching it off while a store is registered is logged as a
+   * warning, so the check is never lost without a trace.
+   *
    * @param store the store that holds the session records, or {@code null}
+   * @throws IllegalStateException if a different store is already registered
    */
   public static void useSessionStore(SessionStore store) {
-    STORE.set(store);
+    if (store == null) {
+      SessionStore previous = STORE.getAndSet(null);
+      if (previous != null) {
+        HasLogger.staticLogger().warn("Session revocation: the per-request check was switched off;"
+            + " the SessionStore {} is no longer consulted", previous.getClass().getName());
+      }
+      return;
+    }
+    SessionStore existing = STORE.compareAndExchange(null, store);
+    if (existing != null && !existing.equals(store)) {
+      throw conflictingSessionStore();
+    }
+  }
+
+  /**
+   * Checks, without changing anything, that {@link #useSessionStore(SessionStore)} would
+   * accept {@code store}: no store is registered yet, or {@code store} equals the registered one.
+   * A bootstrap calls this before it changes any process-global state, so a conflicting
+   * second bootstrap leaves the first one intact (ER43, CWE-1108).
+   *
+   * @param store the store that is about to be registered; non-null
+   * @throws IllegalStateException if a different store is already registered
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void requireCompatibleSessionStore(SessionStore store) {
+    requireNonNull(store, "store");
+    SessionStore existing = STORE.get();
+    if (existing != null && !existing.equals(store)) {
+      throw conflictingSessionStore();
+    }
+  }
+
+  private static IllegalStateException conflictingSessionStore() {
+    return new IllegalStateException(
+        "VaadinSessionRevocation already holds a different SessionStore. "
+            + "This holder is process-global (one per JVM); use one bootstrap per JVM, "
+            + "or call useSessionStore(null) between intentional re-inits.");
   }
 
   /** @return the store the per-request check consults, if one was registered */

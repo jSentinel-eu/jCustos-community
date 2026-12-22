@@ -26,14 +26,17 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Pins the {@link LoginListeners} cache semantics: {@code setLoginListener}
  * installs the instance, {@code loginListener()} / {@code findLoginListener()}
- * return that exact reference on subsequent calls, and {@code reset()}
- * clears the cache.
+ * return that exact reference on subsequent calls, {@code reset()}
+ * clears the cache, and a different listener is refused while one is
+ * installed (ER43).
  */
 @DisplayName("LoginListeners — cache + set/reset semantics")
 class LoginListenersCacheTest {
@@ -102,6 +105,30 @@ class LoginListenersCacheTest {
 
     assertTrue(LoginListeners.findLoginListener().isEmpty(),
         "setLoginListener(null) must replace the cached value with null");
+  }
+
+  @Test
+  @DisplayName("ER43: setLoginListener with a different listener throws and keeps the first")
+  void differentListenerIsRefused() {
+    StubListener first = new StubListener();
+    LoginListeners.setLoginListener(first);
+
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> LoginListeners.setLoginListener(new StubListener()));
+
+    assertTrue(refused.getMessage().contains("process-global"), refused.getMessage());
+    assertSame(first, LoginListeners.loginListener(),
+        "a refused replacement must leave the installed listener in place");
+  }
+
+  @Test
+  @DisplayName("ER43: setLoginListener with the installed listener again is idempotent")
+  void sameListenerIsIdempotent() {
+    StubListener stub = new StubListener();
+    LoginListeners.setLoginListener(stub);
+
+    assertDoesNotThrow(() -> LoginListeners.setLoginListener(stub));
+    assertSame(stub, LoginListeners.loginListener());
   }
 
   // ── Fixture ───────────────────────────────────────────────────

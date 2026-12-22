@@ -24,6 +24,10 @@ import java.util.stream.StreamSupport;
 
 /**
  * Resolver for Vaadin login listeners.
+ *
+ * <p>The resolved listener is cached process-wide. Since 00.87.00 (ER43)
+ * {@link #setLoginListener(LoginListener)} refuses to replace a listener
+ * that is already cached; {@link #reset()} clears it.
  */
 public final class LoginListeners {
 
@@ -74,14 +78,37 @@ public final class LoginListeners {
   }
 
   /**
-   * Replaces the cached {@link LoginListener}. Intended for tests and
-   * for applications that prefer programmatic wiring over SPI.
+   * Installs the {@link LoginListener}. Intended for tests and for
+   * applications that prefer programmatic wiring over SPI.
+   *
+   * <p><strong>Process-global, conflict-protected (ER43, CWE-1108, since
+   * 00.87.00).</strong> The holder is one per JVM. Installing the listener
+   * that is already installed (or one {@linkplain Object#equals(Object) equal}
+   * to it) is idempotent; installing a different one
+   * while a listener is installed - set programmatically or already loaded
+   * through the {@code ServiceLoader} - throws instead of silently
+   * replacing it, because the listener decides where a visitor who is
+   * denied access is sent. Until 00.87.00 any code could swap it. Use one
+   * wiring per JVM, or call {@link #reset()} (or pass {@code null}) between
+   * intentional re-inits.
    *
    * @param listener the listener, or {@code null} to clear
    * @param <U>      subject type
+   * @throws IllegalStateException if a different listener is already installed
    */
   public static <U> void setLoginListener(LoginListener<U> listener) {
-    LOGIN_LISTENER_REF.set(listener);
+    if (listener == null) {
+      LOGIN_LISTENER_REF.set(null);
+      return;
+    }
+    LoginListener<?> existing = LOGIN_LISTENER_REF.compareAndExchange(null, listener);
+    if (existing != null && !existing.equals(listener)) {
+      throw new IllegalStateException(
+          "LoginListeners already holds a different LoginListener ("
+              + existing.getClass().getName() + "). This holder is process-global "
+              + "(one per JVM); use one wiring per JVM, or call reset() between "
+              + "intentional re-inits.");
+    }
   }
 
   /**

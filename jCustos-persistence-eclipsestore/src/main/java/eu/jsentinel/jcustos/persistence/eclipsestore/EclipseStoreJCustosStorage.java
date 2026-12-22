@@ -1136,6 +1136,9 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * store full of such records refuses new sessions with
    * {@code persistence/session-store-capacity-exceeded} (JS-SEC-131).
    *
+   * <p>Every call returns a new view onto this storage; views of the same storage are
+   * {@linkplain Object#equals(Object) equal} (ER43, since 00.87.00).
+   *
    * @return session store
    */
   public SessionStore sessionStore() {

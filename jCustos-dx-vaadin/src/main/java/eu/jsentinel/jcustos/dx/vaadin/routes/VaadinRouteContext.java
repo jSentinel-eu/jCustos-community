@@ -16,6 +16,9 @@
  */
 package eu.jsentinel.jcustos.dx.vaadin.routes;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -37,9 +40,15 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Read by downstream Vaadin starter / app code at attach time;
  * written by {@code VaadinJCustosBootstrapImpl} once during
- * {@code install()}. Single-process holder — a second bootstrap call
- * replaces the previous values (matches the existing
- * {@link SessionManagementContext} pattern).
+ * {@code install()}.
+ *
+ * <p><strong>Process-global, conflict-protected (ER43, CWE-1108).</strong>
+ * The holder is one per JVM. Publishing a value equal to the one already
+ * published is idempotent; publishing a different value while one is
+ * published throws {@link IllegalStateException} and keeps the first.
+ * Until 00.87.00 a second bootstrap replaced the previous values silently
+ * (as {@link SessionManagementContext} did). Run one bootstrap per JVM, or
+ * call {@link #reset()} between intentional re-inits.
  *
  * @since 00.74.00
  */
@@ -57,27 +66,72 @@ public final class VaadinRouteContext {
    * Publishes the configured error-view component class.
    *
    * @param errorViewClass non-null class
+   * @throws IllegalStateException if a different error view is already published (ER43)
    */
   public static void publishErrorView(Class<?> errorViewClass) {
-    ERROR_VIEW.set(errorViewClass);
+    publish(ERROR_VIEW, Objects.requireNonNull(errorViewClass, "errorViewClass"), "error view");
   }
 
   /**
    * Publishes the after-login route name.
    *
    * @param route non-null, non-blank route name (without leading slash)
+   * @throws IllegalStateException if a different after-login route is already published (ER43)
    */
   public static void publishAfterLoginRoute(String route) {
-    AFTER_LOGIN.set(route);
+    publish(AFTER_LOGIN, Objects.requireNonNull(route, "route"), "after-login route");
   }
 
   /**
    * Publishes the password-reset route name.
    *
    * @param route non-null, non-blank route name (without leading slash)
+   * @throws IllegalStateException if a different password-reset route is already published
+   *     (ER43)
    */
   public static void publishPasswordResetRoute(String route) {
-    PASSWORD_RESET.set(route);
+    publish(PASSWORD_RESET, Objects.requireNonNull(route, "route"), "password-reset route");
+  }
+
+  /**
+   * Checks, without changing anything, that the given values could be published: for each
+   * non-null argument, nothing is published yet or an equal value is. A {@code null} argument
+   * is not checked. The Vaadin bootstrap calls this before it changes any process-global state,
+   * so a conflicting second bootstrap leaves the first one intact (ER43, CWE-1108).
+   *
+   * @param errorViewClass     the error view about to be published, or {@code null}
+   * @param afterLoginRoute    the after-login route about to be published, or {@code null}
+   * @param passwordResetRoute the password-reset route about to be published, or {@code null}
+   * @throws IllegalStateException if a different value is already published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void requireCompatible(Class<?> errorViewClass, String afterLoginRoute,
+                                       String passwordResetRoute) {
+    requireCompatible(ERROR_VIEW, errorViewClass, "error view");
+    requireCompatible(AFTER_LOGIN, afterLoginRoute, "after-login route");
+    requireCompatible(PASSWORD_RESET, passwordResetRoute, "password-reset route");
+  }
+
+  private static <T> void publish(AtomicReference<T> holder, T value, String what) {
+    T existing = holder.compareAndExchange(null, value);
+    if (existing != null && !existing.equals(value)) {
+      throw conflict(what);
+    }
+  }
+
+  private static <T> void requireCompatible(AtomicReference<T> holder, T value, String what) {
+    T existing = holder.get();
+    if (value != null && existing != null && !existing.equals(value)) {
+      throw conflict(what);
+    }
+  }
+
+  private static IllegalStateException conflict(String what) {
+    return new IllegalStateException(
+        "VaadinRouteContext already holds a different " + what + ". This holder is "
+            + "process-global (one per JVM); use one bootstrap per JVM, or call reset() "
+            + "between intentional re-inits.");
   }
 
   /** @return the configured error-view class, if any */

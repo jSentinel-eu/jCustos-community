@@ -14,6 +14,7 @@ import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStore;
 
 import java.util.Objects;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
@@ -38,10 +39,18 @@ import java.util.function.Consumer;
  * {@link SessionManagementRoute}; the {@code set...} methods are
  * called from the bootstrap implementation.
  *
- * <p><strong>Thread-safety.</strong> The holder is process-wide.
- * A second bootstrap call replaces the previous configuration —
- * matches the "single-use builder" contract on
- * {@code VaadinJCustosBootstrapImpl}.
+ * <p><strong>Thread-safety and conflicts (ER43, CWE-1108).</strong> The
+ * holder is <strong>process-global</strong> (one per JVM). Publishing the
+ * same store, revoke handler and requirement again - or ones
+ * {@linkplain Object#equals(Object) equal} to them; a store or handler
+ * without its own {@code equals} is compared by identity - is idempotent;
+ * publishing a different one while a configuration is published throws
+ * {@link IllegalStateException} and changes nothing. Until 00.87.00 a
+ * second bootstrap replaced the previous configuration silently, and
+ * {@code /session-management} of the first
+ * application listed the sessions of the second. Run one bootstrap per JVM,
+ * or call {@link #reset()} between intentional re-inits. Publishing and
+ * resetting are serialised, so the check and the update cannot interleave.
  *
  * <p><strong>Access requirement (JS-SEC-068, CWE-306).</strong> Since
  * 00.84.00 the holder also carries the {@link Requirement} a subject
@@ -69,6 +78,7 @@ public final class SessionManagementContext {
    * @param store  the configured SessionStore; never {@code null}
    * @param revoke revoke handler; {@code null} → the default, which marks the
    *               record revoked and ends the session (see {@link #revoke()})
+   * @throws IllegalStateException if a different configuration is already published (ER43)
    */
   public static void publish(SessionStore store, Consumer<SessionRecord> revoke) {
     publish(store, revoke, null);
@@ -85,20 +95,65 @@ public final class SessionManagementContext {
    *                    route and to revoke; {@code null} or empty publishes
    *                    no requirement, and the route then denies every
    *                    subject (JS-SEC-068)
+   * @throws IllegalStateException if a different configuration is already published, or
+   *                               {@link VaadinSessionRevocation} holds a different store (ER43)
    * @since 00.84.00
    */
-  public static void publish(SessionStore store, Consumer<SessionRecord> revoke,
-                             Requirement requirement) {
-    STORE.set(Objects.requireNonNull(store, "store"));
-    REVOKE.set(revoke);
-    REQUIREMENT.set(requirement == null || requirement.isEmpty() ? null : requirement);
+  public static synchronized void publish(SessionStore store, Consumer<SessionRecord> revoke,
+                                          Requirement requirement) {
+    Requirement effective = effective(requirement);
+    // ER43 (CWE-1108): refuse before anything changes - this holder and the revocation holder
+    requireCompatible(store, revoke, effective);
     // JS-SEC-131 (CWE-613): the per-request check of the Vaadin adapter reads the same
     // store, so a record that was revoked or removed ends the session on every node.
     VaadinSessionRevocation.useSessionStore(store);
+    if (STORE.get() == null) {
+      // an equal configuration that is already published stays as it is
+      STORE.set(store);
+      REVOKE.set(revoke);
+      REQUIREMENT.set(effective);
+    }
   }
 
-  /** Test helper: reset the holder. */
-  public static void reset() {
+  /**
+   * Checks, without changing anything, that {@link #publish(SessionStore, Consumer, Requirement)}
+   * would accept the given configuration: nothing is published yet, or an equal store, an equal
+   * revoke handler and an equal requirement are published (see the class description),
+   * and {@link VaadinSessionRevocation} holds no other store. The Vaadin bootstrap calls this
+   * before it changes any process-global state, so a conflicting second bootstrap leaves the
+   * first one intact (ER43, CWE-1108).
+   *
+   * @param store       the store about to be published; never {@code null}
+   * @param revoke      the revoke handler about to be published, or {@code null} for the default
+   * @param requirement the requirement about to be published; {@code null} or empty for none
+   * @throws IllegalStateException if a different configuration is already published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static synchronized void requireCompatible(SessionStore store,
+                                                    Consumer<SessionRecord> revoke,
+                                                    Requirement requirement) {
+    Objects.requireNonNull(store, "store");
+    SessionStore existing = STORE.get();
+    if (existing != null && (!existing.equals(store) || !Objects.equals(REVOKE.get(), revoke)
+        || !Objects.equals(REQUIREMENT.get(), effective(requirement)))) {
+      throw new IllegalStateException(
+          "SessionManagementContext already holds a different configuration (store, revoke "
+              + "handler or access requirement). This holder is process-global (one per JVM); "
+              + "use one bootstrap per JVM, or call reset() between intentional re-inits.");
+    }
+    VaadinSessionRevocation.requireCompatibleSessionStore(store);
+  }
+
+  private static Requirement effective(Requirement requirement) {
+    return requirement == null || requirement.isEmpty() ? null : requirement;
+  }
+
+  /**
+   * Test helper and the deliberate re-init: clears the holder and switches the revocation
+   * check of {@link VaadinSessionRevocation} off (which that class logs as a warning).
+   */
+  public static synchronized void reset() {
     STORE.set(null);
     REVOKE.set(null);
     REQUIREMENT.set(null);

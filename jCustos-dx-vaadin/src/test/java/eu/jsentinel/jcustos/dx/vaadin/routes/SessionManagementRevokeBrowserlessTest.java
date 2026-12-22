@@ -207,6 +207,8 @@ class SessionManagementRevokeBrowserlessTest extends BrowserlessTest {
   @DisplayName("a handler published by the application replaces the default")
   void publishedHandler_isUsed() {
     List<SessionRecord> handed = new ArrayList<>();
+    // ER43: the holder refuses to replace the bootstrap's configuration; re-init deliberately
+    SessionManagementContext.reset();
     SessionManagementContext.publish(store, handed::add, Requirement.permission(ADMIN_SESSIONS));
 
     SessionManagementContext.revoke().accept(bobRecord);

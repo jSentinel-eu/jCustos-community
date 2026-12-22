@@ -80,6 +80,22 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
     this.storage = storage;
   }
 
+  /**
+   * Two stores are equal when they are views onto the same storage: {@link
+   * EclipseStoreJCustosStorage#sessionStore()} returns a new view on every call, and the
+   * process-global Vaadin holders accept an equal store again instead of refusing it as a
+   * conflicting configuration (ER43, since 00.87.00).
+   */
+  @Override
+  public boolean equals(Object other) {
+    return other instanceof EclipseStoreSessionStore that && that.storage == storage;
+  }
+
+  @Override
+  public int hashCode() {
+    return System.identityHashCode(storage);
+  }
+
   @Override
   public void save(SessionRecord session) {
     requireNonNull(session, "session must not be null");
