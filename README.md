@@ -935,7 +935,18 @@ the single-shot helper:
 ```java
 SecuredProxy.requireAllowed(MyOps.class, "delete");
 // throws AccessDeniedException if the calling subject is not allowed
+
+SecuredProxy.requireAllowed(MyOps.class, "rename", String.class);
+// names one overload by its parameter types (since 00.87.00)
 ```
+
+The name alone must identify exactly one method declared by the class
+(bridge and synthetic methods do not count). If the class declares
+several overloads of that name, `requireAllowed(Class, methodName)`
+throws `IllegalArgumentException` and enforces nothing; pass the
+parameter types instead (`new Class<?>[0]` for the overload without
+parameters). Since 00.87.00 (ER41, CWE-863); before, the first method
+in the unspecified order of `getDeclaredMethods()` was checked.
 
 #### Compile-time path (concrete class)
 
@@ -1119,7 +1130,7 @@ classes) the framework offers two paths, both routed through the same
 
 | Path | Target | Wiring | When to choose |
 |---|---|---|---|
-| Runtime / JDK Dynamic Proxy | Java **interface** | `SecuredProxy.wrap(MyService.class, impl)` (in `jCustos-standalone`) | The service has a clean interface; you're happy paying a per-call reflection check. Works for callbacks / lambdas via `SecuredProxy.requireAllowed(Class, methodName)`. |
+| Runtime / JDK Dynamic Proxy | Java **interface** | `SecuredProxy.wrap(MyService.class, impl)` (in `jCustos-standalone`) | The service has a clean interface; you're happy paying a per-call reflection check. Works for callbacks / lambdas via `SecuredProxy.requireAllowed(Class, methodName)` or, for an overloaded name, `requireAllowed(Class, methodName, parameterTypes...)`. |
 | Compile-time / Annotation Processor | **Concrete class** annotated with `@Secured` | `<annotationProcessorPath>` for `jCustos-processor`; instantiate the generated `<Type>Secured` subclass | The class has no interface, or you want a stable stacktrace / no per-call reflection. A restriction on a method the wrapper cannot override (`final`, `private`, `static`, `protected` or package-private) is a compile error (`processing/unenforceable-security-annotation`). Underlying generator: `com.svenruppert:proxybuilder:00.11.01` + `proxybuilder-annotations:00.11.01`. |
 
 `SecuredProxy` routes every call through `JCustosEnforcer.enforce(Method, Class)`;
@@ -1163,7 +1174,7 @@ method the index lists as guarded.
 |---|---|---|
 | `JCustosServiceResolver` | `jCustos-core/.../authorization/api` | Central SPI cache. Strict accessors throw `IllegalStateException`; `find…()` returns `Optional`; `set…(…)` is a programmatic test seam. Covers Authentication / Authorization / Audit / Action / LoginAttempt / Session / PasswordHasher / Logout / RoleHierarchy / ResourceResolver / JCustosVersionStore / SubjectIdResolver / Step-Up route, and since 00.84.00 ClientAddressResolver / CorrelationIdResolver. |
 | `JCustosEnforcer` | `jCustos-core/.../authorization/api` | Central enforcement entry point. Generic `enforce(Method, Class)` for the runtime/dynamic-proxy path; explicit `requirePermission` / `requireAllPermissions` / `requireAnyPermission` / `requireRole` / `requireAnyRole` for hand-written checks (generated wrappers call `enforce` since 00.84.30, SB13); `requirePolicy(…)` for hand-written policy checks with a caller-supplied context (00.84.30, SB11: publishes a `PolicyEvaluated` audit event per call; generated wrappers evaluate `@RequiresPolicy` through `enforce(Method, Class)` instead). Throws `AccessDeniedException` on deny. 00.84.00: under deny-by-default an element without a restriction is denied unless it or its class carries `@PublicRoute` (JS-SEC-081); `requirePolicy` needs a bound subject unless the policy allows anonymous calls (`PolicyBuilder.allowAnonymous()`, JS-SEC-157). |
-| `SecuredProxy` | `jCustos-standalone` | `SecuredProxy.wrap(Interface, impl)` returns a JDK dynamic proxy that routes every call through `JCustosEnforcer.enforce(method, declaringClass)`. `requireAllowed(Class, methodName)` is the single-shot variant for callbacks / lambdas. |
+| `SecuredProxy` | `jCustos-standalone` | `SecuredProxy.wrap(Interface, impl)` returns a JDK dynamic proxy that routes every call through `JCustosEnforcer.enforce(method, declaringClass)`. `requireAllowed(Class, methodName)` is the single-shot variant for callbacks / lambdas; it refuses an overloaded name, which `requireAllowed(Class, methodName, parameterTypes...)` resolves by signature (since 00.87.00, ER41). |
 | `SecuredAnnotationProcessor` | `jCustos-processor` | Compile-time annotation processor. For each `@Secured` concrete class it emits `<Type>Secured extends <Type>` and guards every overridden method with `JCustosEnforcer.enforce(Method, Class)` + `super.<method>(…)`, as `SecuredProxy` does. Since 00.84.00 everything the native mapping did not cover — `@ProtectedBy`, custom and composed restrictions, restrictions inherited from supertypes, and un-annotated methods under deny-by-default — went through `enforce`; since 00.84.30 `@RequiresPolicy` (SB11) and the formerly natively lowered `@RequiresRole` / `@RequiresPermission` / `@RequiresAllPermissions` / `@RequiresAnyPermission` (SB13) do as well, so wrapper and proxy decide and audit every call alike (`AccessGranted` / `AccessDenied`, route `<class>#<method>`). Wrappers generated earlier keep their `require…` calls until they are recompiled. Built on `com.svenruppert:proxybuilder:00.11.01` (+ `proxybuilder-annotations:00.11.01`). |
 | `PermissionGuard` | `jCustos-core/.../authorization/api` | Stateless `hasPermission` / `requirePermission` (and role variants) on any `HasPermissions`/`HasRoles`. |
 | `SubjectIdResolver<U>` | `jCustos-core/.../authorization/api` | Phase 4c-Followup. Maps a typed user to `SubjectId` (+ optional `TenantId`). Apps register to unlock Vaadin's automatic JCustosVersion-snapshot capture in `LoginView`. |

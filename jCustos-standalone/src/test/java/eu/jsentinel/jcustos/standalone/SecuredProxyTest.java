@@ -42,6 +42,7 @@ import java.lang.annotation.Repeatable;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -325,6 +326,79 @@ class SecuredTest {
     SecuredProxy.requireAllowed(Service.class, "openOperation");
   }
 
+  // ── ER41: overloaded names and the variant with parameter types ─
+
+  @Test
+  @DisplayName("ER41: requireAllowed(Class, name) refuses a name with overloads instead of picking one")
+  void requireAllowedRefusesAmbiguousName() {
+    IllegalArgumentException anonymous = assertThrows(IllegalArgumentException.class,
+        () -> SecuredProxy.requireAllowed(OverloadedOps.class, "m"));
+    assertTrue(anonymous.getMessage().contains("Ambiguous method name 'm'"), anonymous.getMessage());
+    assertTrue(anonymous.getMessage().contains(OverloadedOps.class.getName()), anonymous.getMessage());
+    assertTrue(anonymous.getMessage().contains("2 overloads"), anonymous.getMessage());
+
+    // The refusal must not depend on the subject: with the permission of the
+    // guarded overload it is refused just the same, never silently allowed.
+    bindSubject("alice", Set.of(), Set.of(new PermissionName(OVERLOAD_PERMISSION)));
+    assertThrows(IllegalArgumentException.class,
+        () -> SecuredProxy.requireAllowed(OverloadedOps.class, "m"));
+  }
+
+  @Test
+  @DisplayName("ER41: requireAllowed(Class, name, types) enforces the guarded overload")
+  void requireAllowedWithTypesEnforcesGuardedOverload() {
+    assertThrows(AccessDeniedException.class,
+        () -> SecuredProxy.requireAllowed(OverloadedOps.class, "m", String.class),
+        "anonymous: the @RequiresPermission overload must be denied");
+
+    bindSubject("alice", Set.of(), Set.of());
+    assertThrows(AccessDeniedException.class,
+        () -> SecuredProxy.requireAllowed(OverloadedOps.class, "m", String.class),
+        "a subject without the permission must be denied");
+
+    bindSubject("bob", Set.of(), Set.of(new PermissionName(OVERLOAD_PERMISSION)));
+    SecuredProxy.requireAllowed(OverloadedOps.class, "m", String.class);
+  }
+
+  @Test
+  @DisplayName("ER41: an empty parameter-type array selects the overload without parameters")
+  void requireAllowedWithEmptyTypesSelectsNoArgOverload() {
+    // m() is unannotated: no subject bound, no restriction, no exception.
+    SecuredProxy.requireAllowed(OverloadedOps.class, "m", new Class<?>[0]);
+  }
+
+  @Test
+  @DisplayName("ER41: an unknown signature is refused with the signature in the message")
+  void requireAllowedWithTypesUnknownSignature() {
+    IllegalArgumentException unknown = assertThrows(IllegalArgumentException.class,
+        () -> SecuredProxy.requireAllowed(OverloadedOps.class, "m", Integer.class));
+    assertTrue(unknown.getMessage().contains(
+            OverloadedOps.class.getName() + "#m(java.lang.Integer)"), unknown.getMessage());
+    assertThrows(IllegalArgumentException.class,
+        () -> SecuredProxy.requireAllowed(OverloadedOps.class, "doesNotExist", new Class<?>[0]));
+  }
+
+  @Test
+  @DisplayName("ER41: a generic override with a bridge method still resolves to its one declared method")
+  void requireAllowedIgnoresBridgeMethods() {
+    assertTrue(Arrays.stream(StringHandler.class.getDeclaredMethods())
+            .anyMatch(method -> method.getName().equals("handle") && method.isBridge()),
+        "the fixture must carry a bridge method, otherwise this test proves nothing");
+
+    assertThrows(AccessDeniedException.class,
+        () -> SecuredProxy.requireAllowed(StringHandler.class, "handle"),
+        "the bridge is no overload: the name is unique and the guard applies");
+    assertThrows(AccessDeniedException.class,
+        () -> SecuredProxy.requireAllowed(StringHandler.class, "handle", String.class));
+    assertThrows(IllegalArgumentException.class,
+        () -> SecuredProxy.requireAllowed(StringHandler.class, "handle", Object.class),
+        "the erased signature names the bridge, which is refused");
+
+    bindSubject("bob", Set.of(), Set.of(new PermissionName(HANDLE_PERMISSION)));
+    SecuredProxy.requireAllowed(StringHandler.class, "handle");
+    SecuredProxy.requireAllowed(StringHandler.class, "handle", String.class);
+  }
+
   // ── JS-SEC-081: super-interface restrictions and deny-by-default ──
 
   @Test
@@ -400,6 +474,27 @@ class SecuredTest {
   }
 
   // ── Fixtures ──────────────────────────────────────────────────
+
+  private static final String OVERLOAD_PERMISSION = "test:overload";
+  private static final String HANDLE_PERMISSION = "test:handle";
+
+  /** ER41: only one of two overloads carries a restriction. */
+  public static class OverloadedOps {
+    public void m() { /* unrestricted */ }
+
+    @RequiresPermission(OVERLOAD_PERMISSION)
+    public void m(String argument) { /* restricted */ }
+  }
+
+  /** ER41: a generic interface whose implementation gets a bridge method handle(Object). */
+  public interface Handler<T> {
+    void handle(T value);
+  }
+
+  public static class StringHandler implements Handler<String> {
+    @RequiresPermission(HANDLE_PERMISSION)
+    @Override public void handle(String value) { /* restricted */ }
+  }
 
   @RequiresRole("USER")
   public interface DocumentReader {

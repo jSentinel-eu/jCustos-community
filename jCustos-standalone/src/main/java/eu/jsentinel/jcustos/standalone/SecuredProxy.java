@@ -17,12 +17,15 @@
 package eu.jsentinel.jcustos.standalone;
 
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosEnforcer;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Builds a dynamic-proxy wrapper around any interface so that every
@@ -114,25 +117,104 @@ public final class SecuredProxy {
   }
 
   /**
-   * Single-shot check on the calling method. Useful when an interface
+   * Single-shot check on a named method. Useful when an interface
    * isn't a clean fit (callbacks, lambdas) but the application still
    * wants to enforce {@code @RequiresPermission} / {@code @RequiresRole}
    * declaratively.
    *
    * <p>Pass {@code MyClass.class} and a method name; the enforcer picks
    * up class-level or method-level annotations and throws on a denied
-   * decision.
+   * decision. Only methods declared by {@code ownerClass} itself are
+   * considered; compiler-generated bridge and synthetic methods are
+   * left out.
+   *
+   * <p>The name must identify exactly one method. If {@code ownerClass}
+   * declares several overloads of {@code methodName}, the call is
+   * refused with an {@link IllegalArgumentException} and nothing is
+   * enforced, so the guarded code must not run: the overloads may carry
+   * different restrictions, and picking one of them would depend on the
+   * unspecified order of {@link Class#getDeclaredMethods()} (ER41,
+   * CWE-863). Use {@link #requireAllowed(Class, String, Class[])} with
+   * the parameter types for an overloaded name.
    *
    * @param ownerClass the class declaring the method
-   * @param methodName the method name (overloads ignored — first match)
-   * @throws AccessDeniedException if the evaluator rejects the call
+   * @param methodName the name of a method {@code ownerClass} declares
+   *                   exactly once
+   * @throws IllegalArgumentException if {@code ownerClass} declares no
+   *                                  method or more than one method with
+   *                                  that name
+   * @throws AccessDeniedException    if the evaluator rejects the call
    */
   public static void requireAllowed(Class<?> ownerClass, String methodName) {
-    Method method = Arrays.stream(ownerClass.getDeclaredMethods())
+    List<Method> candidates = Arrays.stream(ownerClass.getDeclaredMethods())
         .filter(m -> m.getName().equals(methodName))
-        .findFirst()
-        .orElseThrow(() -> new IllegalArgumentException(
-            "No method named '" + methodName + "' on " + ownerClass.getName()));
+        .filter(m -> !m.isBridge() && !m.isSynthetic())
+        .toList();
+    if (candidates.isEmpty()) {
+      throw new IllegalArgumentException(
+          "No method named '" + methodName + "' on " + ownerClass.getName());
+    }
+    if (candidates.size() > 1) {
+      throw new IllegalArgumentException(
+          "Ambiguous method name '" + methodName + "' on " + ownerClass.getName() + ": "
+              + candidates.size() + " overloads; pass the parameter types to "
+              + "requireAllowed(Class, String, Class...)");
+    }
+    JCustosEnforcer.enforce(candidates.getFirst(), ownerClass);
+  }
+
+  /**
+   * Single-shot check on the method of {@code ownerClass} with exactly
+   * the given name and parameter types - the deterministic variant of
+   * {@link #requireAllowed(Class, String)} for overloaded names (ER41,
+   * CWE-863).
+   *
+   * <p>The method is resolved with
+   * {@link Class#getDeclaredMethod(String, Class[])}, so only methods
+   * declared by {@code ownerClass} itself are considered. A
+   * compiler-generated bridge or synthetic method is refused: pass the
+   * parameter types as declared in the source, not their erasure. For a
+   * method without parameters, pass an empty array
+   * ({@code new Class<?>[0]}); calling with the name alone selects
+   * {@link #requireAllowed(Class, String)}.
+   *
+   * <p>Usage:
+   * <pre>
+   * SecuredProxy.requireAllowed(MyOps.class, "delete", String.class);
+   * </pre>
+   *
+   * @param ownerClass     the class declaring the method
+   * @param methodName     the method name
+   * @param parameterTypes the declared parameter types, in order
+   * @throws IllegalArgumentException if {@code ownerClass} declares no
+   *                                  such method, or the match is a
+   *                                  bridge or synthetic method
+   * @throws AccessDeniedException    if the evaluator rejects the call
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static void requireAllowed(Class<?> ownerClass, String methodName,
+                                    Class<?>... parameterTypes) {
+    String signature = signature(ownerClass, methodName, parameterTypes);
+    Method method;
+    try {
+      method = ownerClass.getDeclaredMethod(methodName, parameterTypes);
+    } catch (NoSuchMethodException e) {
+      throw new IllegalArgumentException("No method " + signature, e);
+    }
+    if (method.isBridge() || method.isSynthetic()) {
+      throw new IllegalArgumentException("Method " + signature
+          + " is compiler-generated; pass the parameter types as declared");
+    }
     JCustosEnforcer.enforce(method, ownerClass);
+  }
+
+  /** {@code owner#name(type, ...)} for the exception messages of the requireAllowed variants. */
+  private static String signature(Class<?> ownerClass, String methodName,
+                                  Class<?>[] parameterTypes) {
+    String types = parameterTypes == null ? "" : Arrays.stream(parameterTypes)
+        .map(type -> type == null ? "null" : type.getName())
+        .collect(Collectors.joining(", "));
+    return ownerClass.getName() + "#" + methodName + "(" + types + ")";
   }
 }

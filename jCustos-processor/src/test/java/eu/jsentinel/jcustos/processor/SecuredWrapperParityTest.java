@@ -45,7 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * yield the same decision for every method, whether the call is checked by the
  * run-time path or by the wrapper the processor generates.
  *
- * <p>The run-time side is {@link SecuredProxy#requireAllowed(Class, String)} -
+ * <p>The run-time side is {@link SecuredProxy#requireAllowed(Class, String, Class[])} -
  * {@code SecuredProxy}'s entry point for a class, which hands the method and
  * the class to {@code JCustosEnforcer.enforce} exactly as
  * {@code SecuredProxy.wrap} does for an interface. For a method the fixture
@@ -642,7 +642,7 @@ class SecuredWrapperParityTest {
   /** The run-time path for one method of a class - see the class comment. */
   private static void runTimeCheck(Class<?> fixture, Method method) {
     if (method.getDeclaringClass() == fixture) {
-      SecuredProxy.requireAllowed(fixture, method.getName());
+      SecuredProxy.requireAllowed(fixture, method.getName(), method.getParameterTypes());
     } else {
       JCustosEnforcer.enforce(method, fixture);
     }

@@ -50,7 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * call leaves exactly one access-level event on every path, with the same type, subject
  * id and reason; the route names the guarded type and the method - the interface for
  * {@code SecuredProxy.wrap}, the {@code @Secured} class for the wrapper and for
- * {@link SecuredProxy#requireAllowed(Class, String)}, whose events must be identical to
+ * {@link SecuredProxy#requireAllowed(Class, String, Class[])}, whose events must be identical to
  * the wrapper's.</p>
  *
  * <p>Everything is real: the processor runs in {@code javac}, the subject sits in an
@@ -62,6 +62,8 @@ class SecuredWrapperAuditParityTest {
   private static final String ADMIN = "ada";
   private static final String READER = "rita";
   private static final String ANONYMOUS = "anonymous";
+  /** The fixture methods take no parameters; ER41 resolves them by their exact signature. */
+  private static final Class<?>[] NO_PARAMETERS = new Class<?>[0];
 
   private static final JavaFileObject STAFF_OPS = JavaFileObjects.forSourceLines(
       "fixture.StaffOps",
@@ -199,7 +201,7 @@ class SecuredWrapperAuditParityTest {
     AuditEvent viaWrap = single(wrong, where + " [SecuredProxy.wrap]",
         () -> GeneratedWrapperHarness.call(proxy(interfaceName, implName), method));
     AuditEvent viaRequireAllowed = single(wrong, where + " [SecuredProxy.requireAllowed]",
-        () -> SecuredProxy.requireAllowed(harness.load(implName), method));
+        () -> SecuredProxy.requireAllowed(harness.load(implName), method, NO_PARAMETERS));
     AuditEvent viaWrapper = single(wrong, where + " [generated wrapper]",
         () -> GeneratedWrapperHarness.call(harness.newWrapper(implName), method));
     if (viaWrap == null || viaRequireAllowed == null || viaWrapper == null) {

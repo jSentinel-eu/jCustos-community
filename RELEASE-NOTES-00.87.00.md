@@ -38,6 +38,13 @@ deploy.
 | `PasswordPolicy.minLength()` | The Javadoc states that the hint is a number of code points, and that client-side checks counting UTF-16 code units (HTML `minlength`, Vaadin `PasswordField.setMinLength`) may accept a password the server rejects. |
 | Unicode normalisation (PWLEN-D2, option a) | Not part of this change: passwords are still counted and hashed as entered, on the bootstrap path as on change and reset. Normalising them (NFC/NFKC) before counting and hashing would change the input of existing hashes and is left to a separate item. |
 
+### `SecuredProxy.requireAllowed` no longer guesses between overloads (ER41)
+
+| Area | Change |
+|---|---|
+| `SecuredProxy.requireAllowed(Class, String)` (CWE-863) | The method name must identify exactly one method declared by the class; bridge and synthetic methods are left out. A name with several overloads is now refused with `IllegalArgumentException` ("Ambiguous method name ... pass the parameter types") and nothing is enforced. Until now the first method in the unspecified order of `Class.getDeclaredMethods()` was checked, so when only one overload carried `@RequiresPermission` or `@RequiresRole`, whether the guard applied depended on the JVM: the call could pass for any subject. |
+| `SecuredProxy.requireAllowed(Class, String, Class<?>...)` (new, experimental) | Resolves the method by name and parameter types with `Class.getDeclaredMethod` and enforces it as the two-argument variant does; an unknown signature or a bridge method is refused with `IllegalArgumentException` naming the signature. For the overload without parameters, pass `new Class<?>[0]`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -87,3 +94,10 @@ deploying, check:
   attribute, remain more lenient than the server; show the server's violation to the user. Code
   or tests that relied on a supplementary-character password passing at fewer code points than the
   minimum must use a longer password. The public signatures are unchanged.
+- **`SecuredProxy.requireAllowed` with an overloaded name (ER41), behaviour change.**
+  `requireAllowed(Class, methodName)` now throws `IllegalArgumentException` when the class declares
+  more than one method of that name, instead of checking whichever came first. Callers whose name
+  is unique see no change. For an overloaded name, call
+  `requireAllowed(Class, methodName, parameterTypes...)` with the parameter types of the method to
+  guard, for example `requireAllowed(MyOps.class, "rename", String.class)`; for the overload without
+  parameters, pass `new Class<?>[0]`. The two-argument signature is unchanged.
