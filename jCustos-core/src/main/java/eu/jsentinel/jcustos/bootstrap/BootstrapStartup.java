@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.bootstrap;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+
 /**
  * One-shot startup orchestrator. Call this once during server boot.
  * <p>
@@ -31,6 +33,31 @@ package eu.jsentinel.jcustos.bootstrap;
  * reports a file it does not trust as absent — foreign owner, permissions
  * beyond the owner, or a value the generator cannot have produced — and this
  * method then generates a fresh token and replaces the file.
+ * <p>
+ * Since 00.87.00 the state service is any {@link BootstrapStateTracker}
+ * (ER38); passing a {@link BootstrapStateService} compiles as before. A
+ * tracker with a durable completion record ({@link StoreBackedBootstrapStateService},
+ * or {@link BootstrapStateService} built with a {@link BootstrapStateStore})
+ * generates no token once the completion is recorded, also when no
+ * administrator is left. When {@link BootstrapStateTracker#hasAdministrator()}
+ * reports an administrator, the startup calls
+ * {@link BootstrapStateTracker#recordCompletion()}; a failure to write it is
+ * logged and does not stop the start.
+ * <p>
+ * <strong>Upgrading an existing installation.</strong> Only
+ * {@link BootstrapStateService} answers {@code hasAdministrator()} from the
+ * administrator store, so only an installation started through it gains the
+ * record at its first start on 00.87.00 when it was set up before the record
+ * existed. {@link StoreBackedBootstrapStateService} answers from the record
+ * itself: on such an installation it reports no administrator, the startup
+ * writes no record and generates and emits a fresh token at every start
+ * (written to the token file in {@link BootstrapMode#PERSISTENT_FILE}). The
+ * token cannot create a second administrator, because
+ * {@link InitialAdminBootstrapService} also checks the administrator store,
+ * but it should not be handed out. Start an existing installation through
+ * {@link BootstrapStateService} built with a {@link BootstrapStateStore}, or
+ * call {@link StoreBackedBootstrapStateService#markCompleted()} once before
+ * switching to the store-backed service.
  */
 public final class BootstrapStartup {
 
@@ -38,7 +65,7 @@ public final class BootstrapStartup {
   }
 
   public static void initializeIfRequired(
-      BootstrapStateService stateService,
+      BootstrapStateTracker stateService,
       BootstrapTokenStore tokenStore,
       BootstrapTokenGenerator generator,
       BootstrapTokenOutput output,
@@ -53,6 +80,9 @@ public final class BootstrapStartup {
               + "administrator setup, or pre-provision an administrator before "
               + "starting the server.");
     }
+    if (stateService.hasAdministrator()) {
+      recordExistingCompletion(stateService);
+    }
     if (!stateService.bootstrapRequired()) return;
     // JS-SEC-130: load() already dropped a token file it does not trust, and
     // isExpired also rejects a creation instant in the future — both end in a
@@ -65,5 +95,19 @@ public final class BootstrapStartup {
           return fresh;
         });
     output.emit(token, configuration);
+  }
+
+  /**
+   * ER38: an administrator exists, so the set-up is complete; make sure the
+   * durable record says so. Idempotent in every shipped implementation.
+   */
+  private static void recordExistingCompletion(BootstrapStateTracker stateService) {
+    try {
+      stateService.recordCompletion();
+    } catch (RuntimeException e) {
+      HasLogger.staticLogger().warn(
+          "An administrator exists but recording the bootstrap completion failed; "
+              + "check the bootstrap-state store.", e);
+    }
   }
 }

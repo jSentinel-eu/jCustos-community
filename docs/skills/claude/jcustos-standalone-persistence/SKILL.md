@@ -203,3 +203,38 @@ up separately, or move the user directory onto `JCustosStorageProvider.app()`.
   new InMemoryBootstrapTokenStore(), capturingOutput))` before the
   server starts, together with `JCustosStorageProvider.setPair(...)`
   and `UserDirectoryProvider.setDirectory(...)`.
+
+## The set-up stays closed once it is done (ER38)
+
+`BootstrapWiring` builds `BootstrapStateService` with the bootstrap-state
+store of the framework storage (jCustos 00.87.00 and later):
+
+```java
+BootstrapStateService state = new BootstrapStateService(
+    adminStore, config.mode(), JCustosStorageProvider.framework().bootstrapStateStore(),
+    TenantId.DEFAULT, Clock.systemUTC());
+```
+
+- Once the first administrator has been created, `InitialAdminBootstrapService`
+  records the completion in the framework storage. From then on
+  `bootstrapRequired()` stays `false` and no token is generated, even when
+  the user directory has lost every administrator (CWE-284): deleting the
+  administrator rows no longer re-opens the set-up for whoever reaches it
+  first.
+- A project set up before jCustos 00.87.00 gains the record at its first
+  start on 00.87.00: `BootstrapStartup` writes it when the user directory
+  has an administrator.
+- To re-bootstrap deliberately, delete the whole storage directory, or call
+  `reset()` on a `StoreBackedBootstrapStateService` over
+  `JCustosStorageProvider.framework().bootstrapStateStore()` from operator
+  tooling. The reset is audited as `BootstrapStateReset`; never expose it to
+  end users.
+- Do not drive an existing installation with `StoreBackedBootstrapStateService`
+  instead: it reports the record, not the accounts, so an installation
+  without the record would receive a fresh token at every start.
+- The two-argument constructor `new BootstrapStateService(adminStore, mode)`
+  writes no record; a project that keeps it has no such protection.
+- `BootstrapCompletionRestartTest` restarts the CLI on the same storage
+  directory with an empty user directory and checks that the set-up is not
+  offered again, that an audited reset re-opens it and that an installation
+  without the record gains it at the next start.

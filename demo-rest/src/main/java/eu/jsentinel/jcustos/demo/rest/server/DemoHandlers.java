@@ -1804,6 +1804,10 @@ public final class DemoHandlers {
         map.put("reason", e.reason());
         map.put("clientAddress", e.clientAddress());
       }
+      case eu.jsentinel.jcustos.audit.BootstrapStateReset e -> {
+        map.put("tenant", e.tenant());
+        map.put("recordRemoved", e.recordRemoved());
+      }
       case eu.jsentinel.jcustos.audit.UserCreated e -> {
         map.put("username", e.username());
         map.put("role", e.role());

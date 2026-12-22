@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.rest.security.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.bootstrap.BootstrapMode;
 import eu.jsentinel.jcustos.bootstrap.BootstrapStartup;
@@ -34,7 +35,11 @@ import java.util.Objects;
  * <ol>
  *   <li>{@link BootstrapStateService} reads
  *       {@code AdministratorAccountStore.hasAnyAdministrator()} to
- *       decide whether the system is uninitialised.</li>
+ *       decide whether the system is uninitialised, and keeps the
+ *       completion record in the framework storage
+ *       ({@code JCustosStorageProvider.framework().bootstrapStateStore()}):
+ *       once the first administrator has been created, the set-up stays
+ *       closed, even when no administrator is left later (ER38).</li>
  *   <li>{@link BootstrapStartup#initializeIfRequired} generates a
  *       one-time token on first start, persists it to
  *       {@code ./data/jcustos-rest-persistence/bootstrap.token} and prints both the path and
@@ -50,8 +55,12 @@ import java.util.Objects;
  * {@code BootstrapExtension} contributes (JS-SEC-134).
  *
  * <p>The token file lives at {@code ./data/jcustos-rest-persistence/bootstrap.token} —
- * delete it (and any admin row in the persistent storage) to force
- * a re-bootstrap.
+ * deleting it together with the administrator rows no longer forces a
+ * re-bootstrap (ER38), because the completion record keeps the set-up
+ * closed. To re-bootstrap, delete the whole storage directory, or reset
+ * the record deliberately with {@code StoreBackedBootstrapStateService.reset()} on
+ * {@code JCustosStorageProvider.framework().bootstrapStateStore()}, which is
+ * audited as {@code BootstrapStateReset}.
  */
 public final class BootstrapWiring {
 
@@ -109,7 +118,11 @@ public final class BootstrapWiring {
                                        BootstrapTokenOutput output) {
     UserDirectory directory = UserDirectoryProvider.directory();
     AdministratorAccountStoreImpl adminStore = new AdministratorAccountStoreImpl(directory);
-    BootstrapStateService state = new BootstrapStateService(adminStore, config.mode());
+    // ER38: the completion record lives in the framework storage, so losing the
+    // last administrator does not re-open the set-up at the next start.
+    BootstrapStateService state = new BootstrapStateService(
+        adminStore, config.mode(), JCustosStorageProvider.framework().bootstrapStateStore(),
+        TenantId.DEFAULT, Clock.systemUTC());
     BootstrapStartup.initializeIfRequired(
         state, tokenStore, new BootstrapTokenGenerator(), output, config);
     PasswordPolicy policy = BootstrapBuilder.initialAdminPasswordPolicy(

@@ -100,6 +100,7 @@ class FirstAdministratorBrowserlessTest extends BrowserlessTest {
     UserDirectoryProvider.setDirectory(
         new PersistentUserDirectory(persistence, ConfiguredHashingService.INSTANCE));
     TestDirectories.writeKnownToken();
+    TestDirectories.forgetBootstrapCompletion();
     TestDirectories.resetBootstrapWiring();
   }
 

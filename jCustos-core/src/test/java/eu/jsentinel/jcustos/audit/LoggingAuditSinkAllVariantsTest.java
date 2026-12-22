@@ -177,6 +177,15 @@ class LoggingAuditSinkAllVariantsTest {
   }
 
   @Test
+  @DisplayName("BootstrapStateReset line carries tenant + recordRemoved (ER38)")
+  void bootstrapStateReset() {
+    String line = log(new BootstrapStateReset(T0, "acme", true));
+    assertTrue(line.contains("type=BootstrapStateReset"));
+    assertTrue(line.contains("tenant=acme"));
+    assertTrue(line.contains("recordRemoved=true"));
+  }
+
+  @Test
   @DisplayName("PolicyEvaluated line carries subject + policy + decision + reason")
   void policyEvaluated() {
     String line = log(new PolicyEvaluated(T0, "alice", "doc.owner", "GRANTED", "is-owner"));

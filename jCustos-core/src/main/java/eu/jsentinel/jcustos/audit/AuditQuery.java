@@ -118,6 +118,7 @@ public record AuditQuery(
       case UserCreated e -> e.username();
       case UserDeleted e -> e.username();
       case BootstrapTokenRejected ignored -> null;
+      case BootstrapStateReset ignored -> null;
       case PolicyEvaluated e -> e.subjectId();
       case StepUpChallenged e -> e.subjectId();
       case SessionStale e -> e.subjectId();

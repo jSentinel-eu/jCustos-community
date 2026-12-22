@@ -261,6 +261,10 @@ public final class LoggingAuditSink implements AuditSink {
         appendField(sb, "reason", e.reason());
         appendField(sb, "client", e.clientAddress());
       }
+      case BootstrapStateReset e -> {
+        appendField(sb, "tenant", e.tenant());
+        appendField(sb, "recordRemoved", String.valueOf(e.recordRemoved()));
+      }
       case UserCreated e -> {
         appendField(sb, "username", e.username());
         appendField(sb, "role", e.role());

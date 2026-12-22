@@ -75,6 +75,14 @@ class AuditQueryTest {
   }
 
   @Test
+  @DisplayName("BootstrapStateReset carries no subject — forSubject excludes it, ofType finds it (ER38)")
+  void bootstrapStateResetHasNoSubject() {
+    BootstrapStateReset reset = new BootstrapStateReset(T0, "acme", true);
+    assertFalse(AuditQuery.forSubject("acme").matches(reset));
+    assertTrue(AuditQuery.ofType(BootstrapStateReset.class).matches(reset));
+  }
+
+  @Test
   @DisplayName("from/to bound the timestamp window inclusively")
   void timeWindowIsInclusive() {
     Instant earlier = T0.minusSeconds(60);

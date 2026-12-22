@@ -241,6 +241,7 @@ public class AuditView extends Composite<VerticalLayout> {
       case BruteForceLimitReached e -> e.username();
       case BootstrapAdminCreated e -> e.username();
       case BootstrapTokenRejected ignored -> "—";
+      case eu.jsentinel.jcustos.audit.BootstrapStateReset e -> e.tenant();
       case UserCreated e -> e.username();
       case UserDeleted e -> e.username();
       case PolicyEvaluated e -> nullToDash(e.subjectId());
@@ -291,6 +292,7 @@ public class AuditView extends Composite<VerticalLayout> {
       case BootstrapAdminCreated e -> "client=" + nullToDash(e.clientAddress());
       case BootstrapTokenRejected e -> "reason=" + e.reason()
           + " client=" + nullToDash(e.clientAddress());
+      case eu.jsentinel.jcustos.audit.BootstrapStateReset e -> "recordRemoved=" + e.recordRemoved();
       case UserCreated e -> "role=" + nullToDash(e.role())
           + " by=" + nullToDash(e.createdBy());
       case UserDeleted e -> "by=" + nullToDash(e.deletedBy());

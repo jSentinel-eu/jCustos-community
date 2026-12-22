@@ -42,12 +42,23 @@ import java.util.regex.Pattern;
  * {@link ReentrantLock}, so two parallel setup requests cannot both create
  * an administrator. The {@code password} array is wiped before the method
  * returns regardless of outcome.
+ * <p>
+ * Once the administrator has been persisted, the service records the
+ * completion through {@link BootstrapStateTracker#recordCompletion()}, before
+ * the bootstrap token is invalidated (ER38). Should the record fail, the
+ * administrator stays created, a warning is logged, and this instance keeps
+ * the set-up closed: after a {@code Created} result every further call
+ * answers {@code AlreadyInitialized}, even if the administrator store is
+ * emptied afterwards.
+ * <p>
+ * Since 00.87.00 the constructors take any {@link BootstrapStateTracker};
+ * passing a {@link BootstrapStateService} compiles as before.
  */
 public final class InitialAdminBootstrapService implements HasLogger {
 
   private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9._-]{1,64}");
 
-  private final BootstrapStateService stateService;
+  private final BootstrapStateTracker stateService;
   private final BootstrapTokenStore tokenStore;
   private final AdministratorAccountStore administratorStore;
   private final PasswordHashingService passwordHashingService;
@@ -55,9 +66,11 @@ public final class InitialAdminBootstrapService implements HasLogger {
   private final Duration tokenValidity;
   private final Clock clock;
   private final ReentrantLock lock = new ReentrantLock();
+  /** Set under {@link #lock} once this instance has created the administrator. */
+  private boolean completed;
 
   public InitialAdminBootstrapService(
-      BootstrapStateService stateService,
+      BootstrapStateTracker stateService,
       BootstrapTokenStore tokenStore,
       AdministratorAccountStore administratorStore,
       PasswordHashingService passwordHashingService,
@@ -67,7 +80,7 @@ public final class InitialAdminBootstrapService implements HasLogger {
   }
 
   public InitialAdminBootstrapService(
-      BootstrapStateService stateService,
+      BootstrapStateTracker stateService,
       BootstrapTokenStore tokenStore,
       AdministratorAccountStore administratorStore,
       PasswordHashingService passwordHashingService,
@@ -88,7 +101,7 @@ public final class InitialAdminBootstrapService implements HasLogger {
     try {
       lock.lock();
       try {
-        if (!stateService.bootstrapRequired()) {
+        if (completed || !stateService.bootstrapRequired()) {
           return new InitialAdminCreationResult.AlreadyInitialized();
         }
         if (administratorStore.hasAnyAdministrator()) {
@@ -138,6 +151,8 @@ public final class InitialAdminBootstrapService implements HasLogger {
               command.username(), e);
           return new InitialAdminCreationResult.InternalError("could not persist administrator", e);
         }
+        completed = true;
+        recordCompletion(command.username());
         try {
           tokenStore.invalidate();
         } catch (RuntimeException e) {
@@ -159,6 +174,21 @@ public final class InitialAdminBootstrapService implements HasLogger {
       }
     } finally {
       Arrays.fill(command.password(), '\0');
+    }
+  }
+
+  /**
+   * ER38: writes the completion record. A failure leaves the administrator
+   * created and the set-up closed for this instance ({@link #completed}); it
+   * is logged, never thrown, so the token is still invalidated.
+   */
+  private void recordCompletion(String username) {
+    try {
+      stateService.recordCompletion();
+    } catch (RuntimeException e) {
+      logger().warn("Administrator '{}' was created but recording the bootstrap completion failed; "
+              + "the set-up stays closed for this instance, check the bootstrap-state store.",
+          username, e);
     }
   }
 

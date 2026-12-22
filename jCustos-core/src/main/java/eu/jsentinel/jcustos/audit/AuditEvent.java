@@ -33,7 +33,8 @@ import java.time.Instant;
  * adds the sealed group {@link MultiFactorAuditEvent} (security keys, TOTP,
  * recovery codes, enrolment links, emergency access, step-up, OIDC bridge).
  * One case for the group or one case per record keeps the {@code switch}
- * exhaustive.
+ * exhaustive. 00.87.00 adds {@link BootstrapStateReset} (ER38), which needs a
+ * case of its own.
  *
  * @see AuditSink
  */
@@ -45,6 +46,7 @@ public sealed interface AuditEvent
             RoleAssigned, RoleRevoked,
             UserCreated, UserDeleted,
             BootstrapAdminCreated, BootstrapTokenRejected,
+            BootstrapStateReset,
             PolicyEvaluated, StepUpChallenged,
             PasswordResetRequested, PasswordResetCompleted,
             PasswordResetRejected,

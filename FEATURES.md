@@ -293,7 +293,7 @@ sie die Security-Flow-Auswertung nie blockieren.
 | `StoreBackedSubjectSessionRegistry` | core/logout | `SessionStore` + optionaler `JCustosVersionStore` (Phase-4c-Snapshot beim Register); seit **V00.84** bindet `register` eine wiederverwendete Session-ID bei fremdem Subjekt oder nicht-aktivem Status neu statt aufzufrischen (JS-SEC-075); seit **V00.84.30** (SB29, CWE-613) beenden `clearAll` und `unregister` Sitzungen per Status: Der Datensatz bleibt als `REVOKED` erhalten (`lastActivityAt` auf den Aufrufzeitpunkt), ein vorhandener `REVOKED`-Datensatz bleibt unverändert, entfernt wird erst durch den Aufbewahrungslauf von `SweepingSessionStore` (Standard 30 Tage). Damit lehnt jeder Knoten die Sitzung ab, auch einer ohne Gesehen-Speicher (`RestSessionRevocation` mit `requireRecord(false)`), und `register` belebt die Id nicht wieder. Ohne `SweepingSessionStore` wachsen die terminalen Datensätze an |
 | `StoreBackedRoleAuthorizationService<U>` | core/authorization/api/roles | `RoleAssignmentStore` (generic über Subject-Type); seit **V00.85.00** (SB69, CWE-1188) ⚠️ **Verhaltensänderung**: Liefert der Mandanten-Resolver des Dreiargument-Konstruktors `null`, erhält das Subjekt keine Rollen (WARN `roles/tenant-unresolved` ohne Subjekt-Id; seit RF03 gedrosselt: erstes Auftreten sofort, danach höchstens eine Zeile je `TENANT_UNRESOLVED_WARNING_INTERVAL` = eine Minute mit der Anzahl der nicht protokollierten Fälle, CWE-779) statt der unter `TenantId.DEFAULT` abgelegten; der Einmandanten-Konstruktor und ein Resolver, der `DEFAULT` ausdrücklich liefert, lesen weiterhin unter `DEFAULT` |
 | `StoreBackedRememberMeService` | core/authentication | `RememberMeTokenStore` + `PasswordHasher`; seit **V00.84** tauscht `rotate` das Token bei jeder Nutzung, ein bereits getauschtes Token widerruft alle Remember-me-Tokens des Subjekts und auditiert `SessionInvalidated` mit Grund `RememberMeTokenReplay` (JS-SEC-128); seit **V00.84.30** (SB08) lehnen `validate` und `rotate` mit `withSignInGate(gate)` das Token eines nicht mehr aktiven Kontos ab, widerrufen alle Remember-me-Tokens des Subjekts und auditieren `SessionInvalidated` mit Grund `RememberMeAccountInactive` (kann das Gate nicht entscheiden, nur Ablehnung ohne Widerruf und Audit, RF04); ohne Gate prüft der Dienst das Konto nicht |
-| `StoreBackedBootstrapStateService` | core/bootstrap | `BootstrapStateStore` (idempotentes `markCompleted`) |
+| `StoreBackedBootstrapStateService` | core/bootstrap | `BootstrapStateStore` (idempotentes `markCompleted`); seit **V00.87.00** (ER38) ein `BootstrapStateTracker`, den `BootstrapStartup` und `InitialAdminBootstrapService` annehmen – der Abschluss wird nach der Anlage des ersten Administrators vermerkt; `reset()` wird als `BootstrapStateReset` auditiert. `hasAdministrator()` meldet den Vermerk, nicht die Konten: Eine vor V00.87.00 eingerichtete Installation wird daher über `BootstrapStateService` mit Store gestartet, das den fehlenden Vermerk beim Start nachträgt |
 
 ### Ausgehende Verbindungen: eine https-Regel, ein JSON-Leser, ein Form-POST (seit V00.84 — ⚠️)
 
@@ -499,6 +499,7 @@ Alle implementieren `AuditEvent` (sealed interface) und sind über
 | `UserDeleted` | `username`, `deletedBy` | dito |
 | `BootstrapAdminCreated` | `username` | `InitialAdminBootstrapService` auf `Created`-Returns |
 | `BootstrapTokenRejected` | `reason` (Unknown / Mismatch / Expired) | dito |
+| `BootstrapStateReset` | `tenant`, `recordRemoved` | seit **V00.87.00** (ER38, Entscheidung ER38-D3) `StoreBackedBootstrapStateService.reset()` bei jedem Aufruf; öffnet die Einrichtung des ersten Administrators für den Mandanten erneut |
 | `PolicyEvaluated` | `subjectId`, `policyName`, `decision`, `reason` | `PolicyRegistry`-Path |
 | `StepUpChallenged` | `subjectId`, `route`, `method`, `reason` | `AuthorizationListener` / `RestAuthorizationFilter` bei `StepUpRequired`-Decision |
 
@@ -762,12 +763,12 @@ nicht als Einschränkung.
 |---|---|
 | `BootstrapMode` (enum) | `TRANSIENT_CONSOLE` / `PERSISTENT_FILE` / `DISABLED` |
 | `BootstrapConfigurationLoader` | Lädt aus sysprop `security.bootstrap.*` > env > defaults |
-| `BootstrapStateService` | `bootstrapRequired()` / `hasAdministrator()` |
+| `BootstrapStateService` | `bootstrapRequired()` / `hasAdministrator()`; seit **V00.87.00** (ER38) ein `BootstrapStateTracker`. Mit einem `BootstrapStateStore` (Konstruktor `(adminStore, mode, stateStore, tenant, clock)`) hält der Dienst zusätzlich einen dauerhaften Abschlussvermerk: Ist er gesetzt, bleibt die Einrichtung auch ohne Administrator geschlossen (Entscheidung ER38-D2); ohne Store entscheidet wie bisher allein der Administratorbestand. Die Persistenz-Demos (`demo-jcustos-*-persistence`, `demo-jcustos-*-hardening`) und die `BootstrapWiring`-Vorlagen der Persistenz-Skills verwenden den Store der Framework-Ablage (`EclipseStoreJCustosStorage.bootstrapStateStore()`); die In-Memory-Demos behalten den Zweiargument-Konstruktor |
 | `BootstrapTokenStore` (SPI) | In-Memory oder File-backed (`./data/bootstrap.token`, POSIX 0600); eine untergeschobene oder zu weit berechtigte Token-Datei wird seit **V00.84** nicht übernommen, ein Erstellungszeitpunkt mehr als fünf Minuten in der Zukunft gilt als abgelaufen (JS-SEC-130) |
 | `BootstrapTokenGenerator` | 25-stelliger XXXX-XXXX-…-XXXX-Token, kryptographisch sicher |
 | `BootstrapTokenOutput` (SPI) | Console (TRANSIENT) oder File (PERSISTENT) |
 | `BootstrapStartup.initializeIfRequired` | Wird beim Service-Init aufgerufen; throw bei `DISABLED && !hasAdmin` |
-| `InitialAdminBootstrapService.createInitialAdmin(...)` | Validiert Token, Username (`[A-Za-z0-9._-]{1,64}`), Passwort-Policy; auditiert `BootstrapAdminCreated` / `BootstrapTokenRejected` |
+| `InitialAdminBootstrapService.createInitialAdmin(...)` | Validiert Token, Username (`[A-Za-z0-9._-]{1,64}`), Passwort-Policy; auditiert `BootstrapAdminCreated` / `BootstrapTokenRejected`; seit **V00.87.00** (ER38) vermerkt der Dienst den Abschluss über `BootstrapStateTracker.recordCompletion()` vor dem Invalidieren des Tokens und beantwortet nach `Created` jeden weiteren Aufruf derselben Instanz mit `AlreadyInitialized` |
 | `AdministratorAccountStore` (SPI) | Persistierung des Admins; im demo-vaadin ein `VaadinAdministratorAccountStore` |
 | Konfigurierbare TTL für Token (Default 60 min) | |
 | Single-use: Token wird auf `Created` invalidiert | |

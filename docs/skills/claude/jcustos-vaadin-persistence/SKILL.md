@@ -157,6 +157,37 @@ hardening layer registers its preflight), otherwise 8 characters.
 `SetupView` and the login view carry `@PublicRoute` (the bootstrap runs
 with deny-by-default) and live outside any layout.
 
+## The set-up stays closed once it is done (ER38)
+
+`BootstrapWiring` builds `BootstrapStateService` with the bootstrap-state
+store of the framework storage (jCustos 00.87.00 and later):
+
+```java
+BootstrapStateService state = new BootstrapStateService(
+    adminStore, config.mode(), JCustosStorageProvider.framework().bootstrapStateStore(),
+    TenantId.DEFAULT, Clock.systemUTC());
+```
+
+- Once the first administrator has been created, `InitialAdminBootstrapService`
+  records the completion in the framework storage. From then on
+  `bootstrapRequired()` stays `false` and no token is generated, even when
+  the user directory has lost every administrator (CWE-284): deleting the
+  administrator rows no longer re-opens the set-up for whoever reaches it
+  first.
+- A project set up before jCustos 00.87.00 gains the record at its first
+  start on 00.87.00: `BootstrapStartup` writes it when the user directory
+  has an administrator.
+- To re-bootstrap deliberately, delete the whole storage directory, or call
+  `reset()` on a `StoreBackedBootstrapStateService` over
+  `JCustosStorageProvider.framework().bootstrapStateStore()` from operator
+  tooling. The reset is audited as `BootstrapStateReset`; never expose it to
+  end users.
+- Do not drive an existing installation with `StoreBackedBootstrapStateService`
+  instead: it reports the record, not the accounts, so an installation
+  without the record would receive a fresh token at every start.
+- The two-argument constructor `new BootstrapStateService(adminStore, mode)`
+  writes no record; a project that keeps it has no such protection.
+
 ## Verification
 
 ```bash
@@ -341,8 +372,11 @@ up separately, or move the user directory onto `JCustosStorageProvider.app()`.
 ## What this skill deliberately does NOT cover
 
 - **Token-rotation UI** — beyond the initial bootstrap, the skill
-  has no UI for re-issuing tokens. Delete the storage dir or call
-  `BootstrapStateService.reset()` (programmatic) if needed.
+  has no UI for re-issuing tokens. Delete the storage dir if needed, or
+  reset the completion record through
+  `StoreBackedBootstrapStateService.reset()` on the framework's
+  bootstrap-state store, which is audited as `BootstrapStateReset` (see
+  "The set-up stays closed once it is done").
 - **Multi-tenant** — `AdministratorAccountStore` is single-tenant.
 - **Modern crypto / leak check** — see `jcustos-vaadin-hardening`.
 - **Drift detection** — see `jcustos-vaadin-hardening`. The layer-1

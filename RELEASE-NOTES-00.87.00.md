@@ -45,6 +45,18 @@ deploy.
 | `SecuredProxy.requireAllowed(Class, String)` (CWE-863) | The method name must identify exactly one method declared by the class; bridge and synthetic methods are left out. A name with several overloads is now refused with `IllegalArgumentException` ("Ambiguous method name ... pass the parameter types") and nothing is enforced. Until now the first method in the unspecified order of `Class.getDeclaredMethods()` was checked, so when only one overload carried `@RequiresPermission` or `@RequiresRole`, whether the guard applied depended on the JVM: the call could pass for any subject. |
 | `SecuredProxy.requireAllowed(Class, String, Class<?>...)` (new, experimental) | Resolves the method by name and parameter types with `Class.getDeclaredMethod` and enforces it as the two-argument variant does; an unknown signature or a bridge method is refused with `IllegalArgumentException` naming the signature. For the overload without parameters, pass `new Class<?>[0]`. |
 
+### The bootstrap set-up records its completion (ER38, decisions ER38-D1 to ER38-D3)
+
+| Area | Change |
+|---|---|
+| `BootstrapStateTracker` (new, experimental) | Shared contract of the two bootstrap-state services (`bootstrapRequired()`, `hasAdministrator()`, `mode()`, `recordCompletion()`, ER38-D1, option b). `BootstrapStateService` and `StoreBackedBootstrapStateService` implement it; `BootstrapStartup.initializeIfRequired` and both constructors of `InitialAdminBootstrapService` now take a `BootstrapStateTracker`, so the store-backed service can finally drive the set-up. Until now both accepted only the final class `BootstrapStateService`, and the `BootstrapState` that `EclipseStoreBootstrapStateStore` persists was never written. |
+| `InitialAdminBootstrapService` (CWE-284) | Once the administrator has been persisted, the service calls `recordCompletion()` before it invalidates the token. If writing the record fails, the administrator stays created, a warning is logged and the result is still `Created`. After a `Created` result the same instance answers every further call with `AlreadyInitialized`, even if the administrator store is emptied later and a token is planted again. |
+| `BootstrapStateService(adminStore, mode, stateStore, tenant, clock)` (new, experimental) | Keeps a durable completion record in the given `BootstrapStateStore` alongside the administrator store. Once the completion is recorded, `bootstrapRequired()` stays `false` even when no administrator is left (ER38-D2, option a): losing or deleting the last administrator no longer silently re-opens the token flow at the next start. `completionRecorded()` reports the record. `BootstrapStartup` records the completion when the tracker reports an administrator, so an installation set up before 00.87.00 and started through this service gains the record at its first start; a failure to write it is logged and does not stop the start. The two-argument constructor behaves as before: `recordCompletion()` does nothing and the administrator store alone decides, so the protection is opt-in for own wiring. |
+| Demo wiring and skills (CWE-284) | The persistence demos `demo-jcustos-vaadin-persistence`, `demo-jcustos-rest-persistence` and `demo-jcustos-standalone-persistence`, the three `-hardening` variants built on them, and the `BootstrapWiring` templates of the skills `jcustos-vaadin-persistence`, `jcustos-rest-persistence` and `jcustos-standalone-persistence` now build `BootstrapStateService` with the bootstrap-state store of the framework storage (`JCustosStorageProvider.framework().bootstrapStateStore()`; `JCustosStorageProvider.storage().bootstrapStateStore()` in `demo-jcustos-vaadin-hardening`, which still holds the framework storage alone), `TenantId.DEFAULT` and `Clock.systemUTC()`. Until now they used the two-argument constructor, so the record was never written there either. The three `SKILL.md` files describe the record, the deliberate reset and the upgrade path. `demo-vaadin` and `demo-rest` keep their in-memory stores and the two-argument constructor: nothing they hold survives a restart, so a record would protect nothing. |
+| `StoreBackedBootstrapStateService` on an existing installation | `hasAdministrator()` reports the completion record, not the administrator accounts. Started through `BootstrapStartup`, an installation set up before 00.87.00 therefore writes no record and receives a fresh token at every start (written to the token file in `PERSISTENT_FILE` mode); the token cannot create a second administrator, because `InitialAdminBootstrapService` also checks the administrator store. The Javadoc of `BootstrapStartup` and of the service says so and recommends `BootstrapStateService` with a store for such installations. |
+| `StoreBackedBootstrapStateService.reset()` (CWE-778) | Every call now publishes the new audit event `BootstrapStateReset` (`tenant`, `recordRemoved`) through the configured audit service and logs a warning, whether or not a record existed (ER38-D3, option a). A failing audit sink does not stop the reset. `LoggingAuditSink`, `AuditQuery` (no subject) and the demo audit views know the new event. |
+| Tests | `BootstrapCompletionRecordTest` (core) covers the ER38 acceptance - `InitialAdminBootstrapService` with `StoreBackedBootstrapStateService` and `InMemoryBootstrapStateStore` reports `state().adminCreated()` after `Created` - as well as the combined service, the fail-closed paths and the audited reset. `EclipseStoreBootstrapStateRestartTest` shows that the record survives a close and reopen of the storage and that the reopened installation generates no token without an administrator. `BootstrapCompletionRestartTest` (`demo-jcustos-standalone-persistence`) restarts the demo CLI on the same storage directory: with an empty user directory the set-up is not offered and no token is emitted, an audited reset re-opens it, and an installation with an administrator but without the record gains it at the next start. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -57,6 +69,9 @@ maintainer's confirmation:
 | ER55-D1 (`280db2eb`) | Which window semantics does the store path (`StoreBackedLoginAttemptPolicy`) follow? | (b) Inactivity window on every store, SPI defaults included; the re-lock within the window stays |
 | PWLEN-D1 (`5f564321`) | Does `PasswordInputValidator` count the minimum length in code points as well? | (a) Yes, within PWLEN; the maximum stays counted in UTF-16 code units |
 | PWLEN-D2 (`a7820d4d`) | Is Unicode normalisation before counting and hashing handled as a separate topic? | (a) Yes, a separate item; PWLEN counts without normalising |
+| ER38-D1 (`869c3890`) | Which form does the shared contract of the two bootstrap-state services take? | (b) A new interface `BootstrapStateTracker`; `BootstrapStateService` stays a class |
+| ER38-D2 (`1a639856`) | May losing the last administrator re-open the set-up when a completion is recorded? | (a) No, the record wins; an audited `reset()` re-opens it |
+| ER38-D3 (`19eff207`) | Is resetting the bootstrap state audited? | (a) Yes, with the new event `BootstrapStateReset` |
 
 ## Upgrading
 
@@ -101,3 +116,24 @@ deploying, check:
   `requireAllowed(Class, methodName, parameterTypes...)` with the parameter types of the method to
   guard, for example `requireAllowed(MyOps.class, "rename", String.class)`; for the overload without
   parameters, pass `new Class<?>[0]`. The two-argument signature is unchanged.
+- **Bootstrap-state contract (ER38), API change.** `BootstrapStartup.initializeIfRequired` and the
+  constructors of `InitialAdminBootstrapService` take a `BootstrapStateTracker` instead of a
+  `BootstrapStateService`. Code that passes a `BootstrapStateService` compiles unchanged but has to
+  be recompiled against 00.87.00, as the method descriptors changed. An `InitialAdminBootstrapService`
+  instance that has created the administrator now answers `AlreadyInitialized` to every further
+  call instead of checking the token again; create a new instance for a deliberate re-bootstrap.
+  The protection is opt-in for own wiring: to keep the set-up closed after the last administrator
+  is lost, build `BootstrapStateService` with a `BootstrapStateStore` (for example
+  `EclipseStoreJCustosStorage.bootstrapStateStore()`), as the persistence demos and the
+  persistence skill templates now do; code generated from an earlier skill version must be
+  changed the same way. On an existing installation that already has an administrator,
+  `BootstrapStartup` writes the record at the first start on 00.87.00 - but only through
+  `BootstrapStateService`. Do not switch such an installation to
+  `StoreBackedBootstrapStateService` without the record: it would receive a fresh, unusable
+  token at every start; call `markCompleted()` once first. Once the record exists, deleting the
+  administrator rows no longer forces a re-bootstrap; re-open the set-up deliberately with
+  `StoreBackedBootstrapStateService.reset()` on the same store, or delete the whole storage
+  directory.
+- **New audit event `BootstrapStateReset` (ER38), source change.** `AuditEvent` permits one more
+  record. An exhaustive `switch` over `AuditEvent` without a `default` branch needs a case for
+  `BootstrapStateReset`; the event carries no subject.

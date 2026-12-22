@@ -97,6 +97,15 @@ final class TestDirectories {
         eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage.openAt(storage));
   }
 
+  /**
+   * Removes the completion record of the first-administrator set-up from the shared
+   * storage, as on a fresh installation. Since ER38 the record keeps the set-up closed
+   * once an earlier test has created an administrator, even with an empty directory.
+   */
+  static void forgetBootstrapCompletion() {
+    JCustosStorageProvider.storage().bootstrapStateStore().delete(TenantId.DEFAULT);
+  }
+
   /** Forgets the first-administrator wiring, so the next use captures the current directory. */
   static void resetBootstrapWiring() {
     try {

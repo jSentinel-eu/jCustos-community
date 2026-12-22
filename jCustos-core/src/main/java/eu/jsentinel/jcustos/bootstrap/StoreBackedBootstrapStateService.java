@@ -16,7 +16,11 @@
  */
 package eu.jsentinel.jcustos.bootstrap;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.BootstrapStateReset;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
 import java.time.Clock;
@@ -26,7 +30,7 @@ import static java.util.Objects.requireNonNull;
 /**
  * Bootstrap-state service backed by a {@link BootstrapStateStore}.
  * <p>
- * Where the legacy {@link BootstrapStateService} derives "is the
+ * Where {@link BootstrapStateService} derives "is the
  * system uninitialized?" from
  * {@link AdministratorAccountStore#hasAnyAdministrator()}, this
  * variant treats the bootstrap fact as a first-class persistent
@@ -37,9 +41,21 @@ import static java.util.Objects.requireNonNull;
  * <p>Bound to one {@link TenantId} + {@link BootstrapMode} at
  * construction. Multi-tenant deployments instantiate one service
  * per tenant.
+ *
+ * <p>Since 00.87.00 the service implements {@link BootstrapStateTracker}
+ * (ER38): {@link BootstrapStartup#initializeIfRequired} and
+ * {@link InitialAdminBootstrapService} accept it, and the latter records the
+ * completion through {@link #recordCompletion()} as soon as the initial
+ * administrator has been created. To keep the administrator store in the
+ * decision as well, use
+ * {@link BootstrapStateService#BootstrapStateService(AdministratorAccountStore,
+ * BootstrapMode, BootstrapStateStore, TenantId, Clock)} on the same store;
+ * that is also the service to start an installation with that was set up
+ * before 00.87.00, because only it writes the missing record for existing
+ * administrators.
  */
 @ExperimentalJCustosApi
-public final class StoreBackedBootstrapStateService {
+public final class StoreBackedBootstrapStateService implements BootstrapStateTracker, HasLogger {
 
   private final BootstrapStateStore store;
   private final TenantId tenant;
@@ -82,6 +98,7 @@ public final class StoreBackedBootstrapStateService {
    *         the mode is not {@link BootstrapMode#DISABLED} and no
    *         completion has been recorded for the configured tenant
    */
+  @Override
   public boolean bootstrapRequired() {
     if (mode == BootstrapMode.DISABLED) {
       return false;
@@ -90,9 +107,17 @@ public final class StoreBackedBootstrapStateService {
   }
 
   /**
+   * Reports the completion record, not the administrator accounts: an
+   * installation set up before the record existed has administrators but
+   * answers {@code false} here. {@link BootstrapStartup} therefore does not
+   * write the record for it; start such an installation through
+   * {@link BootstrapStateService} built with the same store, or call
+   * {@link #markCompleted()} once (see {@link BootstrapStartup}).
+   *
    * @return {@code true} when a completion record exists for the
    *         configured tenant. Independent of {@link BootstrapMode}
    */
+  @Override
   public boolean hasAdministrator() {
     return store.find(tenant)
         .map(BootstrapState::adminCreated)
@@ -129,20 +154,50 @@ public final class StoreBackedBootstrapStateService {
   }
 
   /**
-   * Removes any recorded completion for the configured tenant.
-   * Intended for tests and admin-tooling that need to "re-bootstrap"
-   * a tenant (e.g. recovery flows).
+   * {@link BootstrapStateTracker} view of {@link #markCompleted()}: records
+   * the completion, keeping the instant of the first one.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public void recordCompletion() {
+    markCompleted();
+  }
+
+  /**
+   * Removes any recorded completion for the configured tenant, which
+   * re-opens the initial-administrator set-up for it. Intended as a
+   * deliberate operator step (recovery flows) and for tests; never expose
+   * it to end users.
+   * <p>
+   * Since 00.87.00 every call publishes a
+   * {@link BootstrapStateReset} through the configured
+   * {@link JCustosAuditService} and logs a warning, whether or not a record
+   * existed (ER38, decision ER38-D3). A failing audit sink does not stop the
+   * reset; the warning is written regardless.
    *
    * @return {@code true} when a record was removed
    */
   public boolean reset() {
-    return store.delete(tenant);
+    boolean removed = store.delete(tenant);
+    logger().warn("Bootstrap state of tenant '{}' was reset (record removed: {}); "
+            + "the initial-administrator set-up is open again for this tenant.",
+        tenant.value(), removed);
+    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
+    try {
+      sink.publish(new BootstrapStateReset(clock.instant(), tenant.value(), removed));
+    } catch (RuntimeException e) {
+      // never block the reset because the audit sink failed
+      logger().warn("Publishing BootstrapStateReset for tenant '{}' failed", tenant.value(), e);
+    }
+    return removed;
   }
 
   /**
    * @return the {@link BootstrapMode} this service was configured
    *         with
    */
+  @Override
   public BootstrapMode mode() {
     return mode;
   }
