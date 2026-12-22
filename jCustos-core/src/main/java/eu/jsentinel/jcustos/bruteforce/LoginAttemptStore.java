@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.bruteforce;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -66,7 +67,10 @@ import java.util.Optional;
  * <p>The four operations have {@code default} implementations built on the
  * older methods, so an existing store keeps compiling and keeps its former
  * behaviour: no reservation, no protection of lockouts against the store's
- * own eviction. A store that wants the full guarantees overrides all four
+ * own eviction. Since 00.87.00 the defaults apply the window of
+ * {@link AttemptLimits} as the atomic stores do (ER55, CWE-684): a counter
+ * whose last failure lies a full window back and that holds no live lockout
+ * is forgotten before the next failure is counted. A store that wants the full guarantees overrides all four
  * and performs each as one atomic step per key —
  * {@link InMemoryLoginAttemptStore} and the Eclipse-Store adapter do. The
  * shared contract in {@code jCustos-persistence-testkit} states what an
@@ -295,9 +299,24 @@ public interface LoginAttemptStore {
   /**
    * The thresholds a policy hands to the atomic attempt operations.
    *
+   * <p><strong>The window (ER55).</strong> On the store path the window is an
+   * <em>inactivity</em> window, anchored at the last failure: a counter is
+   * forgotten once no failure has been recorded for a full {@code window} and
+   * the key holds no live lockout. Failures closer together than that add up
+   * however long the chain grows. A lockout does not restart the count: when it
+   * ends within the window, the counter still stands at the threshold, one
+   * attempt at a time is admitted, and a single further failure locks the key
+   * again - the flat lockout's answer to the progressive backoff of
+   * {@code InMemoryLoginAttemptPolicy}, which instead counts in a fixed window
+   * from the first failure and restarts the count at every lockout. Every
+   * store applies the window: an atomic store in its own operations, a store
+   * that keeps the SPI defaults through the default {@link #completeFailure}
+   * (since 00.87.00).
+   *
    * @param failureThreshold failures that lock a key; at least 1
    * @param window           a counter is forgotten once no failure has been
-   *                         recorded for this long; positive
+   *                         recorded for this long and no lockout is in
+   *                         force; positive
    * @param lockout          how long a key stays locked after the failure
    *                         that reached the threshold; positive
    * @param reservationTtl   how long an admitted attempt is counted as in
@@ -402,6 +421,21 @@ public interface LoginAttemptStore {
    * counts the failure and locks the key once the threshold is reached —
    * one step.
    *
+   * <p>The counter follows the {@linkplain AttemptLimits#window() window} of
+   * {@code limits}: a counter whose last failure lies a full window back and
+   * that holds no live lockout is forgotten before the failure is counted, so
+   * the failure starts a new count at one.
+   *
+   * <p>The default does this with the older methods: when {@link #lastFailureAt}
+   * lies at least {@code window} before {@code now} and the key is not locked,
+   * it calls {@link #reset} before {@link #recordFailure}. Until 00.87.00 it
+   * never forgot a counter (ER55, CWE-684): failures added up over months, and
+   * once a store had locked a key, every further single failure locked it
+   * again. The three calls are not one atomic step; two failures that arrive
+   * together after a quiet window may count as one, which is no worse than
+   * the race between read and write the defaults have always had. A store
+   * that implements this method atomically does the same in one step.
+   *
    * @param key    failure dimension; must not be {@code null}
    * @param now    current instant; must not be {@code null}
    * @param limits the caller's thresholds; must not be {@code null}
@@ -411,6 +445,7 @@ public interface LoginAttemptStore {
   default AttemptStatus completeFailure(LoginAttemptKey key, Instant now, AttemptLimits limits) {
     Objects.requireNonNull(now, "now must not be null");
     Objects.requireNonNull(limits, "limits must not be null");
+    forgetOutdatedCounter(key, now, limits);
     recordFailure(key, now);
     return legacyLockStatus(key, now, limits);
   }
@@ -452,6 +487,31 @@ public interface LoginAttemptStore {
   default void abandonAttempt(LoginAttemptKey key, Instant now) {
     Objects.requireNonNull(key, "key must not be null");
     Objects.requireNonNull(now, "now must not be null");
+  }
+
+  /**
+   * ER55 (CWE-684): resets a counter whose last failure lies a full window back, unless the key
+   * is still locked - a lockout longer than the window is never cut short. The boundary is the
+   * one of {@link InMemoryLoginAttemptStore}: at {@code lastFailureAt + window} the counter is
+   * forgotten.
+   */
+  private void forgetOutdatedCounter(LoginAttemptKey key, Instant now, AttemptLimits limits) {
+    Optional<Instant> last = lastFailureAt(key);
+    if (last.isEmpty() || now.isBefore(saturatingPlus(last.get(), limits.window()))) {
+      return;
+    }
+    if (legacyLockStatus(key, now, limits).blocked()) {
+      return;
+    }
+    reset(key);
+  }
+
+  private static Instant saturatingPlus(Instant instant, Duration duration) {
+    try {
+      return instant.plus(duration);
+    } catch (DateTimeException | ArithmeticException overflow) {
+      return Instant.MAX;
+    }
   }
 
   private AttemptStatus legacyLockStatus(LoginAttemptKey key, Instant now, AttemptLimits limits) {

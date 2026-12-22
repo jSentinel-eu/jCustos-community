@@ -141,6 +141,15 @@ admitted but never reported, because the node failed, lapses after
 the store-backed policy is flat (`initialLockout` from the failure that reached the threshold); the
 progressive backoff of the in-memory policy needs per-key history the store contract does not carry.
 
+The `window` is anchored differently as well (ER55). The store-backed policy forgets a counter once
+no failure has been recorded for a full `window` and no lockout is in force; failures closer
+together add up, however long the chain grows, and the count does not restart at a lockout. With a
+`window` longer than `initialLockout`, one further failure after a lockout locks the key again -
+the flat lockout's stand-in for the backoff. The in-memory policy counts in a fixed window from the
+first failure and restarts at every lockout. A shared store applies the rule in its atomic
+operations; a store that keeps the SPI defaults applies it through the default `completeFailure`
+since 00.87.00 - before that its counters never expired.
+
 The tuple, the account and the address are separate store operations, not one atomic step: a
 lockout of one of them that sets in between them is caught by the next attempt. A shared store
 has to answer `failureCount` and `lastFailureAt` of an address key from the same state its atomic

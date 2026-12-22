@@ -65,8 +65,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * <p>The tests on the attempt operations in this interface hold for a
  * store that merely inherits the SPI defaults as well as for one that
  * implements them atomically. What only an atomic implementation can
- * promise — reservations, the window, parallel requests — is in
- * {@link AtomicLoginAttemptStoreContract}.
+ * promise — reservations, the sweep of outdated counters of other keys,
+ * parallel requests — is in {@link AtomicLoginAttemptStoreContract}.
+ *
+ * <p>The window (ER55, since 00.87.00): the tests whose name starts with
+ * {@code ER55} hold every store, the SPI defaults included, to the window of
+ * {@code AttemptLimits} - an inactivity window anchored at the last failure. A
+ * counter whose last failure lies a full window back and that holds no live
+ * lockout is forgotten by the next failure; failures closer together add up and
+ * lock; a lockout that ends within the window leaves the count standing, and a
+ * lockout longer than the window is not cut short. Through the store-backed
+ * policy, the acceptance of ER55 holds (defaults 5/15 min/15 min: five failures
+ * at T0 and one at T0+16 min leave the account open), and failures from one
+ * address spaced further apart than the address window never lock it.
  *
  * <p>Address keys (JS-SEC-062): {@code StoreBackedLoginAttemptPolicy} counts
  * the failures of a client address on {@link LoginAttemptKey#forAddress}, an
@@ -342,6 +353,171 @@ public interface LoginAttemptStoreContract {
     assertThrows(NullPointerException.class, () -> store.completeSuccess(k, t, null));
     assertThrows(NullPointerException.class, () -> store.abandonAttempt(null, t));
     assertThrows(NullPointerException.class, () -> store.abandonAttempt(k, null));
+  }
+
+  // ── the window (ER55, since 00.87.00) ──────────────────────────────
+
+  @Test
+  @DisplayName("ER55: a counter whose last failure lies a full window back is forgotten - the next failure counts from one")
+  default void outdatedCounterIsForgottenByTheNextFailure() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey k = key("alice", "1.1.1.1");
+    AttemptLimits limits = limits();   // 3 failures, 10 min window, 5 min lockout
+
+    for (int i = 0; i < limits.failureThreshold() - 1; i++) {
+      assertFalse(store.completeFailure(k, t0, limits).blocked());
+    }
+    AttemptStatus fresh = store.completeFailure(k, t0.plus(limits.window()), limits);
+    assertFalse(fresh.blocked(), "the failures of the last window no longer count");
+    assertEquals(1, fresh.failures());
+    assertEquals(1, store.failureCount(k), "the counter primitives see the new count");
+    assertEquals(Optional.of(t0.plus(limits.window())), store.lastFailureAt(k));
+  }
+
+  @Test
+  @DisplayName("ER55: after a lockout and a full window without failures, one failure does not lock the key again")
+  default void lockoutAndWindowOverCountRestarts() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey k = key("alice", "1.1.1.1");
+    AttemptLimits limits = limits();
+
+    for (int i = 0; i < limits.failureThreshold(); i++) {
+      store.completeFailure(k, t0, limits);
+    }
+    assertTrue(store.tryBeginAttempt(k, t0.plusSeconds(1), limits).blocked());
+
+    Instant afterWindow = t0.plus(limits.window());
+    assertFalse(store.tryBeginAttempt(k, afterWindow, limits).blocked(), "lockout and window over");
+    AttemptStatus status = store.completeFailure(k, afterWindow, limits);
+    assertFalse(status.blocked(), "one failure after the window must not lock the key again");
+    assertEquals(1, status.failures());
+    assertFalse(store.tryBeginAttempt(k, afterWindow, limits).blocked());
+  }
+
+  @Test
+  @DisplayName("ER55: failures spaced closer than the window add up and lock - the window is anchored at the last failure")
+  default void failuresCloserThanTheWindowAddUp() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey k = key("alice", "1.1.1.1");
+    AttemptLimits limits = limits();
+    Duration spacing = limits.window().minusSeconds(1);
+
+    Instant at = t0;
+    for (int i = 0; i < limits.failureThreshold() - 1; i++) {
+      assertFalse(store.completeFailure(k, at, limits).blocked(), "failure " + (i + 1));
+      at = at.plus(spacing);
+    }
+    AttemptStatus last = store.completeFailure(k, at, limits);
+    assertTrue(last.blocked(), "a slow chain still reaches the threshold");
+    assertEquals(limits.failureThreshold(), last.failures());
+    assertEquals(Optional.of(at.plus(limits.lockout())), last.blockedUntil());
+  }
+
+  @Test
+  @DisplayName("ER55: a lockout that ends within the window leaves the counter at the threshold - one further failure locks again")
+  default void lockoutEndingWithinTheWindowKeepsTheCount() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey k = key("alice", "1.1.1.1");
+    AttemptLimits limits = limits();   // lockout 5 min < window 10 min
+
+    for (int i = 0; i < limits.failureThreshold(); i++) {
+      store.completeFailure(k, t0, limits);
+    }
+    Instant afterLockout = t0.plus(limits.lockout());
+    AttemptStatus relocked = store.completeFailure(k, afterLockout, limits);
+    assertTrue(relocked.blocked(), "within the window the count stands");
+    assertEquals(Optional.of(afterLockout.plus(limits.lockout())), relocked.blockedUntil());
+  }
+
+  @Test
+  @DisplayName("ER55: a lockout longer than the window is not cut short when the window has passed")
+  default void lockoutLongerThanTheWindowHolds() {
+    LoginAttemptStore store = newStore();
+    Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+    LoginAttemptKey k = key("alice", "1.1.1.1");
+    AttemptLimits limits = new AttemptLimits(3, Duration.ofMinutes(1), Duration.ofMinutes(10),
+        Duration.ofSeconds(30));
+
+    for (int i = 0; i < limits.failureThreshold(); i++) {
+      store.completeFailure(k, t0, limits);
+    }
+    Instant pastWindow = t0.plus(Duration.ofMinutes(2));
+    assertTrue(store.tryBeginAttempt(k, pastWindow, limits).blocked(), "the lockout still holds");
+    AttemptStatus late = store.completeFailure(k, pastWindow, limits);
+    assertTrue(late.blocked(), "a failure reported during the lockout does not reset the counter");
+    assertTrue(late.failures() >= limits.failureThreshold());
+    assertTrue(store.tryBeginAttempt(k, t0.plus(Duration.ofMinutes(9)), limits).blocked());
+  }
+
+  @Test
+  @DisplayName("ER55 acceptance: over this store, defaults 5/15 min/15 min - five failures at T0, one at T0+16 min, the next attempt is allowed")
+  default void acceptanceDefaultsOverThePolicy() {
+    LoginAttemptStore store = newStore();
+    SharedTime time = new SharedTime(Instant.parse("2026-01-01T00:00:00Z"));
+    LoginAttemptConfiguration defaults = LoginAttemptConfiguration.defaults();
+    LoginAttemptPolicy policy = new StoreBackedLoginAttemptPolicy(store,
+        LoginAttemptLimits.of(defaults), TenantId.DEFAULT, time.node(Duration.ZERO),
+        SubjectKeyCanonicalizer.defaults(), NoopJCustosAuditService.INSTANCE);
+
+    for (int i = 0; i < defaults.failureThreshold(); i++) {
+      LoginAttemptContext guess = attempt("alice", "10.0.0.1", time);
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(guess), "guess " + (i + 1));
+      policy.recordFailure(guess);
+    }
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        policy.beforeAttempt(attempt("alice", "10.0.0.1", time)));
+
+    time.set(time.now().plus(Duration.ofMinutes(16)));
+    LoginAttemptContext late = attempt("alice", "10.0.0.1", time);
+    assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(late));
+    policy.recordFailure(late);
+    assertEquals(LoginAttemptDecision.allowed(),
+        policy.beforeAttempt(attempt("alice", "10.0.0.1", time)),
+        "one failure after lockout and window must not lock the account again");
+    assertEquals(LoginAttemptDecision.allowed(),
+        policy.beforeAttempt(attempt("alice", "10.0.0.2", time)),
+        "nor the account key from another address");
+  }
+
+  @Test
+  @DisplayName("ER55: over this store, failures from one address spaced further apart than the address window never lock it")
+  default void sprayFromOneAddressBeyondTheWindowDoesNotLock() {
+    LoginAttemptStore store = newStore();
+    SharedTime time = new SharedTime(Instant.parse("2026-01-01T00:00:00Z"));
+    List<AuditEvent> events = new CopyOnWriteArrayList<>();
+    JCustosAuditService audit = new JCustosAuditService() {
+      @Override
+      public void publish(AuditEvent event) {
+        events.add(event);
+      }
+
+      @Override
+      public List<AuditEvent> query(AuditQuery query) {
+        return List.copyOf(events);
+      }
+    };
+    LoginAttemptLimits.AddressLimit addressLimit = new LoginAttemptLimits.AddressLimit(
+        5, Duration.ofHours(1), Duration.ofMinutes(30), Duration.ofHours(4));
+    LoginAttemptPolicy policy = new StoreBackedLoginAttemptPolicy(store,
+        nodeLimits().withAddressLimit(addressLimit), TenantId.DEFAULT, time.node(Duration.ZERO),
+        SubjectKeyCanonicalizer.defaults(), audit);
+
+    for (int i = 0; i < 3 * addressLimit.failureThreshold(); i++) {
+      if (i > 0) {
+        time.set(time.now().plus(addressLimit.window()).plusSeconds(60));
+      }
+      LoginAttemptContext guess = attempt("user-" + i, "10.0.0.9", time);
+      assertEquals(LoginAttemptDecision.allowed(), policy.beforeAttempt(guess), "guess " + (i + 1));
+      policy.recordFailure(guess);
+    }
+    assertEquals(List.of(), limitReached(events), "no lockout of the address was reached");
+    assertEquals(1, store.failureCount(
+        LoginAttemptKey.forAddress(TenantId.DEFAULT, "10.0.0.9")),
+        "the address holds only its last failure");
   }
 
   // ── precision of instants (CWE-778, since 00.84.00) ────────────────

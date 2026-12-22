@@ -62,6 +62,14 @@ import static java.util.Objects.requireNonNull;
  * SPI's default methods compute, so a persistent store that keeps only
  * counter and timestamp recovers its lockouts after a restart.
  *
+ * <p>The window is the inactivity window of {@link AttemptLimits} (ER55): a
+ * counter is forgotten once its last failure lies a full {@code window} back
+ * and no lockout is in force - at {@code lastFailureAt + window}, on the next
+ * operation on the key or, through the expiry index, on any other. The count
+ * does not restart at a lockout; a lockout that ends within the window leaves
+ * the counter at the threshold, and one further failure locks again. Since
+ * 00.87.00 the SPI defaults forget a counter by the same rule.
+ *
  * <p>A failure reported after its reservation lapsed finds no entry for its
  * key, and when the store is full of entries it must keep there is no room
  * for one either. Such a failure is not counted against the key - the bound

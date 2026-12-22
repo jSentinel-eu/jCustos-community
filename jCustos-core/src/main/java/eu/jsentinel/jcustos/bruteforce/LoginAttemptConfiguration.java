@@ -26,8 +26,27 @@ import java.util.Objects;
  * The lockout escalates exponentially: the first breach of
  * {@code failureThreshold} locks for {@code initialLockout}, the next
  * for {@code initialLockout × 2}, then {@code × 4}, and so on, capped
- * at {@code maxLockout}. The {@code window} bounds the rolling failure
- * count: failures older than {@code window} drop out of the count.
+ * at {@code maxLockout}.
+ * <p>
+ * The {@code window} bounds how long failures count together (ER55). The two
+ * shipped policies anchor it differently:
+ * <ul>
+ *   <li>{@link InMemoryLoginAttemptPolicy} counts in a fixed window that
+ *       opens with the first failure: {@code failureThreshold} failures up to
+ *       and including {@code firstFailure + window} lock the key, a failure
+ *       after that opens a new window, and every lockout restarts the count -
+ *       the next breach then locks for twice as long.</li>
+ *   <li>{@link StoreBackedLoginAttemptPolicy} runs a flat lockout of
+ *       {@code initialLockout} and counts in an inactivity window that is
+ *       anchored at the last failure: a counter is forgotten once no failure
+ *       has been recorded for a full {@code window} and no lockout is in
+ *       force. A lockout that ends within the window leaves the counter at the
+ *       threshold, so a single further failure locks again; see
+ *       {@link LoginAttemptStore.AttemptLimits}.</li>
+ * </ul>
+ * With {@code window <= initialLockout} - the {@link #defaults()} and
+ * {@link #strictBootstrap()} - a lockout outlasts the window and both policies
+ * start from zero once it has ended.
  * <p>
  * The record shape is stable. The counter on the client address alone
  * (JS-SEC-062) and the bound on concurrent credential checks (JS-SEC-063)
@@ -35,7 +54,9 @@ import java.util.Objects;
  * {@link LoginAttemptLimits#perAccount()}.
  *
  * @param failureThreshold  failures within {@code window} that trigger a lockout
- * @param window            rolling window for failure counting
+ * @param window            how long failures count together - from the first
+ *                          failure (in-memory policy) or since the last one
+ *                          (store-backed policy), see above
  * @param initialLockout    duration of the first lockout
  * @param maxLockout        cap for the progressive backoff
  */

@@ -142,7 +142,13 @@ public record LoginAttemptLimits(
    * {@link LoginAttemptConfiguration}: {@code failureThreshold} failures from one address within
    * {@code window} lock the address for {@code initialLockout}; the in-memory policy doubles the
    * lockout on every further breach up to {@code maxLockout}, the store-backed policy locks for
-   * {@code initialLockout} each time.
+   * {@code initialLockout} each time. The window is anchored as for the account counters (ER55):
+   * the in-memory policy counts in a fixed window from the first failure and restarts the count at
+   * every lockout; the store-backed policy forgets the counter once no failure from the address
+   * has been recorded for a full {@code window} and no lockout is in force, so failures spaced
+   * closer than {@code window} add up, and with a {@code window} longer than
+   * {@code initialLockout} one further failure after a lockout locks the address again. See
+   * {@link LoginAttemptConfiguration}.
    *
    * <p>Choose the threshold with the clients in mind that share one address - an office behind
    * NAT, a reverse proxy without a configured {@code ClientAddressResolver}. Every failed login
@@ -173,7 +179,8 @@ public record LoginAttemptLimits(
    * exact address.
    *
    * @param failureThreshold failures from one address within {@code window} that lock it
-   * @param window           rolling window for the count
+   * @param window           how long failures count together, anchored as in
+   *                         {@link LoginAttemptConfiguration}
    * @param initialLockout   duration of the first lockout
    * @param maxLockout       cap for the progressive backoff
    * @param ipv6PrefixLength bits of an IPv6 address that identify the client it is counted for,
@@ -201,7 +208,8 @@ public record LoginAttemptLimits(
      * Thresholds with the default IPv6 prefix of {@link #DEFAULT_IPV6_PREFIX_LENGTH} bits.
      *
      * @param failureThreshold failures from one address within {@code window} that lock it
-     * @param window           rolling window for the count
+     * @param window           how long failures count together, anchored as in
+     *                         {@link LoginAttemptConfiguration}
      * @param initialLockout   duration of the first lockout
      * @param maxLockout       cap for the progressive backoff
      */

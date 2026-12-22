@@ -312,6 +312,44 @@ class StoreBackedLoginAttemptPolicyHardeningTest {
     assertEquals(0, store.failureCount(new LoginAttemptKey(TenantId.DEFAULT, "alice", "10.0.0.1")));
   }
 
+  @Test
+  @DisplayName("ER55 acceptance over the SPI defaults: five failures at T0, one at T0+16 min - the key is allowed again")
+  void legacyStoreForgetsTheCounterAfterTheWindow() {
+    CounterOnlyStore store = new CounterOnlyStore();
+    MutableClock clock = new MutableClock(T0);
+    StoreBackedLoginAttemptPolicy policy = policy(store, clock);
+
+    for (int i = 0; i < CONFIG.failureThreshold(); i++) {
+      failedLogin(policy, "alice", clock.instant());
+    }
+    clock.advance(Duration.ofMinutes(16));
+    assertEquals(LoginAttemptDecision.allowed(), failedLogin(policy, "alice", clock.instant()));
+
+    assertEquals(LoginAttemptDecision.allowed(),
+        policy.beforeAttempt(ctx("alice", "10.0.0.1", clock.instant())),
+        "one failure after lockout and window must not lock the key again");
+    assertEquals(1, store.failureCount(LoginAttemptKey.forAccount(TenantId.DEFAULT, "alice")),
+        "the account key counts from one again");
+  }
+
+  @Test
+  @DisplayName("ER55 over the SPI defaults: failures spaced closer than the window still add up and lock")
+  void legacyStoreKeepsCountingASlowChain() {
+    CounterOnlyStore store = new CounterOnlyStore();
+    MutableClock clock = new MutableClock(T0);
+    StoreBackedLoginAttemptPolicy policy = policy(store, clock);
+
+    for (int i = 0; i < CONFIG.failureThreshold(); i++) {
+      if (i > 0) {
+        clock.advance(CONFIG.window().minusSeconds(1));
+      }
+      assertEquals(LoginAttemptDecision.allowed(), failedLogin(policy, "alice", clock.instant()),
+          "guess " + (i + 1));
+    }
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        policy.beforeAttempt(ctx("alice", "10.0.0.1", clock.instant())));
+  }
+
   /** A third-party store as it could exist today: the four counter methods and nothing else. */
   private static final class CounterOnlyStore implements LoginAttemptStore {
     private record Entry(int count, Instant last) {

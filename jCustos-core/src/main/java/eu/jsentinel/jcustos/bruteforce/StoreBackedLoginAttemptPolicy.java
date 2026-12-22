@@ -66,7 +66,22 @@ import static java.util.Objects.requireNonNull;
  * lockout, and a counter is forgotten once no failure has been recorded
  * for a full {@link LoginAttemptConfiguration#window()}. With a store that
  * only inherits the SPI defaults the policy behaves as it did before
- * 00.84.00, apart from the late success.
+ * 00.84.00, apart from the late success and - since 00.87.00 - the window.
+ *
+ * <p><strong>The window (ER55, CWE-684).</strong> Every store applies
+ * {@link LoginAttemptConfiguration#window()} as an inactivity window anchored at
+ * the last failure: a counter is forgotten once no failure has been recorded for
+ * a full window and the key holds no live lockout; failures closer together add
+ * up. The count does not restart at a lockout. When a lockout ends within the
+ * window, one attempt at a time is admitted and a single further failure locks
+ * the key again for {@code initialLockout} - what this flat lockout has in place
+ * of the progressive backoff. {@link InMemoryLoginAttemptPolicy} counts in a fixed
+ * window from the first failure instead and restarts the count at every lockout;
+ * see {@link LoginAttemptConfiguration}. With the {@link LoginAttemptConfiguration#defaults()
+ * defaults} - window and lockout both 15 minutes - both policies admit a key with
+ * a fresh count once its lockout has ended. Until 00.87.00 a store that kept the
+ * SPI defaults never forgot a counter: failures added up over months, and after
+ * the first lockout every single failure locked the key again.
  *
  * <p><strong>Scope (JS-SEC-012, JS-SEC-166, CWE-307).</strong> Every attempt is
  * counted on two keys with the thresholds of
