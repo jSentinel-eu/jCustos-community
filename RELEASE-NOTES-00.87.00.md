@@ -29,6 +29,15 @@ deploy.
 | Window semantics, documented once (ER55-D1, option b) | On the store path the window is an inactivity window anchored at the last failure; failures closer together add up however long the chain grows, and a lockout does not restart the count - with a `window` longer than `initialLockout`, one further failure after a lockout locks the key again, the flat lockout's stand-in for progressive backoff. `InMemoryLoginAttemptPolicy` keeps its fixed window from the first failure and restarts the count at every lockout. `LoginAttemptConfiguration`, `LoginAttemptLimits.AddressLimit`, `LoginAttemptStore.AttemptLimits`, `StoreBackedLoginAttemptPolicy`, `InMemoryLoginAttemptStore` and `docs/security/deployment/cluster.md` now state this consistently; they previously described a "rolling window" that neither policy implemented. |
 | `LoginAttemptStoreContract` (testkit) | Seven `ER55` tests hold every store, the SPI defaults included, to the window: an outdated counter is forgotten by the next failure, also once a lockout and the window are over, a slow chain closer than the window still locks, a lockout within the window keeps the count, a lockout longer than the window holds, the ER55 acceptance through the store-backed policy (defaults 5/15 min/15 min: five failures at T0, one at T0+16 min, the account stays open), and failures from one address spaced beyond the address window never lock it. |
 
+### Password minimum length counts Unicode code points (PWLEN, decisions PWLEN-D1 and PWLEN-D2)
+
+| Area | Change |
+|---|---|
+| `MinimumLengthPasswordPolicy` (CWE-521) | The minimum length is now counted in Unicode code points (`Character.codePointCount`), as NIST SP 800-63B-4 §3.1.1.2 requires, instead of in UTF-16 code units (`char[].length`). A character outside the Basic Multilingual Plane, such as the emoji U+1F600, counts once instead of twice; an unpaired surrogate counts once. Until now a password of eight such emoji (16 code units) met a minimum of 15, also during the set-up of the first administrator (`InitialAdminBootstrapService`). The violation message and `minLength()` are unchanged. |
+| `PasswordInputValidator` (CWE-521, PWLEN-D1, option a) | The same correction for password change (`PasswordChangeService`), password reset (`PasswordResetService`) and `ContextAwarePasswordValidator`: `PasswordInputPolicy.minLengthChars` is compared with the number of code points, so four emoji no longer meet the default minimum of 8. `maxLengthChars` stays counted in UTF-16 code units; it bounds the work of normalisation and key derivation (CWE-400), and in code units it is the stricter bound. |
+| `PasswordPolicy.minLength()` | The Javadoc states that the hint is a number of code points, and that client-side checks counting UTF-16 code units (HTML `minlength`, Vaadin `PasswordField.setMinLength`) may accept a password the server rejects. |
+| Unicode normalisation (PWLEN-D2, option a) | Not part of this change: passwords are still counted and hashed as entered, on the bootstrap path as on change and reset. Normalising them (NFC/NFKC) before counting and hashing would change the input of existing hashes and is left to a separate item. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -39,6 +48,8 @@ maintainer's confirmation:
 | ER39-D1 (`9526832c`) | Which decision does `allOf` answer when one child asks for a step-up and another denies? | (b) `Denied` takes precedence over `StepUpRequired` |
 | ER39-D2 (`aabe6a61`) | Does `anyOf` answer a child's `StepUpRequired` when no child allows? | (b) Yes, the first one, unchanged |
 | ER55-D1 (`280db2eb`) | Which window semantics does the store path (`StoreBackedLoginAttemptPolicy`) follow? | (b) Inactivity window on every store, SPI defaults included; the re-lock within the window stays |
+| PWLEN-D1 (`5f564321`) | Does `PasswordInputValidator` count the minimum length in code points as well? | (a) Yes, within PWLEN; the maximum stays counted in UTF-16 code units |
+| PWLEN-D2 (`a7820d4d`) | Is Unicode normalisation before counting and hashing handled as a separate topic? | (a) Yes, a separate item; PWLEN counts without normalising |
 
 ## Upgrading
 
@@ -65,3 +76,14 @@ deploying, check:
   store that overrides the atomic operations; the stored format is unchanged. A store that wants
   the old, never-expiring counters has to override `completeFailure` - not recommended. The public
   signatures are unchanged.
+- **Password minimum length in code points (PWLEN), behaviour change.** `MinimumLengthPasswordPolicy`
+  and `PasswordInputValidator` count the minimum length in Unicode code points instead of UTF-16
+  code units. A new password that contains characters outside the Basic Multilingual Plane (emoji,
+  many CJK extension characters, historic scripts) now counts as shorter and may be refused where
+  it was accepted before; passwords made only of BMP characters are counted as before. Only the
+  acceptance of a password when it is set changes: stored hashes, logins with existing passwords
+  and the maximum length (`PasswordInputPolicy.maxLengthChars`, still UTF-16 code units) are not
+  affected. Client-side pre-checks that count UTF-16 code units, such as the HTML `minlength`
+  attribute, remain more lenient than the server; show the server's violation to the user. Code
+  or tests that relied on a supplementary-character password passing at fewer code points than the
+  minimum must use a longer password. The public signatures are unchanged.

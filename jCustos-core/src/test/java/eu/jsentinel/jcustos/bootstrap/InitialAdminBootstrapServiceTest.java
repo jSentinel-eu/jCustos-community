@@ -232,6 +232,28 @@ class InitialAdminBootstrapServiceTest {
   }
 
   @Test
+  @DisplayName("PWLEN: password below the minimum in code points is refused despite enough UTF-16 units")
+  void supplementaryPasswordBelowMinimumRejected() {
+    FakeAdministratorStore admins = new FakeAdministratorStore();
+    InMemoryBootstrapTokenStore tokens = new InMemoryBootstrapTokenStore();
+    BootstrapStateService state = new BootstrapStateService(admins, BootstrapMode.TRANSIENT_CONSOLE);
+    BootstrapStartup.initializeIfRequired(
+        state, tokens, new BootstrapTokenGenerator(),
+        new ConsoleBootstrapTokenOutput(new PrintStream(new ByteArrayOutputStream()), ""),
+        BootstrapConfiguration.transientConsole());
+    InitialAdminBootstrapService service = new InitialAdminBootstrapService(
+        state, tokens, admins, PasswordHashingServices.defaults(),
+        new MinimumLengthPasswordPolicy(8));
+    // 4 x U+1F600: 4 code points, 8 UTF-16 units
+    char[] password = Character.toString(0x1F600).repeat(4).toCharArray();
+    assertEquals(8, password.length, "precondition: two UTF-16 units per character");
+    var result = service.createInitialAdmin(
+        new CreateInitialAdminCommand(tokenIn(tokens), "root", password, "Root", null));
+    assertInstanceOf(InitialAdminCreationResult.PasswordPolicyViolation.class, result);
+    assertEquals(0, admins.adminCount(), "no administrator may be created");
+  }
+
+  @Test
   @DisplayName("expired token is rejected (fixed clock past validity)")
   void expiredTokenRejected() {
     FakeAdministratorStore admins = new FakeAdministratorStore();

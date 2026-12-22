@@ -31,6 +31,15 @@ public interface PasswordPolicy {
    * characters, or {@link OptionalInt#empty()} when the policy is not
    * length-based.
    * <p>
+   * A character is a Unicode code point, as NIST SP 800-63B-4
+   * &sect;3.1.1.2 requires and {@link MinimumLengthPasswordPolicy} counts.
+   * Client-side checks that count UTF-16 code units - the HTML
+   * {@code minlength} attribute, {@code String.length()} in JavaScript, a
+   * Vaadin {@code PasswordField.setMinLength} - count a character outside
+   * the Basic Multilingual Plane twice and may therefore accept a password
+   * the server-side policy rejects. They are a convenience only; the server
+   * decision stands.
+   * <p>
    * The framework does not call this method during validation — it is
    * purely informational for consumer-side UI hints (helper text on a
    * password field, optional client-side pre-checks). A single source of

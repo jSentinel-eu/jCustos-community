@@ -147,4 +147,57 @@ class PasswordInputValidatorTest {
     assertEquals(Normalizer.Form.NFC, defaults.normalisationForm());
     assertEquals(false, defaults.rejectControlCharacters());
   }
+
+  // ── Counting units (PWLEN-D1, NIST SP 800-63B-4 §3.1.1.2) ──
+
+  /** U+1F600 GRINNING FACE, stored as a surrogate pair of two UTF-16 units. */
+  private static final String SUPPLEMENTARY = Character.toString(0x1F600);
+
+  @Test
+  @DisplayName("PWLEN-D1: 4 supplementary characters (8 UTF-16 units) are TOO_SHORT for a minimum of 8")
+  void supplementaryBelowMinimumIsTooShort() {
+    char[] password = SUPPLEMENTARY.repeat(4).toCharArray();
+    assertEquals(8, password.length, "precondition: two UTF-16 units per character");
+    PasswordInputValidationResult.Rejected r = assertInstanceOf(
+        PasswordInputValidationResult.Rejected.class,
+        validator.validate(password, defaults));
+    assertEquals(PasswordInputViolation.TOO_SHORT, r.violation());
+  }
+
+  @Test
+  @DisplayName("PWLEN-D1: 7 code points are rejected, 8 accepted, whatever their UTF-16 length")
+  void minimumCountsCodePointsAtBoundary() {
+    // 4 BMP + 3 supplementary = 7 code points, 10 units
+    char[] seven = ("abcd" + SUPPLEMENTARY.repeat(3)).toCharArray();
+    assertEquals(10, seven.length);
+    assertInstanceOf(PasswordInputValidationResult.Rejected.class,
+        validator.validate(seven, defaults));
+    // 4 BMP + 4 supplementary = 8 code points, 12 units
+    assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
+        validator.validate(("abcd" + SUPPLEMENTARY.repeat(4)).toCharArray(), defaults));
+    assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
+        validator.validate(SUPPLEMENTARY.repeat(8).toCharArray(), defaults));
+  }
+
+  @Test
+  @DisplayName("PWLEN-D1: an unpaired surrogate counts as one code point towards the minimum")
+  void unpairedSurrogateCountsOnce() {
+    PasswordInputPolicy two = new PasswordInputPolicy(2, 1024, false, Normalizer.Form.NFC, false);
+    char high = Character.highSurrogate(0x1F600);
+    assertInstanceOf(PasswordInputValidationResult.Rejected.class,
+        validator.validate(new char[]{high}, two));
+    assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
+        validator.validate(new char[]{high, high}, two));
+  }
+
+  @Test
+  @DisplayName("PWLEN-D1: the maximum still counts UTF-16 units (overlong-input guard stays strict)")
+  void maximumStillCountsCodeUnits() {
+    // 513 supplementary characters: 513 code points but 1026 UTF-16 units > 1024
+    char[] password = SUPPLEMENTARY.repeat(513).toCharArray();
+    PasswordInputValidationResult.Rejected r = assertInstanceOf(
+        PasswordInputValidationResult.Rejected.class,
+        validator.validate(password, defaults));
+    assertEquals(PasswordInputViolation.TOO_LONG, r.violation());
+  }
 }

@@ -40,11 +40,14 @@ import java.util.Objects;
  * rejects overlong inputs explicitly; the {@code maxLengthChars} guard
  * here serves the other algorithms too.</p>
  *
- * @param minLengthChars              minimum number of Java characters
- *                                    (default 8); 0 means "no minimum"
+ * @param minLengthChars              minimum number of characters, counted
+ *                                    as Unicode code points (default 8);
+ *                                    0 means "no minimum". Counted in
+ *                                    UTF-16 code units up to and including
+ *                                    00.86.00
  * @param maxLengthChars              maximum number of Java characters
- *                                    (default 1024); guards against
- *                                    pathological inputs
+ *                                    (UTF-16 code units, default 1024);
+ *                                    guards against pathological inputs
  * @param unicodeNormalisationEnabled whether the normalizer runs at all
  *                                    (default {@code true})
  * @param normalisationForm           which Unicode form to use; only

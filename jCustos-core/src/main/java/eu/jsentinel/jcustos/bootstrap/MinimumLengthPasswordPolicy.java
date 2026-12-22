@@ -21,6 +21,18 @@ import java.util.OptionalInt;
 /**
  * Trivial password policy that only enforces a minimum length. Adequate as
  * a default; applications can plug stronger policies in.
+ * <p>
+ * <b>Counting unit.</b> The length is measured in Unicode code points, as
+ * NIST SP 800-63B-4 &sect;3.1.1.2 requires ("each Unicode code point SHALL
+ * be counted as a single character"), not in UTF-16 code units. A character
+ * outside the Basic Multilingual Plane (for example the emoji U+1F600, which
+ * Java stores as a surrogate pair of two {@code char}s) therefore counts as
+ * one character. An unpaired surrogate counts as one code point, as
+ * {@link Character#codePointCount(char[], int, int)} defines. Up to and
+ * including 00.86.00 the policy compared the length of the {@code char[]}
+ * (UTF-16 code units), so a password of eight such emoji passed a minimum of
+ * 15. No Unicode normalisation (NFC/NFKC) is applied before counting; the
+ * password is counted exactly as it is hashed.
  */
 public final class MinimumLengthPasswordPolicy implements PasswordPolicy {
 
@@ -31,9 +43,18 @@ public final class MinimumLengthPasswordPolicy implements PasswordPolicy {
     this.minLength = minLength;
   }
 
+  /**
+   * Accepts the password when it holds at least {@code minLength} Unicode
+   * code points; see the class description for the counting unit.
+   *
+   * @param password the candidate password, may be {@code null}
+   * @return {@code ok()} when long enough, otherwise a violation naming the
+   *         configured minimum
+   */
   @Override
   public PasswordPolicyResult validate(char[] password) {
-    if (password == null || password.length < minLength) {
+    if (password == null
+        || Character.codePointCount(password, 0, password.length) < minLength) {
       return PasswordPolicyResult.violation(
           "Password must be at least " + minLength + " characters long.");
     }

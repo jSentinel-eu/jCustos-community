@@ -32,6 +32,16 @@ import java.util.Objects;
  * <p>Validation runs before any KDF call so cheap structural problems
  * never trigger expensive hashing (CWE-20 / CWE-400).</p>
  *
+ * <p><b>Counting units.</b> The minimum length is measured in Unicode code
+ * points, as NIST SP 800-63B-4 &sect;3.1.1.2 requires: a character outside
+ * the Basic Multilingual Plane (a surrogate pair of two {@code char}s)
+ * counts once, an unpaired surrogate counts once as well. The maximum length
+ * stays measured in UTF-16 code units ({@code char}s), because it bounds the
+ * work of normalisation and key derivation; in code units it is the
+ * stricter bound. Up to and including 00.86.00 the minimum was compared with
+ * the number of UTF-16 code units, so four emoji met a minimum of eight
+ * (decision PWLEN-D1).</p>
+ *
  * <p>The validator works in two modes:</p>
  * <ul>
  *   <li>{@link #validate(SecretValue, PasswordInputPolicy)} for the
@@ -63,7 +73,7 @@ public final class PasswordInputValidator {
     Objects.requireNonNull(chars, "chars");
     Objects.requireNonNull(policy, "policy");
     int length = chars.length;
-    if (length < policy.minLengthChars()) {
+    if (Character.codePointCount(chars, 0, length) < policy.minLengthChars()) {
       return new PasswordInputValidationResult.Rejected(
           PasswordInputViolation.TOO_SHORT);
     }
