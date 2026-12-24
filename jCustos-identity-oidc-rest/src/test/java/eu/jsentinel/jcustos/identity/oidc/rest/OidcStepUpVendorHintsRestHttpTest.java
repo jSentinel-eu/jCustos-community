@@ -438,6 +438,7 @@ class OidcStepUpVendorHintsRestHttpTest {
   private static final class CapturingResponse implements RestResponse {
     int status;
     String body;
+    final Map<String, String> headers = new LinkedHashMap<>();
 
     @Override
     public void status(int statusCode) {
@@ -447,6 +448,11 @@ class OidcStepUpVendorHintsRestHttpTest {
     @Override
     public void body(String value) {
       this.body = value;
+    }
+
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 

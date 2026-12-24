@@ -38,14 +38,23 @@ public interface RestResponse {
   /**
    * Sets a response header.
    * <p>
-   * Default is a safe no-op so existing implementations keep working
-   * even before they opt in. Implementations should override this to
-   * actually emit the header.
+   * Implementations <b>must</b> emit the header on the HTTP response. The framework relies on
+   * it for security-relevant answers: the RFC 7235 {@code WWW-Authenticate} challenge of every
+   * {@code 401} ({@code StepUp}, {@code SessionStale}, {@code Bearer}), {@code Retry-After} of a
+   * throttled request, {@code Cache-Control: no-store} on credentials and secrets, and the
+   * {@code Allow} and {@code Content-Type} of the second-factor and administration handlers.
+   * A response that discarded them would let a client miss a step-up or retry against a
+   * lockout without any sign on the server.
+   * <p>
+   * Until 00.86.00 this was a default method that did nothing, so an adapter that did not
+   * override it lost every header silently (ER48). Since 00.87.00 the method is abstract and an
+   * adapter without it no longer compiles. An adapter compiled against an older version still
+   * resolves the call to no implementation and fails with {@link AbstractMethodError} at the
+   * first header it is asked to write, so it fails closed instead of answering without the
+   * challenge.
    *
    * @param name  header name; non-{@code null}, non-blank
    * @param value header value; non-{@code null}
    */
-  default void header(String name, String value) {
-    // implementations that don't yet support headers fall through silently
-  }
+  void header(String name, String value);
 }

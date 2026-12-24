@@ -38,6 +38,7 @@ import java.net.http.HttpResponse;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static com.svenruppert.dependencies.core.net.HttpStatus.FORBIDDEN;
@@ -221,6 +222,8 @@ class DemoIdleTimeoutTest {
   /** Keeps the status the filter or the handler wrote. */
   private static final class StatusResponse implements RestResponse {
     private int status;
+    final Map<String, String> headers = new LinkedHashMap<>();
+
 
     @Override
     public void status(int statusCode) {
@@ -230,6 +233,11 @@ class DemoIdleTimeoutTest {
     @Override
     public void body(String body) {
       // not inspected
+    }
+
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 }

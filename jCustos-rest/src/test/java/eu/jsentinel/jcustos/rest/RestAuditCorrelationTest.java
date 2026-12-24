@@ -42,6 +42,7 @@ import org.slf4j.helpers.MessageFormatter;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -300,6 +301,8 @@ class RestAuditCorrelationTest {
 
   static final class RecordingResponse implements RestResponse {
     int status = 200;
+    final Map<String, String> headers = new LinkedHashMap<>();
+
 
     @Override
     public void status(int statusCode) {
@@ -309,6 +312,11 @@ class RestAuditCorrelationTest {
     @Override
     public void body(String body) {
       // not inspected here
+    }
+
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 }

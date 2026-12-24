@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.test.RecordingAuditSink;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -160,12 +161,18 @@ class ClassScanningRestHandlerDiscoveryTest {
   }
 
   private static final class Response implements RestResponse {
+    final Map<String, String> headers = new LinkedHashMap<>();
+
     @Override public void status(int statusCode) {
       // not asserted here
     }
 
     @Override public void body(String body) {
       // not asserted here
+    }
+
+    @Override public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 

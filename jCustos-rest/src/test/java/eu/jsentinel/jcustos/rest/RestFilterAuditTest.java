@@ -41,6 +41,7 @@ import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -397,8 +398,11 @@ class RestFilterAuditTest {
   static final class RecordingResponse implements RestResponse {
     int status = 200;
     String body;
+    final Map<String, String> headers = new LinkedHashMap<>();
+
 
     @Override public void status(int statusCode) { this.status = statusCode; }
     @Override public void body(String body) { this.body = body; }
+    @Override public void header(String name, String value) { headers.put(name, value); }
   }
 }

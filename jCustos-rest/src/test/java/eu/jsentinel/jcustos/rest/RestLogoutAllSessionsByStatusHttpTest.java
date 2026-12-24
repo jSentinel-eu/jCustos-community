@@ -46,6 +46,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Clock;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -194,6 +195,7 @@ class RestLogoutAllSessionsByStatusHttpTest {
   // ── fixtures ──
 
   private static final class Captured implements RestResponse {
+    private final Map<String, String> headers = new LinkedHashMap<>();
     private int status = HttpStatus.OK.code();
 
     @Override
@@ -204,6 +206,11 @@ class RestLogoutAllSessionsByStatusHttpTest {
     @Override
     public void body(String value) {
       // the status is what this test looks at
+    }
+
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 

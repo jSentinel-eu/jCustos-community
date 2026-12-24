@@ -34,6 +34,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -310,6 +311,8 @@ class RestOriginGuardBootstrapTest {
   private static final class Captured implements RestResponse {
     int status;
     String body;
+    final Map<String, String> headers = new LinkedHashMap<>();
+
 
     @Override public void status(int statusCode) {
       this.status = statusCode;
@@ -317,6 +320,10 @@ class RestOriginGuardBootstrapTest {
 
     @Override public void body(String value) {
       this.body = value;
+    }
+
+    @Override public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 }

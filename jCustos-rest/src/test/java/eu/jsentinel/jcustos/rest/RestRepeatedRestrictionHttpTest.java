@@ -44,6 +44,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -150,6 +151,7 @@ class RestRepeatedRestrictionHttpTest {
   }
 
   private static final class Captured implements RestResponse {
+    private final Map<String, String> headers = new LinkedHashMap<>();
     private int status = HttpStatus.OK.code();
 
     @Override
@@ -162,7 +164,13 @@ class RestRepeatedRestrictionHttpTest {
       // the status is what this test looks at
     }
 
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
+    }
+
     void writeTo(HttpExchange exchange) throws IOException {
+      headers.forEach((name, value) -> exchange.getResponseHeaders().set(name, value));
       exchange.sendResponseHeaders(status, -1);
     }
   }

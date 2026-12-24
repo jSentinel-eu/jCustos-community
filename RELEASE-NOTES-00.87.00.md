@@ -103,6 +103,14 @@ deploy.
 | `HttpDeviceAuthorizationClient.requestDeviceCode` (CWE-20, CWE-319) | The same rule for `verification_uri` and `verification_uri_complete`, the addresses the user is sent to: an invalid or non-`https` value gives `MalformedResponse` (`invalid <member> in device-authorization response` / `non-https <member> in device-authorization response`) instead of an `IllegalArgumentException` or a plain-`http` address handed to the user. |
 | Tests | `RestBootstrapAmbiguousRegistrationTest` (`jCustos-dx-rest`) registers two real implementations of each of the twelve SPIs through a `META-INF/services` directory on a context class loader: the start is refused with `JCustosBootstrapException` and the ERROR naming both in `DEVELOPMENT`, `PRODUCTION`, `COMMUNITY_DEFAULTS` and `STRICT`; explicit `.audit(...)` and `.policies(p -> p.registry(...))` are not reported; the conditional paths that used to throw the raw exception - `.policies(p -> p.register(...))` with two registries, `.sessions(s -> s.securityVersion(...))` with two subject id resolvers, a composed session policy and `.audit(a -> a.credentialEvents(false))` with two audit services - refuse the start in every mode. `SecurityKeyAmbiguousRoleHierarchyTest` (`jCustos-dx`) does the same for `.securityKeys(...)` with two role hierarchies and drives the WebAuthn contributor. `NoSubjectIdResolverFindingTest` (`jCustos-dx-vaadin`) refuses two subject id resolvers in `STRICT` and `DEVELOPMENT`. `InMemoryResourceResolverRegistryTest` covers resolvers that throw in each step; `PolicyFailureLogHygieneTest` runs `ownerMatchesSubject` over a throwing resolver through `RequiresPolicyEvaluator` (`Forbidden`, no message, no id in the registry's line) and now drives the evaluator's own guard with an application registry that throws. `HttpOidcDiscoveryClientTest` and `HttpDeviceGrantTest` run real JDK `HttpServer` stubs answering invalid, relative, `ftp` and plain-`http` endpoints. |
 
+### `RestResponse.header` is abstract (ER48, decision ER48-D1)
+
+| Area | Change |
+|---|---|
+| `RestResponse.header(String, String)` (CWE-693, breaking) | No longer a default method that did nothing: the method is abstract, and every `RestResponse` must write the header to the HTTP response (ER48-D1, option a). Until now an adapter that did not override it compiled and ran, and silently answered a `401` without the RFC 7235 `WWW-Authenticate` challenge - `StepUp` from `HttpStatusDecisionMapper`, `TotpRestHandler` and `WebAuthnRestHandler`, `SessionStale` from `RestJCustosVersionFilter`, `Bearer` for an unauthenticated request - so a client could not see that a step-up was asked for. `Retry-After` of throttled requests, `Cache-Control: no-store` of the second-factor and lockout-administration answers and their `Allow` and `Content-Type` were lost the same way. An adapter without the method no longer compiles. An adapter compiled against 00.86.00 or earlier still loads, but fails with `AbstractMethodError` at the first header it is asked to write, so it fails closed instead of answering without the challenge. |
+| Demo, skill templates and shipped adapters | Unchanged: `DemoHttpResponse`, the `Router` of the REST skill demos and the enterprise adapters already implemented the method. The test fixtures of `jCustos-rest`, `jCustos-dx-rest`, `jCustos-oauth2-rest`, `jCustos-identity-oidc-rest` and `demo-rest` that relied on the default now record their headers. |
+| Tests | `RestResponseHeaderContractTest` (`jCustos-rest`) asserts that the method is abstract, drives `HttpStatusDecisionMapper` with an adapter generated with the class-file API as the bytecode of a 00.86.00 adapter (status and body only) - a step-up and an unauthenticated decision end in `AbstractMethodError`, a granted request still passes - and shows over a real JDK `HttpServer` on loopback that a `401` carries `WWW-Authenticate: StepUp method="MFA"` and `Bearer`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -124,6 +132,7 @@ maintainer's confirmation:
 | ER46-D1 (`21c302f8`) | How does `RestSecurity.bootstrap().install()` avoid leaving a half-configured JVM behind a refused start? | (a) Install as a transaction with rollback (snapshot and restore), not a two-phase plan |
 | ER46-D2 (`efadb8d6`) | Which exception refuses a conflicting CORS configuration in the REST bootstrap? | (b) `JCustosBootstrapException` with the ERROR finding `cors/conflicting-configuration`, in every mode |
 | ER32-D1 (`99dece82`) | With which severity does the DX bootstrap report an ambiguous registration of an optional service? | (c) Refuse the start in every mode with `JCustosBootstrapException`; option (a) would have let `PRODUCTION` start where the raw exception refused it before (corrected after review) |
+| ER48-D1 (`75f78af8`) | May the default of `RestResponse.header` be dropped in the minor 00.87.00 as a breaking change? | (a) Yes, `header` is abstract; checked when the adapter is compiled, an older binary fails with `AbstractMethodError` |
 
 ## Upgrading
 
@@ -227,6 +236,17 @@ deploying, check:
 - **New audit event `BootstrapStateReset` (ER38), source change.** `AuditEvent` permits one more
   record. An exhaustive `switch` over `AuditEvent` without a `default` branch needs a case for
   `BootstrapStateReset`; the event carries no subject.
+- **`RestResponse.header` is abstract (ER48), breaking API change.** A custom `RestResponse`
+  that does not implement `header(String, String)` no longer compiles. Implement it so that it
+  sets the header on the HTTP response, for example
+  `exchange.getResponseHeaders().set(name, value)` for the JDK `HttpServer` or
+  `servletResponse.setHeader(name, value)` for a servlet container; do not implement it as an
+  empty method - that would bring back the silent loss of the `WWW-Authenticate` challenge,
+  `Retry-After` and `Cache-Control: no-store` this change removes. Test fixtures that do not
+  inspect headers can keep them in a map. A REST adapter compiled against 00.86.00 or earlier
+  and not recompiled fails with `AbstractMethodError` at the first header (every `401`, every
+  throttled answer, the second-factor endpoints): recompile it against 00.87.00. Adapters that
+  already implemented the method see no change.
 - **Ambiguous registrations, resolvers and discovery documents (ER32), behaviour change.** A
   DX bootstrap that finds an optional service registered more than once through
   `META-INF/services`, and configured neither through the bootstrap nor through

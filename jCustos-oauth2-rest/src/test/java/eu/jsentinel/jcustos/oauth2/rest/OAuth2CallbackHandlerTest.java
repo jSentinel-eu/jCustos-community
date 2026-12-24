@@ -69,6 +69,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -199,6 +200,8 @@ class OAuth2CallbackHandlerTest {
   private static final class CapturingResponse implements RestResponse {
     int status;
     String body;
+    final Map<String, String> headers = new LinkedHashMap<>();
+
 
     @Override public void status(int statusCode) {
       this.status = statusCode;
@@ -206,6 +209,10 @@ class OAuth2CallbackHandlerTest {
 
     @Override public void body(String value) {
       this.body = value;
+    }
+
+    @Override public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 

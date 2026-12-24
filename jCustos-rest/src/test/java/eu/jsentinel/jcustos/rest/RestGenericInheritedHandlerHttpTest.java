@@ -37,6 +37,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -147,6 +148,7 @@ class RestGenericInheritedHandlerHttpTest {
   }
 
   private static final class Captured implements RestResponse {
+    private final Map<String, String> headers = new LinkedHashMap<>();
     private int status = HttpStatus.OK.code();
 
     @Override
@@ -157,6 +159,11 @@ class RestGenericInheritedHandlerHttpTest {
     @Override
     public void body(String value) {
       // the status is what this test looks at
+    }
+
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -131,6 +132,7 @@ class RestAdmittingDecisionMapperBootstrapTest {
   }
 
   private static final class Recording implements RestResponse {
+    final Map<String, String> headers = new LinkedHashMap<>();
     int status = HttpStatus.OK.code();
 
     @Override
@@ -141,6 +143,11 @@ class RestAdmittingDecisionMapperBootstrapTest {
     @Override
     public void body(String body) {
       // the status is what this test looks at
+    }
+
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
     }
   }
 }

@@ -363,6 +363,7 @@ class RestHeaderLinesTest {
 
   /** Buffers status and body, then writes them to the exchange. */
   private static final class ExchangeRestResponse implements RestResponse {
+    private final Map<String, String> headers = new LinkedHashMap<>();
     private int status = HttpStatus.OK.code();
     private String body = "";
 
@@ -376,7 +377,13 @@ class RestHeaderLinesTest {
       this.body = body == null ? "" : body;
     }
 
+    @Override
+    public void header(String name, String value) {
+      headers.put(name, value);
+    }
+
     void send(HttpExchange exchange) throws IOException {
+      headers.forEach((name, value) -> exchange.getResponseHeaders().set(name, value));
       byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
       boolean noBody = status == HttpStatus.NO_CONTENT.code() || bytes.length == 0;
       exchange.sendResponseHeaders(status, noBody ? -1 : bytes.length);
