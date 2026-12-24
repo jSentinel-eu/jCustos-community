@@ -67,8 +67,9 @@ public interface ResourceResolverRegistry {
    * Resolves the given reference and returns the resolver's attribute
    * map. Returns empty when no resolver is registered for the
    * resource type, or when the resolver itself returns empty for the
-   * reference. Never throws on unknown types or ids — policies treat the
-   * absence of attributes as a graceful deny.
+   * reference. Never throws on unknown types or ids, nor when the resolver
+   * itself throws (ER32: implementations return empty then) — policies treat
+   * the absence of attributes as a graceful deny.
    *
    * <p>SB16 (CWE-639): implementations resolve through
    * {@link ResourceResolver#resolve(ResourceRef)}, so the resolver sees the

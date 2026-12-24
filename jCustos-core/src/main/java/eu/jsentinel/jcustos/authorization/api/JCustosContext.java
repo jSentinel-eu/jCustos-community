@@ -330,11 +330,18 @@ public final class JCustosContext {
    * Returns the registered {@link JCustosAuditService}, or
    * {@link NoopJCustosAuditService#INSTANCE} if no SPI implementation is
    * registered. Unlike {@link #authenticationService()} and
-   * {@link #authorizationService()}, this method <strong>never</strong>
-   * throws — auditing is optional infrastructure and the framework must
-   * not refuse to operate when no sink is configured.
+   * {@link #authorizationService()}, a missing service is not an error —
+   * auditing is optional infrastructure and the framework must not refuse
+   * to operate when no sink is configured.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-audit-service} (ER32).
    *
    * @return the resolved audit service, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public JCustosAuditService securityAuditService() {
     JCustosAuditService cached = auditServiceRef.get();
@@ -501,9 +508,16 @@ public final class JCustosContext {
    * fail closed rather than run with limits the operator did not ask for. Once a policy is
    * cached, it never throws.
    *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-login-attempt-policy} (ER32).
+   *
    * @return the resolved policy, never {@code null}
    * @throws IllegalArgumentException when the default is created and a login-throttle key is
    *                                  invalid
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public LoginAttemptPolicy loginAttemptPolicy() {
     LoginAttemptPolicy cached = loginAttemptPolicyRef.get();
@@ -708,9 +722,15 @@ public final class JCustosContext {
    * Returns the registered {@link ClientAddressResolver}, or the default
    * ({@link DefaultClientAddressResolver}: the connection peer, no header
    * consulted) if no SPI implementation is configured (JS-SEC-061, CWE-348).
-   * This method <strong>never</strong> throws.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-client-address-resolver} (ER32).
    *
    * @return the resolver, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    * @since 00.84.00
    */
   public ClientAddressResolver clientAddressResolver() {
@@ -867,12 +887,18 @@ public final class JCustosContext {
   /**
    * Returns the registered {@link SessionPolicy}, or the secure default
    * ({@link TimeoutSessionPolicy#secureDefault(String)}, JS-SEC-065) if no SPI
-   * implementation is configured. Like the audit and login-attempt accessors, this method
-   * <strong>never</strong> throws — session policies are optional
-   * infrastructure.
+   * implementation is configured. Like the audit and login-attempt accessors, a missing
+   * policy is not an error — session policies are optional infrastructure.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-session-policy} (ER32).
    *
    * @param <U> subject type
    * @return the resolved policy, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   @SuppressWarnings("unchecked")
   public <U> SessionPolicy<U> sessionPolicy() {
@@ -947,13 +973,20 @@ public final class JCustosContext {
   /**
    * Returns the registered {@link PasswordHasher}, or a fresh
    * {@link Pbkdf2PasswordHasher} when none is configured. Like the
-   * audit / login-attempt / session accessors, this method
-   * <strong>never</strong> throws — every application needs *some*
-   * hasher; falling back to PBKDF2 with the
-   * {@code Pbkdf2Defaults.DEFAULT_ITERATIONS} iteration count (600 000
-   * since 00.84.00, JS-SEC-072) is the least-surprising default.
+   * audit / login-attempt / session accessors, a missing hasher is not
+   * an error — every application needs *some* hasher; falling back to
+   * PBKDF2 with the {@code Pbkdf2Defaults.DEFAULT_ITERATIONS} iteration
+   * count (600 000 since 00.84.00, JS-SEC-072) is the least-surprising
+   * default.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-password-hasher} (ER32).
    *
    * @return the resolved hasher, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public PasswordHasher passwordHashingService() {
     PasswordHasher cached = passwordHasherRef.get();
@@ -1013,9 +1046,16 @@ public final class JCustosContext {
    * {@link PasswordHashingServices#defaults()} when none is configured
    * (JS-SEC-073, CWE-684). Not to be confused with
    * {@link #passwordHashingService()}, which returns the legacy
-   * {@link PasswordHasher}. Never throws.
+   * {@link PasswordHasher}.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-credential-hashing-service} (ER32).
    *
    * @return the pipeline, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    * @since 00.84.00
    */
   public PasswordHashingService credentialHashingService() {
@@ -1111,15 +1151,22 @@ public final class JCustosContext {
    * Returns the registered {@link LogoutService}, or
    * {@link NoopLogoutService#INSTANCE} when none is configured.
    * <p>
-   * Like the audit / login-attempt / session accessors, this method
-   * <strong>never</strong> throws — logout is optional infrastructure.
+   * Like the audit / login-attempt / session accessors, a missing service
+   * is not an error — logout is optional infrastructure.
    * Production applications register a real {@link LogoutService}
    * (e.g. {@link SubjectClearingLogoutService} or the Vaadin adapter's
    * {@code VaadinLogoutService}) during startup via
    * {@link #setLogoutService(LogoutService)} or through
    * {@code META-INF/services}.
    *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-logout-service} (ER32).
+   *
    * @return the resolved service, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public LogoutService logoutService() {
     LogoutService cached = logoutServiceRef.get();
@@ -1203,14 +1250,20 @@ public final class JCustosContext {
   /**
    * Returns the registered {@link PolicyRegistry}, or a fresh
    * {@link InMemoryPolicyRegistry} when none is configured. Like the
-   * audit / login-attempt / session accessors, this method
-   * <strong>never</strong> throws — the policy registry is optional
-   * infrastructure for applications that use the {@code @RequiresPolicy}
-   * annotation. The fallback registry is cached, so applications can
-   * register policies into it at startup and they are visible on
-   * subsequent lookups.
+   * audit / login-attempt / session accessors, a missing registry is not
+   * an error — the policy registry is optional infrastructure for
+   * applications that use the {@code @RequiresPolicy} annotation. The
+   * fallback registry is cached, so applications can register policies
+   * into it at startup and they are visible on subsequent lookups.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-policy-registry} (ER32).
    *
    * @return the resolved registry, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public PolicyRegistry policyRegistry() {
     PolicyRegistry cached = policyRegistryRef.get();
@@ -1266,13 +1319,19 @@ public final class JCustosContext {
   /**
    * Returns the registered {@link ResourceResolverRegistry}, or a
    * fresh {@link InMemoryResourceResolverRegistry} when none is
-   * configured. Like the audit / policy accessors, this method
-   * <strong>never</strong> throws — resource resolution is optional
-   * infrastructure for applications that use
-   * {@code ResourcePredicates}. The fallback registry is cached so
-   * resolvers registered at startup remain visible.
+   * configured. Like the audit / policy accessors, a missing registry is
+   * not an error — resource resolution is optional infrastructure for
+   * applications that use {@code ResourcePredicates}. The fallback
+   * registry is cached so resolvers registered at startup remain visible.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-resource-resolver-registry} (ER32).
    *
    * @return the resolved registry, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public ResourceResolverRegistry resourceResolverRegistry() {
     ResourceResolverRegistry cached = resourceResolverRegistryRef.get();
@@ -1328,10 +1387,17 @@ public final class JCustosContext {
   /**
    * Returns the registered {@link RoleHierarchy}, or
    * {@link NoopRoleHierarchy#INSTANCE} when none is configured. Like
-   * the audit / policy accessors, this method <strong>never</strong>
-   * throws — role inheritance is optional infrastructure.
+   * the audit / policy accessors, a missing hierarchy is not an error —
+   * role inheritance is optional infrastructure.
+   *
+   * <p>It throws only while nothing is cached and more than one implementation is
+   * registered through {@code META-INF/services}: it refuses to pick one, and the
+   * {@link IllegalStateException} names them. The DX bootstrap refuses to start on such a
+   * registration in every mode with {@code ambiguous-role-hierarchy} (ER32).
    *
    * @return the resolved hierarchy, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public RoleHierarchy roleHierarchy() {
     RoleHierarchy cached = roleHierarchyRef.get();

@@ -13,6 +13,8 @@ package eu.jsentinel.jcustos.dx.diagnostics;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.roles.NoopRoleHierarchy;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
@@ -40,6 +42,12 @@ import java.util.Set;
 @ExperimentalJCustosApi
 public final class WebAuthnDiagnosticContributor implements DiagnosticContributor {
 
+  /**
+   * ER32: code of the finding for a role hierarchy registered more than once through
+   * {@code META-INF/services} - the code the bootstrap refuses the start with.
+   */
+  private static final String AMBIGUOUS_ROLE_HIERARCHY = "ambiguous-role-hierarchy";
+
   /** ServiceLoader requires a public no-arg constructor. */
   public WebAuthnDiagnosticContributor() {
   }
@@ -52,21 +60,36 @@ public final class WebAuthnDiagnosticContributor implements DiagnosticContributo
   @Override
   public void contribute(DiagnosticReportBuilder builder) {
     WebAuthnServices.registered().ifPresent(services -> {
-      for (SecurityKeyChecks.Finding finding : findings(services)) {
+      for (SecurityKeyChecks.Finding finding : findings(services, builder)) {
         builder.addWarning(new ServiceWarning(finding.code(), finding.message(), finding.hint()));
       }
     });
   }
 
-  private static List<SecurityKeyChecks.Finding> findings(WebAuthnServices services) {
+  private static List<SecurityKeyChecks.Finding> findings(WebAuthnServices services,
+                                                          DiagnosticReportBuilder builder) {
     Optional<SecurityKeyCheckInputs.Snapshot> inputs = SecurityKeyCheckInputs.forBundle(services);
     Set<RoleName> knownRoles =
         inputs.map(SecurityKeyCheckInputs.Snapshot::knownRoles).orElse(Set.of());
     WebAuthnConfigurationKeys keys = inputs.map(SecurityKeyCheckInputs.Snapshot::keys)
         .orElseGet(WebAuthnConfigurationKeys::new);
     Clock clock = inputs.map(SecurityKeyCheckInputs.Snapshot::clock).orElseGet(Clock::systemUTC);
+    RoleHierarchy hierarchy;
+    try {
+      hierarchy = JCustosServiceResolver.roleHierarchy();
+    } catch (IllegalStateException ambiguous) {
+      // ER32: several registered hierarchies - named here instead of failing the contributor;
+      // the checks below then see no inheritance and may miss findings that depend on it
+      builder.addWarning(new ServiceWarning(AMBIGUOUS_ROLE_HIERARCHY,
+          "Several RoleHierarchy implementations are registered and none was configured "
+              + "explicitly; the security-key checks ran without role inheritance: "
+              + ambiguous.getMessage(),
+          "Register exactly one RoleHierarchy via META-INF/services, or call "
+              + ".roles(r -> r.hierarchy(...))."));
+      hierarchy = NoopRoleHierarchy.INSTANCE;
+    }
     List<SecurityKeyChecks.Finding> findings = new ArrayList<>(SecurityKeyChecks.check(services,
-        JCustosServiceResolver.roleHierarchy(), knownRoles, keys, clock.instant()));
+        hierarchy, knownRoles, keys, clock.instant()));
     Optional<AuthorizationService<Object>> authorization;
     try {
       authorization = JCustosServiceResolver.findAuthorizationService();

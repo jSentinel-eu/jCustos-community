@@ -26,8 +26,10 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
+import eu.jsentinel.jcustos.policy.api.ResourcePredicates;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
+import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
 import eu.jsentinel.jcustos.policy.spi.StoredTenant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -96,6 +98,24 @@ class PolicyFailureLogHygieneTest {
     }
   }
 
+  /** An application registry whose backing store fails with a message that must not leak. */
+  private static final class FailingRegistry implements ResourceResolverRegistry {
+    @Override
+    public void register(ResourceResolver<?> resolver) {
+      // the store is down
+    }
+
+    @Override
+    public Optional<ResourceResolver<?>> find(String resourceType) {
+      return Optional.empty();
+    }
+
+    @Override
+    public Optional<Map<String, Object>> resolveAttributes(ResourceRef ref) {
+      throw new IllegalStateException(LEAKING_MESSAGE);
+    }
+  }
+
   private static final class SilentAuditSink implements JCustosAuditService {
     @Override
     public void publish(AuditEvent event) {
@@ -148,9 +168,11 @@ class PolicyFailureLogHygieneTest {
   }
 
   @Test
-  @DisplayName("RF02: a throwing resolver leaves a WARN line without message, trace or raw id")
+  @DisplayName("RF02: a throwing registry leaves a WARN line without message, trace or raw id")
   void resolverFailureIsLoggedWithoutMessageAndScrubbedId() {
-    registerFailingDocuments();
+    // ER32: the in-memory registry no longer throws for a throwing resolver, so the evaluator's
+    // own guard is exercised with an application registry that does
+    JCustosServiceResolver.setResourceResolverRegistry(new FailingRegistry());
     AtomicReference<PolicyContext> seen = new AtomicReference<>();
     policies.register(Policy.named("p").allowIf(ctx -> {
       seen.set(ctx);
@@ -167,6 +189,31 @@ class PolicyFailureLogHygieneTest {
     assertCleanWarnLine(stderr);
     assertTrue(stderr.contains("42??FORGED?log?line"), "the id is logged scrubbed: " + stderr);
     assertTrue(seen.get().resourceAttributes().isEmpty(), "the policy sees no attributes");
+  }
+
+  @Test
+  @DisplayName("ER32: ownerMatchesSubject over a throwing resolver denies (Forbidden) and logs no raw id")
+  void ownerPredicateOverThrowingResolverIsForbidden() {
+    registerFailingDocuments();
+    policies.register(Policy.named("owner")
+        .allowIf(ResourcePredicates.ownerMatchesSubject("document", "ownerId"))
+        .deny("not the owner").build());
+
+    String stderr = captureStdErr(() -> {
+      AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(
+          ctxFor(new ResourceRef("document", FORGED_ID, TenantId.of("acme"))), "owner");
+      assertInstanceOf(AuthorizationDecision.Forbidden.class, decision);
+      return null;
+    });
+
+    assertCleanWarnLine(stderr);
+    assertTrue(stderr.contains("failed to resolve the attributes"),
+        "the registry names the failure: " + stderr);
+    for (String line : stderr.split("\\R")) {
+      if (line.contains("failed to resolve the attributes")) {
+        assertFalse(line.contains("42"), "the registry line carries no id: " + line);
+      }
+    }
   }
 
   @Test

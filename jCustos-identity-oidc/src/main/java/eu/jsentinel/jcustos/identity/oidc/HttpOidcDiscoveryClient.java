@@ -53,6 +53,7 @@ import eu.jsentinel.jcustos.util.json.BoundedJson;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -72,6 +73,16 @@ import java.util.Set;
  * response body is capped at 1 MiB and parsed with {@link BoundedJson}. The returned {@code issuer}
  * MUST exactly equal the requested issuer (Discovery §4.3 — defeats a rogue
  * metadata document claiming someone else's issuer). Results are TTL-cached.
+ *
+ * <p>ER32 (CWE-20, CWE-319, CWE-755, since 00.87.00): every endpoint the document names -
+ * {@code authorization_endpoint}, {@code token_endpoint}, {@code jwks_uri} and the optional
+ * {@code userinfo_endpoint}, {@code end_session_endpoint}, {@code introspection_endpoint},
+ * {@code revocation_endpoint} and {@code device_authorization_endpoint} - must be a valid URI
+ * that {@link EndpointSecurity#requireHttps(URI, String)} accepts, the same rule as for the
+ * issuer. A value that is no valid URI, or that names a plain-{@code http} or relative endpoint,
+ * makes {@link #discover(URI)} return {@link OAuth2Error.MalformedResponse} naming the member;
+ * until 00.86.00 the former escaped as an {@link IllegalArgumentException} and the latter was
+ * accepted. The failure message names the member only, never its value.
  */
 public final class HttpOidcDiscoveryClient implements OidcDiscoveryClient {
 
@@ -79,6 +90,18 @@ public final class HttpOidcDiscoveryClient implements OidcDiscoveryClient {
   public static final long DEFAULT_TTL_MILLIS = Duration.ofHours(1).toMillis();
   private static final int MAX_BYTES = 1024 * 1024;
   private static final String CODE = "oauth2/discovery-endpoint";
+  private static final String AUTHORIZATION_ENDPOINT = "authorization_endpoint";
+  private static final String TOKEN_ENDPOINT = "token_endpoint";
+  private static final String JWKS_URI = "jwks_uri";
+  private static final String USERINFO_ENDPOINT = "userinfo_endpoint";
+  private static final String END_SESSION_ENDPOINT = "end_session_endpoint";
+  private static final String INTROSPECTION_ENDPOINT = "introspection_endpoint";
+  private static final String REVOCATION_ENDPOINT = "revocation_endpoint";
+  private static final String DEVICE_AUTHORIZATION_ENDPOINT = "device_authorization_endpoint";
+  /** Every endpoint member of the document, mandatory and optional, in document order. */
+  private static final List<String> ENDPOINT_MEMBERS = List.of(
+      AUTHORIZATION_ENDPOINT, TOKEN_ENDPOINT, JWKS_URI, USERINFO_ENDPOINT, END_SESSION_ENDPOINT,
+      INTROSPECTION_ENDPOINT, REVOCATION_ENDPOINT, DEVICE_AUTHORIZATION_ENDPOINT);
   private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
   private final HttpClient http;
@@ -150,9 +173,19 @@ public final class HttpOidcDiscoveryClient implements OidcDiscoveryClient {
       // OIDC Discovery §4.3 / RFC 8414 §3.3: issuer mismatch is a substitution attack.
       return Result.failure(new OAuth2Error.MalformedResponse("issuer mismatch in discovery document"));
     }
-    URI authorization = uri(json, "authorization_endpoint");
-    URI token = uri(json, "token_endpoint");
-    URI jwks = uri(json, "jwks_uri");
+    // ER32: every endpoint member, mandatory or optional, is a valid https URI or the document
+    // is refused - before the mandatory check, so a present but invalid member is named as such
+    Map<String, Optional<URI>> endpoints = new LinkedHashMap<>();
+    for (String member : ENDPOINT_MEMBERS) {
+      Result<Optional<URI>, OAuth2Error> endpoint = endpoint(json, member);
+      if (endpoint.isFailure()) {
+        return Result.failure(endpoint.fold(ignored -> null, error -> error));
+      }
+      endpoints.put(member, endpoint.getOrThrow());
+    }
+    URI authorization = endpoints.get(AUTHORIZATION_ENDPOINT).orElse(null);
+    URI token = endpoints.get(TOKEN_ENDPOINT).orElse(null);
+    URI jwks = endpoints.get(JWKS_URI).orElse(null);
     if (authorization == null || token == null || jwks == null) {
       return Result.failure(new OAuth2Error.MalformedResponse(
           "discovery document missing a mandatory endpoint"));
@@ -160,11 +193,11 @@ public final class HttpOidcDiscoveryClient implements OidcDiscoveryClient {
 
     OidcProviderMetadata metadata = new OidcProviderMetadata(
         metaIssuer, authorization, token, jwks,
-        optUri(json, "userinfo_endpoint"),
-        optUri(json, "end_session_endpoint"),
-        optUri(json, "introspection_endpoint"),
-        optUri(json, "revocation_endpoint"),
-        optUri(json, "device_authorization_endpoint"),
+        endpoints.get(USERINFO_ENDPOINT),
+        endpoints.get(END_SESSION_ENDPOINT),
+        endpoints.get(INTROSPECTION_ENDPOINT),
+        endpoints.get(REVOCATION_ENDPOINT),
+        endpoints.get(DEVICE_AUTHORIZATION_ENDPOINT),
         strSet(json, "scopes_supported"),
         strSet(json, "response_types_supported"),
         strSet(json, "id_token_signing_alg_values_supported"),
@@ -182,13 +215,31 @@ public final class HttpOidcDiscoveryClient implements OidcDiscoveryClient {
     return json.get(key) instanceof String s ? s : null;
   }
 
-  private static URI uri(Map<String, Object> json, String key) {
+  /**
+   * ER32: the endpoint member {@code key} - empty when absent, a failure when its value is no
+   * valid URI or names an endpoint {@link EndpointSecurity#requireHttps(URI, String)} refuses.
+   * The failure names the member, not the value: a misconfigured URI may carry a credential.
+   */
+  private static Result<Optional<URI>, OAuth2Error> endpoint(Map<String, Object> json,
+                                                             String key) {
     String value = str(json, key);
-    return value == null ? null : URI.create(value);
-  }
-
-  private static Optional<URI> optUri(Map<String, Object> json, String key) {
-    return Optional.ofNullable(uri(json, key));
+    if (value == null) {
+      return Result.success(Optional.empty());
+    }
+    URI uri;
+    try {
+      uri = new URI(value);
+    } catch (URISyntaxException invalid) {
+      return Result.failure(new OAuth2Error.MalformedResponse(
+          "invalid " + key + " in discovery document"));
+    }
+    try {
+      EndpointSecurity.requireHttps(uri, CODE);
+    } catch (IllegalArgumentException notHttps) {
+      return Result.failure(new OAuth2Error.MalformedResponse(
+          "non-https " + key + " in discovery document"));
+    }
+    return Result.success(Optional.of(uri));
   }
 
   private static Set<String> strSet(Map<String, Object> json, String key) {

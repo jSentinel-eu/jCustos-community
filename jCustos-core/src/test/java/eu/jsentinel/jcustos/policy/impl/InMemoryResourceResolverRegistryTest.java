@@ -199,6 +199,28 @@ class InMemoryResourceResolverRegistryTest {
         registry.resolveTenant(new ResourceRef("broken", "1", TenantId.of("acme"))));
   }
 
+  // ── ER32: never-throws contract of resolveAttributes ─────────────
+
+  @Test
+  @DisplayName("ER32: a resolver that throws in resolve(..) yields empty attributes, no exception")
+  void throwingResolveYieldsEmptyAttributes() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    registry.register(new ThrowingResolver());
+
+    assertTrue(registry.resolveAttributes(new ResourceRef("broken", "not-a-number")).isEmpty());
+  }
+
+  @Test
+  @DisplayName("ER32: a resolver that throws in tenantOf(..) or attributes(..) yields empty attributes")
+  void throwingTenantOfOrAttributesYieldsEmptyAttributes() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    registry.register(new FailingStepResolver("tenant-broken", true));
+    registry.register(new FailingStepResolver("attributes-broken", false));
+
+    assertTrue(registry.resolveAttributes(new ResourceRef("tenant-broken", "1")).isEmpty());
+    assertTrue(registry.resolveAttributes(new ResourceRef("attributes-broken", "1")).isEmpty());
+  }
+
   @Test
   @DisplayName("SB16: a foreign registry inherits a working resolveTenant through find(..)")
   void foreignRegistryInheritsResolveTenant() {
@@ -299,6 +321,33 @@ class InMemoryResourceResolverRegistryTest {
     @Override public String resourceType() { return "broken"; }
     @Override public Optional<Object> resolve(String id) { throw new IllegalStateException("store down"); }
     @Override public Map<String, Object> attributes(Object resource) { return Map.of(); }
+  }
+
+  /** Resolves every id, then fails in tenantOf(..) or in attributes(..). */
+  private static final class FailingStepResolver implements ResourceResolver<Object> {
+    private final String type;
+    private final boolean failInTenant;
+
+    FailingStepResolver(String type, boolean failInTenant) {
+      this.type = type;
+      this.failInTenant = failInTenant;
+    }
+
+    @Override public String resourceType() { return type; }
+    @Override public Optional<Object> resolve(String id) { return Optional.of(id); }
+
+    @Override
+    public Optional<TenantId> tenantOf(Object resource) {
+      if (failInTenant) {
+        throw new IllegalArgumentException("tenant column unreadable");
+      }
+      return Optional.empty();
+    }
+
+    @Override
+    public Map<String, Object> attributes(Object resource) {
+      throw new IllegalStateException("attribute mapping failed");
+    }
   }
 
   private static final class BlankTypeResolver implements ResourceResolver<Object> {

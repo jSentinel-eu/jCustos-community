@@ -52,11 +52,13 @@ import eu.jsentinel.jcustos.oauth2.http.OAuth2FormPost;
 import eu.jsentinel.jcustos.oauth2.internal.OAuth2Json;
 
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -65,10 +67,20 @@ import java.util.function.Supplier;
  * (V00.77): exchanges scopes for a {@code device_code} + {@code user_code}. The
  * absolute {@code expiresAt} is derived from {@code expires_in} against the
  * injected clock; a missing {@code interval} defaults per RFC 8628.
+ *
+ * <p>ER32 (CWE-20, CWE-319, CWE-755, since 00.87.00): {@code verification_uri} and
+ * {@code verification_uri_complete} - the addresses the user is sent to - must be valid URIs
+ * that {@link EndpointSecurity#requireHttps(URI, String)} accepts. A value that is no valid URI,
+ * or that names a plain-{@code http} or relative address, makes
+ * {@link #requestDeviceCode(Set)} return {@link OAuth2Error.MalformedResponse} naming the
+ * member; until 00.86.00 the former escaped as an {@link IllegalArgumentException} and the
+ * latter was handed to the user. The failure message names the member only, never its value.
  */
 public final class HttpDeviceAuthorizationClient implements DeviceAuthorizationClient {
 
   private static final String CODE = "oauth2/device-authorization-endpoint";
+  private static final String VERIFICATION_URI = "verification_uri";
+  private static final String VERIFICATION_URI_COMPLETE = "verification_uri_complete";
 
   private final HttpClient http;
   private final URI endpoint;
@@ -111,18 +123,53 @@ public final class HttpDeviceAuthorizationClient implements DeviceAuthorizationC
     Map<String, Object> json = OAuth2Json.object(body).orElse(Map.of());
     String deviceCode = OAuth2Json.string(json, "device_code").orElse(null);
     String userCode = OAuth2Json.string(json, "user_code").orElse(null);
-    String verificationUri = OAuth2Json.string(json, "verification_uri").orElse(null);
+    String verificationUri = OAuth2Json.string(json, VERIFICATION_URI).orElse(null);
     if (deviceCode == null || userCode == null || verificationUri == null) {
       return Result.failure(new OAuth2Error.MalformedResponse(
           "device-authorization response missing device_code/user_code/verification_uri"));
+    }
+    Result<URI, OAuth2Error> verification = verificationAddress(VERIFICATION_URI, verificationUri);
+    if (verification.isFailure()) {
+      return Result.failure(verification.fold(ignored -> null, error -> error));
+    }
+    Optional<String> completeValue = OAuth2Json.string(json, VERIFICATION_URI_COMPLETE);
+    Optional<URI> complete = Optional.empty();
+    if (completeValue.isPresent()) {
+      Result<URI, OAuth2Error> checked =
+          verificationAddress(VERIFICATION_URI_COMPLETE, completeValue.get());
+      if (checked.isFailure()) {
+        return Result.failure(checked.fold(ignored -> null, error -> error));
+      }
+      complete = Optional.of(checked.getOrThrow());
     }
     long interval = OAuth2Json.longValue(json, "interval")
         .orElse(DeviceAuthorizationResponse.DEFAULT_INTERVAL_SECONDS);
     Instant expiresAt = clock.get().plusSeconds(
         OAuth2Json.longValue(json, "expires_in").orElse(600L));
     return Result.success(new DeviceAuthorizationResponse(
-        deviceCode, userCode, URI.create(verificationUri),
-        OAuth2Json.string(json, "verification_uri_complete").map(URI::create),
+        deviceCode, userCode, verification.getOrThrow(), complete,
         expiresAt, interval));
+  }
+
+  /**
+   * ER32: {@code value} of the member {@code key} as a URI that
+   * {@link EndpointSecurity#requireHttps(URI, String)} accepts; a failure otherwise. The failure
+   * names the member, not the value.
+   */
+  private static Result<URI, OAuth2Error> verificationAddress(String key, String value) {
+    URI uri;
+    try {
+      uri = new URI(value);
+    } catch (URISyntaxException invalid) {
+      return Result.failure(new OAuth2Error.MalformedResponse(
+          "invalid " + key + " in device-authorization response"));
+    }
+    try {
+      EndpointSecurity.requireHttps(uri, CODE);
+    } catch (IllegalArgumentException notHttps) {
+      return Result.failure(new OAuth2Error.MalformedResponse(
+          "non-https " + key + " in device-authorization response"));
+    }
+    return Result.success(uri);
   }
 }

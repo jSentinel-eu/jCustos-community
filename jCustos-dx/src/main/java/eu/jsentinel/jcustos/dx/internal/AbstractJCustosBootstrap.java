@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.dx.internal;
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.AuditSink;
@@ -29,6 +30,7 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosContext;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
+import eu.jsentinel.jcustos.authorization.api.roles.NoopRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
 import eu.jsentinel.jcustos.authorization.api.roles.VersionBumpingRoleAssignmentStore;
@@ -73,6 +75,7 @@ import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.AuditBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.CommonJCustosBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.CredentialBootstrap;
+import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.bootstrap.PolicyBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.RoleBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
@@ -403,6 +406,100 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // S9 (00.86.00): last, so the audit service, the version store, the role hierarchy and the
     // authorization service it wraps are all in place
     applySecurityKeyConfiguration(services, warnings);
+    // ER32: after every explicit wiring, so only a registration nothing overrides is reported;
+    // a service that throws on every use is never started with (ER32-D1, option c)
+    if (reportAmbiguousRegistrations(warnings)) {
+      throw new JCustosBootstrapException(warnings);
+    }
+  }
+
+  /**
+   * ER32 (CWE-703, CWE-755, CWE-778, CWE-613): reports every optional service that is
+   * registered more than once through {@code META-INF/services} and that the bootstrap has not
+   * configured explicitly. The resolver accessors of these services
+   * ({@code securityAuditService()}, {@code loginAttemptPolicy()}, {@code sessionPolicy()},
+   * {@code passwordHashingService()}, {@code credentialHashingService()},
+   * {@code clientAddressResolver()}, {@code logoutService()}, {@code policyRegistry()},
+   * {@code resourceResolverRegistry()}, {@code roleHierarchy()},
+   * {@code findSubjectIdResolver()}, {@code findJCustosVersionStore()}) refuse to pick one and
+   * throw {@link IllegalStateException}: the audit trail would be lost, logout would not end
+   * sessions and the role checks would fail on every request.
+   *
+   * <p>Each such registration is the ERROR {@code ambiguous-<concern>}, and the caller refuses
+   * the start with {@link JCustosBootstrapException} in every mode (ER32-D1, option c), as
+   * {@code cors/conflicting-configuration} does. Until 00.87.00 the same registrations either
+   * failed {@code install()} with the raw exception in every mode (the audit service, the
+   * login-attempt policy, the logout service, and depending on the configuration the policy
+   * and resource resolver registries, the role hierarchy and the subject id resolver) or let
+   * the application start with a service that throws on every use. A service set through the
+   * bootstrap or {@link JCustosServiceResolver} wins over the registrations and is not
+   * reported.
+   *
+   * @param warnings findings, appended to
+   * @return {@code true} when at least one ambiguous registration was reported
+   */
+  private static boolean reportAmbiguousRegistrations(List<JCustosBootstrapWarning> warnings) {
+    int before = warnings.size();
+    reportAmbiguity(JCustosAuditService.class, "audit-service",
+        ".audit(a -> a.securityAuditService(...))",
+        JCustosServiceResolver::findJCustosAuditService, warnings);
+    reportAmbiguity(LoginAttemptPolicy.class, "login-attempt-policy", ".bruteForce(...)",
+        JCustosServiceResolver::findLoginAttemptPolicy, warnings);
+    reportAmbiguity(SessionPolicy.class, "session-policy", ".sessions(s -> s.policy(...))",
+        JCustosServiceResolver::findSessionPolicy, warnings);
+    reportAmbiguity(PasswordHasher.class, "password-hasher",
+        ".credentials(c -> c.passwordHasher(...))",
+        JCustosServiceResolver::findPasswordHashingService, warnings);
+    reportAmbiguity(PasswordHashingService.class, "credential-hashing-service",
+        ".credentials(c -> c.hashing(...))",
+        JCustosServiceResolver::findCredentialHashingService, warnings);
+    reportAmbiguity(ClientAddressResolver.class, "client-address-resolver",
+        ".clientAddress(...)", JCustosServiceResolver::findClientAddressResolver, warnings);
+    reportAmbiguity(LogoutService.class, "logout-service", ".logout(...)",
+        JCustosServiceResolver::findLogoutService, warnings);
+    reportAmbiguity(PolicyRegistry.class, "policy-registry", ".policies(p -> p.registry(...))",
+        JCustosServiceResolver::findPolicyRegistry, warnings);
+    reportAmbiguity(ResourceResolverRegistry.class, "resource-resolver-registry",
+        ".policies(p -> p.resourceRegistry(...))",
+        JCustosServiceResolver::findResourceResolverRegistry, warnings);
+    reportAmbiguity(RoleHierarchy.class, "role-hierarchy", ".roles(r -> r.hierarchy(...))",
+        JCustosServiceResolver::findRoleHierarchy, warnings);
+    reportAmbiguity(SubjectIdResolver.class, "subject-id-resolver",
+        ".sessions(s -> s.subjectIdResolver(...))",
+        JCustosServiceResolver::findSubjectIdResolver, warnings);
+    reportAmbiguity(JCustosVersionStore.class, "version-store",
+        ".sessions(s -> s.securityVersion(...))",
+        JCustosServiceResolver::findJCustosVersionStore, warnings);
+    return warnings.size() > before;
+  }
+
+  private static <T> void reportAmbiguity(Class<?> spi,
+                                          String concern,
+                                          String explicitCall,
+                                          Supplier<Optional<T>> lookup,
+                                          List<JCustosBootstrapWarning> warnings) {
+    registration(lookup).peekFailure(ambiguity -> warnings.add(new JCustosBootstrapWarning(
+        Severity.ERROR,
+        AMBIGUOUS_REGISTRATION_PREFIX + concern,
+        "Several " + spi.getSimpleName() + " implementations are registered and none was "
+            + "configured explicitly; the resolver refuses to pick one and throws on every "
+            + "use, so the start is refused: " + ambiguity,
+        "Register exactly one " + spi.getSimpleName() + " via META-INF/services, or call "
+            + explicitCall + ".")));
+  }
+
+  /**
+   * ER32 (CWE-703): a resolver lookup that may meet several registrations. The
+   * {@link IllegalStateException} the resolver throws then - it names the implementations -
+   * becomes the failure, so the configuration pass can finish and name every ambiguity at once;
+   * {@link #reportAmbiguousRegistrations(List)} reports them and the start is refused.
+   */
+  private static <T> Result<T, String> registration(Supplier<T> lookup) {
+    try {
+      return Result.success(lookup.get());
+    } catch (IllegalStateException severalImplementations) {
+      return Result.failure(severalImplementations.getMessage());
+    }
   }
 
   /**
@@ -494,6 +591,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * {@code INFO} disabled, so the audit stream writes nothing.
    */
   static final String AUDIT_LOGGING_SINK_DISABLED = "audit/logging-sink-disabled";
+
+  /**
+   * ER32: prefix of the findings for an optional service registered more than once through
+   * {@code META-INF/services} - followed by the concern, for example
+   * {@code ambiguous-audit-service}.
+   */
+  static final String AMBIGUOUS_REGISTRATION_PREFIX = "ambiguous-";
 
   /**
    * SB42: code of the finding for a pre-built {@code .validator(...)} recorded together with
@@ -1048,7 +1152,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     } catch (IllegalStateException severalImplementations) {
       warnings.add(new JCustosBootstrapWarning(
           Severity.ERROR,
-          "ambiguous-" + concern + "-service",
+          AMBIGUOUS_REGISTRATION_PREFIX + concern + "-service",
           "Several " + name + " implementations are registered for " + bootstrapName
               + " and none was passed explicitly: " + severalImplementations.getMessage(),
           "Register exactly one via @JCustosAutoService(" + name + ".class), or call ."
@@ -1139,7 +1243,16 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   protected final void applyAuditConfiguration(List<RegisteredJCustosService> services,
                                                List<JCustosBootstrapWarning> warnings) {
     if (!state.auditConfigured()) {
-      Optional<JCustosAuditService> registered = JCustosServiceResolver.findJCustosAuditService();
+      Result<Optional<JCustosAuditService>, String> lookup =
+          registration(JCustosServiceResolver::findJCustosAuditService);
+      if (lookup.isFailure()) {
+        // ER32: several registrations - reported as ambiguous-audit-service by
+        // reportAmbiguousRegistrations, which refuses the start; until then no credential
+        // publisher may keep writing into one an earlier bootstrap configured
+        applyCredentialEvents(null, true, services);
+        return;
+      }
+      Optional<JCustosAuditService> registered = lookup.getOrThrow();
       // JS-SEC-080 (CWE-778): no .audit(...) and nothing registered elsewhere means the
       // application runs without an audit trail. Say so - as an error in STRICT.
       if (registered.isEmpty()) {
@@ -1171,7 +1284,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // Without a registered service it keeps composing the default, as before 00.84.30.
     if (audit.credentialEventsConfigured() && audit.directService() == null
         && !audit.hasCompositionInputs()) {
-      Optional<JCustosAuditService> registered = JCustosServiceResolver.findJCustosAuditService();
+      Result<Optional<JCustosAuditService>, String> lookup =
+          registration(JCustosServiceResolver::findJCustosAuditService);
+      if (lookup.isFailure()) {
+        // ER32: reported as ambiguous-audit-service, which refuses the start; composing a
+        // default here would hide the registrations instead of naming them
+        applyCredentialEvents(null, credentialEvents, services);
+        return;
+      }
+      Optional<JCustosAuditService> registered = lookup.getOrThrow();
       if (registered.isPresent()) {
         // SB67: the registered service stays in effect, so its logging sink is diagnosed
         // exactly as in the branch without .audit(...).
@@ -1532,8 +1653,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       services.add(new RegisteredJCustosService(
           JCustosVersionStore.class, session.securityVersionStore().getClass(),
           "bootstrap-explicit", false));
+      // ER32: an ambiguous registration is reported as ambiguous-subject-id-resolver, which
+      // refuses the start once the configuration pass is complete
       if (session.subjectIdResolver() == null
-          && JCustosServiceResolver.findSubjectIdResolver().isEmpty()) {
+          && registration(JCustosServiceResolver::findSubjectIdResolver)
+              .map(Optional::isEmpty).getOrElse(false)) {
         warnings.add(new JCustosBootstrapWarning(
             Severity.ERROR,
             "security-version-without-subject-id-resolver",
@@ -1590,7 +1714,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     TimeoutSessionPolicy.Config config = new TimeoutSessionPolicy.Config(
         idle, absolute, defaults.rotateSessionAfterLogin(),
         "/" + JCustosServiceResolver.loginRouteName());
-    JCustosAuditService audit = JCustosServiceResolver.findJCustosAuditService()
+    // ER32: an ambiguous audit registration is reported as ambiguous-audit-service, which
+    // refuses the start once the configuration pass is complete
+    JCustosAuditService audit = registration(JCustosServiceResolver::findJCustosAuditService)
+        .getOrElse(Optional.empty())
         .orElseGet(NoopJCustosAuditService::new);
     return new TimeoutSessionPolicy<>(config, Clock.systemUTC(), audit);
   }
@@ -1722,8 +1849,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     WebAuthnServices bundle = securityKeys.services();
     Clock clock = securityKeys.clock();
 
+    // ER32: an ambiguous hierarchy is reported as ambiguous-role-hierarchy, which refuses the
+    // start; until then the checks see no inheritance, so every ambiguity is named at once
+    RoleHierarchy hierarchy = registration(JCustosServiceResolver::roleHierarchy)
+        .getOrElse((RoleHierarchy) NoopRoleHierarchy.INSTANCE);
     for (SecurityKeyChecks.Finding finding : SecurityKeyChecks.check(bundle,
-        JCustosServiceResolver.roleHierarchy(), securityKeys.knownRoles(),
+        hierarchy, securityKeys.knownRoles(),
         securityKeys.configurationKeys(), clock.instant())) {
       warnings.add(new JCustosBootstrapWarning(finding.gravity().severityIn(state.mode()),
           finding.code(), finding.message(), finding.hint()));
@@ -2267,18 +2398,26 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           "bootstrap-explicit", false));
     }
 
+    // ER32: with several registered registries there is no active one to register into; the
+    // ambiguity is reported as ambiguous-policy-registry / ambiguous-resource-resolver-registry
+    // and refuses the start, so the configured policies and resolvers are never lost silently
     PolicyRegistry activePolicyRegistry = policies.registry() != null
         ? policies.registry()
-        : JCustosServiceResolver.policyRegistry();
+        : registration(JCustosServiceResolver::policyRegistry).getOrElse((PolicyRegistry) null);
     ResourceResolverRegistry activeResourceRegistry = policies.resourceRegistry() != null
         ? policies.resourceRegistry()
-        : JCustosServiceResolver.resourceResolverRegistry();
+        : registration(JCustosServiceResolver::resourceResolverRegistry)
+            .getOrElse((ResourceResolverRegistry) null);
 
-    for (Policy policy : policies.policies()) {
-      activePolicyRegistry.register(policy);
+    if (activePolicyRegistry != null) {
+      for (Policy policy : policies.policies()) {
+        activePolicyRegistry.register(policy);
+      }
     }
-    for (ResourceResolver<?> resolver : policies.resolvers()) {
-      activeResourceRegistry.register(resolver);
+    if (activeResourceRegistry != null) {
+      for (ResourceResolver<?> resolver : policies.resolvers()) {
+        activeResourceRegistry.register(resolver);
+      }
     }
   }
 
@@ -2303,7 +2442,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       case STRICT, PRODUCTION -> Severity.ERROR;
       default -> Severity.WARNING;
     };
-    if (JCustosServiceResolver.isLoginThrottlingDisabled()) {
+    // ER32: an ambiguous registration is reported as ambiguous-login-attempt-policy /
+    // ambiguous-logout-service and refuses the start with JCustosBootstrapException in every
+    // mode, as the raw exception thrown here did before 00.87.00
+    if (registration(JCustosServiceResolver::isLoginThrottlingDisabled).getOrElse(false)) {
       warnings.add(new JCustosBootstrapWarning(
           severity,
           "bruteforce/noop-policy",
@@ -2312,7 +2454,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           "Remove the NoopLoginAttemptPolicy registration to get the default "
               + "InMemoryLoginAttemptPolicy, or pass a throttling policy to .bruteForce(...)."));
     }
-    if (JCustosServiceResolver.findLogoutService().isEmpty()) {
+    if (registration(JCustosServiceResolver::findLogoutService)
+        .map(Optional::isEmpty).getOrElse(false)) {
       warnings.add(new JCustosBootstrapWarning(
           severity,
           "logout/missing-service",
@@ -2390,6 +2533,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         return;
       }
     } catch (IllegalStateException severalImplementations) {
+      // ER32: reported as ambiguous-login-attempt-policy by reportAmbiguousRegistrations, which
+      // refuses the start
       return;
     }
     // SB68: without a registration, create the resolver default now - it reads the keys, and an

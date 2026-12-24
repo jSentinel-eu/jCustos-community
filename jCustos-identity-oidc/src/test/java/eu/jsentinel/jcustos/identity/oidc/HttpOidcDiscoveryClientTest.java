@@ -74,6 +74,8 @@ class HttpOidcDiscoveryClientTest {
   private volatile String issuerInDoc;
   /** Extra members appended to the discovery document, e.g. the RFC 9207 flag. */
   private volatile String extraMembers = "";
+  /** The authorization_endpoint the document names; {@code null} means issuer + "/auth". */
+  private volatile String authorizationEndpoint;
 
   @BeforeEach
   void start() throws IOException {
@@ -84,7 +86,8 @@ class HttpOidcDiscoveryClientTest {
     server.createContext("/.well-known/openid-configuration", exchange -> {
       calls.incrementAndGet();
       String doc = "{\"issuer\":\"" + issuerInDoc + "\","
-          + "\"authorization_endpoint\":\"" + issuer + "/auth\","
+          + "\"authorization_endpoint\":\""
+          + (authorizationEndpoint == null ? issuer + "/auth" : authorizationEndpoint) + "\","
           + "\"token_endpoint\":\"" + issuer + "/token\","
           + "\"jwks_uri\":\"" + issuer + "/jwks\","
           + "\"userinfo_endpoint\":\"" + issuer + "/userinfo\","
@@ -157,6 +160,64 @@ class HttpOidcDiscoveryClientTest {
     client.discover(URI.create(issuer)).toOptional().orElseThrow();
     client.discover(URI.create(issuer)).toOptional().orElseThrow();
     assertEquals(1, calls.get(), "second discovery must hit the cache");
+  }
+
+  // ── ER32: every endpoint member is a valid https URI ─────────────
+
+  private OAuth2Error.MalformedResponse refusal() {
+    Result<OidcProviderMetadata, OAuth2Error> r =
+        new HttpOidcDiscoveryClient(HttpClient.newHttpClient()).discover(URI.create(issuer));
+    return assertInstanceOf(OAuth2Error.MalformedResponse.class, r.fold(m -> null, e -> e));
+  }
+
+  @Test
+  @DisplayName("ER32: an authorization_endpoint that is no valid URI is a MalformedResponse, not an exception")
+  void invalidEndpointUriIsMalformed() {
+    authorizationEndpoint = "ht tp://bad";
+    OAuth2Error.MalformedResponse refused = refusal();
+    assertEquals("invalid authorization_endpoint in discovery document", refused.detail());
+  }
+
+  @Test
+  @DisplayName("ER32: a plain-http authorization_endpoint to a non-loopback host is refused, even with jcustos.dev")
+  void httpEndpointIsMalformed() {
+    authorizationEndpoint = "http://idp.example/auth";
+    OAuth2Error.MalformedResponse refused = refusal();
+    assertEquals("non-https authorization_endpoint in discovery document", refused.detail());
+    assertFalse(refused.detail().contains("idp.example"), "the value is not echoed");
+  }
+
+  @Test
+  @DisplayName("ER32: a relative authorization_endpoint is refused")
+  void relativeEndpointIsMalformed() {
+    authorizationEndpoint = "/auth";
+    assertEquals("non-https authorization_endpoint in discovery document", refusal().detail());
+  }
+
+  @Test
+  @DisplayName("ER32: optional endpoints are checked too - plain http or an invalid URI is refused")
+  void optionalEndpointsAreChecked() {
+    extraMembers = "\"revocation_endpoint\":\"http://idp.example/revoke\",";
+    assertEquals("non-https revocation_endpoint in discovery document", refusal().detail());
+
+    extraMembers = "\"device_authorization_endpoint\":\"https://idp example/device\",";
+    assertEquals("invalid device_authorization_endpoint in discovery document",
+        refusal().detail());
+
+    extraMembers = "\"introspection_endpoint\":\"ftp://idp.example/introspect\",";
+    assertEquals("non-https introspection_endpoint in discovery document", refusal().detail());
+  }
+
+  @Test
+  @DisplayName("ER32: https endpoints next to the loopback ones of the stub still pass")
+  void httpsOptionalEndpointsPass() {
+    extraMembers = "\"revocation_endpoint\":\"https://idp.example/revoke\","
+        + "\"device_authorization_endpoint\":\"https://idp.example/device\",";
+    OidcProviderMetadata md = new HttpOidcDiscoveryClient(HttpClient.newHttpClient())
+        .discover(URI.create(issuer)).toOptional().orElseThrow();
+    assertEquals(URI.create("https://idp.example/revoke"), md.revocationEndpoint().orElseThrow());
+    assertEquals(URI.create("https://idp.example/device"),
+        md.deviceAuthorizationEndpoint().orElseThrow());
   }
 
   @Test

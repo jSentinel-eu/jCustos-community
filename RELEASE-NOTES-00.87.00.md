@@ -91,6 +91,18 @@ deploy.
 | `AbstractJCustosBootstrap.installAtomically(Supplier)` / `captureAdapterState()` (internal) | The shared rollback template and the hook through which an adapter adds its own holders. The REST bootstrap uses it; the Vaadin and standalone bootstraps do not yet (SBK222, SBK237, SBK246). |
 | Tests | `RestStrictInstallRollbackTest` (`jCustos-dx-rest`) runs real bootstraps: a refused `STRICT` start with mapper, CORS, OpenAPI metadata, origin guard, session store, session policy and deny-by-default configured restores every holder to its prior value; a conflicting CORS configuration is refused with `JCustosBootstrapException` in every mode and changes nothing; an equal one is no conflict; a green `STRICT` start still publishes everything. `InstallAtomicallyTest` (`jCustos-dx`) covers the template over the shared configuration pass, including a failing restore. `JCustosResetAllGuardTest` gains three snapshot tests. |
 
+### Optional services, resource resolvers and discovery documents keep their failure contracts (ER32, decision ER32-D1)
+
+| Area | Change |
+|---|---|
+| DX bootstraps (`RestSecurity`, `VaadinSecurity`, `StandaloneSecurity`; CWE-703, CWE-755, CWE-778, CWE-613) | An optional service registered more than once through `META-INF/services` and not configured explicitly refuses the start in every mode with `JCustosBootstrapException` and the ERROR `ambiguous-<concern>` - `ambiguous-audit-service`, `ambiguous-login-attempt-policy`, `ambiguous-session-policy`, `ambiguous-password-hasher`, `ambiguous-credential-hashing-service`, `ambiguous-client-address-resolver`, `ambiguous-logout-service`, `ambiguous-policy-registry`, `ambiguous-resource-resolver-registry`, `ambiguous-role-hierarchy`, `ambiguous-subject-id-resolver`, `ambiguous-version-store` (ER32-D1, option c, like `cors/conflicting-configuration`). The finding names the registered implementations, and the configuration pass finishes first, so every ambiguity is listed at once. Until now part of these registrations already refused the start in every mode, but with the raw `IllegalStateException` of the resolver out of `install()`: the login-throttle and logout checks (`bruteforce/noop-policy`, `logout/missing-service`) threw for an ambiguous `LoginAttemptPolicy` or `LogoutService`, the audit configuration for several `JCustosAuditService`s, and depending on the configuration `.policies(...)` for several `PolicyRegistry`s, `.securityKeys(...)` for several `RoleHierarchy`s, `.sessions(s -> s.securityVersion(...))` for several `SubjectIdResolver`s and a composed session policy for several audit services. The remaining registrations let the application start, and the accessor threw only at the first audit event, login or request. A service set through the bootstrap or `JCustosServiceResolver` still wins over the registrations and is not reported. The REST bootstrap rolls the refused start back (ER46); the Vaadin and standalone bootstraps leave what the configuration pass published, as for every other refused start. |
+| `JCustosContext` / `JCustosServiceResolver` accessors | Javadoc only: `securityAuditService()`, `loginAttemptPolicy()`, `sessionPolicy()`, `passwordHashingService()`, `credentialHashingService()`, `clientAddressResolver()`, `logoutService()`, `policyRegistry()`, `resourceResolverRegistry()` and `roleHierarchy()` no longer claim to never throw; they document the `IllegalStateException` for several registrations and the refused start. Behaviour unchanged. |
+| `WebAuthnDiagnosticContributor` (CWE-755) | With several registered `RoleHierarchy` implementations the contributor reports `ambiguous-role-hierarchy` and runs the security-key checks without role inheritance, instead of failing as a whole with `diagnostics/contributor-failure`. |
+| `InMemoryResourceResolverRegistry.resolveAttributes` (CWE-755, CWE-532) | Keeps the never-throws contract of `ResourceResolverRegistry` when the application's `ResourceResolver` throws in `resolve`, `tenantOf` or `attributes`: the answer is empty, so `ResourcePredicates.ownerMatchesSubject` and `resourceAttributeEquals` deny and `RequiresPolicyEvaluator` answers `Forbidden` instead of passing the exception to the adapter (a `500` instead of a `403`). The WARN line names the resource type, scrubbed and bounded, and the exception class only - no message and no resource id. |
+| `HttpOidcDiscoveryClient.discover` (CWE-20, CWE-319) | Every endpoint member of the discovery document - `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `end_session_endpoint`, `introspection_endpoint`, `revocation_endpoint`, `device_authorization_endpoint` - must be a valid URI that `EndpointSecurity.requireHttps` accepts, the rule the issuer already followed: `https` with a host, plain `http` only to a loopback host with `-Djcustos.dev=true`. Otherwise the answer is `OAuth2Error.MalformedResponse` with `invalid <member> in discovery document` or `non-https <member> in discovery document`; the value is not echoed. Until now an invalid URI escaped as `IllegalArgumentException`, and plain-`http` or relative endpoints were accepted. |
+| `HttpDeviceAuthorizationClient.requestDeviceCode` (CWE-20, CWE-319) | The same rule for `verification_uri` and `verification_uri_complete`, the addresses the user is sent to: an invalid or non-`https` value gives `MalformedResponse` (`invalid <member> in device-authorization response` / `non-https <member> in device-authorization response`) instead of an `IllegalArgumentException` or a plain-`http` address handed to the user. |
+| Tests | `RestBootstrapAmbiguousRegistrationTest` (`jCustos-dx-rest`) registers two real implementations of each of the twelve SPIs through a `META-INF/services` directory on a context class loader: the start is refused with `JCustosBootstrapException` and the ERROR naming both in `DEVELOPMENT`, `PRODUCTION`, `COMMUNITY_DEFAULTS` and `STRICT`; explicit `.audit(...)` and `.policies(p -> p.registry(...))` are not reported; the conditional paths that used to throw the raw exception - `.policies(p -> p.register(...))` with two registries, `.sessions(s -> s.securityVersion(...))` with two subject id resolvers, a composed session policy and `.audit(a -> a.credentialEvents(false))` with two audit services - refuse the start in every mode. `SecurityKeyAmbiguousRoleHierarchyTest` (`jCustos-dx`) does the same for `.securityKeys(...)` with two role hierarchies and drives the WebAuthn contributor. `NoSubjectIdResolverFindingTest` (`jCustos-dx-vaadin`) refuses two subject id resolvers in `STRICT` and `DEVELOPMENT`. `InMemoryResourceResolverRegistryTest` covers resolvers that throw in each step; `PolicyFailureLogHygieneTest` runs `ownerMatchesSubject` over a throwing resolver through `RequiresPolicyEvaluator` (`Forbidden`, no message, no id in the registry's line) and now drives the evaluator's own guard with an application registry that throws. `HttpOidcDiscoveryClientTest` and `HttpDeviceGrantTest` run real JDK `HttpServer` stubs answering invalid, relative, `ftp` and plain-`http` endpoints. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -111,6 +123,7 @@ maintainer's confirmation:
 | ER43-D2 (`8c4a9222`) | Does the Vaadin bootstrap report a holder conflict as an exception or as an ERROR finding? | (a) The holder's `IllegalStateException`, checked before any global state changes |
 | ER46-D1 (`21c302f8`) | How does `RestSecurity.bootstrap().install()` avoid leaving a half-configured JVM behind a refused start? | (a) Install as a transaction with rollback (snapshot and restore), not a two-phase plan |
 | ER46-D2 (`efadb8d6`) | Which exception refuses a conflicting CORS configuration in the REST bootstrap? | (b) `JCustosBootstrapException` with the ERROR finding `cors/conflicting-configuration`, in every mode |
+| ER32-D1 (`99dece82`) | With which severity does the DX bootstrap report an ambiguous registration of an optional service? | (c) Refuse the start in every mode with `JCustosBootstrapException`; option (a) would have let `PRODUCTION` start where the raw exception refused it before (corrected after review) |
 
 ## Upgrading
 
@@ -214,3 +227,31 @@ deploying, check:
 - **New audit event `BootstrapStateReset` (ER38), source change.** `AuditEvent` permits one more
   record. An exhaustive `switch` over `AuditEvent` without a `default` branch needs a case for
   `BootstrapStateReset`; the event carries no subject.
+- **Ambiguous registrations, resolvers and discovery documents (ER32), behaviour change.** A
+  DX bootstrap that finds an optional service registered more than once through
+  `META-INF/services`, and configured neither through the bootstrap nor through
+  `JCustosServiceResolver`, now refuses the start in every mode - `DEVELOPMENT`, `PRODUCTION`,
+  `COMMUNITY_DEFAULTS` and `STRICT` - with `JCustosBootstrapException` carrying the ERROR
+  `ambiguous-<concern>`. For an ambiguous `JCustosAuditService`, `LoginAttemptPolicy` or
+  `LogoutService` the start already failed in every mode, with a raw `IllegalStateException`;
+  code that caught that exception around `install()` now catches `JCustosBootstrapException`.
+  The same holds, depending on the configuration, for several `PolicyRegistry`,
+  `RoleHierarchy` or `SubjectIdResolver` registrations. Applications with several
+  `SessionPolicy`, `PasswordHasher`, `PasswordHashingService`, `ClientAddressResolver`,
+  `ResourceResolverRegistry` or `JCustosVersionStore` registrations (or the conditional cases
+  above without the triggering configuration) started before, with a service that threw on
+  every use; they no longer start. Remove all but one registration or configure the service
+  explicitly: `.audit(a -> a.securityAuditService(...))`, `.bruteForce(...)`,
+  `.sessions(s -> s.policy(...))`, `.sessions(s -> s.subjectIdResolver(...))`,
+  `.sessions(s -> s.securityVersion(...))`, `.credentials(c -> c.passwordHasher(...))`,
+  `.credentials(c -> c.hashing(...))`, `.clientAddress(...)`, `.logout(...)`,
+  `.policies(p -> p.registry(...))`, `.policies(p -> p.resourceRegistry(...))`,
+  `.roles(r -> r.hierarchy(...))`. `InMemoryResourceResolverRegistry.resolveAttributes` answers
+  empty instead of rethrowing a resolver's exception, so a request whose resource cannot be
+  resolved is denied with `403` rather than failing with `500`; code that caught the
+  resolver's exception around a policy check sees a denial and a WARN line instead. An OIDC
+  discovery document that names a plain-`http`, relative or otherwise invalid endpoint, and a
+  device-authorization response with such a `verification_uri` or
+  `verification_uri_complete`, are now refused with `OAuth2Error.MalformedResponse`; local
+  stubs on `127.0.0.1` or `localhost` keep working with `-Djcustos.dev=true`. Fix the
+  provider's metadata to use `https`. The public signatures are unchanged.

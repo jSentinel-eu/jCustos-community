@@ -75,6 +75,20 @@ einen per `META-INF/services` (etwa `@JCustosAutoService`) registrierten
 mehrere registrierte Implementierungen sind der ERROR
 `ambiguous-authentication-service`/`ambiguous-authorization-service`
 (`ambiguous-rest-subject-resolver`).
+Seit **V00.87.00** (ER32, ER32-D1) gilt für die optionalen Dienste eine
+strengere Regel: Ist ein `JCustosAuditService`, eine `LoginAttemptPolicy`,
+`SessionPolicy`, ein `PasswordHasher`, `PasswordHashingService`,
+`ClientAddressResolver`, `LogoutService`, eine `PolicyRegistry`,
+`ResourceResolverRegistry`, `RoleHierarchy`, ein `SubjectIdResolver` oder
+`JCustosVersionStore` mehrfach registriert und nicht ausdrücklich konfiguriert,
+verweigert der Bootstrap den Start in jedem Modus mit
+`JCustosBootstrapException` und dem ERROR `ambiguous-<concern>` (etwa
+`ambiguous-audit-service`); der Befund nennt die registrierten
+Implementierungen. Bei einem mehrdeutigen Audit-Dienst, einer mehrdeutigen
+`LoginAttemptPolicy` oder einem mehrdeutigen `LogoutService` scheiterte der
+Start schon vorher in jedem Modus, allerdings mit der rohen
+`IllegalStateException` des Resolvers; die übrigen Registrierungen ließen die
+Anwendung mit einem Dienst starten, der bei jeder Verwendung warf.
 
 Seit **V00.85.00** (SA12-2-D1) gibt es mit `JCustosBootstrapExtension`
 (`jCustos-dx`, Paket `eu.jsentinel.jcustos.dx.bootstrap`, ⚠️) einen

@@ -42,6 +42,7 @@ package eu.jsentinel.jcustos.oauth2;
  */
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -81,6 +82,9 @@ class HttpDeviceGrantTest {
   private final AtomicInteger pollCount = new AtomicInteger();
   private volatile int[] tokenStatuses = {200};
   private volatile String[] tokenBodies = {"{}"};
+  /** The verification members of the device-authorization response. */
+  private volatile String verificationMembers =
+      "\"verification_uri\":\"https://idp.example/device\",";
 
   @BeforeEach
   void start() throws IOException {
@@ -88,7 +92,7 @@ class HttpDeviceGrantTest {
     server.createContext("/device", exchange -> {
       drain(exchange);
       respond(exchange, 200, "{\"device_code\":\"DEV-123\",\"user_code\":\"WDJB-MJHT\","
-          + "\"verification_uri\":\"https://idp.example/device\",\"interval\":1,\"expires_in\":600}");
+          + verificationMembers + "\"interval\":1,\"expires_in\":600}");
     });
     server.createContext("/token", exchange -> {
       drain(exchange);
@@ -127,6 +131,58 @@ class HttpDeviceGrantTest {
 
   private HttpTokenEndpointClient tokenClient() {
     return new HttpTokenEndpointClient(tokenEndpoint, auth(), HttpClient.newHttpClient(), () -> NOW);
+  }
+
+  // ── ER32: the verification addresses are valid https URIs ─────────
+
+  private OAuth2Error.MalformedResponse refusedDeviceCode() {
+    Result<DeviceAuthorizationResponse, OAuth2Error> r = new HttpDeviceAuthorizationClient(
+        HttpClient.newHttpClient(), deviceEndpoint, auth(), () -> NOW)
+        .requestDeviceCode(Set.of("openid"));
+    return assertInstanceOf(OAuth2Error.MalformedResponse.class, r.fold(d -> null, e -> e));
+  }
+
+  @Test
+  @DisplayName("ER32: a verification_uri that is no valid URI is a MalformedResponse, not an exception")
+  void invalidVerificationUriIsMalformed() {
+    verificationMembers = "\"verification_uri\":\"ht tp://bad\",";
+    assertEquals("invalid verification_uri in device-authorization response",
+        refusedDeviceCode().detail());
+  }
+
+  @Test
+  @DisplayName("ER32: a plain-http verification_uri to a non-loopback host is refused")
+  void httpVerificationUriIsMalformed() {
+    verificationMembers = "\"verification_uri\":\"http://idp.example/device\",";
+    OAuth2Error.MalformedResponse refused = refusedDeviceCode();
+    assertEquals("non-https verification_uri in device-authorization response", refused.detail());
+    assertFalse(refused.detail().contains("idp.example"), "the value is not echoed");
+  }
+
+  @Test
+  @DisplayName("ER32: verification_uri_complete is checked the same way")
+  void verificationUriCompleteIsChecked() {
+    verificationMembers = "\"verification_uri\":\"https://idp.example/device\","
+        + "\"verification_uri_complete\":\"https://idp.example/device?user_code=WDJB MJHT\",";
+    assertEquals("invalid verification_uri_complete in device-authorization response",
+        refusedDeviceCode().detail());
+
+    verificationMembers = "\"verification_uri\":\"https://idp.example/device\","
+        + "\"verification_uri_complete\":\"http://idp.example/device?user_code=WDJB-MJHT\",";
+    assertEquals("non-https verification_uri_complete in device-authorization response",
+        refusedDeviceCode().detail());
+  }
+
+  @Test
+  @DisplayName("ER32: an https verification_uri_complete is carried into the response")
+  void httpsVerificationUriCompletePasses() {
+    verificationMembers = "\"verification_uri\":\"https://idp.example/device\","
+        + "\"verification_uri_complete\":\"https://idp.example/device?user_code=WDJB-MJHT\",";
+    DeviceAuthorizationResponse dev = new HttpDeviceAuthorizationClient(
+        HttpClient.newHttpClient(), deviceEndpoint, auth(), () -> NOW)
+        .requestDeviceCode(Set.of("openid")).toOptional().orElseThrow();
+    assertEquals(URI.create("https://idp.example/device?user_code=WDJB-MJHT"),
+        dev.verificationUriComplete().orElseThrow());
   }
 
   @Test

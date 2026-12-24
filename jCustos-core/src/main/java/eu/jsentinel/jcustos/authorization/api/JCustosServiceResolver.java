@@ -191,10 +191,14 @@ public final class JCustosServiceResolver {
 
   /**
    * Returns the registered {@link JCustosAuditService}, or the noop
-   * fallback if no SPI implementation is registered. This method
-   * <strong>never</strong> throws — auditing is optional infrastructure.
+   * fallback if no SPI implementation is registered — auditing is optional infrastructure.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-audit-service} (ER32).
    *
    * @return the resolved audit service, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static JCustosAuditService securityAuditService() {
     return DEFAULT.securityAuditService();
@@ -274,6 +278,8 @@ public final class JCustosServiceResolver {
    *                                  login-throttle key carries an invalid
    *                                  value (fail closed); never once a policy
    *                                  is cached
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static LoginAttemptPolicy loginAttemptPolicy() {
     return DEFAULT.loginAttemptPolicy();
@@ -320,9 +326,14 @@ public final class JCustosServiceResolver {
   /**
    * Returns the registered {@link ClientAddressResolver}, or the default
    * (connection peer, no header consulted) if no SPI implementation is
-   * configured (JS-SEC-061, CWE-348). Never throws.
+   * configured (JS-SEC-061, CWE-348).
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-client-address-resolver} (ER32).
    *
    * @return the resolver, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    * @since 00.84.00
    */
   public static ClientAddressResolver clientAddressResolver() {
@@ -400,11 +411,15 @@ public final class JCustosServiceResolver {
    * 30 min idle, 12 h absolute lifetime, JS-SEC-065) if no SPI implementation
    * is configured. A registered policy replaces that default; it must override
    * {@link SessionPolicy#evaluate(eu.jsentinel.jcustos.session.SessionMetadata)} to
-   * enforce any lifetime (SB28). This method <strong>never</strong> throws —
-   * session policies are optional infrastructure.
+   * enforce any lifetime (SB28). Session policies are optional infrastructure.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-session-policy} (ER32).
    *
    * @param <U> subject type
    * @return the resolved policy, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static <U> SessionPolicy<U> sessionPolicy() {
     return DEFAULT.sessionPolicy();
@@ -436,10 +451,14 @@ public final class JCustosServiceResolver {
 
   /**
    * Returns the registered {@link PasswordHasher}, or a fresh
-   * {@link Pbkdf2PasswordHasher} when none is configured. This method
-   * <strong>never</strong> throws.
+   * {@link Pbkdf2PasswordHasher} when none is configured.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-password-hasher} (ER32).
    *
    * @return the resolved hasher, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static PasswordHasher passwordHashingService() {
     return DEFAULT.passwordHashingService();
@@ -470,9 +489,14 @@ public final class JCustosServiceResolver {
   /**
    * Returns the registered V00.71 {@link PasswordHashingService} or the
    * default pipeline ({@code PasswordHashingServices.defaults()}) — see
-   * {@link JCustosContext#credentialHashingService()} (JS-SEC-073). Never throws.
+   * {@link JCustosContext#credentialHashingService()} (JS-SEC-073).
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-credential-hashing-service} (ER32).
    *
    * @return the pipeline, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    * @since 00.84.00
    */
   public static PasswordHashingService credentialHashingService() {
@@ -543,14 +567,18 @@ public final class JCustosServiceResolver {
    * Returns the registered {@link LogoutService}, or the noop fallback
    * when none is configured.
    * <p>
-   * This method <strong>never</strong> throws — logout is optional
-   * infrastructure. Production applications register a real
+   * Logout is optional infrastructure. Production applications register a real
    * {@link LogoutService} (e.g. {@link SubjectClearingLogoutService} or
    * the Vaadin adapter's {@code VaadinLogoutService}) during startup via
    * {@link #setLogoutService(LogoutService)} or through
    * {@code META-INF/services}.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-logout-service} (ER32).
    *
    * @return the resolved service, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static LogoutService logoutService() {
     return DEFAULT.logoutService();
@@ -580,12 +608,16 @@ public final class JCustosServiceResolver {
 
   /**
    * Returns the registered {@link PolicyRegistry}, or a fresh
-   * {@link InMemoryPolicyRegistry} when none is configured. This method
-   * <strong>never</strong> throws. The fallback registry is cached, so
-   * applications can register policies into it at startup and they are
-   * visible on subsequent lookups.
+   * {@link InMemoryPolicyRegistry} when none is configured. The fallback
+   * registry is cached, so applications can register policies into it at
+   * startup and they are visible on subsequent lookups.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-policy-registry} (ER32).
    *
    * @return the resolved registry, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static PolicyRegistry policyRegistry() {
     return DEFAULT.policyRegistry();
@@ -616,10 +648,15 @@ public final class JCustosServiceResolver {
   /**
    * Returns the registered {@link ResourceResolverRegistry}, or a
    * fresh {@link InMemoryResourceResolverRegistry} when none is
-   * configured. This method <strong>never</strong> throws. The fallback
-   * registry is cached so resolvers registered at startup remain visible.
+   * configured. The fallback registry is cached so resolvers registered at
+   * startup remain visible.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-resource-resolver-registry} (ER32).
    *
    * @return the resolved registry, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static ResourceResolverRegistry resourceResolverRegistry() {
     return DEFAULT.resourceResolverRegistry();
@@ -651,10 +688,14 @@ public final class JCustosServiceResolver {
 
   /**
    * Returns the registered {@link RoleHierarchy}, or the noop fallback
-   * when none is configured. This method <strong>never</strong> throws —
-   * role inheritance is optional infrastructure.
+   * when none is configured — role inheritance is optional infrastructure.
+   * It throws only when more than one implementation is registered through
+   * {@code META-INF/services} and none was set; the DX bootstrap refuses to
+   * start in every mode with {@code ambiguous-role-hierarchy} (ER32).
    *
    * @return the resolved hierarchy, never {@code null}
+   * @throws IllegalStateException when more than one implementation is registered and none
+   *                               was set
    */
   public static RoleHierarchy roleHierarchy() {
     return DEFAULT.roleHierarchy();

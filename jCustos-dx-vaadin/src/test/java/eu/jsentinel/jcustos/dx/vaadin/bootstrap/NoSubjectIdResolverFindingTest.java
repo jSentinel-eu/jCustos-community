@@ -126,9 +126,19 @@ class NoSubjectIdResolverFindingTest {
     register(StringIdResolver.class, OtherStringIdResolver.class);
     Outcome two = withRegistrations(() -> install(JCustosBootstrapMode.STRICT, b -> { }));
     assertTrue(two.threw(), "an ambiguous registration resolves to no resolver at run time");
-    assertEquals(List.of(VaadinDiagnosticContributor.NO_SUBJECT_ID_RESOLVER), two.errorCodes());
-    assertTrue(two.messageOf(VaadinDiagnosticContributor.NO_SUBJECT_ID_RESOLVER)
-        .startsWith("No SubjectIdResolver can be resolved"));
+    // ER32 (ER32-D1, option c): the shared configuration pass refuses the start with the
+    // ambiguity itself, before the Vaadin-specific check runs
+    assertEquals(List.of("ambiguous-subject-id-resolver"), two.errorCodes());
+    assertTrue(withRegistrations(VaadinDiagnosticContributor::subjectIdResolverProblem)
+            .orElseThrow().startsWith("No SubjectIdResolver can be resolved"),
+        "the Vaadin check names two registrations as no resolver");
+
+    // ER32: refused in every mode, not only in STRICT
+    JCustosServiceResolver.resetAll();
+    Outcome development = withRegistrations(
+        () -> install(JCustosBootstrapMode.DEVELOPMENT, b -> { }));
+    assertTrue(development.threw(), "DEVELOPMENT must refuse the ambiguous registration too");
+    assertEquals(List.of("ambiguous-subject-id-resolver"), development.errorCodes());
   }
 
   @Test

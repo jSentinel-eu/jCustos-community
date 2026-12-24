@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.policy.impl;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
@@ -47,6 +49,16 @@ import static java.util.Objects.requireNonNull;
  * ({@link ResourceResolver#tenantOf(Object)}) resolves to nothing.
  * {@link #resolveTenant(ResourceRef)} is the inherited default of
  * {@link ResourceResolverRegistry}.
+ *
+ * <p>ER32 (CWE-703, CWE-755): {@link #resolveAttributes(ResourceRef)} keeps the
+ * never-throws contract of {@link ResourceResolverRegistry} also when the
+ * application's resolver throws - for an id it cannot parse, or because its
+ * backing store fails. The reference then resolves to nothing, so a predicate
+ * such as {@code ResourcePredicates.ownerMatchesSubject(...)} denies instead of
+ * letting the exception run through the policy into the adapter. The WARN line
+ * names the failure by its class only and carries the resource type scrubbed
+ * and bounded ({@link LogFieldScrubber#scrubAndBound(String)}); neither the
+ * exception message nor the request-supplied id reaches the log (RF02).
  */
 @ExperimentalJCustosApi
 public final class InMemoryResourceResolverRegistry implements ResourceResolverRegistry {
@@ -86,8 +98,23 @@ public final class InMemoryResourceResolverRegistry implements ResourceResolverR
     return resolveAttributesOf(resolver, ref);
   }
 
-  @SuppressWarnings({"rawtypes", "unchecked"})
   private static Optional<Map<String, Object>> resolveAttributesOf(
+      ResourceResolver<?> resolver, ResourceRef ref) {
+    try {
+      return resolveAttributesUnguarded(resolver, ref);
+    } catch (RuntimeException failure) {
+      // ER32 (CWE-755): a throwing resolver must not escape the never-throws contract; RF02
+      // (CWE-532, CWE-117): its message may quote a JDBC URL or credentials and the id comes
+      // from the request - class name and scrubbed type only
+      HasLogger.staticLogger().warn("ResourceResolver for type '{}' failed to resolve the "
+              + "attributes of a resource ({}); treating it as not found",
+          LogFieldScrubber.scrubAndBound(ref.resourceType()), failure.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  private static Optional<Map<String, Object>> resolveAttributesUnguarded(
       ResourceResolver resolver, ResourceRef ref) {
     // SB16: the resolver gets the whole reference, tenant included
     Optional<Object> resource = resolver.resolve(ref);
