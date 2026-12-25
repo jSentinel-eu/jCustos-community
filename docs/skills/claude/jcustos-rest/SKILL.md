@@ -394,6 +394,13 @@ account authenticates for good. Build it with
 `.apiKeys(apiKeyStore)` to the `RevokingCredentialChangeListener`; a
 service registered through `.apiKeys(...)` without a gate is reported as
 `dx/api-keys-without-account-check`.
+With a second factor over REST (`RestSecondFactorTokens`, SC016, 00.87.00)
+add `.pendingSignIns(interimTokens)` to the listener as well: a password
+change or reset between the password step and the second factor then
+retires the interim token. Build `RestSecondFactorTokens` and the
+`TokenService` of `.signIn(...)` on the same `Clock`; the handlers issue
+the pair for the instant of the password step, so the revocation mark
+refuses it even without that step.
 `demo-rest` (`DemoRestServer`) shows both halves.
 
 ### Cookie sessions need the origin guard

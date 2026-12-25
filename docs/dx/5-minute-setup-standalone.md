@@ -74,6 +74,12 @@ Executor workers = StandaloneThreadPropagationContext.wrap(executor);
 workers.execute(() -> { /* runs with the submitter's subject bound */ });
 ```
 
+A task submitted from an anonymous thread runs anonymously, and a pooled
+worker keeps no subject after a task, not even one the task bound itself
+(since 00.87.00, SC017). A login run through `workers` to keep the UI
+responsive therefore does not leave the user bound on the worker: take
+the subject from `LoginResult.Success` and bind it on the UI thread.
+
 A custom store set with `.subjectStore(...)` that all threads share (one
 entry per process) is meant only for applications with exactly one user
 per process, and it must not be combined with `inheritOnSubmit()`.

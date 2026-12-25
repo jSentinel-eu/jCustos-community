@@ -58,6 +58,7 @@ import eu.jsentinel.jcustos.util.json.BoundedJson;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -829,7 +830,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       interimProblem(response, refused.error());
       return;
     }
-    signIn(response, account, List.of(
+    signIn(response, account, pending.passwordVerifiedAt(), List.of(
         AuthenticationProof.password(pending.passwordVerifiedAt()), done.proof()));
   }
 
@@ -847,11 +848,17 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
     return error instanceof TotpVerificationError.Rejected;
   }
 
-  /** Issues the token pair, opens the application's session and records its proofs; fails closed. */
-  private void signIn(RestResponse response, SubjectId subject, List<AuthenticationProof> proofs) {
+  /**
+   * Issues the token pair, opens the application's session and records its proofs; fails closed.
+   * SC016 (CWE-613, CWE-367): the pair is issued for the instant of the password step, so a
+   * revocation of the subject's refresh tokens after that step - a password change or reset
+   * while the code was outstanding - refuses it.
+   */
+  private void signIn(RestResponse response, SubjectId subject, Instant passwordVerifiedAt,
+                      List<AuthenticationProof> proofs) {
     TokenService.TokenPair pair;
     try {
-      pair = tokens.issue(subject);
+      pair = tokens.issue(subject, passwordVerifiedAt);
     } catch (IllegalStateException refused) {
       String reason = String.valueOf(refused.getMessage());
       if (reason.startsWith(TokenService.SIGN_IN_GATE_UNAVAILABLE_CODE)) {
@@ -875,7 +882,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       return;
     }
     SignIn signIn = new SignIn(tenant, pair,
-        proofs.stream().map(AuthenticationProof::method).toList());
+        proofs.stream().map(AuthenticationProof::method).toList(), passwordVerifiedAt);
     Optional<SessionId> session = opened(signIn);
     if (session.isEmpty()) {
       // fail closed: a pair the application's resolver does not know is of no use, and a pair
@@ -1330,10 +1337,15 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
    *                tokens; non-null
    * @param methods the proof methods of the sign-in, in the order they were proved
    *                ({@code PASSWORD} then {@code TOTP}); non-null, not empty
+   * @param authenticatedAt when the sign-in's first step was proved - the password check of the
+   *                interim token ({@code RestSecondFactorTokens.Pending#passwordVerifiedAt()});
+   *                the pair was issued for this instant, and a hook may compare it with the
+   *                account's last credential change (since 00.87.00, SC016); non-null
    * @since 00.86.00
    */
   @ExperimentalJCustosApi
-  public record SignIn(TenantId tenant, TokenService.TokenPair pair, List<ProofMethod> methods) {
+  public record SignIn(TenantId tenant, TokenService.TokenPair pair, List<ProofMethod> methods,
+                       Instant authenticatedAt) {
 
     /** Validates the components and copies the methods. */
     public SignIn {
@@ -1343,6 +1355,20 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       if (methods.isEmpty()) {
         throw new IllegalArgumentException("a sign-in has at least one proof method");
       }
+      Objects.requireNonNull(authenticatedAt, "authenticatedAt must not be null");
+    }
+
+    /**
+     * The form of 00.86.00, without the instant of the first step: {@link #authenticatedAt()}
+     * is the instant of construction, which for a sign-in built right after its pair is the
+     * pair's issuance. The handler always uses the canonical constructor.
+     *
+     * @param tenant  the tenant of the handler and of the pair; non-null
+     * @param pair    the token pair; non-null
+     * @param methods the proof methods; non-null, not empty
+     */
+    public SignIn(TenantId tenant, TokenService.TokenPair pair, List<ProofMethod> methods) {
+      this(tenant, pair, methods, Instant.now());
     }
 
     /** @return the subject the pair authenticates */

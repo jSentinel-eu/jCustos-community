@@ -48,7 +48,12 @@ import static java.util.Objects.requireNonNull;
  * @param tokenHash       non-blank token hash
  * @param tenant          tenant scope; {@code null} becomes {@link TenantId#DEFAULT}
  * @param subjectId       subject the token authenticates
- * @param createdAt       issuance instant
+ * @param createdAt       instant of the authentication that led to the
+ *                        record - for a sign-in in two steps the instant of
+ *                        its first step, which can precede the issuance
+ *                        (since 00.87.00, SC016); for a rotation the
+ *                        rotation instant. Stores compare it with the
+ *                        subject's "invalid before" mark.
  * @param expiresAt       absolute expiry, strictly after createdAt
  * @param replacedByHash  hash of the successor token, empty until
  *                        the first rotation

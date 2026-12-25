@@ -1036,20 +1036,43 @@ policy refuses after the check (the key was locked meanwhile). A
 verification the KDF limiter shed is no verdict: the flow gives the
 attempt back and lets `CredentialVerificationUnavailableException` reach
 the caller, who answers "try again later". `flow.logout()` clears the
-SubjectStore for the current thread.
+SubjectStore for the current thread. A login run on a background thread
+(to keep the UI responsive during the password check) binds the subject
+on that thread only: take the subject from `LoginResult.Success` and bind
+it on the UI thread, which `logout()` later clears.
 
 ### 4. SubjectStore — ThreadLocal by default
 
 `jCustos-standalone` registers `ThreadLocalSubjectStore` as the SPI
 `SubjectStore`. It is **not** inherited across threads — a value bound
 on the main thread is invisible to a background `Executor`. Propagating
-the subject to worker threads is the application's responsibility:
-capture the user before submitting work, then call
-`SubjectStores.subjectStore().setCurrentSubject(user, User.class)` on
-the worker thread (or use a `Runnable` wrapper that does that). With
-`jCustos-dx-standalone`, `.threadPropagation(t -> t.inheritOnSubmit())`
-and `StandaloneThreadPropagationContext.wrap(executor)` provide that
-wrapper. It needs a thread-confined store
+the subject to worker threads is the application's responsibility. The
+preferred way is the wrapper of `jCustos-dx-standalone`:
+`.threadPropagation(t -> t.inheritOnSubmit())` and
+`StandaloneThreadPropagationContext.wrap(executor)`. Without it, capture
+the user before submitting work and bind it inside the task, removing it
+again in a `finally` block — a binding left on a pooled worker survives
+the logout:
+
+```java
+User user = SubjectStores.subjectStore().currentSubject(User.class).orElseThrow();
+executor.execute(() -> {
+    SubjectStore store = SubjectStores.subjectStore();
+    store.setCurrentSubject(user, User.class);
+    try {
+        // background work as the user
+    } finally {
+        store.deleteCurrentSubject(User.class);
+    }
+});
+```
+
+Since 00.87.00 (SC017, CWE-613, CWE-488) the wrapper runs a task on a
+pooled worker with exactly the submitter's state — a task submitted from
+an anonymous thread runs anonymously — and leaves the worker without a
+subject on return, also when the task bound one itself or logged out;
+only a task run on the submitting thread (direct or caller-runs
+executor) gets the submitter's own entry back. The wrapper needs a thread-confined store
 (`SubjectStore#threadConfined()`); since 00.84.30 (SB59, CWE-362,
 CWE-613) it leaves a store that all threads share untouched, and the
 bootstrap reports that combination as

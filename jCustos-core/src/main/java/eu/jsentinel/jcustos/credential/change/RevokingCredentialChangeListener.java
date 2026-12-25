@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.change;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authentication.ApiKeyRecord;
 import eu.jsentinel.jcustos.authentication.ApiKeyStore;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
@@ -71,6 +73,10 @@ import java.util.function.IntSupplier;
  *       locked or marked compromised, since an API key does not depend on the
  *       password or a second factor; {@link Builder#apiKeys(ApiKeyStore, Set)}
  *       names the causes (decision SC007-D2).</li>
+ *   <li>It ends the subject's sign-ins that still wait for their second factor
+ *       ({@link Builder#pendingSignIns(PendingSignInRetirer)}, SC016, since
+ *       00.87.00) - for every cause, so that a password step taken before the
+ *       change cannot be finished after it.</li>
  * </ul>
  *
  * <p>Every part is optional; a listener built with none of them does nothing.
@@ -139,11 +145,15 @@ public final class RevokingCredentialChangeListener
   /** Name of the API-key step in the logs and in the fail-closed message. */
   private static final String API_KEY_STEP = "api-key";
 
+  /** Name of the pending-sign-in step in the logs and in the fail-closed message (SC016). */
+  static final String PENDING_SIGN_IN_STEP = "pending-sign-in";
+
   private final JCustosVersionStore versionStore;
   private final StoreBackedRememberMeService rememberMeService;
   private final TokenService tokenService;
   private final ApiKeyStore apiKeyStore;
   private final Set<Cause> apiKeyCauses;
+  private final PendingSignInRetirer pendingSignIns;
   private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant;
   private final Map<TenantId, TokenService> tokensByTenant;
   private final TenantId tenant;
@@ -161,6 +171,7 @@ public final class RevokingCredentialChangeListener
     this.tokenService = builder.tokenService;
     this.apiKeyStore = builder.apiKeyStore;
     this.apiKeyCauses = builder.apiKeyCauses;
+    this.pendingSignIns = builder.pendingSignIns;
     this.rememberMeByTenant = Map.copyOf(builder.rememberMeByTenant);
     this.tokensByTenant = Map.copyOf(builder.tokensByTenant);
     this.tenant = builder.tenant;
@@ -253,6 +264,10 @@ public final class RevokingCredentialChangeListener
       }
       revoked += Math.max(count, 0);
     }
+    if (pendingSignIns != null
+        && !retirePendingSignIns(changed, tenantPassed, subject, username, cause)) {
+      failedSteps.add(PENDING_SIGN_IN_STEP);
+    }
     boolean tokenStepFailed = failedSteps.contains("remember-me")
         || failedSteps.contains("refresh-token") || failedSteps.contains(API_KEY_STEP);
     if (tokenSteps > 0 && !tokenStepFailed && revoked == 0) {
@@ -263,6 +278,33 @@ public final class RevokingCredentialChangeListener
           + failedSteps + " failed after the change " + cause + "; the artefacts of these steps "
           + "may still be valid");
     }
+  }
+
+  /**
+   * SC016: ends the subject's sign-ins that wait for their second factor - in the tenant of
+   * the change, or in the retirer's own tenant for a change without one.
+   *
+   * @return {@code true} when the retirer answered a count
+   */
+  private boolean retirePendingSignIns(TenantId changed, boolean tenantPassed, SubjectId subject,
+                                       String username, Cause cause) {
+    AtomicReference<Result<Integer, String>> answer = new AtomicReference<>();
+    if (!attempt(PENDING_SIGN_IN_STEP, username, () -> answer.set(tenantPassed
+        ? pendingSignIns.retireOpen(changed, subject)
+        : pendingSignIns.retireOpen(subject)))) {
+      return false;
+    }
+    if (answer.get() == null) {
+      logger().warn("credential/change-revocation-failed: step {} answered nothing for user '{}' "
+          + "after the change {}", PENDING_SIGN_IN_STEP, LogFieldScrubber.scrub(username), cause);
+      return false;
+    }
+    return answer.get().fold(count -> true, code -> {
+      logger().warn("credential/change-revocation-failed: step {} failed for user '{}' after the "
+          + "change {}: {}", PENDING_SIGN_IN_STEP, LogFieldScrubber.scrub(username), cause,
+          LogFieldScrubber.scrub(String.valueOf(code)));
+      return false;
+    });
   }
 
   /**
@@ -375,6 +417,7 @@ public final class RevokingCredentialChangeListener
     private TokenService tokenService;
     private ApiKeyStore apiKeyStore;
     private Set<Cause> apiKeyCauses = Set.of();
+    private PendingSignInRetirer pendingSignIns;
     private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant = new HashMap<>();
     private final Map<TenantId, TokenService> tokensByTenant = new HashMap<>();
     private TenantId tenant = TenantId.DEFAULT;
@@ -450,6 +493,26 @@ public final class RevokingCredentialChangeListener
      */
     public Builder refreshTokens(TokenService tokenService) {
       this.tokenService = Objects.requireNonNull(tokenService, "tokenService");
+      return this;
+    }
+
+    /**
+     * Ends the subject's sign-ins that still wait for their second factor after every
+     * change (SC016, CWE-613, CWE-367) - for a REST application the
+     * {@code RestSecondFactorTokens} of its two-step sign-in. Without it a password step
+     * taken before a password change or reset could still be finished with the second
+     * factor afterwards; {@link #refreshTokens(TokenService)} with the same service the
+     * sign-in handlers use refuses the token pair of such a sign-in as well, this step ends
+     * it before the second factor is checked. A failure counts as a failed step
+     * ({@link #failClosed()}).
+     *
+     * @param retirer ends the pending sign-ins; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder pendingSignIns(PendingSignInRetirer retirer) {
+      this.pendingSignIns = Objects.requireNonNull(retirer, "retirer");
       return this;
     }
 

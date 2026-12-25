@@ -24,14 +24,21 @@ import eu.jsentinel.jcustos.audit.TotpVerified;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.totp.service.TotpVerificationError;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.session.SessionId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
 import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -183,5 +190,80 @@ class TotpRestVerifyHttpTest {
     assertEquals(1, fixture.appSessions.opened.size());
     String refreshToken = fixture.appSessions.opened.getFirst().pair().refreshToken();
     assertTrue(fixture.tokens.rotate(refreshToken).isEmpty(), "the refresh token is revoked");
+  }
+
+  /**
+   * SC016 (CWE-613, CWE-367): a password change, reset or account change between the password
+   * step and the code ends the pending sign-in. With {@code pendingSignIns(interim)} the interim
+   * token is retired; with the refresh-token step alone the pair, issued for the instant of the
+   * password step, is refused by the mark of the revocation.
+   */
+  @Nested
+  @DisplayName("SC016 - credential change between the two steps")
+  class CredentialChangeBetweenSteps {
+
+    private RevokingCredentialChangeListener listener(boolean retirePending) {
+      RevokingCredentialChangeListener.Builder builder = RevokingCredentialChangeListener.builder()
+          .versionStore(fixture.versions).refreshTokens(fixture.tokens);
+      if (retirePending) {
+        builder.pendingSignIns(fixture.interim);
+      }
+      return builder.failClosed().build();
+    }
+
+    private void assertNoPair(HttpResponse<String> response) {
+      assertFalse(response.body().contains("accessToken"), response.body());
+      assertFalse(response.body().contains("refreshToken"), response.body());
+      assertTrue(fixture.appSessions.opened.isEmpty(), "the sign-in hook must not run");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = CredentialChangeListener.Cause.class,
+        names = {"PASSWORD_CHANGED", "PASSWORD_RESET", "ACCOUNT_LOCKED", "TOTP_RESET"})
+    @DisplayName("with pendingSignIns the interim token is retired: 401 interim-token-rejected, no pair")
+    void changeRetiresTheInterimToken(CredentialChangeListener.Cause cause) {
+      TotpRestFixture.App app = fixture.enrol("alice");
+      String interim = fixture.interimFor("alice");
+      fixture.clock.advance(Duration.ofSeconds(1));
+
+      listener(true).credentialChanged("alice", cause, fixture.clock.instant());
+      HttpResponse<String> refused = fixture.post(TotpRestHandler.PATH_VERIFY,
+          verifyBody(interim, app.code()), null);
+
+      assertProblem(refused, HttpStatus.UNAUTHORIZED, RestSecondFactorTokens.CODE_REJECTED);
+      assertNoPair(refused);
+    }
+
+    @Test
+    @DisplayName("with the refresh-token step alone the pair is refused for the password step's instant")
+    void refreshTokenStepAlone_refusesThePair() {
+      TotpRestFixture.App app = fixture.enrol("alice");
+      String interim = fixture.interimFor("alice");
+      fixture.clock.advance(Duration.ofSeconds(1));
+
+      listener(false).credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_RESET,
+          fixture.clock.instant());
+      HttpResponse<String> refused = fixture.post(TotpRestHandler.PATH_VERIFY,
+          verifyBody(interim, app.code()), null);
+
+      assertProblem(refused, HttpStatus.UNAUTHORIZED, TotpVerificationError.REJECTED);
+      assertNoPair(refused);
+    }
+
+    @Test
+    @DisplayName("control without a change: 200, the hook sees the instant of the password step")
+    void withoutChange_signsIn() {
+      TotpRestFixture.App app = fixture.enrol("alice");
+      String interim = fixture.interimFor("alice");
+      Instant passwordVerifiedAt = fixture.interim.peek(interim).getOrThrow().passwordVerifiedAt();
+      fixture.clock.advance(Duration.ofSeconds(1));
+
+      HttpResponse<String> signedIn = fixture.post(TotpRestHandler.PATH_VERIFY,
+          verifyBody(interim, app.code()), null);
+
+      assertEquals(HttpStatus.OK.code(), signedIn.statusCode(), signedIn.body());
+      assertEquals(1, fixture.appSessions.opened.size());
+      assertEquals(passwordVerifiedAt, fixture.appSessions.opened.getFirst().authenticatedAt());
+    }
   }
 }

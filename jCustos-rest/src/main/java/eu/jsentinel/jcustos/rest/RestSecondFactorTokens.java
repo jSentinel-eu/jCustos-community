@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
+import eu.jsentinel.jcustos.credential.change.PendingSignInRetirer;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
@@ -88,6 +89,18 @@ import java.util.function.Supplier;
  * tenant, an unknown, used, expired or retired token are refused alike with
  * {@value #CODE_REJECTED}, so the answer tells nothing about the account.</p>
  *
+ * <p><strong>Credential changes.</strong> A token stands for a password that was right when it
+ * was issued. After a password change or reset, or when the account is locked, disabled or its
+ * second factor reset, the subject's open tokens are retired: wire the service into the
+ * credential-change listener with
+ * {@code RevokingCredentialChangeListener.builder().pendingSignIns(interimTokens)}, or call
+ * {@link #retireOpen(SubjectId)} (SC016, since 00.87.00). A retired token is refused with
+ * {@value #CODE_REJECTED}. Independently of that, the handlers issue the token pair with the
+ * instant of the password step ({@link Pending#passwordVerifiedAt()}), so a
+ * {@code TokenService} whose refresh tokens of the subject were revoked after the password step
+ * refuses the pair. The clock of this service ({@link Builder#clock(Clock)}) and the clock of
+ * that {@code TokenService} must be the same time source.</p>
+ *
  * <p><strong>Audit.</strong> {@link #recordFailure} publishes
  * {@link SecondFactorFailedAfterPassword} (Architecture 5.2, 6.9): a right password followed by
  * a wrong second factor is a sign that the password is known to someone else. The session
@@ -101,7 +114,7 @@ import java.util.function.Supplier;
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
-public final class RestSecondFactorTokens implements HasLogger {
+public final class RestSecondFactorTokens implements PendingSignInRetirer, HasLogger {
 
   /** The purpose under which the interim tokens are stored. */
   public static final TokenPurpose PURPOSE = new TokenPurpose("rest-second-factor");
@@ -267,6 +280,51 @@ public final class RestSecondFactorTokens implements HasLogger {
     }
     return redeemed.fold(record -> Result.success(pendingOf(record, presented)),
         refusal -> Result.failure(CODE_REJECTED));
+  }
+
+  /**
+   * Retires the subject's open interim tokens in this service's tenant, together with their
+   * failure counts (SC016, CWE-613): the sign-ins they stand for can no longer be finished, and
+   * {@link #peek} and {@link #redeem} refuse them with {@value #CODE_REJECTED}. For a password
+   * change or reset, a locked, disabled or compromised account and a reset second factor - the
+   * credential-change listener calls it through
+   * {@code RevokingCredentialChangeListener.Builder.pendingSignIns(...)}.
+   *
+   * @param subject the account; non-null
+   * @return the number of interim tokens retired; {@value #CODE_UNAVAILABLE} when the store fails
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Result<Integer, String> retireOpen(SubjectId subject) {
+    return retireOpen(tenant, subject);
+  }
+
+  /**
+   * As {@link #retireOpen(SubjectId)}, for the account in {@code tenant} - the tenant of the
+   * change (SC002). The store is keyed by tenant and account, so a shared store serves every
+   * tenant.
+   *
+   * @param tenant  the tenant of the account; non-null
+   * @param subject the account; non-null
+   * @return the number of interim tokens retired; {@value #CODE_UNAVAILABLE} when the store fails
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Result<Integer, String> retireOpen(TenantId tenant, SubjectId subject) {
+    Objects.requireNonNull(tenant, "tenant must not be null");
+    Objects.requireNonNull(subject, "subject must not be null");
+    TokenOwner owner = new TokenOwner(tenant, subject.value());
+    try {
+      int retired = tokens.retireOpen(owner);
+      store.retireOpen(owner, FAILURE_PURPOSE, clock.instant());
+      return Result.success(retired);
+    } catch (RuntimeException storeFailure) {
+      logger().warn("{}: the interim tokens could not be retired ({})", CODE_UNAVAILABLE,
+          storeFailure.getClass().getName());
+      return Result.failure(CODE_UNAVAILABLE);
+    }
   }
 
   /**
@@ -611,7 +669,10 @@ public final class RestSecondFactorTokens implements HasLogger {
     }
 
     /**
-     * @param clock the time source; non-null; default the UTC system clock
+     * @param clock the time source; non-null; default the UTC system clock. It dates the
+     *              password step of every token ({@link Pending#passwordVerifiedAt()}), with
+     *              which the handlers issue the token pair: use the same time source as the
+     *              {@code TokenService} of the sign-in (SC016)
      * @return this builder
      */
     public Builder clock(Clock clock) {

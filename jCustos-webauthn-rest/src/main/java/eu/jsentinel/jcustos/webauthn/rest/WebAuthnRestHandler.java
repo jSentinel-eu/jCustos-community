@@ -84,6 +84,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -986,7 +987,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       interimProblem(response, refused.error());
       return;
     }
-    signIn(response, verified.subject(), List.of(
+    signIn(response, verified.subject(), pending.get().passwordVerifiedAt(), List.of(
         AuthenticationProof.password(pending.get().passwordVerifiedAt()), verified.toProof()));
   }
 
@@ -1009,7 +1010,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
           HttpStatusDecisionMapper.BEARER_CHALLENGE);
       return;
     }
-    signIn(response, verified.subject(), List.of(verified.toProof()));
+    signIn(response, verified.subject(), null, List.of(verified.toProof()));
   }
 
   /**
@@ -1087,7 +1088,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       interimProblem(response, refused.error());
       return;
     }
-    signIn(response, account, List.of(
+    signIn(response, account, pending.get().passwordVerifiedAt(), List.of(
             AuthenticationProof.password(pending.get().passwordVerifiedAt()), redemption.proof()),
         json -> {
           json.append(",\"").append(FIELD_RECOVERY_CODES_REMAINING).append("\":")
@@ -1097,20 +1098,31 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
         });
   }
 
-  /** Issues the token pair, opens the application's session and records its proofs; fails closed. */
-  private void signIn(RestResponse response, SubjectId subject, List<AuthenticationProof> proofs) {
-    signIn(response, subject, proofs, json -> { });
+  /**
+   * Issues the token pair, opens the application's session and records its proofs; fails closed.
+   *
+   * @param passwordVerifiedAt the instant of the password step of a sign-in in two steps, or
+   *                           {@code null} for the passwordless sign-in in one step
+   */
+  private void signIn(RestResponse response, SubjectId subject, Instant passwordVerifiedAt,
+                      List<AuthenticationProof> proofs) {
+    signIn(response, subject, passwordVerifiedAt, proofs, json -> { });
   }
 
   /**
-   * As {@link #signIn(RestResponse, SubjectId, List)}; {@code extra} appends further members,
-   * each starting with a comma, to the answer.
+   * As {@link #signIn(RestResponse, SubjectId, Instant, List)}; {@code extra} appends further
+   * members, each starting with a comma, to the answer. SC016 (CWE-613, CWE-367): a sign-in in
+   * two steps is issued for the instant of its password step, so a revocation of the subject's
+   * refresh tokens after that step - a password change or reset while the second factor was
+   * outstanding - refuses the pair.
    */
-  private void signIn(RestResponse response, SubjectId subject, List<AuthenticationProof> proofs,
-                      Consumer<StringBuilder> extra) {
+  private void signIn(RestResponse response, SubjectId subject, Instant passwordVerifiedAt,
+                      List<AuthenticationProof> proofs, Consumer<StringBuilder> extra) {
     TokenService.TokenPair pair;
     try {
-      pair = tokens.issue(subject);
+      pair = passwordVerifiedAt == null
+          ? tokens.issue(subject)
+          : tokens.issue(subject, passwordVerifiedAt);
     } catch (IllegalStateException refused) {
       String reason = String.valueOf(refused.getMessage());
       if (reason.startsWith(TokenService.SIGN_IN_GATE_UNAVAILABLE_CODE)) {
@@ -1133,7 +1145,8 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       return;
     }
     SignIn signIn = new SignIn(tenant, pair,
-        proofs.stream().map(AuthenticationProof::method).toList());
+        proofs.stream().map(AuthenticationProof::method).toList(),
+        passwordVerifiedAt != null ? passwordVerifiedAt : earliestProof(proofs));
     Optional<SessionId> session = opened(signIn);
     if (session.isEmpty()) {
       // fail closed: a pair the application's resolver does not know is of no use, and a pair
@@ -1159,6 +1172,11 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
     extra.accept(json);
     json.append('}');
     json(response, HttpStatus.OK, json.toString());
+  }
+
+  /** The instant of the earliest proof of a sign-in: when its first step was proved. */
+  private static Instant earliestProof(List<AuthenticationProof> proofs) {
+    return proofs.stream().map(AuthenticationProof::at).min(Instant::compareTo).orElseThrow();
   }
 
   /** Runs the sign-in hook; the session id it answers, or empty when it refused or failed. */
@@ -1578,10 +1596,16 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
    * @param methods the proof methods of the sign-in, in the order they were proved
    *                ({@code PASSWORD} then {@code SECURITY_KEY} or {@code RECOVERY_CODE}, or
    *                {@code SECURITY_KEY} alone); non-null, not empty
+   * @param authenticatedAt when the sign-in's first step was proved - the password check of the
+   *                interim token ({@code RestSecondFactorTokens.Pending#passwordVerifiedAt()}),
+   *                or the key of a passwordless sign-in; a sign-in in two steps was issued for
+   *                this instant, and a hook may compare it with the account's last credential
+   *                change (since 00.87.00, SC016); non-null
    * @since 00.86.00
    */
   @ExperimentalJCustosApi
-  public record SignIn(TenantId tenant, TokenService.TokenPair pair, List<ProofMethod> methods) {
+  public record SignIn(TenantId tenant, TokenService.TokenPair pair, List<ProofMethod> methods,
+                       Instant authenticatedAt) {
 
     /** Validates the components and copies the methods. */
     public SignIn {
@@ -1591,6 +1615,20 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       if (methods.isEmpty()) {
         throw new IllegalArgumentException("a sign-in has at least one proof method");
       }
+      Objects.requireNonNull(authenticatedAt, "authenticatedAt must not be null");
+    }
+
+    /**
+     * The form of 00.86.00, without the instant of the first step: {@link #authenticatedAt()}
+     * is the instant of construction, which for a sign-in built right after its pair is the
+     * pair's issuance. The handler always uses the canonical constructor.
+     *
+     * @param tenant  the tenant of the handler and of the pair; non-null
+     * @param pair    the token pair; non-null
+     * @param methods the proof methods; non-null, not empty
+     */
+    public SignIn(TenantId tenant, TokenService.TokenPair pair, List<ProofMethod> methods) {
+      this(tenant, pair, methods, Instant.now());
     }
 
     /** @return the subject the pair authenticates */

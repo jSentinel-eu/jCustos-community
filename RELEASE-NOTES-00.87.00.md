@@ -539,6 +539,31 @@ deploy.
 | Docs | `docs/dx/5-minute-setup-rest.md` (resolver comment, PRODUCTION example, inert-check table), `FEATURES.md`, skill `jcustos-rest`, Javadoc of `SessionBootstrap` and `RestJCustosBootstrapImpl`. |
 | Tests | `RestInertSessionChecksBootstrapTest` (17): STRICT without `.sessions(...)` and with an empty one is refused with `rest/session-lifetime-inert`, PRODUCTION reports an ERROR, a resolver with metadata is not reported, `lifetimeBoundByToken()` starts STRICT with the INFO and keeps a `TimeoutSessionPolicy` registered, `NoopSessionPolicy` still opts out, `.storeBacked(...)` with a lambda stays refused; `noSessionConfiguration_isNotReported` is replaced. Five bootstrap test classes of `jCustos-dx-rest` with lambda or metadata-less resolvers were adapted. |
 
+### A credential change ends the pending two-step REST sign-ins (SC016, decisions SC016-D1 and SC016-D2)
+
+| Area | Change |
+|---|---|
+| `TokenService.issue(SubjectId, Instant authenticatedAt)` (new, experimental, `jCustos-core`, CWE-613, CWE-367) | Issues the pair for the instant of the authentication: the refresh record carries `authenticatedAt` as `createdAt`, which the store compares with the subject's "invalid before" mark, so an authentication older than a `revokeAll` gets no pair (`authentication/refresh-token-superseded`). An instant in the future is capped at the clock, never honoured; both lifetimes still count from issuance. `issue(SubjectId)` delegates with the current instant and is right for single-step sign-ins only. JS-SEC-129 promised that "the authentication that led here predates the revocation, so no pair is handed out", but compared the instant of the call: a REST sign-in in two steps whose password step predated a password reset still got a renewable pair, and the sign-in hook opened a session at the already raised security version. No store SPI change: `RefreshTokenRecord.createdAt` is now documented as the instant of the authentication. |
+| `TotpRestHandler`, `WebAuthnRestHandler` (`jCustos-rest`, `jCustos-webauthn-rest`) | `POST /auth/totp/verify`, `POST /auth/webauthn/authentication` with `interimToken` and `POST /auth/webauthn/recovery` issue the pair with the interim token's `passwordVerifiedAt`. After a password change or reset between the two steps they answer `401` (`totp/rejected` or `webauthn/assertion-rejected`, "the sign-in was refused") without a pair, and the sign-in hook does not run. The passwordless sign-in keeps `issue(subject)`. |
+| `RestSecondFactorTokens.retireOpen(SubjectId)`, `retireOpen(TenantId, SubjectId)` (new, experimental) | Retire the subject's open interim tokens and their failure counts; a retired token is refused with `authentication/interim-token-rejected`, a failing store answers `authentication/interim-token-unavailable`. |
+| `PendingSignInRetirer` (new SPI, experimental, `jCustos-core`) and `RevokingCredentialChangeListener.Builder.pendingSignIns(...)` (new) | After every `Cause` the listener ends the pending sign-ins of the resolved subject as the step `pending-sign-in`, in the tenant of the change or, without one, in the retirer's own tenant (SC016-D1, option a); a failure counts for `failClosed()`. `RestSecondFactorTokens` implements the SPI. The second factor is then answered `401 authentication/interim-token-rejected` before it is checked; a recovery code is not used up. |
+| `TotpRestHandler.SignIn`, `WebAuthnRestHandler.SignIn` | New component `Instant authenticatedAt`: the instant of the password step, or of the key for a passwordless sign-in; a hook can compare it with the account's last change. A constructor with the three former arguments remains (SC016-D2, option a). |
+| Time source | The interim tokens date the password step with their clock, the mark is set with the clock of `TokenService`: build both with the same `Clock` (the defaults both use the UTC system clock). |
+| Not part of this change | The Vaadin sibling `SecondFactorLogin` (step 6 of the finding) was fixed with SC020 in this release: the version is bound at the password step. |
+| Docs | `docs/dx/5-minute-setup-rest.md` (listener with `.pendingSignIns(interimTokens)`, security keys and TOTP over REST, one time source), `docs/operations/second-factors.md`, `FEATURES.md`, skills `jcustos-rest` and `jcustos-rest-hardening`, Javadoc of `TokenService`, `RefreshTokenRecord`, `RefreshTokenStore`, `RestSecondFactorTokens`, `RevokingCredentialChangeListener` and both `SignIn` records. |
+| Tests | `TokenServiceAuthenticatedAtTest` (6, new; real `InMemoryRefreshTokenStore` and `Sha256TokenHasher`, an adjustable clock): an authentication before the mark is refused and nothing stored, at the mark served, the lifetimes count from issuance, a future instant is capped and does not pass a mark. `RefreshTokenStoreContract.sc016AuthenticationBeforeTheMarkIsRefused` (new) runs the case through `TokenService` against every store of the contract, the Eclipse-Store adapter included. `RevokingListenerPendingSignInTest` (12, new): every cause retires the resolved subject, the tenant of the change is passed on, an answered failure and an exception fail closed. `RestSecondFactorTokensTest` (+3): only the account's tokens in the tenant are retired together with the failure count, a shared store serves another tenant, a failing store answers unavailable. `TotpRestVerifyHttpTest.CredentialChangeBetweenSteps` (6, new; JDK `HttpServer` on loopback, real TOTP services): with `pendingSignIns` a change of each of `PASSWORD_CHANGED`, `PASSWORD_RESET`, `ACCOUNT_LOCKED`, `TOTP_RESET` answers `401 authentication/interim-token-rejected` without a pair, with the refresh-token step alone the pair is refused, and the control signs in with `authenticatedAt` equal to `passwordVerifiedAt`. `WebAuthnRestSignInHttpTest.CredentialChangeBetweenSteps` (3, new) and `WebAuthnRestRecoveryHttpTest` (+2) show the same for the key and the recovery code. With the handlers calling `issue(subject)` as before, the three refresh-token-only tests fail. The TOTP test fixture now builds `TokenService` on the fixture clock. |
+
+### Pooled workers keep no subject after a propagated task (SC017, decision SC017-D1)
+
+| Area | Change |
+|---|---|
+| `StandaloneThreadPropagationContext.wrap` (`jCustos-dx-standalone`, CWE-613, CWE-488) | With `.threadPropagation(t -> t.inheritOnSubmit())` a task that runs on a thread other than the submitter's now runs with exactly the submitter's state - its subject, or none when the submitter is anonymous - and leaves the worker without a subject on return. Up to 00.86.00 a task from an anonymous submitter ran with whatever the pooled worker still held, the `finally` re-installed the worker's earlier entry after every task, and a `logout()` inside a task was undone: a login run in the background from the anonymous UI thread left the user bound on the worker, and every later anonymous task - also after the logout and for the next person at a shared workstation - ran as that user and passed that user's authorisation checks. A task that runs on the submitting thread (direct executor, `ThreadPoolExecutor.CallerRunsPolicy`) still gets the submitter's own entry back. A store that all threads share is left untouched as since SB59. |
+| No subject type (SC017-D1, option a) | Without a registered `AuthenticationService` the shipped `ThreadLocalSubjectStore` is cleared as a whole on a worker before and after the task, so the task never sees a leftover entry; another thread-confined store loses the entry under the application's subject type. |
+| Token slot | The per-thread slot of `ThreadLocalTokenCredentialStore` (`jCustos-standalone`) is cleared on the worker before and after the task as well; a token bound in a background task (`StandaloneLoginFlow.bindToken`) no longer stays on the pooled thread. A store that all threads share is not cleared. |
+| Diagnosis | A subject found on a worker outside a propagated task is logged once per process (WARN, "subject was bound on the pooled worker thread ... outside a propagated task"). |
+| Docs | `README.md` (manual pattern with bind in `try` and remove in `finally`, background login), `FEATURES.md`, `docs/dx/5-minute-setup-standalone.md`, Javadoc of `StandaloneThreadPropagationContext`, `ThreadPropagationMode`, `ThreadPropagationBuilder` and `ThreadLocalSubjectStore`. |
+| Tests | `StandaloneThreadPropagationWorkerHygieneTest` (8, new; real `ThreadLocalSubjectStore`, the real `StandaloneLoginFlow` with `FakeAuthenticationService`, JDK executors, the raw pool reading the worker's state): a background login from an anonymous thread leaves the worker clean, a foreign worker entry is neither visible nor put back, an anonymous task does not see it, a logout inside a task stays effective, a token bound in a task leaves the slot empty, the worker is cleared without an `AuthenticationService`; direct and caller-runs executors keep the submitter's own entry. Against the former wrapper six of the eight fail. `StandaloneBootstrapContractTest.inheritOnSubmit_clearsThePooledWorkersBinding` replaces `inheritOnSubmit_restoresTheWorkersOwnBinding`, which pinned the faulty restore, and fails against the former wrapper; `StandaloneJCustosBootstrapTest.threadPropagation_inheritOnSubmit_clearsWorkerBinding` is renamed. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -609,6 +634,9 @@ maintainer's confirmation:
 | SC013-D2 (`a7047c1c`) | How do the tenant-scoped lockout administrations treat a caller of `TenantId.DEFAULT`? | (a) As unresolved, fail closed (SB69); the explicit single-tenant scopes - REST two-argument constructor, `SessionManagementScope.currentTenantAllowingDefault()` - accept it; `SessionManagementView` unchanged |
 | SC014-D1 (`57bd4d8f`) | How does the REST filter answer a request that fails only on a withheld key-requiring role? | (a) `403` as for any missing role; no second evaluation, no hint that the account holds the role |
 | SC015-D1 (`a0a594fd`) | How does a REST application declare that its tokens bound the lifetime, and is `.jwt(...)` downgraded automatically? | (a) `SessionBootstrap.lifetimeBoundByToken()` with the INFO `rest/session-lifetime-delegated`; no automatic downgrade for `.jwt(...)` |
+| SC016-D1 (`c133e29c`) | In which tenant does the listener end pending sign-ins? | (a) `PendingSignInRetirer` has two abstract methods: the retirer's own tenant for a change without one, the tenant of the change otherwise |
+| SC016-D2 (`147e0ff7`) | How do the `SignIn` records of the REST handlers stay compatible after the new component `authenticatedAt`? | (a) A constructor with the three former arguments remains and sets `authenticatedAt` to the instant of construction; the handlers use the canonical one |
+| SC017-D1 (`e22c71ef`) | How does the propagating executor behave when no subject type can be resolved? | (a) It clears the shipped `ThreadLocalSubjectStore` on a worker before and after the task; documenting the precondition alone would fail open |
 
 ## Upgrading
 
@@ -647,6 +675,26 @@ deploying, check:
   or declare `.sessions(s -> s.lifetimeBoundByToken())` when your tokens expire on their own.
   `SessionBootstrap` gained an abstract method; an own implementation of the interface has to add
   it.
+- **Two-step REST sign-in after a credential change (SC016), behaviour and source change.** A
+  password change or reset - or with `.pendingSignIns(...)` any credential change - between the
+  password step and the second factor now ends the sign-in: `401` without a pair, the sign-in hook
+  does not run; the client signs in again. Add `.pendingSignIns(interimTokens)` to every
+  `RevokingCredentialChangeListener` of your credential services and build `RestSecondFactorTokens`
+  and `TokenService` on the same `Clock`: an interim-token clock that runs behind the token
+  service's clock dates the password step earlier and can refuse a sign-in right after a
+  revocation, one that runs ahead is capped. `TotpRestHandler.SignIn` and
+  `WebAuthnRestHandler.SignIn` gained the component `authenticatedAt`: code that deconstructs them
+  with a record pattern of three components must add the fourth; construction with three
+  arguments still compiles. A custom `RefreshTokenStore` must compare the record's `createdAt` with
+  its mark, as the contract has said since 00.84.00, never its own clock.
+- **Pooled workers under `inheritOnSubmit()` (SC017), behaviour change.** A pooled thread no longer
+  keeps an entry of its own after a task submitted through `StandaloneThreadPropagationContext.wrap`
+  (with `.threadPropagation(t -> t.inheritOnSubmit())`): an application that binds a lasting
+  identity, such as a service account, on a pool thread and uses the same pool through `wrap(...)`
+  loses that binding after the first wrapped task, and a wrapped task from an anonymous thread runs
+  anonymously. Bind such an identity inside the task (bind in `try`, remove in `finally`) or use an
+  unwrapped executor of its own. A login run in the background returns its subject in
+  `LoginResult.Success`; bind it on the UI thread. The public signatures are unchanged.
 - **Policy combinators (ER39), behaviour change.** A policy built with `JCustosPolicies.allOf` or
   `anyOf` whose children ask for a step-up (`requireMfa`, `requireStepUp`, `requireFreshProof`,
   `stepUpRequiredIf`) now answers `StepUpRequired` where it answered `Denied` before: REST clients

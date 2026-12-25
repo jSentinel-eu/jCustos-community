@@ -28,6 +28,9 @@ import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.single.BasicSingleUseToken;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
@@ -39,6 +42,7 @@ import eu.jsentinel.jcustos.rest.RestClientAddress;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 import eu.jsentinel.jcustos.rest.RestSecondFactorTokens;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.util.json.BoundedJson;
@@ -108,6 +112,90 @@ class WebAuthnRestSignInHttpTest {
   private HttpResponse<String> optionsWith(String interimToken) {
     return fixture.post(PATH_AUTHENTICATION_OPTIONS,
         "{\"interimToken\":\"" + interimToken + "\"}", null);
+  }
+
+  /** Waits until the system clock, which both the interim tokens and the token service read, has moved on. */
+  static void awaitClockAfter(Instant instant) {
+    while (!Instant.now().isAfter(instant)) {
+      Thread.onSpinWait();
+    }
+  }
+
+  /**
+   * SC016 (CWE-613, CWE-367): a password change or reset between the password step and the key
+   * ends the pending sign-in - with {@code pendingSignIns(interim)} through the retired interim
+   * token, with the refresh-token step alone through the pair issued for the instant of the
+   * password step.
+   */
+  @Nested
+  @DisplayName("SC016 - credential change between the two steps")
+  class CredentialChangeBetweenSteps {
+
+    private RevokingCredentialChangeListener listener(boolean retirePending) {
+      RevokingCredentialChangeListener.Builder builder = RevokingCredentialChangeListener.builder()
+          .versionStore(new InMemoryJCustosVersionStore()).refreshTokens(fixture.tokens);
+      if (retirePending) {
+        builder.pendingSignIns(fixture.interim);
+      }
+      return builder.failClosed().build();
+    }
+
+    private HttpResponse<String> finishWithKey(EmulatedBrowser key, String interim,
+                                               HttpResponse<String> options) {
+      return fixture.post(PATH_AUTHENTICATION,
+          withInterim(answer(ceremonyId(options), key.get(publicKey(options))), interim), null);
+    }
+
+    @Test
+    @DisplayName("with pendingSignIns a reset retires the interim token: 401 interim-token-rejected, no pair")
+    void resetRetiresTheInterimToken() {
+      EmulatedBrowser key = newKey();
+      fixture.register("alice", key);
+      String interim = fixture.interimFor("alice");
+      HttpResponse<String> options = optionsWith(interim);
+      awaitClockAfter(fixture.interim.peek(interim).getOrThrow().passwordVerifiedAt());
+
+      listener(true).credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_RESET,
+          Instant.now());
+      HttpResponse<String> refused = finishWithKey(key, interim, options);
+
+      assertProblem(refused, HttpStatus.UNAUTHORIZED, RestSecondFactorTokens.CODE_REJECTED);
+      assertFalse(refused.body().contains("accessToken"), refused.body());
+      assertTrue(fixture.appSessions.opened.isEmpty(), "the sign-in hook must not run");
+    }
+
+    @Test
+    @DisplayName("with the refresh-token step alone the pair is refused for the password step's instant")
+    void refreshTokenStepAlone_refusesThePair() {
+      EmulatedBrowser key = newKey();
+      fixture.register("alice", key);
+      String interim = fixture.interimFor("alice");
+      HttpResponse<String> options = optionsWith(interim);
+      awaitClockAfter(fixture.interim.peek(interim).getOrThrow().passwordVerifiedAt());
+
+      listener(false).credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_CHANGED,
+          Instant.now());
+      HttpResponse<String> refused = finishWithKey(key, interim, options);
+
+      assertProblem(refused, HttpStatus.UNAUTHORIZED, CeremonyError.ASSERTION_REJECTED);
+      assertFalse(refused.body().contains("accessToken"), refused.body());
+      assertTrue(fixture.appSessions.opened.isEmpty(), "the sign-in hook must not run");
+    }
+
+    @Test
+    @DisplayName("control without a change: 200, the hook sees the instant of the password step")
+    void withoutChange_signsIn() {
+      EmulatedBrowser key = newKey();
+      fixture.register("alice", key);
+      String interim = fixture.interimFor("alice");
+      Instant passwordVerifiedAt = fixture.interim.peek(interim).getOrThrow().passwordVerifiedAt();
+      HttpResponse<String> options = optionsWith(interim);
+
+      HttpResponse<String> signedIn = finishWithKey(key, interim, options);
+
+      assertEquals(HttpStatus.OK.code(), signedIn.statusCode(), signedIn.body());
+      assertEquals(passwordVerifiedAt, fixture.appSessions.opened.getFirst().authenticatedAt());
+    }
   }
 
   @Nested

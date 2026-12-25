@@ -437,6 +437,30 @@ and posts `{"interimToken", "ceremonyId", "credential"}` to `/auth/webauthn/auth
 answer is the token pair. Without `interimToken` the same two endpoints sign in with a passkey
 alone.
 
+**A credential change ends the pending sign-ins (SC016, 00.87.00).** An interim token stands for a
+password that was right when it was issued. Give the interim tokens to every
+`RevokingCredentialChangeListener` of the password, account and second-factor services with
+`.pendingSignIns(interimTokens)`: a password change or reset, a locked, disabled or compromised
+account and a reset second factor then retire the subject's open interim tokens, and the second
+factor is answered `401 authentication/interim-token-rejected`. Independently of that, the
+handlers issue the token pair for the instant of the password step
+(`TokenService.issue(subject, passwordVerifiedAt)`), so a listener with `.refreshTokens(tokenService)`
+- the same `TokenService` as `.signIn(...)` - refuses the pair of a sign-in whose password step
+predates the revocation (`401`, no pair, the sign-in hook does not run). Both need **one time
+source**: build `RestSecondFactorTokens` and `TokenService` with the same `Clock` (the defaults
+both use the UTC system clock). `SignIn.authenticatedAt()` hands the hook the instant of the
+password step.
+
+```java
+RevokingCredentialChangeListener revoking = RevokingCredentialChangeListener.builder()
+    .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
+    .refreshTokens(tokenService)                // the TokenService of .signIn(...)
+    .pendingSignIns(interimTokens)              // 00.87.00: ends pending two-step sign-ins
+    .build();
+PasswordResetService resets = ...;              // and every other credential service:
+                                                // .withCredentialChangeListener(revoking)
+```
+
 ### The sign-in hook: the application's session of a token pair
 
 `TokenService` keeps no record of the access tokens it issues, so your resolver cannot recognise
@@ -533,6 +557,7 @@ DefaultSecurityKeyAccountService keys = new DefaultSecurityKeyAccountService(
         .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
         .refreshTokens(tokenService)                // revokes in the tenant of the account;
                                                     // per tenant: .refreshTokens(tenant, service)
+        .pendingSignIns(interimTokens)              // 00.87.00 (SC016): ends pending sign-ins
         .failClosed()                               // a failed revocation fails the reset
         .build());                                  // required for the reset below
 SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore =     // EclipseStoreJCustosStorage:
@@ -621,6 +646,7 @@ StepUpService stepUp = new StoreBackedStepUpService(assurances,
 RevokingCredentialChangeListener revoking = RevokingCredentialChangeListener.builder()
     .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
     .refreshTokens(tokenService)
+    .pendingSignIns(interimTokens)              // 00.87.00 (SC016): ends pending sign-ins
     .failClosed()                               // a failed revocation fails the reset
     .build();
 TotpEnrolmentService enrolment = new TotpEnrolmentService(totpCredentials, totpEnrolments,
@@ -651,7 +677,11 @@ router.mount(TotpRestHandler.DEFAULT_ADMINISTRATION_PATH, totp);  // "/admin/sec
 
 The password login names TOTP among the factors of the interim token:
 `interimTokens.writeChallenge(response, issued, EnumSet.of(SignInPath.TOTP))` (or together with
-`SignInPath.SECURITY_KEY` when the account holds both).
+`SignInPath.SECURITY_KEY` when the account holds both). As for security keys, a password change
+or reset between the password step and the code ends the sign-in: with `.pendingSignIns(interimTokens)`
+in the listener the code is answered `401 authentication/interim-token-rejected`, and the pair is
+issued for the instant of the password step in any case (SC016, 00.87.00; `TokenService` and
+`RestSecondFactorTokens` on one time source).
 
 | Request | Answer |
 |---|---|

@@ -118,6 +118,10 @@ change revokes the tokens and bumps the version in one step. Without the
 gate the services do not look at the account at all. API keys follow the
 same pattern since 00.87.00 (SC007): `ApiKeyAuthenticationService
 .withSignInGate(...)` and `.apiKeys(apiKeyStore)` on the listener builder.
+With a second factor over REST add `.pendingSignIns(interimTokens)` too
+(SC016, 00.87.00): a change then retires the open interim tokens of the
+subject, so a password step taken before a reset cannot be finished
+after it. Keep `RestSecondFactorTokens` and `TokenService` on one `Clock`.
 
 **A status change alone revokes nothing (SB20).** Moving an account to
 `COMPROMISED`, `DISABLED` or `LOCKED` through `CredentialLifecycleService`

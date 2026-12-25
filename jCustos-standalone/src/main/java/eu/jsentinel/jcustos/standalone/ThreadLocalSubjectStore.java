@@ -35,7 +35,12 @@ import java.util.Optional;
  * {@code .threadPropagation(t -> t.inheritOnSubmit())} together with
  * {@code StandaloneThreadPropagationContext.wrap(executor)} does this
  * rebinding for you; it relies on this store being thread-confined
- * ({@link #threadConfined()}).
+ * ({@link #threadConfined()}). Since 00.87.00 (SC017) that wrapper runs a
+ * task on a pooled worker with exactly the submitter's state and clears
+ * the worker's map ({@link #clear()}) before and after the task. Without
+ * the wrapper, bind a subject on a worker inside the task and remove it
+ * in a {@code finally} block: a binding left on a pooled thread survives
+ * a logout made on another thread.
  */
 public final class ThreadLocalSubjectStore implements SubjectStore {
 

@@ -36,11 +36,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Contracts of the standalone bootstrap that the scenario tests leave open: the legacy
- * {@code loginAttemptPolicy(...)} entry point, the worker-side restore of the
+ * {@code loginAttemptPolicy(...)} entry point, the worker-side clean-up of the
  * thread-propagating executor, the process-global holders and the fluent sub-builders.
  * Real stores, real executors, real resolver; the holders are reset around every test.
  */
-@DisplayName("StandaloneSecurity.bootstrap() - legacy entry point, propagation restore, holders, sub-builders")
+@DisplayName("StandaloneSecurity.bootstrap() - legacy entry point, propagation clean-up, holders, sub-builders")
 class StandaloneBootstrapContractTest {
 
   private static final String UNBOUND = "<unbound>";
@@ -78,11 +78,11 @@ class StandaloneBootstrapContractTest {
         "the runtime report must list the policy as bootstrap-explicit: " + runtime.services());
   }
 
-  // ── thread propagation: worker-side restore ──────────────────────
+  // ── thread propagation: worker-side clean-up ──────────────────────
 
   @Test
-  @DisplayName("a worker that had its own subject gets it back after a propagated task")
-  void inheritOnSubmit_restoresTheWorkersOwnBinding() throws Exception {
+  @DisplayName("a pooled worker keeps no entry after a propagated task, not even one it had before (SC017)")
+  void inheritOnSubmit_clearsThePooledWorkersBinding() throws Exception {
     installWithPropagation();
     SubjectStore store = SubjectStores.subjectStore();
     store.setCurrentSubject("submitter", String.class);
@@ -99,8 +99,9 @@ class StandaloneBootstrapContractTest {
 
       String after = pool.submit(StandaloneBootstrapContractTest::currentSubject)
           .get(2, TimeUnit.SECONDS);
-      assertEquals("worker-own", after,
-          "the worker's own binding must be restored, neither kept as the submitter's nor deleted");
+      assertEquals(UNBOUND, after,
+          "a pooled worker has no identity of its own: its earlier entry must not be re-installed, "
+              + "nor the submitter's kept (SC017)");
     } finally {
       pool.shutdownNow();
       store.deleteCurrentSubject(String.class);

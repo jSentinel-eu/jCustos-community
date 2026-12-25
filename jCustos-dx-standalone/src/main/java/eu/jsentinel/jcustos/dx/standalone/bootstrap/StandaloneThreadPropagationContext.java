@@ -21,6 +21,9 @@ import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
+import eu.jsentinel.jcustos.credential.propagation.standalone.ThreadLocalTokenCredentialStore;
+import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -34,8 +37,12 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>{@link #wrap(Executor)} returns an {@code Executor} that
  * captures the submitter's subject at {@code execute(Runnable)} time
- * and binds it on the worker thread for the duration of the task,
- * then restores the worker's previous binding. Without an explicit
+ * and runs the task on the worker thread with exactly the submitter's
+ * state: its subject, or no subject for an anonymous submitter. On
+ * return the worker's entry is cleared; the previous entry is restored
+ * only when the task ran on the submitting thread itself (a direct or
+ * caller-runs executor). A pooled worker has no identity of its own
+ * to restore (since 00.87.00, SC017). Without an explicit
  * {@code .threadPropagation(t -> t.inheritOnSubmit())}, the wrapper
  * is a pass-through (matches the V00.70 default: per-thread,
  * not-inherited).
@@ -53,6 +60,9 @@ public final class StandaloneThreadPropagationContext {
 
   /** SB59: the shared-store warning is logged once per process (until {@link #reset()}). */
   private static final AtomicBoolean SHARED_STORE_WARNED = new AtomicBoolean();
+
+  /** SC017: the foreign-binding warning is logged once per process (until {@link #reset()}). */
+  private static final AtomicBoolean FOREIGN_BINDING_WARNED = new AtomicBoolean();
 
   private StandaloneThreadPropagationContext() {
     throw new AssertionError("no instances");
@@ -87,10 +97,11 @@ public final class StandaloneThreadPropagationContext {
     return Optional.ofNullable(STRATEGY.get());
   }
 
-  /** Test helper: clears the holder (and the once-per-process shared-store warning). */
+  /** Test helper: clears the holder (and the once-per-process warnings). */
   public static void reset() {
     STRATEGY.set(null);
     SHARED_STORE_WARNED.set(false);
+    FOREIGN_BINDING_WARNED.set(false);
   }
 
   /**
@@ -113,6 +124,21 @@ public final class StandaloneThreadPropagationContext {
    * per process. A shared store is visible on the worker anyway. The
    * standalone bootstrap reports the combination as
    * {@code standalone/thread-propagation-with-shared-store}.
+   *
+   * <p><strong>Worker hygiene (since 00.87.00, SC017):</strong> on a
+   * thread other than the submitter's, the task runs with exactly the
+   * submitter's state — the submitter's subject, or none when the
+   * submitter is anonymous — and the worker is left without a subject
+   * on return, also when the task bound one itself (a login run in the
+   * background) or logged out. The shipped {@code ThreadLocalSubjectStore}
+   * is cleared as a whole before and after the task, also when no
+   * {@code AuthenticationService} is registered; the per-thread
+   * {@code ThreadLocalTokenCredentialStore} slot is cleared likewise. A
+   * subject found on a worker outside a propagated task is logged once
+   * per process. When the task runs on the submitting thread (direct or
+   * caller-runs executor), the submitter's own entry is restored.
+   * A background login hands its subject back through
+   * {@code LoginResult.Success}; bind it on the submitting thread.
    *
    * @param delegate underlying executor; non-null
    * @return wrapped executor
@@ -146,34 +172,119 @@ public final class StandaloneThreadPropagationContext {
           : SubjectStores.findSubjectStore()
               .flatMap(s -> s.currentSubject(subjectType))
               .orElse(null);
+      // SC017 (V00.87.00): remember the submitting thread. Only there is the entry found
+      // before the task the thread's own, so only there may it be restored afterwards.
+      Thread submitter = Thread.currentThread();
       delegate.execute(() -> {
-        if (captured == null) {
-          command.run();
-          return;
-        }
-        SubjectStore store = SubjectStores.subjectStore();
-        // SB59 (V00.84.30): rebinding and restoring is only correct when the entry
-        // belongs to this worker thread. On a shared store, "prior" is the process-wide
-        // login state: restoring it undid a logout made while the task ran, and binding
-        // "captured" replaced the identity of whoever had logged in since. Leave a
-        // shared store alone — it is visible on this thread anyway.
-        if (!store.threadConfined()) {
-          warnSharedStoreOnce(store);
-          command.run();
-          return;
-        }
-        Object prior = store.currentSubject(subjectType).orElse(null);
-        bind(store, captured, subjectType);
-        try {
-          command.run();
-        } finally {
-          if (prior != null) {
-            bind(store, prior, subjectType);
-          } else {
-            store.deleteCurrentSubject(subjectType);
-          }
+        if (Thread.currentThread() == submitter) {
+          runOnSubmitter(command, subjectType, captured);
+        } else {
+          runOnWorker(command, subjectType, captured);
         }
       });
+    }
+
+    /**
+     * The task runs on the submitting thread (a direct executor such as
+     * {@code Runnable::run}, or {@code ThreadPoolExecutor.CallerRunsPolicy}): the entry
+     * found there is the submitter's own and is restored afterwards.
+     */
+    private static void runOnSubmitter(Runnable command, Class<?> subjectType, Object captured) {
+      if (captured == null) {
+        command.run();
+        return;
+      }
+      SubjectStore store = SubjectStores.subjectStore();
+      // SB59 (V00.84.30): rebinding and restoring is only correct when the entry
+      // belongs to this thread. Leave a shared store alone.
+      if (!store.threadConfined()) {
+        warnSharedStoreOnce(store);
+        command.run();
+        return;
+      }
+      Object prior = store.currentSubject(subjectType).orElse(null);
+      bind(store, captured, subjectType);
+      try {
+        command.run();
+      } finally {
+        if (prior != null) {
+          bind(store, prior, subjectType);
+        } else {
+          store.deleteCurrentSubject(subjectType);
+        }
+      }
+    }
+
+    /**
+     * SC017 (V00.87.00): the task runs on a worker thread. A pooled worker has no
+     * identity of its own, so the task runs with exactly the submitter's state (its
+     * subject, or none for an anonymous submitter) and the worker is left without a
+     * binding on return. Restoring the worker's earlier entry re-installed the subject of
+     * a user who had logged out since, kept a subject bound by the task itself (a login
+     * run in the background) and undid a logout made inside the task (CWE-613, CWE-488).
+     */
+    private static void runOnWorker(Runnable command, Class<?> subjectType, Object captured) {
+      SubjectStore store = SubjectStores.findSubjectStore().orElse(null);
+      if (store == null) {
+        command.run();
+        return;
+      }
+      // SB59 (V00.84.30): a shared store is the process-wide login state, visible on this
+      // thread anyway. Neither bind nor clear it.
+      if (!store.threadConfined()) {
+        if (captured != null) {
+          warnSharedStoreOnce(store);
+        }
+        command.run();
+        return;
+      }
+      warnForeignBindingOnce(store, subjectType);
+      clearWorker(store, subjectType);
+      if (captured != null) {
+        bind(store, captured, subjectType);
+      }
+      try {
+        command.run();
+      } finally {
+        clearWorker(store, subjectType);
+      }
+    }
+
+    /**
+     * Removes every subject and token binding of the current worker thread. The shipped
+     * {@link ThreadLocalSubjectStore} is cleared as a whole, which also covers a missing
+     * subject type (decision SC017-D1); any other thread-confined store loses the entry
+     * under the application's subject type. The token slot is cleared only when it is the
+     * per-thread {@link ThreadLocalTokenCredentialStore}: a store that all threads share
+     * must not be emptied from a worker (the counterpart of SB59).
+     */
+    private static void clearWorker(SubjectStore store, Class<?> subjectType) {
+      if (store instanceof ThreadLocalSubjectStore threadLocal) {
+        threadLocal.clear();
+      } else if (subjectType != null) {
+        store.deleteCurrentSubject(subjectType);
+      }
+      JCustosServiceResolver.findTokenCredentialStore()
+          .filter(ThreadLocalTokenCredentialStore.class::isInstance)
+          .ifPresent(TokenCredentialStore::clear);
+    }
+
+    /**
+     * SC017 diagnosis: a subject bound on a pooled worker outside a propagated task (for
+     * example by binding it in a plain task without removing it) is logged once per process.
+     */
+    private static void warnForeignBindingOnce(SubjectStore store, Class<?> subjectType) {
+      if (subjectType == null || store.currentSubject(subjectType).isEmpty()) {
+        return;
+      }
+      if (FOREIGN_BINDING_WARNED.compareAndSet(false, true)) {
+        HasLogger.staticLogger().warn(
+            "A subject was bound on the pooled worker thread {} outside a propagated task; "
+                + "the propagating executor clears it. Bind a subject on a worker inside the task "
+                + "and remove it in a finally block, or submit through "
+                + "StandaloneThreadPropagationContext.wrap(...).",
+            Thread.currentThread().getName());
+      }
     }
 
     private static void warnSharedStoreOnce(SubjectStore store) {

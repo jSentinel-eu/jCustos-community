@@ -47,7 +47,10 @@ public final class ThreadPropagationBuilder {
    * the consumer wraps an {@code Executor} via
    * {@code StandaloneThreadPropagationContext.wrap(...)}, submitted
    * tasks run with the submitter's subject bound on the worker
-   * thread and the binding is cleared on return.
+   * thread and the binding is cleared on return. A task submitted
+   * by an anonymous thread runs anonymously, and a pooled worker
+   * keeps no binding after a task, not even one the task set itself
+   * (since 00.87.00, SC017).
    *
    * <p>Requires a thread-confined {@code SubjectStore}, such as the
    * default {@code ThreadLocalSubjectStore}. Do not combine it with a

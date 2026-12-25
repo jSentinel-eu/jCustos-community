@@ -291,7 +291,7 @@ class StandaloneJCustosBootstrapTest {
   }
 
   @Test
-  void threadPropagation_inheritOnSubmit_restoresWorkerPriorBinding() throws Exception {
+  void threadPropagation_inheritOnSubmit_clearsWorkerBinding() throws Exception {
     // A worker with no prior binding must be left clean (deleteCurrentSubject)
     // after a propagated task. This requires per-thread semantics, so use the
     // real ThreadLocalSubjectStore (the SPI default) — not the shared

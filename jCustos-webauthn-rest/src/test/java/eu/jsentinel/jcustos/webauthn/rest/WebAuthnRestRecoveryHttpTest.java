@@ -22,15 +22,20 @@ import eu.jsentinel.jcustos.audit.RecoveryCodesGenerated;
 import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
+import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeError;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.rest.RestSecondFactorTokens;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.net.http.HttpResponse;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -139,6 +144,48 @@ class WebAuthnRestRecoveryHttpTest {
     assertProblem(fixture.post(PATH_RECOVERY_CODES, "{}", token), HttpStatus.FORBIDDEN,
         RecoveryCodeError.NOT_ALLOWED);
     assertEquals(0, fixture.recoveryCodes.remaining(TenantId.DEFAULT, SubjectId.of("dora")));
+  }
+
+  @Test
+  @DisplayName("SC016: a reset between password and recovery code retires the interim token; the code stays unused")
+  void recovery_afterReset_isRefusedWithPendingSignIns() {
+    List<String> codes = generate();
+    int opened = fixture.appSessions.opened.size();
+    String interimToken = fixture.interimFor("alice");
+    WebAuthnRestSignInHttpTest.awaitClockAfter(
+        fixture.interim.peek(interimToken).getOrThrow().passwordVerifiedAt());
+
+    RevokingCredentialChangeListener.builder().versionStore(new InMemoryJCustosVersionStore())
+        .refreshTokens(fixture.tokens).pendingSignIns(fixture.interim).failClosed().build()
+        .credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_RESET, Instant.now());
+    HttpResponse<String> refused = fixture.post(PATH_RECOVERY,
+        recovery(interimToken, codes.get(3)), null);
+
+    assertProblem(refused, HttpStatus.UNAUTHORIZED, RestSecondFactorTokens.CODE_REJECTED);
+    assertFalse(refused.body().contains("accessToken"), refused.body());
+    assertEquals(opened, fixture.appSessions.opened.size(), "the sign-in hook must not run");
+    assertEquals(10, fixture.recoveryCodes.remaining(TenantId.DEFAULT, SubjectId.of("alice")),
+        "the code is not consumed for a retired sign-in");
+  }
+
+  @Test
+  @DisplayName("SC016: with the refresh-token step alone the pair after a reset is refused")
+  void recovery_afterReset_isRefusedByTheMark() {
+    List<String> codes = generate();
+    int opened = fixture.appSessions.opened.size();
+    String interimToken = fixture.interimFor("alice");
+    WebAuthnRestSignInHttpTest.awaitClockAfter(
+        fixture.interim.peek(interimToken).getOrThrow().passwordVerifiedAt());
+
+    RevokingCredentialChangeListener.builder().versionStore(new InMemoryJCustosVersionStore())
+        .refreshTokens(fixture.tokens).failClosed().build()
+        .credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_RESET, Instant.now());
+    HttpResponse<String> refused = fixture.post(PATH_RECOVERY,
+        recovery(interimToken, codes.get(3)), null);
+
+    assertProblem(refused, HttpStatus.UNAUTHORIZED, CeremonyError.ASSERTION_REJECTED);
+    assertFalse(refused.body().contains("accessToken"), refused.body());
+    assertEquals(opened, fixture.appSessions.opened.size(), "the sign-in hook must not run");
   }
 
   @Test

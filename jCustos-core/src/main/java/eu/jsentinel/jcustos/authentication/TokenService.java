@@ -348,35 +348,76 @@ public final class TokenService implements HasLogger {
   }
 
   /**
-   * Issues a fresh access + refresh pair. The refresh token is
-   * persisted (hash-only); the access token is returned verbatim
-   * and not persisted.
+   * Issues a fresh access + refresh pair for a single-step sign-in, where the
+   * authentication happened immediately before this call. Equivalent to
+   * {@link #issue(SubjectId, Instant) issue(subjectId, clock.instant())}. A
+   * sign-in in two steps (password, then a second factor) must call
+   * {@link #issue(SubjectId, Instant)} with the instant of its first step:
+   * this method judges the revocation against the instant of the call and
+   * so serves a sign-in whose password step predates a password reset
+   * (SC016).
    *
    * @param subjectId subject the new pair authenticates; non-null
    * @return issued pair
+   * @throws IllegalStateException with the codes and in the cases of
+   *     {@link #issue(SubjectId, Instant)}
+   */
+  public TokenPair issue(SubjectId subjectId) {
+    requireNonNull(subjectId, "subjectId must not be null");
+    return issue(subjectId, clock.instant());
+  }
+
+  /**
+   * Issues a fresh access + refresh pair for an authentication that happened
+   * at {@code authenticatedAt}. The refresh token is persisted (hash-only);
+   * the access token is returned verbatim and not persisted.
+   *
+   * <p>The stored record carries {@code authenticatedAt} as its
+   * {@link RefreshTokenRecord#createdAt() createdAt}, which the store
+   * compares with the subject's "invalid before" mark: an authentication
+   * older than a {@link #revokeAll(SubjectId)} - a password change or reset
+   * between the password step and the second factor - gets no pair (SC016,
+   * CWE-613, CWE-367). An instant in the future is capped at the current
+   * instant, never moved forward, so a clock running ahead cannot widen the
+   * window. Both lifetimes count from the current instant: the access token
+   * expires {@code accessTtl} and the refresh token {@code refreshTtl} after
+   * issuance, as with {@link #issue(SubjectId)}. Pass the instant from the
+   * same time source as this service's clock.
+   *
+   * @param subjectId       subject the new pair authenticates; non-null
+   * @param authenticatedAt instant of the earliest authentication step that
+   *                        led to this pair, for example the password check of
+   *                        a sign-in in two steps; non-null
+   * @return issued pair
    * @throws IllegalStateException with the code
    *     {@value #SUPERSEDED_CODE} when {@link #revokeAll(SubjectId)} for the
-   *     same subject completed after this call read its clock and before it
-   *     stored the token (JS-SEC-129): the authentication that led here
-   *     predates the revocation, so no pair is handed out. The caller treats
-   *     it like a failed sign-in; the next attempt succeeds. "After" is
-   *     judged by the clock: a revocation that read the same instant as this
-   *     call does not refuse it - the store keeps a record created at the
-   *     mark - so that a sign-in which follows a revocation within one clock
-   *     tick is served. The window this leaves is one tick of the clock.
+   *     same subject completed after {@code authenticatedAt} and before this
+   *     call stored the token (JS-SEC-129, SC016): the authentication that led
+   *     here predates the revocation, so no pair is handed out. The caller
+   *     treats it like a failed sign-in; a new sign-in succeeds. "After" is
+   *     judged by the clock: a revocation that read the same instant as the
+   *     authentication does not refuse it - the store keeps a record created
+   *     at the mark - so that a sign-in which follows a revocation within one
+   *     clock tick is served. The window this leaves is one tick of the clock.
    * @throws IllegalStateException with the code {@value #ACCOUNT_INACTIVE_CODE}
    *     when the configured {@link SubjectSignInGate} refuses the subject
    *     (SB08); nothing is stored
    * @throws IllegalStateException with the code
    *     {@value #SIGN_IN_GATE_UNAVAILABLE_CODE} when the gate could not
    *     decide (RF04); nothing is stored
+   * @since 00.87.00
    */
-  public TokenPair issue(SubjectId subjectId) {
+  @ExperimentalJCustosApi
+  public TokenPair issue(SubjectId subjectId, Instant authenticatedAt) {
     requireNonNull(subjectId, "subjectId must not be null");
+    requireNonNull(authenticatedAt, "authenticatedAt must not be null");
     // The clock is read before the gate: a status change with revocation that
     // follows the gate's answer leaves a mark later than this instant, and the
     // store then refuses the record (JS-SEC-129).
     Instant now = clock.instant();
+    // SC016: the record is stamped with the instant of the authentication, not of
+    // this call; a future instant is capped, never honoured.
+    Instant since = authenticatedAt.isAfter(now) ? now : authenticatedAt;
     SignInGateAnswer answer = askGate(subjectId);
     if (answer == SignInGateAnswer.REFUSED) {
       throw new IllegalStateException(ACCOUNT_INACTIVE_CODE
@@ -388,13 +429,15 @@ public final class TokenService implements HasLogger {
     }
     String accessPlain = nextToken();
     String refreshPlain = nextToken();
-    RefreshTokenRecord record = newRecord(
-        hasher.hash(refreshPlain.toCharArray()), subjectId, now);
+    RefreshTokenRecord record = new RefreshTokenRecord(
+        hasher.hash(refreshPlain.toCharArray()), tenant, subjectId,
+        since, now.plus(refreshTtl),
+        Optional.empty(), Optional.empty());
     // JS-SEC-129 (CWE-613): the store refuses a record that is older than the
-    // subject's "invalid before" mark — revokeAll overtook this call.
+    // subject's "invalid before" mark — revokeAll overtook the authentication.
     if (!store.saveUnlessInvalidated(record)) {
       throw new IllegalStateException(SUPERSEDED_CODE
-          + ": the subject's refresh tokens were revoked while this pair was being issued");
+          + ": the subject's refresh tokens were revoked after the authentication that led here");
     }
     return pairOf(record, accessPlain, refreshPlain, now);
   }

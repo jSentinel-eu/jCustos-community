@@ -183,7 +183,11 @@ final class TotpRestFixture implements AutoCloseable {
         .withClock(clock).withAudit(audit).withOtherSecondFactors(OtherSecondFactors.none());
     verification = new TotpVerificationService(credentials, cipher, eligibility, stepUp, paths)
         .withClock(clock).withAudit(audit);
-    tokens = new TokenService(refreshTokens, new Sha256TokenHasher(), audit);
+    // SC016: the token service and the interim tokens share one time source, as the REST guide
+    // requires - the pair of a two-step sign-in is issued for the instant of the password step
+    tokens = new TokenService(refreshTokens, new Sha256TokenHasher(), audit, TenantId.DEFAULT,
+        clock, () -> UUID.randomUUID() + "-" + UUID.randomUUID(), Duration.ofMinutes(15),
+        Duration.ofDays(30));
     // SC009: the administration as the REST guide wires it - without a listener every reset is
     // refused
     administration = new TotpAdministration(credentials, enrolments, stepUp)

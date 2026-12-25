@@ -381,6 +381,61 @@ class RestSecondFactorTokensTest {
   }
 
   @Test
+  @DisplayName("SC016: retireOpen ends only the account's open tokens in the tenant")
+  void retireOpen_endsOnlyTheAccountsTokensInTheTenant() {
+    TenantId acme = TenantId.of("acme");
+    RestSecondFactorTokens tokens = tokens(TenantId.DEFAULT);
+    RestSecondFactorTokens acmeTokens = tokens(acme);
+    String alice = plain(success(tokens.issue(ALICE, null)));
+    String aliceAgain = plain(success(tokens.issue(ALICE, null)));
+    String bob = plain(success(tokens.issue(SubjectId.of("bob"), null)));
+    String aliceInAcme = plain(success(acmeTokens.issue(ALICE, null)));
+    RestSecondFactorTokens.Pending failed = success(tokens.peek(alice));
+    tokens.recordFailure(failed, ProofMethod.TOTP, "totp/rejected", null);
+
+    assertEquals(Integer.valueOf(2), success(tokens.retireOpen(ALICE)));
+
+    assertEquals(RestSecondFactorTokens.CODE_REJECTED, failure(tokens.peek(alice)));
+    assertEquals(RestSecondFactorTokens.CODE_REJECTED, failure(tokens.redeem(aliceAgain)));
+    assertEquals(SubjectId.of("bob"), success(tokens.peek(bob)).subject());
+    assertEquals(ALICE, success(acmeTokens.peek(aliceInAcme)).subject());
+    assertTrue(store.openFor(new TokenOwner(TenantId.DEFAULT, ALICE.value()),
+            RestSecondFactorTokens.FAILURE_PURPOSE, clock.instant()).isEmpty(),
+        "the failure count of the retired token goes with it");
+  }
+
+  @Test
+  @DisplayName("SC016: retireOpen with a tenant retires in that tenant through a shared store")
+  void retireOpen_withTenant() {
+    TenantId acme = TenantId.of("acme");
+    RestSecondFactorTokens tokens = tokens(TenantId.DEFAULT);
+    RestSecondFactorTokens acmeTokens = tokens(acme);
+    String aliceInAcme = plain(success(acmeTokens.issue(ALICE, null)));
+    String alice = plain(success(tokens.issue(ALICE, null)));
+
+    assertEquals(Integer.valueOf(1), success(tokens.retireOpen(acme, ALICE)));
+
+    assertEquals(RestSecondFactorTokens.CODE_REJECTED, failure(acmeTokens.peek(aliceInAcme)));
+    assertEquals(ALICE, success(tokens.peek(alice)).subject());
+  }
+
+  @Test
+  @DisplayName("SC016: a failing store makes retireOpen answer interim-token-unavailable")
+  void retireOpen_failingStore() {
+    @SuppressWarnings("unchecked")
+    SingleUseTokenStore<BasicSingleUseToken> broken =
+        (SingleUseTokenStore<BasicSingleUseToken>) Proxy.newProxyInstance(
+            getClass().getClassLoader(), new Class<?>[]{SingleUseTokenStore.class},
+            (proxy, method, args) -> {
+              throw new IllegalStateException("store down");
+            });
+    RestSecondFactorTokens failing = RestSecondFactorTokens.builder().store(broken).clock(clock)
+        .audit(audit).build();
+
+    assertEquals(RestSecondFactorTokens.CODE_UNAVAILABLE, failure(failing.retireOpen(ALICE)));
+  }
+
+  @Test
   @DisplayName("the lifetime is positive and at most ten minutes")
   void ttlBounds() {
     RestSecondFactorTokens.Builder builder = RestSecondFactorTokens.builder();

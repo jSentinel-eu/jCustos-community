@@ -137,7 +137,11 @@ public interface RefreshTokenStore {
    * {@link RefreshTokenRecord#createdAt()} lies before that mark belongs to
    * an operation that started before the revocation and is refused; a record
    * created at or after the mark is stored. Check and store are one atomic
-   * step.</p>
+   * step. Since 00.87.00 (SC016) {@code createdAt} is the instant of the
+   * authentication that led to the record, which for a sign-in in two steps
+   * precedes the call that stores it; {@code expiresAt} still counts from
+   * the issuance. A store must compare the record's {@code createdAt}, never
+   * its own clock.</p>
    *
    * <p>The default stores unconditionally and returns {@code true} — a store
    * that keeps it has no mark and behaves as before 00.84.00.</p>

@@ -287,6 +287,27 @@ public interface RefreshTokenStoreContract {
   }
 
   @Test
+  @DisplayName("SC016: a pair issued for an authentication before the subject's mark is refused, one at the mark is stored")
+  default void sc016AuthenticationBeforeTheMarkIsRefused() {
+    assumeTrue(implementsAtomicRotation());
+    FamilyWalkFixture f = new FamilyWalkFixture(newStore(), T0);
+    Instant authenticatedAt = f.clock.instant();
+    f.clock.advance();
+    Instant mark = f.clock.instant();
+    f.service.revokeAll(ALICE);
+    f.clock.advance();
+
+    IllegalStateException refused = assertThrows(IllegalStateException.class,
+        () -> f.service.issue(ALICE, authenticatedAt),
+        "a password step taken before the revocation must not yield a pair after it");
+    assertTrue(refused.getMessage().startsWith(TokenService.SUPERSEDED_CODE),
+        refused.getMessage());
+
+    String plain = f.service.issue(ALICE, mark).refreshToken();
+    assertTrue(f.isActive(plain), "an authentication at the mark is served");
+  }
+
+  @Test
   @DisplayName("JS-SEC-129: rotate refuses a successor that is older than the subject's mark, without spending the old record")
   default void rotateChecksTheMark() {
     assumeTrue(implementsAtomicRotation());
