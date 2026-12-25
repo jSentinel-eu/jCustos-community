@@ -165,4 +165,29 @@ class InMemoryRefreshTokenFamilyStoreTest {
     assertThrows(IllegalArgumentException.class, () -> new InMemoryRefreshTokenFamilyStore(0, Duration.ofDays(1), Clock.systemUTC()));
     assertThrows(IllegalArgumentException.class, () -> new InMemoryRefreshTokenFamilyStore(10, Duration.ZERO, Clock.systemUTC()));
   }
+
+  @Test
+  @DisplayName("SA44: the constant-time hash comparison is as exact as String.equals")
+  void sameHashIsExact() {
+    assertTrue(InMemoryRefreshTokenFamilyStore.sameHash("abc", "abc"));
+    assertTrue(InMemoryRefreshTokenFamilyStore.sameHash("", ""));
+    assertFalse(InMemoryRefreshTokenFamilyStore.sameHash("abc", "abd"), "last unit differs");
+    assertFalse(InMemoryRefreshTokenFamilyStore.sameHash("abc", "xbc"), "first unit differs");
+    assertFalse(InMemoryRefreshTokenFamilyStore.sameHash("abc", "ab"), "presented value is a prefix");
+    assertFalse(InMemoryRefreshTokenFamilyStore.sameHash("ab", "abc"), "stored value is a prefix");
+    assertFalse(InMemoryRefreshTokenFamilyStore.sameHash("abc", ""));
+    // two lone surrogates encode to the same replacement byte in UTF-8; the comparison must still tell them apart
+    assertFalse(InMemoryRefreshTokenFamilyStore.sameHash("h\uD800", "h\uD801"));
+  }
+
+  @Test
+  @DisplayName("SA44: a hash differing from the current one only in its last character is not current")
+  void nearMissIsNotCurrent() {
+    InMemoryRefreshTokenFamilyStore store = new InMemoryRefreshTokenFamilyStore(10, Duration.ofDays(1), Clock.systemUTC());
+    store.recordIssued("fam", "hash-0001");
+    assertEquals(PresentedHash.UNKNOWN, store.classify("fam", "hash-0002"));
+    assertEquals(PresentedHash.UNKNOWN, store.classify("fam", "hash-000"));
+    assertEquals(PresentedHash.CURRENT, store.classify("fam", "hash-0001"));
+    assertEquals(RotationResult.REUSE_DETECTED, store.consumeAndRotate("fam", "hash-00010", "hash-0003"));
+  }
 }

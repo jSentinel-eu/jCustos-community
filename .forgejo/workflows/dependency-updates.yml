@@ -1,0 +1,66 @@
+#
+# Copyright © 2018 Sven Ruppert (contact@sven-ruppert.com)
+#
+# Licensed under the EUPL, Version 1.2 or - as soon they will be
+# approved by the European Commission - subsequent versions of the
+# EUPL (the "Licence"); You may not use this work except in
+# compliance with the Licence. You may obtain a copy of the Licence at:
+#
+# https://joinup.ec.europa.eu/software/page/eupl
+#
+# Weekly report of newer releases of the dependencies and plugins the community
+# edition uses (security analysis 2026-11-10, SA44 remediation point 8). It
+# replaces the Dependabot pull requests of the GitHub mirror, which cannot be
+# merged there. The report is informative: it changes nothing, opens nothing and
+# is not a required check. A newer version with a security fix is taken over by
+# the maintainer; the advisories stage of scripts/gate.sh (nightly in
+# verify.yml) is what fails when a used version has a published advisory.
+#
+# Status: like verify.yml, this workflow has NOT run on a runner yet. The
+# runner, its label and the image digest are settled in the follow-up item
+# SA44-Folge; until then, run the same command locally:
+#
+#   ./mvnw -B versions:display-dependency-updates versions:display-plugin-updates
+#
+# version-number-rules.xml (rulesUri in pom.xml) leaves out alpha, beta,
+# milestone and release-candidate versions.
+#
+# Design: as verify.yml - no third-party action, no secret, anonymous checkout,
+# values of the event read from the environment, not interpolated.
+
+name: dependency-updates
+
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    # TODO (maintainer): the label of the runner on git.jsentinel.eu (as in verify.yml).
+    runs-on: docker
+    container:
+      # TODO (maintainer): pin the image by digest, as in verify.yml.
+      image: eclipse-temurin:26-jdk
+    timeout-minutes: 30
+    steps:
+      - name: Install the tools the report needs
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y --no-install-recommends git unzip curl ca-certificates
+
+      - name: Check out the commit
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Newer dependency and plugin versions
+        run: ./mvnw -B versions:display-dependency-updates versions:display-plugin-updates

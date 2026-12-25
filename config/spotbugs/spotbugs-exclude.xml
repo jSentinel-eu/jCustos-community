@@ -7,9 +7,8 @@
   Categories:
    - EI_EXPOSE_REP / EI_EXPOSE_REP2: value records / carriers returning or
      storing component arrays/collections by design (immutable value objects).
-   - UNSAFE_HASH_EQUALS: FindSecBugs flags String#equals on hash-looking values;
-     the constant-time paths use MessageDigest.isEqual, the flagged ones are
-     store lookups. Backlog.
+   - UNSAFE_HASH_EQUALS: no longer excluded globally (SA44, 00.87.00); see the
+     entries per method below, each with its reason.
    - BC_VACUOUS_INSTANCEOF: the static resolver's default-instance fallback.
    - HARD_CODE_PASSWORD: the dummy (timing-equalising) verification service.
    - DCN_NULLPOINTER_EXCEPTION / DMI_RANDOM_USED_ONLY_ONCE /
@@ -18,7 +17,6 @@
 <FindBugsFilter>
   <Match><Bug pattern="EI_EXPOSE_REP"/></Match>
   <Match><Bug pattern="EI_EXPOSE_REP2"/></Match>
-  <Match><Bug pattern="UNSAFE_HASH_EQUALS"/></Match>
   <Match><Bug pattern="BC_VACUOUS_INSTANCEOF"/></Match>
   <Match><Bug pattern="DCN_NULLPOINTER_EXCEPTION"/></Match>
   <Match>
@@ -185,4 +183,117 @@
     <Class name="eu.jsentinel.jcustos.events.webhook.WebhookEventPublisher"/>
     <Bug pattern="PREDICTABLE_RANDOM"/>
   </Match>
+
+  <!--
+    SA44 (00.87.00, decision SA44-D1): UNSAFE_HASH_EQUALS was excluded for every
+    class. Each hit was reviewed when the global match was removed. A comparison of
+    a presented token hash with the stored one now runs in constant time
+    (InMemoryRefreshTokenFamilyStore.sameHash, DefaultIdTokenValidator and
+    NimbusDpopProofValidator already did). What remains compares no value an
+    attacker presents against a secret:
+  -->
+  <!-- The algorithm identifier of the encoded hash ("pbkdf2"), not the hash. -->
+  <Match>
+    <Class name="eu.jsentinel.jcustos.authentication.Pbkdf2PasswordHasher"/>
+    <Or><Method name="verify"/><Method name="parse"/></Or>
+    <Bug pattern="UNSAFE_HASH_EQUALS"/>
+  </Match>
+  <!-- The switch over the JWS algorithm name ("RS256" ...) that picks the digest. -->
+  <Match>
+    <Class name="eu.jsentinel.jcustos.identity.oidc.DefaultIdTokenValidator"/>
+    <Method name="leftHalfHash"/>
+    <Bug pattern="UNSAFE_HASH_EQUALS"/>
+  </Match>
+  <!-- An argument check: the successor must not reuse the old hash. Both hashes are
+       held by the server (the old one was looked up, the successor was minted). -->
+  <Match>
+    <Or>
+      <Class name="eu.jsentinel.jcustos.authentication.InMemoryRefreshTokenStore"/>
+      <Class name="eu.jsentinel.jcustos.authentication.InMemoryRememberMeTokenStore"/>
+      <Class name="eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreRefreshTokenStore"/>
+      <Class name="eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreRememberMeTokenStore"/>
+    </Or>
+    <Method name="rotate"/>
+    <Bug pattern="UNSAFE_HASH_EQUALS"/>
+  </Match>
+  <!-- The compare-and-set of the credential store: the expected encoded hash is the
+       one the service read from this store before, not input of a login. -->
+  <Match>
+    <Class name="eu.jsentinel.jcustos.credential.store.InMemoryCredentialStore"/>
+    <Or><Method name="updateHashIfCurrent"/><Method name="replaceSecretIfCurrent"/></Or>
+    <Bug pattern="UNSAFE_HASH_EQUALS"/>
+  </Match>
+
+  <!--
+    SA44: reviewed when the static-analysis profile became a stage of the gate.
+    1) REDOS on the failure-code pattern: every repetition starts with a hyphen and
+       the character classes do not overlap with it, so matching is linear; the
+       length is checked (at most 64) before the pattern runs.
+    2) HARD_CODE_PASSWORD on the calibration input of the verification floor: a
+       fixed, public string that is hashed only to time the providers; it
+       protects nothing (like the dummy verification service above).
+  -->
+  <Match>
+    <Class name="eu.jsentinel.jcustos.audit.AuditValues"/>
+    <Method name="&lt;clinit&gt;"/>
+    <Bug pattern="REDOS"/>
+  </Match>
+  <Match>
+    <!-- FindSecBugs reports this one on the class, without a field element. -->
+    <Class name="eu.jsentinel.jcustos.credential.password.VerificationCostFloor"/>
+    <Bug pattern="HARD_CODE_PASSWORD"/>
+  </Match>
+
+  <!--
+    SA44 baseline 2026-12-25 (decision SA44-D1, option a). The static-analysis
+    profile had not been run as a gate since these findings were introduced; they
+    were present on develop when the gate stage was added. Each entry names the
+    class and the method or field, so a new finding anywhere else breaks the
+    gate. NOT reviewed: every entry is open work for the follow-up item and has to
+    be fixed or moved above with a reason. Do not add entries to this section.
+  -->
+  <Match><Class name="eu.jsentinel.jcustos.authorization.LoginView"/><Method name="continuation"/><Bug pattern="RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.authorization.SecondFactorLogin$Held"/><Field name="tokenCredential"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.components.LockoutManagementView"/><Field name="requirement"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.credential.webauthn.emergency.FileEmergencyAccessStore"/><Method name="processUser"/><Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.credential.webauthn.emergency.FileEmergencyAccessStore"/><Method name="write"/><Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor"/><Field name="afterRedemption"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor"/><Field name="complete"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor"/><Field name="reportFailure"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.dx.internal.SecurityKeyChecks"/><Method name="&lt;clinit&gt;"/><Bug pattern="REDOS"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.events.bus.ConsumeFailureHandler$AuthenticatedBudgets$1"/><Field name="this$1"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.identity.oidc.vaadin.FederatedStepUpGuard"/><Method name="remove"/><Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosRoot$RateLimitBucket"/><Field name="events"/><Bug pattern="UWF_NULL_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage"/><Method name="raiseTotpRemovalEpoch"/><Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.persistence.testkit.TotpCredentialStoreContract"/><Method name="newCipher"/><Bug pattern="DMI_RANDOM_USED_ONLY_ONCE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.rest.TotpRestHandler"/><Method name="lambda$signedIn$0"/><Bug pattern="RCN_REDUNDANT_NULLCHECK_WOULD_HAVE_BEEN_A_NPE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.starter.stepup.StepUpGuard"/><Method name="beforeLeave"/><Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.starter.stepup.StepUpGuard"/><Method name="challenge"/><Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.starter.stepup.StepUpGuard"/><Method name="remove"/><Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.starter.stepup.StepUpGuard"/><Method name="challenge"/><Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.starter.stepup.StepUpGuard"/><Method name="remove"/><Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpAdministrationView"/><Field name="requirement"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpAdministrationView"/><Field name="shownMessage"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpEnrolmentPanel"/><Field name="shownMessage"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpSecondFactor"/><Field name="complete"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpSecondFactor"/><Field name="reportFailure"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpSecondFactor"/><Field name="switchTo"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpStepUpDialog"/><Field name="onCancelled"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpStepUpDialog"/><Field name="onSatisfied"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpStepUpForm"/><Field name="onLockedOut"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.totp.vaadin.TotpStepUpForm"/><Field name="onSatisfied"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies"/><Method name="trust"/><Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies"/><Method name="verifyAssertion"/><Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies"/><Method name="verifyRegistration"/><Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.WebAuthnCeremonies$ParsedAssertion"/><Method name="signCount"/><Bug pattern="NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.WebAuthnConfiguration"/><Method name="&lt;clinit&gt;"/><Bug pattern="REDOS"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.rest.WebAuthnRestHandler$Builder"/><Method name="&lt;init&gt;"/><Bug pattern="RV_RETURN_VALUE_IGNORED_INFERRED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyAdministrationView"/><Field name="requirement"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyLoginSupport"/><Field name="shown"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyLoginSupport"/><Field name="navigateToApp"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeySecondFactor"/><Field name="shown"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeySecondFactor"/><Field name="complete"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.StepUpDialog"/><Field name="shown"/><Bug pattern="SE_BAD_FIELD"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.StepUpDialog"/><Field name="onCancelled"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
+  <Match><Class name="eu.jsentinel.jcustos.webauthn.vaadin.StepUpDialog"/><Field name="onSatisfied"/><Bug pattern="SE_TRANSIENT_FIELD_NOT_RESTORED"/></Match>
 </FindBugsFilter>

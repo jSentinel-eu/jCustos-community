@@ -67,6 +67,10 @@ jobs:
         # the helper scripts, unzip and curl for the Maven wrapper. Without
         # unzip the wrapper falls back to the .tar.gz distribution, which the
         # pinned checksum rightly rejects.
+        # The gate's consumer stage also probes with Maven 3.9 (JCUSTOS_MAVEN3,
+        # or mvn on the PATH if it is a 3.9). The image has none, so that stage
+        # reports WARN here. TODO (maintainer): provide a checksum-verified
+        # Maven 3.9 in the image and set JCUSTOS_MAVEN3 (SA44).
         run: |
           set -eu
           apt-get update

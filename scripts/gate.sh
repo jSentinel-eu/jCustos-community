@@ -55,11 +55,26 @@
 #                    parent, so Maven itself does not tie it to the reactor)
 #   build            clean reactor build with all tests (mvnw clean verify)
 #   enforcer         the rules against vulnerable Jackson versions, foreign
-#                    repositories, unversioned plugins and mocking frameworks
-#                    ran in every module that inherits them
-#   sources          the build left every tracked file as it was (nine modules
-#                    still run license:update-file-header, which rewrites
-#                    sources instead of checking them)
+#                    repositories, unversioned plugins, mocking frameworks,
+#                    SNAPSHOT dependencies of a release and diverging
+#                    dependency versions ran in every module that inherits them
+#   sast             SpotBugs with FindSecBugs (-Pstatic-analysis) over the
+#                    library modules: every one of them ran the spotbugs-gate
+#                    check and none reported a finding that
+#                    config/spotbugs/spotbugs-exclude.xml does not name (SA44)
+#   consumer         a throw-away project that imports jCustos-bom and depends
+#                    on jCustos-core resolves against the artefacts installed
+#                    from this commit, with the Maven wrapper and with Maven
+#                    3.9; the BOM manages jCustos artefacts only, the published
+#                    parent names only the allowed repositories, and no Jackson
+#                    version below the enforcer floors arrives
+#                    (scripts/consumer-probe.py, SA44). WARN when a pre-release
+#                    arrives, when the two Maven versions resolve differently,
+#                    or when no Maven 3.9 is available
+#   sources          the build, the sast stage and the consumer install left
+#                    every tracked file as it was (nine modules still run
+#                    license:update-file-header, which rewrites sources instead
+#                    of checking them)
 #   frontend         informative: whether a demo ran npm, and whether a lockfile
 #                    is committed for it (the demos are not released; the
 #                    release scripts leave them out)
@@ -81,6 +96,11 @@
 #
 #   JCUSTOS_GATE_DIR        Directory for the logs (default: a new temporary
 #                           directory, printed at the start).
+#   JCUSTOS_MAVEN3          Maven 3.9 command for the consumer stage (default:
+#                           mvn on the PATH, if it is a 3.9).
+#   JCUSTOS_PROBE_TAIL      Local repository the consumer stage reads
+#                           third-party artefacts from (default:
+#                           $HOME/.m2/repository, where the build put them).
 #
 # Exit codes:
 #   0   every required stage passed
@@ -313,7 +333,8 @@ begin enforcer
 expected=$(($(printf '%s\n%s\n' "$LIBRARIES" "$(jc_reactor demos)" | grep -c .)))
 problems=0
 DETAIL=""
-for rule in ban-vulnerable-jackson enforce-repository-hygiene ban-mocking-frameworks; do
+for rule in ban-vulnerable-jackson enforce-repository-hygiene ban-mocking-frameworks \
+  enforce-release-dependencies enforce-dependency-convergence; do
   ran=$(grep -c -E "^\[INFO\] --- enforcer:[^ ]+:enforce \($rule\) @ " "$GATE_DIR/build.log")
   DETAIL="$DETAIL$rule $ran, "
   [ "$ran" -ge "$expected" ] || problems=$((problems + 1))
@@ -327,15 +348,76 @@ else
   record enforcer FAIL "$DETAIL"
 fi
 
+# --- sast ----------------------------------------------------------------------
+begin sast
+# SA44 (CWE-1053): the static-analysis profile existed, but nothing ran it, and 48 findings
+# had accumulated unnoticed when this stage was added. The library modules only: the demos
+# are not released. Runs after the build, so it compiles nothing new.
+SAST_MODULES=$(printf '%s\n' $LIBRARIES | grep -v -x "$JC_BOM_ARTIFACT" | paste -sd, -)
+SAST_EXPECTED=$(printf '%s\n' $LIBRARIES | grep -v -x "$JC_BOM_ARTIFACT" | grep -c .)
+SAST=(./mvnw -B -fae)
+[ "$OFFLINE" = true ] && SAST+=(-o)
+SAST+=(-Pstatic-analysis -DskipTests -pl "$SAST_MODULES" verify)
+jc_say "./mvnw -B -fae -Pstatic-analysis -DskipTests -pl <$SAST_EXPECTED library modules> verify   (log: $GATE_DIR/sast.log)"
+"${SAST[@]}" >"$GATE_DIR/sast.log" 2>&1
+SAST_STATUS=$?
+sast_ran=$(grep -c -E '^\[INFO\] --- spotbugs:[^ ]+:check \(spotbugs-gate\) @ ' "$GATE_DIR/sast.log")
+sast_findings=$(grep -c -E '^\[ERROR\] (High|Medium|Low): ' "$GATE_DIR/sast.log")
+if [ "$SAST_STATUS" = 0 ] && [ "$sast_ran" -ge "$SAST_EXPECTED" ]; then
+  record sast PASS "spotbugs-gate ran in $sast_ran of $SAST_EXPECTED library modules, no finding outside config/spotbugs/spotbugs-exclude.xml"
+elif [ "$SAST_STATUS" = 0 ]; then
+  record sast FAIL "spotbugs-gate ran in $sast_ran of $SAST_EXPECTED library modules only"
+else
+  grep -E '^\[ERROR\] (High|Medium|Low): |^\[ERROR\] Failed to execute goal' "$GATE_DIR/sast.log" | head -40
+  record sast FAIL "mvnw ended with $SAST_STATUS; $sast_findings finding(s), see above"
+fi
+
+# --- consumer ------------------------------------------------------------------
+begin consumer
+# SA44 (remediation point 6): what a project that uses jCustos receives is decided by the
+# published POMs, not by the reactor. The artefacts are installed into a throw-away local
+# repository; third-party artefacts are read from the build's repository behind it.
+PROBE="$GATE_DIR/consumer-probe"
+rm -rf "$PROBE"
+mkdir -p "$PROBE"
+PROBE_TAIL="${JCUSTOS_PROBE_TAIL:-$HOME/.m2/repository}"
+PROBE_INSTALL=(./mvnw -B -q)
+[ "$OFFLINE" = true ] && PROBE_INSTALL+=(-o)
+PROBE_INSTALL+=("-Dmaven.repo.local=$PROBE/repo" "-Dmaven.repo.local.tail=$PROBE_TAIL"
+  -DskipTests -pl "$JC_BOM_ARTIFACT,jCustos-core" -am install)
+PROBE_MAVENS=(--maven "$JC_REPO_ROOT/mvnw")
+MAVEN3="${JCUSTOS_MAVEN3:-}"
+if [ -z "$MAVEN3" ] && command -v mvn >/dev/null 2>&1 && mvn -v 2>/dev/null | grep -q '^Apache Maven 3\.9\.'; then
+  MAVEN3=mvn
+fi
+[ -n "$MAVEN3" ] && PROBE_MAVENS+=(--maven "$MAVEN3")
+PROBE_ARGS=(--version "$VERSION" --repo "$PROBE/repo" --tail "$PROBE_TAIL" --work "$PROBE/work")
+[ "$OFFLINE" = true ] && PROBE_ARGS+=(--offline)
+if ! "${PROBE_INSTALL[@]}" >"$PROBE/install.log" 2>&1; then
+  tail -20 "$PROBE/install.log"
+  record consumer FAIL "installing jCustos-bom and jCustos-core into $PROBE/repo failed"
+else
+  python3 -I scripts/consumer-probe.py "${PROBE_ARGS[@]}" "${PROBE_MAVENS[@]}" | tee "$GATE_DIR/consumer.log"
+  probe_status=${PIPESTATUS[0]}
+  probe_detail="$(tail -1 "$GATE_DIR/consumer.log")"
+  [ -n "$MAVEN3" ] || probe_detail="$probe_detail; no Maven 3.9 found (set JCUSTOS_MAVEN3)"
+  case "$probe_status" in
+  0) if [ -n "$MAVEN3" ]; then record consumer PASS "$probe_detail"; else record consumer WARN "$probe_detail"; fi ;;
+  3) record consumer WARN "$probe_detail" ;;
+  1) record consumer FAIL "$probe_detail; see above" ;;
+  *) record consumer "NOT RUN" "$probe_detail" ;;
+  esac
+fi
+
 # --- sources -------------------------------------------------------------------
 begin sources
 git status --porcelain --untracked-files=all >"$GATE_DIR/tree-after.txt"
 git diff HEAD | shasum -a 256 >>"$GATE_DIR/tree-after.txt"
 if cmp -s "$GATE_DIR/tree-before.txt" "$GATE_DIR/tree-after.txt"; then
-  record sources PASS "the build changed no tracked file and left no untracked one"
+  record sources PASS "the build, the static analysis and the consumer install changed no tracked file and left no untracked one"
 else
   diff "$GATE_DIR/tree-before.txt" "$GATE_DIR/tree-after.txt" | head -20
-  record sources FAIL "the build modified the working tree (git status before and after differ)"
+  record sources FAIL "the build, the static analysis or the consumer install modified the working tree (git status before and after differ)"
 fi
 
 # --- frontend (informative) ------------------------------------------------------

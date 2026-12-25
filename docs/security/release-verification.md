@@ -241,7 +241,12 @@ Three scripts. The two that publish have a `--dry-run` that performs every
 check and the whole build without signing, installing or uploading anything.
 
 1. `scripts/gate.sh` — the verification gate. Clean reactor build with all
-   tests, the enforcer rules, the BOM against the reactor, SBOM generation, an
+   tests, the enforcer rules (among them: no SNAPSHOT dependency in a release,
+   converging dependency versions), the BOM against the reactor, SpotBugs with
+   FindSecBugs over the library modules (stage `sast`; the accepted findings
+   are listed per class and method in `config/spotbugs/spotbugs-exclude.xml`),
+   a throw-away consumer project resolved against the freshly installed
+   artefacts with Maven 4 and Maven 3.9 (stage `consumer`), SBOM generation, an
    advisory scan of every third-party component against OSV, and optionally
    two builds compared byte for byte. It needs no credentials and changes
    nothing outside build directories. Exit code 0 means passed, 1 failed,

@@ -186,6 +186,18 @@ deploy.
 | Documentation | `README.md` names the fingerprint next to the dependency coordinates. `SECURITY.md` and `docs/security/release-verification.md` name the further places it is published: the README, the page `https://jsentinel.eu/docs/release-verification/` and, as its `Encryption` key, `https://jsentinel.eu/.well-known/security.txt` (RFC 9116). The website is not part of the repository; the release scripts cannot check it. |
 | Tests | `scripts/tests/test_security_policy.py` (now 24 tests, 48 in `scripts/tests`): the fingerprint in the grouping gpg prints, contiguous and in lower case passes; a document naming another key, only a fenced command line, a longer hex run, a fingerprint with one group missing and a policy without the key fail; both keys during a change of keys pass; a malformed `--release-key` and a call with neither `--version` nor `--release-key` are usage errors. All of them fail against the script of 00.86.00. |
 
+### The gate runs the static analysis and probes a consumer (SA44, decision SA44-D1)
+
+| Area | Change |
+|---|---|
+| Stage `sast` of `scripts/gate.sh` (CWE-1053) | The SpotBugs and FindSecBugs profile `static-analysis` existed since 00.76.10, but nothing ran it: on develop it reported 61 findings in 14 library modules. The gate now runs it over every library module after the build and fails when a module did not run the `spotbugs-gate` check or reports a finding that `config/spotbugs/spotbugs-exclude.xml` does not name. |
+| `config/spotbugs/spotbugs-exclude.xml` | `UNSAFE_HASH_EQUALS` is no longer excluded for every class. Each of its 13 hits was reviewed: the comparisons of a presented refresh-token hash with the stored one in `InMemoryRefreshTokenFamilyStore` (`consumeAndRotate`, `detectReuse`, `classify`, `Family.rotateTo`) now run in constant time (CWE-208); the remaining ones compare no presented value with a secret (the algorithm identifier of a PBKDF2 hash, the JWS algorithm name, the argument check that a successor does not reuse the old hash, the compare-and-set of the credential store) and are excluded per class and method with that reason, as are a linear failure-code pattern (`REDOS`) and the public calibration input of `VerificationCostFloor`. The 45 other findings present on develop are listed per class and method or field as an unreviewed baseline (SA44-D1, option a) and are open work: among them `AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE` in `StepUpGuard`, `NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE` in `WebAuthnCeremonies` and the `SE_*` findings of the Vaadin components. A new finding anywhere else breaks the gate. |
+| Filter and resource paths | The SpotBugs filter, the licence resolver and the Javadoc resources were addressed through `${maven.multiModuleProjectDirectory}`, which is the umbrella directory when the build starts there, so the filter was not found. They now use `${project.rootDirectory}`, the directory of the reactor's `.mvn`. |
+| Enforcer | Two executions in the parent: `enforce-release-dependencies` (`requireReleaseDeps`, only when the version is a release; covers the reactor's own modules and the parent) and `enforce-dependency-convergence` (`dependencyConvergence`, every module). The only divergence, JSpecify 1.0.1 against 1.0.0 (Vaadin Flow against Reactor), is settled with a pin in `<dependencyManagement>`. The gate's `enforcer` stage counts both. |
+| Stage `consumer` of `scripts/gate.sh`, `scripts/consumer-probe.py` (new) | Installs `jCustos-bom`, the parent and `jCustos-core` into a throw-away local repository and resolves a consumer that imports the BOM with the Maven wrapper and with Maven 3.9 (`JCUSTOS_MAVEN3`, or `mvn` on the PATH). It fails when the BOM manages a third-party artefact, imports another BOM or has a parent, when the published parent names a repository other than Maven Central and `repo.jsentinel.eu` or enables snapshots, when the consumer does not resolve, or when a Jackson version below the floors of `ban-vulnerable-jackson` arrives. Pre-releases and versions that the two Maven generations resolve differently are reported as WARN. The first run reports one: with Maven 3.9 a consumer of `jCustos-core` receives `org.slf4j:slf4j-simple:2.1.0-alpha1` (Maven 4: 2.0.17) at compile scope, through `com.svenruppert:core`; to be settled in a follow-up item. |
+| Weekly update report | `version-number-rules.xml` is active again (`rulesUri`, also from the umbrella directory), so `versions:display-dependency-updates` no longer proposes alpha, beta, milestone and release-candidate versions. `.forgejo/workflows/dependency-updates.yml` (new) runs the report weekly, informative, as the replacement for the Dependabot pull requests of the mirror; like `verify.yml` it has not run on a runner yet. |
+| Tests | `scripts/tests/test_consumer_probe.py` (17 tests, 65 in `scripts/tests`): a BOM with a foreign entry, an import or a parent, a foreign or look-alike repository host, a repository with snapshots, Jackson below a floor (also its release candidate) fail; pre-releases and divergent resolutions are reported; without a Maven command or installed artefacts the probe does not run. `InMemoryRefreshTokenFamilyStoreTest` checks that the constant-time comparison is as exact as `String#equals`, lone surrogates included. Checked by hand: removing one of the new exclude entries makes the `sast` stage fail; a release-versioned project below the parent that depends on a SNAPSHOT is refused by `requireReleaseDeps`; without the JSpecify pin `dependencyConvergence` fails in `jCustos-vaadin`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -218,6 +230,7 @@ maintainer's confirmation:
 | SA45-D1 (`dfeeb4f3`) | Which support windows does `SECURITY.md` state for 00.86.x, 00.85.x, 00.84.x and 00.83.x? | (a) The rule of 00.84.00 continued; no announced window is shortened |
 | SA45-D2 (`87cba0df`) | Does `sven@jsentinel.eu` stay the reporting address, or does a role address take over? | (a) `sven@jsentinel.eu` stays until a role address is set up and tested |
 | SA45-D3 (`1d9a34f2`) | How does `scripts/security-policy.py` check a critical-fix release of an older line? | (a) A maintenance mode read from the table: the release's line marked `critical fixes only`, exactly one newer line `supported`, no row beyond it; whether that newer line has been released is not checked (documented limit) |
+| SA44-D1 (`6a6a83ac`) | How does the static analysis become a blocking stage although the profile already reports findings on develop? | (a) Blocking stage; `UNSAFE_HASH_EQUALS` reviewed hit by hit, the other findings listed per class and method as an unreviewed baseline for a follow-up item |
 
 ## Upgrading
 
@@ -421,6 +434,12 @@ deploying, check:
 - **Release key in the published documents (SA42).** Whoever builds releases with a key of their own
   (`JCUSTOS_RELEASE_KEY_FINGERPRINT`) has to name that fingerprint in `SECURITY.md`, `README.md` and
   `docs/security/release-verification.md` as well; the release scripts refuse otherwise.
+- **Projects that inherit `jCustos-community-parent` (SA44), stricter build.** Consumers that only
+  import `jCustos-bom` or depend on the modules are not affected. A project that uses the community
+  parent as its own parent now runs `requireReleaseDeps` (its release builds fail on a SNAPSHOT
+  dependency) and `dependencyConvergence` (two paths asking for different versions of an artefact
+  fail the build; settle them with a pin in `<dependencyManagement>`), and inherits the pin of
+  `org.jspecify:jspecify` 1.0.1.
 - **Supported versions (SA45).** With 00.87.00 the line 00.87.x is the supported one; 00.86.x and
   00.85.x receive critical fixes only, each until three months after the release of its successor,
   00.84.x until 12 March 2027 and 00.83.x until 19 February 2027 (`SECURITY.md`). Plan the move to

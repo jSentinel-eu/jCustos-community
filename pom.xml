@@ -399,6 +399,16 @@
                 <artifactId>bcpkix-jdk18on</artifactId>
                 <version>${bouncycastle.version}</version>
             </dependency>
+            <!--
+              SA44 (dependencyConvergence): Vaadin Flow asks for JSpecify
+              1.0.1, Reactor (through vaadin-ai-core-flow) for 1.0.0.
+              Annotations only; the newer one is pinned.
+            -->
+            <dependency>
+                <groupId>org.jspecify</groupId>
+                <artifactId>jspecify</artifactId>
+                <version>1.0.1</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
@@ -443,7 +453,7 @@
                     <addSvnKeyWords>true</addSvnKeyWords>
                     <!-- The plugin ships no EUPL 1.2 template (only eupl_v1_1), so the
                          licence this project actually uses is defined here. -->
-                    <licenseResolver>file://${maven.multiModuleProjectDirectory}/src/license</licenseResolver>
+                    <licenseResolver>file://${project.rootDirectory}/src/license</licenseResolver>
                 </configuration>
                 <executions>
                     <execution>
@@ -591,6 +601,48 @@
                             <fail>true</fail>
                         </configuration>
                     </execution>
+                    <!--
+                      Security analysis 2026-11-10, SA44 (remediation point 2):
+                      a released artefact must not depend on a SNAPSHOT - its
+                      content would change under the consumer, and it cannot
+                      be reproduced. The rule only fires when the project
+                      version is a release, so development builds are not
+                      affected; it covers the reactor's own modules too,
+                      because in a release they carry the release version.
+                      dependencyConvergence fails when two paths of the
+                      dependency tree ask for different versions of the same
+                      artefact, which leaves the version a consumer gets to
+                      the order of the declarations. It applies to every
+                      module, demos included; a conflict is settled with a
+                      pin in <dependencyManagement> (see the JSpecify entry).
+                    -->
+                    <execution>
+                        <id>enforce-release-dependencies</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireReleaseDeps>
+                                    <onlyWhenRelease>true</onlyWhenRelease>
+                                    <message>A release must not depend on a SNAPSHOT version.</message>
+                                </requireReleaseDeps>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>enforce-dependency-convergence</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <dependencyConvergence/>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
 
@@ -598,7 +650,12 @@
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>versions-maven-plugin</artifactId>
                 <configuration>
-                    <!--                    <rulesUri>version-number-rules.xml</rulesUri>-->
+                    <!-- SA44 (remediation point 8): the weekly update report
+                         (.forgejo/workflows/dependency-updates.yml) leaves out
+                         alpha, beta, milestone and release-candidate versions.
+                         Resolved from the reactor root, so that it also works
+                         when the build starts in the umbrella directory. -->
+                    <rulesUri>file://${project.rootDirectory}/version-number-rules.xml</rulesUri>
                 </configuration>
             </plugin>
 
@@ -735,7 +792,7 @@
             <plugin>
                 <artifactId>maven-javadoc-plugin</artifactId>
                 <configuration>
-                    <javadocDirectory>${maven.multiModuleProjectDirectory}/docs/javadoc</javadocDirectory>
+                    <javadocDirectory>${project.rootDirectory}/docs/javadoc</javadocDirectory>
                     <addStylesheets>
                         <addStylesheet>jcustos.css</addStylesheet>
                     </addStylesheets>
@@ -946,7 +1003,7 @@
                             <effort>Max</effort>
                             <threshold>Medium</threshold>
                             <failOnError>true</failOnError>
-                            <excludeFilterFile>${maven.multiModuleProjectDirectory}/config/spotbugs/spotbugs-exclude.xml</excludeFilterFile>
+                            <excludeFilterFile>${project.rootDirectory}/config/spotbugs/spotbugs-exclude.xml</excludeFilterFile>
                             <plugins>
                                 <plugin>
                                     <groupId>com.h3xstream.findsecbugs</groupId>

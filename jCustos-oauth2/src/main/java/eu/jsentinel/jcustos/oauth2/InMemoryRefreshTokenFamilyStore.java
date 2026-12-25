@@ -154,7 +154,7 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
       return RotationResult.REUSE_DETECTED;
     }
     Family family = families.get(familyId);
-    if (family != null && family.current.equals(presentedHash)) {
+    if (family != null && sameHash(family.current, presentedHash)) {
       family.rotateTo(newHash);
       return RotationResult.ROTATED;
     }
@@ -171,7 +171,7 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
       return RotationResult.REUSE_DETECTED;
     }
     Family family = families.get(familyId);
-    if (family != null && family.current.equals(presentedHash)) {
+    if (family != null && sameHash(family.current, presentedHash)) {
       return RotationResult.ROTATED; // current — safe to forward, no rotation yet
     }
     // an already-rotated or unknown token was replayed — revoke before the AS call
@@ -207,7 +207,7 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
     if (family == null) {
       return PresentedHash.UNKNOWN;
     }
-    if (family.current.equals(presentedHash)) {
+    if (sameHash(family.current, presentedHash)) {
       return PresentedHash.CURRENT;
     }
     if (family.rotatedAway(fingerprint(presentedHash))) {
@@ -240,6 +240,20 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
     }
   }
 
+  /**
+   * Compares a presented hash with a stored one in time that depends on the lengths only, not
+   * on the position of the first difference (SA44, CWE-208). Exact like {@link String#equals}:
+   * every UTF-16 unit is compared, so no two different strings are taken for the same hash.
+   */
+  static boolean sameHash(String stored, String presented) {
+    int difference = stored.length() ^ presented.length();
+    int common = Math.min(stored.length(), presented.length());
+    for (int i = 0; i < common; i++) {
+      difference |= stored.charAt(i) ^ presented.charAt(i);
+    }
+    return difference == 0;
+  }
+
   /** The first eight bytes of the SHA-256 of {@code hash}: what the history keeps of an earlier hash. */
   private static long fingerprint(String hash) {
     try {
@@ -264,7 +278,7 @@ public final class InMemoryRefreshTokenFamilyStore implements RefreshTokenFamily
     }
 
     void rotateTo(String newHash) {
-      if (current.equals(newHash)) {
+      if (sameHash(current, newHash)) {
         return; // the authorisation server kept the token; nothing was rotated away
       }
       if (size == earlier.length) {
