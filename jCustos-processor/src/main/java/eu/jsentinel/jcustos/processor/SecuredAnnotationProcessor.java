@@ -52,6 +52,7 @@ import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
+import javax.lang.model.type.ExecutableType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.lang.model.util.ElementFilter;
@@ -70,6 +71,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -230,6 +232,22 @@ import java.util.stream.Stream;
  * wrapper has been written, and names the wrapper actually written, so a
  * {@code @ProxyName} or suffix is reflected as well.
  *
+ * <p><strong>SC021 (CWE-862, CWE-696).</strong> The wrapper is generated from the members
+ * the {@code @Secured} class has in the round in which it is processed, and it cannot be
+ * generated a second time. Lombok inserts members into a class while annotations are being
+ * processed: {@code @Getter}, {@code @Setter}, {@code @Data} and their kin in the same round,
+ * which is too late for this processor when Lombok runs after it;
+ * {@code @lombok.experimental.Delegate} in a later round, in every order. A method inserted
+ * after the wrapper was written is inherited by the wrapper without a guard. Since 00.87.00
+ * every wrapper is checked again in each later round
+ * and before the wrapper index is written: a public, overridable instance method whose erased
+ * signature the wrapper does not override fails the compilation with
+ * {@code processing/method-added-after-wrapper}, or with {@code processing/method-not-wrapped}
+ * when it was present but left out by the base processor; such a class gets no index row. Put
+ * {@code lombok} before {@code jCustos-processor} in {@code <annotationProcessorPaths>}, and do
+ * not use {@code @Delegate} on a {@code @Secured} class - write the delegating methods out, or
+ * protect an interface through {@code SecuredProxy.wrap(...)}.
+ *
  * <p>The generated class carries
  * {@code @GeneratedByProxyBuilder(...)} and
  * {@code @DelegatesTo(...)} from the {@code proxybuilder-annotations}
@@ -256,6 +274,12 @@ public final class SecuredAnnotationProcessor
   // SB44 (CWE-862, CWE-636): the wrapper source could not be written, so another class of its
   // name would be compiled in its place.
   private static final String DIAG_WRAPPER_NOT_WRITTEN = "processing/wrapper-not-written";
+  // SC021 (CWE-862, CWE-696): a public, overridable method of the @Secured class that the
+  // written wrapper does not override - one another processor such as Lombok added after the
+  // wrapper had been generated, and one the base processor left out although it was present.
+  private static final String DIAG_METHOD_ADDED_AFTER_WRAPPER =
+      "processing/method-added-after-wrapper";
+  private static final String DIAG_METHOD_NOT_WRAPPED = "processing/method-not-wrapped";
   private static final String GENERATED_MARKER =
       "com.svenruppert.proxybuilder.annotations.GeneratedByProxyBuilder";
   private static final String GENERATED_MARKER_PROCESSOR = "processor";
@@ -315,6 +339,22 @@ public final class SecuredAnnotationProcessor
   /** Number of guard-method fields added to the wrapper currently being generated. */
   private int guardMethodCount;
 
+  /**
+   * SC021: the erased signatures of the methods the wrapper currently being generated
+   * overrides; they enter {@link #writtenWrappers} when the wrapper has been written.
+   */
+  private List<String> currentWrappedSignatures = new ArrayList<>();
+
+  /**
+   * SC021: every wrapper written in this compilation, by source FQN. Only strings are kept:
+   * the JSR 269 specification does not promise that an element stays valid beyond its round,
+   * so the source class is resolved again by name in each later round.
+   */
+  private final Map<String, WrittenWrapper> writtenWrappers = new TreeMap<>();
+
+  /** SC021: the members of written wrappers' source classes already checked for coverage. */
+  private final Set<String> coverageChecked = new HashSet<>();
+
   /** Creates the processor. Loaded via {@code META-INF/services}. */
   public SecuredAnnotationProcessor() {
   }
@@ -324,9 +364,16 @@ public final class SecuredAnnotationProcessor
     return Secured.class;
   }
 
+  /**
+   * Generates the wrappers of this round, then (SC021) checks every wrapper written so far
+   * against the current members of its source class - in every round, and in the last one
+   * before the wrapper index is written, because another annotation processor such as Lombok
+   * may add members to a class after its wrapper has been generated.
+   */
   @Override
   public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
     final boolean claimed = super.process(annotations, roundEnv);
+    verifyWrittenWrappersStillCover();
     if (roundEnv.processingOver()) {
       writeIndex();
     }
@@ -342,6 +389,7 @@ public final class SecuredAnnotationProcessor
     // that index entries can be attributed to it later.
     currentSourceFqn = typeElement.getQualifiedName().toString();
     currentGuardedMethods = new ArrayList<>();
+    currentWrappedSignatures = new ArrayList<>();
     guardMethodCount = 0;
     // R031: a class carrying more than one security annotation is a configuration
     // error — the dropped constraint would otherwise be silently unenforced.
@@ -366,6 +414,8 @@ public final class SecuredAnnotationProcessor
     if (guarded && currentSourceFqn != null && !currentGuardedMethods.contains(methodName)) {
       currentGuardedMethods.add(methodName);
     }
+    // SC021: the signature, not the name, decides whether an overload is covered.
+    currentWrappedSignatures.add(signatureKey(typeElementTargetClass, methodElement));
 
     String paramList = methodElement.getParameters().stream()
         .map(p -> p.getSimpleName().toString())
@@ -432,6 +482,8 @@ public final class SecuredAnnotationProcessor
       sourceByWrittenWrapper.put(wrapperFqn, sourceFqn);
       unwrittenSources.remove(sourceFqn);
       indexBySource.put(sourceFqn, new IndexEntry(wrapperFqn, List.copyOf(currentGuardedMethods)));
+      writtenWrappers.put(sourceFqn, new WrittenWrapper(wrapperFqn,
+          Set.copyOf(currentWrappedSignatures), memberKeys(source)));
     }
     return Optional.of(typeSpec);
   }
@@ -512,6 +564,131 @@ public final class SecuredAnnotationProcessor
       unwrittenSources.add(sourceFqn);
     }
     return Optional.empty();
+  }
+
+  /**
+   * SC021 (CWE-862, CWE-696): checks every wrapper written in this compilation against the
+   * current members of its source class. The proxybuilder base processor generates a wrapper
+   * in the round in which the {@code @Secured} class is a root element, from the members the
+   * class has at that moment, and the javac filer refuses to create the same source twice, so
+   * the wrapper cannot be regenerated. Lombok and similar processors insert members into a
+   * class during annotation processing - {@code @Getter}, {@code @Setter} and {@code @Data}
+   * in the same round, {@code @Delegate} in a later one. Such a method is inherited by the
+   * wrapper without an override and runs for every caller, while {@code SecuredProxy} and
+   * {@code JCustosEnforcer.enforce} guard it.
+   *
+   * <p>Each public, overridable instance method of the type closure whose erased signature
+   * the wrapper does not override is a compile error: one added after the wrapper had been
+   * written is {@code processing/method-added-after-wrapper}, one that was present but left
+   * out by the base processor {@code processing/method-not-wrapped}. A method added later that
+   * the wrapper would not override anyway (excluded, protected, final ...) goes through the
+   * same checks as a written one - an unenforceable restriction, a restriction composed too
+   * deeply, one that is not retained at run time, or the deny-by-default warning. A source
+   * class with such an error loses its row in the wrapper index. Each member is checked once.
+   */
+  private void verifyWrittenWrappersStillCover() {
+    for (Map.Entry<String, WrittenWrapper> entry : writtenWrappers.entrySet()) {
+      String sourceFqn = entry.getKey();
+      TypeElement securedType = elementUtils.getTypeElement(sourceFqn);
+      if (securedType == null) {
+        continue;
+      }
+      if (!coversCurrentMembers(sourceFqn, securedType, entry.getValue())) {
+        indexBySource.remove(sourceFqn);
+        unwrittenSources.add(sourceFqn);
+      }
+    }
+  }
+
+  /**
+   * SC021: compares the current members of {@code securedType} with what {@code written}
+   * overrides, reporting every member not checked before.
+   *
+   * @return {@code false} when a member was reported as an error
+   */
+  private boolean coversCurrentMembers(String sourceFqn,
+                                       TypeElement securedType,
+                                       WrittenWrapper written) {
+    Set<String> excludedNames = excludedMethodNames(securedType);
+    List<ExecutableElement> moreDerived = new ArrayList<>();
+    boolean covered = true;
+    for (TypeElement type : typeClosure(securedType)) {
+      for (ExecutableElement method : ElementFilter.methodsIn(type.getEnclosedElements())) {
+        boolean overridden = moreDerived.stream()
+            .anyMatch(derived -> elementUtils.overrides(derived, method, securedType));
+        moreDerived.add(method);
+        String memberKey = memberKey(type, securedType, method);
+        if (overridden || !coverageChecked.add(sourceFqn + "|" + memberKey)) {
+          continue;
+        }
+        boolean added = !written.membersAtWrite().contains(memberKey);
+        if (added) {
+          covered &= verifyNoNestedComposition(method);
+          covered &= verifyRuntimeRetained(method);
+        }
+        Optional<String> reason = notWrappedBecause(method, excludedNames);
+        if (reason.isPresent()) {
+          if (added) {
+            covered &= verifyLeftOutMethod(method, type, securedType, reason.get());
+          }
+          continue;
+        }
+        String signature = signatureKey(securedType, method);
+        if (written.wrappedSignatures().contains(signature)) {
+          continue;
+        }
+        covered = false;
+        String member = securedType.getSimpleName() + "#" + signature;
+        messager.printMessage(Diagnostic.Kind.ERROR, added
+                ? DIAG_METHOD_ADDED_AFTER_WRAPPER + ": " + member + " was added to the @Secured "
+                + "class after its wrapper " + written.wrapperFqn() + " had been generated "
+                + "(another annotation processor such as Lombok ran later); it would run "
+                + "unguarded. Put lombok before jCustos-processor in annotationProcessorPaths, "
+                + "and do not use @Delegate on @Secured classes."
+                : DIAG_METHOD_NOT_WRAPPED + ": " + member + " is public and overridable, but "
+                + "the generated wrapper " + written.wrapperFqn() + " does not override it (the "
+                + "proxybuilder base processor left it out, for example an overload whose "
+                + "parameter types differ only in the bounds of a type variable); it would run "
+                + "unguarded. Rename the overload, or guard the call explicitly through "
+                + "JCustosEnforcer.",
+            method);
+      }
+    }
+    return covered;
+  }
+
+  /**
+   * SC021: the key of {@code method} as a member of {@code securedType} - its name and the
+   * erased parameter types it has there, so that an inherited generic method and its
+   * override map to the same key, while overloads keep keys of their own.
+   */
+  private String signatureKey(TypeElement securedType, ExecutableElement method) {
+    List<? extends TypeMirror> parameterTypes;
+    try {
+      parameterTypes = ((ExecutableType) typeUtils.asMemberOf(
+          (DeclaredType) securedType.asType(), method)).getParameterTypes();
+    } catch (IllegalArgumentException | ClassCastException notAMember) {
+      parameterTypes = method.getParameters().stream().map(VariableElement::asType).toList();
+    }
+    return method.getSimpleName() + parameterTypes.stream()
+        .map(parameterType -> typeUtils.erasure(parameterType).toString())
+        .collect(Collectors.joining(",", "(", ")"));
+  }
+
+  /** SC021: the key of {@code method}, declared in {@code type}, among all members. */
+  private String memberKey(TypeElement type, TypeElement securedType, ExecutableElement method) {
+    return type.getQualifiedName() + "#" + signatureKey(securedType, method);
+  }
+
+  /** SC021: the keys of all methods of the type closure of {@code securedType}. */
+  private Set<String> memberKeys(TypeElement securedType) {
+    Set<String> keys = new HashSet<>();
+    for (TypeElement type : typeClosure(securedType)) {
+      for (ExecutableElement method : ElementFilter.methodsIn(type.getEnclosedElements())) {
+        keys.add(memberKey(type, securedType, method));
+      }
+    }
+    return Set.copyOf(keys);
   }
 
   /**
@@ -779,29 +956,42 @@ public final class SecuredAnnotationProcessor
           continue;
         }
         Optional<String> reason = notWrappedBecause(method, excludedNames);
-        if (reason.isEmpty()) {
-          continue;
+        if (reason.isPresent()) {
+          enforceable &= verifyLeftOutMethod(method, type, securedType, reason.get());
         }
-        List<Binding> restrictions = restrictionsOn(method);
-        if (!restrictions.isEmpty()) {
-          enforceable = false;
-          messager.printMessage(Diagnostic.Kind.ERROR,
-              DIAG_UNENFORCEABLE + ": " + restrictions.getFirst().display() + " on "
-                  + type.getSimpleName() + "#" + method.getSimpleName()
-                  + " cannot be enforced by the generated wrapper of "
-                  + securedType.getSimpleName() + " — the method " + reason.get()
-                  + ", and the wrapper overrides public, non-final, non-static "
-                  + "methods only, so the annotation would have no effect. Make the "
-                  + "method public and overridable, or remove the annotation and "
-                  + "guard the call explicitly through JCustosEnforcer.",
-              method);
-          continue;
-        }
-        enforceable &= verifyAppliedRestrictionIsWrapped(method, type, securedType,
-            reason.get());
       }
     }
     return enforceable;
+  }
+
+  /**
+   * JS-SEC-156 / XR06 for one method the wrapper does not override, for the reason
+   * {@code reason}: a restriction on the method itself, or one the run-time scanner applies
+   * to it, is a compile error; a public instance method without one a deny-by-default
+   * warning. Shared by the check before generation and (SC021) the check of members that
+   * appear after the wrapper has been written.
+   *
+   * @return {@code false} when a restriction applies that the wrapper cannot enforce
+   */
+  private boolean verifyLeftOutMethod(ExecutableElement method,
+                                      TypeElement type,
+                                      TypeElement securedType,
+                                      String reason) {
+    List<Binding> restrictions = restrictionsOn(method);
+    if (!restrictions.isEmpty()) {
+      messager.printMessage(Diagnostic.Kind.ERROR,
+          DIAG_UNENFORCEABLE + ": " + restrictions.getFirst().display() + " on "
+              + type.getSimpleName() + "#" + method.getSimpleName()
+              + " cannot be enforced by the generated wrapper of "
+              + securedType.getSimpleName() + " — the method " + reason
+              + ", and the wrapper overrides public, non-final, non-static "
+              + "methods only, so the annotation would have no effect. Make the "
+              + "method public and overridable, or remove the annotation and "
+              + "guard the call explicitly through JCustosEnforcer.",
+          method);
+      return false;
+    }
+    return verifyAppliedRestrictionIsWrapped(method, type, securedType, reason);
   }
 
   /**
@@ -1443,5 +1633,17 @@ public final class SecuredAnnotationProcessor
 
   /** One row of the wrapper index: the wrapper written for a source class and its guarded methods. */
   private record IndexEntry(String generatedFqn, List<String> methods) {
+  }
+
+  /**
+   * SC021: a wrapper written in this compilation.
+   *
+   * @param wrapperFqn        the name the wrapper was written with
+   * @param wrappedSignatures the {@linkplain #signatureKey signature keys} of the methods it overrides
+   * @param membersAtWrite    the {@linkplain #memberKey member keys} of the type closure of the
+   *                          source class when the wrapper was written
+   */
+  private record WrittenWrapper(String wrapperFqn, Set<String> wrappedSignatures,
+                                Set<String> membersAtWrite) {
   }
 }

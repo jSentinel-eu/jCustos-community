@@ -909,6 +909,11 @@ the Vaadin and REST adapters.
 - **Concrete class, no interface** → annotate with `@Secured`, add
   `jCustos-processor` to the `<annotationProcessorPaths>`, and
   instantiate the generated `<Type>Secured` subclass (compile-time).
+  With Lombok in the same module, list `lombok` **before**
+  `jCustos-processor`, and do not use `@lombok.experimental.Delegate` on
+  a `@Secured` class: since 00.87.00 (SC021) a public method that Lombok
+  adds after the wrapper was generated fails the build with
+  `processing/method-added-after-wrapper` instead of running unguarded.
 
 A complete runnable reference lives in `demo-standalone`: an
 interactive library-borrowing CLI with three demo users (seeded only

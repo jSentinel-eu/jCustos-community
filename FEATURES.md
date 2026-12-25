@@ -377,6 +377,23 @@ nicht `@Retention(RUNTIME)` trägt, und erzeugt keinen Wrapper. Bis dahin
 entstand ein Guard, der zur Laufzeit nichts sah, und der Wrapper-Index
 führte die Methode als geschützt.
 
+Seit **V00.87.00** (SC021, CWE-862, CWE-696) prüft der `@Secured`-Processor
+jeden geschriebenen Wrapper in jeder späteren Runde und vor dem Schreiben des
+Wrapper-Index erneut gegen die aktuellen Methoden der Quellklasse. Lombok fügt
+Methoden während der Annotationsverarbeitung ein (`@Getter`, `@Setter`,
+`@Data` in derselben Runde, `@lombok.experimental.Delegate` in einer späteren);
+eine öffentliche, überschreibbare Methode, die der Wrapper nicht überschreibt,
+bricht die Kompilierung mit `processing/method-added-after-wrapper` ab (bzw.
+mit `processing/method-not-wrapped`, wenn sie vorhanden war und vom
+Basisprozessor ausgelassen wurde), und die Klasse erhält keine Indexzeile.
+Bis dahin lief eine solche Methode für jeden Aufrufer ohne Prüfung, der Build
+blieb grün und der Index wies die Klasse als abgedeckt aus. Abhilfe: `lombok`
+in `<annotationProcessorPaths>` vor `jCustos-processor` stellen und
+`@Delegate` an `@Secured`-Klassen durch ausgeschriebene Delegationsmethoden
+ersetzen. Der `PropagateTokenProcessor` meldet dieselbe Lage als Warnung mit
+demselben Schlüssel (Entscheidung SC021-D2), weil eine fehlende
+Token-Weitergabe fail-closed endet.
+
 ---
 
 ## 4. Built-in Evaluatoren

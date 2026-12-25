@@ -45,6 +45,9 @@
          published, so the 00.11.00 pin only resolved from a local repository. -->
     <proxybuilder.version>00.11.01</proxybuilder.version>
     <compile-testing.version>0.21.0</compile-testing.version>
+    <!-- SC021: the late-member tests run the real Lombok processor before and after
+         jCustos-processor. Test scope only. -->
+    <lombok.version>1.18.42</lombok.version>
   </properties>
 
   <dependencies>
@@ -92,6 +95,17 @@
       <groupId>com.google.testing.compile</groupId>
       <artifactId>compile-testing</artifactId>
       <version>${compile-testing.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!--
+      SC021: Lombok inserts members into a @Secured class while annotations are
+      processed; SecuredLateMemberProcessorTest compiles with the real Lombok
+      processor to show that such members fail the build. Test scope only.
+    -->
+    <dependency>
+      <groupId>org.projectlombok</groupId>
+      <artifactId>lombok</artifactId>
+      <version>${lombok.version}</version>
       <scope>test</scope>
     </dependency>
   </dependencies>

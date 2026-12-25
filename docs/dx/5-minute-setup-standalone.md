@@ -153,6 +153,33 @@ for an indexed wrapper without the `@GeneratedByProxyBuilder` marker of
 `processor/wrapper-missing-guarded-methods` for a guarded method the
 wrapper does not declare (a stale wrapper of an earlier build).
 
+Since 00.87.00 (SC021) the processor checks every written wrapper again in
+each later round of the compilation. Lombok and similar processors insert
+methods into a class while annotations are being processed: `@Getter`,
+`@Setter` and `@Data` in the same round, `@lombok.experimental.Delegate` in
+a later one. A public, overridable method the wrapper does not override is
+the compile error `processing/method-added-after-wrapper` (or
+`processing/method-not-wrapped` when it was present but left out), and the
+class gets no row in the index. With Lombok, list it first:
+
+```xml
+<annotationProcessorPaths>
+  <path>
+    <groupId>org.projectlombok</groupId>
+    <artifactId>lombok</artifactId>
+    <version>${lombok.version}</version>
+  </path>
+  <path>
+    <groupId>eu.jsentinel</groupId>
+    <artifactId>jCustos-processor</artifactId>
+    <version>${jcustos.version}</version>
+  </path>
+</annotationProcessorPaths>
+```
+
+`@Delegate` on a `@Secured` class fails in every order; write the delegating
+methods out, or protect an interface through `SecuredProxy.wrap(...)`.
+
 ## STRICT mode
 
 `mode(STRICT)` breaks on the three V00.72-to-V00.73 promotions and the

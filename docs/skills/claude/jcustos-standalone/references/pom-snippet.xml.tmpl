@@ -30,6 +30,13 @@
 <plugin>
     <artifactId>maven-compiler-plugin</artifactId>
     <configuration>
+        <!--
+          SC021 (00.87.00): with Lombok in the module, add a lombok <path>
+          BEFORE jCustos-processor (when the module uses @Secured), and do not
+          put @lombok.experimental.Delegate on a @Secured class. A method Lombok
+          adds after the wrapper was generated fails the build with
+          processing/method-added-after-wrapper.
+        -->
         <annotationProcessorPaths>
             <path>
                 <groupId>eu.jsentinel</groupId>

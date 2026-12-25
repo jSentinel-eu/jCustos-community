@@ -98,6 +98,12 @@ restriction, no registered authentication service) writes `AccessDenied`
 with the reason `Misconfigured:<exception class>`. Sinks with a volume
 limit see more events than before.
 
+With Lombok in the same module, the `lombok` path goes **before**
+`jCustos-processor` in `<annotationProcessorPaths>`, and a `@Secured` class
+must not use `@lombok.experimental.Delegate`. Since 00.87.00 (SC021) a public
+method that Lombok adds after the wrapper was generated fails the build with
+`processing/method-added-after-wrapper` instead of running unguarded.
+
 ## Commands
 
 ```

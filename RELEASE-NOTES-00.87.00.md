@@ -564,6 +564,17 @@ deploy.
 | Docs | `README.md` (manual pattern with bind in `try` and remove in `finally`, background login), `FEATURES.md`, `docs/dx/5-minute-setup-standalone.md`, Javadoc of `StandaloneThreadPropagationContext`, `ThreadPropagationMode`, `ThreadPropagationBuilder` and `ThreadLocalSubjectStore`. |
 | Tests | `StandaloneThreadPropagationWorkerHygieneTest` (8, new; real `ThreadLocalSubjectStore`, the real `StandaloneLoginFlow` with `FakeAuthenticationService`, JDK executors, the raw pool reading the worker's state): a background login from an anonymous thread leaves the worker clean, a foreign worker entry is neither visible nor put back, an anonymous task does not see it, a logout inside a task stays effective, a token bound in a task leaves the slot empty, the worker is cleared without an `AuthenticationService`; direct and caller-runs executors keep the submitter's own entry. Against the former wrapper six of the eight fail. `StandaloneBootstrapContractTest.inheritOnSubmit_clearsThePooledWorkersBinding` replaces `inheritOnSubmit_restoresTheWorkersOwnBinding`, which pinned the faulty restore, and fails against the former wrapper; `StandaloneJCustosBootstrapTest.threadPropagation_inheritOnSubmit_clearsWorkerBinding` is renamed. |
 
+### A method added after the `@Secured` wrapper was generated fails the build (SC021, decisions SC021-D1 to SC021-D3)
+
+| Area | Change |
+|---|---|
+| `SecuredAnnotationProcessor` (`jCustos-processor`, CWE-862, CWE-696) | The wrapper is generated from the members the `@Secured` class has in the round in which it is processed, and the filer refuses to generate it twice. Lombok inserts members while annotations are being processed - `@Getter`, `@Setter`, `@Data` and their kin in the same round when it runs after `jCustos-processor`, `@lombok.experimental.Delegate` in a later round in every order. Such a method was inherited by the wrapper without a guard and ran for every caller, also under a class-level restriction, deny-by-default or a restriction set through `onMethod_`; the build stayed green and the wrapper index listed the class as covered. Every written wrapper is now checked again in each later round and before the index is written, by erased signature: a public, overridable instance method the wrapper does not override fails the build with `processing/method-added-after-wrapper`. A method added later that the wrapper would not override anyway (excluded, protected, final) goes through the checks of a written one: `processing/unenforceable-security-annotation` under a restriction, the deny-by-default warning without one, the retention and nesting checks. Each member is reported once; the class gets no row in the wrapper index. |
+| Overloads left out by the base processor (SC021-D3, option a) | The same check reports a public, overridable method that was present when the wrapper was generated but that the proxybuilder base processor left out - an overload whose parameter types print alike, such as `<T extends Number> T pick(T)` next to `<T extends CharSequence> T pick(T)` (SL125) - as `processing/method-not-wrapped`. Until now the second overload ran unguarded. |
+| `PropagateTokenProcessor` (`jCustos-propagation-processor`, CWE-696, SC021-D2, option b) | The same late check for `<Type>Propagating`: a public, non-final, non-static method added after the wrapper was written is reported as a `processing/method-added-after-wrapper` **warning**. Such a method runs without the propagated header, so the downstream call is refused (fail closed); the build continues. |
+| DX reader (SC021-D1, option b) | `WrapperIndexReader` is unchanged in this release; comparing the source class with the wrapper at run time needs a new index field for the deliberately excluded methods and is planned together with the signature-based index of SL125. |
+| Docs | Javadoc of `SecuredAnnotationProcessor`, `PropagateTokenProcessor` and `@Secured`; `README.md`, `FEATURES.md`, `docs/dx/5-minute-setup-standalone.md` (processor order with Lombok); the `pom-snippet.xml.tmpl` of the skills `jcustos-standalone`, `jcustos-rest` and `jcustos-vaadin` and `jcustos-standalone/SKILL.md`. |
+| Tests | `SecuredLateMemberProcessorTest` (8, new) and `PropagateTokenLateMemberProcessorTest` (3, new) compile with the real Lombok 1.18.42 processor (test scope) before and after the jCustos processors through the JDK compiler: Lombok after `jCustos-processor` with `@Setter` and `@Delegate` fails with both methods named and no index row; `@Delegate` fails with Lombok first as well; with Lombok first a `@Setter` is wrapped, indexed and refused for an anonymous caller (`AccessDeniedException`) while an `ADMIN` passes; `onMethod_` fails; a class without Lombok members compiles with an unchanged index row in both orders; an excluded Lombok setter is no late member, under a class-level restriction it is unenforceable; the SL125 overload fails with `processing/method-not-wrapped`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -637,6 +648,9 @@ maintainer's confirmation:
 | SC016-D1 (`c133e29c`) | In which tenant does the listener end pending sign-ins? | (a) `PendingSignInRetirer` has two abstract methods: the retirer's own tenant for a change without one, the tenant of the change otherwise |
 | SC016-D2 (`147e0ff7`) | How do the `SignIn` records of the REST handlers stay compatible after the new component `authenticatedAt`? | (a) A constructor with the three former arguments remains and sets `authenticatedAt` to the instant of construction; the handlers use the canonical one |
 | SC017-D1 (`e22c71ef`) | How does the propagating executor behave when no subject type can be resolved? | (a) It clears the shipped `ThreadLocalSubjectStore` on a worker before and after the task; documenting the precondition alone would fail open |
+| SC021-D1 (`17764969`) | Is the coverage check in the DX reader (an index field for excluded methods) part of SC021? | (b) No, planned together with the signature-based index of SL125; the processor check closes the gap for every new build |
+| SC021-D2 (`da465461`) | Does `PropagateTokenProcessor` report a method added after its wrapper as an error or a warning? | (b) A warning with the same key, because a missing header fails closed |
+| SC021-D3 (`d6808da8`) | Does the late check also report a method that was present but left out by the base processor (SL125)? | (a) Yes, as the error `processing/method-not-wrapped` |
 
 ## Upgrading
 
@@ -687,6 +701,18 @@ deploying, check:
   with a record pattern of three components must add the fourth; construction with three
   arguments still compiles. A custom `RefreshTokenStore` must compare the record's `createdAt` with
   its mark, as the contract has said since 00.84.00, never its own clock.
+- **Lombok and `@Secured` classes (SC021), behaviour change.** A module that runs Lombok after
+  `jCustos-processor`, or uses `@lombok.experimental.Delegate` on a `@Secured` class, no longer
+  builds: every public method Lombok adds after the wrapper was generated is reported with
+  `processing/method-added-after-wrapper`. Until now these methods ran unguarded on the wrapper.
+  List `lombok` before `jCustos-processor` in `<annotationProcessorPaths>` (with discovery through
+  the class path, put the Lombok jar first); replace `@Delegate` on a `@Secured` class with
+  written-out delegating methods, or protect an interface through `SecuredProxy.wrap(...)`. A
+  `@Secured` class with two overloads whose parameter types differ only in the bounds of a type
+  variable now fails with `processing/method-not-wrapped`; rename one of them or guard the call
+  through `JCustosEnforcer`. `jCustos-propagation-processor` reports a method added after its
+  wrapper as a warning with the same key; list Lombok first there as well. The public API is
+  unchanged.
 - **Pooled workers under `inheritOnSubmit()` (SC017), behaviour change.** A pooled thread no longer
   keeps an entry of its own after a task submitted through `StandaloneThreadPropagationContext.wrap`
   (with `.threadPropagation(t -> t.inheritOnSubmit())`): an application that binds a lasting

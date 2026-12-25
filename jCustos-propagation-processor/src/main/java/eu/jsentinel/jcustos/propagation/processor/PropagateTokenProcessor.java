@@ -25,15 +25,19 @@ import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.TypeMirror;
+import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
 import javax.tools.Diagnostic;
 import javax.tools.JavaFileObject;
 import java.io.IOException;
 import java.io.Writer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -66,15 +70,44 @@ import java.util.stream.Collectors;
  * <p>{@code final} / {@code private} / {@code static} methods annotated
  * {@code @PropagateToken} produce a compile error.
  *
+ * <p><strong>SC021 (CWE-696).</strong> The wrapper is generated from the methods the class
+ * declares in the round in which it is processed, and it cannot be generated a second time.
+ * Lombok inserts methods while annotations are being processed - {@code @Getter},
+ * {@code @Setter} and {@code @Data} in the same round, which is too late for this processor
+ * when Lombok runs after it, {@code @lombok.experimental.Delegate} in a later round. Such a
+ * method is
+ * inherited by the wrapper without an override, so it runs without the propagated header and
+ * the outbound call it makes is refused downstream. Since 00.87.00 every wrapper is checked
+ * again in each later round and in the last one: a public, non-final, non-static method of
+ * the class the wrapper does not override is reported as a
+ * {@code processing/method-added-after-wrapper} warning (decision SC021-D2: a warning, not an
+ * error, because the gap fails closed). Put {@code lombok} before
+ * {@code jCustos-propagation-processor} in {@code <annotationProcessorPaths>}.
+ *
  * @since 00.74.00
  */
 @SupportedAnnotationTypes("eu.jsentinel.jcustos.annotations.PropagateToken")
 @SupportedSourceVersion(SourceVersion.RELEASE_26)
 public final class PropagateTokenProcessor extends AbstractProcessor {
 
+  // SC021 (CWE-696): a public, overridable method that the written wrapper does not override.
+  private static final String DIAG_METHOD_ADDED_AFTER_WRAPPER =
+      "processing/method-added-after-wrapper";
+
   private Filer filer;
   private Messager messager;
   private Types types;
+  private Elements elements;
+
+  /**
+   * SC021: the erased signatures each wrapper written in this compilation overrides, by the
+   * name of its source class. Only strings are kept; the class is resolved again by name in
+   * each later round.
+   */
+  private final Map<String, WrittenWrapper> writtenWrappers = new TreeMap<>();
+
+  /** SC021: the late methods already reported, so later rounds do not repeat the warning. */
+  private final Set<String> reportedLateMethods = new HashSet<>();
 
   /** Required by {@link javax.annotation.processing.Processor}; the compiler instantiates it. */
   public PropagateTokenProcessor() {
@@ -86,14 +119,23 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
     this.filer = env.getFiler();
     this.messager = env.getMessager();
     this.types = env.getTypeUtils();
+    this.elements = env.getElementUtils();
   }
 
   @Override
   public boolean process(Set<? extends TypeElement> annotations,
                          RoundEnvironment roundEnv) {
-    if (annotations.isEmpty() || roundEnv.processingOver()) {
-      return false;
+    boolean claimed = !annotations.isEmpty() && !roundEnv.processingOver();
+    if (claimed) {
+      generate(annotations, roundEnv);
     }
+    // SC021: every round, the last one included - Lombok may add methods to a class after
+    // its wrapper was written.
+    verifyWrittenWrappersStillCover();
+    return claimed;
+  }
+
+  private void generate(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
 
     // Collect type-level targets: classes whose elements (class or
     // method) carry @PropagateToken. We always generate one wrapper
@@ -118,7 +160,42 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
             target);
       }
     }
-    return true;
+  }
+
+  /**
+   * SC021 (CWE-696): reports every public, non-final, non-static method a written wrapper's
+   * source class declares now, but the wrapper does not override - one that another processor
+   * such as Lombok added after the wrapper had been generated. Each method is reported once.
+   */
+  private void verifyWrittenWrappersStillCover() {
+    for (Map.Entry<String, WrittenWrapper> entry : writtenWrappers.entrySet()) {
+      TypeElement target = elements.getTypeElement(entry.getKey());
+      if (target == null) {
+        continue;
+      }
+      for (ExecutableElement method : overridableMethods(target)) {
+        String signature = signatureKey(method, types);
+        if (entry.getValue().overriddenSignatures().contains(signature)
+            || !reportedLateMethods.add(entry.getKey() + "#" + signature)) {
+          continue;
+        }
+        messager.printMessage(Diagnostic.Kind.WARNING,
+            DIAG_METHOD_ADDED_AFTER_WRAPPER + ": " + target.getSimpleName() + "#" + signature
+                + " was added to the class after its wrapper " + entry.getValue().wrapperFqn()
+                + " had been generated (another annotation processor such as Lombok ran "
+                + "later); the wrapper does not override it, so it runs without the "
+                + "propagated header. Put lombok before jCustos-propagation-processor in "
+                + "annotationProcessorPaths, and do not use @Delegate on such a class.",
+            method);
+      }
+    }
+  }
+
+  /** SC021: the name and the erased parameter types of {@code method}. */
+  private static String signatureKey(ExecutableElement method, Types types) {
+    return method.getSimpleName() + method.getParameters().stream()
+        .map(parameter -> types.erasure(parameter.asType()).toString())
+        .collect(Collectors.joining(",", "(", ")"));
   }
 
   /**
@@ -164,12 +241,18 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
     String generated = simpleName + "Propagating";
     String generatedFqn = packageName.isEmpty() ? generated : packageName + "." + generated;
     String sourceFqn = target.getQualifiedName().toString();
-    List<MethodSpec> methods = collectMethods(target);
+    List<ExecutableElement> overridden = overridableMethods(target);
+    List<MethodSpec> methods = overridden.stream()
+        .map(method -> MethodSpec.from(method, types))
+        .toList();
 
     JavaFileObject file = filer.createSourceFile(generatedFqn, target);
     try (Writer w = file.openWriter()) {
       writeSource(w, packageName, simpleName, generated, sourceFqn, methods);
     }
+    writtenWrappers.put(sourceFqn, new WrittenWrapper(generatedFqn, overridden.stream()
+        .map(method -> signatureKey(method, types))
+        .collect(Collectors.toUnmodifiableSet())));
   }
 
   private static String packageOf(TypeElement type) {
@@ -183,15 +266,14 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
   /**
    * @return public non-final non-static methods we need to override.
    */
-  private List<MethodSpec> collectMethods(TypeElement target) {
-    List<MethodSpec> methods = new ArrayList<>();
+  private static List<ExecutableElement> overridableMethods(TypeElement target) {
+    List<ExecutableElement> methods = new ArrayList<>();
     for (Element member : target.getEnclosedElements()) {
       if (member.getKind() != ElementKind.METHOD) continue;
       Set<Modifier> mods = member.getModifiers();
       if (!mods.contains(Modifier.PUBLIC)) continue;
       if (mods.contains(Modifier.FINAL) || mods.contains(Modifier.STATIC)) continue;
-      ExecutableElement m = (ExecutableElement) member;
-      methods.add(MethodSpec.from(m, types));
+      methods.add((ExecutableElement) member);
     }
     return methods;
   }
@@ -338,5 +420,14 @@ public final class PropagateTokenProcessor extends AbstractProcessor {
   }
 
   private record Param(String declaredType, String erasedClass, String name, boolean vararg) {
+  }
+
+  /**
+   * SC021: a wrapper written in this compilation.
+   *
+   * @param wrapperFqn           the name of the wrapper
+   * @param overriddenSignatures the name and erased parameter types of every method it overrides
+   */
+  private record WrittenWrapper(String wrapperFqn, Set<String> overriddenSignatures) {
   }
 }

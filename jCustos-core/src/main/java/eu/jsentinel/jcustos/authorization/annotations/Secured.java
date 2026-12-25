@@ -80,6 +80,17 @@ import static java.lang.annotation.ElementType.TYPE;
  *       {@code processing/unenforceable-security-annotation}.</li>
  *   <li>{@link Object} methods ({@code equals}, {@code hashCode},
  *       {@code toString}, {@code finalize}) are not wrapped.</li>
+ *   <li>SC021 (since 00.87.00): the wrapper is generated from the members the
+ *       class has when the processor sees it, and it cannot be generated again.
+ *       A public, overridable method that another annotation processor adds
+ *       later - Lombok's {@code @Getter}, {@code @Setter} or {@code @Data} when
+ *       Lombok runs after {@code jCustos-processor}, and
+ *       {@code @lombok.experimental.Delegate} in every order - raises the compile
+ *       error {@code processing/method-added-after-wrapper}; a method that was
+ *       present but left out by the generator raises
+ *       {@code processing/method-not-wrapped}. Put {@code lombok} before
+ *       {@code jCustos-processor} in {@code <annotationProcessorPaths>}, and
+ *       write delegating methods out instead of using {@code @Delegate}.</li>
  * </ul>
  */
 @Retention(RetentionPolicy.SOURCE)
