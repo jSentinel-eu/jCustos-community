@@ -1,5 +1,5 @@
 #
-# Copyright © 2018 Sven Ruppert (sven.ruppert@gmail.com)
+# Copyright © 2018 Sven Ruppert (contact@sven-ruppert.com)
 #
 # Licensed under the EUPL, Version 1.2 or - as soon they will be
 # approved by the European Commission - subsequent versions of the
@@ -12,20 +12,42 @@
 # every push and pull request to develop, and once a night so that a newly
 # published advisory turns the gate red without a commit.
 #
-# Status (security analysis 2026-11-10, SA44): this workflow has NOT run on a
-# runner yet and is not a required check. Until it is, the binding gate is
-# scripts/gate.sh run by the maintainer. Before relying on it, settle the
-# points marked TODO below on the Forgejo instance.
+# Status (security analysis 2026-11-10, SA44, and its follow-up SA44-F): this
+# workflow has NOT run on a runner yet and is not a required check. Until it
+# is, the binding gate is scripts/gate.sh run by the maintainer. What is left
+# for the Forgejo instance: register a runner and put its label into runs-on
+# (TODO below), and make the job "verify / gate" a required status check of
+# the protected branch develop. scripts/workflow-policy.py (stage preflight of
+# the gate) checks the rules of the design below on every run.
 #
 # Design:
-#   * No third-party action. Checkout is four git commands, the JDK comes with
+#   * No third-party action. Checkout is a few git commands, the JDK comes with
 #     the container image. An action is code from another repository that runs
 #     in the job; none is used, so none has to be pinned or reviewed.
-#   * No secrets. The job references no secret and does not use the automatic
-#     token: the repository is fetched anonymously. Maven runs without a
-#     settings.xml, so everything is resolved from Maven Central into an empty
-#     local repository; an artefact that only exists on a workstation or in a
-#     private registry breaks the build here.
+#   * No secret of the repository. The repositories on git.jsentinel.eu are
+#     not readable anonymously (checked 2026-12-25, decision SA44-F-D1), so
+#     the checkout step authenticates with the token Forgejo issues for the
+#     job (secrets.GITHUB_TOKEN). It is valid for the run only, but it is not
+#     read-only: Forgejo documents read-only access for pull requests from
+#     forks alone, so on a push the token can write to this repository. The
+#     checkout step hands it to git through GIT_CONFIG_* variables - not on a
+#     command line, not written to .git/config.
+#   * The job token in no other process. Forgejo also puts it into the
+#     environment of every step, as FORGEJO_TOKEN and GITHUB_TOKEN, whether
+#     the workflow names it or not. So every script begins with
+#     "unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN
+#     ACTIONS_ID_TOKEN_REQUEST_TOKEN", and a step that builds starts the build
+#     with exec: the step's shell keeps the environment it was started with,
+#     token included, in /proc/<pid>/environ, readable by every process of the
+#     same user, and exec replaces that shell. Maven plugins, annotation
+#     processors and the tests of a pull request are third-party code. What
+#     the runner itself keeps inside the job container is outside the
+#     workflow's control.
+#   * Maven runs without a settings.xml and resolves from the repositories the
+#     POMs name, repo.jsentinel.eu/releases first and Maven Central second,
+#     into the empty local repository of a fresh container; an artefact that
+#     only exists on a workstation or in a private registry breaks the build
+#     here.
 #   * Values of the event are read from the environment inside the scripts, not
 #     interpolated into them, so a branch name cannot become shell code.
 #   * The gate itself decides: exit code 0 passes, 1 (a stage failed) and
@@ -44,9 +66,9 @@ on:
   schedule:
     - cron: '17 3 * * *'
 
-# Forgejo Actions may not evaluate this key; it documents the intent and
-# applies on runners that do: the job needs to read the repository and nothing
-# else.
+# Forgejo Actions may not evaluate this key, so it does not limit the job
+# token; it documents the intent and applies on runners that do: the job needs
+# to read the repository and nothing else.
 permissions:
   contents: read
 
@@ -55,16 +77,19 @@ jobs:
     # TODO (maintainer): the label of the runner on git.jsentinel.eu.
     runs-on: docker
     container:
-      # JDK 26, the release the project builds with (jdk.version in pom.xml).
-      # TODO (maintainer): pin the image by digest (image@sha256:...). A tag can
-      # be moved. Neither the digest nor the existence of this tag was checked
-      # when this file was written (no access to the container registry).
-      image: eclipse-temurin:26-jdk
+      # JDK 26, the release the project builds with (jdk.version in pom.xml):
+      # Temurin 26.0.2.1+1 on Ubuntu 26.04 (resolute), linux/amd64 and arm64.
+      # Pinned by the digest of its image index, read from Docker Hub on
+      # 2026-12-25; a tag can be moved, a digest cannot. To update: resolve the
+      # new tag to its digest (docker buildx imagetools inspect <tag>) and
+      # replace both here and in the other workflows.
+      image: eclipse-temurin:26.0.2.1_1-jdk-resolute@sha256:f42e54e2560dea931cbe805510687fae97e64938e1751bd4bff6eeb8ae6c4944
     timeout-minutes: 60
     steps:
       - name: Install the tools the gate needs
         # git for the checkout and the gate's working-tree checks, python3 for
-        # the helper scripts, unzip and curl for the Maven wrapper. Without
+        # the helper scripts, perl for shasum, unzip and curl for the Maven
+        # wrapper. Without
         # unzip the wrapper falls back to the .tar.gz distribution, which the
         # pinned checksum rightly rejects.
         # The gate's consumer stage also probes with Maven 3.9 (JCUSTOS_MAVEN3,
@@ -72,23 +97,32 @@ jobs:
         # reports WARN here. TODO (maintainer): provide a checksum-verified
         # Maven 3.9 in the image and set JCUSTOS_MAVEN3 (SA44).
         run: |
+          unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
           set -eu
           apt-get update
-          apt-get install -y --no-install-recommends git python3 unzip curl ca-certificates
+          apt-get install -y --no-install-recommends git perl python3 unzip curl ca-certificates
 
       - name: Check out the commit
-        # Anonymous fetch: assumes the repository is readable without
-        # credentials on git.jsentinel.eu. TODO (maintainer): confirm; a private
-        # repository needs a read-only token here, which then is the job's only
-        # secret.
+        # The job token, named for this step only (decision SA44-F-D1); the
+        # script reads it as CHECKOUT_TOKEN, after the unset of the names the
+        # runner puts it under.
+        env:
+          CHECKOUT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
           set -eu
           git config --global --add safe.directory "$PWD"
           git init -q .
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          GIT_CONFIG_COUNT=1
+          GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git fetch -q --depth 1 origin "$GITHUB_REF"
           git checkout -q --detach FETCH_HEAD
           echo "checked out $(git rev-parse HEAD) for $GITHUB_REF (event commit $GITHUB_SHA)"
 
       - name: Verification gate
-        run: scripts/gate.sh --with-reproducibility
+        run: |
+          unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          exec scripts/gate.sh --with-reproducibility

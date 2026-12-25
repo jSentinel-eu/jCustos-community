@@ -13,8 +13,10 @@
 # commit has to pass before it is released (security analysis 2026-11-10,
 # SA44). It needs no credentials and changes nothing outside target
 # directories and its own log directory. .forgejo/workflows/verify.yml runs the
-# same script; until that workflow is a required check, this script, run by the
-# maintainer, is the binding gate.
+# same script on push, pull request and nightly; until a runner executes it as
+# a required check of develop, this script, run by the maintainer, is the
+# binding gate. Mutation testing is not a stage: scripts/mutation.sh, nightly
+# in .forgejo/workflows/mutation.yml.
 #
 # Stages, in this order; all of them run even if an earlier one fails:
 #
@@ -31,8 +33,14 @@
 #                    X-Forwarded-For line
 #                    (SB27), no tracked file is covered by .gitignore, every
 #                    Claude Code skill is written for the reactor's version
-#                    (scripts/install-skills.sh --check-versions, SB35).
-#                    Reports WARN while decisions
+#                    (scripts/install-skills.sh --check-versions, SB35), the
+#                    Forgejo workflows exist and keep their rules: no action,
+#                    images pinned by digest, read-only permissions, a timeout
+#                    per job, no expression in a script, the job token named
+#                    only in a step that does not build and unset at the start
+#                    of every script, the build started with exec
+#                    (scripts/workflow-policy.py, SA44-F). Reports WARN while
+#                    decisions
 #                    of the maintainer are still open in the published
 #                    documents (contact address, release key and so on)
 #   secrets          no tracked file carries a private key, an access token,
@@ -192,6 +200,12 @@ if [ "$(grep -c -E '^distributionSha256Sum=[0-9a-f]{64}$' .mvn/wrapper/maven-wra
   problems=$((problems + 1))
   jc_say ".mvn/wrapper/maven-wrapper.properties: distributionSha256Sum is missing or malformed"
 fi
+# SA44-F: the rules of the CI workflows, which a later edit could otherwise drop unnoticed.
+if ! python3 -I scripts/workflow-policy.py --require verify.yml --require mutation.yml \
+  --require dependency-updates.yml --allow-secret GITHUB_TOKEN >"$GATE_DIR/workflow-policy.log" 2>&1; then
+  problems=$((problems + 1))
+  cat "$GATE_DIR/workflow-policy.log"
+fi
 if [ -f SECURITY.md ]; then
   # SA45: the sections, and a supported-versions table that is current for this reactor's minor line.
   # SA42: SECURITY.md, README.md and the verification guide name the pinned release key.
@@ -225,7 +239,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}, workflows conform"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then

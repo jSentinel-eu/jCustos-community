@@ -527,7 +527,8 @@ production.
 ### Mutation coverage
 
 The parent POM pins `pitest-prod-classes` and `pitest-test-classes` to `eu.jsentinel.jcustos.*`
-(pitest-maven 1.25.5, two threads); reports land under `<module>/target/pit-reports/index.html`.
+(pitest-maven 1.31.0 from the parent `com.svenruppert:dependencies`, two threads); reports land
+under `<module>/target/pit-reports/index.html`.
 For a module with sibling dependencies, build them in the same reactor with `-am` and narrow
 `pitest-prod-classes` to the module's package, so the siblings finish without mutating anything:
 
@@ -539,6 +540,15 @@ For a module with sibling dependencies, build them in the same reactor with `-am
 Do not add `-DskipTests`: pitest-maven honours it and skips the run. A module whose tests need a system
 property hands it to PIT as `<jvmArgs>` (see `jCustos-processor/pom.xml`); PIT does not read
 Surefire's `systemPropertyVariables`.
+
+`scripts/mutation.sh [<module>...]` runs PIT over the given modules, by default every library
+module: it installs them without tests, runs `mutationCoverage` on each against its own classes
+and ends with `scripts/pit-summary.py`, one line per module. The summary fails when PIT mutated no
+class under `eu.jsentinel.` or a class outside it, so a PIT target that points at the wrong package
+can no longer pass silently, as it did until 00.84.00. The total decides: a module whose target
+alone is wrong does not fail the run, but a module with test sources in which PIT mutated no class
+is reported as a `WARN` line. `.forgejo/workflows/mutation.yml` runs the
+script once a night; it is not a required check.
 
 With 00.84.00 every library module was measured again: 32 modules, 8829 of 10736 mutations
 killed (82 %) — among them `jCustos-core` 83 %, `jCustos-vaadin` 84 %, `jCustos-rest` 95 %,

@@ -273,6 +273,15 @@ check and the whole build without signing, installing or uploading anything.
    check at any time; with `JCUSTOS_VERIFY_BASE_URL` it checks another
    repository, for example Maven Central.
 
+Before step 3 the maintainer also looks through the open Dependabot alerts of
+the GitHub mirror (`jSentinel-eu/jCustos-community`, tab *Security*). They are
+a second source next to the `advisories` stage, which asks OSV; an alert that
+OSV does not report is fixed on `develop` or, if it does not apply, dismissed
+on the mirror with the reason. Dependabot pull requests are switched off on
+the mirror: they cannot be merged there, and the weekly report
+`.forgejo/workflows/dependency-updates.yml` lists newer versions instead
+(decision SA44-F-D2).
+
 The order: step 3 for every release on the day it is made, step 2 for the
 monthly deploy to Central (at most one a month, after the maintainer's
 approval), for each release made since the previous one. The enterprise release
@@ -289,5 +298,15 @@ Not part of the process yet, and stated here so that nobody assumes it:
 - no entry in a transparency log, no Sigstore signature;
 - no SLSA or in-toto provenance attestation;
 - the gate runs on the maintainer's machine. `.forgejo/workflows/verify.yml`
-  runs the same script on push and pull request, but it is not a required
-  check yet.
+  runs the same script on push, pull request and nightly, but no runner
+  executes it yet and it is not a required check of `develop`. The workflow
+  uses no action and a container image pinned by digest, and names the job
+  token in the checkout step only. Forgejo puts that token into the
+  environment of every step as well, and on a push it can write to the
+  repository (Forgejo documents it as read-only for pull requests from forks
+  only), so every script begins by unsetting it and the build is started with
+  `exec`. `scripts/workflow-policy.py` (stage `preflight`) keeps it so. A pull
+  request can change the workflow itself: the policy then fails its gate, but
+  the changed workflow has already run, with the token Forgejo issues for that
+  pull request. Nightly mutation testing is
+  `.forgejo/workflows/mutation.yml` (`scripts/mutation.sh`), informative.

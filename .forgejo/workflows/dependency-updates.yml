@@ -16,17 +16,24 @@
 # the maintainer; the advisories stage of scripts/gate.sh (nightly in
 # verify.yml) is what fails when a used version has a published advisory.
 #
-# Status: like verify.yml, this workflow has NOT run on a runner yet. The
-# runner, its label and the image digest are settled in the follow-up item
-# SA44-Folge; until then, run the same command locally:
+# Status: like verify.yml, this workflow has NOT run on a runner yet; the
+# runner label is the one TODO left (security analysis follow-up SA44-F). Until
+# then, run the same command locally:
 #
 #   ./mvnw -B versions:display-dependency-updates versions:display-plugin-updates
+#
+# The Dependabot alerts of the GitHub mirror stay switched on as a second
+# source of advisories; its pull requests are switched off, and the open alerts
+# are looked through before every release (decision SA44-F-D2,
+# docs/security/release-verification.md).
 #
 # version-number-rules.xml (rulesUri in pom.xml) leaves out alpha, beta,
 # milestone and release-candidate versions.
 #
-# Design: as verify.yml - no third-party action, no secret, anonymous checkout,
-# values of the event read from the environment, not interpolated.
+# Design: as verify.yml - no third-party action, no secret of the repository,
+# the job token named in the checkout step only and unset at the start of
+# every script, the build started with exec, values of the event read from the
+# environment, not interpolated.
 
 name: dependency-updates
 
@@ -43,24 +50,35 @@ jobs:
     # TODO (maintainer): the label of the runner on git.jsentinel.eu (as in verify.yml).
     runs-on: docker
     container:
-      # TODO (maintainer): pin the image by digest, as in verify.yml.
-      image: eclipse-temurin:26-jdk
+      # The image of verify.yml, pinned by the same digest.
+      image: eclipse-temurin:26.0.2.1_1-jdk-resolute@sha256:f42e54e2560dea931cbe805510687fae97e64938e1751bd4bff6eeb8ae6c4944
     timeout-minutes: 30
     steps:
       - name: Install the tools the report needs
         run: |
+          unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
           set -eu
           apt-get update
           apt-get install -y --no-install-recommends git unzip curl ca-certificates
 
       - name: Check out the commit
+        # The job token, named for this step only (decision SA44-F-D1).
+        env:
+          CHECKOUT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
           set -eu
           git config --global --add safe.directory "$PWD"
           git init -q .
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          GIT_CONFIG_COUNT=1
+          GIT_CONFIG_KEY_0=http.extraHeader
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git fetch -q --depth 1 origin "$GITHUB_REF"
           git checkout -q --detach FETCH_HEAD
 
       - name: Newer dependency and plugin versions
-        run: ./mvnw -B versions:display-dependency-updates versions:display-plugin-updates
+        run: |
+          unset FORGEJO_TOKEN GITHUB_TOKEN GITEA_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          exec ./mvnw -B versions:display-dependency-updates versions:display-plugin-updates
