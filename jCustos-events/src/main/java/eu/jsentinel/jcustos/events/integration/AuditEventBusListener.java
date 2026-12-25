@@ -69,7 +69,9 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@link StoreBackedJCustosAuditService#tenant()} for that service (also
  *       when a {@link MultiFactorAuditBusBridge} wraps it, since 00.86.00), and
  *       {@link TenantId#DEFAULT} for any other implementation. Events of other
- *       tenants are dropped, counted and reported like unresolved events.
+ *       tenants are dropped, counted and reported like unresolved events. A
+ *       multi-tenant {@link MultiFactorAuditBusBridge} is refused (since 00.87.00,
+ *       SC022).
  *       <b>Behaviour change in 00.84.30:</b> until then these constructors
  *       recorded the events of every tenant in the one service.</li>
  * </ul>
@@ -114,6 +116,8 @@ public final class AuditEventBusListener
    * or {@link #forTenant(TenantId, JCustosAuditService)}.
    *
    * @param auditService the audit service; must not be {@code null}
+   * @throws IllegalArgumentException if {@code auditService} is a multi-tenant
+   *     {@link MultiFactorAuditBusBridge} (since 00.87.00, SC022)
    */
   public AuditEventBusListener(JCustosAuditService auditService) {
     this(auditService, new AuditEventMapper());
@@ -125,6 +129,8 @@ public final class AuditEventBusListener
    *
    * @param auditService the audit service; must not be {@code null}
    * @param mapper       the event mapper; must not be {@code null}
+   * @throws IllegalArgumentException if {@code auditService} is a multi-tenant
+   *     {@link MultiFactorAuditBusBridge} (since 00.87.00, SC022)
    */
   public AuditEventBusListener(JCustosAuditService auditService, AuditEventMapper mapper) {
     this(auditService, mapper, null);
@@ -222,6 +228,13 @@ public final class AuditEventBusListener
     // RF04: after MultiFactorAuditBusBridge.install(...) the resolver hands out the bridge. The
     // listener binds to the tenant of the service the bridge wraps, exactly as it did before the
     // bridge was installed; the bridge does not change which events reach the audit trail.
+    if (auditService instanceof MultiFactorAuditBusBridge bridge && bridge.isMultiTenant()) {
+      // SC022: a multi-tenant bridge serves every tenant; binding this listener to one of them
+      // would record the bus events of that tenant only, or of the wrong one
+      throw new IllegalArgumentException("events/audit-listener-multi-tenant: the audit service is"
+          + " a multi-tenant MultiFactorAuditBusBridge; wire AuditEventBusListener.resolving(...)"
+          + " or forTenant(...) instead of the single-service constructor");
+    }
     JCustosAuditService base = auditService instanceof MultiFactorAuditBusBridge bridge
         ? bridge.delegate()
         : auditService;

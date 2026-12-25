@@ -133,6 +133,9 @@ class EnrolmentLinkRedemptionTenantAuditTest {
         .map(MultiFactorAuditEvent.class::cast).toList();
     assertEquals(1, emergency.size());
     assertEquals("tenant-b", emergency.getFirst().auditFields().get("tenant"));
+    // SC022: every record of the redemption is published in the audit tenant scope of the link
+    shared.events.forEach(event -> assertEquals(Optional.of(TENANT_B), shared.tenantOf(event),
+        event.getClass().getSimpleName()));
   }
 
   @Test

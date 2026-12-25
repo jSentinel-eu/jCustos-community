@@ -24,7 +24,9 @@ package eu.jsentinel.jcustos.credential;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
@@ -47,9 +49,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -122,13 +127,34 @@ public final class CredentialTestKit {
         .build();
   }
 
-  /** Audit sink that keeps every event. */
+  /**
+   * Audit sink that keeps every event, and the {@link AuditTenant} scope that was current when
+   * it was published (SC022).
+   */
   public static final class RecordingAudit implements JCustosAuditService {
     public final List<AuditEvent> events = new CopyOnWriteArrayList<>();
+    /** {@link AuditTenant#current()} at each publish, by event identity. */
+    private final Map<AuditEvent, Optional<TenantId>> tenants =
+        Collections.synchronizedMap(new IdentityHashMap<>());
 
     @Override
     public void publish(AuditEvent event) {
+      tenants.put(event, AuditTenant.current());
       events.add(event);
+    }
+
+    /**
+     * The audit tenant the given event was published in.
+     *
+     * @param event a published event, compared by identity
+     * @return the tenant of its scope, or empty when it was published outside a scope
+     */
+    public Optional<TenantId> tenantOf(AuditEvent event) {
+      Optional<TenantId> tenant = tenants.get(event);
+      if (tenant == null) {
+        throw new IllegalArgumentException("not recorded: " + event);
+      }
+      return tenant;
     }
 
     @Override

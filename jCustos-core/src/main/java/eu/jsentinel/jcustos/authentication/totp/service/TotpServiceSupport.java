@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.authentication.totp.service;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
@@ -97,10 +98,13 @@ final class TotpServiceSupport {
     }
   }
 
-  /** Publishes an audit event; a failing sink is logged and never fails the flow. */
-  static void publish(Supplier<JCustosAuditService> audit, AuditEvent event) {
+  /**
+   * Publishes an audit event inside the audit tenant scope of {@code tenant} ({@link AuditTenant},
+   * SC022); a failing sink is logged and never fails the flow.
+   */
+  static void publish(Supplier<JCustosAuditService> audit, TenantId tenant, AuditEvent event) {
     try {
-      audit.get().publish(event);
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       HasLogger.staticLogger().warn("totp/audit-failed: {} {}",
           event.getClass().getSimpleName(), sinkFailure.getClass().getName());

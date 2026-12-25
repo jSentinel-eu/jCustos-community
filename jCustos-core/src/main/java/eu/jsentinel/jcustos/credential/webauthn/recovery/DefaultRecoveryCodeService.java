@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.credential.webauthn.recovery;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RecoveryCodeRejected;
 import eu.jsentinel.jcustos.audit.RecoveryCodeUsed;
@@ -302,8 +303,8 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
     SingleUseTokenService.IssuedGeneration<RecoveryCodeRecord> codes = issued.getOrThrow();
     Instant at = codes.records().getFirst().issuedAt();
-    publish(new RecoveryCodesGenerated(at, subject.value(), codes.tokens().size(), generation,
-        null, freshSession.value()));
+    publish(tenant, new RecoveryCodesGenerated(at, subject.value(), codes.tokens().size(),
+        generation, null, freshSession.value()));
     return Result.success(new IssuedRecoveryCodes(codes.tokens(), generation, at));
   }
 
@@ -328,7 +329,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
     switch (admission) {
       case SignInPathDecision.LockedOut lockedOut -> {
-        reject(subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
+        reject(tenant, subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
         return Result.failure(new RecoveryCodeError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused refused -> {
@@ -352,7 +353,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
     if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
       giveBack(attempt);
-      reject(subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
+      reject(tenant, subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
       return Result.failure(new RecoveryCodeError.Throttled(deferred.retryAfter()));
     }
     try (CredentialCheckGate.Admission.Entered permit =
@@ -381,7 +382,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
       return Result.failure(new RecoveryCodeError.Unavailable());
     }
     if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
-      reject(subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
+      reject(tenant, subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
       return Result.failure(new RecoveryCodeError.Throttled(deferred.retryAfter()));
     }
     try (CredentialCheckGate.Admission.Entered permit =
@@ -393,7 +394,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
           checkFailure.getClass().getName());
       return Result.failure(new RecoveryCodeError.Unavailable());
     }
-    reject(subject, RecoveryCodeRejected.Reason.ACCOUNT_REFUSED, attempt);
+    reject(tenant, subject, RecoveryCodeRejected.Reason.ACCOUNT_REFUSED, attempt);
     return Result.failure(new RecoveryCodeError.Rejected());
   }
 
@@ -432,7 +433,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
       if (!allowed.getOrThrow()) {
         // the same single KDF run as for a code of an allowed account (CWE-208)
         absorb(owner, code);
-        return refuse(subject, RecoveryCodeRejected.Reason.NOT_ALLOWED, attempt);
+        return refuse(tenant, subject, RecoveryCodeRejected.Reason.NOT_ALLOWED, attempt);
       }
       redeemed = tokens.redeemFor(owner, code);
     } catch (RuntimeException checkFailure) {
@@ -444,7 +445,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
     if (redeemed instanceof Result.Failure<RecoveryCodeRecord,
         RedeemRefusal<RecoveryCodeRecord>> refused) {
-      return refuse(subject, reasonOf(refused.error()), attempt);
+      return refuse(tenant, subject, reasonOf(refused.error()), attempt);
     }
     RecoveryCodeRecord record = redeemed.getOrThrow();
     SignInPathDecision confirmed;
@@ -460,11 +461,11 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     // the code is consumed either way: a sign-in refused at this point fails closed
     switch (confirmed) {
       case SignInPathDecision.LockedOut lockedOut -> {
-        reject(subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
+        reject(tenant, subject, RecoveryCodeRejected.Reason.THROTTLED, attempt);
         return Result.failure(new RecoveryCodeError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused refusedAccount -> {
-        reject(subject, RecoveryCodeRejected.Reason.ACCOUNT_REFUSED, attempt);
+        reject(tenant, subject, RecoveryCodeRejected.Reason.ACCOUNT_REFUSED, attempt);
         return Result.failure(new RecoveryCodeError.Rejected());
       }
       case SignInPathDecision.AccountUndecidable undecidable -> {
@@ -476,7 +477,7 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
     Instant at = clock.instant();
     int remaining = remainingAfterRedemption(owner);
-    publish(new RecoveryCodeUsed(at, subject.value(), record.generation(), remaining,
+    publish(tenant, new RecoveryCodeUsed(at, subject.value(), record.generation(), remaining,
         attempt.sessionId()));
     return Result.success(new RecoveryRedemption(tenant, subject, record.generation(), remaining,
         AuthenticationProof.recoveryCode(at)));
@@ -546,7 +547,8 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
   }
 
   /** Counts a refused code on the path, audits it and answers {@link RecoveryCodeError.Rejected}. */
-  private Result<RecoveryRedemption, RecoveryCodeError> refuse(SubjectId subject,
+  private Result<RecoveryRedemption, RecoveryCodeError> refuse(TenantId tenant,
+                                                               SubjectId subject,
                                                                RecoveryCodeRejected.Reason reason,
                                                                LoginAttemptContext attempt) {
     try {
@@ -556,13 +558,13 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
       logger().warn("recovery-code/counter-failed: the failure could not be counted: {}",
           counterFailure.getClass().getName());
     }
-    reject(subject, reason, attempt);
+    reject(tenant, subject, reason, attempt);
     return Result.failure(new RecoveryCodeError.Rejected());
   }
 
-  private void reject(SubjectId subject, RecoveryCodeRejected.Reason reason,
+  private void reject(TenantId tenant, SubjectId subject, RecoveryCodeRejected.Reason reason,
                       LoginAttemptContext attempt) {
-    publish(new RecoveryCodeRejected(clock.instant(), subject.value(), reason,
+    publish(tenant, new RecoveryCodeRejected(clock.instant(), subject.value(), reason,
         attempt.sessionId()));
   }
 
@@ -576,9 +578,10 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
     }
   }
 
-  private void publish(AuditEvent event) {
+  private void publish(TenantId tenant, AuditEvent event) {
     try {
-      audit.get().publish(event);
+      // SC022: the record carries the tenant of the account to consumers such as the bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("recovery-code/audit-failed: {} {}", event.getClass().getSimpleName(),
           sinkFailure.getClass().getName());

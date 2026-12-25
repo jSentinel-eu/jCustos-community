@@ -28,7 +28,9 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
  * the command acts in - the integrity chain included, and carry the tenant in their field
  * {@code tenant} (SC011). They become {@code CRITICAL} events of the event bus once the host runs a bus
  * and has installed the audit-to-bus bridge of {@code jCustos-events}
- * ({@code MultiFactorAuditBusBridge.install(bus)}, with {@code jcustos.events.bus.enabled=true});
+ * ({@code MultiFactorAuditBusBridge.install(bus)}, or {@code installResolving(...)} with
+ * several tenants, with {@code jcustos.events.bus.enabled=true}; the command publishes inside
+ * the {@code AuditTenant} scope of its tenant, SC022);
  * without that bridge they reach no bus subscriber. This hook is for the channels the
  * application adds.
  *

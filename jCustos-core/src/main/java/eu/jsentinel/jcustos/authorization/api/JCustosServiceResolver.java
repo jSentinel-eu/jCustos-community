@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.authorization.api;
 
 import eu.jsentinel.jcustos.action.ActionAuthorizationService;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.CorrelationIdResolver;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
@@ -985,7 +986,9 @@ public final class JCustosServiceResolver {
    * <em>calling</em> thread still holds - its correlation scopes
    * ({@link AuditCorrelation#resetCurrentThread()}) and a header bound in
    * {@link OutboundHeaderContext} - so a test that leaves either behind does not
-   * hand it to the next test on the same thread. Other threads are not touched.
+   * hand it to the next test on the same thread. Since 00.87.00 (SC022) it also
+   * ends the audit tenant scopes of the calling thread
+   * ({@link AuditTenant#resetCurrentThread()}). Other threads are not touched.
    * <p>
    * Since 00.86.00 (S5a) it also removes the registered
    * {@link AuthenticationAssuranceLookups assurance lookups}, and (S9) the registered
@@ -1002,6 +1005,7 @@ public final class JCustosServiceResolver {
     DEFAULT.resetAll();
     CurrentSubject.resetResolverWarnings();
     AuditCorrelation.resetCurrentThread();
+    AuditTenant.resetCurrentThread();
     OutboundHeaderContext.clear();
     AuthenticationAssuranceLookups.reset();
     eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.clearRegistration();

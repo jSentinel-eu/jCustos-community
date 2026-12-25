@@ -45,9 +45,11 @@
  *       publish to and forwards every {@code MultiFactorAuditEvent} as its bus
  *       event (severity, correlation id, {@code SessionRef}), behind the same
  *       flag and failure-isolated. Install it with
- *       {@code MultiFactorAuditBusBridge.install(bus)} after the audit service
- *       is set; without one it refuses, so the {@code audit/noop-fallback}
- *       diagnostics stay visible.</li>
+ *       {@code MultiFactorAuditBusBridge.install(bus)} (one tenant) or, since
+ *       00.87.00, {@code installResolving(bus, MultiFactorTenantResolver.auditTenant())}
+ *       (several tenants, each record under the tenant of its account, SC022)
+ *       after the audit service is set; without one it refuses, so the
+ *       {@code audit/noop-fallback} diagnostics stay visible.</li>
  * </ul>
  *
  * <p>These live in {@code jCustos-events} rather than {@code jCustos-core}

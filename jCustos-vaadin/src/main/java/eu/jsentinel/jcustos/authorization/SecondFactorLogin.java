@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.WrappedSession;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
@@ -477,8 +478,9 @@ public final class SecondFactorLogin {
     } finally {
       session.unlock();
     }
-    publish(new SecondFactorFailedAfterPassword(event.timestamp(), event.subjectId(),
-        event.factor(), event.failureCode(), event.clientAddress(), sessionRef));
+    publish(expected.tenant(), new SecondFactorFailedAfterPassword(event.timestamp(),
+        event.subjectId(), event.factor(), event.failureCode(), event.clientAddress(),
+        sessionRef));
     return outcome;
   }
 
@@ -543,9 +545,9 @@ public final class SecondFactorLogin {
     String versionRefusal = versionRefusal(held);
     if (versionRefusal != null) {
       clearBoundIdentity();
-      publish(new SecondFactorFailedAfterPassword(now, held.state().subject().value(),
-          proof.method(), versionRefusal, VaadinClientAddress.current().orElse(null),
-          held.sessionRef()));
+      publish(held.state().tenant(), new SecondFactorFailedAfterPassword(now,
+          held.state().subject().value(), proof.method(), versionRefusal,
+          VaadinClientAddress.current().orElse(null), held.sessionRef()));
       return Result.failure(versionRefusal);
     }
     if (!bind(held)) {
@@ -763,10 +765,13 @@ public final class SecondFactorLogin {
     return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
   }
 
-  /** Publishes an audit event; a failing sink never changes the outcome. */
-  private static void publish(SecondFactorFailedAfterPassword event) {
+  /**
+   * Publishes an audit event inside the audit tenant scope of the account's tenant (SC022); a
+   * failing sink never changes the outcome.
+   */
+  private static void publish(TenantId tenant, SecondFactorFailedAfterPassword event) {
     try {
-      JCustosServiceResolver.securityAuditService().publish(event);
+      AuditTenant.run(tenant, () -> JCustosServiceResolver.securityAuditService().publish(event));
     } catch (RuntimeException auditFailure) {
       HasLogger.staticLogger().warn("The failed second factor could not be audited: {}",
           auditFailure.getClass().getName());

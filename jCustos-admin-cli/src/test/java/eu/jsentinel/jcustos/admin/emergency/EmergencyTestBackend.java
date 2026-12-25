@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.admin.emergency;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.MultiFactorAuditEvent;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
@@ -47,6 +48,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -104,10 +107,28 @@ public final class EmergencyTestBackend implements EmergencyAccessBackend {
   /** Audit service that keeps every record. */
   public static class RecordingAudit implements JCustosAuditService {
     public final List<AuditEvent> events = new CopyOnWriteArrayList<>();
+    /** {@link AuditTenant#current()} at each publish, by event identity (SC022). */
+    private final Map<AuditEvent, Optional<TenantId>> tenants =
+        Collections.synchronizedMap(new IdentityHashMap<>());
 
     @Override
     public void publish(AuditEvent event) {
+      tenants.put(event, AuditTenant.current());
       events.add(event);
+    }
+
+    /**
+     * The audit tenant scope {@code event} was published in.
+     *
+     * @param event a recorded event, compared by identity
+     * @return the tenant of the scope, or empty when it was published outside a scope
+     */
+    public Optional<TenantId> tenantOf(AuditEvent event) {
+      Optional<TenantId> tenant = tenants.get(event);
+      if (tenant == null) {
+        throw new AssertionError("not recorded: " + event.getClass().getSimpleName());
+      }
+      return tenant;
     }
 
     @Override

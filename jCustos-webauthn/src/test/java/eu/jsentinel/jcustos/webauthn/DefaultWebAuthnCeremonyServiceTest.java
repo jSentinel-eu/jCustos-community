@@ -22,6 +22,7 @@ import com.webauthn4j.test.TestAttestationUtil;
 import com.webauthn4j.test.authenticator.webauthn.PackedAuthenticator;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SecurityKeyRegistered;
 import eu.jsentinel.jcustos.audit.SecurityKeyRegistrationRejected;
@@ -84,7 +85,10 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -94,6 +98,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -456,6 +461,9 @@ class DefaultWebAuthnCeremonyServiceTest {
       assertInstanceOf(CeremonyError.Throttled.class, failure(service.finishAuthentication(
           options.id(), browser.get(options), SESSION)));
       assertEquals(6, audit.of(SecurityKeySignInFailed.class).size());
+      audit.of(SecurityKeySignInFailed.class).forEach(failed -> assertEquals(
+          Optional.of(TenantId.DEFAULT), audit.tenantOf(failed),
+          "SC022: published in the audit tenant scope of the service's tenant"));
     }
 
     @Test
@@ -552,6 +560,9 @@ class DefaultWebAuthnCeremonyServiceTest {
       assertEquals(KeyStatus.SUSPENDED_COUNTER_REGRESSION,
           credentials.find(TenantId.DEFAULT, RP_ID, key.credentialId()).orElseThrow().status());
       assertEquals(1, audit.of(SecurityKeySignCountRegressed.class).size());
+      assertEquals(Optional.of(TenantId.DEFAULT),
+          audit.tenantOf(audit.single(SecurityKeySignCountRegressed.class)),
+          "SC022: the critical alarm is published in the audit tenant scope of the service");
       assertInstanceOf(CeremonyError.CredentialUnknown.class, failure(service.startAuthentication(
           new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION))),
           "a suspended key is no longer offered");
@@ -1330,13 +1341,25 @@ class DefaultWebAuthnCeremonyServiceTest {
     }
   }
 
-  /** Records every audit event; a real sink, not a mock. */
+  /**
+   * Records every audit event and the {@link AuditTenant} scope it was published in (SC022); a
+   * real sink, not a mock.
+   */
   private static final class RecordingAudit implements JCustosAuditService {
     private final List<AuditEvent> events = new CopyOnWriteArrayList<>();
+    private final Map<AuditEvent, Optional<TenantId>> tenants =
+        Collections.synchronizedMap(new IdentityHashMap<>());
 
     @Override
     public void publish(AuditEvent event) {
+      tenants.put(event, AuditTenant.current());
       events.add(event);
+    }
+
+    Optional<TenantId> tenantOf(AuditEvent event) {
+      Optional<TenantId> tenant = tenants.get(event);
+      assertNotNull(tenant, "not recorded: " + event);
+      return tenant;
     }
 
     @Override

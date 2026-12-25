@@ -312,7 +312,7 @@ public final class TotpAdministration implements HasLogger {
     Objects.requireNonNull(subject, "subject");
     Objects.requireNonNull(action, "action");
     if (action.actorTenant().equals(tenant) && action.actor().equals(subject)) {
-      refuse(subject, TotpEnrolmentRejected.Reason.RESET_SELF_REFUSED, action);
+      refuse(tenant, subject, TotpEnrolmentRejected.Reason.RESET_SELF_REFUSED, action);
       return Result.failure(new TotpAdministrationError.SelfResetRefused());
     }
     StepUpCheck check;
@@ -325,7 +325,7 @@ public final class TotpAdministration implements HasLogger {
       return Result.failure(new TotpAdministrationError.Unavailable());
     }
     if (!(check instanceof StepUpCheck.Satisfied)) {
-      refuse(subject, TotpEnrolmentRejected.Reason.RESET_FRESH_PROOF_MISSING, action);
+      refuse(tenant, subject, TotpEnrolmentRejected.Reason.RESET_FRESH_PROOF_MISSING, action);
       return Result.failure(new TotpAdministrationError.FreshProofRequired(freshProof));
     }
     if (!requireRevocation(tenant, subject)) {
@@ -347,7 +347,8 @@ public final class TotpAdministration implements HasLogger {
     Instant at = clock.instant();
     // audited before the revocation, so that the removal stays traceable when the revocation
     // fails; a repeat that only completes the revocation is audited as well (SC009-D1)
-    TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(), action.actor().value(),
+    TotpServiceSupport.publish(audit, tenant, new TotpReset(
+        at, subject.value(), action.actor().value(),
         action.reason(), action.actorSession().value()));
     // the sessions last (RF01, SC009): a sign-in completed with the old code while the credential
     // still existed captured the old security version or left an assurance - both end here
@@ -407,9 +408,10 @@ public final class TotpAdministration implements HasLogger {
   }
 
   /** Audits a refused reset for the account concerned and the administrator's session. */
-  private void refuse(SubjectId subject, TotpEnrolmentRejected.Reason reason,
+  private void refuse(TenantId tenant, SubjectId subject, TotpEnrolmentRejected.Reason reason,
                       TotpAdminAction action) {
-    TotpServiceSupport.publish(audit, new TotpEnrolmentRejected(clock.instant(), subject.value(),
+    TotpServiceSupport.publish(audit, tenant, new TotpEnrolmentRejected(
+        clock.instant(), subject.value(),
         reason, action.actorSession().value()));
   }
 

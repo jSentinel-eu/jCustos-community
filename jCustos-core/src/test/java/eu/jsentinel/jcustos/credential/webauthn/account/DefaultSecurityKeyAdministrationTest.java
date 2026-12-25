@@ -292,6 +292,8 @@ class DefaultSecurityKeyAdministrationTest {
       assertEquals("admin", denied.getFirst().subjectId());
       assertEquals(DefaultSecurityKeyAdministration.AUDIT_ROUTE, denied.getFirst().route());
       assertEquals(KeyAdministrationError.SELF_ACTION_REFUSED, denied.getFirst().reason());
+      denied.forEach(record -> assertEquals(Optional.of(TENANT), audit.tenantOf(record),
+          "SC022: published in the audit tenant scope of the account"));
     }
 
     @Test
@@ -430,6 +432,10 @@ class DefaultSecurityKeyAdministrationTest {
       assertEquals("admin", issued.actor());
       assertFalse(issued.toString().contains(new String(reset.link().token().asChars())),
           "the audit record carries no token");
+      assertEquals(Optional.of(TENANT), audit.tenantOf(audited),
+          "SC022: SecurityKeysReset is published in the audit tenant scope of the account");
+      assertEquals(Optional.of(TENANT), audit.tenantOf(issued),
+          "SC022: EnrolmentLinkIssued is published in the audit tenant scope of the account");
       assertEquals(List.of("alice:" + CredentialChangeListener.Cause.SECURITY_KEYS_RESET),
           changes, "the change listener revokes sessions and tokens");
       assertFalse(reset.toString().contains(new String(reset.link().token().asChars())),

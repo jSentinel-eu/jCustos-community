@@ -254,7 +254,10 @@ the audit service `EmergencyAccessBackend.audit(TenantId)` returns for that tena
 returns the one service of `audit()`, which suits an installation with a single tenant. An
 application that binds its audit path per tenant - a `StoreBackedJCustosAuditService`, an
 audit-to-bus bridge (`MultiFactorAuditBusBridge`) or an audit chain per tenant - overrides
-`audit(TenantId)` and returns the service of the tenant named, never another tenant's; until
+`audit(TenantId)` and returns the service of the tenant named, never another tenant's. Every record
+is also published inside the `AuditTenant` scope of that tenant (SC022, 00.87.00), so a shared
+multi-tenant bridge (`MultiFactorAuditBusBridge.installResolving(...)`) puts it on the bus under the
+right tenant, and a single-tenant bridge of another tenant refuses it; until
 00.86.00 the emergency access of every tenant landed in the one service of `audit()`. The records
 `EmergencyAccessIssued`, `EmergencyAccessRejected` and `EmergencyAccessRedeemed` carry the tenant
 in their field `tenant`, so that a shared sink attributes them as well. The redemption in the

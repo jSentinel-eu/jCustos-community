@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.admin.emergency;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.EmergencyAccessIssued;
 import eu.jsentinel.jcustos.audit.EmergencyAccessRejected;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
@@ -677,7 +678,8 @@ public final class EmergencyAccessService implements HasLogger {
   }
 
   /**
-   * Audits {@code event} in the audit service of {@code tenant} and raises the alarm. Neither a
+   * Audits {@code event} in the audit service of {@code tenant}, inside the audit tenant scope of
+   * {@code tenant} (SC022), and raises the alarm. Neither a
    * failing sink nor a failing resolution of the service keeps the alarm from being raised.
    */
   private void publish(TenantId tenant, MultiFactorAuditEvent event) {
@@ -686,8 +688,10 @@ public final class EmergencyAccessService implements HasLogger {
       logger().warn("{}: {} could not be audited: {}", AUDIT_UNRESOLVED,
           event.getClass().getSimpleName(), unresolved.error());
     } else {
+      JCustosAuditService service = resolved.getOrThrow();
       try {
-        resolved.getOrThrow().publish(event);
+        // SC022: inside the tenant's audit scope, so a shared bus bridge keeps the tenant too
+        AuditTenant.run(tenant, () -> service.publish(event));
       } catch (RuntimeException sinkFailure) {
         logger().warn("{} could not be audited: {}", event.getClass().getSimpleName(),
             sinkFailure.getClass().getName());

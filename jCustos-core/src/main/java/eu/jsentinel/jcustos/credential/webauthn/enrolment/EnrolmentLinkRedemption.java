@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.credential.webauthn.enrolment;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.EmergencyAccessRedeemed;
 import eu.jsentinel.jcustos.audit.EmergencyAccessRejected;
 import eu.jsentinel.jcustos.audit.EnrolmentLinkRedeemed;
@@ -808,7 +809,10 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     }, sessionId));
   }
 
-  /** Audits {@code event} in the audit service of {@code tenant} (SC011). */
+  /**
+   * Audits {@code event} in the audit service of {@code tenant} (SC011), inside the audit tenant
+   * scope of {@code tenant} (SC022), so a shared bus bridge puts it under that tenant too.
+   */
   private void publish(TenantId tenant, AuditEvent event) {
     JCustosAuditService service;
     try {
@@ -824,7 +828,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       return;
     }
     try {
-      service.publish(event);
+      AuditTenant.run(tenant, () -> service.publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("{} could not be audited: {}", event.getClass().getSimpleName(),
           sinkFailure.getClass().getName());

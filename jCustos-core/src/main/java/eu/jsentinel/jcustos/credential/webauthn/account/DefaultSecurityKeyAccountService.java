@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.credential.webauthn.account;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.SecurityKeyRemoved;
@@ -580,7 +581,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
       });
     }
     WebAuthnCredentialRecord gone = removed.getOrThrow();
-    publish(new SecurityKeyRemoved(now, subject.value(), gone.keyRef(), actor, reason,
+    publish(tenant, new SecurityKeyRemoved(now, subject.value(), gone.keyRef(), actor, reason,
         sessionRef));
     Optional<Instant> deadline = Optional.empty();
     SecondFactorInventory after = inventoryOf(tenant, subject, rule);
@@ -614,9 +615,12 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
     return clock.instant();
   }
 
-  /** Publishes to this service's audit sink; a failing sink is logged. */
-  void publishAudit(AuditEvent event) {
-    publish(event);
+  /**
+   * Publishes to this service's audit sink in the audit tenant scope of {@code tenant}
+   * ({@link AuditTenant}, SC022); a failing sink is logged.
+   */
+  void publishAudit(TenantId tenant, AuditEvent event) {
+    publish(tenant, event);
   }
 
   /**
@@ -829,9 +833,10 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
         .orElse(false));
   }
 
-  private void publish(AuditEvent event) {
+  private void publish(TenantId tenant, AuditEvent event) {
     try {
-      audit.get().publish(event);
+      // SC022: the record carries the tenant of the account to consumers such as the bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("{} could not be audited: {}", event.getClass().getSimpleName(),
           sinkFailure.getClass().getName());

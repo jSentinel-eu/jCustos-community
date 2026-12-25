@@ -443,8 +443,8 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
     }
     String session = action.actorSession().value();
     // the keys are gone: audited now, so that they stay traceable when the revocation fails
-    accounts.publishAudit(new SecurityKeysReset(at, subject.value(), action.actor().value(),
-        null, action.reason(), removedKeys, session));
+    accounts.publishAudit(tenant, new SecurityKeysReset(at, subject.value(),
+        action.actor().value(), null, action.reason(), removedKeys, session));
     // the sessions last (RF01): a sign-in or key proof completed while a key still existed
     // captured the old security version or left an assurance - both are retired here
     if (!accounts.notifyChange(tenant, subject, at,
@@ -459,7 +459,7 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       return incomplete(tenant, subject, link, action, removedKeys, "the step-up assurances "
           + "could not be removed (" + storeFailure.getClass().getName() + ")");
     }
-    publishIssued(subject, link.record(), action);
+    publishIssued(tenant, subject, link.record(), action);
     logger().warn("webauthn/admin-keys-reset: administrator '{}' reset {} key(s) and {} "
             + "recovery code(s) of subject '{}', revoked its sessions and {} step-up "
             + "assurance(s); enrolment link {} until {}",
@@ -507,7 +507,7 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       return Result.failure(notIssued.error());
     }
     SingleUseTokenService.IssuedToken<EnrolmentLinkRecord> link = issued.getOrThrow();
-    publishIssued(subject, link.record(), action);
+    publishIssued(tenant, subject, link.record(), action);
     logger().info("webauthn/admin-enrolment-link-issued: administrator '{}' issued enrolment "
             + "link {} for subject '{}' until {}", LogFieldScrubber.scrub(action.actor().value()),
         link.record().lookupKey(), LogFieldScrubber.scrub(subject.value()),
@@ -551,8 +551,8 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
       logger().warn("webauthn/admin-self-action-refused: administrator '{}' tried to {} of the "
           + "own account; another administrator does it (four-eyes rule)",
           LogFieldScrubber.scrub(action.actor().value()), what);
-      accounts.publishAudit(new AccessDenied(accounts.now(), action.actor().value(), AUDIT_ROUTE,
-          KeyAdministrationError.SELF_ACTION_REFUSED));
+      accounts.publishAudit(tenant, new AccessDenied(accounts.now(), action.actor().value(),
+          AUDIT_ROUTE, KeyAdministrationError.SELF_ACTION_REFUSED));
       return Optional.of(new KeyAdministrationError.SelfActionRefused());
     }
     StepUpCheck check;
@@ -646,9 +646,9 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
     }
   }
 
-  private void publishIssued(SubjectId subject, EnrolmentLinkRecord record,
+  private void publishIssued(TenantId tenant, SubjectId subject, EnrolmentLinkRecord record,
                              SecurityKeyAdminAction action) {
-    accounts.publishAudit(new EnrolmentLinkIssued(record.issuedAt(), subject.value(),
+    accounts.publishAudit(tenant, new EnrolmentLinkIssued(record.issuedAt(), subject.value(),
         record.reason(), record.lookupKey(), record.expiresAt(), action.actor().value(),
         action.actorSession().value()));
   }

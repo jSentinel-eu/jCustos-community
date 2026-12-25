@@ -147,6 +147,8 @@ class EmergencyAccessServiceTest {
     assertEquals(subject, refusal.subjectId());
     assertEquals(refusal, backend.alarms.getLast(), "the alarm was raised");
     assertEquals(JCustosEventSeverity.CRITICAL, MultiFactorEvents.severityOf(refusal));
+    assertEquals(Optional.of(TENANT), backend.audit.tenantOf(refusal),
+        "SC022: the alarm is published in the audit tenant scope of the command's tenant");
     assertTrue(backend.audit.of(EmergencyAccessIssued.class).isEmpty(), "nothing was issued");
   }
 
@@ -263,6 +265,8 @@ class EmergencyAccessServiceTest {
       assertEquals(grant.selector(), issued.selector());
       assertEquals(grant.expiresAt(), issued.expiresAt());
       assertEquals(HOST, issued.host());
+      assertEquals(Optional.of(TENANT), backend.audit.tenantOf(issued),
+          "SC022: published in the audit tenant scope of the command's tenant");
       assertEquals(List.of(issued), List.copyOf(backend.alarms));
     }
 

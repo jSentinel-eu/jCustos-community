@@ -396,11 +396,11 @@ public final class TotpVerificationService implements HasLogger {
     }
     switch (admission) {
       case SignInPathDecision.LockedOut lockedOut -> {
-        reject(subject, use, TotpRejected.Reason.LOCKED, attempt);
+        reject(tenant, subject, use, TotpRejected.Reason.LOCKED, attempt);
         return Result.failure(new TotpVerificationError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused refused -> {
-        return refuseAccount(subject, use, attempt, code);
+        return refuseAccount(tenant, subject, use, attempt, code);
       }
       case SignInPathDecision.AccountUndecidable undecidable -> {
         return Result.failure(new TotpVerificationError.Unavailable());
@@ -418,7 +418,7 @@ public final class TotpVerificationService implements HasLogger {
     }
     if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
       giveBack(attempt);
-      reject(subject, use, TotpRejected.Reason.LOCKED, attempt);
+      reject(tenant, subject, use, TotpRejected.Reason.LOCKED, attempt);
       return Result.failure(new TotpVerificationError.Throttled(deferred.retryAfter()));
     }
     try (CredentialCheckGate.Admission.Entered permit =
@@ -434,7 +434,8 @@ public final class TotpVerificationService implements HasLogger {
    * back already, so nothing is reported to the path.
    */
   private Result<TotpVerification, TotpVerificationError> refuseAccount(
-      SubjectId subject, ProofUse use, LoginAttemptContext attempt, SecretValue code) {
+      TenantId tenant, SubjectId subject, ProofUse use, LoginAttemptContext attempt,
+      SecretValue code) {
     CredentialCheckGate.Admission entry;
     try {
       entry = paths.credentialCheckGate(SignInPath.TOTP).enter();
@@ -442,7 +443,7 @@ public final class TotpVerificationService implements HasLogger {
       return Result.failure(new TotpVerificationError.Unavailable());
     }
     if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
-      reject(subject, use, TotpRejected.Reason.LOCKED, attempt);
+      reject(tenant, subject, use, TotpRejected.Reason.LOCKED, attempt);
       return Result.failure(new TotpVerificationError.Throttled(deferred.retryAfter()));
     }
     try (CredentialCheckGate.Admission.Entered permit =
@@ -454,7 +455,7 @@ public final class TotpVerificationService implements HasLogger {
         Arrays.fill(presented, '\0');
       }
     }
-    reject(subject, use, TotpRejected.Reason.LOCKED, attempt);
+    reject(tenant, subject, use, TotpRejected.Reason.LOCKED, attempt);
     return Result.failure(new TotpVerificationError.Rejected());
   }
 
@@ -472,13 +473,13 @@ public final class TotpVerificationService implements HasLogger {
       }
       if (!allowed.getOrThrow()) {
         absorb(presented);
-        return refuse(subject, use, TotpRejected.Reason.NOT_ALLOWED, attempt);
+        return refuse(tenant, subject, use, TotpRejected.Reason.NOT_ALLOWED, attempt);
       }
       for (int round = 0; round < MAX_STORE_ATTEMPTS; round++) {
         Optional<TotpCredentialRecord> found = credentials.find(tenant, subject);
         if (found.isEmpty()) {
           absorb(presented);
-          return refuse(subject, use, TotpRejected.Reason.NOT_ENROLLED, attempt);
+          return refuse(tenant, subject, use, TotpRejected.Reason.NOT_ENROLLED, attempt);
         }
         Optional<Result<TotpVerification, TotpVerificationError>> outcome =
             checkAgainst(found.get(), presented, use, tenant, subject, attempt);
@@ -523,7 +524,7 @@ public final class TotpVerificationService implements HasLogger {
       Result<TotpMatch, TotpRejection> checked = new TotpVerifier(record.parameters(window), clock)
           .verifyAt(secret, CharBuffer.wrap(presented), record.lastAcceptedStep(), now);
       if (checked instanceof Result.Failure<TotpMatch, TotpRejection> rejected) {
-        return Optional.of(refuse(subject, use, reasonOf(rejected.error()), attempt));
+        return Optional.of(refuse(tenant, subject, use, reasonOf(rejected.error()), attempt));
       }
       TotpMatch match = checked.getOrThrow();
       Result<TotpCredentialRecord, TotpStoreRefusal> advanced =
@@ -532,9 +533,9 @@ public final class TotpVerificationService implements HasLogger {
         return switch (refused.error()) {
           case TotpStoreRefusal.Stale stale -> Optional.empty();
           case TotpStoreRefusal.StepNotAdvanced notAdvanced ->
-              Optional.of(refuse(subject, use, TotpRejected.Reason.REPLAY, attempt));
+              Optional.of(refuse(tenant, subject, use, TotpRejected.Reason.REPLAY, attempt));
           case TotpStoreRefusal.NotFound notFound ->
-              Optional.of(refuse(subject, use, TotpRejected.Reason.NOT_ENROLLED, attempt));
+              Optional.of(refuse(tenant, subject, use, TotpRejected.Reason.NOT_ENROLLED, attempt));
           default -> {
             logger().warn("totp/store-refused: {}", refused.error().code());
             giveBack(attempt);
@@ -566,11 +567,11 @@ public final class TotpVerificationService implements HasLogger {
     // the step is stored either way: a sign-in refused at this point fails closed
     switch (confirmed) {
       case SignInPathDecision.LockedOut lockedOut -> {
-        reject(subject, use, TotpRejected.Reason.LOCKED, attempt);
+        reject(tenant, subject, use, TotpRejected.Reason.LOCKED, attempt);
         return Result.failure(new TotpVerificationError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused refused -> {
-        reject(subject, use, TotpRejected.Reason.LOCKED, attempt);
+        reject(tenant, subject, use, TotpRejected.Reason.LOCKED, attempt);
         return Result.failure(new TotpVerificationError.Rejected());
       }
       case SignInPathDecision.AccountUndecidable undecidable -> {
@@ -580,7 +581,7 @@ public final class TotpVerificationService implements HasLogger {
         // the sign-in may complete
       }
     }
-    TotpServiceSupport.publish(audit, new TotpVerified(at, subject.value(), use,
+    TotpServiceSupport.publish(audit, tenant, new TotpVerified(at, subject.value(), use,
         attempt.sessionId()));
     return Result.success(new TotpVerification(tenant, subject, use,
         AuthenticationProof.totp(at), match.drift()));
@@ -623,7 +624,8 @@ public final class TotpVerificationService implements HasLogger {
   }
 
   /** Counts a refused code on the path, audits it and answers {@code Rejected}. */
-  private Result<TotpVerification, TotpVerificationError> refuse(SubjectId subject, ProofUse use,
+  private Result<TotpVerification, TotpVerificationError> refuse(TenantId tenant,
+                                                                 SubjectId subject, ProofUse use,
                                                                  TotpRejected.Reason reason,
                                                                  LoginAttemptContext attempt) {
     try {
@@ -633,13 +635,14 @@ public final class TotpVerificationService implements HasLogger {
       logger().warn("totp/counter-failed: the failure could not be counted: {}",
           counterFailure.getClass().getName());
     }
-    reject(subject, use, reason, attempt);
+    reject(tenant, subject, use, reason, attempt);
     return Result.failure(new TotpVerificationError.Rejected());
   }
 
-  private void reject(SubjectId subject, ProofUse use, TotpRejected.Reason reason,
-                      LoginAttemptContext attempt) {
-    TotpServiceSupport.publish(audit, new TotpRejected(clock.instant(), subject.value(), use,
+  private void reject(TenantId tenant, SubjectId subject, ProofUse use,
+                      TotpRejected.Reason reason, LoginAttemptContext attempt) {
+    TotpServiceSupport.publish(audit, tenant, new TotpRejected(
+        clock.instant(), subject.value(), use,
         reason, attempt.sessionId()));
   }
 

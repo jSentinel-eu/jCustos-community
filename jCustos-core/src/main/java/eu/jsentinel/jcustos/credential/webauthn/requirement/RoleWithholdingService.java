@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.credential.webauthn.requirement;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
 import eu.jsentinel.jcustos.authentication.assurance.AssuranceStoreRefusal;
@@ -276,7 +277,7 @@ public final class RoleWithholdingService implements HasLogger {
       }
       RoleWithholding decision = evaluate(tenant, subject, roles, assurance);
       if (decision.withheldRoles().equals(written)) {
-        auditUnmet(session, subject, decision);
+        auditUnmet(tenant, session, subject, decision);
         return Result.success(decision);
       }
       seen.addAll(decision.withheldRoles());
@@ -301,7 +302,7 @@ public final class RoleWithholdingService implements HasLogger {
     if (stored.isFailure()) {
       return Result.failure(stored.fold(ignored -> null, refusal -> refusal));
     }
-    auditUnmet(session, subject, union);
+    auditUnmet(tenant, session, subject, union);
     return Result.success(union);
   }
 
@@ -385,20 +386,21 @@ public final class RoleWithholdingService implements HasLogger {
     };
   }
 
-  private void auditUnmet(SessionId session, SubjectId subject, RoleWithholding decision) {
+  private void auditUnmet(TenantId tenant, SessionId session, SubjectId subject,
+                          RoleWithholding decision) {
     if (decision.reason().isEmpty()) {
       return;
     }
     SecurityKeyRequirementUnmet.Reason reason = decision.reason().get();
     Instant now = clock.instant();
     if (reason == SecurityKeyRequirementUnmet.Reason.POLICY_CONFLICT) {
-      publish(new SecurityKeyRequirementUnmet(now, subject.value(), null, reason,
+      publish(tenant, new SecurityKeyRequirementUnmet(now, subject.value(), null, reason,
           session.value()));
       return;
     }
     decision.withheldRoles().stream()
         .sorted(Comparator.comparing(RoleName::value))
-        .forEach(role -> publish(new SecurityKeyRequirementUnmet(now, subject.value(),
+        .forEach(role -> publish(tenant, new SecurityKeyRequirementUnmet(now, subject.value(),
             role.value(), reason, session.value())));
   }
 
@@ -441,9 +443,10 @@ public final class RoleWithholdingService implements HasLogger {
     }
   }
 
-  private void publish(SecurityKeyRequirementUnmet event) {
+  private void publish(TenantId tenant, SecurityKeyRequirementUnmet event) {
     try {
-      audit.get().publish(event);
+      // SC022: the record carries the tenant of the account to consumers such as the bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("SecurityKeyRequirementUnmet could not be audited: {}",
           sinkFailure.getClass().getName());

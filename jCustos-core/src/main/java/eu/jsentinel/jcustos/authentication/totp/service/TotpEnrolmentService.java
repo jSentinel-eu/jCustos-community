@@ -513,7 +513,8 @@ public final class TotpEnrolmentService implements HasLogger {
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
     if (!allowed.getOrThrow()) {
-      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.NOT_ALLOWED, freshSession.value());
+      rejectEnrolment(tenant, subject,
+          TotpEnrolmentRejected.Reason.NOT_ALLOWED, freshSession.value());
       return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
     }
     Result<Boolean, TotpEnrolmentError> held = holdsSecondFactor(tenant, subject);
@@ -538,7 +539,7 @@ public final class TotpEnrolmentService implements HasLogger {
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
     if (!(check instanceof StepUpCheck.Satisfied)) {
-      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.FRESH_PROOF_MISSING,
+      rejectEnrolment(tenant, subject, TotpEnrolmentRejected.Reason.FRESH_PROOF_MISSING,
           freshSession.value());
       return Result.failure(new TotpEnrolmentError.FreshProofRequired(requirement));
     }
@@ -570,7 +571,8 @@ public final class TotpEnrolmentService implements HasLogger {
       return Optional.of(new TotpEnrolmentError.Unavailable());
     }
     if (keys.getOrThrow().status().get() instanceof AccountKeyStatus.EnrolmentOverdue) {
-      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.ENROLMENT_OVERDUE, session.value());
+      rejectEnrolment(tenant, subject,
+          TotpEnrolmentRejected.Reason.ENROLMENT_OVERDUE, session.value());
       return Optional.of(new TotpEnrolmentError.NotAllowedForAccount());
     }
     return Optional.empty();
@@ -680,11 +682,12 @@ public final class TotpEnrolmentService implements HasLogger {
     }
     switch (admission) {
       case SignInPathDecision.LockedOut lockedOut -> {
-        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
+        rejectEnrolment(tenant, subject,
+            TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
         return Result.failure(new TotpEnrolmentError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused refused -> {
-        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.ACCOUNT_REFUSED,
+        rejectEnrolment(tenant, subject, TotpEnrolmentRejected.Reason.ACCOUNT_REFUSED,
             attempt.sessionId());
         return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
       }
@@ -704,7 +707,7 @@ public final class TotpEnrolmentService implements HasLogger {
     }
     if (entry instanceof CredentialCheckGate.Admission.Deferred deferred) {
       giveBack(attempt);
-      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
+      rejectEnrolment(tenant, subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
       return Result.failure(new TotpEnrolmentError.Throttled(deferred.retryAfter()));
     }
     try (CredentialCheckGate.Admission.Entered permit =
@@ -730,7 +733,8 @@ public final class TotpEnrolmentService implements HasLogger {
       if (!allowed.getOrThrow()) {
         // a role granted since the start; no guess, so nothing is counted
         giveBack(attempt);
-        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.NOT_ALLOWED, attempt.sessionId());
+        rejectEnrolment(tenant, subject,
+            TotpEnrolmentRejected.Reason.NOT_ALLOWED, attempt.sessionId());
         return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
       }
       TokenOwner owner = TotpServiceSupport.ownerOf(tenant, subject);
@@ -738,12 +742,13 @@ public final class TotpEnrolmentService implements HasLogger {
           tokens.validate(tenant, enrolmentToken);
       if (pending instanceof Result.Failure<TotpEnrolmentRecord,
           RedeemRefusal<TotpEnrolmentRecord>> invalid) {
-        return refuseEnrolment(subject, reasonOf(invalid.error()), attempt);
+        return refuseEnrolment(tenant, subject, reasonOf(invalid.error()), attempt);
       }
       TotpEnrolmentRecord record = pending.getOrThrow();
       if (!record.owner().equals(owner)) {
         // another account's enrolment is unknown to this one
-        return refuseEnrolment(subject, TotpEnrolmentRejected.Reason.ENROLMENT_UNKNOWN, attempt);
+        return refuseEnrolment(tenant, subject,
+            TotpEnrolmentRejected.Reason.ENROLMENT_UNKNOWN, attempt);
       }
       byte[] associatedData = TotpCredentialRecord.associatedData(tenant, subject,
           record.credentialId());
@@ -767,7 +772,7 @@ public final class TotpEnrolmentService implements HasLogger {
             rejected.error() instanceof TotpRejection.Malformed
                 ? TotpEnrolmentRejected.Reason.MALFORMED
                 : TotpEnrolmentRejected.Reason.CODE_INVALID;
-        refuseEnrolment(subject, reason, attempt);
+        refuseEnrolment(tenant, subject, reason, attempt);
         return Result.failure(new TotpEnrolmentError.CodeRejected());
       }
       return activate(tenant, subject, attempt, enrolmentToken, record, checked.getOrThrow(),
@@ -810,7 +815,7 @@ public final class TotpEnrolmentService implements HasLogger {
     if (claimed instanceof Result.Failure<TotpEnrolmentRecord,
         RedeemRefusal<TotpEnrolmentRecord>> lost) {
       // a concurrent confirmation consumed it, or a new start retired it
-      return refuseEnrolment(subject, reasonOf(lost.error()), attempt);
+      return refuseEnrolment(tenant, subject, reasonOf(lost.error()), attempt);
     }
     SignInPathDecision confirmed;
     try {
@@ -824,11 +829,12 @@ public final class TotpEnrolmentService implements HasLogger {
     // the enrolment token is consumed either way: a refusal here fails closed
     switch (confirmed) {
       case SignInPathDecision.LockedOut lockedOut -> {
-        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
+        rejectEnrolment(tenant, subject,
+            TotpEnrolmentRejected.Reason.THROTTLED, attempt.sessionId());
         return Result.failure(new TotpEnrolmentError.Throttled(lockedOut.remaining()));
       }
       case SignInPathDecision.AccountRefused refused -> {
-        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.ACCOUNT_REFUSED,
+        rejectEnrolment(tenant, subject, TotpEnrolmentRejected.Reason.ACCOUNT_REFUSED,
             attempt.sessionId());
         return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
       }
@@ -858,14 +864,15 @@ public final class TotpEnrolmentService implements HasLogger {
       if (refused.error() instanceof TotpStoreRefusal.Stale) {
         // RF09: a reset or a removal ran since the claim; the enrolment is void, the holder
         // starts again. Not counted: the code was right and is reported to the path already.
-        rejectEnrolment(subject, TotpEnrolmentRejected.Reason.REMOVED_DURING_CONFIRMATION,
+        rejectEnrolment(tenant, subject, TotpEnrolmentRejected.Reason.REMOVED_DURING_CONFIRMATION,
             attempt.sessionId());
         return Result.failure(new TotpEnrolmentError.EnrolmentInvalid());
       }
       logger().warn("totp/activation-refused: {}", refused.error().code());
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
-    TotpServiceSupport.publish(audit, new TotpEnrolled(now, subject.value(), record.algorithm(),
+    TotpServiceSupport.publish(audit, tenant, new TotpEnrolled(
+        now, subject.value(), record.algorithm(),
         record.digits(), replacing, attempt.sessionId()));
     if (replacing && !notifyListener(tenant, subject, now)) {
       // the new credential is active and stays so; the holder is told of success, the operator
@@ -915,7 +922,8 @@ public final class TotpEnrolmentService implements HasLogger {
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
     if (!removable.getOrThrow()) {
-      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.REMOVAL_REFUSED, freshSession.value());
+      rejectEnrolment(tenant, subject,
+          TotpEnrolmentRejected.Reason.REMOVAL_REFUSED, freshSession.value());
       return Result.failure(new TotpEnrolmentError.RemovalRefused());
     }
     StepUpCheck check;
@@ -927,7 +935,7 @@ public final class TotpEnrolmentService implements HasLogger {
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
     if (!(check instanceof StepUpCheck.Satisfied)) {
-      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.FRESH_PROOF_MISSING,
+      rejectEnrolment(tenant, subject, TotpEnrolmentRejected.Reason.FRESH_PROOF_MISSING,
           freshSession.value());
       return Result.failure(new TotpEnrolmentError.FreshProofRequired(secondFactorProof));
     }
@@ -943,7 +951,7 @@ public final class TotpEnrolmentService implements HasLogger {
       return Result.failure(new TotpEnrolmentError.NotEnrolled());
     }
     Instant at = clock.instant();
-    TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(),
+    TotpServiceSupport.publish(audit, tenant, new TotpReset(at, subject.value(),
         subject.value(), HOLDER_REMOVAL_REASON, freshSession.value()));
     if (!notifyListener(tenant, subject, at)) {
       // SC009-D2: a listener that reports a failed revocation fails the removal; the credential
@@ -992,7 +1000,7 @@ public final class TotpEnrolmentService implements HasLogger {
   }
 
   /** Counts a refused confirmation on the path, audits it and answers {@code EnrolmentInvalid}. */
-  private Result<TotpActivation, TotpEnrolmentError> refuseEnrolment(
+  private Result<TotpActivation, TotpEnrolmentError> refuseEnrolment(TenantId tenant,
       SubjectId subject, TotpEnrolmentRejected.Reason reason, LoginAttemptContext attempt) {
     try {
       paths.recordFailure(SignInPath.TOTP, attempt,
@@ -1001,13 +1009,14 @@ public final class TotpEnrolmentService implements HasLogger {
       logger().warn("totp/counter-failed: the failure could not be counted: {}",
           counterFailure.getClass().getName());
     }
-    rejectEnrolment(subject, reason, attempt.sessionId());
+    rejectEnrolment(tenant, subject, reason, attempt.sessionId());
     return Result.failure(new TotpEnrolmentError.EnrolmentInvalid());
   }
 
-  private void rejectEnrolment(SubjectId subject, TotpEnrolmentRejected.Reason reason,
-                               String sessionRef) {
-    TotpServiceSupport.publish(audit, new TotpEnrolmentRejected(clock.instant(), subject.value(),
+  private void rejectEnrolment(TenantId tenant, SubjectId subject,
+                               TotpEnrolmentRejected.Reason reason, String sessionRef) {
+    TotpServiceSupport.publish(audit, tenant, new TotpEnrolmentRejected(
+        clock.instant(), subject.value(),
         reason, sessionRef));
   }
 

@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.credential.webauthn.requirement;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SecurityKeyRequirementAdded;
 import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
@@ -211,7 +212,7 @@ public final class SecurityKeyRequirementTracker implements RoleAssignmentChange
       logger().warn("{}: the rules of the account's roles cannot be merged ({}); no requirement "
           + "is recorded and the sign-in fails closed", conflict.code(), conflict.reason());
       if (!change.added().isEmpty()) {
-        publish(new SecurityKeyRequirementUnmet(clock.instant(), subject.value(), null,
+        publish(tenant, new SecurityKeyRequirementUnmet(clock.instant(), subject.value(), null,
             SecurityKeyRequirementUnmet.Reason.POLICY_CONFLICT, null));
       }
       return;
@@ -238,12 +239,12 @@ public final class SecurityKeyRequirementTracker implements RoleAssignmentChange
     List<RoleName> roles = newlyRequiring.stream()
         .sorted(Comparator.comparing(RoleName::value)).toList();
     for (RoleName role : roles) {
-      publish(new SecurityKeyRequirementAdded(now, subject.value(), role.value(),
+      publish(tenant, new SecurityKeyRequirementAdded(now, subject.value(), role.value(),
           deadline.orElse(null), null, null));
     }
     if (!meets && deadline.isEmpty()) {
       for (RoleName role : roles) {
-        publish(new SecurityKeyRequirementUnmet(now, subject.value(), role.value(),
+        publish(tenant, new SecurityKeyRequirementUnmet(now, subject.value(), role.value(),
             SecurityKeyRequirementUnmet.Reason.ENROLMENT_OVERDUE, null));
       }
     }
@@ -376,9 +377,10 @@ public final class SecurityKeyRequirementTracker implements RoleAssignmentChange
     }
   }
 
-  private void publish(AuditEvent event) {
+  private void publish(TenantId tenant, AuditEvent event) {
     try {
-      audit.get().publish(event);
+      // SC022: the record carries the tenant of the account to consumers such as the bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("{} could not be audited: {}", event.getClass().getSimpleName(),
           sinkFailure.getClass().getName());

@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthentication
 import eu.jsentinel.jcustos.authorization.LoginViewSecondFactorBrowserlessTest.TestSecondFactorView;
 import eu.jsentinel.jcustos.authorization.LoginViewSecondFactorBrowserlessTest.TwoFactorLoginView;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -193,6 +194,8 @@ class SecondFactorViewBrowserlessTest extends BrowserlessTest {
         "reportFailedFactor audits every failed attempt centrally");
     assertEquals("alice", failed.getFirst().subjectId());
     assertEquals(ProofMethod.TOTP, failed.getFirst().factor());
+    failed.forEach(event -> assertEquals(Optional.of(TenantId.DEFAULT), audit.tenantOf(event),
+        "SC022: published in the audit tenant scope of the account"));
   }
 
   @Test

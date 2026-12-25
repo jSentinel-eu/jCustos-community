@@ -119,6 +119,8 @@ class SecondFactorLoginVersionBindingBrowserlessTest extends BrowserlessTest {
     SecondFactorFailedAfterPassword refused = audit.single(SecondFactorFailedAfterPassword.class);
     assertEquals(SecondFactorLogin.CREDENTIAL_CHANGED, refused.failureCode());
     assertEquals("alice", refused.subjectId());
+    assertEquals(Optional.of(pending.tenant()), audit.tenantOf(refused),
+        "SC022: published in the audit tenant scope of the account");
     assertTrue(SecondFactorLogin.pending().isEmpty(), "the pending login is used up");
   }
 

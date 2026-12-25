@@ -18,10 +18,16 @@ package eu.jsentinel.jcustos.test;
 
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -44,6 +50,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class RecordingAuditSink implements JCustosAuditService {
 
   private final List<AuditEvent> events = new CopyOnWriteArrayList<>();
+  /** {@link AuditTenant#current()} at each publication, by event identity (SC022). */
+  private final Map<AuditEvent, Optional<TenantId>> tenants =
+      Collections.synchronizedMap(new IdentityHashMap<>());
 
   /** Creates an empty recording sink. */
   public RecordingAuditSink() {
@@ -51,7 +60,26 @@ public final class RecordingAuditSink implements JCustosAuditService {
 
   @Override
   public void publish(AuditEvent event) {
+    tenants.put(event, AuditTenant.current());
     events.add(event);
+  }
+
+  /**
+   * Returns the {@link AuditTenant} scope that was current when {@code event} was published, so
+   * that a test can pin the tenant a producer publishes its records for (SC022).
+   *
+   * @param event a recorded event, compared by identity
+   * @return the tenant of the scope, or empty when the event was published outside a scope
+   * @throws AssertionError when {@code event} was not recorded by this sink
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<TenantId> tenantOf(AuditEvent event) {
+    Optional<TenantId> tenant = tenants.get(event);
+    if (tenant == null) {
+      throw new AssertionError("not recorded by this sink: " + event);
+    }
+    return tenant;
   }
 
   @Override
@@ -110,5 +138,6 @@ public final class RecordingAuditSink implements JCustosAuditService {
   /** Drops every recorded event. */
   public void clear() {
     events.clear();
+    tenants.clear();
   }
 }

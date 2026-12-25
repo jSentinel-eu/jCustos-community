@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.rest;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
@@ -45,6 +46,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -188,6 +190,26 @@ class RestSecondFactorTokensTest {
     assertEquals("203.0.113.7", event.clientAddress());
     assertEquals(SessionRef.of(token), event.sessionRef());
     assertFalse(event.toString().contains(token));
+  }
+
+  @Test
+  @DisplayName("SC022: a failed second factor is audited in the scope of the token's tenant")
+  void failure_isAuditedInTheTenantOfTheToken() {
+    TenantId tenantB = TenantId.of("tenant-b");
+    RestSecondFactorTokens tokens = tokens(tenantB);
+    RestSecondFactorTokens.Pending pending = success(tokens.peek(
+        plain(success(tokens.issue(ALICE, null)))));
+    TenantId hostTenant = TenantId.of("tenant-a");
+
+    try (AuditTenant.Scope host = AuditTenant.open(hostTenant)) {
+      tokens.recordFailure(pending, ProofMethod.TOTP, "totp/rejected", null);
+      assertEquals(Optional.of(hostTenant), AuditTenant.current(), "the host scope is restored");
+    }
+
+    SecondFactorFailedAfterPassword event = audit.single(SecondFactorFailedAfterPassword.class);
+    assertEquals(Optional.of(tenantB), audit.tenantOf(event),
+        "the tenant of the account, not the one of a surrounding scope");
+    assertEquals(Optional.empty(), AuditTenant.current());
   }
 
   @Test

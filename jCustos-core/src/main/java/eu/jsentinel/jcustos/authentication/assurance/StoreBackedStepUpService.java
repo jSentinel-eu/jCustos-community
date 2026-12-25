@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.authentication.assurance;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.StepUpSatisfied;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -137,7 +138,7 @@ public final class StoreBackedStepUpService implements StepUpService, HasLogger 
     Instant now = clock.instant();
     StepUpCheck check = checkAt(session, tenant, subject, requirement, now);
     if (check instanceof StepUpCheck.Satisfied satisfied) {
-      publish(new StepUpSatisfied(now, subject.value(), route, requirement.stepUpMethod(),
+      publish(tenant, new StepUpSatisfied(now, subject.value(), route, requirement.stepUpMethod(),
           satisfied.proof().method(), session.value()));
     }
     return Result.success(check);
@@ -197,9 +198,10 @@ public final class StoreBackedStepUpService implements StepUpService, HasLogger 
     return () -> audit;
   }
 
-  private void publish(StepUpSatisfied event) {
+  private void publish(TenantId tenant, StepUpSatisfied event) {
     try {
-      audit.get().publish(event);
+      // SC022: the record carries the tenant of the account to consumers such as the bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("StepUpSatisfied could not be audited: {}", sinkFailure.getClass().getName());
     }

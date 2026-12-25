@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -360,8 +361,8 @@ public final class RestSecondFactorTokens implements PendingSignInRetirer, HasLo
     Objects.requireNonNull(factor, "factor must not be null");
     Objects.requireNonNull(failureCode, "failureCode must not be null");
     Instant now = clock.instant();
-    publish(new SecondFactorFailedAfterPassword(now, pending.subject().value(), factor,
-        failureCode, clientAddress, pending.reference()));
+    publish(pending.tenant(), new SecondFactorFailedAfterPassword(now,
+        pending.subject().value(), factor, failureCode, clientAddress, pending.reference()));
     boolean usedUp = countFailure(pending, now);
     if (usedUp) {
       burn(pending, now);
@@ -501,9 +502,10 @@ public final class RestSecondFactorTokens implements PendingSignInRetirer, HasLo
         record.issuedAt(), record.expiresAt(), SessionRef.of(presented), record);
   }
 
-  private void publish(SecondFactorFailedAfterPassword event) {
+  private void publish(TenantId tenant, SecondFactorFailedAfterPassword event) {
     try {
-      audit.get().publish(event);
+      // SC022: the record carries the tenant of the account to consumers such as the bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException sinkFailure) {
       logger().warn("SecondFactorFailedAfterPassword could not be audited: {}",
           sinkFailure.getClass().getName());

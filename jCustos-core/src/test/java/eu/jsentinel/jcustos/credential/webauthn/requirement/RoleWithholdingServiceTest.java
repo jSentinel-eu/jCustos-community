@@ -86,6 +86,8 @@ class RoleWithholdingServiceTest {
     assertEquals("office", unmet.role());
     assertEquals(SecurityKeyRequirementUnmet.Reason.ENROLMENT_PENDING, unmet.reason());
     assertEquals(SessionRef.of(SESSION.value()), unmet.sessionRef(), "the reference, never the id");
+    assertEquals(Optional.of(TENANT), f.audit.tenantOf(unmet),
+        "SC022: published in the audit tenant scope of the account");
   }
 
   @Test
@@ -167,6 +169,8 @@ class RoleWithholdingServiceTest {
     assertEquals(1, unmet.size());
     assertNull(unmet.getFirst().role());
     assertEquals(SecurityKeyRequirementUnmet.Reason.POLICY_CONFLICT, unmet.getFirst().reason());
+    assertEquals(Optional.of(TENANT), f.audit.tenantOf(unmet.getFirst()),
+        "SC022: published in the audit tenant scope of the account");
   }
 
   @Test

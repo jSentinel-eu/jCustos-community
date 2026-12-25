@@ -402,6 +402,8 @@ class SecondFactorLoginBrowserlessTest extends BrowserlessTest {
     assertEquals(ProofMethod.TOTP, first.factor());
     assertEquals(TOTP_INVALID, first.failureCode());
     assertEquals(sessionRef, first.sessionRef(), "the session as its reference, never the id");
+    failed.forEach(event -> assertEquals(Optional.of(pending.tenant()), audit.tenantOf(event),
+        "SC022: published in the audit tenant scope of the account"));
   }
 
   @Test

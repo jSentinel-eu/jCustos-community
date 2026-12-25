@@ -197,9 +197,54 @@ AllowListProducerPolicy.Builder policy = AllowListProducerPolicy.builder();
 MultiFactorEvents.eventTypes().forEach(type -> policy.allow(producer, type));
 // ... build the PublishPipeline / bus with policy.build() as in section 2 ...
 
+// several tenants (since 00.87.00): each record under the tenant of its account
+MultiFactorAuditBusBridge.installResolving(bus, MultiFactorTenantResolver.auditTenant());
+
+// one tenant only:
 MultiFactorAuditBusBridge.install(bus);           // tenant of the current audit service
 // or MultiFactorAuditBusBridge.install(bus, TenantId.of("tenant-a"));
 ```
+
+**Tenant of the bus events (SC022, since 00.87.00).** The tenant of a bus event
+decides who receives it: the Enterprise SSE stream (`SseTenantScope.of(...)`),
+webhook and SIEM forwarding per tenant all filter on it. The audit records carry
+no tenant, but their producers - the security-key, recovery-code, enrolment-link,
+TOTP, step-up and role-withholding services, the WebAuthn ceremony service, the
+REST and Vaadin second-factor sign-in and the emergency access command, and in
+the enterprise edition the OAuth 2.1 authorisation server - publish each record
+inside an `AuditTenant` scope for the tenant of the account.
+
+- **Several tenants: `installResolving(bus, resolver)`.** Every record is
+  published under the tenant the `MultiFactorTenantResolver` names for it;
+  `MultiFactorTenantResolver.auditTenant()` reads the producer's scope. A record
+  whose tenant cannot be resolved is never published under another tenant: it is
+  dropped from the bus, counted (`unresolvedTenantDrops()`) and reported once per
+  record type (`events/mfa-bridge-tenant-unresolved`, `WARN`, record type only);
+  the audit trail keeps it. That applies to `StepUpSatisfied` from the OIDC bridge
+  and `FederatedStepUpSubjectMismatch`: the federated step-up callbacks know no
+  tenant. A host that knows the tenant of the request opens
+  `AuditTenant.open(tenant)` around it (try-with-resources), and those records
+  reach the bus as well.
+- **One tenant: `install(bus)`, `install(bus, tenant)`.** Every record is
+  published under the one tenant of the bridge - with `install(bus)` the tenant
+  the audit service is bound to, usually `TenantId.DEFAULT`. Since SB69 `DEFAULT`
+  is a placeholder that an `SseTenantScope.of(tenant-a)` subscription does not
+  include; only `allTenants()` subscribers see those events. Since 00.87.00 a
+  record raised in the scope of *another* tenant is not forwarded: it is counted
+  (`tenantMismatchDrops()`) and reported once per record type
+  (`events/mfa-bridge-tenant-mismatch`, `WARN`). A single-tenant bridge in a
+  multi-tenant installation therefore shows up in the log instead of handing the
+  events of one tenant to the subscribers of another - but only for records raised
+  in a scope. A record raised outside any scope (the federated step-up callbacks
+  without a host scope, or a producer of your own that opens none) is still
+  forwarded under the bridge's tenant, without a count and without a `WARN`: the
+  mismatch guard cannot tell it apart from a record of the bridge's own tenant.
+  A multi-tenant installation therefore uses `installResolving(...)`, which drops
+  and reports such records instead.
+- **One ceremony service per tenant.** A host that builds a
+  `DefaultWebAuthnCeremonyService` per tenant may instead hand each instance a
+  bridge of its own:
+  `Builder.audit(MultiFactorAuditBusBridge.wrap(auditOfTenant, bus, tenant))`.
 
 With `jcustos.events.bus.enabled=true` (section 7) every `MultiFactorAuditEvent`
 is recorded in the wrapped audit service first and then published once as its
@@ -237,6 +282,10 @@ Order and wiring:
 - **Single-service `AuditEventBusListener`.** Built from
   `JCustosServiceResolver.securityAuditService()` after `install(...)` (section
   4), it audits the tenant of the service the bridge wraps, exactly as before.
+  After `installResolving(...)` it refuses the bridge
+  (`IllegalArgumentException`, `events/audit-listener-multi-tenant`): a
+  multi-tenant installation audits bus events with `resolving(...)` or
+  `forTenant(...)`.
 
 ## 5. Verify an incoming envelope (consumer side)
 

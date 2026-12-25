@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.AuditTenant;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.ProofUse;
 import eu.jsentinel.jcustos.audit.SecurityKeyRegistered;
@@ -1344,7 +1345,9 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
 
   private void publish(AuditEvent event) {
     try {
-      audit.get().publish(event);
+      // SC022: every record of this service belongs to its one tenant (S4b-D5); the scope tells
+      // consumers such as a shared bus bridge
+      AuditTenant.run(tenant, () -> audit.get().publish(event));
     } catch (RuntimeException auditFailure) {
       logger().warn("webauthn/audit-failed: {} could not be audited: {}",
           event.getClass().getSimpleName(), auditFailure.getClass().getName());

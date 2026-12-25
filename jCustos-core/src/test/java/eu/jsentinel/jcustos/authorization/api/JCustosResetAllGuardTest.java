@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
+import eu.jsentinel.jcustos.audit.AuditTenant;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfigurationLoader;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
@@ -84,7 +86,8 @@ import org.junit.jupiter.api.Test;
  *       cannot escape the rollback of a refused bootstrap either.</li>
  * </ul>
  * A {@link ThreadLocal} static counts as mutable state too (exit review RF21): the reset clears
- * the calling thread's value - the correlation scope of {@link AuditCorrelation}, the header
+ * the calling thread's value - the correlation scope of {@link AuditCorrelation}, the audit
+ * tenant scope of {@link AuditTenant} (SC022), the header
  * bound in {@link OutboundHeaderContext} - since that is the thread the next test runs on.
  * A slot of a kind the guard does not understand fails the test with instructions rather than
  * being skipped. No mocks: plain reference slots are filled with real framework types.
@@ -94,7 +97,7 @@ class JCustosResetAllGuardTest {
   /** The classes whose static state {@link JCustosServiceResolver#resetAll()} clears. */
   private static final List<Class<?>> RESET_SCOPE = List.of(JCustosServiceResolver.class,
       JCustosContext.class, SubjectStores.class, CurrentSubject.class, AuditCorrelation.class,
-      OutboundHeaderContext.class,
+      AuditTenant.class, OutboundHeaderContext.class,
       eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups.class,
       eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.class,
       eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers.class);
@@ -202,6 +205,7 @@ class JCustosResetAllGuardTest {
    */
   private static final Map<Class<?>, Supplier<Object>> THREAD_LOCAL_SAMPLES = Map.of(
       AuditCorrelation.Scope.class, () -> AuditCorrelation.open(SENTINEL_KEY),
+      AuditTenant.Scope.class, () -> AuditTenant.open(TenantId.of(SENTINEL_KEY)),
       HeaderValue.class, () -> new HeaderValue("X-Er29-Reset-Guard", SENTINEL_KEY));
 
   /** How the guard fills and inspects a slot. */
@@ -410,6 +414,8 @@ class JCustosResetAllGuardTest {
           "the guard must at least see the CurrentSubject warning throttle");
       assertTrue(saved.containsKey(AuditCorrelation.class.getDeclaredField("CURRENT")),
           "the guard must see the thread-local correlation scope (RF21)");
+      assertTrue(saved.containsKey(AuditTenant.class.getDeclaredField("CURRENT")),
+          "the guard must see the thread-local audit tenant scope (SC022)");
 
       JCustosServiceResolver.resetAll();
 
