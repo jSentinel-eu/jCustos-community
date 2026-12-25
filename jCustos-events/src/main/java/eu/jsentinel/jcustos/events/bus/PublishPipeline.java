@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.events.bus;
  * #L%
  */
 
+import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.CorrelationId;
@@ -92,6 +93,17 @@ import java.util.function.Supplier;
  * an envelope no consumer accepts — a hole that a strict consumer never gets
  * past. Producer and consumers must be configured with the same bound.
  *
+ * <p><strong>Correlation id (F24, since 00.87.00).</strong> An event published
+ * on a thread that works for a request — inside an {@link AuditCorrelation}
+ * scope — is signed with the correlation id of that request, the id its audit
+ * records and audit lines carry, so the envelope, the audit entry and the
+ * proxy line can be joined. The id is read when the event is prepared, on the
+ * publishing thread. Outside a scope, inside
+ * {@link AuditCorrelation#withoutCorrelation}, or when the request's id is
+ * longer than the field bound, the envelope gets a random id as before. The
+ * id is part of the signature base like every other field; the wire format
+ * is unchanged.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
@@ -116,7 +128,9 @@ public final class PublishPipeline {
    * Longest value, in UTF-16 code units, of a field this pipeline generates
    * itself: the envelope and correlation ids are random UUIDs (36), issuedAt
    * and expiresAt are {@link Instant#toString()} values (at most 37, for
-   * {@link Instant#MAX}). The field bound may not be smaller (SB54).
+   * {@link Instant#MAX}). The field bound may not be smaller (SB54). A
+   * correlation id taken from the request (F24) is checked against the bound
+   * when the event is prepared and replaced by a random one if it is longer.
    */
   static final int GENERATED_FIELD_MAX_LENGTH = 37;
   // SB53 (CWE-362): bounded table of striped locks, indexed by the tenant's
@@ -299,7 +313,23 @@ public final class PublishPipeline {
     requireWithinBound("payloadHashAlgorithm", hashAlgorithm.value());
     requireWithinBound("canonicalPayloadHash", canonicalPayloadHash);
     return new PreparedEvent(event, tenantId, canonicalPayload, canonicalPayloadHash,
-        signingKey);
+        signingKey, correlationId());
+  }
+
+  /**
+   * F24: the correlation id of the request the publishing thread works for,
+   * or a random one outside a request. Read here, on the publishing thread,
+   * because the scope is thread-bound. An id longer than the field bound
+   * would make an envelope no consumer decodes; it is not taken, and the
+   * envelope gets a random id as an event outside a request does. The value
+   * space of {@link AuditCorrelation} ({@code [A-Za-z0-9._:-]}, at most 128
+   * characters) is well-formed text, so no further check is needed.
+   */
+  private CorrelationId correlationId() {
+    return AuditCorrelation.current()
+        .filter(id -> EnvelopeFieldLimits.fits(id, maxFieldLength))
+        .map(CorrelationId::of)
+        .orElseGet(CorrelationId::random);
   }
 
   /**
@@ -326,7 +356,7 @@ public final class PublishPipeline {
           .occurredAt(event.occurredAt())
           .issuedAt(now)
           .expiresAt(now.plus(ttl))
-          .correlationId(CorrelationId.random())
+          .correlationId(prepared.correlationId())
           .sequence(sequence)
           .keyId(signingKey.keyId())
           .signatureAlgorithm(signingKey.algorithm().id())
@@ -379,10 +409,13 @@ public final class PublishPipeline {
 
   /**
    * Result of {@link #prepare}: everything the signed envelope needs except
-   * the sequence, the timestamps, the ids and the signature.
+   * the sequence, the timestamps, the envelope id and the signature.
+   * {@code correlationId} is the id of the request the event was published in
+   * (F24), or a random one outside a request.
    */
   record PreparedEvent(JCustosEvent event, TenantId tenantId, byte[] canonicalPayload,
-      String canonicalPayloadHash, SigningKeySnapshot signingKey) {
+      String canonicalPayloadHash, SigningKeySnapshot signingKey,
+      CorrelationId correlationId) {
   }
 
   /**

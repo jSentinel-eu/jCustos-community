@@ -31,8 +31,10 @@ import java.util.UUID;
 
 /**
  * Correlation identity tying an envelope to a request, session or process
- * chain (Konzept §337). Always present on an envelope; system-generated when
- * the caller does not supply one.
+ * chain (Konzept §337). Always present on an envelope. Since 00.87.00 the
+ * {@code PublishPipeline} takes the correlation id of the request the event is
+ * published in ({@code AuditCorrelation}, F24) and generates a random one
+ * outside a request.
  *
  * @param value non-blank correlation identifier
  * @since 00.75.00

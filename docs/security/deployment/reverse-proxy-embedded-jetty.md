@@ -133,6 +133,9 @@ VaadinSecurity.bootstrap()
 ```
 
 The proxy then logs the same id in its access log, and one grep finds the request on both sides.
+Since 00.87.00 the signed event-bus envelopes of events published during the request carry the same
+id as `correlationId` (F24); an event published outside a request, or whose request id is longer
+than the bus's field bound, keeps a random one.
 
 ## 6. Address limit of the login throttle (R3)
 

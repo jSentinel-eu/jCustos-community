@@ -296,6 +296,15 @@ deploy.
 | Shipped stores and callers | Unchanged: `InMemorySequenceStore` and the Eclipse-Store store of the enterprise edition already implemented the three operations atomically and pass the contract. `PublishPipeline`, `ConsumePipeline` and `WebhookEventPublisher` call the store as before. The `RacingSequenceStore` test double of `ConsumePipelineCommitOrderTest`, which relied on the default `releaseReservation`, now delegates it to the real store. |
 | Tests | `SequenceStoreAtomicOperationsTest` (`jCustos-events`) asserts that the three operations are abstract and `resetSequence` is not, and drives a store generated with the class-file API as the bytecode of a 00.86.00 store (`lastSequence` and `updateSequence` only): each of the three operations ends in `AbstractMethodError`. Without the fix the reflection checks fail and the generated store reserves, advances and hands back through the non-atomic defaults. |
 
+### One whitelist for both reflection canonicalisers; envelopes carry the request's correlation id (ER59 with F24, decisions ER59-D1 and ER59-D2)
+
+| Area | Change |
+|---|---|
+| `CanonicalLeafRenderer` (new, experimental, `jCustos-events`, CWE-1041) | The one whitelist of value types a canonicalised record may contain, and the one rendering of its leaves: `String` verbatim, `Boolean`, `Character` and every `Number` with `toString()`, an enum with `name()` (never an overridden `toString()`), `Instant` and `Duration` in ISO-8601. Everything else - arrays, collections, `Optional`, `UUID`, arbitrary objects - is refused; `renderLeaf` answers a `Result` with the refused class. `isCanonicalizable(Class)` applies the same whitelist to a declared type, following records and sealed interfaces. `RecordReflectionCanonicalizer` and the enterprise `AuditEventCanonicalizer` now take their leaves from it, so a value has the same text in an event payload and in an audit chain entry; each keeps its own framing of nested records, which is part of formats already signed and chained. |
+| `RecordReflectionCanonicalizer` | Accepts `Instant` and `Duration` components, top level and nested, which it refused with `PayloadCodecException` until now (audit records carry both). The payload bytes of every event it accepted before are unchanged, so existing signatures keep verifying and no payload schema bump is needed. The refusal message now lists the two types. |
+| `PublishPipeline` (F24, follow-up of R5 / JS-SEC-066) | An event published on a thread inside an `AuditCorrelation` scope is signed with the correlation id of that request - the id its audit records and audit lines (`corr=`) carry - instead of a random one, so envelope, audit entry and proxy line can be joined. The id is read when the event is prepared, on the publishing thread. Outside a scope, inside `AuditCorrelation.withoutCorrelation`, or when the request id is longer than the pipeline's field bound (SB54), the envelope keeps a random id. The id is covered by the signature as before; the wire format is unchanged. |
+| Tests | `CanonicalLeafRendererTest` pins the leaf texts and refusals. `CanonicalWhitelistArchitectureTest` walks every record of the sealed `AuditEvent` hierarchy, sub-groups included, and every record of `eu.jsentinel.jcustos.events.types` through `isCanonicalizable`, and canonicalises a generated sample of each event record; a new record with a component outside the whitelist fails the build. `RecordReflectionCanonicalizerTest` adds the temporal components and a golden payload whose bytes were captured before the change. `PublishPipelineCorrelationTest` publishes inside and outside a scope, through the pipeline and the bus, checks the signature and the wire round trip, and the fallback for an over-long request id. Without the fix the temporal test fails with `PayloadCodecException` and the correlation tests find a random id. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -338,6 +347,8 @@ maintainer's confirmation:
 | ER44-D1 (`5a377147`) | Is the unwired remember-me checkbox of `LoginView` hidden behind a hook, or removed? | (a) Hidden by default, offered with `offerRememberMe()` and wired through `onRememberMe(SubjectId)`; the public constants stay |
 | ER42-D1 (`bccc254d`) | Is `JCustosVersionEnforcerListener` made serialisable within ER42, or handled as a separate item? | (a) Within ER42: a serialisable navigation check per UI that finds the registered listener again after deserialisation |
 | ER42-D2 (`bacbad48`) | Are the session attributes of jCustos (version snapshot and others) made serialisable within ER42, or handled as a separate item? | (a) A separate item; ER42 stays with the listeners a UI holds, and the release notes and the serialisation policy name the remaining limit |
+| ER59-D1 (`a682bbcd`) | Must both reflection canonicalisers produce byte-identical documents, or byte-identical leaves? | (a) Identical leaves through `CanonicalLeafRenderer`; each keeps its framing, so payload 1, payload 2 and event payloads stay byte-stable |
+| ER59-D2 (`339cd91c`) | What does the publish pipeline do with a request correlation id longer than its field bound? | (a) A random id, as outside a request; the event is published and leaves no sequence hole |
 
 ## Upgrading
 
@@ -610,6 +621,16 @@ deploying, check:
   or transient. For the version check and the change bridge to work after a session has moved,
   every node registers both with `register(...)`; a node without the listener logs a WARN line
   and does not check the security version on navigation. The public signatures are unchanged.
+- **Correlation id of signed envelopes (ER59, F24), behaviour change.** Events published during a
+  request now carry the request's correlation id in `correlationId` instead of a random UUID;
+  consumers, SIEM formatters and the OpenTelemetry publisher show that id. Several envelopes of
+  one request therefore share a correlation id - use `envelopeId` or `eventId` where one value per
+  envelope is needed. The request id comes from `X-Request-ID` only when a trusted proxy sends it
+  (`[A-Za-z0-9._:-]{1,128}`), as for the audit records. The wire format and the public signatures
+  are unchanged.
+- **Canonicaliser accepts `Instant` and `Duration` (ER59), behaviour change.** An application event
+  record with such a component is now published instead of being refused with
+  `PayloadCodecException`; nothing changes for events that were accepted before.
 - **Sequence store operations are abstract (ER60), breaking API change for implementors.** A
   custom `JCustosEventSequenceStore` that does not implement `reserveNext`, `compareAndAdvance`
   and `releaseReservation` no longer compiles. Implement each of them as one indivisible step

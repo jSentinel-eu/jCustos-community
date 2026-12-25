@@ -32,6 +32,9 @@
  * eu.jsentinel.jcustos.events.codec.PayloadCodec} SPI, and the
  * interoperable in-tree {@link
  * eu.jsentinel.jcustos.events.codec.CanonicalJsonPayloadCodec}.
+ * {@link eu.jsentinel.jcustos.events.codec.CanonicalLeafRenderer} holds the
+ * whitelist of component types and the leaf rendering that the event
+ * canonicaliser shares with the enterprise audit chain (ER59).
  *
  * <p>Codecs serialize the canonical payload, never an arbitrary event, so the
  * signed bytes stay deterministic and versionable. Jackson / Gson / org.json

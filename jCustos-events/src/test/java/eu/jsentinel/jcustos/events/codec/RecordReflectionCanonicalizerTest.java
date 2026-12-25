@@ -26,6 +26,7 @@ package eu.jsentinel.jcustos.events.codec;
  */
 
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.events.api.EventId;
 import eu.jsentinel.jcustos.events.api.EventMetadata;
 import eu.jsentinel.jcustos.events.api.EventType;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
@@ -35,6 +36,9 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -188,5 +192,90 @@ class RecordReflectionCanonicalizerTest {
     String first = CANON.canonicalize(event).attributes().get("pair");
     String second = CANON.canonicalize(event).attributes().get("pair");
     assertEquals(first, second);
+  }
+
+  /** ER59: temporal components, refused before 00.87.00. */
+  record Span(Instant from, Duration length) {
+  }
+
+  record TemporalEvent(EventMetadata metadata, Instant notBefore, Duration window, Span span)
+      implements JCustosEvent {
+    @Override
+    public EventType eventType() {
+      return EventType.of("TemporalTest");
+    }
+
+    @Override
+    public JCustosEventCategory category() {
+      return JCustosEventCategory.RATE_LIMIT;
+    }
+  }
+
+  @Test
+  @DisplayName("ER59: Instant and Duration components render with their ISO-8601 text, also nested")
+  void temporalComponentsAreCanonicalised() {
+    Instant notBefore = Instant.parse("2026-12-24T08:30:00Z");
+    var attributes = CANON.canonicalize(new TemporalEvent(meta(), notBefore,
+        Duration.ofSeconds(90), new Span(notBefore, Duration.ofHours(2)))).attributes();
+
+    assertEquals("2026-12-24T08:30:00Z", attributes.get("notBefore"));
+    assertEquals("PT1M30S", attributes.get("window"));
+    assertEquals("(from=20:2026-12-24T08:30:00Z;length=4:PT2H)", attributes.get("span"));
+  }
+
+  /** An enum whose toString() differs from its name. */
+  public enum Mood {
+    CALM {
+      @Override
+      public String toString() {
+        return "calm-display";
+      }
+    },
+    ANGRY
+  }
+
+  public record Inner(String label, long count, Mood mood, Inner next) {
+  }
+
+  public record Fixture(EventMetadata metadata, String text, boolean flag, char letter,
+      int small, long big, BigDecimal amount, Mood mood, Inner inner) implements JCustosEvent {
+    @Override
+    public EventType eventType() {
+      return EventType.of("GoldenFixture");
+    }
+
+    @Override
+    public JCustosEventCategory category() {
+      return JCustosEventCategory.RATE_LIMIT;
+    }
+  }
+
+  /** The golden fixture of the byte-stability check; its encoding is pinned below. */
+  static Fixture goldenFixture() {
+    Instant at = Instant.parse("2026-12-24T08:30:00Z");
+    EventMetadata meta = new EventMetadata(EventId.of("evt-golden-1"), TenantId.of("acme"),
+        SubjectId.of("alice"), at, JCustosEventSeverity.WARNING);
+    return new Fixture(meta, "x;y=z", true, 'Q', 7, 9_000_000_000L, new BigDecimal("12.50"),
+        Mood.CALM, new Inner("a=b", 3L, Mood.ANGRY, new Inner(null, 0L, Mood.CALM, null)));
+  }
+
+  @Test
+  @DisplayName("ER59: the payload bytes of events accepted before 00.87.00 are unchanged")
+  void goldenPayloadBytesAreStable() {
+    // Captured with the 00.87.00-SNAPSHOT canonicaliser before the shared leaf
+    // renderer was introduced. A difference here changes the signature base of
+    // every envelope of this shape.
+    String golden = "{\"attributes\":{\"amount\":\"12.50\",\"big\":\"9000000000\","
+        + "\"flag\":\"true\",\"inner\":\"(count=1:3;label=3:a=b;mood=5:ANGRY;"
+        + "next=44:(count=1:0;label=null;mood=4:CALM;next=null))\",\"letter\":\"Q\","
+        + "\"mood\":\"CALM\",\"small\":\"7\",\"text\":\"x;y=z\"},"
+        + "\"category\":\"RATE_LIMIT\",\"eventId\":\"evt-golden-1\","
+        + "\"eventType\":\"GoldenFixture\",\"occurredAt\":\"2026-12-24T08:30:00Z\","
+        + "\"schemaVersion\":1,\"severity\":\"WARNING\",\"subjectId\":\"alice\","
+        + "\"tenantId\":\"acme\"}";
+
+    byte[] encoded = new CanonicalJsonPayloadCodec().encode(CANON.canonicalize(goldenFixture()));
+
+    assertEquals(golden, new String(encoded, StandardCharsets.UTF_8));
   }
 }

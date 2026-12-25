@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.events.codec;
  * #L%
  */
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
 
@@ -44,7 +45,9 @@ import java.util.TreeMap;
  * declared as records. Non-record events contribute no extra attributes.
  * A {@code null} top-level component is omitted from the attribute map, and
  * nested record components render length-prefixed (R01) — see
- * {@code renderRecord} for the injectivity rationale.
+ * {@code renderRecord} for the injectivity rationale. Leaf values and the
+ * whitelist of component types come from {@link CanonicalLeafRenderer}, which
+ * the enterprise audit chain shares (ER59).
  *
  * @since 00.75.00
  */
@@ -108,22 +111,26 @@ public final class RecordReflectionCanonicalizer implements JCustosEventCanonica
    * arbitrary object yields an identity hash ({@code [B@1a2b3c}) or an
    * order-dependent rendering, which would silently change the signature base
    * and break verification. Such components are rejected loudly instead.
+   * Leaf values render through the shared {@link CanonicalLeafRenderer}
+   * (ER59), so they have the same text as in the enterprise audit chain;
+   * since 00.87.00 that includes {@link java.time.Instant} and
+   * {@link java.time.Duration}, which were refused before. Nested records keep
+   * the length-prefixed framing of {@link #renderRecord}.
    * {@code null} handling is the caller's concern (omission at top level, the
    * bare {@link #NULL_COMPONENT} marker inside nested-record framing).
    */
   private static String render(String componentName, Object value) {
-    return switch (value) {
-      case String s -> s;
-      case Boolean b -> b.toString();
-      case Character c -> c.toString();
-      case Number n -> n.toString();
-      case Enum<?> e -> e.name();
-      case Record r -> renderRecord(r);
-      default -> throw new PayloadCodecException(
+    if (value instanceof Record r) {
+      return renderRecord(r);
+    }
+    return switch (CanonicalLeafRenderer.renderLeaf(value)) {
+      case Result.Success<String, Class<?>> leaf -> leaf.value();
+      case Result.Failure<String, Class<?>> refused -> throw new PayloadCodecException(
           "record component '" + componentName + "' has non-canonicalizable type "
-              + value.getClass().getName()
+              + refused.error().getName()
               + " — event record components must be String, Number, Boolean,"
-              + " Character, enum, or a record composed of those (R016)");
+              + " Character, enum, Instant, Duration, or a record composed of those"
+              + " (R016, ER59)");
     };
   }
 
