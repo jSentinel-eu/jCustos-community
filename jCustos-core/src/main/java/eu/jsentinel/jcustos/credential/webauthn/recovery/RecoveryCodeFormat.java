@@ -225,7 +225,8 @@ public final class RecoveryCodeFormat implements TokenFormat {
    * Runs the pipeline's dummy verification, so that an unknown selector costs one KDF run like
    * a known one (Architecture 6.7, CWE-208).
    *
-   * @throws CredentialVerificationUnavailableException when the KDF limiter shed it
+   * @throws CredentialVerificationUnavailableException when the KDF limiter shed it, or when an
+   *     active pepper source is unavailable - for an unknown selector as for a known one (SC006)
    */
   @Override
   public void absorbUnknown(PresentedToken presented) {

@@ -76,6 +76,23 @@ class EmergencyAccessOperationsManualTest {
   }
 
   @Test
+  @DisplayName("SC005: the guide warns against a redirected standard output and names --puk-input")
+  void redirectedStandardOutputIsDocumented() throws IOException {
+    String guide = guide();
+    String enrolment = lineStartingWith(guide, "jcustos-admin " + JCustosAdminCli.COMMAND_ENROLMENT);
+    assertTrue(enrolment.contains(JCustosAdminCli.OPTION_PUK_INPUT + " "
+            + JCustosAdminCli.PUK_INPUT_TERMINAL + "|" + JCustosAdminCli.PUK_INPUT_STDIN),
+        "emergency-enrolment names --puk-input terminal|stdin in: " + enrolment);
+    assertTrue(guide.contains("**Do not redirect standard output**"),
+        "the guide warns against | tee and > file");
+    assertTrue(guide.contains("`" + JCustosAdminCli.OPTION_PUK_INPUT + " "
+        + JCustosAdminCli.PUK_INPUT_STDIN + "`"), "the guide explains --puk-input stdin");
+    assertTrue(guide.contains("no terminal for a hidden prompt")
+        && PukReader.NO_TERMINAL.startsWith("no terminal for a hidden prompt"),
+        "the guide quotes the refusal the reader answers");
+  }
+
+  @Test
   @DisplayName("every exit code is a row of the table, with the refusal codes that lead to it")
   void exitCodesAndRefusalsAreDocumented() throws IOException {
     String guide = guide();

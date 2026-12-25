@@ -250,13 +250,13 @@ another user or grants anything to group or others).
 
 ```text
 jcustos-admin emergency-puk-setup [--tenant ID] [--puk-output console|file --puk-file PATH]
-jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-output console|file --puk-file PATH]
+jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-input terminal|stdin] [--puk-output console|file --puk-file PATH]
 ```
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Done. |
-| `2` | Usage error (unknown option, missing `--account`, `--puk` on the command line). |
+| `2` | Usage error (unknown option, missing `--account`, `--puk` on the command line); also when the PUK cannot be read without echo because standard output is redirected (`no terminal for a hidden prompt`). |
 | `3` | Refused: wrong or malformed PUK, account not eligible, PUK already set up (`emergency/puk-rejected`, `emergency/puk-malformed`, `emergency/not-eligible`, `emergency/puk-already-set`, `emergency/no-puk`). |
 | `4` | Attempt limit reached (`emergency/throttled`). |
 | `5` | Backend or store unavailable (`emergency/unavailable`); also when the PUK was replaced but no link issued (`emergency/link-failed`), or when it is unknown whether it was replaced (`emergency/puk-uncertain`) - the new or candidate PUK is shown all the same; and when the stored PUK hash cannot be verified by the current password pipeline (`emergency/puk-unverifiable`) - not counted as a wrong PUK. |
@@ -281,6 +281,15 @@ jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-output con
    application first; the link then waits for the restart, within its 30 minutes.
 3. Run `jcustos-admin emergency-enrolment --account <name>` on the host and type the PUK when asked
    (no echo; `--puk` on the command line is refused, so it never lands in the shell history).
+   **Do not redirect standard output** (no `| tee`, no `> file`): the PUK is read without echo only
+   while standard input and standard output are both the terminal. With a redirected standard
+   output the command refuses with exit code `2` (`no terminal for a hidden prompt`) before it
+   checks or counts anything (since 00.87.00; until then it read the PUK with the terminal's echo
+   on, so it showed in the scrollback and in session recordings). Keep the new PUK with
+   `--puk-output file --puk-file PATH` (an owner-only file) instead of a redirection; when the PUK
+   is shown on a standard output that is no terminal, the command says so on standard error.
+   `--puk-input stdin` reads a piped PUK and is meant only for automated runs: the input is not
+   hidden, and the command says so before it reads.
 4. The command shows the link (or its token) and **a new PUK** - the used one is no longer valid.
    Store the new PUK as in the set-up and destroy the old sheet.
 

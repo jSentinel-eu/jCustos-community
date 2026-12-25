@@ -303,6 +303,30 @@ The pipeline records the failure itself, so the outcome holds even for a
 third-party `PasswordHashProvider` that folds the exception into a
 provider error.
 
+**The answer does not reveal the account (SC006, since 00.87.00).** With an
+active pepper key the dummy path asks the token for a tag as well: an
+unknown user name (`verifyAgainstNothing`, `ConstantCostCredentialCheck`
+without a stored hash), a damaged stored hash, a stored hash whose pepper
+key the source does not hold and a stored hash written without a pepper
+(decision SC006-D1) all answer `TEMPORARILY_UNAVAILABLE` /
+`VERIFICATION_FAILED_PEPPER_UNAVAILABLE` during an outage, exactly as an
+existing account does. Until 00.86.00 an unknown name answered
+`INVALID_CREDENTIALS`, so every login attempt during an outage told
+whether the name existed, and only the attempts against unknown names
+were counted. Consequences for planning the token:
+
+- every login attempt - also for an unknown name - costs one tag
+  computation on the token; the `KdfExecutionLimiter`, which already
+  covers the dummy run, bounds the concurrent ones;
+- the calibrated `VerificationCostFloor` includes the round trip of the
+  token (the calibration computes `1 + CALIBRATION_RUNS` tags at start-up
+  per accepted provider); a token not reachable at start-up is calibrated
+  without it and reported as `credential/verification-floor-pepper-uncalibrated`
+  at WARN - restart once the token is back, or set the floor with
+  `VerificationCostFloor.of(Duration)`;
+- accounts whose hash was written before the pepper was introduced cannot
+  sign in during an outage either, like every peppered account.
+
 Whether the outage ends by itself depends on its cause:
 
 - **Transient** — a network HSM that is briefly unreachable, a dropped

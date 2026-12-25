@@ -145,7 +145,8 @@ public final class EmergencyPukHasher {
    *     {@link PukCheck.Unverifiable} when a stored value is no readable {@code EMERGENCY_PUK}
    *     envelope ({@code VERIFICATION_FAILED_DECODE_ERROR}) or the pipeline fails with one of
    *     {@link #UNVERIFIABLE_REASONS}
-   * @throws CredentialVerificationUnavailableException when the KDF limiter shed the run
+   * @throws CredentialVerificationUnavailableException when the KDF limiter shed the run, or when
+   *     an active pepper source is unavailable - with or without a stored PUK (SC006)
    * @since 00.87.00
    */
   public PukCheck check(SecretValue canonicalPuk, Optional<String> storedHash) {

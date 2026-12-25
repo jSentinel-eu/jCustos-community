@@ -72,6 +72,12 @@ import java.util.Optional;
  * {@link PublicFailureType#TEMPORARILY_UNAVAILABLE}, exactly as a shed real verification is, so
  * the outcome under load does not reveal the account either.
  *
+ * <p>The same holds for an outage of the pepper source (SC006, since 00.87.00): with an active
+ * pepper the dummy path of {@link DefaultPasswordHashingService} asks the source for a tag as a
+ * real verification does, so while an HSM or KMS is unreachable a known and an unknown account
+ * both answer {@link PublicFailureType#TEMPORARILY_UNAVAILABLE} - callers do not count either as
+ * a failed attempt - and the round trip of the source is paid on both paths.
+ *
  * @since 00.84.00
  */
 @ExperimentalJCustosApi

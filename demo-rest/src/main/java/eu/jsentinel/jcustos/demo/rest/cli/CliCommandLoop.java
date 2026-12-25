@@ -39,12 +39,36 @@ public final class CliCommandLoop {
 
   private final BufferedReader reader;
   private final PrintStream out;
+  private final PrintStream prompts;
   private final CliOperationClient client;
   private final CliSession session = new CliSession();
 
+  /**
+   * A loop whose secret prompts go to {@link System#err}.
+   *
+   * @param reader the commands
+   * @param out    the results
+   * @param client the demo server
+   */
   public CliCommandLoop(BufferedReader reader, PrintStream out, CliOperationClient client) {
+    this(reader, out, System.err, client);
+  }
+
+  /**
+   * A loop with its own stream for the prompts of secrets (SC005): without a console the warning
+   * that the input will be visible must reach the operator even when {@code out} is redirected.
+   *
+   * @param reader  the commands
+   * @param out     the results
+   * @param prompts the prompts of secrets, standard error in the CLI
+   * @param client  the demo server
+   * @since 00.87.00
+   */
+  public CliCommandLoop(BufferedReader reader, PrintStream out, PrintStream prompts,
+                        CliOperationClient client) {
     this.reader = reader;
     this.out = out;
+    this.prompts = prompts;
     this.client = client;
   }
 
@@ -302,8 +326,9 @@ public final class CliCommandLoop {
       char[] chars = console.readPassword(label + ": ");
       return chars == null ? new char[0] : chars;
     }
-    out.print(label + " (input will be visible): ");
-    out.flush();
+    // SC005: on standard error, the operator's terminal, even when standard output is redirected
+    prompts.print(label + " (input will be visible): ");
+    prompts.flush();
     String line = reader.readLine();
     return line == null ? new char[0] : line.toCharArray();
   }

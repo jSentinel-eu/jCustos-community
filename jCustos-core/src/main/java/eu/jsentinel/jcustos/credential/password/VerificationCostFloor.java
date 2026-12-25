@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderRegistry;
@@ -68,6 +69,19 @@ import java.util.function.LongSupplier;
  * {@link #WARNING_INTERVAL}, as {@code credential/verification-floor-exceeded}
  * without any reference to the account, so that operators can raise the floor
  * with {@link #of(Duration)}.</p>
+ *
+ * <p><strong>Pepper round trip (SC006, CWE-208, since 00.87.00).</strong> A
+ * verification of a peppered hash also waits for the pepper source to compute
+ * the HMAC tag &mdash; on a PKCS#11 token, an HSM or a KMS a round trip that
+ * can exceed the ten per cent margin. The calibration variants that take a
+ * {@link PepperReference} hash and verify with it, so the floor covers the KDF
+ * plus the round trip; {@link DefaultPasswordHashingService} passes the
+ * reference of the active pepper key. When the source cannot compute the tag
+ * at calibration time (a token not reachable at start-up), the provider is
+ * measured without a pepper and {@code credential/verification-floor-pepper-uncalibrated}
+ * is logged at WARN, instead of skipping the provider. Calibrating with a
+ * pepper asks the source for {@code 1 + }{@value #CALIBRATION_RUNS} tags per
+ * provider.</p>
  *
  * <p><strong>Waiting.</strong> The wait happens after the KDF permit has been
  * returned, so a waiting thread holds no limiter capacity. It parks the calling
@@ -147,7 +161,27 @@ public final class VerificationCostFloor {
    */
   public static VerificationCostFloor calibrate(
       PasswordHashProviderRegistry registry, PasswordHashPolicy policy, PasswordHashCodec codec) {
-    return calibrate(registry, policy, codec, System::nanoTime, Pacer.parking(System::nanoTime));
+    return calibrate(registry, policy, codec, Optional.empty());
+  }
+
+  /**
+   * Measures the floor on the system clock with the given pepper, so the floor
+   * includes the round trip of the pepper source (SC006); see the class
+   * documentation.
+   *
+   * @param registry the providers of the pipeline
+   * @param policy   the active policy
+   * @param codec    the codec of the pipeline
+   * @param pepper   the reference of the active pepper key; empty without a pepper
+   * @return the calibrated floor
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static VerificationCostFloor calibrate(
+      PasswordHashProviderRegistry registry, PasswordHashPolicy policy, PasswordHashCodec codec,
+      Optional<PepperReference> pepper) {
+    return calibrate(registry, policy, codec, pepper, System::nanoTime,
+        Pacer.parking(System::nanoTime));
   }
 
   /**
@@ -169,6 +203,32 @@ public final class VerificationCostFloor {
   public static VerificationCostFloor calibrate(
       PasswordHashProviderRegistry registry, PasswordHashPolicy policy, PasswordHashCodec codec,
       LongSupplier nanoTime, Pacer pacer) {
+    return calibrate(registry, policy, codec, Optional.empty(), nanoTime, pacer);
+  }
+
+  /**
+   * Measures the floor on a caller-supplied clock with the given pepper
+   * (SC006): as {@link #calibrate(PasswordHashProviderRegistry, PasswordHashPolicy,
+   * PasswordHashCodec, LongSupplier, Pacer)}, but every timed verification lets
+   * the pepper source compute the tag, so the median covers the KDF plus the
+   * round trip. A provider whose measurement fails with the pepper is measured
+   * without it, reported as {@code credential/verification-floor-pepper-uncalibrated}.
+   *
+   * @param registry the providers of the pipeline
+   * @param policy   the active policy
+   * @param codec    the codec of the pipeline
+   * @param pepper   the reference of the active pepper key; empty without a pepper
+   * @param nanoTime monotonic clock in nanoseconds
+   * @param pacer    blocks until a deadline on that clock
+   * @return the calibrated floor; {@link Duration#ZERO} only when no provider
+   *         could be measured, which is reported as a warning
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static VerificationCostFloor calibrate(
+      PasswordHashProviderRegistry registry, PasswordHashPolicy policy, PasswordHashCodec codec,
+      Optional<PepperReference> pepper, LongSupplier nanoTime, Pacer pacer) {
+    Objects.requireNonNull(pepper, "pepper");
     Objects.requireNonNull(registry, "registry");
     Objects.requireNonNull(policy, "policy");
     Objects.requireNonNull(codec, "codec");
@@ -179,7 +239,20 @@ public final class VerificationCostFloor {
       if (!policy.isAlgorithmAcceptable(provider.algorithm())) {
         continue;
       }
-      Optional<Long> median = medianVerification(provider, policy, codec, nanoTime);
+      Optional<Long> median = pepper.isPresent()
+          ? medianVerification(provider, policy, codec, pepper, nanoTime, false)
+          : Optional.empty();
+      if (pepper.isPresent() && median.isEmpty()) {
+        HasLogger.staticLogger().warn(
+            "credential/verification-floor-pepper-uncalibrated: provider {} / {} could not be"
+                + " measured with the pepper; the floor does not cover the round trip of the"
+                + " pepper source",
+            LogFieldScrubber.scrub(provider.providerId()),
+            LogFieldScrubber.scrub(provider.algorithm()));
+      }
+      if (median.isEmpty()) {
+        median = medianVerification(provider, policy, codec, Optional.empty(), nanoTime, true);
+      }
       if (median.isPresent()) {
         slowest = Math.max(slowest, median.get());
       }
@@ -242,28 +315,40 @@ public final class VerificationCostFloor {
       HasLogger.staticLogger().warn(
           "credential/verification-floor-exceeded: a verification took {} ms, above the floor"
               + " of {} ms ({} overruns so far); stored hash parameters above the policy"
-              + " defaults or an overloaded host - raise the floor with"
-              + " VerificationCostFloor.of(Duration)",
+              + " defaults, a slow pepper source (HSM/KMS round trip) or an overloaded host -"
+              + " raise the floor with VerificationCostFloor.of(Duration)",
           elapsedNanos / 1_000_000, floor.toMillis(), overruns.get());
     }
   }
 
+  /**
+   * @param reportFailure whether a failure is logged as a skipped provider; a
+   *                      failed measurement with a pepper is retried without
+   *                      one and reported by the caller instead
+   */
   private static Optional<Long> medianVerification(
       PasswordHashProvider provider, PasswordHashPolicy policy, PasswordHashCodec codec,
-      LongSupplier nanoTime) {
+      Optional<PepperReference> pepper, LongSupplier nanoTime, boolean reportFailure) {
     char[] password = CALIBRATION_PASSWORD.clone();
     try {
       PasswordHashEnvelope envelope = codec.decode(
-          provider.hash(password, policy, Optional.empty()).encodedHash()).envelope();
+          provider.hash(password, policy, pepper).encodedHash()).envelope();
       long[] samples = new long[CALIBRATION_RUNS];
       for (int i = 0; i < samples.length; i++) {
         long start = nanoTime.getAsLong();
-        provider.verify(password, envelope, Optional.empty());
+        ProviderVerificationResult result = provider.verify(password, envelope, pepper);
         samples[i] = Math.max(0, nanoTime.getAsLong() - start);
+        if (pepper.isPresent() && result instanceof ProviderVerificationResult.ProviderError) {
+          // a provider that folded a failed tag into an error measured no round trip
+          throw new IllegalStateException("the pepper tag could not be computed");
+        }
       }
       Arrays.sort(samples);
       return Optional.of(samples[samples.length / 2]);
     } catch (RuntimeException calibrationFailure) {
+      if (!reportFailure) {
+        return Optional.empty();
+      }
       HasLogger.staticLogger().warn(
           "credential/verification-floor-calibration-skipped: provider {} / {} could not be"
               + " measured: {}",

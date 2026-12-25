@@ -22,6 +22,12 @@
  */
 package eu.jsentinel.jcustos.credential.password.dummy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
+
+import java.util.Optional;
+
 /**
  * Performs a comparable KDF run when the verification pipeline cannot
  * proceed against the supplied envelope (unknown user, malformed
@@ -37,6 +43,17 @@ package eu.jsentinel.jcustos.credential.password.dummy;
  *       a real verification would have consumed, so a flood of unknown
  *       users still pressures the limiter equally (CWE-307).</li>
  * </ul>
+ *
+ * <p><strong>The pepper is part of the profile (SC006, CWE-204, CWE-208,
+ * since 00.87.00).</strong> A real verification of a peppered hash asks the
+ * pepper source for the HMAC tag; on a PKCS#11 token, an HSM or a KMS that
+ * costs a round trip and can fail. The pipeline therefore hands the dummy
+ * path the reference of the active pepper key through
+ * {@link #runDummyKdf(char[], DummyVerificationContext, Optional)}, so an
+ * unknown user pays the same round trip and meets the same outage as an
+ * existing one. An implementation that only overrides the two-argument
+ * method keeps working: the pipeline then asks the source for one tag
+ * itself.</p>
  */
 public interface DummyVerificationService {
 
@@ -50,4 +67,29 @@ public interface DummyVerificationService {
    * path remains uniform across failure types.</p>
    */
   void runDummyKdf(char[] password, DummyVerificationContext context);
+
+  /**
+   * Executes a single dummy KDF and, when {@code pepper} is present, lets the
+   * pepper source compute the tag over its output through the reference, as
+   * a real verification of a peppered hash does (SC006). The result is
+   * discarded.
+   *
+   * <p>Implementations must not throw on missing providers, as for
+   * {@link #runDummyKdf(char[], DummyVerificationContext)}; they may let
+   * {@link PepperUnavailableException} through, which the pipeline answers
+   * as an unavailable pepper source. The default implementation ignores
+   * {@code pepper} and calls the two-argument method; the pipeline then asks
+   * the source for the tag itself, so the dependency on the pepper source is
+   * kept for implementations written before 00.87.00.</p>
+   *
+   * @param password the supplied password; non-null
+   * @param context  why the dummy path runs; non-null
+   * @param pepper   the reference of the active pepper key, empty without a pepper
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default void runDummyKdf(char[] password, DummyVerificationContext context,
+                           Optional<PepperReference> pepper) {
+    runDummyKdf(password, context);
+  }
 }

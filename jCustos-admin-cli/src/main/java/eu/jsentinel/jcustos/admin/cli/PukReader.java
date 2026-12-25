@@ -32,9 +32,21 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Reads the PUK on the host (00.86.00, S12) - from the terminal without echo, or from standard
- * input when there is no terminal. The PUK is never taken from the command line: arguments are
- * visible to every user of the host in the process list and end up in the shell history.
+ * Reads the PUK on the host (00.86.00, S12) - from the console without echo. The PUK is never
+ * taken from the command line: arguments are visible to every user of the host in the process
+ * list and end up in the shell history.
+ *
+ * <p><strong>Without a console the terminal reader refuses (SC005, CWE-549, since
+ * 00.87.00).</strong> The echo is switched off only through {@link Console#readPassword}, and
+ * {@link System#console()} exists only while standard input <em>and</em> standard output are a
+ * terminal: as soon as standard output is redirected ({@code | tee grant.txt},
+ * {@code > grant.txt}) it is {@code null}, although the operator still types on the terminal.
+ * Until 00.86.00 {@link #terminal()} then read standard input with the echo of the terminal
+ * switched on, so the emergency PUK appeared in plain text on the screen, in the scrollback and
+ * in every session recording - and stayed valid whenever the command ended before the PUK was
+ * replaced. {@link #terminal()} now answers a failure without reading a byte. Reading a piped
+ * PUK is a deliberate choice: {@link #terminalOrStandardInput()} (the CLI option
+ * {@code --puk-input stdin}) or {@link #from(InputStream, PrintStream)}.</p>
  *
  * @since 00.86.00
  */
@@ -49,27 +61,44 @@ public interface PukReader {
   Result<SecretValue, String> read(String prompt);
 
   /**
-   * The terminal without echo ({@link Console#readPassword}); without a terminal, one line of
-   * standard input.
+   * The refusal of {@link #terminal()} without a console (SC005).
+   *
+   * @since 00.87.00
+   */
+  String NO_TERMINAL = "no terminal for a hidden prompt: do not redirect standard output, or pass"
+      + " --puk-input stdin to read a piped PUK";
+
+  /**
+   * The notice {@link #terminalOrStandardInput()} writes before it reads standard input (SC005).
+   *
+   * @since 00.87.00
+   */
+  String NOT_HIDDEN_NOTICE = "the PUK is read from standard input; the input is not hidden";
+
+  /**
+   * The console without echo ({@link Console#readPassword}). Without a console - under JDK 26
+   * whenever standard input or standard output is not a terminal - the reader answers
+   * {@link #NO_TERMINAL} and reads nothing (SC005, since 00.87.00; until 00.86.00 it read one
+   * line of standard input with the terminal's echo on).
    *
    * @return the reader
    */
   static PukReader terminal() {
-    return prompt -> {
-      Console console = System.console();
-      if (console == null) {
-        return from(System.in, System.err).read(prompt);
-      }
-      char[] typed = console.readPassword("%s", prompt);
-      if (typed == null) {
-        return Result.failure("no PUK was entered");
-      }
-      try {
-        return Result.success(SecretValue.ofChars(typed));
-      } finally {
-        Arrays.fill(typed, '\0');
-      }
-    };
+    return new TerminalPukReader(System::console, System.in, System.err, false);
+  }
+
+  /**
+   * The console without echo when there is one; otherwise one line of standard input, after
+   * {@link #NOT_HIDDEN_NOTICE} on standard error. For automated runs that pipe the PUK in
+   * ({@code --puk-input stdin}); typed on a terminal whose standard output is redirected, the
+   * PUK is visible.
+   *
+   * @return the reader
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  static PukReader terminalOrStandardInput() {
+    return new TerminalPukReader(System::console, System.in, System.err, true);
   }
 
   /**

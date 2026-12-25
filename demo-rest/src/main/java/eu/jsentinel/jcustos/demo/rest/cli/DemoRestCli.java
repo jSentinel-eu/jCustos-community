@@ -37,6 +37,6 @@ public final class DemoRestCli {
     String baseUrl = args.length > 0 ? args[0] : "http://localhost:8080";
     CliOperationClient client = new CliOperationClient(baseUrl);
     BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-    new CliCommandLoop(reader, System.out, client).run();
+    new CliCommandLoop(reader, System.out, System.err, client).run();
   }
 }

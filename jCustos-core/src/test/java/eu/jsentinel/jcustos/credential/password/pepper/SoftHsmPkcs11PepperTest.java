@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.password.pepper;
 import eu.jsentinel.jcustos.audit.RecordingSlf4jLogger;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.PublicFailureType;
+import eu.jsentinel.jcustos.credential.password.ConstantCostCredentialCheck;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import org.junit.jupiter.api.AfterEach;
@@ -182,6 +183,18 @@ class SoftHsmPkcs11PepperTest {
     assertEquals(InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE,
         failed.internalAuditEventType());
     assertTrue(failed.temporarilyUnavailable());
+
+    // SC006: an unknown account answers alike - the dummy path asks the token as well
+    CredentialVerificationResult.Failed unknown = assertInstanceOf(
+        CredentialVerificationResult.Failed.class,
+        onTokenPipeline.verifyAgainstNothing("wrong".toCharArray()));
+    assertEquals(failed.publicFailureType(), unknown.publicFailureType());
+    assertEquals(InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE,
+        unknown.internalAuditEventType());
+    CredentialVerificationResult.Failed viaCheck = assertInstanceOf(
+        CredentialVerificationResult.Failed.class, ConstantCostCredentialCheck.verify(
+            java.util.Optional.empty(), "wrong".toCharArray(), onTokenPipeline));
+    assertEquals(PublicFailureType.TEMPORARILY_UNAVAILABLE, viaCheck.publicFailureType());
   }
 
   @Test

@@ -52,7 +52,7 @@ import java.util.Set;
  *
  * <pre>
  * jcustos-admin emergency-puk-setup [--tenant ID] [--puk-output console|file --puk-file PATH]
- * jcustos-admin emergency-enrolment --account NAME [--tenant ID]
+ * jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-input terminal|stdin]
  *                                   [--puk-output console|file --puk-file PATH]
  * </pre>
  *
@@ -62,6 +62,18 @@ import java.util.Set;
  *       line - and prints a single-use enrolment link of 30 minutes for the named
  *       administrator together with the PUK that replaces the used one.</li>
  * </ul>
+ *
+ * <p><strong>The PUK is read without echo, or not at all (SC005, since 00.87.00).</strong> By
+ * default ({@code --puk-input terminal}) the PUK is read from the console without echo
+ * ({@link PukReader#terminal()}). Without a console - under JDK 26 already when standard output
+ * is redirected, {@code | tee} or {@code > file} - the command refuses with exit code
+ * {@value #EXIT_USAGE} before anything is checked or counted, instead of reading the PUK with
+ * the terminal's echo on. Automated runs that pipe the PUK in pass {@code --puk-input stdin}
+ * ({@link PukReader#terminalOrStandardInput()}); typed on a terminal, the input is then not
+ * hidden. Keep standard output on the terminal and keep the new PUK with
+ * {@code --puk-output file --puk-file PATH} (an owner-only file) instead of a redirection: when
+ * the PUK goes to the console while standard output is no terminal, the command says so on
+ * standard error.</p>
  *
  * <p><strong>Local only.</strong> The command runs on the host, with the operating-system
  * account that owns the application's configuration and data store, and opens no network port.
@@ -105,29 +117,45 @@ public final class JCustosAdminCli implements HasLogger {
   static final String OPTION_TENANT = "--tenant";
   static final String OPTION_PUK_OUTPUT = "--puk-output";
   static final String OPTION_PUK_FILE = "--puk-file";
-  /* The command that prints the usage, and the values of --puk-output. */
+  /** Where {@value #COMMAND_ENROLMENT} reads the PUK from (SC005). */
+  static final String OPTION_PUK_INPUT = "--puk-input";
+  /* The command that prints the usage, and the values of --puk-output and --puk-input. */
   static final String COMMAND_HELP = "help";
   static final String PUK_OUTPUT_CONSOLE = "console";
   static final String PUK_OUTPUT_FILE = "file";
-  private static final Set<String> OPTIONS =
-      Set.of(OPTION_ACCOUNT, OPTION_TENANT, OPTION_PUK_OUTPUT, OPTION_PUK_FILE);
+  static final String PUK_INPUT_TERMINAL = "terminal";
+  static final String PUK_INPUT_STDIN = "stdin";
+  /** The refusal of every {@code --puk...} option that could carry the PUK; never echoes it. */
+  static final String PUK_NOT_ON_COMMAND_LINE =
+      "The PUK is never accepted on the command line; the command asks for it.";
+  /** SC005: the PUK goes to a standard output that is no terminal. */
+  static final String PUK_OUTPUT_REDIRECTED = "Standard output is not a terminal: the new PUK"
+      + " is written wherever it is redirected, with the permissions of the shell. Prefer"
+      + " --puk-output file --puk-file PATH (an owner-only file).";
+  private static final Set<String> OPTIONS = Set.of(OPTION_ACCOUNT, OPTION_TENANT,
+      OPTION_PUK_OUTPUT, OPTION_PUK_FILE, OPTION_PUK_INPUT);
 
   static final String USAGE = String.join(System.lineSeparator(),
       "Usage: jcustos-admin <command> [options]",
       "  " + COMMAND_SET_UP + "   [--tenant ID] [--puk-output console|file --puk-file PATH]",
       "      sets up the first PUK of the emergency access and shows it once",
-      "  " + COMMAND_ENROLMENT + "   --account NAME [--tenant ID]"
+      "  " + COMMAND_ENROLMENT + "   --account NAME [--tenant ID] [--puk-input terminal|stdin]"
           + " [--puk-output console|file --puk-file PATH]",
       "      issues a single-use enrolment link (30 minutes) for an administrator;",
-      "      the PUK is read from the terminal, never from the command line");
+      "      the PUK is read from the terminal without echo, never from the command line;",
+      "      without a terminal (standard output redirected) the command refuses unless",
+      "      --puk-input stdin is given, which reads a piped PUK that is not hidden");
 
   private final EmergencyAccessBackend backend;
   private final PukReader pukReader;
+  private final PukReader standardInputReader;
   private final PrintStream out;
   private final PrintStream err;
   private final String host;
 
   /**
+   * A command that reads the PUK with {@code pukReader} whatever {@code --puk-input} says.
+   *
    * @param backend   the application's stores and configuration; non-null
    * @param pukReader reads the PUK on the host; non-null
    * @param out       the console for results; non-null
@@ -137,8 +165,31 @@ public final class JCustosAdminCli implements HasLogger {
    */
   public JCustosAdminCli(EmergencyAccessBackend backend, PukReader pukReader, PrintStream out,
                          PrintStream err, String host) {
+    this(backend, pukReader, pukReader, out, err, host);
+  }
+
+  /**
+   * A command that reads the PUK with {@code pukReader}, or with {@code standardInputReader}
+   * when {@code --puk-input stdin} is given (SC005).
+   *
+   * @param backend             the application's stores and configuration; non-null
+   * @param pukReader           reads the PUK on the host by default, as
+   *                            {@link PukReader#terminal()} does; non-null
+   * @param standardInputReader reads the PUK for {@code --puk-input stdin}, as
+   *                            {@link PukReader#terminalOrStandardInput()} does; non-null
+   * @param out                 the console for results; non-null
+   * @param err                 the console for errors and prompts; non-null
+   * @param host                the name of this host; see {@link EmergencyAttemptCounter#requireHost}
+   * <p>Experimental like the class.</p>
+   * @since 00.87.00
+   */
+  public JCustosAdminCli(EmergencyAccessBackend backend, PukReader pukReader,
+                         PukReader standardInputReader, PrintStream out, PrintStream err,
+                         String host) {
     this.backend = Objects.requireNonNull(backend, "backend must not be null");
     this.pukReader = Objects.requireNonNull(pukReader, "pukReader must not be null");
+    this.standardInputReader = Objects.requireNonNull(standardInputReader,
+        "standardInputReader must not be null");
     this.out = Objects.requireNonNull(out, "out must not be null");
     this.err = Objects.requireNonNull(err, "err must not be null");
     this.host = EmergencyAttemptCounter.requireHost(host);
@@ -152,12 +203,13 @@ public final class JCustosAdminCli implements HasLogger {
    */
   public static void main(String[] args) {
     System.exit(launch(args, ServiceLoader.load(EmergencyAccessBackendFactory.class),
-        PukReader.terminal(), System.out, System.err, localHost()));
+        PukReader.terminal(), PukReader.terminalOrStandardInput(), System.out, System.err,
+        localHost()));
   }
 
   /**
    * Parses the command line, opens the one registered backend, runs the command and closes the
-   * backend.
+   * backend; {@code pukReader} reads the PUK whatever {@code --puk-input} says.
    *
    * @param args      the command line; non-null
    * @param factories the registered backend factories; exactly one is required
@@ -169,6 +221,26 @@ public final class JCustosAdminCli implements HasLogger {
    */
   public static int launch(String[] args, Iterable<EmergencyAccessBackendFactory> factories,
                            PukReader pukReader, PrintStream out, PrintStream err, String host) {
+    return launch(args, factories, pukReader, pukReader, out, err, host);
+  }
+
+  /**
+   * Parses the command line, opens the one registered backend, runs the command and closes the
+   * backend (SC005).
+   *
+   * @param args                the command line; non-null
+   * @param factories           the registered backend factories; exactly one is required
+   * @param pukReader           reads the PUK by default; non-null
+   * @param standardInputReader reads the PUK for {@code --puk-input stdin}; non-null
+   * @param out                 the console for results; non-null
+   * @param err                 the console for errors; non-null
+   * @param host                the name of this host; non-null
+   * @return the exit code
+   * @since 00.87.00
+   */
+  public static int launch(String[] args, Iterable<EmergencyAccessBackendFactory> factories,
+                           PukReader pukReader, PukReader standardInputReader, PrintStream out,
+                           PrintStream err, String host) {
     Objects.requireNonNull(args, "args must not be null");
     Result<Invocation, String> parsed = parse(args);
     if (parsed instanceof Result.Failure<Invocation, String> wrong) {
@@ -204,7 +276,8 @@ public final class JCustosAdminCli implements HasLogger {
       return EXIT_UNAVAILABLE;
     }
     try (EmergencyAccessBackend backend = opened.getOrThrow()) {
-      return new JCustosAdminCli(backend, pukReader, out, err, host).run(args);
+      return new JCustosAdminCli(backend, pukReader, standardInputReader, out, err, host)
+          .run(args);
     } catch (Exception closeFailure) {
       err.println("The emergency access backend could not be closed: "
           + closeFailure.getClass().getName());
@@ -245,6 +318,10 @@ public final class JCustosAdminCli implements HasLogger {
       err.println("The new PUK could not be shown: " + notReady.error());
       return EXIT_USAGE;
     }
+    if (invocation.pukFile().isEmpty() && System.console() == null) {
+      // SC005: the PUK and the link go wherever standard output was redirected
+      err.println(PUK_OUTPUT_REDIRECTED);
+    }
     EmergencyAccessService service;
     try {
       service = service();
@@ -255,7 +332,8 @@ public final class JCustosAdminCli implements HasLogger {
     }
     return invocation.command().equals(COMMAND_SET_UP)
         ? setUp(service, tenant, output)
-        : enrol(service, tenant, invocation.account().orElseThrow(), output);
+        : enrol(service, tenant, invocation.account().orElseThrow(),
+            invocation.pukFromStandardInput() ? standardInputReader : pukReader, output);
   }
 
   private EmergencyAccessService service() {
@@ -284,8 +362,8 @@ public final class JCustosAdminCli implements HasLogger {
   }
 
   private int enrol(EmergencyAccessService service, TenantId tenant, String account,
-                    PukOutput output) {
-    Result<SecretValue, String> typed = pukReader.read("PUK of the emergency access: ");
+                    PukReader reader, PukOutput output) {
+    Result<SecretValue, String> typed = reader.read("PUK of the emergency access: ");
     if (typed instanceof Result.Failure<SecretValue, String> unread) {
       err.println(unread.error());
       return EXIT_USAGE;
@@ -399,9 +477,9 @@ public final class JCustosAdminCli implements HasLogger {
   // ---------------------------------------------------------------------------------------
   // command line
 
-  /** A parsed command line. */
+  /** A parsed command line; {@code pukFromStandardInput} for {@code --puk-input stdin}. */
   record Invocation(String command, Optional<String> account, Optional<String> tenant,
-                    Optional<Path> pukFile) {
+                    Optional<Path> pukFile, boolean pukFromStandardInput) {
   }
 
   static Result<Invocation, String> parse(String[] args) {
@@ -411,7 +489,7 @@ public final class JCustosAdminCli implements HasLogger {
     String command = args[0];
     if (command.equals(COMMAND_HELP) || command.equals("--help") || command.equals("-h")) {
       return Result.success(new Invocation(COMMAND_HELP, Optional.empty(), Optional.empty(),
-          Optional.empty()));
+          Optional.empty(), false));
     }
     if (!command.equals(COMMAND_SET_UP) && !command.equals(COMMAND_ENROLMENT)) {
       return Result.failure("Unknown command.");
@@ -421,10 +499,10 @@ public final class JCustosAdminCli implements HasLogger {
       String arg = args[i];
       String name = arg.contains("=") ? arg.substring(0, arg.indexOf('=')) : arg;
       if (name.toLowerCase(java.util.Locale.ROOT).startsWith("--puk")
-          && !name.equals(OPTION_PUK_OUTPUT) && !name.equals(OPTION_PUK_FILE)) {
+          && !name.equals(OPTION_PUK_OUTPUT) && !name.equals(OPTION_PUK_FILE)
+          && !name.equals(OPTION_PUK_INPUT)) {
         // the value is not echoed: it may be the PUK itself
-        return Result.failure("The PUK is never accepted on the command line; the command "
-            + "asks for it.");
+        return Result.failure(PUK_NOT_ON_COMMAND_LINE);
       }
       if (!OPTIONS.contains(name)) {
         return Result.failure("Unknown option.");
@@ -437,6 +515,11 @@ public final class JCustosAdminCli implements HasLogger {
       } else {
         return Result.failure("The option " + name + " needs a value.");
       }
+      if (name.equals(OPTION_PUK_INPUT)
+          && !(value.equals(PUK_INPUT_TERMINAL) || value.equals(PUK_INPUT_STDIN))) {
+        // SC005: --puk-input=<PUK> may be a slip with the real PUK; never echo the value
+        return Result.failure(PUK_NOT_ON_COMMAND_LINE);
+      }
       if (value.isBlank() || options.putIfAbsent(name, value) != null) {
         return Result.failure("The option " + name + " is empty or given twice.");
       }
@@ -446,6 +529,9 @@ public final class JCustosAdminCli implements HasLogger {
     if (outputKind.equals(PUK_OUTPUT_FILE) != pukFile.isPresent()
         || !(outputKind.equals(PUK_OUTPUT_FILE) || outputKind.equals(PUK_OUTPUT_CONSOLE))) {
       return Result.failure("Use --puk-output console, or --puk-output file with --puk-file.");
+    }
+    if (options.containsKey(OPTION_PUK_INPUT) && !command.equals(COMMAND_ENROLMENT)) {
+      return Result.failure("The option " + OPTION_PUK_INPUT + " is not allowed here.");
     }
     Optional<String> account = Optional.ofNullable(options.get(OPTION_ACCOUNT));
     if (command.equals(COMMAND_ENROLMENT) != account.isPresent()) {
@@ -458,7 +544,8 @@ public final class JCustosAdminCli implements HasLogger {
       return Result.failure("The account name is not valid.");
     }
     return Result.success(new Invocation(command, account,
-        Optional.ofNullable(options.get(OPTION_TENANT)), pukFile));
+        Optional.ofNullable(options.get(OPTION_TENANT)), pukFile,
+        PUK_INPUT_STDIN.equals(options.get(OPTION_PUK_INPUT))));
   }
 
   /** @return the name of this host, {@code localhost} when it cannot be determined */

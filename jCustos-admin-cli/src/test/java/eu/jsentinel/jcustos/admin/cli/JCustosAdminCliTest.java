@@ -76,6 +76,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * S12 (00.86.00; Architecture-WebAuthn 8.2): the host command end to end - set-up, PUK read on
@@ -192,6 +193,109 @@ class JCustosAdminCliTest {
       assertFalse(err().contains(puk));
       assertTrue(backend.store.counter(TENANT, EmergencyTestBackend.HOST).isEmpty());
       assertTrue(backend.audit.of(EmergencyAccessIssued.class).isEmpty());
+    }
+
+    @Test
+    @DisplayName("SC005: --puk-input takes terminal or stdin only, and a PUK given there is not echoed")
+    void pukInputNeverCarriesThePuk() {
+      String puk = setUpPuk();
+      outBytes.reset();
+      for (String[] args : List.of(
+          new String[]{JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root",
+              "--puk-input=" + puk},
+          new String[]{JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root",
+              "--puk-input", puk},
+          new String[]{JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root",
+              "--puk-input=SYNTHETIC-PUK-0000-1111"},
+          new String[]{JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root",
+              "--puk-input", "SYNTHETIC-PUK-0000-1111"})) {
+        assertEquals(JCustosAdminCli.EXIT_USAGE, run(args));
+      }
+      assertEquals(0, reads.get());
+      assertTrue(err().contains("never accepted on the command line"));
+      assertFalse(err().contains(puk));
+      assertFalse(err().contains("SYNTHETIC-PUK-0000-1111"));
+      assertTrue(backend.store.counter(TENANT, EmergencyTestBackend.HOST).isEmpty());
+      assertTrue(backend.audit.of(EmergencyAccessIssued.class).isEmpty());
+    }
+
+    @Test
+    @DisplayName("SC005: --puk-input is an option of emergency-enrolment only")
+    void pukInputOnlyForEnrolment() {
+      assertEquals(JCustosAdminCli.EXIT_USAGE,
+          run(JCustosAdminCli.COMMAND_SET_UP, "--puk-input", "stdin"));
+      assertTrue(err().contains("--puk-input is not allowed here"), err());
+      assertTrue(backend.store.findPuk(TENANT).isEmpty());
+      assertTrue(JCustosAdminCli.USAGE.contains(JCustosAdminCli.OPTION_PUK_INPUT));
+    }
+  }
+
+  @Nested
+  @DisplayName("SC005 - no console")
+  class NoConsole {
+
+    final AtomicInteger stdinReads = new AtomicInteger();
+
+    /** The readers main wires, with the console absent as under a redirected standard output. */
+    JCustosAdminCli cliWithoutConsole(String piped) {
+      PukReader terminal = new TerminalPukReader(() -> null,
+          new ByteArrayInputStream((piped + "\n").getBytes(StandardCharsets.UTF_8)), err, false);
+      PukReader standardInput = prompt -> {
+        stdinReads.incrementAndGet();
+        return new TerminalPukReader(() -> null,
+            new ByteArrayInputStream((piped + "\n").getBytes(StandardCharsets.UTF_8)), err, true)
+            .read(prompt);
+      };
+      return new JCustosAdminCli(backend, terminal, standardInput, out, err,
+          EmergencyTestBackend.HOST);
+    }
+
+    @Test
+    @DisplayName("by default the enrolment refuses before anything is checked or counted")
+    void refusesWithoutConsole() {
+      String puk = setUpPuk();
+      outBytes.reset();
+      assertEquals(JCustosAdminCli.EXIT_USAGE, cliWithoutConsole(puk)
+          .run(new String[]{JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root"}));
+      assertTrue(err().contains("no terminal for a hidden prompt"), err());
+      assertFalse(err().contains(puk));
+      assertFalse(out().contains(puk));
+      assertEquals(0, stdinReads.get());
+      assertTrue(backend.store.counter(TENANT, EmergencyTestBackend.HOST).isEmpty());
+      assertTrue(backend.audit.of(EmergencyAccessIssued.class).isEmpty());
+      assertEquals(1, backend.store.findPuk(TENANT).orElseThrow().generation(),
+          "the PUK is neither used nor replaced");
+      assertEquals(JCustosAdminCli.EXIT_USAGE, cliWithoutConsole(puk).run(new String[]{
+          JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root", "--puk-input", "terminal"}));
+      assertEquals(0, stdinReads.get());
+    }
+
+    @Test
+    @DisplayName("with --puk-input stdin a piped PUK issues the link, after the notice")
+    void pipedPukWithStandardInput() {
+      String puk = setUpPuk();
+      outBytes.reset();
+      assertEquals(JCustosAdminCli.EXIT_OK, cliWithoutConsole(puk).run(new String[]{
+          JCustosAdminCli.COMMAND_ENROLMENT, "--account", "root", "--puk-input", "stdin"}),
+          err());
+      assertEquals(1, stdinReads.get());
+      assertTrue(err().contains(PukReader.NOT_HIDDEN_NOTICE), err());
+      assertTrue(LINK.matcher(out()).find(), out());
+      assertFalse(lastPuk(out()).equals(puk), "the used PUK is replaced");
+      assertEquals(1, backend.audit.of(EmergencyAccessIssued.class).size());
+    }
+
+    @Test
+    @DisplayName("a PUK shown on a standard output that is no terminal is pointed out")
+    void redirectedOutputIsPointedOut() {
+      assumeTrue(System.console() == null, "only meaningful without a console, as under Maven");
+      setUpPuk();
+      assertTrue(err().contains(JCustosAdminCli.PUK_OUTPUT_REDIRECTED), err());
+      errBytes.reset();
+      assertEquals(JCustosAdminCli.EXIT_REFUSED, run(JCustosAdminCli.COMMAND_SET_UP,
+          "--puk-output", "file", "--puk-file", data.resolve("puk.txt").toString()));
+      assertFalse(err().contains(JCustosAdminCli.PUK_OUTPUT_REDIRECTED),
+          "an owner-only file needs no hint");
     }
   }
 

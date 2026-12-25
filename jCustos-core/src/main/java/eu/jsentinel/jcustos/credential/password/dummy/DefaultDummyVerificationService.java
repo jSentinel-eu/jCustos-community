@@ -22,9 +22,12 @@
  */
 package eu.jsentinel.jcustos.credential.password.dummy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashEnvelope;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
+import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderRegistry;
@@ -43,8 +46,16 @@ import java.util.Optional;
  * <p>If the policy's preferred provider is somehow unavailable at call
  * time, the service falls back to whichever provider is registered for
  * the preferred algorithm, then to the first registered provider. The
- * dummy path therefore always performs <em>some</em> KDF work, never
- * short-circuits, and never throws.</p>
+ * dummy path therefore always performs <em>some</em> KDF work and never
+ * short-circuits.</p>
+ *
+ * <p>With a pepper reference
+ * ({@link #runDummyKdf(char[], DummyVerificationContext, Optional)}, SC006,
+ * since 00.87.00) the provider applies it to the KDF output as for a real
+ * verification, whatever the cached envelope says, so the pepper source
+ * computes one tag. The only exception that call lets through is the
+ * provider's {@link PepperUnavailableException} when the source is
+ * unavailable; the two-argument method never throws.</p>
  */
 public final class DefaultDummyVerificationService implements DummyVerificationService {
 
@@ -73,16 +84,32 @@ public final class DefaultDummyVerificationService implements DummyVerificationS
 
   @Override
   public void runDummyKdf(char[] password, DummyVerificationContext context) {
+    runDummyKdf(password, context, Optional.empty());
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public void runDummyKdf(char[] password, DummyVerificationContext context,
+                          Optional<PepperReference> pepper) {
     Objects.requireNonNull(password, "password");
     Objects.requireNonNull(context, "context");
+    Objects.requireNonNull(pepper, "pepper");
     PasswordHashProvider provider = resolveAnyProvider().orElse(null);
     if (provider == null) {
       return;
     }
     // Use the cached envelope so we exercise a real KDF run. The result
     // is intentionally discarded; the only purpose of this call is to
-    // consume comparable CPU/memory and to pressure the KDF limiter.
-    provider.verify(password, cachedEnvelope, Optional.empty());
+    // consume comparable CPU/memory, to pressure the KDF limiter and - with
+    // a pepper - to ask the pepper source for one tag (SC006). Every shipped
+    // provider applies the reference to the KDF output whatever the envelope
+    // says; PepperUnavailableException is deliberately not caught.
+    provider.verify(password, cachedEnvelope, pepper);
   }
 
   private Optional<PasswordHashProvider> resolveAnyProvider() {

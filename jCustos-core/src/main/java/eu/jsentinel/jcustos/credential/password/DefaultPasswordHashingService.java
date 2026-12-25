@@ -53,6 +53,7 @@ import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderReg
 import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
 import eu.jsentinel.jcustos.credential.password.rehash.RehashDecisionEngine;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -163,6 +164,26 @@ import java.util.Optional;
  * error. The WARN line under {@code credential/verification-system-failure}
  * is written at most once per second, with the number suppressed in
  * between.</p>
+ *
+ * <p><strong>The dummy path asks the pepper source too (SC006, CWE-204,
+ * CWE-203, CWE-208, since 00.87.00):</strong> with an active pepper key every
+ * dummy run &mdash; {@link #verifyAgainstNothing(char[])}, a stored hash
+ * rejected before the KDF and a stored hash whose pepper key the source does
+ * not hold &mdash; hands the reference of the active key to the
+ * {@link DummyVerificationService}, so the source computes one tag, as for a
+ * real verification of a peppered hash; a dummy service that ignores the
+ * reference is followed by one tag the pipeline requests itself. A stored hash
+ * without a pepper key is followed by one discarded tag of the active key as
+ * well (decision SC006-D1, option a). During an outage of the source every one
+ * of these outcomes is therefore {@link PublicFailureType#TEMPORARILY_UNAVAILABLE}
+ * with {@link InternalAuditEventType#VERIFICATION_FAILED_PEPPER_UNAVAILABLE},
+ * for a known, an unknown or a damaged account alike, and the round trip of
+ * the source is part of every path and of the calibrated
+ * {@link VerificationCostFloor}. Until 00.86.00 the dummy path never asked
+ * the source: an unknown user answered {@code INVALID_CREDENTIALS} where an
+ * existing one answered {@code TEMPORARILY_UNAVAILABLE}, and answered faster
+ * by the round trip of an HSM or KMS. Without an active pepper key nothing
+ * changes and no tag is requested.</p>
  *
  * <p><strong>Observed and logged outcomes (SB19, CWE-778, CWE-223, since
  * 00.84.30):</strong> every outcome of {@code verify(...)},
@@ -355,8 +376,25 @@ public final class DefaultPasswordHashingService
     }
     this.dummyEstimate = preferredEstimate(preferred);
     this.costFloor = calibrate
-        ? VerificationCostFloor.calibrate(providerRegistry, policy, codec)
+        ? VerificationCostFloor.calibrate(providerRegistry, policy, codec,
+            calibrationPepper())
         : costFloor;
+  }
+
+  /**
+   * SC006: the floor is measured with the tag of the active pepper key, so it
+   * covers the round trip of the pepper source. A source that cannot be asked
+   * at construction calibrates without a pepper; the floor reports that.
+   */
+  private Optional<PepperReference> calibrationPepper() {
+    try {
+      return dummyPepperMac().map(TrackedPepperMac::reference);
+    } catch (RuntimeException sourceFailure) {
+      HasLogger.staticLogger().warn(
+          "credential/verification-floor-pepper-uncalibrated: the pepper source could not be"
+              + " asked for its active key: {}", sourceFailure.getClass().getName());
+      return Optional.empty();
+    }
   }
 
   /**
@@ -438,10 +476,8 @@ public final class DefaultPasswordHashingService
       CredentialVerificationResult result;
       try (KdfExecutionLimiter.Lease l = lease.get()) {
         result = switch (prepared) {
-          case PreparedVerification.Rejected rejected -> {
-            dummyService.runDummyKdf(password, rejected.context());
-            yield failed(rejected.event());
-          }
+          case PreparedVerification.Rejected rejected ->
+              dummyUnderLease(password, rejected.context(), rejected.event());
           case PreparedVerification.Ready ready ->
               verifyUnderLease(password, ready.record(), ready.provider());
         };
@@ -471,11 +507,12 @@ public final class DefaultPasswordHashingService
     }
     long start = costFloor.start();
     try {
+      CredentialVerificationResult.Failed result;
       try (KdfExecutionLimiter.Lease l = lease.get()) {
-        dummyService.runDummyKdf(password, DummyVerificationContext.UNKNOWN_USER);
+        result = dummyUnderLease(password, DummyVerificationContext.UNKNOWN_USER,
+            InternalAuditEventType.VERIFICATION_DUMMY_PATH);
       }
-      return report(failed(InternalAuditEventType.VERIFICATION_DUMMY_PATH),
-          Optional.empty(), false);
+      return report(result, Optional.empty(), false);
     } finally {
       costFloor.awaitFloor(start);
     }
@@ -756,9 +793,7 @@ public final class DefaultPasswordHashingService
     if (envelope.pepperKeyId().isPresent()) {
       String keyId = envelope.pepperKeyId().get();
       if (!pepperService.containsKey(keyId)) {
-        dummyService.runDummyKdf(password,
-            DummyVerificationContext.PEPPER_KEY_UNKNOWN);
-        return failed(
+        return dummyUnderLease(password, DummyVerificationContext.PEPPER_KEY_UNKNOWN,
             InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY);
       }
       pepperMac = Optional.of(new TrackedPepperMac(pepperService, keyId));
@@ -774,6 +809,12 @@ public final class DefaultPasswordHashingService
       providerResult = provider
           .verify(password, envelope, pepperMac.map(TrackedPepperMac::reference));
     } catch (PepperUnavailableException unavailable) {
+      return pepperUnavailable();
+    }
+    // SC006-D1 (option a): a stored hash without a pepper key, while a pepper is active, asks
+    // the source for one discarded tag - otherwise such an account answered differently, and
+    // faster, than every other one during an outage of the source
+    if (pepperMac.isEmpty() && legacyHashMeetsAnOutage()) {
       return pepperUnavailable();
     }
     // F26: recorded by the pipeline itself, so a provider that turned the
@@ -881,6 +922,80 @@ public final class DefaultPasswordHashingService
         InternalAuditEventType.VERIFICATION_FAILED_PEPPER_UNAVAILABLE);
   }
 
+  /**
+   * SC006: one dummy run under the lease, with the reference of the active
+   * pepper key. An unavailable pepper source makes the outcome
+   * {@link #pepperUnavailable()}, as for a real verification of a peppered
+   * hash; otherwise the outcome is {@code event}, publicly
+   * {@link PublicFailureType#INVALID_CREDENTIALS} (a refused key stays that
+   * too, as in the real path). A dummy service that did not use the reference
+   * is followed by one tag requested here, so the dependency on the source
+   * holds for implementations written before 00.87.00.
+   */
+  private CredentialVerificationResult.Failed dummyUnderLease(
+      char[] password, DummyVerificationContext context, InternalAuditEventType event) {
+    Optional<TrackedPepperMac> mac;
+    try {
+      mac = dummyPepperMac();
+    } catch (RuntimeException sourceFailure) {
+      // the source failed before a tag was asked for: the KDF still runs, the answer is "later"
+      dummyService.runDummyKdf(password, context);
+      return pepperUnavailable();
+    }
+    try {
+      dummyService.runDummyKdf(password, context, mac.map(TrackedPepperMac::reference));
+    } catch (PepperUnavailableException unavailable) {
+      return pepperUnavailable();
+    }
+    if (mac.isPresent()) {
+      TrackedPepperMac tracked = mac.get();
+      if (!tracked.called()) {
+        tracked.probe();
+      }
+      if (tracked.unavailable()) {
+        return pepperUnavailable();
+      }
+    }
+    return failed(event);
+  }
+
+  /**
+   * SC006-D1: whether a stored hash without a pepper key meets an outage of
+   * the active pepper key's source; one discarded tag is requested. Without an
+   * active key there is nothing to ask and the answer is {@code false}.
+   */
+  private boolean legacyHashMeetsAnOutage() {
+    Optional<TrackedPepperMac> mac;
+    try {
+      mac = dummyPepperMac();
+    } catch (RuntimeException sourceFailure) {
+      return true;
+    }
+    if (mac.isEmpty()) {
+      return false;
+    }
+    mac.get().probe();
+    return mac.get().unavailable();
+  }
+
+  /**
+   * SC006: the tracked tag of the active pepper key for a dummy run, empty
+   * without an active key or when the source does not hold it (then the real
+   * path cannot ask it either). Unlike {@link #activePepperMac()} it does not
+   * refuse a key that does not resolve; a runtime exception of
+   * {@link PepperService#activeKeyId()} or
+   * {@link PepperService#containsKey(String)} reaches the caller, which
+   * treats it as an unavailable source.
+   */
+  private Optional<TrackedPepperMac> dummyPepperMac() {
+    Optional<String> activeKey = pepperService.activeKeyId();
+    if (activeKey == null || activeKey.isEmpty()
+        || !pepperService.containsKey(activeKey.get())) {
+      return Optional.empty();
+    }
+    return Optional.of(new TrackedPepperMac(pepperService, activeKey.get()));
+  }
+
   private Optional<TrackedPepperMac> activePepperMac() {
     Optional<String> activeKey = pepperService.activeKeyId();
     if (activeKey.isEmpty()) {
@@ -906,9 +1021,13 @@ public final class DefaultPasswordHashingService
    */
   private static final class TrackedPepperMac implements PepperMac {
 
+    /** The fixed input of a tag requested only for its cost and its outage (SC006). */
+    private static final int PROBE_INPUT_BYTES = 32;
+
     private final PepperService service;
     private final String keyId;
     private volatile PepperMacFailure failure;
+    private volatile boolean called;
 
     private TrackedPepperMac(PepperService service, String keyId) {
       this.service = service;
@@ -917,6 +1036,7 @@ public final class DefaultPasswordHashingService
 
     @Override
     public Result<byte[], PepperMacFailure> mac(byte[] input) {
+      called = true;
       Result<byte[], PepperMacFailure> tag;
       try {
         tag = Objects.requireNonNull(service.mac(keyId, input), "PepperService.mac returned null");
@@ -945,6 +1065,22 @@ public final class DefaultPasswordHashingService
 
     PepperReference reference() {
       return new PepperReference(keyId, this);
+    }
+
+    /** Whether {@link #mac(byte[])} was asked for a tag. */
+    boolean called() {
+      return called;
+    }
+
+    /**
+     * SC006: asks the source for one tag over a fixed input and discards it;
+     * a failure is recorded as by {@link #mac(byte[])}.
+     */
+    void probe() {
+      Result<byte[], PepperMacFailure> tag = mac(new byte[PROBE_INPUT_BYTES]);
+      if (tag.isSuccess() && tag.getOrThrow() != null) {
+        Arrays.fill(tag.getOrThrow(), (byte) 0);
+      }
     }
 
     PepperMacFailure failure() {

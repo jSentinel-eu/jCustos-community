@@ -72,7 +72,11 @@ public interface PasswordHashingService {
    * stored envelope to verify against (typically &quot;unknown user&quot;
    * paths). The implementation still performs a comparable KDF call so
    * the response is not distinguishable from a real verification
-   * (CWE-203, CWE-208).
+   * (CWE-203, CWE-208). With an active pepper the reference
+   * implementation also lets the pepper source compute a tag; when the
+   * source is unavailable the answer is
+   * {@link eu.jsentinel.jcustos.credential.PublicFailureType#TEMPORARILY_UNAVAILABLE},
+   * as for a real verification of a peppered hash (SC006, since 00.87.00).
    */
   CredentialVerificationResult verifyAgainstNothing(char[] password);
 
