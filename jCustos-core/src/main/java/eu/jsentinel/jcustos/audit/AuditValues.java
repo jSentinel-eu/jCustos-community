@@ -180,6 +180,12 @@ final class AuditValues {
       return this;
     }
 
+    /** Takes over fields already collected, in their order (ER34). */
+    Fields putAll(SequencedMap<String, String> fields) {
+      fields.forEach(this::put);
+      return this;
+    }
+
     SequencedMap<String, String> build() {
       return Collections.unmodifiableSequencedMap(values);
     }

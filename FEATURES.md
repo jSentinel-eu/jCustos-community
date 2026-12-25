@@ -576,8 +576,16 @@ und einen vom Client gesendeten Wert ersetzen (Caddy:
 `ClientAddressResolver.trustedProxies(...)` registriert.
 
 `AuditQuery(types, subjectId, from, to, limit)` mit Factories
-`all()`, `ofType(...)`, `forSubject(...)`. `AuditQuery.subjectIdOf`
-und `LoggingAuditSink` decken alle 31 Varianten ab.
+`all()`, `ofType(...)`, `forSubject(...)`. Seit **V00.87.00** (ER34,
+CWE-1041) beziehen `AuditQuery` und `LoggingAuditSink` Principal und
+Felder aus einer gemeinsamen, paketinternen Projektion
+(`AuditEventFields`), die jede Variante genau einmal abbildet: Der
+Principal – das Konto, um das es im Ereignis geht – steht als erstes Feld
+und heißt immer `subject=`, auch bei `LoginSucceeded`, `LoginFailed`,
+`BruteForceLimitReached` und den `Credential*`-Ereignissen (vorher
+`user=`) sowie bei `UserCreated`, `UserDeleted` und
+`BootstrapAdminCreated` (vorher `username=`). `forSubject(p)` trifft genau
+die Ereignisse, deren Zeile `subject=p` trägt.
 
 ---
 
@@ -591,7 +599,7 @@ und `LoggingAuditSink` decken alle 31 Varianten ab.
 | `CompositeAuditService` | core | RingBuffer + zusätzliche Sinks; query gegen den RingBuffer |
 | `DefaultCompositeAuditService` | core | No-arg, SPI-registrierbar; RingBuffer + LoggingAuditSink. Der Logging-Kanal ist der einzige dauerhafte; seit **V00.85.00** melden `loggingSink()` und `isLoggingEffective()`, ob er schreibt (SB67) |
 | `RingBufferAuditSink` | core | Default-Cap 256 Events, älteste fliegen raus, thread-safe |
-| `LoggingAuditSink` | core | SLF4J-basierter Sink (Logger `eu.jsentinel.jcustos.audit`, Pegel `INFO`), kompaktes `AUDIT type=… field=value …`-Format; seit **V00.84** `sessionRef=` (`sref-` + 16 Hex-Zeichen SHA-256, `SessionRef`) statt der Live-Session-ID (JS-SEC-079, CWE-532) und am Zeilenende `corr=<id>`, bereinigt wie jedes andere Feld (JS-SEC-066); seit **V00.85.00** prüft er den Pegel (SB67, CWE-778): Ist `INFO` deaktiviert, zählt er die Ereignisse (`suppressedEvents()`), meldet `audit/logging-sink-disabled` höchstens einmal pro Minute auf WARN über den Framework-Logger und schreibt nach der Rückkehr von `INFO` einmal `audit/logging-sink-enabled` mit der Zahl der fehlenden Ereignisse in den Audit-Strom; `isEffective()` zeigt den Zustand |
+| `LoggingAuditSink` | core | SLF4J-basierter Sink (Logger `eu.jsentinel.jcustos.audit`, Pegel `INFO`), kompaktes `AUDIT type=… field=value …`-Format, seit **V00.87.00** mit dem Principal immer als erstes Feld `subject=` (ER34; vorher je nach Ereignis `user=`, `username=` oder `subject=`); seit **V00.84** `sessionRef=` (`sref-` + 16 Hex-Zeichen SHA-256, `SessionRef`) statt der Live-Session-ID (JS-SEC-079, CWE-532) und am Zeilenende `corr=<id>`, bereinigt wie jedes andere Feld (JS-SEC-066); seit **V00.85.00** prüft er den Pegel (SB67, CWE-778): Ist `INFO` deaktiviert, zählt er die Ereignisse (`suppressedEvents()`), meldet `audit/logging-sink-disabled` höchstens einmal pro Minute auf WARN über den Framework-Logger und schreibt nach der Rückkehr von `INFO` einmal `audit/logging-sink-enabled` mit der Zahl der fehlenden Ereignisse in den Audit-Strom; `isEffective()` zeigt den Zustand |
 | `AuditCorrelation` ⚠️ | core/audit | **V00.84** (JS-SEC-066): trägt die Korrelations-ID für den Thread, der einen Request bedient — `current()`, `open(id)` / `openFor(request)` liefern einen `Scope` (`AutoCloseable`), `newId()` erzeugt eine serverseitige UUID; seit **V00.84.20** führt `withoutCorrelation(supplier)` Arbeit ohne Korrelations-ID aus, die nicht zum laufenden Request gehört, und stellt dessen ID danach wieder her (RF11). Geöffnet wird der Scope von `VaadinAuditCorrelation` (§ 8) und `RestAuditCorrelation` (§ 9) |
 | `TrustedPeerCorrelationIdResolver` ⚠️ | core/audit | **V00.84**: Default-`CorrelationIdResolver` (§ 2) — `X-Request-ID` (`X_REQUEST_ID`, Headername konfigurierbar) nur von einem vertrauenswürdigen Proxy |
 | `SessionRef` ⚠️ | core | **V00.84** (JS-SEC-117, CWE-532): `SessionRef.of(id)` / `ofNullable(id)` bildet die Session-Referenz (`PREFIX` `sref-` + `HEX_LENGTH` 16 Hex-Zeichen SHA-256, 21 Zeichen); ein Wert dieser Form bleibt unverändert, `isReference(value)` erkennt ihn. Gemeinsame Referenz für Log-Zeile, Audit-Events, Session-Datensätze und Dashboards |

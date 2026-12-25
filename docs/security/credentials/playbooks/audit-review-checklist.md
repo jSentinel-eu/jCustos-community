@@ -36,6 +36,18 @@ key, provider error, KDF limiter rejection) are also logged at WARN as
 `credential/verification-system-failure`, whether the events are on or
 not.
 
+**Field names (ER34, since 00.87.00):** in the `LoggingAuditSink` line the
+account an event is about is always the first field and always named
+`subject=` - also for `LoginSucceeded`, `LoginFailed`,
+`BruteForceLimitReached`, the four `Credential*` events (formerly `user=`)
+and `UserCreated`, `UserDeleted`, `BootstrapAdminCreated` (formerly
+`username=`). For login and credential events it is the name the attempt
+was made for, not a proven identity; tell them apart by `type=`. Saved
+searches and SIEM rules that match `user=` or `username=` find nothing on
+lines written by 00.87.00 or later; match `subject=` instead, and keep the
+old keys only for older log archives. `AuditQuery.forSubject(...)` selects
+exactly the events whose line names that `subject=`.
+
 | Event                              | Look for                                                |
 |------------------------------------|---------------------------------------------------------|
 | `CredentialVerificationSucceeded`  | Volume by algorithm + policy version; rehash trend.    |

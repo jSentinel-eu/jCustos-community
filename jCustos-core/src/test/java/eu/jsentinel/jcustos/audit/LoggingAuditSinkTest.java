@@ -42,7 +42,7 @@ class LoggingAuditSinkTest {
     String line = logger.firstMessage();
     assertFalse(line.contains("\n"), "log line must not contain a newline: " + line);
     assertFalse(line.contains("\r"), "log line must not contain a CR: " + line);
-    assertTrue(line.contains("user=alice??fake=INJECTED"), line);
+    assertTrue(line.contains("subject=alice??fake=INJECTED"), line);
   }
 
   @Test
@@ -50,15 +50,15 @@ class LoggingAuditSinkTest {
   void scrubsSpaceFieldForging() {
     RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
     // username carries no control char at all — only spaces — attempting to forge
-    // an attributable user=admin field on the space-separated audit line.
+    // an attributable subject=admin field on the space-separated audit line.
     new LoggingAuditSink(logger).accept(
-        new LoginSucceeded(T0, "alice user=admin client=10.0.0.1", "127.0.0.1", "S-1"));
+        new LoginSucceeded(T0, "alice subject=admin client=10.0.0.1", "127.0.0.1", "S-1"));
 
     String line = logger.firstMessage();
-    // the real user field stays attacker-bounded — the injected " user=admin" cannot
+    // the real subject field stays attacker-bounded — the injected " subject=admin" cannot
     // appear as a standalone token, because every space in the value became '?'.
-    assertFalse(line.contains("user=alice user=admin"), line);
-    assertTrue(line.contains("user=alice?user=admin?client=10.0.0.1"), line);
+    assertFalse(line.contains("subject=alice subject=admin"), line);
+    assertTrue(line.contains("subject=alice?subject=admin?client=10.0.0.1"), line);
   }
 
   @Test
@@ -114,7 +114,7 @@ class LoggingAuditSinkTest {
   }
 
   @Test
-  @DisplayName("LoginSucceeded is logged with user/client/session fields")
+  @DisplayName("LoginSucceeded is logged with subject/client/session fields")
   void logsLoginSucceeded() {
     RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
     new LoggingAuditSink(logger).accept(
@@ -122,7 +122,7 @@ class LoggingAuditSinkTest {
 
     String line = logger.firstMessage();
     assertTrue(line.contains("type=LoginSucceeded"), line);
-    assertTrue(line.contains("user=alice"), line);
+    assertTrue(line.contains(" subject=alice"), line);
     assertTrue(line.contains("client=127.0.0.1"), line);
     assertFalse(line.contains("S-1"), "the live session id must not be logged: " + line);
     assertTrue(line.contains("sessionRef=" + LoggingAuditSink.sessionRef("S-1")), line);
@@ -200,9 +200,9 @@ class LoggingAuditSinkTest {
     }
     sink.accept(new LoginFailed(T0, "alice", "127.0.0.1", "bad-credentials"));
 
-    assertEquals("AUDIT type=LoginFailed user=alice client=127.0.0.1 reason=bad-credentials "
+    assertEquals("AUDIT type=LoginFailed subject=alice client=127.0.0.1 reason=bad-credentials "
         + "corr=req-9.a_b:c", logger.messages.get(0));
-    assertEquals("AUDIT type=LoginFailed user=alice client=127.0.0.1 reason=bad-credentials",
+    assertEquals("AUDIT type=LoginFailed subject=alice client=127.0.0.1 reason=bad-credentials",
         logger.messages.get(1));
   }
 }

@@ -154,15 +154,17 @@ class LogFieldScrubberTest {
   @DisplayName("the AUDIT line of the logging sink cannot be split or extended through a user name")
   void auditLineHoldsAgainstUnicodeSeparators() {
     RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
-    String hostile = "x" + cp(0x2028) + "AUDIT LoginSucceeded user=admin" + cp(0x2003) + "user=root";
+    String hostile = "x" + cp(0x2028) + "AUDIT LoginSucceeded subject=admin" + cp(0x2003)
+        + "subject=root";
 
     new LoggingAuditSink(logger).accept(new LoginSucceeded(T0, hostile, "127.0.0.1", "S-1"));
 
     String line = logger.firstMessage();
     assertEquals(1, lines(line).size(), "the AUDIT record was split: " + lines(line));
-    long userFields = UNICODE_WHITESPACE.splitAsStream(line)
-        .filter(field -> field.startsWith("user=")).count();
-    assertEquals(1, userFields, "exactly one user= field in: " + line);
-    assertTrue(line.contains("user=x?AUDIT?LoginSucceeded?user=admin?user=root"), line);
+    // ER34: the principal is written as subject=
+    long subjectFields = UNICODE_WHITESPACE.splitAsStream(line)
+        .filter(field -> field.startsWith("subject=")).count();
+    assertEquals(1, subjectFields, "exactly one subject= field in: " + line);
+    assertTrue(line.contains("subject=x?AUDIT?LoginSucceeded?subject=admin?subject=root"), line);
   }
 }

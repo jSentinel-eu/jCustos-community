@@ -33,6 +33,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * The line format is intentionally compact and stable so it can be
  * grepped from a deployment log: {@code AUDIT type=… field=value …}.
  * <p>
+ * ER34 (CWE-1041): the fields come from one projection shared with
+ * {@link AuditQuery}. The account an event is about is always the first field and
+ * always named {@code subject=} - for a login or credential check the name it was
+ * attempted for, for {@code UserCreated}, {@code UserDeleted} and
+ * {@code BootstrapAdminCreated} the account concerned. Until 00.87.00 these records
+ * wrote {@code user=} or {@code username=} instead. A session appears only as
+ * {@code sessionRef=} ({@link SessionRef}, JS-SEC-079), never as the raw id.
+ * <p>
  * R037: the audit stream is a named SLF4J logger
  * ({@code eu.jsentinel.jcustos.audit}) — the {@code HasLogger} Shape-4
  * "audit/metrics stream" pattern — so operators can route it to its own
@@ -199,219 +207,12 @@ public final class LoggingAuditSink implements AuditSink {
   private static String format(AuditEvent event) {
     StringBuilder sb = new StringBuilder("AUDIT ");
     sb.append("type=").append(event.getClass().getSimpleName());
-    switch (event) {
-      case LoginSucceeded e -> appendLogin(sb, e.username(), e.clientAddress(), e.sessionId());
-      case LoginFailed e -> {
-        appendLogin(sb, e.username(), e.clientAddress(), null);
-        appendField(sb, "reason", e.reason());
-      }
-      case LogoutPerformed e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendSessionRef(sb, e.sessionId());
-        appendField(sb, "scope", e.scope().name());
-      }
-      case AccessGranted e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "route", e.route());
-      }
-      case AccessDenied e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "route", e.route());
-        appendField(sb, "reason", e.reason());
-      }
-      case ActionDenied e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "action", e.action());
-      }
-      case BruteForceLimitReached e -> {
-        appendLogin(sb, e.username(), e.clientAddress(), null);
-        appendField(sb, "failedAttempts", String.valueOf(e.failedAttempts()));
-        appendField(sb, "lockoutSeconds",
-            String.valueOf(e.lockoutDuration().toSeconds()));
-      }
-      case SessionCreated e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendSessionRef(sb, e.sessionId());
-      }
-      case SessionExpired e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendSessionRef(sb, e.sessionId());
-        appendField(sb, "reason", e.reason());
-      }
-      case SessionInvalidated e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendSessionRef(sb, e.sessionId());
-        appendField(sb, "reason", e.reason());
-      }
-      case RoleAssigned e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "role", e.role());
-        appendField(sb, "by", e.assignedBy());
-      }
-      case RoleRevoked e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "role", e.role());
-        appendField(sb, "by", e.revokedBy());
-      }
-      case BootstrapAdminCreated e -> {
-        appendField(sb, "username", e.username());
-        appendField(sb, "client", e.clientAddress());
-      }
-      case BootstrapTokenRejected e -> {
-        appendField(sb, "reason", e.reason());
-        appendField(sb, "client", e.clientAddress());
-      }
-      case BootstrapStateReset e -> {
-        appendField(sb, "tenant", e.tenant());
-        appendField(sb, "recordRemoved", String.valueOf(e.recordRemoved()));
-      }
-      case UserCreated e -> {
-        appendField(sb, "username", e.username());
-        appendField(sb, "role", e.role());
-        appendField(sb, "by", e.createdBy());
-      }
-      case UserDeleted e -> {
-        appendField(sb, "username", e.username());
-        appendField(sb, "by", e.deletedBy());
-      }
-      case PolicyEvaluated e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "policy", e.policyName());
-        appendField(sb, "decision", e.decision());
-        appendField(sb, "reason", e.reason());
-      }
-      case StepUpChallenged e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "route", e.route());
-        appendField(sb, "method", e.method());
-        appendField(sb, "reason", e.reason());
-      }
-      case SessionStale e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendSessionRef(sb, e.sessionId());
-        appendField(sb, "route", e.route());
-        appendField(sb, "snapshot", String.valueOf(e.snapshotVersion()));
-        appendField(sb, "current", String.valueOf(e.currentVersion()));
-      }
-      case PasswordResetRequested e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "tokenHash", e.tokenHash());
-      }
-      case PasswordResetCompleted e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "tokenHash", e.tokenHash());
-      }
-      case PasswordResetRejected e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "selector", e.selector());
-        appendField(sb, "reason", e.reason().name());
-        appendField(sb, "refusals", String.valueOf(e.refusals()));
-      }
-      case PasswordChanged e -> appendField(sb, "subject", e.subjectId());
-      case PasswordChangeRejected e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "reason", e.reason().name());
-        appendField(sb, "violation", e.violation() == null ? null : e.violation().name());
-      }
-      case EmailVerificationRequested e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "email", e.email());
-        appendField(sb, "tokenHash", e.tokenHash());
-      }
-      case EmailVerified e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "email", e.email());
-        appendField(sb, "tokenHash", e.tokenHash());
-      }
-      case EmailVerificationRejected e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "tokenHash", e.tokenHash());
-        appendField(sb, "reason", e.reason().name());
-        appendField(sb, "refusals", String.valueOf(e.refusals()));
-      }
-      case ApiKeyUsed e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "keyName", e.keyName());
-        appendField(sb, "keyHash", e.keyHash());
-      }
-      case ApiKeyDenied e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "keyHash", e.keyHash());
-        appendField(sb, "reason", e.reason());
-      }
-      case TokenRotated e -> {
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "oldHash", e.oldHash());
-        appendField(sb, "newHash", e.newHash());
-      }
-      case RateLimitExceeded e -> {
-        appendField(sb, "scope", e.scope());
-        appendField(sb, "subject", e.subjectId());
-        appendField(sb, "limit", String.valueOf(e.limit()));
-        appendField(sb, "windowSeconds", String.valueOf(e.window().toSeconds()));
-        appendField(sb, "eventsInWindow", String.valueOf(e.eventsInWindow()));
-      }
-      case CredentialVerificationSucceeded e -> {
-        appendField(sb, "user", e.username());
-        appendField(sb, "client", e.clientAddress());
-        appendField(sb, "algorithm", e.algorithm());
-        appendField(sb, "provider", e.providerId());
-        appendField(sb, "policyVersion", String.valueOf(e.policyVersion()));
-        appendField(sb, "pepper", String.valueOf(e.pepperKeyIdPresent()));
-        appendField(sb, "rehashRequired", String.valueOf(e.rehashRequired()));
-      }
-      case CredentialVerificationFailed e -> {
-        appendField(sb, "user", e.username());
-        appendField(sb, "client", e.clientAddress());
-        appendField(sb, "internalReason", e.internalAuditEventType().name());
-      }
-      case CredentialRehashed e -> {
-        appendField(sb, "user", e.username());
-        appendField(sb, "from", e.fromAlgorithm());
-        appendField(sb, "to", e.toAlgorithm());
-        appendField(sb, "reason", e.reason().name());
-        appendField(sb, "targetPolicyVersion",
-            String.valueOf(e.targetPolicyVersion()));
-      }
-      case CredentialStatusChanged e -> {
-        appendField(sb, "user", e.username());
-        appendField(sb, "from", e.fromStatus().name());
-        appendField(sb, "to", e.toStatus().name());
-        appendField(sb, "reason", e.reason());
-      }
-      // 00.86.00: every record of the group lists its own fields in a fixed order; the
-      // session is already a SessionRef and a key only a SecurityKeyRef
-      case MultiFactorAuditEvent e ->
-          e.auditFields().forEach((key, value) -> appendField(sb, key, value));
-    }
+    // ER34: one projection for every record - the principal first as subject=, a session
+    // only as sessionRef= (JS-SEC-079, JS-SEC-117); scrubbed here, field by field
+    AuditEventFields.of(event).fields().forEach((key, value) -> appendField(sb, key, value));
     // R5 (JS-SEC-066): last, so the fields before it keep their positions
     appendField(sb, "corr", AuditCorrelation.current().orElse(null));
     return sb.toString();
-  }
-
-  private static void appendLogin(
-      StringBuilder sb, String username, String clientAddress, String sessionId) {
-    appendField(sb, "user", username);
-    appendField(sb, "client", clientAddress);
-    appendSessionRef(sb, sessionId);
-  }
-
-  /**
-   * JS-SEC-079 (CWE-532): the session id in these events is the live servlet
-   * session cookie value. Written as-is, anyone who reads the audit log — log
-   * shipping, SIEM, support — can take over a running session. The line
-   * therefore carries {@code sessionRef=}, the {@link SessionRef} of the id:
-   * stable for correlation across events, useless for hijacking. Tokens and
-   * API keys already follow the same hash convention.
-   *
-   * <p>JS-SEC-117: an event whose producer already reduced the id — the REST
-   * filters do, because there the id is the bearer token — carries a
-   * reference. {@link SessionRef#of(String)} returns it unchanged, so the
-   * line shows the very value the event holds instead of a hash of a hash.
-   */
-  private static void appendSessionRef(StringBuilder sb, String sessionId) {
-    if (sessionId == null) return;
-    appendField(sb, "sessionRef", SessionRef.of(sessionId));
   }
 
   /**
@@ -442,7 +243,7 @@ public final class LoggingAuditSink implements AuditSink {
    * <p>RF (exit-review, same-line field spoofing): the audit line is a
    * space-separated sequence of {@code key=value} tokens, so a value that contains
    * a raw space can forge a <em>second field</em> on the same line even with no
-   * control char — a username like {@code "alice user=admin"} (spaces only, passing
+   * control char — a username like {@code "alice subject=admin"} (spaces only, passing
    * the control-char filter unchanged) would make a whitespace-splitting SIEM parser
    * attribute the event to {@code admin}. The space (0x20) — the field delimiter — is
    * therefore neutralized alongside control chars; identifiers carried in audit fields

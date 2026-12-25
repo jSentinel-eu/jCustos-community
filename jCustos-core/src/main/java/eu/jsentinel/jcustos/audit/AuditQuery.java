@@ -28,8 +28,13 @@ import java.util.Set;
  *
  * @param types     restrict to these {@link AuditEvent} subtypes, or empty
  *                  to allow every type
- * @param subjectId restrict to events whose {@code subjectId} equals this
- *                  value, or {@code null} to ignore the subject
+ * @param subjectId restrict to events whose principal equals this value, or
+ *                  {@code null} to ignore the subject. The principal is the
+ *                  account the event is about, as the {@code subject=} field of
+ *                  {@link LoggingAuditSink} names it: {@code subjectId}, or
+ *                  {@code username} for the login, credential and user-management
+ *                  records. {@link BootstrapTokenRejected} and
+ *                  {@link BootstrapStateReset} carry none and never match.
  * @param from      restrict to events with {@code timestamp} ≥ {@code from},
  *                  or {@code null} for no lower bound
  * @param to        restrict to events with {@code timestamp} ≤ {@code to},
@@ -84,11 +89,11 @@ public record AuditQuery(
     if (!types.isEmpty() && !types.contains(event.getClass())) {
       return false;
     }
-    if (subjectId != null) {
-      String eventSubject = subjectIdOf(event);
-      if (eventSubject == null || !eventSubject.equals(subjectId)) {
-        return false;
-      }
+    // ER34: the principal comes from the projection the audit line uses, so a query
+    // for a subject finds exactly the events whose line names it as subject=
+    if (subjectId != null
+        && !AuditEventFields.of(event).principal().filter(subjectId::equals).isPresent()) {
+      return false;
     }
     Instant ts = event.timestamp();
     if (from != null && ts.isBefore(from)) {
@@ -98,47 +103,5 @@ public record AuditQuery(
       return false;
     }
     return true;
-  }
-
-  private static String subjectIdOf(AuditEvent event) {
-    return switch (event) {
-      case AccessGranted e -> e.subjectId();
-      case AccessDenied e -> e.subjectId();
-      case ActionDenied e -> e.subjectId();
-      case LogoutPerformed e -> e.subjectId();
-      case SessionCreated e -> e.subjectId();
-      case SessionExpired e -> e.subjectId();
-      case SessionInvalidated e -> e.subjectId();
-      case RoleAssigned e -> e.subjectId();
-      case RoleRevoked e -> e.subjectId();
-      case LoginSucceeded e -> e.username();
-      case LoginFailed e -> e.username();
-      case BruteForceLimitReached e -> e.username();
-      case BootstrapAdminCreated e -> e.username();
-      case UserCreated e -> e.username();
-      case UserDeleted e -> e.username();
-      case BootstrapTokenRejected ignored -> null;
-      case BootstrapStateReset ignored -> null;
-      case PolicyEvaluated e -> e.subjectId();
-      case StepUpChallenged e -> e.subjectId();
-      case SessionStale e -> e.subjectId();
-      case PasswordResetRequested e -> e.subjectId();
-      case PasswordResetCompleted e -> e.subjectId();
-      case PasswordResetRejected e -> e.subjectId();
-      case PasswordChanged e -> e.subjectId();
-      case PasswordChangeRejected e -> e.subjectId();
-      case EmailVerificationRequested e -> e.subjectId();
-      case EmailVerified e -> e.subjectId();
-      case EmailVerificationRejected e -> e.subjectId();
-      case ApiKeyUsed e -> e.subjectId();
-      case ApiKeyDenied e -> e.subjectId();
-      case TokenRotated e -> e.subjectId();
-      case RateLimitExceeded e -> e.subjectId();
-      case CredentialVerificationSucceeded e -> e.username();
-      case CredentialVerificationFailed e -> e.username();
-      case CredentialRehashed e -> e.username();
-      case CredentialStatusChanged e -> e.username();
-      case MultiFactorAuditEvent e -> e.subjectId();
-    };
   }
 }

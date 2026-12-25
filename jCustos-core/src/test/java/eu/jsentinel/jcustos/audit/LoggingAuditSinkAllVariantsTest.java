@@ -42,11 +42,11 @@ class LoggingAuditSinkAllVariantsTest {
   private static final Instant T0 = Instant.parse("2026-05-11T10:00:00Z");
 
   @Test
-  @DisplayName("LoginFailed line carries user/client/reason fields")
+  @DisplayName("LoginFailed line carries subject/client/reason fields")
   void loginFailed() {
     String line = log(new LoginFailed(T0, "alice", "127.0.0.1", "bad pw"));
     assertTrue(line.contains("type=LoginFailed"));
-    assertTrue(line.contains("user=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("client=127.0.0.1"));
     // RF (exit-review): the space delimiter is scrubbed in every field so a value
     // cannot forge a second key=value token on the space-separated line.
@@ -140,30 +140,30 @@ class LoggingAuditSinkAllVariantsTest {
   }
 
   @Test
-  @DisplayName("UserCreated line carries username + role + by")
+  @DisplayName("UserCreated line carries subject + role + by")
   void userCreated() {
     String line = log(new UserCreated(T0, "alice", "USER", "root"));
     assertTrue(line.contains("type=UserCreated"));
-    assertTrue(line.contains("username=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("role=USER"));
     assertTrue(line.contains("by=root"));
   }
 
   @Test
-  @DisplayName("UserDeleted line carries username + by")
+  @DisplayName("UserDeleted line carries subject + by")
   void userDeleted() {
     String line = log(new UserDeleted(T0, "alice", "root"));
     assertTrue(line.contains("type=UserDeleted"));
-    assertTrue(line.contains("username=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("by=root"));
   }
 
   @Test
-  @DisplayName("BootstrapAdminCreated line carries username + client")
+  @DisplayName("BootstrapAdminCreated line carries subject + client")
   void bootstrapAdminCreated() {
     String line = log(new BootstrapAdminCreated(T0, "root", "127.0.0.1"));
     assertTrue(line.contains("type=BootstrapAdminCreated"));
-    assertTrue(line.contains("username=root"));
+    assertTrue(line.contains(" subject=root"));
     assertTrue(line.contains("client=127.0.0.1"));
   }
 
@@ -310,7 +310,7 @@ class LoggingAuditSinkAllVariantsTest {
         "PBKDF2WithHmacSHA256", "pbkdf2-jdk", 1,
         true, false));
     assertTrue(line.contains("type=CredentialVerificationSucceeded"));
-    assertTrue(line.contains("user=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("client=127.0.0.1"));
     assertTrue(line.contains("algorithm=PBKDF2WithHmacSHA256"));
     assertTrue(line.contains("provider=pbkdf2-jdk"));
@@ -332,26 +332,26 @@ class LoggingAuditSinkAllVariantsTest {
   }
 
   @Test
-  @DisplayName("CredentialVerificationFailed line carries user + client + internalReason")
+  @DisplayName("CredentialVerificationFailed line carries subject + client + internalReason")
   void credentialVerificationFailed() {
     String line = log(new CredentialVerificationFailed(
         T0, "alice", "127.0.0.1",
         InternalAuditEventType.VERIFICATION_FAILED_MISMATCH));
     assertTrue(line.contains("type=CredentialVerificationFailed"));
-    assertTrue(line.contains("user=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("client=127.0.0.1"));
     assertTrue(line.contains("internalReason=VERIFICATION_FAILED_MISMATCH"));
   }
 
   @Test
-  @DisplayName("CredentialRehashed line carries user + from/to + reason + policyVersion")
+  @DisplayName("CredentialRehashed line carries subject + from/to + reason + policyVersion")
   void credentialRehashed() {
     String line = log(new CredentialRehashed(
         T0, "alice",
         "PBKDF2WithHmacSHA256", "Argon2id",
         RehashReason.ALGORITHM_DEPRECATED, 2));
     assertTrue(line.contains("type=CredentialRehashed"));
-    assertTrue(line.contains("user=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("from=PBKDF2WithHmacSHA256"));
     assertTrue(line.contains("to=Argon2id"));
     assertTrue(line.contains("reason=ALGORITHM_DEPRECATED"));
@@ -359,14 +359,14 @@ class LoggingAuditSinkAllVariantsTest {
   }
 
   @Test
-  @DisplayName("CredentialStatusChanged line carries user + from/to status + reason")
+  @DisplayName("CredentialStatusChanged line carries subject + from/to status + reason")
   void credentialStatusChanged() {
     String line = log(new CredentialStatusChanged(
         T0, "alice",
         CredentialStatus.ACTIVE, CredentialStatus.MUST_CHANGE,
         "INC-2026-06-pepper/PEPPER_COMPROMISE"));
     assertTrue(line.contains("type=CredentialStatusChanged"));
-    assertTrue(line.contains("user=alice"));
+    assertTrue(line.contains(" subject=alice"));
     assertTrue(line.contains("from=ACTIVE"));
     assertTrue(line.contains("to=MUST_CHANGE"));
     assertTrue(line.contains("reason=INC-2026-06-pepper/PEPPER_COMPROMISE"));

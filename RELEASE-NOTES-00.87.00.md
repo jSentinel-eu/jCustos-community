@@ -227,6 +227,15 @@ deploy.
 | Resolver helpers | The single-service lookup (`requireSingleService`, `findSingleService` and their error messages) has one home, `JCustosContext`; the verbatim copy in `JCustosServiceResolver` is removed. Both were package-private. |
 | Tests | `SubjectStoresTest` (`jCustos-core`): two isolated contexts keep their own stores, a store set through the facade is not visible to an isolated context and vice versa, the facade reads and writes the default context, `SubjectStores.reset()` clears no other slot, `resetAll()` of an isolated context leaves the default store alone, a restored snapshot puts the store back, an ambiguous registration is refused, and `SubjectStores` declares no static state. `JCustosResetAllGuardTest` covers the new slot through its reflection guards. |
 
+### One projection names the principal of every audit event (ER34, decision ER34-D1)
+
+| Area | Change |
+|---|---|
+| `LoggingAuditSink` line (CWE-1041), log-format change | The account an event is about is always the first field after `type=` and always named `subject=`. Until now the same principal was written as `user=` (`LoginSucceeded`, `LoginFailed`, `BruteForceLimitReached`, `CredentialVerificationSucceeded`, `CredentialVerificationFailed`, `CredentialRehashed`, `CredentialStatusChanged`), `username=` (`UserCreated`, `UserDeleted`, `BootstrapAdminCreated`) or `subject=` (every other record), so a SIEM parser needed three rules for one concept. `RateLimitExceeded` now writes `subject=` before `scope=`. Every other key, the order of the other fields, `sessionRef=`, the scrubbing of every value and the trailing `corr=` are unchanged; `BootstrapTokenRejected` and `BootstrapStateReset` still carry no principal. For login and credential events `subject=` holds the name the attempt was made for, not a proven identity - `type=` tells them apart. |
+| `AuditEventFields` (new, package-private) | The single, exhaustive `switch` over every `AuditEvent` record that yields the principal and the ordered fields; the `MultiFactorAuditEvent` group contributes its `auditFields()`. `LoggingAuditSink` writes the line from it and `AuditQuery.matches` takes the principal from it, so `forSubject(p)` selects exactly the events whose line names `subject=p`. The two separate `switch` statements over every record (`LoggingAuditSink.format`, `AuditQuery.subjectIdOf`) are gone; a new record needs one case in one place. Which component counts as the principal is unchanged, so `AuditQuery` answers as before. Not API: the public signatures of `LoggingAuditSink` and `AuditQuery` are unchanged. |
+| Not part of this change (ER34-D1, option a) | `AuditEnvelope.tenant` still does not reach the line: `AuditSink.accept` receives only the `AuditEvent`, and carrying the envelope needs a change of the SPI, which is left to the separate item ER34-F. |
+| Tests | `AuditEventFieldsTest` holds one instance of every permitted record, checked for completeness against the sealed hierarchy (36 classic records and the 26 of the group): `forSubject(p).matches(e) == AuditEventFields.of(e).principal().equals(Optional.of(p))`, the principal is the first field and is named `subject`, every line carries at most one principal key and it is `subject=`, no line carries `user=` or `username=`, and the line is the projection in order, scrubbed. `LoggingAuditSinkTest`, `LoggingAuditSinkAllVariantsTest` and `LogFieldScrubberTest` assert `subject=` where they asserted `user=` or `username=`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -263,6 +272,7 @@ maintainer's confirmation:
 | SA44-F-D1 (`6da9861e`) | How do the CI runs read repositories that git.jsentinel.eu does not serve anonymously? | (a) The job token for the run's own repository, named in the checkout step only, the variables the runner puts it under unset in every script; the enterprise run reads the community with a read-only token of its own |
 | SA44-F-D2 (`2667ad04`) | How are the Dependabot reports of the GitHub mirror handled? | (c) Alerts stay on and are looked through before every release; the pull requests are switched off; the OSV stage stays the binding check |
 | ER37-D1 (`bf2cf05c`) | Is `InMemoryJtiStore.DEFAULT_MAX_ENTRIES` removed in 00.87.00 or deprecated first? | (a) Deprecated for removal, as an alias of `CapacityBound.DEFAULT_MAX_ENTRIES` |
+| ER34-D1 (`63869c03`) | Does the tenant (`AuditEnvelope.tenant`) reach the audit line within ER34? | (a) No, a separate item (ER34-F); ER34 changes no public signature |
 
 ## Upgrading
 
@@ -486,3 +496,13 @@ deploying, check:
   00.85.x receive critical fixes only, each until three months after the release of its successor,
   00.84.x until 12 March 2027 and 00.83.x until 19 February 2027 (`SECURITY.md`). Plan the move to
   00.87.x within that window.
+- **Audit line field names (ER34), log-format change.** The `LoggingAuditSink` line names the
+  principal `subject=` for every event. Lines of `LoginSucceeded`, `LoginFailed`,
+  `BruteForceLimitReached` and the four `Credential*` events no longer carry `user=`, those of
+  `UserCreated`, `UserDeleted` and `BootstrapAdminCreated` no longer carry `username=`; in
+  `RateLimitExceeded` `subject=` now precedes `scope=`. Adjust SIEM parsers, saved searches,
+  alert rules and log-based dashboards that match `user=` or `username=` on audit lines to match
+  `subject=` (keep the old keys only for archives written before 00.87.00), and distinguish an
+  attempted login name from an authenticated subject by `type=`. Parsers that depend on the
+  position of `scope=` in `RateLimitExceeded` must read it by key. Java code is not affected:
+  the events, `AuditQuery` and its answers, and the public signatures are unchanged.
