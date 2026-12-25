@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+#
+# Copyright © 2018 Sven Ruppert (contact@sven-ruppert.com)
+#
+# Licensed under the EUPL, Version 1.2 or - as soon they will be
+# approved by the European Commission - subsequent versions of the
+# EUPL (the "Licence"); You may not use this work except in
+# compliance with the Licence. You may obtain a copy of the Licence at:
+#
+# https://joinup.ec.europa.eu/software/page/eupl
+#
+# Opt-in pre-commit hook (security analysis 2026-11-10, SA45): refuses a
+# commit whose staged content carries a private key, an access token,
+# credentials in a URL or a Maven settings file, or a file over 1 MiB. The
+# gate and the release scripts run the same scan over every tracked file; the
+# hook catches the mistake before it is in the history.
+#
+# Enable it once per clone:
+#
+#   git config core.hooksPath scripts/hooks
+#
+# A finding that is harmless (a synthetic test value) goes into
+# scripts/secret-scan-allowlist.txt with a reason. "git commit --no-verify"
+# skips the hook; the gate and the release scripts still run the scan.
+set -uo pipefail
+
+ROOT=$(git rev-parse --show-toplevel) || exit 1
+command -v python3 >/dev/null 2>&1 || {
+  printf 'pre-commit: python3 not found; the secret scan did not run, commit refused\n' >&2
+  exit 1
+}
+python3 -I "$ROOT/scripts/secret-scan.py" --repo "$ROOT" --staged
+status=$?
+if [ "$status" != 0 ]; then
+  printf 'pre-commit: commit refused (secret scan exit code %s); see above\n' "$status" >&2
+fi
+exit "$status"

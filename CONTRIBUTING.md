@@ -59,6 +59,27 @@ Two conventions worth knowing before you start:
 Source, comments, log and exception messages are American English. User-facing
 strings follow the project's i18n resources.
 
+Never commit credentials, private keys or large binaries. `scripts/gate.sh`
+scans every tracked file for them (`scripts/secret-scan.py`) and fails on a
+finding or on a file over 1 MiB. To catch a mistake before it reaches the
+history, enable the pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath scripts/hooks
+```
+
+A synthetic test value the scan reports belongs in
+`scripts/secret-scan-allowlist.txt`, pinned with `count=<n>` to the number of
+findings it accepts and with the reason it is harmless; building the value at
+run time is usually the better fix. The pin makes the scan report a further
+value added later to the same file.
+
+The scan reads text only. A file with a NUL byte in its first 8 KiB gets the
+size check and nothing else, so binary key material - PKCS#12 and JKS
+keystores, DER-encoded keys - is kept out only by the patterns in `.gitignore`
+(`*.p12`, `*.jks`, `*.der`, `*.pem`, `*.key` ...). Do not force-add such a file,
+and admit a synthetic test keystore in `.gitignore` by its exact path only.
+
 ## Reporting security issues
 
 Please do not open a public issue for a vulnerability. [SECURITY.md](SECURITY.md)

@@ -12,9 +12,14 @@
 #   1. Preconditions: release version, clean working tree, HEAD is the commit
 #      of tag v<version>, the tag is signed with the pinned release key (see
 #      scripts/lib/release-common.sh), the Maven wrapper pins its download,
-#      SECURITY.md has no decision left open, every Claude Code skill names the
-#      version and the jcustos-* skills installed on this workstation match the
-#      tag (scripts/install-skills.sh, SB35).
+#      SECURITY.md has no decision left open and marks the minor line of the
+#      version as the supported one, or, for a critical fix of an older line,
+#      as receiving critical fixes next to one newer supported line
+#      (scripts/security-policy.py, SA45), no
+#      tracked file carries a credential or exceeds 1 MiB (scripts/secret-scan.py,
+#      SA45), every Claude Code skill names the version and the jcustos-* skills
+#      installed on this workstation match the tag (scripts/install-skills.sh,
+#      SB35).
 #   2. The tag is exported with "git archive" into an empty directory and built
 #      there into a dedicated, empty local repository
 #      (target/release-<version>/local-repository), with strict checksums for
@@ -118,6 +123,8 @@ jc_check_head_is_tag "$TAG"
 jc_check_trust_anchor
 jc_check_tag_signature "$TAG"
 jc_check_no_open_decisions
+jc_check_security_policy "$VERSION"
+jc_check_secret_scan
 jc_check_skill_versions
 jc_check_installed_skills
 WRAPPER_SUM=$(sed -n 's/^distributionSha256Sum=//p' "$JC_REPO_ROOT/.mvn/wrapper/maven-wrapper.properties" | tr -d '[:space:]')

@@ -24,6 +24,12 @@
 #   * A release also requires that every Claude Code skill names the version
 #     and that the jcustos-* skills installed on this workstation match the
 #     tag (scripts/install-skills.sh, security analysis 2026-12-02, SB35).
+#   * A release also requires that SECURITY.md marks the minor line of the
+#     version as the supported one - for a critical fix of an older line: as
+#     receiving critical fixes, next to exactly one newer supported line
+#     (scripts/security-policy.py) - and that no
+#     tracked file carries a credential or exceeds 1 MiB
+#     (scripts/secret-scan.py; security analysis 2026-11-10, SA45).
 #   * A snapshot version is deployed unsigned and from any tree; the commit and
 #     the state of the tree are printed. Snapshots are development builds and
 #     carry no promise of origin.
@@ -211,6 +217,8 @@ if [ "$RELEASE" = true ]; then
   jc_check_trust_anchor
   jc_check_tag_signature "v$VERSION"
   jc_check_no_open_decisions
+  jc_check_security_policy "$VERSION"
+  jc_check_secret_scan
   jc_check_skill_versions
   jc_check_installed_skills
   if [ "$JC_DRY_RUN" = true ]; then

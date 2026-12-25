@@ -33,7 +33,7 @@ vulnerability discussed in public cannot be taken back.
 A report can be acted on quickly when it contains:
 
 - the affected module and version (for example `eu.jsentinel:jCustos-vaadin`
-  `00.83.00`), and the edition if you use the enterprise edition as well;
+  `00.85.00`), and the edition if you use the enterprise edition as well;
 - the integration it concerns (Vaadin Flow, REST, standalone) and the relevant
   configuration, reduced to what is needed to show the problem;
 - what an attacker has to control and what they gain: which check is bypassed,
@@ -121,15 +121,28 @@ Out of scope:
 Security fixes are released for the versions marked as supported. Other
 versions receive no fixes; the remedy is to move to a supported one.
 
+The newest minor line is supported. When a new line is released, the line
+before it keeps receiving fixes for critical vulnerabilities for three months;
+a window that has been announced is never shortened. The table names the line
+that is being developed as supported: until that line is released, the newest
+released line is supported in full.
+
 | Version | Status |
 |---|---|
-| 00.84.x | supported |
-| 00.83.x | critical fixes only, until three months after the release of 00.84.00 |
+| 00.87.x | supported |
+| 00.86.x | critical fixes only, until three months after the release of 00.87.00 |
+| 00.85.x | critical fixes only, until three months after the release of 00.86.00 |
+| 00.84.x | critical fixes only, until 12 March 2027 (three months after the release of 00.85.00) |
+| 00.83.x | critical fixes only, until 19 February 2027 (three months after the release of 00.84.00) |
 | all other versions | not supported |
 
-The versions published on Maven Central:
+The versions published (as of December 2026):
 
-- `eu.jsentinel:jCustos-*` — 00.81.10, 00.81.20, 00.82.00, 00.83.00.
+- `eu.jsentinel:jCustos-*` on Maven Central — 00.81.10, 00.81.20, 00.82.00,
+  00.83.00, 00.84.00.
+- `eu.jsentinel:jCustos-*` on `repo.jsentinel.eu/releases` — 00.81.20 to
+  00.85.00, among them 00.84.10, 00.84.20, 00.84.30 and 00.85.00, which have
+  not reached Maven Central yet (see [Verifying a release](#verifying-a-release)).
 - Nine modules moved to the enterprise edition after 00.81.10 and exist in the
   community coordinates in that version only: `jCustos-monitoring`,
   `jCustos-events-rest`, `jCustos-events-webhook`, `jCustos-events-siem`,
@@ -166,8 +179,11 @@ Fingerprint of the release signing key:
   `Sven Ruppert <sven.ruppert@gmail.com>`), published in addition to this file
   in [docs/security/release-verification.md](docs/security/release-verification.md)
   and on the key servers `keys.openpgp.org` and `keyserver.ubuntu.com`.
-- A dedicated release key is planned for 00.85.00. It will be certified by
-  this key and announced here before it signs a release.
+- This key signs every release until a dedicated release key is announced
+  here. Such a key will be certified by this key and announced in this file
+  and in [docs/security/release-verification.md](docs/security/release-verification.md)
+  before it signs a release; this key stays valid, so earlier releases can
+  still be verified.
 
 A release whose signature does not verify against that key did not come from
 this project. Please report it through the channel above.

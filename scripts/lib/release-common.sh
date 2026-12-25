@@ -31,9 +31,10 @@ JC_SNAPSHOTS_URL="https://repo.jsentinel.eu/snapshots"
 # key. Consumers compare against the same value; it is published in
 # docs/security/release-verification.md and SECURITY.md.
 #
-# The key that signed 00.81.10 to 00.83.00 on Maven Central, pinned for
-# 00.84.00 (decision SA42-D1, 2026-11-17); a dedicated release key follows in
-# 00.85.00 and replaces this value then.
+# The key that signed 00.81.10 to 00.83.00 on Maven Central, pinned since
+# 00.84.00 (decision SA42-D1, 2026-11-17). It stays the trust anchor until a
+# dedicated release key is announced in SECURITY.md; that key replaces this
+# value then.
 JC_DEFAULT_RELEASE_KEY_FINGERPRINT="4CCCE751C38AD66AB1DC94D044A7EECD37010CF3"
 # ---------------------------------------------------------------------------
 JCUSTOS_RELEASE_KEY_FINGERPRINT="${JCUSTOS_RELEASE_KEY_FINGERPRINT:-$JC_DEFAULT_RELEASE_KEY_FINGERPRINT}"
@@ -223,6 +224,56 @@ jc_check_no_open_decisions() {
     jc_pass "SECURITY.md and the release verification page have no open decision"
   else
     jc_fail "$open decision(s) of the maintainer are still open in SECURITY.md / docs/security/release-verification.md (<<TO BE DECIDED BY THE MAINTAINER: ...>>)"
+  fi
+}
+
+# --- security policy and secret scan (security analysis 2026-11-10, SA45) --------
+
+# The sections SECURITY.md must have, one per line.
+JC_SECURITY_SECTIONS="Reporting a vulnerability
+What to include
+What to expect
+Coordinated disclosure
+Scope
+Supported versions
+Verifying a release"
+
+# Runs scripts/security-policy.py on SECURITY.md for version $1: the sections
+# above are present and "Supported versions" marks exactly the minor line of $1
+# as supported, or, for a critical fix of an older line, marks that line as
+# receiving critical fixes and exactly one newer line as supported. Up to
+# 00.86.00 nothing compared the table with the release:
+# 00.85.00 was published with a policy that called it unsupported. Prints the
+# script's output; succeeds when the policy passes.
+jc_security_policy() {
+  local version="$1" section arguments=()
+  while IFS= read -r section; do
+    arguments+=(--section "$section")
+  done <<EOF
+$JC_SECURITY_SECTIONS
+EOF
+  python3 -I "$JC_REPO_ROOT/scripts/security-policy.py" "$JC_REPO_ROOT/SECURITY.md" --version "$version" "${arguments[@]}"
+}
+
+jc_check_security_policy() {
+  local output
+  if output=$(jc_security_policy "$1" 2>&1); then
+    jc_pass "SECURITY.md has its sections and a supported-versions table that is current for $1"
+  else
+    jc_fail "SECURITY.md is incomplete or not current for $1: $(printf '%s' "$output" | paste -sd ';' -)"
+  fi
+}
+
+# Runs scripts/secret-scan.py over the tracked files of the repository (tokens,
+# private keys, credentials in URLs and settings files, files over 1 MiB). A
+# release publishes a sources jar of every module, so what the scan finds would
+# leave with it.
+jc_check_secret_scan() {
+  local output
+  if output=$(python3 -I "$JC_REPO_ROOT/scripts/secret-scan.py" --repo "$JC_REPO_ROOT" 2>&1); then
+    jc_pass "$(printf '%s' "$output" | tail -1)"
+  else
+    jc_fail "$(printf '%s' "$output" | paste -sd ';' -)"
   fi
 }
 

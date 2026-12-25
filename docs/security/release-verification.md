@@ -107,10 +107,11 @@ obtained from a place the attacker does not control.
   ```
 
 This key signed the releases 00.81.10 to 00.83.00 on Maven Central and signs
-00.84.00. A dedicated release key, Ed25519 and held on a hardware token, is
-planned for 00.85.00. It will be certified by this key and announced here and
-in `SECURITY.md` before it signs a release; this key stays valid, so earlier
-releases can still be verified.
+every release from 00.84.00 on (00.85.00 included). It stays the release key
+until a dedicated one is announced. A dedicated release key, Ed25519 and held
+on a hardware token, is planned; it will be certified by this key and
+announced here and in `SECURITY.md` before it signs a release, and this key
+stays valid, so earlier releases can still be verified.
 
 The same value is configured in `scripts/lib/release-common.sh`
 (`JC_DEFAULT_RELEASE_KEY_FINGERPRINT`); the release scripts sign with that key

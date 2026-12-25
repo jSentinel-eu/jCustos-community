@@ -18,15 +18,24 @@
 #
 # Stages, in this order; all of them run even if an earlier one fails:
 #
-#   preflight        shell and Python syntax of scripts/, the Maven wrapper pins
-#                    its download, SECURITY.md has its sections, the reverse-
-#                    proxy guide still shows the nginx X-Forwarded-For line
+#   preflight        shell and Python syntax of scripts/, the tests of the
+#                    Python scripts (scripts/tests), the Maven wrapper pins
+#                    its download, SECURITY.md has its sections and marks the
+#                    reactor's minor line as the supported one (on a
+#                    maintenance line: as receiving critical fixes, next to
+#                    one newer supported line; scripts/security-policy.py,
+#                    SA45), the reverse-proxy guide still shows the nginx
+#                    X-Forwarded-For line
 #                    (SB27), no tracked file is covered by .gitignore, every
 #                    Claude Code skill is written for the reactor's version
 #                    (scripts/install-skills.sh --check-versions, SB35).
 #                    Reports WARN while decisions
 #                    of the maintainer are still open in the published
 #                    documents (contact address, release key and so on)
+#   secrets          no tracked file carries a private key, an access token,
+#                    credentials in a URL or a Maven settings file, and none
+#                    is larger than 1 MiB (scripts/secret-scan.py, SA45; the
+#                    accepted findings are in scripts/secret-scan-allowlist.txt)
 #   definitions      the rules consolidated in 00.84.00 (ER31) have one
 #                    definition each in the library sources: the https and
 #                    loopback rule, the dev flag, the JOSE segment counter and
@@ -108,13 +117,6 @@ VERSION=$(jc_reactor version)
 LIBRARIES=$(jc_reactor libraries)
 EXCEPTIONS="$JC_REPO_ROOT/scripts/osv-exceptions.txt"
 REVERSE_PROXY_GUIDE="docs/security/deployment/reverse-proxy.md"
-SECURITY_SECTIONS="Reporting a vulnerability
-What to include
-What to expect
-Coordinated disclosure
-Scope
-Supported versions
-Verifying a release"
 
 STAGE_NAMES=()
 STAGE_RESULTS=()
@@ -143,7 +145,7 @@ jc_say "Mode: $([ "$OFFLINE" = true ] && printf 'offline' || printf 'online'), l
 # --- preflight ---------------------------------------------------------------
 begin preflight
 problems=0
-for script in scripts/*.sh scripts/lib/*.sh; do
+for script in scripts/*.sh scripts/lib/*.sh scripts/hooks/*; do
   if ! bash -n "$script" 2>"$GATE_DIR/syntax.log"; then
     problems=$((problems + 1))
     jc_say "syntax error in $script:"
@@ -157,19 +159,22 @@ for script in scripts/*.py scripts/lib/*.py; do
     cat "$GATE_DIR/syntax.log"
   fi
 done
+# The script tests build throw-away repositories in a temporary directory; no network.
+if ! python3 -I -B -m unittest discover -s scripts/tests -t scripts/tests >"$GATE_DIR/script-tests.log" 2>&1; then
+  problems=$((problems + 1))
+  jc_say "tests of the Python scripts failed:"
+  cat "$GATE_DIR/script-tests.log"
+fi
 if [ "$(grep -c -E '^distributionSha256Sum=[0-9a-f]{64}$' .mvn/wrapper/maven-wrapper.properties)" != 1 ]; then
   problems=$((problems + 1))
   jc_say ".mvn/wrapper/maven-wrapper.properties: distributionSha256Sum is missing or malformed"
 fi
 if [ -f SECURITY.md ]; then
-  while IFS= read -r section; do
-    if ! grep -q -E "^#+ $section\$" SECURITY.md; then
-      problems=$((problems + 1))
-      jc_say "SECURITY.md: section '$section' is missing"
-    fi
-  done <<EOF
-$SECURITY_SECTIONS
-EOF
+  # SA45: the sections, and a supported-versions table that is current for this reactor's minor line.
+  if ! jc_security_policy "$VERSION" >"$GATE_DIR/security-policy.log" 2>&1; then
+    problems=$((problems + 1))
+    cat "$GATE_DIR/security-policy.log"
+  fi
   open_decisions=$(jc_open_decisions | wc -l | tr -d ' ')
 else
   problems=$((problems + 1))
@@ -196,7 +201,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse, wrapper checksum set, SECURITY.md complete in structure, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then
@@ -207,6 +212,18 @@ elif [ "$open_decisions" != 0 ]; then
 else
   record preflight PASS "$DETAIL"
 fi
+
+# --- secrets -----------------------------------------------------------------
+begin secrets
+# SA45 (CWE-538, CWE-798): a credential committed by mistake is published with the sources jar
+# and the mirror; a large binary is usually a build output or a dump that does not belong here.
+# Tracked files of the working tree only; the history and binary content are not read.
+python3 -I scripts/secret-scan.py | tee "$GATE_DIR/secrets.log"
+case "${PIPESTATUS[0]}" in
+0) record secrets PASS "$(tail -1 "$GATE_DIR/secrets.log")" ;;
+1) record secrets FAIL "$(tail -1 "$GATE_DIR/secrets.log"); see above" ;;
+*) record secrets "NOT RUN" "$(tail -1 "$GATE_DIR/secrets.log")" ;;
+esac
 
 # --- definitions -------------------------------------------------------------
 begin definitions
