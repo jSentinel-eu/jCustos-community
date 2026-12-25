@@ -133,7 +133,8 @@ class SessionManagementRevokeBrowserlessTest extends BrowserlessTest {
     SessionManagementRoute view = navigate(SessionManagementRoute.class);
     var grid = test(view.grid());
     assertEquals(2, grid.size());
-    int bobRow = store.findAll().indexOf(bobRecord);
+    // the grid lists in SessionManagementView.LISTING_ORDER (SC019), not in store order
+    int bobRow = view.grid().getListDataView().getItems().toList().indexOf(bobRecord);
     Button revoke = (Button) grid.renderCellComponent(bobRow, "action");
 
     test(revoke).click();
@@ -190,7 +191,7 @@ class SessionManagementRevokeBrowserlessTest extends BrowserlessTest {
     store.save(byReference);
     SessionManagementRoute view = navigate(SessionManagementRoute.class);
     var grid = test(view.grid());
-    int bobRow = store.findAll().indexOf(byReference);
+    int bobRow = view.grid().getListDataView().getItems().toList().indexOf(byReference);
     Button revoke = (Button) grid.renderCellComponent(bobRow, "action");
 
     test(revoke).click();

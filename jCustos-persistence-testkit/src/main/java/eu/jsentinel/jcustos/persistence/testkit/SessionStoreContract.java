@@ -222,6 +222,27 @@ public interface SessionStoreContract {
   }
 
   @Test
+  @DisplayName("SC019 findByTenant returns only that tenant's records, every status, in insertion order")
+  default void findByTenantReturnsOnlyThatTenant() {
+    SessionStore store = newStore();
+    TenantId acme = new TenantId("acme");
+    TenantId globex = new TenantId("globex");
+    SessionRecord first = sampleSession("sid-1", "alice", acme);
+    SessionRecord other = sampleSession("sid-2", "mallory", globex);
+    SessionRecord revoked = sampleSession("sid-3", "bob", acme).withStatus(SessionStatus.REVOKED);
+    store.save(first);
+    store.save(other);
+    store.save(revoked);
+
+    assertEquals(List.of(first, revoked), store.findByTenant(acme));
+    assertEquals(List.of(other), store.findByTenant(globex));
+    List<SessionRecord> none = store.findByTenant(new TenantId("initech"));
+    assertTrue(none.isEmpty());
+    assertThrows(UnsupportedOperationException.class, () -> none.add(first));
+    assertThrows(NullPointerException.class, () -> store.findByTenant(null));
+  }
+
+  @Test
   @DisplayName("delete removes the record and returns true; unknown id returns false")
   default void deleteLifecycle() {
     SessionStore store = newStore();

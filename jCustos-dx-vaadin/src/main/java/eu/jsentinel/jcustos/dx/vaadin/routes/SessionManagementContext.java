@@ -16,6 +16,7 @@ import eu.jsentinel.jcustos.session.SessionStore;
 import java.util.Objects;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
+import eu.jsentinel.jcustos.components.SessionManagementScope;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
 import java.util.Optional;
@@ -59,6 +60,11 @@ import java.util.function.Consumer;
  * navigation; without a published requirement the route denies
  * everyone.
  *
+ * <p><strong>Scope (SC019, CWE-639).</strong> Since 00.87.00 the holder
+ * also carries the {@link SessionManagementScope} of the route; without
+ * one it is {@link SessionManagementScope#currentTenant()}, so a tenant's
+ * administrator sees and revokes the sessions of that tenant only.
+ *
  * @since 00.73.00
  */
 public final class SessionManagementContext {
@@ -66,6 +72,7 @@ public final class SessionManagementContext {
   private static final AtomicReference<SessionStore> STORE = new AtomicReference<>();
   private static final AtomicReference<Consumer<SessionRecord>> REVOKE = new AtomicReference<>();
   private static final AtomicReference<Requirement> REQUIREMENT = new AtomicReference<>();
+  private static final AtomicReference<SessionManagementScope> SCOPE = new AtomicReference<>();
 
   private SessionManagementContext() {
     throw new AssertionError("no instances");
@@ -99,11 +106,31 @@ public final class SessionManagementContext {
    *                               {@link VaadinSessionRevocation} holds a different store (ER43)
    * @since 00.84.00
    */
+  public static void publish(SessionStore store, Consumer<SessionRecord> revoke,
+                             Requirement requirement) {
+    publish(store, revoke, requirement, SessionManagementScope.currentTenant());
+  }
+
+  /**
+   * Publishes the SessionStore, the optional revoke callback, the access requirement and the
+   * scope that {@link SessionManagementRoute} enforces (SC019).
+   *
+   * @param store       the configured SessionStore; never {@code null}
+   * @param revoke      revoke handler; {@code null} → the default (see {@link #revoke()})
+   * @param requirement roles and permissions a subject needs; {@code null} or empty for none,
+   *                    and the route then denies every subject (JS-SEC-068)
+   * @param scope       whose sessions the route lists and may revoke; {@code null} for
+   *                    {@link SessionManagementScope#currentTenant()}
+   * @throws IllegalStateException if a different configuration is already published (ER43)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
   public static synchronized void publish(SessionStore store, Consumer<SessionRecord> revoke,
-                                          Requirement requirement) {
+                                          Requirement requirement, SessionManagementScope scope) {
     Requirement effective = effective(requirement);
+    SessionManagementScope effectiveScope = effective(scope);
     // ER43 (CWE-1108): refuse before anything changes - this holder and the revocation holder
-    requireCompatible(store, revoke, effective);
+    requireCompatible(store, revoke, effective, effectiveScope);
     // JS-SEC-131 (CWE-613): the per-request check of the Vaadin adapter reads the same
     // store, so a record that was revoked or removed ends the session on every node.
     VaadinSessionRevocation.useSessionStore(store);
@@ -112,6 +139,7 @@ public final class SessionManagementContext {
       STORE.set(store);
       REVOKE.set(revoke);
       REQUIREMENT.set(effective);
+      SCOPE.set(effectiveScope);
     }
   }
 
@@ -130,23 +158,47 @@ public final class SessionManagementContext {
    * @since 00.87.00
    */
   @ExperimentalJCustosApi
+  public static void requireCompatible(SessionStore store,
+                                       Consumer<SessionRecord> revoke,
+                                       Requirement requirement) {
+    requireCompatible(store, revoke, requirement, SessionManagementScope.currentTenant());
+  }
+
+  /**
+   * As {@link #requireCompatible(SessionStore, Consumer, Requirement)}, with the scope about to
+   * be published compared as well (SC019).
+   *
+   * @param store       the store about to be published; never {@code null}
+   * @param revoke      the revoke handler about to be published, or {@code null} for the default
+   * @param requirement the requirement about to be published; {@code null} or empty for none
+   * @param scope       the scope about to be published; {@code null} for the current tenant
+   * @throws IllegalStateException if a different configuration is already published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
   public static synchronized void requireCompatible(SessionStore store,
                                                     Consumer<SessionRecord> revoke,
-                                                    Requirement requirement) {
+                                                    Requirement requirement,
+                                                    SessionManagementScope scope) {
     Objects.requireNonNull(store, "store");
     SessionStore existing = STORE.get();
     if (existing != null && (!existing.equals(store) || !Objects.equals(REVOKE.get(), revoke)
-        || !Objects.equals(REQUIREMENT.get(), effective(requirement)))) {
+        || !Objects.equals(REQUIREMENT.get(), effective(requirement))
+        || !Objects.equals(SCOPE.get(), effective(scope)))) {
       throw new IllegalStateException(
           "SessionManagementContext already holds a different configuration (store, revoke "
-              + "handler or access requirement). This holder is process-global (one per JVM); "
-              + "use one bootstrap per JVM, or call reset() between intentional re-inits.");
+              + "handler, access requirement or scope). This holder is process-global (one per "
+              + "JVM); use one bootstrap per JVM, or call reset() between intentional re-inits.");
     }
     VaadinSessionRevocation.requireCompatibleSessionStore(store);
   }
 
   private static Requirement effective(Requirement requirement) {
     return requirement == null || requirement.isEmpty() ? null : requirement;
+  }
+
+  private static SessionManagementScope effective(SessionManagementScope scope) {
+    return scope == null ? SessionManagementScope.currentTenant() : scope;
   }
 
   /**
@@ -157,6 +209,7 @@ public final class SessionManagementContext {
     STORE.set(null);
     REVOKE.set(null);
     REQUIREMENT.set(null);
+    SCOPE.set(null);
     VaadinSessionRevocation.useSessionStore(null);
   }
 
@@ -171,6 +224,17 @@ public final class SessionManagementContext {
    */
   public static Optional<Requirement> requirement() {
     return Optional.ofNullable(REQUIREMENT.get());
+  }
+
+  /**
+   * @return the published scope; {@link SessionManagementScope#currentTenant()} when none is
+   *     published (SC019)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static SessionManagementScope scope() {
+    SessionManagementScope published = SCOPE.get();
+    return published != null ? published : SessionManagementScope.currentTenant();
   }
 
   /**
@@ -193,7 +257,8 @@ public final class SessionManagementContext {
   }
 
   private static void revokeAndTerminate(SessionRecord record) {
-    // the published store is the one VaadinSessionRevocation writes to (see publish)
+    // the published store is the one VaadinSessionRevocation writes to (see publish); it checks
+    // no tenant - SessionManagementView.revokeIfAllowed has done so before (SC019)
     VaadinSessionRevocation.revoke(record);
   }
 }

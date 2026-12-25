@@ -1,6 +1,8 @@
 package eu.jsentinel.jcustos.demo.skill.vaadin.views.admin;
 
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
+import eu.jsentinel.jcustos.components.SecuredVisibility;
+import eu.jsentinel.jcustos.components.SessionManagementScope;
 import eu.jsentinel.jcustos.components.SessionManagementView;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
@@ -21,14 +23,21 @@ import eu.jsentinel.jcustos.demo.skill.vaadin.views.MainLayout;
  * out of this view.
  *
  * <p>Revoke ends the session at the click (JS-SEC-131, CWE-613):
- * {@link VaadinSessionRevocation#revoke(SessionRecord)} removes the record
- * and ends the live session of this node whose id has the record's
+ * {@link VaadinSessionRevocation#revoke(SessionRecord)} marks the record
+ * {@code REVOKED} and ends the live session of this node whose id has the record's
  * reference - subject dropped, {@code SessionInvalidated} audited with the
  * reason {@code Revoked}, Vaadin session closed, HTTP session invalidated.
  * The bootstrap registered the same store for the per-request check of
  * {@code SessionLifetimeListener}, so every other node that shares the
  * store refuses the session on its next request. A record another node or
  * a tool marks {@code REVOKED} ends the session the same way.
+ *
+ * <p>The view lists and revokes the sessions of the signed-in
+ * administrator's tenant only (SC019, CWE-639): the scope
+ * {@link SessionManagementScope#currentTenant()} reads
+ * {@code SessionStore.findByTenant} and refuses to revoke a record of
+ * another tenant. An operator view over every tenant passes
+ * {@link SessionManagementScope#allTenants()} instead.
  *
  * <p>The constructor adds a Home button at the top of the content
  * layout via {@link HomeButton#forStandalone(Class)}: the button only
@@ -43,7 +52,9 @@ public class SessionsView extends SessionManagementView {
   public static final String NAV = "admin/sessions";
 
   public SessionsView() {
-    super(SessionStoreProvider.sessionStore(), VaadinSessionRevocation::revoke);
+    // the route's @RequiresPermission is the role guard; the scope limits the rows (SC019)
+    super(SessionStoreProvider.sessionStore(), VaadinSessionRevocation::revoke,
+        SecuredVisibility.Requirement.none(), SessionManagementScope.currentTenant());
     HomeButton.forStandalone(getClass())
         .ifPresent(home -> getContent().addComponentAsFirst(home));
   }

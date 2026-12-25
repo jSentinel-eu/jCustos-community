@@ -18,6 +18,8 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.components.SecuredVisibility;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
+import eu.jsentinel.jcustos.components.SessionManagementScope;
+import eu.jsentinel.jcustos.components.SessionManagementView;
 
 import java.util.Optional;
 
@@ -37,7 +39,10 @@ import java.util.Optional;
  *       fails closed rather than open;</li>
  *   <li>{@code Unauthenticated} when no subject is bound;</li>
  *   <li>{@code Granted} only when the subject holds every required role
- *       and permission, {@code Forbidden} otherwise.</li>
+ *       and permission, {@code Forbidden} otherwise;</li>
+ *   <li>{@code Forbidden} with {@link #REASON_TENANT_UNRESOLVED} when the
+ *       published scope is a tenant scope and the subject's tenant cannot
+ *       be resolved (SC019, since 00.87.00).</li>
  * </ul>
  *
  * <p>Vaadin instantiates the evaluator through its instantiator, hence
@@ -54,6 +59,14 @@ public final class SessionManagementAccess implements AuthorizationEvaluator<Pro
   public static final String REASON_UNAUTHENTICATED = "session-management:unauthenticated";
   /** Reason when the bound subject lacks a required role or permission. */
   public static final String REASON_NOT_MET = "session-management:requirement-not-met";
+  /**
+   * Reason when the scope is a tenant scope and the subject's tenant cannot be resolved (SC019).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_TENANT_UNRESOLVED =
+      SessionManagementView.REASON_TENANT_UNRESOLVED;
 
   /** Required by the Vaadin instantiator. */
   public SessionManagementAccess() {
@@ -71,8 +84,14 @@ public final class SessionManagementAccess implements AuthorizationEvaluator<Pro
       return AuthorizationDecision.unauthenticated(REASON_UNAUTHENTICATED);
     }
     JCustosSubject s = subject.get();
-    return SecuredVisibility.isAllowed(requirement.get(), s, s)
-        ? AuthorizationDecision.granted()
-        : AuthorizationDecision.forbidden(REASON_NOT_MET);
+    if (!SecuredVisibility.isAllowed(requirement.get(), s, s)) {
+      return AuthorizationDecision.forbidden(REASON_NOT_MET);
+    }
+    // SC019 (CWE-639): a tenant scope without a tenant shows nothing and revokes nothing
+    SessionManagementScope scope = SessionManagementContext.scope();
+    if (!scope.isAllTenants() && scope.tenant().isEmpty()) {
+      return AuthorizationDecision.forbidden(REASON_TENANT_UNRESOLVED);
+    }
+    return AuthorizationDecision.granted();
   }
 }

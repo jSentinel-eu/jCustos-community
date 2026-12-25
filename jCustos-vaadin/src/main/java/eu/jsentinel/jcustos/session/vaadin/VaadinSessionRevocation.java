@@ -242,6 +242,11 @@ public final class VaadinSessionRevocation {
    * revocation, which anchors the retention of the terminal record. The live session on this
    * node is ended even when the store fails; the store's exception is rethrown afterwards.
    *
+   * <p>No tenant is checked here (SC019, CWE-639): the caller decides whose session may be
+   * revoked. {@code SessionManagementView} does so before it hands a record over; an own
+   * caller that acts for the administrator of one tenant must compare the stored record's
+   * tenant itself.
+   *
    * @param record the session to revoke; non-null
    * @return {@code true} when a live session on this node was found and its termination
    *     scheduled

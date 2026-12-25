@@ -52,7 +52,13 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
@@ -115,6 +121,8 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     TwoFactorLoginView.answer = null;
     TwoFactorLoginView.timeout = SecondFactorLogin.DEFAULT_TIMEOUT;
     TwoFactorLoginView.bindsSubject = true;
+    TestSecondFactorView.refreshAnswer = true;
+    VersionRaisingLoginView.versions = null;
   }
 
   @AfterEach
@@ -458,6 +466,96 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
 
   // ── fixtures ──
 
+  // ── SC020: the security version is bound at the password step ──
+
+  @Test
+  @DisplayName("SC020 a version raised after the credential check refuses the second factor: nothing bound, no navigation")
+  void versionRaisedAfterTheCheck_refusesTheSecondFactor() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    VersionRaisingLoginView.versions = versions;
+    TwoFactorLoginView.answer = ALL_FACTORS;
+    navigate(VersionRaisingLoginView.class);
+    submit("alice", PASSWORD);
+    String before = liveId();
+    TestSecondFactorView secondFactor = (TestSecondFactorView) getCurrentView();
+    secondFactor.selectFactor(ProofMethod.TOTP);
+
+    test($view(Button.class).id(CONFIRM_TOTP_ID)).click();
+
+    assertEquals(List.of(SecondFactorLogin.CREDENTIAL_CHANGED), secondFactor.refusals);
+    assertFalse(secondFactor.navigated, "the application must not be reached");
+    assertTrue(boundSubject().isEmpty(), "nothing may be bound");
+    assertEquals(before, liveId(), "no rotation");
+  }
+
+  @Test
+  @DisplayName("SC020 a password reset while the second factor is pending refuses it end to end")
+  void passwordResetWhilePending_refusesTheSecondFactor() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    TwoFactorLoginView.answer = ALL_FACTORS;
+    navigate(TwoFactorLoginView.class);
+    submit("alice", PASSWORD);
+    TestSecondFactorView secondFactor = (TestSecondFactorView) getCurrentView();
+    secondFactor.selectFactor(ProofMethod.TOTP);
+
+    RevokingCredentialChangeListener.builder().versionStore(versions).build()
+        .credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_RESET, Instant.now());
+    test($view(Button.class).id(CONFIRM_TOTP_ID)).click();
+
+    assertEquals(List.of(SecondFactorLogin.CREDENTIAL_CHANGED), secondFactor.refusals);
+    assertFalse(secondFactor.navigated);
+    assertTrue(boundSubject().isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC020 control: without a change the second factor completes and the snapshot is the version of the password step")
+  void withoutChange_snapshotIsTheVersionOfThePasswordStep() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    versions.increment(new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of("alice")));
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    TwoFactorLoginView.answer = ALL_FACTORS;
+    navigate(TwoFactorLoginView.class);
+    submit("alice", PASSWORD);
+    TestSecondFactorView secondFactor = (TestSecondFactorView) getCurrentView();
+    secondFactor.selectFactor(ProofMethod.TOTP);
+
+    test($view(Button.class).id(CONFIRM_TOTP_ID)).click();
+
+    assertTrue(secondFactor.navigated, String.valueOf(secondFactor.refusals));
+    assertEquals(new JCustosVersion(1),
+        VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).orElseThrow().snapshot());
+  }
+
+  @Test
+  @DisplayName("SC020 refreshBoundSubject answering false ends the session instead of entering the application")
+  void refreshRefused_endsTheSession() {
+    TestSecondFactorView.refreshAnswer = false;
+    TwoFactorLoginView.answer = ALL_FACTORS;
+    navigate(TwoFactorLoginView.class);
+    submit("alice", PASSWORD);
+    TestSecondFactorView secondFactor = (TestSecondFactorView) getCurrentView();
+    secondFactor.selectFactor(ProofMethod.TOTP);
+
+    $view(Button.class).id(CONFIRM_TOTP_ID).click();
+
+    assertFalse(secondFactor.navigated, "the application must not be reached");
+    assertEquals(List.of(SecondFactorView.SUBJECT_REFRESH_REFUSED), secondFactor.refusals);
+    assertTrue(invalidations().contains(SecondFactorView.REASON_REFRESH_REFUSED), invalidations().toString());
+  }
+
+  /** SC020: a view whose hook raises the security version - a reset right after the check. */
+  @Route("test/sc020-raising-login")
+  public static class VersionRaisingLoginView extends TwoFactorLoginView {
+    static InMemoryJCustosVersionStore versions;
+
+    @Override protected LoginContinuation afterCredentialsVerified() {
+      versions.increment(new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of(username())));
+      return super.afterCredentialsVerified();
+    }
+  }
+
   /** A view written before 00.86.00: no hook. */
   @Route("test/s4a-plain-login")
   public static class PlainLoginView extends LoginView {
@@ -605,6 +703,7 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
    */
   @Route("test/s4a-second-factor")
   public static class TestSecondFactorView extends SecondFactorView {
+    static boolean refreshAnswer = true;
     boolean navigated;
     final List<String> rotations = new ArrayList<>();
     final List<String> refusals = new ArrayList<>();
@@ -641,6 +740,10 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     @Override protected void reactOnSecondFactorRefused(String code) {
       refusals.add(code);
       super.reactOnSecondFactorRefused(code);
+    }
+
+    @Override protected boolean refreshBoundSubject() {
+      return refreshAnswer;
     }
 
     @Override protected void onSessionRotated(String previousSessionId, String currentSessionId) {

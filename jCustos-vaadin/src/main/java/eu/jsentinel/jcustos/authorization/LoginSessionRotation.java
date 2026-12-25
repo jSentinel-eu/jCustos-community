@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.authorization;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
@@ -51,6 +52,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -271,14 +273,105 @@ public final class LoginSessionRotation {
    * @return what was done; never {@code null}
    */
   public static Outcome afterLogin(RotationHook hook) {
+    return afterLogin(hook, null);
+  }
+
+  /**
+   * Runs the post-login sequence and records {@code expected} as the security-version snapshot
+   * of the session (SC020, CWE-367, CWE-613).
+   *
+   * <p>The snapshot has to be the version the subject had <em>when its credentials were
+   * verified</em>. {@link #afterLogin(RotationHook)} reads the version only now, at the end of
+   * the login, so a password reset, a lockout or a revoked role between the check and this call
+   * becomes part of the new session and is never seen as drift. A caller that read the version
+   * earlier - {@link LoginView} right after {@link LoginView#checkCredentials()},
+   * {@link SecondFactorLogin} when the password step ended, the OAuth2 callback right after
+   * binding - passes it here. When the store holds a higher version by now, the first checked
+   * request of the session ends it with {@code SessionStale}.
+   *
+   * @param hook     receives the old and the new session id after a rotation; may be
+   *                 {@code null}
+   * @param expected the version read for the subject bound now, when its credentials were
+   *                 verified; {@code null} reads the current version, as
+   *                 {@link #afterLogin(RotationHook)} does
+   * @return what was done; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Outcome afterLogin(RotationHook hook, JCustosVersion expected) {
     // SB82 (CWE-863): every login starts without the facts of an earlier federated login
     VaadinFederatedLogin.clear();
     // S4a (CWE-384): a login that completes by any route ends a login waiting for its second
     // factor; SecondFactorLogin.complete has taken its own state before it gets here
     SecondFactorLogin.clear();
     Outcome outcome = rotateAndNotify(hook);
-    captureJCustosVersionSnapshot();
+    captureJCustosVersionSnapshot(expected);
     return outcome;
+  }
+
+  /**
+   * The security version of the subject bound right now (SC020): what a login path reads when
+   * the credentials were verified and passes to {@link #afterLogin(RotationHook, JCustosVersion)}
+   * later.
+   *
+   * @return the version; empty without a {@code JCustosVersionStore}, without a
+   *         {@code SubjectIdResolver}, without a bound subject, or when the store cannot be read
+   *         (logged) - {@code afterLogin} then reads the version itself, as before 00.87.00
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<JCustosVersion> securityVersionOfBoundSubject() {
+    return readVersionOfBoundSubject()
+        .fold(reading -> reading.map(VersionReading::version), failure -> Optional.empty());
+  }
+
+  /**
+   * SC020: the key and the version of a subject, read when its credentials were verified.
+   *
+   * @param key     the key the version was read under
+   * @param version the version the store held
+   */
+  record VersionReading(JCustosVersionKey key, JCustosVersion version) {
+    VersionReading {
+      Objects.requireNonNull(key, "key must not be null");
+      Objects.requireNonNull(version, "version must not be null");
+    }
+  }
+
+  /** SC020: failure code of a version read whose store, resolver or key failed. */
+  static final String VERSION_UNREADABLE = "login/version-unavailable";
+
+  /** SC020: {@link #readVersionOf(Object)} for the subject bound right now. */
+  static Result<Optional<VersionReading>, String> readVersionOfBoundSubject() {
+    Optional<Object> subject = CurrentSubject.current();
+    return subject.isEmpty() ? Result.success(Optional.empty()) : readVersionOf(subject.get());
+  }
+
+  /**
+   * SC020: reads the security version of {@code subject} under the key the snapshot uses -
+   * the registered resolver's tenant and id, never the identity-handle fallback.
+   *
+   * @return the reading; empty when drift detection is not configured (no store, no resolver);
+   *         {@link #VERSION_UNREADABLE} when the resolver or the store failed
+   */
+  static Result<Optional<VersionReading>, String> readVersionOf(Object subject) {
+    Objects.requireNonNull(subject, "subject must not be null");
+    try {
+      Optional<JCustosVersionStore> store = JCustosServiceResolver.findJCustosVersionStore();
+      Optional<SubjectIdResolver<Object>> resolver = JCustosServiceResolver.findSubjectIdResolver();
+      if (store.isEmpty() || resolver.isEmpty()) {
+        return Result.success(Optional.empty());
+      }
+      JCustosVersionKey key = new JCustosVersionKey(resolver.get().tenantFor(subject),
+          resolver.get().resolve(subject));
+      JCustosVersion version = store.get().current(key);
+      return Result.success(Optional.of(new VersionReading(key, version)));
+    } catch (RuntimeException readFailure) {
+      // the class only: the message may name the account
+      HasLogger.staticLogger().warn("The security version of a login could not be read: {}",
+          readFailure.getClass().getName());
+      return Result.failure(VERSION_UNREADABLE);
+    }
   }
 
   private static Outcome rotateAndNotify(RotationHook hook) {
@@ -621,8 +714,15 @@ public final class LoginSessionRotation {
    * Any exception thrown by the resolver, the store, or
    * {@link VaadinJCustosVersionContext#record} is swallowed —
    * snapshot capture must never block the login flow.
+   * <p>
+   * SC020 (CWE-367): with {@code expected} set the snapshot is that version, read when the
+   * credentials were verified, not the version the store holds now; a change in between is
+   * drift the next request finds.
+   *
+   * @param expected the version read when the credentials were verified; {@code null} reads
+   *                 the current one
    */
-  private static void captureJCustosVersionSnapshot() {
+  private static void captureJCustosVersionSnapshot(JCustosVersion expected) {
     try {
       Optional<JCustosVersionStore> storeOpt = JCustosServiceResolver.findJCustosVersionStore();
       if (storeOpt.isEmpty()) {
@@ -656,8 +756,9 @@ public final class LoginSessionRotation {
       SubjectIdResolver<Object> resolver = resolverOpt.get();
       SubjectId subjectId = resolver.resolve(subject);
       TenantId tenant = resolver.tenantFor(subject);
-      JCustosVersion snapshot = storeOpt.get()
-          .current(new JCustosVersionKey(tenant, subjectId));
+      JCustosVersion snapshot = expected != null
+          ? expected
+          : storeOpt.get().current(new JCustosVersionKey(tenant, subjectId));
       WrappedSession wrapped = session.getSession();
       String sessionId = wrapped == null ? null : wrapped.getId();
       // JS-SEC-117: the snapshot's id only labels the SessionStale event of a drift.

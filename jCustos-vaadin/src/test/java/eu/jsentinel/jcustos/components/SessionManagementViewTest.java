@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -58,6 +59,17 @@ class SessionManagementViewTest {
     return new SessionRecord(
         new SessionId(sid), subjectId, TenantId.DEFAULT,
         T0, T0, JCustosVersion.INITIAL, status);
+  }
+
+  /**
+   * An administrator is signed in, as on the route of an application: the default scope of the
+   * view (SC019) is the administrator's tenant, here {@link TenantId#DEFAULT}.
+   */
+  @BeforeEach
+  void signedInAdministrator() {
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    subjectStore.setCurrentSubject("admin", String.class);
+    SubjectStores.setSubjectStore(subjectStore);
   }
 
   @Test
@@ -179,6 +191,7 @@ class SessionManagementViewTest {
   @Test
   @DisplayName("guarded revoke: no resolvable subject → refused, store untouched, AccessDenied audited")
   void guardedRevokeRefusedWithoutSubject() {
+    SubjectStores.setSubjectStore(new InMemorySubjectStore());
     InMemorySessionStore store = new InMemorySessionStore();
     store.save(recordFor("s1", ALICE, SessionStatus.ACTIVE));
     RecordingAuditSink audit = new RecordingAuditSink();
@@ -228,8 +241,8 @@ class SessionManagementViewTest {
   }
 
   @Test
-  @DisplayName("two-argument constructor: empty requirement, revoke runs without any subject")
-  void unguardedRevokeRunsWithoutSubject() {
+  @DisplayName("two-argument constructor: empty requirement, revoke runs for the signed-in administrator's tenant")
+  void unguardedRevokeRunsForTheTenant() {
     InMemorySessionStore store = new InMemorySessionStore();
     SessionRecord record = recordFor("s1", ALICE, SessionStatus.ACTIVE);
     store.save(record);
@@ -239,5 +252,24 @@ class SessionManagementViewTest {
     assertTrue(view.requirement().isEmpty());
     assertTrue(view.revokeIfAllowed(record));
     assertEquals(List.of(record), revoked);
+  }
+
+  @Test
+  @DisplayName("SC019 two-argument constructor without any subject: no tenant, so no rows and no revoke; until 00.86.00 it revoked")
+  void unguardedRevokeWithoutSubjectIsRefused() {
+    SubjectStores.setSubjectStore(new InMemorySubjectStore());
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    InMemorySessionStore store = new InMemorySessionStore();
+    SessionRecord record = recordFor("s1", ALICE, SessionStatus.ACTIVE);
+    store.save(record);
+    List<SessionRecord> revoked = new ArrayList<>();
+    SessionManagementView view = new SessionManagementView(store, revoked::add);
+
+    assertEquals(0, view.grid().getListDataView().getItemCount());
+    assertFalse(view.revokeIfAllowed(record));
+    assertTrue(revoked.isEmpty());
+    assertEquals(SessionManagementView.REASON_TENANT_MISMATCH,
+        audit.single(AccessDenied.class).reason());
   }
 }

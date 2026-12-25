@@ -175,6 +175,20 @@ final class EclipseStoreSessionStore implements SessionStore, HasLogger {
   }
 
   @Override
+  public List<SessionRecord> findByTenant(TenantId tenant) {
+    requireNonNull(tenant, "tenant must not be null");
+    return storage.read(() -> {
+      List<SessionRecord> result = new ArrayList<>();
+      for (SessionRecord record : storage.tables().sessions.values()) {
+        if (record.tenant().equals(tenant)) {
+          result.add(record);
+        }
+      }
+      return List.copyOf(result);
+    });
+  }
+
+  @Override
   public List<SessionRecord> findAll() {
     return storage.read(() -> {
       List<SessionRecord> result = new ArrayList<>(storage.tables().sessions.size());

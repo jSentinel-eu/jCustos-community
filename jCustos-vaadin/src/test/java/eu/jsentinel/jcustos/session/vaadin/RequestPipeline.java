@@ -41,6 +41,7 @@ import com.vaadin.flow.server.VaadinServletResponse;
 import com.vaadin.flow.server.VaadinServletService;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.WrappedHttpSession;
+import com.vaadin.flow.server.communication.ServerRpcHandler;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.WriteListener;
 import jakarta.servlet.http.HttpSession;
@@ -212,6 +213,40 @@ final class RequestPipeline implements AutoCloseable {
     return fire(ui, "ui-poll");
   }
 
+  /**
+   * SC018: the RPC invocation of a trusted user-input event ({@code pointerdown},
+   * {@code keydown}, {@code input}) on the root element of {@code tab} - what the browser sends
+   * when the listener's {@code event.isTrusted} filter matched.
+   */
+  static String inputRpc(UI tab, String type) {
+    return "{\"type\":\"event\",\"node\":" + tab.getElement().getNode().getId() + ",\"event\":\""
+        + type + "\",\"data\":{\"event.isTrusted\":true}}";
+  }
+
+  /** The RPC invocation of a DOM event without event data for {@code component}. */
+  static String eventRpc(Component component, String eventName) {
+    return "{\"type\":\"event\",\"node\":" + component.getElement().getNode().getId() + ",\"event\":\""
+        + eventName + "\",\"data\":{}}";
+  }
+
+  /** SC018: sends a trusted user-input event on the pipeline's UI as its own UIDL request. */
+  Exchange input(String type) {
+    return uidl(ui, inputRpc(ui, type));
+  }
+
+  /** As {@link #input(String)}, for {@code tab}. */
+  Exchange input(UI tab, String type) {
+    return uidl(tab, inputRpc(tab, type));
+  }
+
+  /**
+   * SC018: what a click of a person sends - the {@code pointerdown} the input listener
+   * receives and the component's own event - in one UIDL request.
+   */
+  Exchange interact(Component component, String eventName) {
+    return uidl(ui, inputRpc(ui, "pointerdown") + "," + eventRpc(component, eventName));
+  }
+
   /** Sends one UIDL request with the given RPC invocation through {@code handleRequest}. */
   Exchange uidl(String rpcJson) {
     return uidl(ui, rpcJson);
@@ -308,7 +343,19 @@ final class RequestPipeline implements AutoCloseable {
    * push handler would still have found a session to execute it in.
    */
   PushOutcome pushMessage() {
+    return pushMessage(null);
+  }
+
+  /**
+   * SC018: as {@link #pushMessage()}, and when the push handler finds the session, it executes
+   * {@code rpcJson} the way {@code PushHandler.receiveCallback} does: under the session lock,
+   * through Vaadin's {@code ServerRpcHandler}. {@code null} sends no invocation.
+   */
+  PushOutcome pushMessage(String rpcJson) {
     reacquireLock();
+    String message = rpcJson == null ? null : "{\"csrfToken\":\"" + ui.getCsrfToken() + "\",\"rpc\":["
+        + rpcJson + "],\"syncId\":" + ui.getInternals().getServerSyncId() + ",\"clientId\":"
+        + (ui.getInternals().getLastProcessedClientToServerId() + 1) + "}";
     BodyRequest raw = new BodyRequest(httpSession, "POST", "");
     raw.setParameter("v-r", "push");
     raw.setParameter("v-uiId", String.valueOf(ui.getUIId()));
@@ -326,6 +373,15 @@ final class RequestPipeline implements AutoCloseable {
           found = null;
         }
         sessionFound.set(found != null);
+        if (found != null && message != null) {
+          found.lock();
+          try {
+            UI target = service.findUI(request);
+            new ServerRpcHandler().handleRpc(target, message, request);
+          } finally {
+            found.unlock();
+          }
+        }
       } catch (Throwable t) {
         failure.set(t);
       } finally {

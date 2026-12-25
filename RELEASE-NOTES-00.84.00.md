@@ -1412,6 +1412,12 @@ own attribute; an automatic poll (`UI.setPollInterval`) restores the previous va
 view no longer keeps an unattended session alive, and `getLastRequestTimestamp()` is no longer
 consulted.
 
+> **Correction (00.87.00, SC018):** the promise held for the poll itself only. The
+> `confirmUpdate` acknowledgement a `Grid`, `TreeGrid`, `ComboBox` or `VirtualList` sends after
+> a refresh triggered by the poll - or by a push - still counted as activity, so a view that
+> refreshed a grid kept an unattended session alive until its absolute lifetime. Since 00.87.00
+> only navigation and trusted user input count.
+
 Both listeners are also `VaadinRequestInterceptor`s, which is the only hook Vaadin calls for
 messages sent over a WebSocket-only push channel;
 `JCustosVersionEnforcerListener.register(ServiceInitEvent)` wires all three entry points, and a

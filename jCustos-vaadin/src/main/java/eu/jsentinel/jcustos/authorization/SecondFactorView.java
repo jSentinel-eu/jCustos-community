@@ -40,6 +40,7 @@ import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.totp.service.TotpVerificationService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryRedemption;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor;
@@ -121,6 +122,24 @@ public abstract class SecondFactorView
   public static final String NOT_AVAILABLE_ID = "secondfactor-not-available";
   /** Test ID of the cancel button. */
   public static final String BTN_CANCEL_ID = "secondfactor-btn-cancel";
+
+  /**
+   * Code passed to {@link #reactOnSecondFactorRefused(String)} when
+   * {@link #refreshBoundSubject()} refused the completed login (SC020).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SUBJECT_REFRESH_REFUSED = "second-factor/subject-refresh-refused";
+
+  /**
+   * Reason of the {@code SessionInvalidated} event when {@link #refreshBoundSubject()} refused
+   * the completed login (SC020).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_REFRESH_REFUSED = "SubjectRefreshRefused";
 
   /** Translation key of the title; fallback "Second factor". */
   public static final String KEY_TITLE = "jcustos.webauthn.second-factor.title";
@@ -342,6 +361,12 @@ public abstract class SecondFactorView
         : SecondFactorLogin.complete(shown, proof, this::onSessionRotated);
     if (completed.isSuccess()) {
       logger().info("Login was completed with its second factor");
+      if (!refreshAfterCompletion()) {
+        // SC020: the application could not establish the current state of the subject
+        VaadinSessionRevocation.endCurrentSession(REASON_REFRESH_REFUSED);
+        react(SUBJECT_REFRESH_REFUSED);
+        return Result.failure(SUBJECT_REFRESH_REFUSED);
+      }
       if (rememberMeRequested) {
         LoginView.runRememberMeHook(completed.getOrThrow().subject(), this::onRememberMe);
       }
@@ -413,6 +438,42 @@ public abstract class SecondFactorView
     return counted;
   }
 
+  /** Asks {@link #refreshBoundSubject()}; an exception counts as {@code false} (fail closed). */
+  private boolean refreshAfterCompletion() {
+    try {
+      return refreshBoundSubject();
+    } catch (RuntimeException refreshFailure) {
+      logger().warn("refreshBoundSubject failed with {}; the session is ended",
+          refreshFailure.getClass().getName());
+      return false;
+    }
+  }
+
+  /**
+   * Called once after the second factor completed the login - session id rotated, proofs
+   * recorded - and before {@link #onRememberMe(SubjectId)} and {@link #navigateToApp()} (SC020,
+   * CWE-613). The subject bound now is the object the password step bound, up to
+   * {@link SecondFactorLogin#MAX_TIMEOUT} earlier. An application whose subject object carries
+   * roles or other account state - an {@code AuthorizationService} that reads the roles from the
+   * object - reloads it here and binds the fresh one, as the demo {@code MyLoginView} of
+   * {@code demo-jcustos-vaadin-hardening} does after a login without a second factor (SB40).
+   * Answer {@code false} when the account can no longer sign in; the session is then ended
+   * ({@code SessionInvalidated} with {@value #REASON_REFRESH_REFUSED}) and
+   * {@link #reactOnSecondFactorRefused(String)} receives {@value #SUBJECT_REFRESH_REFUSED}. An
+   * exception counts as {@code false}.
+   * <p>
+   * The hook does not replace the version check of {@link SecondFactorLogin#complete}: that one
+   * also refuses a login whose password was changed meanwhile, which a reloaded subject object
+   * does not show. The default does nothing and answers {@code true}.
+   *
+   * @return {@code true} to let the login go on
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected boolean refreshBoundSubject() {
+    return true;
+  }
+
   /** Drops the pending login and returns to the login view. */
   private void cancel() {
     SecondFactorLogin.abandon();
@@ -435,9 +496,12 @@ public abstract class SecondFactorView
    * Called when the second factor did not complete the login, with the code of
    * {@link SecondFactorLogin}: {@link SecondFactorLogin#NOT_PENDING},
    * {@link SecondFactorLogin#PENDING_MISMATCH}, {@link SecondFactorLogin#FACTOR_NOT_OFFERED}, {@link SecondFactorLogin#BINDING_FAILED},
-   * {@link SecondFactorLogin#ROTATION_FAILED} (the session has been ended) or
-   * {@link SecondFactorLogin#TOO_MANY_FAILURES}. No subject is bound. The default returns to
-   * the login view.
+   * {@link SecondFactorLogin#ROTATION_FAILED} (the session has been ended),
+   * {@link SecondFactorLogin#TOO_MANY_FAILURES}, {@link SecondFactorLogin#CREDENTIAL_CHANGED} (the
+   * password, the lock state or the roles of the account changed after the password step;
+   * since 00.87.00), {@link SecondFactorLogin#VERSION_UNAVAILABLE} (since 00.87.00), or
+   * {@link #SUBJECT_REFRESH_REFUSED} (the session has been ended; since 00.87.00). No subject is
+   * bound. The default returns to the login view.
    *
    * @param code the code; non-null
    */

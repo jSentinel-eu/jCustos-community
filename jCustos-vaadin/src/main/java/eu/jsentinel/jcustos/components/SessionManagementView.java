@@ -20,7 +20,9 @@ import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import com.svenruppert.dependencies.core.logger.HasLogger;
@@ -40,6 +42,8 @@ import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Consumer;
@@ -49,7 +53,8 @@ import static java.util.Objects.requireNonNull;
 /**
  * Reusable session-management UI for security administrators.
  * <p>
- * Renders every persisted {@link SessionRecord} from the supplied
+ * Renders the persisted {@link SessionRecord}s of its
+ * {@link SessionManagementScope scope} from the supplied
  * {@link SessionStore} as a {@link Grid} row showing tenant,
  * subject, the {@link SessionRef reference} of the session id (never
  * the id itself, JS-SEC-117), status, created-at, last-activity-at, and
@@ -70,6 +75,23 @@ import static java.util.Objects.requireNonNull;
  * session" is the session of whoever clicks, so it logs the administrator
  * out and audits the logout under the target's subject id.
  *
+ * <p><strong>Whose sessions (SC019, CWE-639, since 00.87.00).</strong> Every
+ * constructor without a {@link SessionManagementScope} limits the view to
+ * {@link SessionManagementScope#currentTenant()}: the grid lists
+ * {@link SessionStore#findByTenant(TenantId)} of the signed-in
+ * administrator's tenant, and {@link #revokeIfAllowed(SessionRecord)}
+ * re-reads the record from the store and refuses one of another tenant. When
+ * no tenant can be resolved the grid stays empty, a notice says so and every
+ * revoke is refused. An operator view that manages every tenant passes
+ * {@link SessionManagementScope#allTenants()} to the four-argument
+ * constructor. Until 00.86.00 every view listed and revoked the sessions of
+ * every tenant. The grid lists the {@code ACTIVE} records first, then the
+ * {@code EXPIRED} and last the {@code REVOKED} ones, each group newest first
+ * ({@link #LISTING_ORDER}), and at most {@link #MAX_LISTED_SESSIONS} of them; a
+ * notice says when more exist. The live sessions an administrator has to revoke
+ * during an incident therefore stay listed when terminal records within the
+ * store's retention fill the rest.
+ *
  * <p>Apps integrate by subclassing, annotating with
  * {@code @Route(...)} and the desired permission annotation:
  * <pre>{@code
@@ -86,7 +108,13 @@ import static java.util.Objects.requireNonNull;
  * snapshots the store on construction and on every
  * {@link #refresh()} call. Apps that want auto-refresh can wire a
  * polling timer via {@code UI.setPollInterval(...)} and call
- * {@code refresh()} from a {@code PollEvent} listener.
+ * {@code refresh()} from a {@code PollEvent} listener. Such a refresh does
+ * not extend the administrator's session (SC018, CWE-613, since 00.87.00):
+ * neither the poll nor the {@code confirmUpdate} acknowledgement the grid
+ * sends after every refresh counts as activity, so an unattended view still
+ * runs into the idle timeout of the {@code SessionPolicy}. Until 00.86.00
+ * the acknowledgement did count, and a self-refreshing view kept the session
+ * alive until its absolute lifetime.
  *
  * <p><strong>Who may revoke (JS-SEC-068, CWE-306).</strong> A hidden
  * or disabled button is not a security boundary: the Revoke handler
@@ -120,6 +148,50 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   static final String REASON_REQUIREMENT_NOT_MET = "session-management:requirement-not-met";
 
   /**
+   * Audit reason when a revoke is refused because the stored record is missing, belongs to
+   * another tenant than the administrator's, or no tenant can be resolved (SC019).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_TENANT_MISMATCH = "session-management:tenant-mismatch";
+
+  /**
+   * Reason a tenant-scoped view or route is refused when the administrator's tenant cannot be
+   * resolved (SC019); the {@code /session-management} route of {@code jCustos-dx-vaadin}
+   * forbids the navigation with it.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_TENANT_UNRESOLVED = "session-management:tenant-unresolved";
+
+  /**
+   * The most records the grid lists (SC019), in {@link #LISTING_ORDER}; as
+   * {@code LockoutManagementView} limits its list.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_LISTED_SESSIONS = 500;
+
+  /**
+   * The order of the grid (SC019), applied before {@link #MAX_LISTED_SESSIONS} cuts the list:
+   * {@code ACTIVE} first, then {@code EXPIRED} (still revocable, the session behind it may be
+   * live), then {@code REVOKED}; within each status the newest {@code createdAt} first, the
+   * session id as tie-breaker. A store lists in insertion order - the oldest first - and keeps
+   * terminal records for its retention, so cutting that order would hide the newest live
+   * sessions once a tenant holds more than {@link #MAX_LISTED_SESSIONS} records.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Comparator<SessionRecord> LISTING_ORDER =
+      Comparator.comparingInt((SessionRecord r) -> statusRank(r.status()))
+          .thenComparing(SessionRecord::createdAt, Comparator.reverseOrder())
+          .thenComparing(r -> r.sessionId().value());
+
+  /**
    * Translation key of the heading; fallback "Active Sessions".
    *
    * @since 00.87.00
@@ -134,6 +206,33 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    */
   @ExperimentalJCustosApi
   public static final String KEY_DESCRIPTION = "jcustos.sessions.description";
+  /**
+   * Translation key of the explanation below the heading of a view limited to the
+   * administrator's tenant (SC019) - the default scope; fallback the English paragraph that
+   * begins "Sessions of your tenant.". {@link #KEY_DESCRIPTION} is the explanation of a view
+   * over every tenant.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_DESCRIPTION_TENANT = "jcustos.sessions.description.tenant";
+  /**
+   * Translation key of the notice of a tenant-scoped view whose tenant cannot be resolved
+   * (SC019); fallback "Your tenant could not be determined, so no sessions are listed.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_TENANT_UNRESOLVED = "jcustos.sessions.tenant-unresolved";
+  /**
+   * Translation key of the notice shown when more records exist than the grid lists (SC019);
+   * one parameter, {@link #MAX_LISTED_SESSIONS}; fallback "Only {0} sessions are listed: the
+   * active ones first, the newest first.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_TRUNCATED = "jcustos.sessions.truncated";
   /**
    * Translation key of the tenant column header; fallback "Tenant".
    *
@@ -212,10 +311,17 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   private static final String FALLBACK_TITLE = "Active Sessions";
   // JS-SEC-131 (CWE-613): the text promises only what the view itself guarantees - it hands
   // the session to the revoke handler; the handler ends it.
+  private static final String REVOKE_EXPLANATION = " Revoke hands the selected session to the "
+      + "configured revoke handler. The handler of the session-management route ends "
+      + "the session at once on this server and on its next request on any other.";
   private static final String FALLBACK_DESCRIPTION =
-      "Inventory of every persisted session. Revoke hands the selected session to the "
-          + "configured revoke handler. The handler of the session-management route ends "
-          + "the session at once on this server and on its next request on any other.";
+      "Inventory of every persisted session of every tenant." + REVOKE_EXPLANATION;
+  private static final String FALLBACK_DESCRIPTION_TENANT =
+      "Sessions of your tenant." + REVOKE_EXPLANATION;
+  private static final String FALLBACK_TENANT_UNRESOLVED =
+      "Your tenant could not be determined, so no sessions are listed.";
+  private static final String FALLBACK_TRUNCATED =
+      "Only {0} sessions are listed: the active ones first, the newest first.";
   private static final String FALLBACK_COLUMN_TENANT = "Tenant";
   private static final String FALLBACK_COLUMN_SUBJECT = "Subject";
   private static final String FALLBACK_COLUMN_SESSION_ID = "Session id";
@@ -229,9 +335,12 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   private final SessionStore sessionStore;
   private final Consumer<SessionRecord> revoke;
   private final Requirement requirement;
+  private final SessionManagementScope scope;
   private final Grid<SessionRecord> grid;
   private final Title title = new Title();
   private final Paragraph description = new Paragraph();
+  private final Paragraph notice = new Paragraph();
+  private Notice shownNotice = Notice.NONE;
   private Grid.Column<SessionRecord> tenantColumn;
   private Grid.Column<SessionRecord> subjectColumn;
   private Grid.Column<SessionRecord> sessionIdColumn;
@@ -242,8 +351,9 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   private Grid.Column<SessionRecord> actionColumn;
 
   /**
-   * Creates a view without a view-level revoke guard. Protect the
-   * route with a security annotation.
+   * Creates a view without a view-level revoke guard, limited to the
+   * administrator's tenant ({@link SessionManagementScope#currentTenant()},
+   * since 00.87.00). Protect the route with a security annotation.
    *
    * @param sessionStore source of session records; non-null
    * @param revoke       callback invoked when an admin clicks
@@ -260,7 +370,9 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
 
   /**
    * Creates a view whose Revoke handler re-checks {@code requirement}
-   * against the current subject before it revokes (JS-SEC-068).
+   * against the current subject before it revokes (JS-SEC-068), limited to
+   * the administrator's tenant ({@link SessionManagementScope#currentTenant()},
+   * since 00.87.00).
    *
    * @param sessionStore source of session records; non-null
    * @param revoke       callback invoked when an admitted admin clicks
@@ -273,9 +385,34 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   public SessionManagementView(SessionStore sessionStore,
                                Consumer<SessionRecord> revoke,
                                Requirement requirement) {
+    this(sessionStore, revoke, requirement, SessionManagementScope.currentTenant());
+  }
+
+  /**
+   * Creates a view over the sessions of {@code scope} whose Revoke handler
+   * re-checks {@code requirement} and the tenant of the stored record before
+   * it revokes (JS-SEC-068, SC019).
+   *
+   * @param sessionStore source of session records; non-null
+   * @param revoke       callback invoked when an admitted admin clicks
+   *                     Revoke on a row of the scope; non-null. In a tenant
+   *                     scope it receives the record as stored, not the
+   *                     grid's copy
+   * @param requirement  roles and permissions a subject must hold to
+   *                     revoke; non-null, {@link Requirement#none()}
+   *                     disables the role guard, never the tenant check
+   * @param scope        whose sessions the view lists and may revoke;
+   *                     non-null
+   * @since 00.87.00 (experimental, as the view)
+   */
+  public SessionManagementView(SessionStore sessionStore,
+                               Consumer<SessionRecord> revoke,
+                               Requirement requirement,
+                               SessionManagementScope scope) {
     this.sessionStore = requireNonNull(sessionStore, "sessionStore must not be null");
     this.revoke = requireNonNull(revoke, "revoke must not be null");
     this.requirement = requireNonNull(requirement, "requirement must not be null");
+    this.scope = requireNonNull(scope, "scope must not be null");
     this.grid = buildGrid();
 
     VerticalLayout root = getContent();
@@ -283,6 +420,9 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
     root.setSizeFull();
     root.add(title, description);
     root.add(grid);
+    notice.addClassName("session-management-notice");
+    notice.setVisible(false);
+    root.add(notice);
     applyTexts();
 
     refresh();
@@ -295,7 +435,10 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
    */
   private void applyTexts() {
     title.setText(tr(KEY_TITLE, FALLBACK_TITLE));
-    description.setText(tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION));
+    description.setText(scope.isAllTenants()
+        ? tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION)
+        : tr(KEY_DESCRIPTION_TENANT, FALLBACK_DESCRIPTION_TENANT));
+    applyNotice();
     tenantColumn.setHeader(tr(KEY_COLUMN_TENANT, FALLBACK_COLUMN_TENANT));
     subjectColumn.setHeader(tr(KEY_COLUMN_SUBJECT, FALLBACK_COLUMN_SUBJECT));
     sessionIdColumn.setHeader(tr(KEY_COLUMN_SESSION_ID, FALLBACK_COLUMN_SESSION_ID));
@@ -308,6 +451,19 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
 
   private String tr(String key, String fallback) {
     return VaadinTranslations.tr(this, key, fallback);
+  }
+
+  /** The notice below the grid, if any. */
+  private enum Notice { NONE, TENANT_UNRESOLVED, TRUNCATED }
+
+  private void applyNotice() {
+    notice.setText(switch (shownNotice) {
+      case NONE -> "";
+      case TENANT_UNRESOLVED -> tr(KEY_TENANT_UNRESOLVED, FALLBACK_TENANT_UNRESOLVED);
+      case TRUNCATED -> VaadinTranslations.tr(this, KEY_TRUNCATED, FALLBACK_TRUNCATED,
+          MAX_LISTED_SESSIONS);
+    });
+    notice.setVisible(shownNotice != Notice.NONE);
   }
 
   /**
@@ -385,23 +541,51 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
           .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
           .orElse(false);
       if (!allowed) {
-        auditRefusedRevoke();
+        auditRefusedRevoke(REASON_REQUIREMENT_NOT_MET, record);
         return false;
       }
     }
-    revoke.accept(record);
+    if (scope.isAllTenants()) {
+      revoke.accept(record);
+      return true;
+    }
+    // SC019 (CWE-639): the tenant of the record as stored decides, not the grid's copy
+    Optional<TenantId> tenant = scope.tenant();
+    Optional<SessionRecord> stored = tenant.isEmpty()
+        ? Optional.empty()
+        : sessionStore.findById(record.sessionId());
+    if (stored.isEmpty() || !stored.get().tenant().equals(tenant.get())) {
+      auditRefusedRevoke(REASON_TENANT_MISMATCH, record);
+      return false;
+    }
+    revoke.accept(stored.get());
     return true;
   }
 
-  private void auditRefusedRevoke() {
+  /**
+   * Audits a refused revoke under the acting subject (SL216, since 00.87.00; {@code null} when
+   * nobody is signed in). The reference of the target session goes to the WARN line only:
+   * {@code AccessDenied} has no field for it, and its route stays {@code session-management}.
+   */
+  private void auditRefusedRevoke(String reason, SessionRecord target) {
+    String actor = VaadinAuthenticationAssurance.boundSubject()
+        .map(bound -> bound.subject().value())
+        .orElse(null);
+    logger().warn("session-management: revoke of session {} refused: {}",
+        SessionRef.of(target.sessionId().value()), reason);
     try {
       JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      sink.publish(new AccessDenied(
-          Instant.now(Clock.systemUTC()), null, AUDIT_ROUTE, REASON_REQUIREMENT_NOT_MET));
+      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE, reason));
     } catch (RuntimeException auditFailure) {
       logger().warn("session-management: AccessDenied audit for a refused revoke failed: {}",
-          auditFailure.toString());
+          auditFailure.getClass().getName());
     }
+  }
+
+  /** @return whose sessions the view lists and may revoke */
+  @ExperimentalJCustosApi
+  public final SessionManagementScope scope() {
+    return scope;
   }
 
   /** @return the requirement the Revoke guard enforces; empty when none */
@@ -410,12 +594,51 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   }
 
   /**
-   * Re-reads {@link SessionStore#findAll()} and rebinds the grid.
+   * Re-reads the sessions of the scope and rebinds the grid:
+   * {@link SessionStore#findByTenant(TenantId)} of the administrator's
+   * tenant, or {@link SessionStore#findAll()} for
+   * {@link SessionManagementScope#allTenants()}; sorted by
+   * {@link #LISTING_ORDER} and cut to at most
+   * {@link #MAX_LISTED_SESSIONS} records. A tenant scope whose tenant
+   * cannot be resolved shows an empty grid and a notice (SC019).
    * Apps call this after a known mutation (e.g. from an external
    * audit event) to keep the view current.
    */
   public final void refresh() {
-    grid.setItems(sessionStore.findAll());
+    List<SessionRecord> records;
+    if (scope.isAllTenants()) {
+      records = sessionStore.findAll();
+      shownNotice = Notice.NONE;
+    } else {
+      Optional<TenantId> tenant = scope.tenant();
+      if (tenant.isEmpty()) {
+        logger().warn("session-management: the administrator's tenant cannot be resolved;"
+            + " no sessions are listed");
+        records = List.of();
+        shownNotice = Notice.TENANT_UNRESOLVED;
+      } else {
+        records = sessionStore.findByTenant(tenant.get());
+        shownNotice = Notice.NONE;
+      }
+    }
+    // SC019 (CWE-639): sort before the cut - the store lists the oldest first, and the newest
+    // ACTIVE sessions must stay visible and revocable when terminal records fill the store
+    records = records.stream().sorted(LISTING_ORDER).toList();
+    if (records.size() > MAX_LISTED_SESSIONS) {
+      records = records.subList(0, MAX_LISTED_SESSIONS);
+      shownNotice = Notice.TRUNCATED;
+    }
+    grid.setItems(records);
+    applyNotice();
+  }
+
+  /** The position of {@code status} in {@link #LISTING_ORDER}. */
+  private static int statusRank(SessionStatus status) {
+    return switch (status) {
+      case ACTIVE -> 0;
+      case EXPIRED -> 1;
+      case REVOKED -> 2;
+    };
   }
 
   /** @return the grid the view renders — exposed for tests */

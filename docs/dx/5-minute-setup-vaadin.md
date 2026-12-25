@@ -366,7 +366,10 @@ text the view showed before 00.87.00, so an application without translations see
 | Key | English fallback | Where |
 |---|---|---|
 | `jcustos.sessions.title` | Active Sessions | heading of the view |
-| `jcustos.sessions.description` | Inventory of every persisted session. Revoke hands ... | explanation below the heading |
+| `jcustos.sessions.description.tenant` | Sessions of your tenant. Revoke hands ... | explanation below the heading of a view limited to the administrator's tenant - the default (SC019) |
+| `jcustos.sessions.description` | Inventory of every persisted session of every tenant. Revoke hands ... | explanation below the heading of a view over every tenant (`SessionManagementScope.allTenants()`) |
+| `jcustos.sessions.tenant-unresolved` | Your tenant could not be determined, so no sessions are listed. | notice below the grid when the administrator's tenant cannot be resolved (SC019) |
+| `jcustos.sessions.truncated` | Only {0} sessions are listed: the active ones first, the newest first. | notice below the grid when more than `MAX_LISTED_SESSIONS` (500) records exist; `{0}` is that number. The grid sorts before it cuts (`LISTING_ORDER`): `ACTIVE`, then `EXPIRED`, then `REVOKED`, each newest first (SC019) |
 | `jcustos.sessions.column.tenant` | Tenant | column header |
 | `jcustos.sessions.column.subject` | Subject | column header |
 | `jcustos.sessions.column.session-id` | Session id | column header; the column shows the `SessionRef` reference, never the session id |
@@ -378,7 +381,7 @@ text the view showed before 00.87.00, so an application without translations see
 | `jcustos.sessions.revoke` | Revoke | caption of the Revoke button of each row |
 | `jcustos.sessions.status.active` / `.expired` / `.revoked` | ACTIVE / EXPIRED / REVOKED | status names in the status column |
 
-None takes a parameter. The keys are the constants `SessionManagementView.KEY_*`
+Only `jcustos.sessions.truncated` takes a parameter. The keys are the constants `SessionManagementView.KEY_*`
 (`KEY_STATUS_PREFIX` for the status names). The view follows `UI.setLocale(...)`: headers, status
 names and the Revoke captions are translated again. Tenant, subject, session reference,
 timestamps and version are data and stay untranslated.
@@ -1193,6 +1196,32 @@ The parameterless `.sessionManagementView()` is deprecated; it leaves the
 route closed to everyone and reports
 `session-management-view-without-requirement` (an error in PRODUCTION and
 STRICT, JS-SEC-068).
+
+Since 00.87.00 the route shows and revokes the sessions of the signed-in
+administrator's tenant only (SC019, CWE-639): the grid reads
+`SessionStore.findByTenant(tenant)` with the tenant the registered
+`SubjectIdResolver` names for the administrator, and a Revoke is refused
+(`AccessDenied`, reason `session-management:tenant-mismatch`) unless the
+record as stored belongs to that tenant. When the tenant cannot be resolved
+the navigation is refused with `session-management:tenant-unresolved`. In a
+single-tenant application every record and every administrator carry
+`TenantId.DEFAULT`, so nothing visible changes. An operator who manages
+every tenant opts in explicitly, and the bootstrap reports it as the
+WARNING `session-management-view-all-tenants`:
+
+```java
+VaadinSecurity.bootstrap()
+    .sessions(s -> s.storeBacked(sessionStore))
+    .sessionManagementView(
+        SecuredVisibility.Requirement.permission(new PermissionName("admin:sessions")),
+        SessionManagementScope.allTenants())
+    .install();
+```
+
+An own subclass of `SessionManagementView` takes the scope as the fourth
+constructor argument; the two- and three-argument constructors use
+`SessionManagementScope.currentTenant()`, and `SessionManagementScope.of(...)`
+takes the tenant from the application's own lookup.
 
 ## 6. Programmatic health (V00.74.10)
 

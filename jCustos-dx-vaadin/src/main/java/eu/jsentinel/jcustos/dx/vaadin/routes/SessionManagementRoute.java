@@ -35,10 +35,16 @@ import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
  * (STRICT throws, PRODUCTION warns).
  *
  * <p><strong>Revoke (JS-SEC-131, CWE-613).</strong> Unless the bootstrap
- * published its own handler, Revoke removes the record from the store
- * and ends the live session: at once on this node, on the next request
- * on any other node that reads the same store. It never touches the
- * session of the administrator who clicks.
+ * published its own handler, Revoke marks the record {@code REVOKED} in
+ * the store and ends the live session: at once on this node, on the next
+ * request on any other node that reads the same store. It never touches
+ * the session of the administrator who clicks.
+ *
+ * <p><strong>Scope (SC019, CWE-639).</strong> The route shows and revokes
+ * the sessions of the scope the bootstrap published - by default the
+ * signed-in administrator's tenant; an operator route over every tenant
+ * is published with
+ * {@code sessionManagementView(requirement, SessionManagementScope.allTenants())}.
  *
  * <p><strong>Access (JS-SEC-068, CWE-306).</strong> The route is
  * protected by {@link SessionManagementAccess}: a subject must hold
@@ -76,6 +82,8 @@ public class SessionManagementRoute extends SessionManagementView {
         SessionManagementContext.revoke(),
         // JS-SEC-068 (CWE-306): the same requirement guards navigation
         // (via @ProtectedBy) and every Revoke click on the server.
-        SessionManagementContext.requirement().orElseGet(Requirement::none));
+        SessionManagementContext.requirement().orElseGet(Requirement::none),
+        // SC019 (CWE-639): whose sessions the route lists and revokes
+        SessionManagementContext.scope());
   }
 }

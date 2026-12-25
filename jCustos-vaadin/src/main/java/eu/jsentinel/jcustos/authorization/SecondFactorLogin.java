@@ -35,6 +35,8 @@ import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 
 import java.io.Serial;
@@ -58,20 +60,35 @@ import java.util.Set;
  * {@link LoginContinuation.SecondFactorRequired}: the subject the credential check bound - and a
  * token credential it bound - are moved out of the subject store into the pending state, and
  * the session is anonymous again. No session id is rotated, no {@code SessionPolicy} observes
- * a login, no security-version snapshot is taken and no proof is recorded. A form that does not
- * extend {@code LoginView} calls the method the same way, with the subject still bound.
+ * a login, no security-version snapshot is taken and no proof is recorded. The security version
+ * the account has at this moment <em>is</em> read and held with the pending login (SC020, since
+ * 00.87.00), when a {@code JCustosVersionStore} and a {@code SubjectIdResolver} are registered;
+ * a store that cannot be read refuses the login with {@value #VERSION_UNAVAILABLE}. A form that
+ * does not extend {@code LoginView} calls the method the same way, with the subject still bound.
  *
  * <p><strong>Complete.</strong> The factor adapters (security key, TOTP, recovery code) verify
  * the factor against the account of the {@link PendingSecondFactor} they were handed and call
  * {@link #complete(PendingSecondFactor, AuthenticationProof, LoginSessionRotation.RotationHook)}
  * with that same state: the state is taken (it is single-use), it must be the login the factor
- * was verified for, the subject and the token credential are bound again,
- * and {@link LoginSessionRotation#afterLogin(LoginSessionRotation.RotationHook)} runs the
- * post-login sequence - the session id rotation and everything after it happen only now. A
+ * was verified for, the security version of the account must still be the one held since the
+ * password step, the subject and the token credential are bound again,
+ * and {@link LoginSessionRotation#afterLogin(LoginSessionRotation.RotationHook, JCustosVersion)}
+ * runs the post-login sequence with the held version as the session's snapshot - the session id
+ * rotation and everything after it happen only now. A
  * session id that cannot be rotated ends the session, as for a login without a second factor
  * (XR09-2, CWE-384). After the rotation the proofs {@link ProofMethod#PASSWORD} (dated when the
  * password was verified) and the second factor are recorded with
  * {@link VaadinAuthenticationAssurance}, which does nothing without a configured store.
+ *
+ * <p><strong>Changes while the second factor is pending (SC020, CWE-367, CWE-613).</strong> A
+ * password change or reset, a lockout, a deactivation or a revoked role raises the security
+ * version of the account. When that happens between the password step and the second factor,
+ * {@code complete} binds nothing and answers {@value #CREDENTIAL_CHANGED}; the attempt is
+ * audited as {@link SecondFactorFailedAfterPassword} with that code. Until 00.86.00 the snapshot
+ * was read only at completion, so the new session started on the raised version and survived the
+ * change it was meant to end. A version that cannot be read at completion, or a pending login
+ * without a held version while drift detection is configured (one deserialised from before
+ * 00.87.00), answers {@value #VERSION_UNAVAILABLE}, without binding either.
  *
  * <p><strong>One login per proof (CWE-287, CWE-367).</strong> A session holds at most one
  * pending login; a second {@code begin} - another tab of the same session signing in with
@@ -165,6 +182,26 @@ public final class SecondFactorLogin {
   /** Failure code of {@link #complete}: the session id did not rotate; the session is ended. */
   public static final String ROTATION_FAILED = "second-factor/rotation-failed";
 
+  /**
+   * Failure code of {@link #begin} and {@link #complete}: the security version of the account
+   * could not be read, or a pending login holds none although drift detection is configured
+   * (SC020). Nothing is pending or bound then.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String VERSION_UNAVAILABLE = "second-factor/version-unavailable";
+
+  /**
+   * Failure code of {@link #complete}: the security version of the account changed after its
+   * password was verified - a password change or reset, a lockout, a revoked role (SC020,
+   * CWE-367). Nothing is bound; the user signs in again.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String CREDENTIAL_CHANGED = "second-factor/credential-changed";
+
   /** Failure code of {@link #recordFailure}: {@link #MAX_FAILURES} reached; the login is dropped. */
   public static final String TOO_MANY_FAILURES = "second-factor/too-many-failures";
 
@@ -186,8 +223,9 @@ public final class SecondFactorLogin {
    *                 {@link LoginContinuation.SecondFactorRequired}
    * @param timeout  how long the state lives; positive, at most {@link #MAX_TIMEOUT}
    * @return the pending state; on failure {@value #NO_SESSION}, {@value #NO_SUBJECT},
-   *         {@value #SUBJECT_NOT_CLEARED} or {@value #CREDENTIAL_NOT_CLEARED} - nothing is
-   *         pending then, and the caller undoes the login
+   *         {@value #VERSION_UNAVAILABLE}, {@value #SUBJECT_NOT_CLEARED} or
+   *         {@value #CREDENTIAL_NOT_CLEARED} - nothing is pending then, and the caller undoes
+   *         the login
    */
   public static Result<PendingSecondFactor, String> begin(String username,
                                                           Set<ProofMethod> factors,
@@ -227,6 +265,25 @@ public final class SecondFactorLogin {
   static Result<PendingSecondFactor, String> begin(String username, Set<ProofMethod> factors,
                                                    Duration timeout, boolean rememberMe,
                                                    Instant now) {
+    return begin(username, factors, timeout, rememberMe, null, now);
+  }
+
+  /**
+   * SC020: as {@link #begin(String, Set, Duration, boolean)}, with the security version
+   * {@link LoginView} read right after the credential check.
+   *
+   * @param verified the reading of the credential check; {@code null} reads it now
+   */
+  static Result<PendingSecondFactor, String> begin(String username, Set<ProofMethod> factors,
+                                                   Duration timeout, boolean rememberMe,
+                                                   Optional<LoginSessionRotation.VersionReading> verified) {
+    Objects.requireNonNull(verified, "verified must not be null");
+    return begin(username, factors, timeout, rememberMe, verified, Clock.systemUTC().instant());
+  }
+
+  private static Result<PendingSecondFactor, String> begin(
+      String username, Set<ProofMethod> factors, Duration timeout, boolean rememberMe,
+      Optional<LoginSessionRotation.VersionReading> verified, Instant now) {
     Objects.requireNonNull(username, "username must not be null");
     Set<ProofMethod> offered = LoginContinuation.secondFactorsOf(factors);
     Objects.requireNonNull(timeout, "timeout must not be null");
@@ -245,10 +302,20 @@ public final class SecondFactorLogin {
     if (subject.isEmpty() || bound.isEmpty()) {
       return Result.failure(NO_SUBJECT);
     }
+    // SC020 (CWE-367): the version the account has now, when its password was verified -
+    // under the resolver's key, as the snapshot will use it
+    Result<Optional<LoginSessionRotation.VersionReading>, String> reading = verified != null
+        ? Result.success(verified)
+        : LoginSessionRotation.readVersionOf(subject.get());
+    if (reading.isFailure()) {
+      // fail closed: nothing is pending yet, the subject is still bound and the caller undoes it
+      return Result.failure(VERSION_UNAVAILABLE);
+    }
     PendingSecondFactor state = new PendingSecondFactor(newLoginId(), bound.get().tenant(),
         bound.get().subject(), username, offered, now, now.plus(timeout), 0);
     Held held = new Held(state, subject.get(), currentTokenCredential().orElse(null),
-        sessionRefOf(session), rememberMe);
+        sessionRefOf(session), rememberMe,
+        reading.fold(value -> value.orElse(null), failure -> null));
     // a pending login of another tab is replaced; its adapters are refused with
     // PENDING_MISMATCH because they hold the replaced state
     store(session, held);
@@ -426,7 +493,8 @@ public final class SecondFactorLogin {
    * @param hook     receives the old and the new session id after the rotation; may be
    *                 {@code null}
    * @return the completed state; on failure {@value #NO_SESSION}, {@value #NOT_PENDING},
-   *         {@value #PENDING_MISMATCH}, {@value #FACTOR_NOT_OFFERED}, {@value #BINDING_FAILED}
+   *         {@value #PENDING_MISMATCH}, {@value #FACTOR_NOT_OFFERED},
+   *         {@value #CREDENTIAL_CHANGED}, {@value #VERSION_UNAVAILABLE}, {@value #BINDING_FAILED}
    *         or {@value #ROTATION_FAILED} - no subject is bound then
    */
   public static Result<PendingSecondFactor, String> complete(
@@ -470,11 +538,22 @@ public final class SecondFactorLogin {
           + "presented ({}); the pending login is dropped", proof.method());
       return Result.failure(FACTOR_NOT_OFFERED);
     }
+    // SC020 (CWE-367, CWE-613): a change of the account since its password was verified ends
+    // this login before anything is bound
+    String versionRefusal = versionRefusal(held);
+    if (versionRefusal != null) {
+      clearBoundIdentity();
+      publish(new SecondFactorFailedAfterPassword(now, held.state().subject().value(),
+          proof.method(), versionRefusal, VaadinClientAddress.current().orElse(null),
+          held.sessionRef()));
+      return Result.failure(versionRefusal);
+    }
     if (!bind(held)) {
       clearBoundIdentity();
       return Result.failure(BINDING_FAILED);
     }
-    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(hook);
+    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(hook,
+        held.passwordVersion() == null ? null : held.passwordVersion().version());
     if (rotation.previousSessionId() != null && !rotation.rotated()) {
       // XR09-2 (CWE-384): as for a login without a second factor - fail closed
       HasLogger.staticLogger().warn("Login refused after the second factor: the session id could "
@@ -564,6 +643,39 @@ public final class SecondFactorLogin {
   }
 
   // ── internals ──
+
+  /**
+   * SC020: compares the version held since the password step with the version the store holds
+   * now, under the same key.
+   *
+   * @return {@code null} when the login may complete; {@value #CREDENTIAL_CHANGED} or
+   *         {@value #VERSION_UNAVAILABLE} otherwise
+   */
+  private static String versionRefusal(Held held) {
+    Result<Optional<LoginSessionRotation.VersionReading>, String> now =
+        LoginSessionRotation.readVersionOf(held.subject());
+    if (now.isFailure()) {
+      return VERSION_UNAVAILABLE;
+    }
+    Optional<LoginSessionRotation.VersionReading> current = now.getOrThrow();
+    LoginSessionRotation.VersionReading atPassword = held.passwordVersion();
+    if (atPassword == null) {
+      // drift detection configured, but the pending login holds no version - a state from
+      // before 00.87.00, or one begun before the store was registered: fail closed
+      return current.isPresent() ? VERSION_UNAVAILABLE : null;
+    }
+    if (current.isEmpty()) {
+      // the version was read at the password step and cannot be compared now
+      return VERSION_UNAVAILABLE;
+    }
+    if (!current.get().key().equals(atPassword.key())
+        || !current.get().version().equals(atPassword.version())) {
+      HasLogger.staticLogger().warn("The security version of an account changed while its login "
+          + "waited for the second factor; the login is refused");
+      return CREDENTIAL_CHANGED;
+    }
+    return null;
+  }
 
   /** The held state when it is still valid; an invalid one is removed. Lock held by caller. */
   private static Optional<Held> validHeld(VaadinSession session, Instant now) {
@@ -706,9 +818,16 @@ public final class SecondFactorLogin {
     private final String sessionRef;
     // ER44: absent in a state serialised before 00.87.00, which reads as false
     private final boolean rememberMe;
+    // SC020: the key and the security version at the password step; absent (null) without
+    // drift detection and in a state serialised before 00.87.00, which complete() refuses
+    // while drift detection is configured. The serialVersionUID stays 1L: a pending login of a
+    // persisted session is refused, the session itself still deserialises.
+    private final String versionTenant;
+    private final String versionSubject;
+    private final Long passwordVersion;
 
     Held(PendingSecondFactor state, Object subject, TokenCredential tokenCredential,
-         String sessionRef, boolean rememberMe) {
+         String sessionRef, boolean rememberMe, LoginSessionRotation.VersionReading version) {
       this.loginId = state.loginId();
       this.tenant = state.tenant().value();
       this.subjectId = state.subject().value();
@@ -721,6 +840,9 @@ public final class SecondFactorLogin {
       this.tokenCredential = tokenCredential;
       this.sessionRef = sessionRef;
       this.rememberMe = rememberMe;
+      this.versionTenant = version == null ? null : version.key().tenant().value();
+      this.versionSubject = version == null ? null : version.key().subjectId().value();
+      this.passwordVersion = version == null ? null : version.version().value();
     }
 
     PendingSecondFactor state() {
@@ -729,7 +851,17 @@ public final class SecondFactorLogin {
     }
 
     Held withState(PendingSecondFactor state) {
-      return new Held(state, subject, tokenCredential, sessionRef, rememberMe);
+      return new Held(state, subject, tokenCredential, sessionRef, rememberMe, passwordVersion());
+    }
+
+    /** SC020: the key and the version at the password step; {@code null} when none was held. */
+    LoginSessionRotation.VersionReading passwordVersion() {
+      if (passwordVersion == null || versionTenant == null || versionSubject == null) {
+        return null;
+      }
+      return new LoginSessionRotation.VersionReading(
+          new JCustosVersionKey(new TenantId(versionTenant), SubjectId.of(versionSubject)),
+          new JCustosVersion(passwordVersion));
     }
 
     Object subject() {

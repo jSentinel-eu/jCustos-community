@@ -111,6 +111,29 @@ public interface VaadinJCustosBootstrap
   }
 
   /**
+   * As {@link #sessionManagementView(eu.jsentinel.jcustos.components.SecuredVisibility.Requirement)},
+   * with the scope of the route (SC019, CWE-639). Without a scope the route is limited to the
+   * signed-in administrator's tenant; an operator who manages every tenant passes
+   * {@code SessionManagementScope.allTenants()}, which the bootstrap reports as the warning
+   * {@code session-management-view-all-tenants}.
+   *
+   * @param requirement non-empty roles/permissions requirement
+   * @param scope       whose sessions the route lists and may revoke; non-null
+   * @return this builder
+   * @throws UnsupportedOperationException from the default method; every
+   *     shipped implementation overrides it
+   * @since 00.87.00
+   */
+  @eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi
+  default VaadinJCustosBootstrap sessionManagementView(
+      eu.jsentinel.jcustos.components.SecuredVisibility.Requirement requirement,
+      eu.jsentinel.jcustos.components.SessionManagementScope scope) {
+    throw new UnsupportedOperationException(
+        "sessionManagementView(Requirement, SessionManagementScope) is not supported by "
+            + getClass().getName());
+  }
+
+  /**
    * V00.74: Configures the Vaadin {@code Component} class to render
    * when navigation is denied. Published to
    * {@link eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext}

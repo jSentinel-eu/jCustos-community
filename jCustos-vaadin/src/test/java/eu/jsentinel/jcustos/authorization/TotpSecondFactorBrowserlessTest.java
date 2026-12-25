@@ -23,6 +23,7 @@ import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.router.Route;
+import com.vaadin.flow.server.VaadinSession;
 import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.audit.TotpRejected;
 import eu.jsentinel.jcustos.audit.TotpVerified;
@@ -38,7 +39,14 @@ import eu.jsentinel.jcustos.credential.webauthn.recovery.IssuedRecoveryCodes;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodesTestKit;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
+import eu.jsentinel.jcustos.credential.propagation.vaadin.VaadinSessionTokenCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
 import eu.jsentinel.jcustos.totp.vaadin.TotpSecondFactor;
 import eu.jsentinel.jcustos.totp.vaadin.TotpTestKit;
 import org.junit.jupiter.api.AfterEach;
@@ -87,6 +95,9 @@ class TotpSecondFactorBrowserlessTest extends BrowserlessTest {
     JCustosServiceResolver.setJCustosAuditService(kit.audit);
     JCustosServiceResolver.setSubjectIdResolver((SubjectIdResolver<String>) SubjectId::of);
     VaadinAuthenticationAssurance.useStore(kit.assurances);
+    // the test classpath carries the REST adapter's token store too, which a Vaadin session
+    // cannot clear; a Vaadin application has the Vaadin one (the class failed when run alone)
+    JCustosServiceResolver.setTokenCredentialStore(new VaadinSessionTokenCredentialStore());
     TwoFactorLoginView.answer = null;
     TotpTestSecondFactorView.totp = kit.verification;
     TotpTestSecondFactorView.recoveryCodes = recovery.service;
@@ -157,6 +168,54 @@ class TotpSecondFactorBrowserlessTest extends BrowserlessTest {
         .proof(ProofMethod.TOTP).isPresent(), "the TOTP proof is recorded");
     assertTrue(VaadinAuthenticationAssurance.current().orElseThrow()
         .proof(ProofMethod.PASSWORD).isPresent());
+  }
+
+  @Test
+  @DisplayName("SC020: a password reset between the password step and a valid TOTP code refuses the login")
+  void credentialChangedBetweenTheSteps_refusesTheLogin() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    TotpTestKit.App app = kit.enrolOutsideTheUi(ALICE);
+    kit.nextStep();
+    pendingLogin(TOTP_OR_RECOVERY);
+    TotpTestSecondFactorView view = open();
+    String sessionId = VaadinSession.getCurrent().getSession().getId();
+
+    // the administrator resets the password while the person types the code
+    RevokingCredentialChangeListener.builder().versionStore(versions).build()
+        .credentialChanged("alice", CredentialChangeListener.Cause.PASSWORD_RESET, Instant.now());
+    enter(app.code(kit.clock.instant()));
+
+    assertEquals(List.of(SecondFactorLogin.CREDENTIAL_CHANGED), view.refusals);
+    assertFalse(view.navigated, "the application is not reached");
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(),
+        "nothing is bound");
+    assertEquals(sessionId, VaadinSession.getCurrent().getSession().getId(), "no rotation");
+    assertTrue(VaadinAuthenticationAssurance.current()
+        .flatMap(assurance -> assurance.proof(ProofMethod.TOTP)).isEmpty(), "no TOTP proof is recorded");
+    assertTrue(VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).isEmpty(),
+        "no snapshot is recorded");
+    assertEquals(SecondFactorLogin.CREDENTIAL_CHANGED,
+        kit.audit.single(SecondFactorFailedAfterPassword.class).failureCode());
+    assertEquals(Optional.empty(), SecondFactorLogin.pending(), "the pending login is used up");
+  }
+
+  @Test
+  @DisplayName("SC020: without a change the TOTP login records the version of the password step")
+  void unchangedVersion_completesWithThePasswordStepVersion() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    versions.increment(new JCustosVersionKey(TenantId.DEFAULT, ALICE));
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    TotpTestKit.App app = kit.enrolOutsideTheUi(ALICE);
+    kit.nextStep();
+    pendingLogin(TOTP_OR_RECOVERY);
+    TotpTestSecondFactorView view = open();
+
+    enter(app.code(kit.clock.instant()));
+
+    assertTrue(view.navigated);
+    assertEquals(new JCustosVersion(1L),
+        VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).orElseThrow().snapshot());
   }
 
   @Test

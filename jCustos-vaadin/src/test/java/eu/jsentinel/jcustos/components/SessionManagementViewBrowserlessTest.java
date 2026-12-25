@@ -29,6 +29,7 @@ import eu.jsentinel.jcustos.audit.CompositeAuditService;
 import eu.jsentinel.jcustos.audit.RingBufferAuditSink;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.StoreBackedSubjectSessionRegistry;
 import eu.jsentinel.jcustos.logout.SubjectId;
@@ -80,6 +81,8 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
   @BeforeEach
   void englishUi() {
     UI.getCurrent().setLocale(Locale.ENGLISH);
+    // SC019: the default scope is the signed-in administrator's tenant, here DEFAULT
+    SubjectStores.subjectStore().setCurrentSubject("admin", String.class);
   }
 
   private static SessionRecord record(String sid, String subject, SessionStatus status) {
@@ -128,11 +131,12 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     assertEquals("100%", root.getWidth());
     assertEquals("100%", root.getHeight());
     List<Component> children = root.getChildren().toList();
-    assertEquals(3, children.size(), String.valueOf(children));
+    assertEquals(4, children.size(), String.valueOf(children));
     assertEquals("Active Sessions", assertInstanceOf(H1.class, children.get(0)).getText());
     assertTrue(assertInstanceOf(Paragraph.class, children.get(1)).getText()
-        .startsWith("Inventory of every persisted session."));
+        .startsWith("Sessions of your tenant."));
     assertEquals(view.grid(), children.get(2));
+    assertFalse(children.get(3).isVisible(), "the notice is shown only when needed (SC019)");
     assertEquals("100%", view.grid().getWidth());
     assertEquals("100%", view.grid().getHeight());
   }
@@ -244,7 +248,7 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     var grid = test(view.grid());
 
     assertEquals("Aktive Sitzungen", title(view));
-    assertEquals("Alle gespeicherten Sitzungen.", description(view));
+    assertEquals("Sitzungen Ihres Mandanten.", description(view));
     assertEquals(List.of("Mandant", "Subjekt", "Sitzungsreferenz", "Status", "Erstellt am",
         "Letzte Aktivität", "Version", "Aktion"), headers(grid));
     assertEquals("Aktiv", grid.getCellText(rowOf(grid, "sid-active"), 3));
@@ -268,7 +272,7 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     assertEquals("Sessions actives", title(view));
     assertEquals("Révoquer",
         ((Button) grid.getCellComponent(rowOf(grid, "sid-active"), "action")).getText());
-    assertTrue(description(view).startsWith("Inventory of every persisted session."));
+    assertTrue(description(view).startsWith("Sessions of your tenant."));
     assertEquals(List.of("Tenant", "Subject", "Session id", "Status", "Created at",
         "Last activity", "Version", "Action"), headers(grid));
     assertEquals("ACTIVE", grid.getCellText(0, 3));
@@ -287,7 +291,7 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     UI.getCurrent().setLocale(Locale.GERMAN);
 
     assertEquals("Aktive Sitzungen", title(view));
-    assertEquals("Alle gespeicherten Sitzungen.", description(view));
+    assertEquals("Sitzungen Ihres Mandanten.", description(view));
     assertEquals("Mandant", grid.getHeaderCell(0));
     assertEquals("Aktion", grid.getHeaderCell(7));
     assertEquals("Aktiv", grid.getCellText(0, 3));
@@ -316,6 +320,9 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
     assertEquals("jcustos.sessions.column.action", SessionManagementView.KEY_COLUMN_ACTION);
     assertEquals("jcustos.sessions.revoke", SessionManagementView.KEY_REVOKE);
     assertEquals("jcustos.sessions.status.", SessionManagementView.KEY_STATUS_PREFIX);
+    assertEquals("jcustos.sessions.description.tenant", SessionManagementView.KEY_DESCRIPTION_TENANT);
+    assertEquals("jcustos.sessions.tenant-unresolved", SessionManagementView.KEY_TENANT_UNRESOLVED);
+    assertEquals("jcustos.sessions.truncated", SessionManagementView.KEY_TRUNCATED);
   }
 
   private static final class MutableClock extends Clock {

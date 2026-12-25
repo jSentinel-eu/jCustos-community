@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
 import eu.jsentinel.jcustos.audit.SessionCreated;
 import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.audit.SessionStale;
 import eu.jsentinel.jcustos.authorization.LoginView;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.demo.skill.vaadin.security.model.ConfiguredHashingService;
@@ -70,10 +71,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>During the key derivation ({@link InterleavingHashingService}): the login sees the
  *       change, because the directory reads the account again after the derivation and the
  *       view binds the user of that one read.</li>
- *   <li>After the user was bound, before the security-version snapshot (at the
- *       {@code SessionCreated} audit of the session-id rotation): the version was bumped before
- *       the snapshot, so the drift detection never calls the session stale; the view reads the
- *       user again in {@code navigateToApp}.</li>
+ *   <li>After the user was bound, before the session-id rotation (at its
+ *       {@code SessionCreated} audit): since 00.87.00 (SC020) the snapshot is the version read
+ *       when the credential was checked, so the revocation is drift and the session ends
+ *       ({@code SessionStale}); the person signs in again with the current record. A deleted
+ *       account ends the session as before. Until 00.86.00 the snapshot was taken after the
+ *       change, the drift check never fired, and only the re-read in {@code navigateToApp}
+ *       kept the revoked role out.</li>
  * </ul>
  * Before the fix every login ran the key derivation twice, a change during the second one was
  * not seen, and a change between binding and snapshot left the session with the record that
@@ -161,16 +165,18 @@ class LoginRaceBrowserlessTest extends BrowserlessTest {
   }
 
   @Test
-  @DisplayName("ADMIN revoked after the user was bound, before the version snapshot: navigateToApp binds the current record")
+  @DisplayName("SC020 ADMIN revoked after the user was bound, before the rotation: the change is drift, the session ends")
   void revokeBeforeTheSnapshot() {
     audit.onSessionCreated(this::revokeAdminFromMallory);
 
     logInAsMallory();
 
-    assertEquals(Optional.of(Set.of(AuthorizationRole.USER)), boundRoles(),
-        "the record bound before the revocation must be replaced");
-    assertEquals(VaadinSessionState.OPEN, inSession(session, session::getState),
-        "the session was recorded with the raised version and is not stale");
+    assertFalse(boundRoles().map(roles -> roles.contains(AuthorizationRole.ADMIN)).orElse(false),
+        "the session must not carry the role revoked during the login");
+    assertNotEquals(VaadinSessionState.OPEN, inSession(session, session::getState),
+        "the snapshot is the version of the credential check, so the revocation is drift");
+    assertFalse(audit.recorded.all(SessionStale.class).isEmpty(),
+        "the drift check ends the session: " + audit.recorded.all(AuditEvent.class));
     assertAdminRolesRefused();
   }
 

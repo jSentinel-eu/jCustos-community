@@ -224,6 +224,11 @@ public final class SweepingSessionStore implements SessionStore {
     return sweepAll(delegate.findAll());
   }
 
+  @Override
+  public List<SessionRecord> findByTenant(TenantId tenant) {
+    return sweepAll(delegate.findByTenant(tenant));
+  }
+
   private List<SessionRecord> sweepAll(List<SessionRecord> records) {
     List<SessionRecord> live = new ArrayList<>(records.size());
     for (SessionRecord record : records) {

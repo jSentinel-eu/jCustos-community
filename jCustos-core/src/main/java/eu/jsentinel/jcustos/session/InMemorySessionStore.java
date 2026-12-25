@@ -107,4 +107,21 @@ public final class InMemorySessionStore implements SessionStore {
       lock.readLock().unlock();
     }
   }
+
+  @Override
+  public List<SessionRecord> findByTenant(TenantId tenant) {
+    requireNonNull(tenant, "tenant must not be null");
+    lock.readLock().lock();
+    try {
+      List<SessionRecord> result = new ArrayList<>();
+      for (SessionRecord record : sessions.values()) {
+        if (record.tenant().equals(tenant)) {
+          result.add(record);
+        }
+      }
+      return List.copyOf(result);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
 }

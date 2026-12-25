@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.session.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.audit.SessionExpired;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.LoginListener;
@@ -31,12 +32,14 @@ import eu.jsentinel.jcustos.session.SessionMetadata;
 import eu.jsentinel.jcustos.session.SessionPolicies;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionPolicyDecision;
-import com.vaadin.flow.component.PollEvent;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.PushConfiguration;
+import com.vaadin.flow.dom.DomEvent;
+import com.vaadin.flow.dom.Element;
 import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterListener;
 import com.vaadin.flow.router.ListenerPriority;
+import com.vaadin.flow.router.NavigationTrigger;
 import com.vaadin.flow.server.RequestHandler;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.UIInitEvent;
@@ -59,6 +62,9 @@ import java.io.Serial;
 import java.io.Serializable;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -113,16 +119,44 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code sessionLockCheckStrategy=throw}, which Vaadin applies outside production mode,
  * every unlocked access would otherwise fail the request.
  *
- * <p><strong>Activity (JS-SEC-155, CWE-613).</strong> The listener keeps its own
- * last-activity instant in a session attribute. Navigations and client messages advance it;
- * a message that turns out to be an automatic poll ({@code UI.setPollInterval}) restores the
- * previous value, so a polling view no longer keeps an unattended session alive. Vaadin's
+ * <p><strong>Activity (JS-SEC-155, SC018, CWE-613).</strong> The listener keeps its own
+ * last-activity instant in a session attribute, and only signals that need a person advance
+ * it:
+ * <ul>
+ *   <li>a navigation the browser starts ({@link #beforeEnter(BeforeEnterEvent)}): a page load
+ *       or a reload, a router link, the browser's back and forward buttons, a client-side
+ *       navigation - the triggers in {@link #PERSON_NAVIGATION_TRIGGERS}. A navigation the
+ *       server starts - {@code UI.navigate}, a forward or reroute, an error view, a
+ *       {@code UI.refreshCurrentRoute} - is checked but is no activity (SC018, since
+ *       00.87.00): it may run from a poll listener, from {@code ui.access} or from a timer,
+ *       as in a kiosk dashboard that rotates between views. A {@code UI.navigate} that a click
+ *       or a key press started has already been stamped by that input. One exception remains:
+ *       {@code Page.reload()} or {@code Page.setLocation(...)} called by server code makes the
+ *       browser load the page, and that load cannot be told apart from a reload by the user,
+ *       so it counts; an application that reloads an unattended view on a timer keeps the
+ *       session alive and must not do so;</li>
+ *   <li>user input: {@code pointerdown} (mouse, pen, touch), {@code keydown} and
+ *       {@code input} (dictation, pasting from the context menu) on the root element of every
+ *       UI, the {@code body}. The listeners are throttled to one round trip per
+ *       {@value #USER_INPUT_THROTTLE_MILLIS} ms - the first event is sent at once -, accept
+ *       only events the browser marks as {@code isTrusted}, and count in a modal dialog as
+ *       well (the UI is inert then);</li>
+ *   <li>{@link #recordUserActivity(VaadinSession)}, for input that does not bubble up to the
+ *       {@code body}.</li>
+ * </ul>
+ * Every client message is <em>checked</em>, but none advances the activity by arriving: since
+ * SC018 (00.87.00) neither a UIDL request over XHR nor a message over the push channel counts.
+ * Until then every message counted and only the request carrying an automatic poll took its
+ * stamp back, so the acknowledgement a {@code Grid}, {@code TreeGrid}, {@code ComboBox} or
+ * {@code VirtualList} sends after every data refresh ({@code confirmUpdate}) kept a view that
+ * refreshes itself by poll or push alive until its absolute lifetime. Polls, push updates,
+ * {@code executeJs} results, viewport requests and property synchronisation started by server
+ * code are no activity now, without a special case for any of them. Vaadin's
  * {@link VaadinSession#getLastRequestTimestamp() last request timestamp} is not used: it is
- * stamped for polls as well. A message that carries a poll <em>and</em> a user interaction
- * counts as a poll; the next interaction advances the activity again. A download or upload is
- * checked but does not advance the activity either: an image or a chart served as a
- * {@code StreamResource} is fetched by the browser on its own, after every poll that
- * refreshes it.
+ * stamped for every request. A download or upload is checked but is no activity either: an
+ * image or a chart served as a {@code StreamResource} is fetched by the browser on its own.
+ * An application that wants an unattended kiosk or control-room view to stay signed in has to
+ * lengthen the idle timeout of its {@code SessionPolicy} explicitly.
  *
  * <p><strong>Failures (exit review XR05, CWE-636).</strong> A check that throws on the XHR
  * path stops the request: the exception reaches Vaadin's error handling and the RPC is not
@@ -153,13 +187,47 @@ public class SessionLifetimeListener
   static final String LAST_ACTIVITY_ATTRIBUTE =
       "eu.jsentinel.jcustos.session.lastActivity";
 
-  /** Request attribute: the activity value before this request advanced it (JS-SEC-155). */
-  static final String ACTIVITY_BEFORE_REQUEST_ATTRIBUTE =
-      "eu.jsentinel.jcustos.session.activityBeforeRequest";
+  /**
+   * SC018 (CWE-613): the DOM events on the root element of a UI that count as user activity.
+   * All three bubble, and the browser composes them out of the shadow roots of web components.
+   * {@code wheel} is deliberately left out (decision SC018-D1): reading with the mouse wheel
+   * alone does not keep a session alive.
+   *
+   * @since 00.87.00
+   */
+  static final List<String> USER_INPUT_EVENTS = List.of("pointerdown", "keydown", "input");
 
-  /** Request attribute: set once a poll was seen in this request (JS-SEC-155). */
-  static final String POLL_SEEN_ATTRIBUTE =
-      "eu.jsentinel.jcustos.session.pollSeen";
+  /**
+   * SC018: the throttle of the user-input listeners. At most one round trip per period and
+   * event type; the first event is sent at once. Far below any sensible idle timeout.
+   *
+   * @since 00.87.00
+   */
+  static final int USER_INPUT_THROTTLE_MILLIS = 30_000;
+
+  /**
+   * SC018: the client-side filter of the user-input listeners. An event that a script of the
+   * page dispatches is not {@code isTrusted} and is not sent; the server accepts the event only
+   * when the filter matched.
+   *
+   * @since 00.87.00
+   */
+  static final String TRUSTED_EVENT_FILTER = "event.isTrusted";
+
+  /**
+   * SC018 (CWE-613): the navigation triggers that only the browser starts, and that count as
+   * activity: {@code PAGE_LOAD}, {@code REFRESH} (a reload of a {@code @PreserveOnRefresh}
+   * route), {@code ROUTER_LINK}, {@code HISTORY} and {@code CLIENT_SIDE}. The server-side
+   * triggers {@code UI_NAVIGATE}, {@code PROGRAMMATIC} and {@code REFRESH_ROUTE} do not count.
+   *
+   * @since 00.87.00
+   */
+  static final Set<NavigationTrigger> PERSON_NAVIGATION_TRIGGERS = EnumSet.of(
+      NavigationTrigger.PAGE_LOAD,
+      NavigationTrigger.REFRESH,
+      NavigationTrigger.ROUTER_LINK,
+      NavigationTrigger.HISTORY,
+      NavigationTrigger.CLIENT_SIDE);
 
   /** JS-SEC-035 (CWE-613): warn once when session-lifetime enforcement is inert. */
   private static final AtomicBoolean NOOP_POLICY_WARNED = new AtomicBoolean(false);
@@ -245,14 +313,89 @@ public class SessionLifetimeListener
   @Override
   public void uiInit(UIInitEvent event) {
     UI ui = event.getUI();
-    Registration reg = ui.addBeforeEnterListener(this);
-    // JS-SEC-155 (CWE-613): an automatic poll is no user activity.
-    Registration poll = ui.addPollListener(SessionLifetimeListener::pollSeen);
-    ui.addDetachListener(e -> {
-      reg.remove();
-      poll.remove();
-    });
+    List<Registration> registrations = new ArrayList<>();
+    registrations.add(ui.addBeforeEnterListener(this));
+    // SC018 (CWE-613): only input of a person advances the activity, never a message as such
+    registrations.addAll(addUserInputListeners(ui.getElement()));
+    ui.addDetachListener(e -> registrations.forEach(Registration::remove));
+    VaadinSession session = ui.getSession();
+    if (session != null && session.hasLock()) {
+      // SC018: recordUserActivity finds the listener - and its clock - through the session
+      session.setAttribute(SessionLifetimeListener.class, this);
+    }
     warnIfWebSocketOnly(ui.getPushConfiguration());
+  }
+
+  /**
+   * SC018 (CWE-613): registers the throttled, trusted-only input listeners on {@code root},
+   * which count in an inert UI (a modal dialog) as well.
+   */
+  private List<Registration> addUserInputListeners(Element root) {
+    List<Registration> registrations = new ArrayList<>(USER_INPUT_EVENTS.size());
+    for (String type : USER_INPUT_EVENTS) {
+      registrations.add(root.addEventListener(type, this::userInput)
+          .setFilter(TRUSTED_EVENT_FILTER)
+          .throttle(USER_INPUT_THROTTLE_MILLIS)
+          .allowInert());
+    }
+    return registrations;
+  }
+
+  /**
+   * SC018: a user-input event reached the server. The request that carries it has already
+   * passed the check of {@link #handleRequest} or {@link #requestStart}, so an ended session
+   * was ended before this listener could revive it. Stamped whether or not a subject is bound:
+   * the click on "Sign in" after a long anonymous visit is activity as well.
+   */
+  private void userInput(DomEvent event) {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session != null) {
+      session.setAttribute(LAST_ACTIVITY_ATTRIBUTE, Instant.now(clock));
+    }
+  }
+
+  /**
+   * SC018 (CWE-613): records user activity for input that does not reach the root element of
+   * the UI as {@code pointerdown}, {@code keydown} or {@code input} - a web component that
+   * stops the propagation of its events, or a {@code @ClientCallable} fed by a device channel.
+   *
+   * <p>Call it only for input of a person. <strong>Never</strong> call it from automatic paths
+   * - a poll or push listener, a timer, {@code ui.access} from a background thread, a data
+   * refresh: that would keep an unattended session alive, which is exactly what the idle
+   * timeout prevents.
+   *
+   * <p>The session is checked first, as on every request: the activity is recorded only for a
+   * session with a bound subject that is neither revoked nor past its idle timeout or absolute
+   * lifetime. An ended session is not ended here - the next request does that - and is never
+   * extended. Without a {@code SessionLifetimeListener} on the service nothing is recorded.
+   *
+   * @param session the current session; the caller holds its lock
+   * @return {@code true} when the activity was recorded
+   * @throws IllegalStateException when the caller does not hold the session lock
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean recordUserActivity(VaadinSession session) {
+    if (session == null) {
+      throw new IllegalArgumentException("session must not be null");
+    }
+    if (!session.hasLock()) {
+      // explicit: VaadinSession.checkHasLock only asserts in production mode
+      throw new IllegalStateException("recordUserActivity requires the lock of the session");
+    }
+    SessionLifetimeListener listener = session.getAttribute(SessionLifetimeListener.class);
+    return listener != null && listener.recordIfLive(session);
+  }
+
+  private boolean recordIfLive(VaadinSession session) {
+    if (SubjectStores.findSubjectStore().isEmpty()
+        || CurrentSubject.currentPropagatingFailures().isEmpty()
+        || sessionCreatedAt(session) == null
+        || check(session, false).isPresent()) {
+      return false;
+    }
+    session.setAttribute(LAST_ACTIVITY_ATTRIBUTE, Instant.now(clock));
+    return true;
   }
 
   @Override
@@ -261,12 +404,23 @@ public class SessionLifetimeListener
     if (session == null) {
       return;
     }
-    endIfDue(session, VaadinRequest.getCurrent(), true).ifPresent(ending -> {
+    // SC018 (CWE-613): checked always; activity only when the browser started the navigation -
+    // a UI.navigate from a poll listener or from ui.access must not keep a session alive
+    endIfDue(session, isPersonNavigation(event)).ifPresent(ending -> {
       // JS-SEC-131 / SB63 (CWE-613): an ended session - revoked, idle or past its lifetime -
       // does not live on as an anonymous one; its other UIs go with it.
       SessionTermination.endOnNavigation(session);
       forwardToLogin(event);
     });
+  }
+
+  /**
+   * SC018 (CWE-613): whether the navigation was started by the browser and therefore needs a
+   * person. An event without a trigger is no activity.
+   */
+  static boolean isPersonNavigation(BeforeEnterEvent event) {
+    NavigationTrigger trigger = event.getTrigger();
+    return trigger != null && PERSON_NAVIGATION_TRIGGERS.contains(trigger);
   }
 
   /**
@@ -291,10 +445,11 @@ public class SessionLifetimeListener
     if (session == null || !SessionTermination.isCheckedRequest(request)) {
       return false;
     }
-    // XR03: a download or upload is checked, but it is no user activity (see the class doc)
-    boolean activity = !SessionTermination.isStreamRequest(request);
+    // SC018 (CWE-613): checked, but no request is activity by arriving - neither a UIDL message
+    // (it may be an automatic confirmUpdate) nor a download or upload (XR03); user input is
+    // recorded by the input listeners when the RPC runs, after this check
     boolean ended = SessionTermination.underLock(session, Boolean.FALSE, locked -> {
-      Optional<Ending> ending = endIfDue(locked, request, activity);
+      Optional<Ending> ending = endIfDue(locked, false);
       ending.ifPresent(due -> SessionTermination.closeInvalidateAndDestroy(locked));
       return ending.isPresent();
     });
@@ -333,7 +488,8 @@ public class SessionLifetimeListener
     pushSession.ifPresent(session -> {
       try {
         SessionTermination.underLock(session, Boolean.FALSE, locked -> {
-          Optional<Ending> ending = endIfDue(locked, request, true);
+          // SC018 (CWE-613): checked, no activity - the input listeners record user input
+          Optional<Ending> ending = endIfDue(locked, false);
           // the request will end without a session, so nobody else destroys this one
           ending.ifPresent(due -> SessionTermination.closeInvalidateAndDestroy(locked));
           return ending.isPresent();
@@ -364,8 +520,8 @@ public class SessionLifetimeListener
    * store says the session is over. Closing the session is left to the caller, because it
    * differs between the entry points.
    */
-  private Optional<Ending> endIfDue(VaadinSession session, VaadinRequest request, boolean activity) {
-    Optional<Ending> ending = check(session, request, activity);
+  private Optional<Ending> endIfDue(VaadinSession session, boolean activity) {
+    Optional<Ending> ending = check(session, activity);
     ending.ifPresent(due -> enforce(session, due));
     return ending;
   }
@@ -381,15 +537,12 @@ public class SessionLifetimeListener
     }
   }
 
-  /** The activity value a request found before it advanced it; {@code null} when none. */
-  private record ActivityBefore(Instant value) { }
-
   /**
    * Evaluates revocation and lifetime for the bound subject. Advances the last-activity
    * attribute for an active session - unless {@code activity} is {@code false} - and returns
    * empty; returns the ending to enforce otherwise. The caller holds the session lock.
    */
-  private Optional<Ending> check(VaadinSession session, VaadinRequest request, boolean activity) {
+  private Optional<Ending> check(VaadinSession session, boolean activity) {
     if (SubjectStores.findSubjectStore().isEmpty()) {
       return Optional.empty();
     }
@@ -400,10 +553,10 @@ public class SessionLifetimeListener
     // "nothing to end" and let the request pass.
     Optional<Object> currentSubject = CurrentSubject.currentPropagatingFailures();
     if (currentSubject.isEmpty()) {
-      // Nothing to expire, but the round-trip is activity: a login later in this session
-      // must not inherit a stamp from before the anonymous browsing.
+      // Nothing to expire, but a navigation by the browser is activity: a login later in this
+      // session must not inherit a stamp from before the anonymous browsing.
       if (activity) {
-        recordActivity(session, request, now);
+        session.setAttribute(LAST_ACTIVITY_ATTRIBUTE, now);
       }
       return Optional.empty();
     }
@@ -452,7 +605,7 @@ public class SessionLifetimeListener
     return switch (decision) {
       case SessionPolicyDecision.Active ignored -> {
         if (activity) {
-          recordActivity(session, request, now);
+          session.setAttribute(LAST_ACTIVITY_ATTRIBUTE, now);
         }
         yield Optional.empty();
       }
@@ -473,54 +626,16 @@ public class SessionLifetimeListener
   }
 
   /**
-   * JS-SEC-155 (CWE-613): the listener's own activity attribute is the only activity signal.
-   * Vaadin's {@code getLastRequestTimestamp()} is stamped for every UIDL message, automatic
-   * polls included, and therefore kept a polling view alive for ever. Neither value may
-   * predate the session.
+   * JS-SEC-155 / SC018 (CWE-613): the listener's own activity attribute is the only activity
+   * signal. Vaadin's {@code getLastRequestTimestamp()} is stamped for every UIDL message,
+   * automatic polls included, and therefore kept a polling view alive for ever. The value may
+   * not predate the session.
    */
   private static Instant lastActivityOf(VaadinSession session, Instant createdAt) {
     Optional<Instant> fromAttribute = lastActivityAttribute(session);
     return fromAttribute.isPresent() && fromAttribute.get().isAfter(createdAt)
         ? fromAttribute.get()
         : createdAt;
-  }
-
-  /**
-   * Advances the activity attribute and remembers, once per request, the value it replaced,
-   * so {@link #pollSeen(PollEvent)} can take the advance back. A request in which a poll was
-   * already seen does not advance the activity any more.
-   */
-  private static void recordActivity(VaadinSession session, VaadinRequest request, Instant now) {
-    VaadinRequest current = request != null ? request : VaadinRequest.getCurrent();
-    if (current != null) {
-      if (Boolean.TRUE.equals(current.getAttribute(POLL_SEEN_ATTRIBUTE))) {
-        return;
-      }
-      if (current.getAttribute(ACTIVITY_BEFORE_REQUEST_ATTRIBUTE) == null) {
-        current.setAttribute(ACTIVITY_BEFORE_REQUEST_ATTRIBUTE,
-            new ActivityBefore(lastActivityAttribute(session).orElse(null)));
-      }
-    }
-    session.setAttribute(LAST_ACTIVITY_ATTRIBUTE, now);
-  }
-
-  /**
-   * JS-SEC-155 (CWE-613): a poll round-trip is no user activity. The request that carries it
-   * advanced the activity before the message was decoded; restore the value from before.
-   */
-  static void pollSeen(PollEvent event) {
-    if (!event.isFromClient()) {
-      return;
-    }
-    VaadinRequest current = VaadinRequest.getCurrent();
-    VaadinSession session = event.getSource().getSession();
-    if (current == null || session == null) {
-      return;
-    }
-    current.setAttribute(POLL_SEEN_ATTRIBUTE, Boolean.TRUE);
-    if (current.getAttribute(ACTIVITY_BEFORE_REQUEST_ATTRIBUTE) instanceof ActivityBefore before) {
-      session.setAttribute(LAST_ACTIVITY_ATTRIBUTE, before.value());
-    }
   }
 
   /**

@@ -283,7 +283,9 @@ public class SecurityKeyLoginSupport extends Composite<VerticalLayout>
       undo(assertion, BINDING_FAILED, true);
       return;
     }
-    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(rotationHook);
+    // SC020 (CWE-367): the snapshot is the version read when the key proved the account
+    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(rotationHook,
+        LoginSessionRotation.securityVersionOfBoundSubject().orElse(null));
     if (rotation.previousSessionId() != null && !rotation.rotated()) {
       // XR09-2 (CWE-384): as for a password login - fail closed
       logger().warn("Passkey sign-in refused: the session id could not be rotated");

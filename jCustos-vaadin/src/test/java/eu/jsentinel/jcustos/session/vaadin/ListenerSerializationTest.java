@@ -361,9 +361,10 @@ class ListenerSerializationTest {
 
   private BeforeEnterEvent eventFor(Class<? extends Div> target) {
     UI ui = pipeline.ui();
+    // a navigation the browser starts: since SC018 only such a navigation is activity
     return new BeforeEnterEvent(
         ui.getInternals().getRouter(),
-        NavigationTrigger.PROGRAMMATIC,
+        NavigationTrigger.ROUTER_LINK,
         new Location(target.getAnnotation(Route.class).value()),
         target,
         ui,

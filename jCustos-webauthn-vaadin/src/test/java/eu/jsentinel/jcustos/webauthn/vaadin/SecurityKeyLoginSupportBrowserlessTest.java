@@ -46,7 +46,13 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -64,6 +70,7 @@ import static eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyFixture.newKey;
 import static eu.jsentinel.jcustos.webauthn.vaadin.SecurityKeyFixture.optionsOf;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -104,6 +111,7 @@ class SecurityKeyLoginSupportBrowserlessTest extends BrowserlessTest {
   @AfterEach
   void cleanUp() {
     TestViews.subjects = (tenant, subject) -> Optional.of(subject.value());
+    TestViews.whileRotating = () -> { };
     VaadinAuthenticationAssurance.reset();
     JCustosServiceResolver.resetAll();
   }
@@ -218,6 +226,54 @@ class SecurityKeyLoginSupportBrowserlessTest extends BrowserlessTest {
     assertEquals(java.util.List.of(LoginView.REASON_LOGIN_NOT_CONFIRMED), invalidations(),
         "as LoginView undoes a bound login, the whole session is ended");
     assertTrue(audit.single(LoginFailed.class).reason().contains(SecurityKeyLoginSupport.BINDING_FAILED));
+  }
+
+  @Test
+  @DisplayName("SC020: a version raised after the key proved the account is drift the first request finds")
+  void versionRaisedBeforeTheSnapshot_isDrift() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosVersionKey bob = new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of("bob"));
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    EmulatedBrowser bobKey = newKey();
+    fixture.register("bob", bobKey);
+    TestViews.KeyLoginView view = loginView();
+    // a password reset or a revoked role that lands while the session id rotates
+    TestViews.whileRotating = () -> versions.increment(bob);
+
+    answerWithKey(passkey(), bobKey);
+
+    assertTrue(view.navigated);
+    assertEquals(new JCustosVersion(1L), versions.current(bob));
+    VaadinJCustosVersionContext.Snapshot snapshot =
+        VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).orElseThrow();
+    assertEquals(JCustosVersion.INITIAL, snapshot.snapshot(),
+        "the snapshot is the version read when the key proved the account");
+    assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.SessionStale.class,
+        new JCustosVersionEnforcer(versions, new RecordingAuditSink())
+            .enforce(snapshot.subjectId(), snapshot.tenant(), snapshot.snapshot(), "sid", "/app"),
+        "the first request of the new session ends it");
+  }
+
+  @Test
+  @DisplayName("SC020: without a change the snapshot is the version of the key proof and passes")
+  void versionUnchanged_snapshotIsTheProofVersion() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosVersionKey bob = new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of("bob"));
+    versions.increment(bob);
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    EmulatedBrowser bobKey = newKey();
+    fixture.register("bob", bobKey);
+    TestViews.KeyLoginView view = loginView();
+
+    answerWithKey(passkey(), bobKey);
+
+    assertTrue(view.navigated);
+    VaadinJCustosVersionContext.Snapshot snapshot =
+        VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).orElseThrow();
+    assertEquals(new JCustosVersion(1L), snapshot.snapshot());
+    assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.Continue.class,
+        new JCustosVersionEnforcer(versions, new RecordingAuditSink())
+            .enforce(snapshot.subjectId(), snapshot.tenant(), snapshot.snapshot(), "sid", "/app"));
   }
 
   @Test

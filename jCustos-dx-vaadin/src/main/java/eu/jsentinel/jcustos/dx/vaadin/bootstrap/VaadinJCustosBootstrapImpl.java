@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
+import eu.jsentinel.jcustos.components.SessionManagementScope;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
 import eu.jsentinel.jcustos.dx.internal.GateClass;
@@ -69,6 +70,7 @@ final class VaadinJCustosBootstrapImpl
   private boolean securedComponents;
   private boolean sessionManagementView;
   private Requirement sessionManagementRequirement;
+  private SessionManagementScope sessionManagementScope = SessionManagementScope.currentTenant();
   private boolean installed;
 
   private boolean discoverSecureRoutesEnabled;
@@ -120,6 +122,15 @@ final class VaadinJCustosBootstrapImpl
     }
     this.sessionManagementView = true;
     this.sessionManagementRequirement = requirement;
+    return this;
+  }
+
+  @Override
+  public VaadinJCustosBootstrap sessionManagementView(Requirement requirement,
+                                                      SessionManagementScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    sessionManagementView(requirement);
+    this.sessionManagementScope = scope;
     return this;
   }
 
@@ -286,7 +297,17 @@ final class VaadinJCustosBootstrapImpl
                   + "(or .role(...)) so administrators can reach it.")
               .ifPresent(warnings::add);
         }
-        SessionManagementContext.publish(sessionStore, null, sessionManagementRequirement);
+        if (sessionManagementScope.isAllTenants()) {
+          // SC019 (CWE-639): an administration over every tenant stays visible
+          warnings.add(new JCustosBootstrapWarning(
+              Severity.WARNING,
+              "session-management-view-all-tenants",
+              "/session-management lists and revokes the sessions of every tenant.",
+              "Use it for an operator who manages every tenant only; without a scope the route "
+                  + "is limited to the administrator's tenant."));
+        }
+        SessionManagementContext.publish(sessionStore, null, sessionManagementRequirement,
+            sessionManagementScope);
         services.add(new RegisteredJCustosService(
             SessionManagementRoute.class, SessionManagementRoute.class,
             ServiceSource.ACTIVATED.value(), false));
@@ -389,7 +410,8 @@ final class VaadinJCustosBootstrapImpl
     SessionStore sessionStore = state.sessionState().sessionStore();
     if (sessionStore != null) {
       if (sessionManagementView) {
-        SessionManagementContext.requireCompatible(sessionStore, null, sessionManagementRequirement);
+        SessionManagementContext.requireCompatible(sessionStore, null, sessionManagementRequirement,
+            sessionManagementScope);
       } else {
         VaadinSessionRevocation.requireCompatibleSessionStore(sessionStore);
       }

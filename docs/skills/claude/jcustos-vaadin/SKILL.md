@@ -48,7 +48,8 @@ Flow application. The end state is a working app with:
   records each session under its reference (`SessionRef`, `sref-…`),
   never under the session cookie (JS-SEC-117), and Revoke
   (`VaadinSessionRevocation::revoke`) ends the session at the click
-  (JS-SEC-131)
+  (JS-SEC-131); the view is limited to the signed-in administrator's
+  tenant (`SessionManagementScope.currentTenant()`, SC019)
 - an `/admin/roles` view for assigning / revoking roles (admin-only)
 
 Validated against the `demo-vaadin` reference module in this repo. The

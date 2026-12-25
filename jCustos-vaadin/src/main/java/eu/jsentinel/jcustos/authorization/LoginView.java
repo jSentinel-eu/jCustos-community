@@ -33,6 +33,8 @@ import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
@@ -58,6 +60,7 @@ import java.io.Serial;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 
@@ -195,6 +198,37 @@ public abstract class LoginView
    * @since 00.84.00
    */
   public static final String REASON_LOGIN_NOT_CONFIRMED = "LoginNotConfirmed";
+
+  /**
+   * Code of a login refused because the security version of the account changed while its
+   * credentials were being checked - a password reset, a lockout or a revoked role in between
+   * (SC020, CWE-367). Only a view that names the account before the check
+   * ({@link #versionKeyOf(String)}) can see this; audited as {@code LoginFailed} with the reason
+   * {@code Login refused after the credential check: login/credential-changed}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String CREDENTIAL_CHANGED = "login/credential-changed";
+
+  /**
+   * Code of a login refused because the account {@link #versionKeyOf(String)} named before the
+   * check is not the account the check bound (SC020). Fail closed: the version read before the
+   * check belongs to someone else.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String VERSION_KEY_MISMATCH = "login/version-key-mismatch";
+
+  /**
+   * Code of a login refused because the security version that {@link #versionKeyOf(String)}
+   * asked for could not be read, before or after the check (SC020).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String VERSION_UNAVAILABLE = LoginSessionRotation.VERSION_UNREADABLE;
 
   /**
    * Start of the {@code LoginFailed} reason of a login that its continuation refused after the
@@ -488,6 +522,8 @@ public abstract class LoginView
       }
     }
 
+    // SC020 / SB40 (CWE-367): the version before the check, when the view can name the account
+    final VersionBeforeCheck beforeCheck = versionBeforeCheck();
     boolean isValid;
     try {
       isValid = checkCredentialsWithin(permit);
@@ -523,6 +559,10 @@ public abstract class LoginView
       reactOnFailedLogin();
       return;
     }
+    // SC020 (CWE-367, CWE-613): the security version as it stands right after the check - the
+    // snapshot of the session, whatever changes until the login completes
+    final Result<Optional<LoginSessionRotation.VersionReading>, String> afterCheck =
+        LoginSessionRotation.readVersionOfBoundSubject();
 
     if (policy != null) {
       // JS-SEC-123 (CWE-367, CWE-307): the key can have been locked while the credentials
@@ -554,11 +594,24 @@ public abstract class LoginView
       }
     }
 
+    String versionRefusal = beforeCheck.refusalAgainst(afterCheck);
+    if (versionRefusal != null) {
+      refuse(versionRefusal);
+      return;
+    }
+    Optional<LoginSessionRotation.VersionReading> verified = beforeCheck.reading()
+        .or(() -> afterCheck.fold(reading -> reading, failure -> Optional.empty()));
+
     // S4a (00.86.00): the neutral hook between the verified credentials and the binding
     Instant passwordVerifiedAt = Instant.now();
     switch (continuation()) {
       case LoginContinuation.SecondFactorRequired required -> {
-        deferToSecondFactor(required, rememberMeRequested);
+        if (afterCheck.isFailure() && beforeCheck.reading().isEmpty()) {
+          // SC020: a login that waits for its second factor holds the version; fail closed
+          refuse(SecondFactorLogin.VERSION_UNAVAILABLE);
+          return;
+        }
+        deferToSecondFactor(required, rememberMeRequested, verified);
         return;
       }
       case LoginContinuation.Refused refused -> {
@@ -574,7 +627,10 @@ public abstract class LoginView
     // JS-SEC-003 / JS-SEC-060 / JS-SEC-146 (CWE-384): the post-login sequence - session id
     // rotation, SessionPolicy.onLogin, rotation audit, onSessionRotated hook, security
     // version snapshot - lives in LoginSessionRotation, shared with the OAuth2 callback.
-    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(this::onSessionRotated);
+    // SC020: the snapshot is the version read when the credentials were verified; without a
+    // reading (no drift detection, or a store that failed after the check) it is read now
+    LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(this::onSessionRotated,
+        verified.map(LoginSessionRotation.VersionReading::version).orElse(null));
     if (rotation.previousSessionId() != null && !rotation.rotated()) {
       // XR09-2 (CWE-384): fail closed, as the OAuth2 callback does - a subject bound to a
       // session id an attacker may have planted is worse than a failed login. A Vaadin
@@ -664,11 +720,13 @@ public abstract class LoginView
    * login that cannot be set up undoes the login.
    */
   private void deferToSecondFactor(LoginContinuation.SecondFactorRequired required,
-                                   boolean rememberMeRequested) {
+                                   boolean rememberMeRequested,
+                                   Optional<LoginSessionRotation.VersionReading> verified) {
     Result<PendingSecondFactor, String> pending;
     try {
+      // SC020: the pending login holds the version of the credential check, not a later one
       pending = SecondFactorLogin.begin(username(), required.factors(), secondFactorTimeout(),
-          rememberMeRequested);
+          rememberMeRequested, verified);
     } catch (RuntimeException beginFailure) {
       logger().warn("The login could not wait for its second factor: {}",
           beginFailure.getClass().getName());
@@ -728,6 +786,67 @@ public abstract class LoginView
     } catch (RuntimeException recordFailure) {
       logger().warn("The password proof of the login could not be recorded: {}",
           recordFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * SC020 / SB40: what {@link #versionKeyOf(String)} named before the check, and the version it
+   * read.
+   *
+   * @param reading the reading; empty when the view names no account or nothing is configured
+   * @param failed  {@code true} when the hook or the store failed
+   */
+  private record VersionBeforeCheck(Optional<LoginSessionRotation.VersionReading> reading,
+                                    boolean failed) {
+
+    /** The refusal code when the reading after the check contradicts this one; else null. */
+    String refusalAgainst(Result<Optional<LoginSessionRotation.VersionReading>, String> after) {
+      if (failed) {
+        return VERSION_UNAVAILABLE;
+      }
+      if (reading.isEmpty()) {
+        return null;
+      }
+      Optional<LoginSessionRotation.VersionReading> now =
+          after.fold(value -> value, failure -> Optional.empty());
+      if (now.isEmpty()) {
+        return VERSION_UNAVAILABLE;
+      }
+      if (!now.get().key().equals(reading.get().key())) {
+        return VERSION_KEY_MISMATCH;
+      }
+      return now.get().version().equals(reading.get().version()) ? null : CREDENTIAL_CHANGED;
+    }
+  }
+
+  /** SC020 / SB40: asks {@link #versionKeyOf(String)} and reads the version it names. */
+  private VersionBeforeCheck versionBeforeCheck() {
+    Optional<JCustosVersionKey> key;
+    try {
+      key = versionKeyOf(username());
+      if (key == null) {
+        key = Optional.empty();
+      }
+    } catch (RuntimeException hookFailure) {
+      logger().warn("versionKeyOf failed with {}; the login is refused after the check",
+          hookFailure.getClass().getName());
+      return new VersionBeforeCheck(Optional.empty(), true);
+    }
+    if (key.isEmpty()) {
+      return new VersionBeforeCheck(Optional.empty(), false);
+    }
+    try {
+      Optional<JCustosVersionStore> store =
+          JCustosServiceResolver.findJCustosVersionStore();
+      if (store.isEmpty()) {
+        return new VersionBeforeCheck(Optional.empty(), false);
+      }
+      return new VersionBeforeCheck(Optional.of(new LoginSessionRotation.VersionReading(
+          key.get(), store.get().current(key.get()))), false);
+    } catch (RuntimeException readFailure) {
+      logger().warn("The security version before the credential check could not be read: {}",
+          readFailure.getClass().getName());
+      return new VersionBeforeCheck(Optional.empty(), true);
     }
   }
 
@@ -824,6 +943,32 @@ public abstract class LoginView
   @ExperimentalJCustosApi
   protected LoginContinuation afterCredentialsVerified() {
     return LoginContinuation.complete();
+  }
+
+  /**
+   * Names the account a user name belongs to <em>before</em> its credentials are checked, so
+   * that the security version can be read before the check (SC020 with SB40, CWE-367). Without
+   * it the view reads the version right after {@link #checkCredentials()} returned - a password
+   * reset, a lockout or a revoked role during the key derivation of the check itself then goes
+   * unnoticed; one after the check is drift the session's first request finds.
+   * <p>
+   * With a key the view reads the version before the check and again after it. The login is
+   * refused and undone with {@link #CREDENTIAL_CHANGED} when the version changed in between,
+   * with {@link #VERSION_KEY_MISMATCH} when the check bound another account (the key must be the
+   * one the registered {@code SubjectIdResolver} gives the bound subject), and with
+   * {@link #VERSION_UNAVAILABLE} when the hook throws or the store cannot be read. A wrong user
+   * name is answered by the check, never by this hook: return the key of the name as entered, or
+   * empty when there is no such account - the version store must not be what tells them apart.
+   * The default answers empty. Without a {@code JCustosVersionStore} the key is not used.
+   *
+   * @param username the user name as entered; non-null, may be empty
+   * @return the key under which the account's security version is kept; empty when the view
+   *         cannot tell
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected Optional<JCustosVersionKey> versionKeyOf(String username) {
+    return Optional.empty();
   }
 
   /**

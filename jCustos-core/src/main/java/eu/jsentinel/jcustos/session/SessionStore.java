@@ -99,17 +99,6 @@ public interface SessionStore {
   boolean delete(SessionId sessionId);
 
   /**
-   * Returns every record currently persisted, in insertion order.
-   * Used by admin tooling — e.g. the Phase-8a
-   * {@code SessionManagementView} — that needs the full session
-   * inventory across all subjects.
-   * <p>
-   * Default returns an empty list so pre-existing implementations
-   * keep compiling; concrete stores override.
-   *
-   * @return immutable list of records, possibly empty; never {@code null}
-   */
-  /**
    * Moves the record stored under {@code from} to {@code to} (JS-SEC-060,
    * CWE-384). A record created during login must follow the HTTP session id
    * once the adapter rotates it; otherwise revocation by id misses the live
@@ -138,7 +127,37 @@ public interface SessionStore {
     return true;
   }
 
+  /**
+   * Returns every record currently persisted, in insertion order.
+   * Used by operator tooling that needs the full session inventory
+   * across all subjects and all tenants. A view for the administrator
+   * of one tenant reads {@link #findByTenant(TenantId)} instead (SC019).
+   * <p>
+   * Default returns an empty list so pre-existing implementations
+   * keep compiling; concrete stores override.
+   *
+   * @return immutable list of records, possibly empty; never {@code null}
+   */
   default List<SessionRecord> findAll() {
     return List.of();
+  }
+
+  /**
+   * Returns every record (in any {@link SessionStatus}) of {@code tenant},
+   * in insertion order (SC019, CWE-639). The inventory a tenant's
+   * administrator sees: no record of another tenant is part of it.
+   * <p>
+   * The default filters {@link #findAll()}; a store with an index per
+   * tenant may override it. Like {@code findAll}, the default answers an
+   * empty list for a store that does not override {@code findAll}.
+   *
+   * @param tenant tenant scope; must not be {@code null}
+   * @return immutable list of records, possibly empty; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default List<SessionRecord> findByTenant(TenantId tenant) {
+    Objects.requireNonNull(tenant, "tenant must not be null");
+    return findAll().stream().filter(record -> tenant.equals(record.tenant())).toList();
   }
 }

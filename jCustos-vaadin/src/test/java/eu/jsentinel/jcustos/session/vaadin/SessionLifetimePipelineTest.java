@@ -165,11 +165,11 @@ class SessionLifetimePipelineTest {
     // stay active until just before the cap, then cross it
     for (int i = 0; i < 28; i++) {
       clock.advance(Duration.ofMinutes(25));
-      assertFalse(pipeline.fire(view, "privileged").sessionExpired());
+      assertFalse(pipeline.interact(view, "privileged").sessionExpired());
     }
     clock.advance(Duration.ofMinutes(25));
 
-    Exchange exchange = pipeline.fire(view, "privileged");
+    Exchange exchange = pipeline.interact(view, "privileged");
 
     assertTrue(exchange.sessionExpired(), exchange.body());
     assertEquals(28, WorkView.ACTIONS.get(), "the request that crosses the cap is not executed");
@@ -207,7 +207,8 @@ class SessionLifetimePipelineTest {
     for (int i = 0; i < 8; i++) {
       clock.advance(Duration.ofMinutes(6));
       assertFalse(pipeline.poll().sessionExpired());
-      assertFalse(pipeline.fire(view, "privileged").sessionExpired(), "interaction " + i);
+      // SC018: the click carries the pointerdown the input listener records
+      assertFalse(pipeline.interact(view, "privileged").sessionExpired(), "interaction " + i);
     }
 
     assertEquals(8, WorkView.ACTIONS.get());
@@ -219,7 +220,8 @@ class SessionLifetimePipelineTest {
   @DisplayName("(c) anonymous round-trips count: a login after a long anonymous visit is not idle at once")
   void loginAfterAnonymousBrowsing_isNotIdle() {
     clock.advance(Duration.ofMinutes(40));
-    assertFalse(pipeline.fire(view, "privileged").sessionExpired(), "anonymous request");
+    // SC018: the click on "Sign in" is user input, stamped without a bound subject
+    assertFalse(pipeline.interact(view, "privileged").sessionExpired(), "anonymous request");
     login("alice");
 
     Exchange exchange = pipeline.fire(view, "privileged");
@@ -273,14 +275,35 @@ class SessionLifetimePipelineTest {
   }
 
   @Test
-  @DisplayName("(d) a push message of a live session counts as activity")
-  void pushMessage_liveSession_advancesActivity() {
+  @DisplayName("SC018 (d) a push message without user input is no activity: the session runs into the idle timeout")
+  void pushMessage_withoutInput_isNoActivity() {
+    login("alice");
+    for (int i = 0; i < 5; i++) {
+      clock.advance(Duration.ofMinutes(6));
+      assertTrue(pipeline.pushMessage().sessionFound(), "message " + i + " is inside the idle timeout");
+    }
+    assertTrue(audit.events().isEmpty());
+
+    clock.advance(Duration.ofMinutes(6));
+    PushOutcome late = pipeline.pushMessage();
+
+    assertFalse(late.sessionFound(), "36 minutes of push messages without input are an idle session");
+    assertEquals(SessionExpired.REASON_IDLE_TIMEOUT, audit.single(SessionExpired.class).reason());
+    assertTrue(subjects.currentSubject(String.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC018 (d) a push message that carries user input keeps the session alive")
+  void pushMessage_withInput_keepsTheSessionAlive() {
     login("alice");
     for (int i = 0; i < 8; i++) {
       clock.advance(Duration.ofMinutes(6));
-      assertTrue(pipeline.pushMessage().sessionFound(), "message " + i);
+      PushOutcome message = pipeline.pushMessage(RequestPipeline.inputRpc(pipeline.ui(), "keydown"));
+      assertNull(message.failure(), "message " + i);
+      assertTrue(message.sessionFound(), "message " + i);
     }
-    assertTrue(audit.events().isEmpty());
+    assertTrue(audit.events().isEmpty(), "48 minutes with a key press every six minutes is no idle session");
+    assertEquals(Optional.of("alice"), subjects.currentSubject(String.class));
   }
 
   @Test
@@ -328,7 +351,7 @@ class SessionLifetimePipelineTest {
     UI otherTab = pipeline.openUi();
     for (int i = 0; i < 28; i++) {
       clock.advance(Duration.ofMinutes(25));
-      assertFalse(pipeline.fire(view, "privileged").sessionExpired(), "click " + i);
+      assertFalse(pipeline.interact(view, "privileged").sessionExpired(), "click " + i);
     }
     clock.advance(Duration.ofMinutes(25));
     WorkView.ACTIONS.set(0);

@@ -53,6 +53,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -127,6 +128,63 @@ class SessionLifetimeListenerTest {
     assertEquals(later, session.getAttribute(SessionLifetimeListener.LAST_ACTIVITY_ATTRIBUTE));
     assertNull(event.forwardTarget);
     assertTrue(audit.events().isEmpty(), "active sessions must not emit SESSION_EXPIRED");
+  }
+
+  @Test
+  @DisplayName("SC018: only a navigation the browser starts is activity")
+  void personNavigationTriggers() {
+    assertEquals(EnumSet.of(NavigationTrigger.PAGE_LOAD, NavigationTrigger.REFRESH,
+            NavigationTrigger.ROUTER_LINK, NavigationTrigger.HISTORY, NavigationTrigger.CLIENT_SIDE),
+        SessionLifetimeListener.PERSON_NAVIGATION_TRIGGERS);
+    for (NavigationTrigger trigger : NavigationTrigger.values()) {
+      assertEquals(SessionLifetimeListener.PERSON_NAVIGATION_TRIGGERS.contains(trigger),
+          SessionLifetimeListener.isPersonNavigation(new RecordingEvent(trigger)), trigger.name());
+    }
+  }
+
+  @Test
+  @DisplayName("SC018: UI.navigate, a forward and refreshCurrentRoute are checked but do not extend the session")
+  void serverSideNavigation_isNoActivity() {
+    LoginListeners.setLoginListener(new TestLoginListener());
+    for (NavigationTrigger trigger : List.of(NavigationTrigger.UI_NAVIGATE,
+        NavigationTrigger.PROGRAMMATIC, NavigationTrigger.REFRESH_ROUTE)) {
+      InMemoryVaadinSession session = bindSession(T0);
+      SubjectStores.setSubjectStore(new InMemorySubjectStore());
+      SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+      session.setAttribute(SessionLifetimeListener.LAST_ACTIVITY_ATTRIBUTE, T0);
+
+      // within the idle timeout: checked, active, but the stamp stays where the person left it
+      navigateAt(T0.plus(Duration.ofMinutes(20)), new RecordingEvent(trigger));
+      assertEquals(T0, session.getAttribute(SessionLifetimeListener.LAST_ACTIVITY_ATTRIBUTE),
+          trigger + " must not advance the activity");
+
+      // a second rotation of the kiosk view 20 minutes later is past the idle timeout
+      RecordingEvent late = new RecordingEvent(trigger);
+      navigateAt(T0.plus(Duration.ofMinutes(40)), late);
+      assertEquals(StubLoginView.class, late.forwardTarget, trigger + " still ends an idle session");
+      assertTrue(audit.events().stream().anyMatch(SessionExpired.class::isInstance));
+      audit.clear();
+      CurrentInstance.clearAll();
+    }
+  }
+
+  @Test
+  @DisplayName("SC018: a router link within the idle timeout extends the session")
+  void browserNavigation_isActivity() {
+    InMemoryVaadinSession session = bindSession(T0);
+    SubjectStores.setSubjectStore(new InMemorySubjectStore());
+    SubjectStores.subjectStore().setCurrentSubject("alice", String.class);
+    LoginListeners.setLoginListener(new TestLoginListener());
+    session.setAttribute(SessionLifetimeListener.LAST_ACTIVITY_ATTRIBUTE, T0);
+
+    Instant first = T0.plus(Duration.ofMinutes(20));
+    navigateAt(first, new RecordingEvent(NavigationTrigger.ROUTER_LINK));
+    assertEquals(first, session.getAttribute(SessionLifetimeListener.LAST_ACTIVITY_ATTRIBUTE));
+
+    RecordingEvent second = new RecordingEvent(NavigationTrigger.HISTORY);
+    navigateAt(T0.plus(Duration.ofMinutes(40)), second);
+    assertNull(second.forwardTarget, "the session was extended by the router link");
+    assertTrue(audit.events().isEmpty());
   }
 
   @Test
@@ -374,6 +432,17 @@ class SessionLifetimeListenerTest {
     return count;
   }
 
+  /**
+   * Runs the listener for {@code event} at {@code now}, with the 30-minute idle timeout of a
+   * {@link TimeoutSessionPolicy} on the same fixed clock.
+   */
+  private void navigateAt(Instant now, RecordingEvent event) {
+    JCustosServiceResolver.setSessionPolicy(new TimeoutSessionPolicy<>(
+        new TimeoutSessionPolicy.Config(Duration.ofMinutes(30), Duration.ofHours(12), false, "/login"),
+        Clock.fixed(now, ZoneOffset.UTC), audit));
+    new SessionLifetimeListener(Clock.fixed(now, ZoneOffset.UTC)).beforeEnter(event);
+  }
+
   private InMemoryVaadinSession bindSession(Instant createdAt) {
     InMemoryVaadinSession session = new InMemoryVaadinSession(createdAt);
     boundSession = session;
@@ -504,10 +573,15 @@ class SessionLifetimeListenerTest {
 
     Class<? extends Component> forwardTarget;
 
+    /** A navigation the browser starts, which is activity (SC018). */
     RecordingEvent() {
+      this(NavigationTrigger.ROUTER_LINK);
+    }
+
+    RecordingEvent(NavigationTrigger trigger) {
       super(
           new Router(new TestRouteRegistry()),
-          NavigationTrigger.PROGRAMMATIC,
+          trigger,
           new Location(""),
           PlaceholderTarget.class,
           new UI(),

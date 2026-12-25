@@ -25,7 +25,10 @@ import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
+import eu.jsentinel.jcustos.audit.LoginFailed;
+import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
+import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.internal.CurrentInstance;
@@ -42,6 +45,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -213,6 +218,114 @@ class LoginViewJCustosVersionCaptureTest {
     assertEquals(new JCustosVersion(1L), snap.snapshot());
   }
 
+  // ── SC020: the snapshot is the version of the credential check ──
+
+  @Test
+  @DisplayName("SC020 a version raised after the check is drift: the snapshot stays at the check's version")
+  void raiseAfterTheCheck_isDrift() throws Exception {
+    InMemoryVaadinSession session = bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    InMemoryJCustosVersionStore versionStore = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    JCustosServiceResolver.setSubjectIdResolver(stringSubjectIdResolver());
+    JCustosVersionKey aliceKey = new JCustosVersionKey(TenantId.DEFAULT, new SubjectId(ALICE));
+
+    TestLoginView view = new TestLoginView();
+    view.acceptCredentials = true;
+    view.bindOnCheck = subjectStore;
+    // a password reset after the check returned, before the login completes
+    view.afterCheck = () -> versionStore.increment(aliceKey);
+
+    invokeValidate(view);
+    VaadinSession.setCurrent(session);
+
+    assertTrue(view.navigatedToApp);
+    VaadinJCustosVersionContext.Snapshot snap = VaadinJCustosVersionContext.current(session).orElseThrow();
+    assertEquals(JCustosVersion.INITIAL, snap.snapshot(), "the version as it stood at the check");
+    assertEquals(new JCustosVersion(1L), versionStore.current(aliceKey));
+    assertInstanceOf(JCustosVersionEnforcer.EnforcementOutcome.SessionStale.class,
+        new JCustosVersionEnforcer(versionStore, new RecordingAuditSink())
+            .enforce(snap.subjectId(), snap.tenant(), snap.snapshot(), "sid", "/app"),
+        "the first request of the session finds the drift");
+  }
+
+  @Test
+  @DisplayName("SC020 versionKeyOf: a version raised during the check refuses the login")
+  void versionKeyOf_raiseDuringTheCheck_refuses() throws Exception {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    InMemoryJCustosVersionStore versionStore = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    JCustosServiceResolver.setSubjectIdResolver(stringSubjectIdResolver());
+    JCustosVersionKey aliceKey = new JCustosVersionKey(TenantId.DEFAULT, new SubjectId(ALICE));
+
+    TestLoginView view = new TestLoginView();
+    view.acceptCredentials = true;
+    view.bindOnCheck = subjectStore;
+    view.keyBeforeCheck = aliceKey;
+    // the reset lands while the key derivation runs
+    view.duringCheck = () -> versionStore.increment(aliceKey);
+
+    invokeValidate(view);
+
+    assertFalse(view.navigatedToApp, "the application must not be reached");
+    assertEquals(1, view.failedReactions);
+    assertTrue(subjectStore.currentSubject(String.class).isEmpty(), "the login is undone");
+    assertEquals("Login refused after the credential check: " + LoginView.CREDENTIAL_CHANGED,
+        audit.single(LoginFailed.class).reason());
+  }
+
+  @Test
+  @DisplayName("SC020 versionKeyOf naming another account refuses the login")
+  void versionKeyOf_otherAccount_refuses() throws Exception {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    JCustosServiceResolver.setJCustosVersionStore(new InMemoryJCustosVersionStore());
+    JCustosServiceResolver.setSubjectIdResolver(stringSubjectIdResolver());
+
+    TestLoginView view = new TestLoginView();
+    view.acceptCredentials = true;
+    view.bindOnCheck = subjectStore;
+    view.keyBeforeCheck = new JCustosVersionKey(TenantId.DEFAULT, new SubjectId("bob"));
+
+    invokeValidate(view);
+
+    assertFalse(view.navigatedToApp);
+    assertEquals("Login refused after the credential check: " + LoginView.VERSION_KEY_MISMATCH,
+        audit.single(LoginFailed.class).reason());
+  }
+
+  @Test
+  @DisplayName("SC020 versionKeyOf without a change: the login completes with the version read before the check")
+  void versionKeyOf_withoutChange_completes() throws Exception {
+    InMemoryVaadinSession session = bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    InMemoryJCustosVersionStore versionStore = new InMemoryJCustosVersionStore();
+    JCustosVersionKey aliceKey = new JCustosVersionKey(TenantId.DEFAULT, new SubjectId(ALICE));
+    versionStore.increment(aliceKey);
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    JCustosServiceResolver.setSubjectIdResolver(stringSubjectIdResolver());
+
+    TestLoginView view = new TestLoginView();
+    view.acceptCredentials = true;
+    view.bindOnCheck = subjectStore;
+    view.keyBeforeCheck = aliceKey;
+
+    invokeValidate(view);
+    VaadinSession.setCurrent(session);
+
+    assertTrue(view.navigatedToApp);
+    assertEquals(new JCustosVersion(1L), VaadinJCustosVersionContext.current(session).orElseThrow().snapshot());
+  }
+
   // ── Reflection helpers (mirror LoginViewTest) ─────────────────
 
   private static <T> void setField(LoginView view, String name, Class<T> type, String value) throws Exception {
@@ -260,8 +373,30 @@ class LoginViewJCustosVersionCaptureTest {
   static final class TestLoginView extends LoginView {
     boolean acceptCredentials;
     boolean navigatedToApp;
-    @Override public boolean checkCredentials() { return acceptCredentials; }
+    int failedReactions;
+    InMemorySubjectStore bindOnCheck;
+    JCustosVersionKey keyBeforeCheck;
+    Runnable duringCheck = () -> { };
+    Runnable afterCheck = () -> { };
+
+    @Override public boolean checkCredentials() {
+      duringCheck.run();
+      if (acceptCredentials && bindOnCheck != null) {
+        bindOnCheck.setCurrentSubject(ALICE, String.class);
+      }
+      return acceptCredentials;
+    }
+
+    @Override protected LoginContinuation afterCredentialsVerified() {
+      afterCheck.run();
+      return LoginContinuation.complete();
+    }
+
+    @Override protected Optional<JCustosVersionKey> versionKeyOf(String username) {
+      return Optional.ofNullable(keyBeforeCheck);
+    }
+
     @Override public void navigateToApp() { navigatedToApp = true; }
-    @Override public void reactOnFailedLogin() { /* unused */ }
+    @Override public void reactOnFailedLogin() { failedReactions++; }
   }
 }

@@ -42,6 +42,12 @@ final class TestViews {
   static BiFunction<TenantId, SubjectId, Optional<?>> subjects =
       (tenant, subject) -> Optional.of(subject.value());
 
+  /**
+   * SC020: runs in the rotation hook of {@link KeyLoginView}, after the key proved the account
+   * and its version was read, before the snapshot is recorded.
+   */
+  static Runnable whileRotating = () -> { };
+
   private TestViews() {
   }
 
@@ -62,6 +68,7 @@ final class TestViews {
           .onSessionRotated((previous, current) -> {
             rotations.add(previous);
             rotations.add(current);
+            whileRotating.run();
           });
       setCustomElements(passkey);
     }

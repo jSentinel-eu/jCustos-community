@@ -41,8 +41,11 @@ import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.ClientAuthentication;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2ClientConfig;
 import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
+import eu.jsentinel.jcustos.session.vaadin.JCustosVersionEnforcerListener;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
 import eu.jsentinel.jcustos.test.FakeAuthenticationService;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
@@ -134,6 +137,7 @@ class OAuth2CallbackSessionRotationTest {
     CallbackView.rotatedFrom = null;
     CallbackView.rotatedTo = null;
     CallbackView.tokensSeen = false;
+    CallbackView.whileRotating = () -> { };
 
     Routes routes = new Routes();
     routes.getRoutes().addAll(List.of(CallbackView.class, LandingView.class, ErrorLandingView.class));
@@ -239,6 +243,54 @@ class OAuth2CallbackSessionRotationTest {
     assertEquals(SessionRef.of(session.getSession().getId()), snapshot.sessionId(),
         "the snapshot names the reference of the surviving id");
     assertEquals(1L, snapshot.snapshot().value());
+  }
+
+  @Test
+  @DisplayName("SC020: a version raised after onTokens bound the subject is drift - the first navigation ends with SessionStale")
+  void versionRaisedBeforeTheRotation_isDrift() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosVersionKey alice = new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of("alice"));
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    // the enforcement the bootstrap registers, on the navigation path of this UI
+    UI.getCurrent().addBeforeEnterListener(new JCustosVersionEnforcerListener(
+        new JCustosVersionEnforcer(versions, audit), ErrorLandingView.class));
+    // a password reset or a revoked role that lands after onTokens bound alice, while the
+    // session id rotates - the hook runs inside afterLogin, before the snapshot is recorded
+    CallbackView.whileRotating = () -> versions.increment(alice);
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+
+    UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+
+    assertTrue(CallbackView.tokensSeen, "the code exchange succeeded");
+    assertNotNull(CallbackView.rotatedTo, "the session id rotated");
+    assertEquals(new JCustosVersion(1L), versions.current(alice));
+    eu.jsentinel.jcustos.audit.SessionStale stale =
+        audit.single(eu.jsentinel.jcustos.audit.SessionStale.class);
+    assertEquals("alice", stale.subjectId());
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(),
+        "the drifted subject is dropped");
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the drifted session is ended");
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0),
+        "the first navigation of the new session does not reach the success target");
+  }
+
+  @Test
+  @DisplayName("SC020: without a change after onTokens the snapshot is the version read at binding and the login completes")
+  void versionUnchanged_completesWithTheBindingVersion() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosVersionKey alice = new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of("alice"));
+    versions.increment(alice);
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    UI.getCurrent().addBeforeEnterListener(new JCustosVersionEnforcerListener(
+        new JCustosVersionEnforcer(versions, audit), ErrorLandingView.class));
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+
+    UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+
+    assertEquals(new JCustosVersion(1L),
+        VaadinJCustosVersionContext.current(session).orElseThrow().snapshot());
+    assertTrue(audit.events().stream().noneMatch(eu.jsentinel.jcustos.audit.SessionStale.class::isInstance));
+    assertInstanceOf(LandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
   }
 
   @Test
@@ -376,6 +428,8 @@ class OAuth2CallbackSessionRotationTest {
     static String rotatedFrom;
     static String rotatedTo;
     static boolean tokensSeen;
+    /** SC020: runs inside the rotation, after the version was read at binding. */
+    static Runnable whileRotating = () -> { };
 
     @Override protected AuthorizationCodeFlow flow() {
       return flow;
@@ -397,6 +451,7 @@ class OAuth2CallbackSessionRotationTest {
     @Override protected void onSessionRotated(String previousSessionId, String currentSessionId) {
       rotatedFrom = previousSessionId;
       rotatedTo = currentSessionId;
+      whileRotating.run();
     }
   }
 

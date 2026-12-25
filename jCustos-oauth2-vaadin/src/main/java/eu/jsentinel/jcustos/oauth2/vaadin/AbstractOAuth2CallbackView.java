@@ -50,6 +50,7 @@ import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
+import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
@@ -427,6 +428,10 @@ public abstract class AbstractOAuth2CallbackView extends Div
         event.forwardTo(errorTarget());
         return;
       }
+      // SC020 (CWE-367): the security version as it stands when onTokens bound the subject is
+      // the session's snapshot; a change until the rotation is drift the next request finds
+      JCustosVersion boundVersion =
+          LoginSessionRotation.securityVersionOfBoundSubject().orElse(null);
       if (stepUp.isPresent() && !sameSubject(stepUp.get())) {
         // B4 (bridge concept B.1, item 4): a step-up never changes the subject of a session
         event.forwardTo(errorTarget());
@@ -434,7 +439,8 @@ public abstract class AbstractOAuth2CallbackView extends Div
       }
       // JS-SEC-146 (CWE-384): a federated login rotates the session id like every other
       // login - unconditionally, and before the user reaches the application.
-      LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(this::onSessionRotated);
+      LoginSessionRotation.Outcome rotation =
+          LoginSessionRotation.afterLogin(this::onSessionRotated, boundVersion);
       if (!rotation.rotated()) {
         // Fail closed: tokens bound to a session id an attacker may know are worse than a
         // failed login.
