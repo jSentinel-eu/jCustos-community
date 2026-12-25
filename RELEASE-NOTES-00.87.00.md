@@ -209,6 +209,14 @@ deploy.
 | Dependabot on the GitHub mirror | The alerts stay on as a second source next to the OSV stage; the pull requests, which cannot be merged on the mirror, are switched off, and the open alerts are looked through before every release (`docs/security/release-verification.md`, SA44-F-D2, option c). The switch on GitHub is the maintainer's. |
 | Tests | `scripts/tests/test_workflow_policy.py` (39 tests) and `scripts/tests/test_pit_summary.py` (13 tests), 117 in `scripts/tests`: an image by tag, by the short `container:` form or with a truncated digest, an action, `pull_request_target` (also in an inline trigger list), missing or write permissions, a job without timeout, an expression in a run block, an inline run or a shell comment of a script, an event field passed through `env:`, a secret that is not allowed, `github.token`, a secret for the whole job or given to the build step, a missing required workflow, a script without the leading `unset`, with an incomplete one or with one after another command, an inline run of the build, a build without `exec` or with a further command on its line, a script that reads a token variable and a step holding a secret that writes to an env file fail - among them the probe of the follow-up review, which passed the policy before (the checkout appends the token to `GITHUB_ENV`, the build sends `$FORGEJO_TOKEN` with `curl`); the workflows of this repository pass with the arguments the gate uses (read from `scripts/gate.sh`). Reports without any mutation, with a class outside the package or unreadable fail; no report means not run; the newest timestamped report counts; a module with test sources but no mutated class, or selected without a report, warns, one without test sources does not; the PIT target in `pom.xml` is the project package. The policy fails against the workflows as they were before this change (unpinned image) and against those of the first version of this change (no `unset`, the build not started with `exec`; 12 findings). Run by hand: `scripts/mutation.sh jCustos-credentials-hibp` mutates 2 classes, 136 mutations, 87 % detected. |
 
+### The in-memory `jti` store evicts in logarithmic time (ER37, decision ER37-D1)
+
+| Area | Change |
+|---|---|
+| `InMemoryJtiStore` (CWE-407) | The store now keeps an index of its entries ordered by expiry next to the digest map. On a full store `record` no longer scans every entry twice while holding the monitor: purging the expired entries and evicting the soonest-to-expire one cost `O(log n)` per entry, and each expired entry is purged exactly once. Until now a flood of fresh DPoP proofs or logout tokens against a full store of 100 000 entries cost a linear scan per call and throttled every check of the JVM that shares the store to a few hundred per second. The SHA-256 digest of the `jti` is computed before the lock is taken. The eviction order is unchanged - expired entries first, then the soonest expiry (R012) - and so is the residual risk of a sustained flood on a single JVM (JS-SEC-008): a production resource server still needs a shared store. |
+| Capacity | The default capacity is `CapacityBound.DEFAULT_MAX_ENTRIES` (100 000, unchanged), and a capacity below one is refused by `CapacityBound.requirePositiveCapacity` - still with `IllegalArgumentException`, now with the message `capacity must be >= 1, was <n>`. `InMemoryJtiStore.DEFAULT_MAX_ENTRIES` is deprecated for removal and is an alias of `CapacityBound.DEFAULT_MAX_ENTRIES` (ER37-D1, option a). |
+| Tests | `InMemoryJtiStoreCapacityTest` (`jCustos-core`) fills a real store to 100 000 live entries and records 100 000 more within a bound of five seconds (the linear scan exceeded it); the acceptance bound of one second runs with `-Djcustos.timing=true`. Further tests cover the purge of expired entries before a live one is evicted, an index that stays in step with the map when an expired `jti` is recorded again a thousand times, the replay detection after evictions and the refused capacity. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -244,6 +252,7 @@ maintainer's confirmation:
 | SA44-D1 (`6a6a83ac`) | How does the static analysis become a blocking stage although the profile already reports findings on develop? | (a) Blocking stage; `UNSAFE_HASH_EQUALS` reviewed hit by hit, the other findings listed per class and method as an unreviewed baseline for a follow-up item |
 | SA44-F-D1 (`6da9861e`) | How do the CI runs read repositories that git.jsentinel.eu does not serve anonymously? | (a) The job token for the run's own repository, named in the checkout step only, the variables the runner puts it under unset in every script; the enterprise run reads the community with a read-only token of its own |
 | SA44-F-D2 (`2667ad04`) | How are the Dependabot reports of the GitHub mirror handled? | (c) Alerts stay on and are looked through before every release; the pull requests are switched off; the OSV stage stays the binding check |
+| ER37-D1 (`bf2cf05c`) | Is `InMemoryJtiStore.DEFAULT_MAX_ENTRIES` removed in 00.87.00 or deprecated first? | (a) Deprecated for removal, as an alias of `CapacityBound.DEFAULT_MAX_ENTRIES` |
 
 ## Upgrading
 
@@ -444,6 +453,10 @@ deploying, check:
   store: an `InMemorySingleUseTokenStore` then still shares its total bound - pass two stores to
   separate the budgets. A passwordless ceremony opened before the upgrade is not found by its
   finish afterwards; it expires within two minutes and the user starts again.
+- **`InMemoryJtiStore.DEFAULT_MAX_ENTRIES` (ER37), deprecation.** The constant is deprecated for
+  removal; use `CapacityBound.DEFAULT_MAX_ENTRIES`, which has the same value. Code that asserts the
+  message of the `IllegalArgumentException` for a capacity below one now reads
+  `capacity must be >= 1, was <n>`. The behaviour of the store and its eviction order are unchanged.
 - **Release key in the published documents (SA42).** Whoever builds releases with a key of their own
   (`JCUSTOS_RELEASE_KEY_FINGERPRINT`) has to name that fingerprint in `SECURITY.md`, `README.md` and
   `docs/security/release-verification.md` as well; the release scripts refuse otherwise.
