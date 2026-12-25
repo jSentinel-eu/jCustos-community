@@ -24,6 +24,10 @@ import eu.jsentinel.jcustos.audit.EnrolmentLinkRedeemed;
 import eu.jsentinel.jcustos.audit.EnrolmentLinkRejected;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
@@ -366,5 +370,26 @@ class EmergencyLinkRedemptionTest {
     assertEquals(Optional.empty(), record.issuedBy());
     assertTrue(record.toString().contains("issuedBy=host"));
     assertEquals(T0.plus(Duration.ofMinutes(30)), record.expiresAt());
+  }
+
+  @Test
+  @DisplayName("SC002: an emergency link of beta ends the sessions of admin@beta, not of the default "
+      + "tenant's admin")
+  void emergencyLinkOfAnotherTenant_revokesInThatTenant() {
+    TenantId beta = TenantId.of("beta");
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    EnrolmentLinkRedemption shared = unconfigured
+        .withChangeListener(RevokingCredentialChangeListener.builder().versionStore(versions)
+            .failClosed().build())
+        .withEmergencyRevocation(EmergencyKeyRevocation.over(keys));
+    SecretValue link = links.issue(beta, ADMIN, RP_ID, EnrolmentLinkPurpose.EMERGENCY,
+        Optional.empty(), EnrolmentLinkStore.DEFAULT_EMERGENCY_TTL).getOrThrow().token();
+
+    shared.redeem(beta, link, Optional.empty(), "203.0.113.7", SESSION).getOrThrow();
+
+    assertEquals(new JCustosVersion(1), versions.current(
+        new JCustosVersionKey(beta, ADMIN)));
+    assertEquals(new JCustosVersion(0), versions.current(
+        new JCustosVersionKey(TENANT, ADMIN)));
   }
 }

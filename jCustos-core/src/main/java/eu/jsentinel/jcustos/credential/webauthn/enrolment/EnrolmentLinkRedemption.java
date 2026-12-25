@@ -56,6 +56,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -138,7 +139,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
   private final Clock clock;
   private final Supplier<JCustosAuditService> audit;
   private final CredentialChangeListener changeListener;
-  private final Function<SubjectId, String> usernameResolver;
+  private final BiFunction<TenantId, SubjectId, String> usernameResolver;
   /** Throttle asked before a presented link is checked; {@code null} when none is configured. */
   private final AbuseDetectionService abuseDetection;
   private final AbuseAttemptType abuseAttemptType;
@@ -162,7 +163,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
                                  EnrolmentPasswordCheck passwords, String rpId) {
     this(links, paths, accountStates, passwords, rpId, Clock.systemUTC(),
         JCustosServiceResolver::securityAuditService, CredentialChangeListener.noop(),
-        SubjectId::value, null, null, null, false);
+        (tenant, subject) -> subject.value(), null, null, null, false);
   }
 
   private EnrolmentLinkRedemption(EnrolmentLinkStore links, SignInPathPolicies paths,
@@ -170,7 +171,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
                                   EnrolmentPasswordCheck passwords, String rpId, Clock clock,
                                   Supplier<JCustosAuditService> audit,
                                   CredentialChangeListener changeListener,
-                                  Function<SubjectId, String> usernameResolver,
+                                  BiFunction<TenantId, SubjectId, String> usernameResolver,
                                   AbuseDetectionService abuseDetection,
                                   AbuseAttemptType abuseAttemptType,
                                   EmergencyKeyRevocation emergencyRevocation,
@@ -236,9 +237,21 @@ public final class EnrolmentLinkRedemption implements HasLogger {
    * @return the configured copy
    */
   public EnrolmentLinkRedemption withUsernameResolver(Function<SubjectId, String> resolver) {
+    Objects.requireNonNull(resolver, "resolver must not be null");
+    return withUsernameResolver((tenant, subject) -> resolver.apply(subject));
+  }
+
+  /**
+   * @param resolver the user name of a subject of a tenant - for the counters of the path and
+   *                 the change listener (SC002); non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public EnrolmentLinkRedemption withUsernameResolver(
+      BiFunction<TenantId, SubjectId, String> resolver) {
     return new EnrolmentLinkRedemption(links, paths, accountStates, passwords, rpId, clock,
-        audit, changeListener, resolver, abuseDetection, abuseAttemptType, emergencyRevocation,
-        changeListenerConfigured);
+        audit, changeListener, Objects.requireNonNull(resolver, "resolver must not be null"),
+        abuseDetection, abuseAttemptType, emergencyRevocation, changeListenerConfigured);
   }
 
   /**
@@ -393,7 +406,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     SubjectId subject = record.subject();
     String username;
     try {
-      username = usernameResolver.apply(subject);
+      username = usernameResolver.apply(tenant, subject);
     } catch (RuntimeException resolverFailure) {
       username = null;
     }
@@ -486,7 +499,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       }
       revokedKeys = revoked.getOrThrow();
       // the sessions and tokens of the account end before a registration is admitted
-      if (!notifyListener(username, at)) {
+      if (!notifyListener(tenant, username, at)) {
         logger().warn("webauthn/enrolment-unavailable: the sessions of emergency link {} could "
             + "not be revoked", consumed.lookupKey());
         emergencyRejected(consumed, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
@@ -505,7 +518,7 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     logger().info("webauthn/enrolment-link-redeemed: link {} of subject '{}' ({})",
         consumed.lookupKey(), LogFieldScrubber.scrub(subject.value()), consumed.reason());
     if (!emergency) {
-      notifyListener(username, at);
+      notifyListener(tenant, username, at);
     }
     return Result.success(new RedeemedEnrolment(consumed, AuthenticationProof.enrolmentLink(at)));
   }
@@ -762,10 +775,13 @@ public final class EnrolmentLinkRedemption implements HasLogger {
     }
   }
 
-  /** Tells the change listener; {@code false} when it threw. */
-  private boolean notifyListener(String username, Instant at) {
+  /**
+   * Tells the change listener, with the tenant of the link (SC002); {@code false} when it
+   * threw.
+   */
+  private boolean notifyListener(TenantId tenant, String username, Instant at) {
     try {
-      changeListener.credentialChanged(username,
+      changeListener.credentialChanged(tenant, username,
           CredentialChangeListener.Cause.SECURITY_KEYS_RESET, at);
       return true;
     } catch (RuntimeException listenerFailure) {

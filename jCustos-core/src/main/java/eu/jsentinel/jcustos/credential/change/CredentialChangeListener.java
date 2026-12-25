@@ -23,9 +23,11 @@
 package eu.jsentinel.jcustos.credential.change;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -67,6 +69,26 @@ import java.util.Optional;
  * {@link Cause#SECURITY_KEYS_RESET}, {@link Cause#SECURITY_KEY_REMOVED} and
  * {@link Cause#TOTP_RESET} for the second factors: a lost or reset factor must
  * not leave the sessions and tokens alive that were obtained with it.</p>
+ *
+ * <p><strong>Tenant of the change</strong> (SC002, since 00.87.00): the
+ * services that take the tenant per call - {@code TotpAdministration#reset},
+ * {@code TotpEnrolmentService#remove} and the replacement of a credential,
+ * {@code DefaultSecurityKeyAdministration#resetKeys} and {@code #removeKey},
+ * the owner's key removal and {@code EnrolmentLinkRedemption#redeem} - call
+ * {@link #credentialChanged(TenantId, String, Cause, Instant)} with the tenant
+ * of the account they changed. A single instance of these services may serve
+ * every tenant of an installation; a listener that ends sessions or revokes
+ * tokens has to act in the tenant passed in, because the sessions are checked
+ * against the security version of {@code (session tenant, subject)}.
+ * Implementations that revoke anything must therefore override the
+ * four-argument method; the default passes the change on to the three-argument
+ * method and logs {@code credential/change-tenant-ignored} once per listener
+ * class when the tenant is not {@link TenantId#DEFAULT}, so that a listener
+ * that cannot see the tenant is not silently wrong.
+ * {@code PasswordChangeService}, {@code PasswordResetService},
+ * {@code CredentialLifecycleService} and {@code MassCredentialStatusChange}
+ * know no tenant per call yet and keep calling the three-argument method;
+ * once one of them takes a tenant, it has to call the four-argument method.</p>
  *
  * @since 00.84.00
  */
@@ -157,9 +179,53 @@ public interface CredentialChangeListener {
   void credentialChanged(String username, Cause cause, Instant at);
 
   /**
+   * Called once per successful change of an account in {@code tenant}, after it
+   * was stored (SC002). The services that take the tenant per call use this
+   * method; a listener that ends sessions or revokes tokens has to override it
+   * and act in {@code tenant}.
+   *
+   * <p>The default passes the change on to
+   * {@link #credentialChanged(String, Cause, Instant)}. When {@code tenant} is
+   * not {@link TenantId#DEFAULT} it first logs
+   * {@code credential/change-tenant-ignored} once per listener class, with the
+   * class name and the cause only: a listener that cannot see the tenant acts
+   * in whatever tenant it was built for.</p>
+   *
+   * @param tenant   the tenant of the account that changed; non-null
+   * @param username the credential's username; non-blank
+   * @param cause    which flow changed the credential; non-null
+   * @param at       the instant the calling service stamped on the change; non-null
+   * @since 00.87.00
+   */
+  default void credentialChanged(TenantId tenant, String username, Cause cause, Instant at) {
+    Objects.requireNonNull(tenant, "tenant");
+    if (!TenantId.DEFAULT.equals(tenant)) {
+      TenantIgnoredWarning.warnOnce(getClass(), cause);
+    }
+    credentialChanged(username, cause, at);
+  }
+
+  /**
    * @return a listener that does nothing — the default of every calling service
    */
   static CredentialChangeListener noop() {
-    return (username, cause, at) -> { };
+    return NoopCredentialChangeListener.INSTANCE;
+  }
+
+  /**
+   * A listener that passes every change on to each of {@code listeners}, in
+   * order, through the same method it was called with - the tenant of a
+   * four-argument call reaches every participant. Every participant is called
+   * even when an earlier one throws; the first exception is then rethrown, with
+   * the later ones attached as suppressed, so a fail-closed participant still
+   * fails the calling flow.
+   *
+   * @param listeners the participants; non-null, no {@code null} element
+   * @return the composite listener
+   * @since 00.87.00
+   */
+  static CredentialChangeListener composite(CredentialChangeListener... listeners) {
+    Objects.requireNonNull(listeners, "listeners");
+    return new CompositeCredentialChangeListener(List.of(listeners));
   }
 }

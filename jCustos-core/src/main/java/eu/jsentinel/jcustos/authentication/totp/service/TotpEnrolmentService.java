@@ -58,6 +58,10 @@ import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenService;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.TokenOwner;
 import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
+import eu.jsentinel.jcustos.credential.webauthn.account.AccountKeys;
+import eu.jsentinel.jcustos.credential.webauthn.account.KeyChangeError;
+import eu.jsentinel.jcustos.credential.webauthn.account.SecurityKeyAccountService;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AccountKeyStatus;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.SessionId;
 
@@ -71,6 +75,7 @@ import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -112,6 +117,17 @@ import java.util.function.Supplier;
  * box the password alone never enrols TOTP. An application configures
  * {@link OtherSecondFactors#securityKeys} and {@link OtherSecondFactors#recoveryCodes} - or
  * {@link OtherSecondFactors#none()} when it uses neither.</p>
+ *
+ * <p><strong>Enrolment period (SC004, since 00.87.00).</strong> The password opens a first
+ * enrolment only during the enrolment period of a required rule (Architecture 5.1). With
+ * {@link #withEnrolmentStatus(SecurityKeyAccountService)} a first enrolment of an account whose
+ * status is {@link AccountKeyStatus.EnrolmentOverdue} - the period ended, or none was recorded -
+ * is refused as {@link TotpEnrolmentError.NotAllowedForAccount} and audited as
+ * {@link TotpEnrolmentRejected.Reason#ENROLMENT_OVERDUE}; an administrator restores the access.
+ * <strong>Configure it</strong> together with {@link OtherSecondFactors#securityKeys} or
+ * {@link OtherSecondFactors#recoveryCodes}: without a status source the deadline is not
+ * checked, which is harmless only with the default {@link OtherSecondFactors#assumed()}, under
+ * which the password never enrols TOTP.</p>
  *
  * <p><strong>Revocation.</strong> A removal by the holder and the replacement of an active
  * credential call the {@link CredentialChangeListener} with
@@ -192,8 +208,9 @@ public final class TotpEnrolmentService implements HasLogger {
   private final StepUpRequirement secondFactorProof;
   private final OtherSecondFactors otherFactors;
   private final CredentialChangeListener changeListener;
-  private final Function<SubjectId, String> usernameResolver;
+  private final BiFunction<TenantId, SubjectId, String> usernameResolver;
   private final SingleUseTokenService<TotpEnrolmentRecord> tokens;
+  private final SecurityKeyAccountService enrolmentStatus;
 
   /**
    * A service with {@link TotpParameters#DEFAULT}, {@link #DEFAULT_ENROLMENT_VALIDITY}, the
@@ -218,7 +235,7 @@ public final class TotpEnrolmentService implements HasLogger {
         JCustosServiceResolver::securityAuditService, new SecureRandom(),
         TotpParameters.DEFAULT, DEFAULT_ENROLMENT_VALIDITY, DEFAULT_FIRST_ENROLMENT_PROOF,
         DEFAULT_SECOND_FACTOR_PROOF, OtherSecondFactors.assumed(),
-        CredentialChangeListener.noop(), SubjectId::value);
+        CredentialChangeListener.noop(), (tenant, subject) -> subject.value(), null);
   }
 
   private TotpEnrolmentService(TotpCredentialStore credentials,
@@ -231,7 +248,8 @@ public final class TotpEnrolmentService implements HasLogger {
                                StepUpRequirement secondFactorProof,
                                OtherSecondFactors otherFactors,
                                CredentialChangeListener changeListener,
-                               Function<SubjectId, String> usernameResolver) {
+                               BiFunction<TenantId, SubjectId, String> usernameResolver,
+                               SecurityKeyAccountService enrolmentStatus) {
     this.credentials = Objects.requireNonNull(credentials, "credentials");
     this.enrolments = Objects.requireNonNull(enrolments, "enrolments");
     this.cipher = Objects.requireNonNull(cipher, "cipher");
@@ -255,6 +273,7 @@ public final class TotpEnrolmentService implements HasLogger {
     this.otherFactors = Objects.requireNonNull(otherFactors, "otherFactors");
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
     this.usernameResolver = Objects.requireNonNull(usernameResolver, "usernameResolver");
+    this.enrolmentStatus = enrolmentStatus;
     this.tokens = new SingleUseTokenService<>(enrolments, TokenPurpose.TOTP_ENROLMENT,
         SiblingRule.RETIRE_ON_ISSUE_AND_CLAIM,
         new OpaqueHashTokenFormat(new Sha256TokenHasher(), random), clock);
@@ -275,15 +294,15 @@ public final class TotpEnrolmentService implements HasLogger {
                                     StepUpRequirement newSecondFactorProof) {
     return new TotpEnrolmentService(credentials, enrolments, cipher, eligibility, stepUp, paths,
         issuer, newClock, newAudit, newRandom, newParameters, newValidity, newFirstProof,
-        newSecondFactorProof, otherFactors, changeListener, usernameResolver);
+        newSecondFactorProof, otherFactors, changeListener, usernameResolver, enrolmentStatus);
   }
 
   private TotpEnrolmentService copy(OtherSecondFactors newOtherFactors,
                                     CredentialChangeListener newListener,
-                                    Function<SubjectId, String> newResolver) {
+                                    BiFunction<TenantId, SubjectId, String> newResolver) {
     return new TotpEnrolmentService(credentials, enrolments, cipher, eligibility, stepUp, paths,
         issuer, clock, audit, random, parameters, validity, firstProof, secondFactorProof,
-        newOtherFactors, newListener, newResolver);
+        newOtherFactors, newListener, newResolver, enrolmentStatus);
   }
 
   /**
@@ -378,7 +397,10 @@ public final class TotpEnrolmentService implements HasLogger {
    * The copy that informs {@code listener} after a removal by the holder and after the
    * replacement of an active credential, with {@link CredentialChangeListener.Cause#TOTP_RESET}
    * - usually a {@code RevokingCredentialChangeListener}, so that the sessions and tokens
-   * obtained with the old factor do not survive it. The default does nothing.
+   * obtained with the old factor do not survive it. The default does nothing. The listener
+   * receives the tenant of the account
+   * ({@link CredentialChangeListener#credentialChanged(TenantId, String,
+   * CredentialChangeListener.Cause, Instant)}, SC002).
    *
    * @param listener the listener; non-null
    * @return the configured copy
@@ -395,7 +417,43 @@ public final class TotpEnrolmentService implements HasLogger {
    * @return the configured copy
    */
   public TotpEnrolmentService withUsernameResolver(Function<SubjectId, String> resolver) {
-    return copy(otherFactors, changeListener, resolver);
+    Objects.requireNonNull(resolver, "resolver");
+    return withUsernameResolver((tenant, subject) -> resolver.apply(subject));
+  }
+
+  /**
+   * The copy that maps the tenant and the subject to the user name the change listener receives
+   * (SC002) - for an application whose user names depend on the tenant.
+   *
+   * @param resolver the mapping; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public TotpEnrolmentService withUsernameResolver(
+      BiFunction<TenantId, SubjectId, String> resolver) {
+    return copy(otherFactors, changeListener, Objects.requireNonNull(resolver, "resolver"));
+  }
+
+  /**
+   * The copy that asks {@code accounts} where an account stands against its rule before a first
+   * enrolment - one without any second factor, which the password may open: an account whose
+   * status is {@link AccountKeyStatus.EnrolmentOverdue} (the enrolment period ended, or none was
+   * recorded) is refused as {@link TotpEnrolmentError.NotAllowedForAccount} and audited as
+   * {@link TotpEnrolmentRejected.Reason#ENROLMENT_OVERDUE}; a status that cannot be read or
+   * decided is {@link TotpEnrolmentError.Unavailable} (fail closed). An account that holds a
+   * second factor proves it in the step-up and is not asked (SC004, Architecture 5.1).
+   *
+   * @param accounts the account service of the security keys, usually
+   *                 {@code WebAuthnServices.accounts()}; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public TotpEnrolmentService withEnrolmentStatus(SecurityKeyAccountService accounts) {
+    Objects.requireNonNull(accounts, "accounts");
+    return new TotpEnrolmentService(credentials, enrolments, cipher, eligibility, stepUp, paths,
+        issuer, clock, audit, random, parameters, validity, firstProof, secondFactorProof,
+        otherFactors, changeListener, usernameResolver, accounts);
   }
 
   /** @return the parameters of new credentials */
@@ -432,8 +490,10 @@ public final class TotpEnrolmentService implements HasLogger {
    * @param freshSession the session that must hold the fresh proof; non-null
    * @param accountName  the name the app shows for the account - a user name or an e-mail
    *                     address, not the internal subject id; non-blank, without a colon
-   * @return the enrolment to show once; or {@link TotpEnrolmentError.NotAllowedForAccount},
-   *     {@link TotpEnrolmentError.FreshProofRequired} or {@link TotpEnrolmentError.Unavailable}
+   * @return the enrolment to show once; or {@link TotpEnrolmentError.NotAllowedForAccount}
+   *     (also for a first enrolment after the enrolment period, see
+   *     {@link #withEnrolmentStatus}), {@link TotpEnrolmentError.FreshProofRequired} or
+   *     {@link TotpEnrolmentError.Unavailable}
    * @throws IllegalArgumentException when the account name is blank or contains a colon
    */
   public Result<TotpEnrolment, TotpEnrolmentError> start(TenantId tenant, SubjectId subject,
@@ -452,11 +512,19 @@ public final class TotpEnrolmentService implements HasLogger {
       rejectEnrolment(subject, TotpEnrolmentRejected.Reason.NOT_ALLOWED, freshSession.value());
       return Result.failure(new TotpEnrolmentError.NotAllowedForAccount());
     }
-    Result<StepUpRequirement, TotpEnrolmentError> chosen = startRequirement(tenant, subject);
-    if (chosen instanceof Result.Failure<StepUpRequirement, TotpEnrolmentError> undecided) {
+    Result<Boolean, TotpEnrolmentError> held = holdsSecondFactor(tenant, subject);
+    if (held instanceof Result.Failure<Boolean, TotpEnrolmentError> undecided) {
       return Result.failure(undecided.error());
     }
-    StepUpRequirement requirement = chosen.getOrThrow();
+    boolean firstEnrolment = !held.getOrThrow();
+    if (firstEnrolment) {
+      Optional<TotpEnrolmentError> ended = refuseAfterEnrolmentPeriod(tenant, subject,
+          freshSession);
+      if (ended.isPresent()) {
+        return Result.failure(ended.get());
+      }
+    }
+    StepUpRequirement requirement = firstEnrolment ? firstProof : secondFactorProof;
     StepUpCheck check;
     try {
       check = stepUp.check(freshSession, tenant, subject, requirement);
@@ -474,12 +542,44 @@ public final class TotpEnrolmentService implements HasLogger {
   }
 
   /**
-   * The fresh proof a start needs: the weaker first-enrolment proof only for an account without
-   * any second factor - no active TOTP credential and, by {@link OtherSecondFactors}, no other
-   * one; the second-factor proof otherwise. Undecidable is {@code Unavailable} (fail closed).
+   * SC004: a first enrolment - the one the password may open - after the enrolment period of a
+   * required rule is refused. Without a status source nothing is checked (see
+   * {@link #withEnrolmentStatus}).
    */
-  private Result<StepUpRequirement, TotpEnrolmentError> startRequirement(TenantId tenant,
-                                                                         SubjectId subject) {
+  private Optional<TotpEnrolmentError> refuseAfterEnrolmentPeriod(TenantId tenant,
+                                                                  SubjectId subject,
+                                                                  SessionId session) {
+    if (enrolmentStatus == null) {
+      return Optional.empty();
+    }
+    Result<AccountKeys, KeyChangeError> keys;
+    try {
+      keys = enrolmentStatus.myKeys(tenant, subject);
+    } catch (RuntimeException statusFailure) {
+      logger().warn("totp/enrolment-status-failed: the status of the account could not be read: "
+          + "{}", statusFailure.getClass().getName());
+      return Optional.of(new TotpEnrolmentError.Unavailable());
+    }
+    if (keys == null || keys.isFailure() || keys.getOrThrow().status().isEmpty()) {
+      logger().warn("totp/enrolment-status-failed: the status of the account cannot be decided; "
+          + "the enrolment is refused");
+      return Optional.of(new TotpEnrolmentError.Unavailable());
+    }
+    if (keys.getOrThrow().status().get() instanceof AccountKeyStatus.EnrolmentOverdue) {
+      rejectEnrolment(subject, TotpEnrolmentRejected.Reason.ENROLMENT_OVERDUE, session.value());
+      return Optional.of(new TotpEnrolmentError.NotAllowedForAccount());
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * Whether the account holds a second factor - an active TOTP credential or, by
+   * {@link OtherSecondFactors}, another one. Only an account without (answer {@code false}) gets
+   * the weaker first-enrolment proof; the second-factor proof otherwise. Undecidable is
+   * {@code Unavailable} (fail closed).
+   */
+  private Result<Boolean, TotpEnrolmentError> holdsSecondFactor(TenantId tenant,
+                                                                SubjectId subject) {
     boolean enrolled;
     try {
       enrolled = credentials.find(tenant, subject).isPresent();
@@ -489,14 +589,14 @@ public final class TotpEnrolmentService implements HasLogger {
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
     if (enrolled) {
-      return Result.success(secondFactorProof);
+      return Result.success(Boolean.TRUE);
     }
     Result<Boolean, String> others = TotpServiceSupport.judge(
         () -> otherFactors.heldBy(tenant, subject), "the other second factors of the account");
     if (others.isFailure()) {
       return Result.failure(new TotpEnrolmentError.Unavailable());
     }
-    return Result.success(others.getOrThrow() ? secondFactorProof : firstProof);
+    return Result.success(others.getOrThrow());
   }
 
   private Result<TotpEnrolment, TotpEnrolmentError> issue(TenantId tenant, SubjectId subject,
@@ -761,7 +861,7 @@ public final class TotpEnrolmentService implements HasLogger {
     TotpServiceSupport.publish(audit, new TotpEnrolled(now, subject.value(), record.algorithm(),
         record.digits(), replacing, attempt.sessionId()));
     if (replacing) {
-      notifyListener(subject, now);
+      notifyListener(tenant, subject, now);
     }
     return Result.success(new TotpActivation(tenant, subject, record.credentialId(), replacing,
         now));
@@ -833,20 +933,21 @@ public final class TotpEnrolmentService implements HasLogger {
     Instant at = clock.instant();
     TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(),
         subject.value(), HOLDER_REMOVAL_REASON, freshSession.value()));
-    notifyListener(subject, at);
+    notifyListener(tenant, subject, at);
     return Result.success(Boolean.TRUE);
   }
 
   /** Informs the change listener; a failing listener is logged and never fails the flow. */
-  private void notifyListener(SubjectId subject, Instant at) {
+  private void notifyListener(TenantId tenant, SubjectId subject, Instant at) {
     try {
-      String username = usernameResolver.apply(subject);
+      String username = usernameResolver.apply(tenant, subject);
       if (username == null || username.isBlank()) {
         logger().warn("totp/change-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
         return;
       }
-      changeListener.credentialChanged(username, CredentialChangeListener.Cause.TOTP_RESET, at);
+      changeListener.credentialChanged(tenant, username,
+          CredentialChangeListener.Cause.TOTP_RESET, at);
     } catch (RuntimeException listenerFailure) {
       logger().warn("totp/change-listener-failed: {}", listenerFailure.getClass().getName());
     }

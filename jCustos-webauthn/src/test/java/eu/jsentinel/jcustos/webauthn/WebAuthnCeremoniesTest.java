@@ -167,7 +167,28 @@ class WebAuthnCeremoniesTest {
     return DefaultWebAuthnCeremonyService.builder(configuration, observedKeyStore(), accounts, this::ruleOf)
         .ceremonyStore(ceremonyStore)
         .signInPaths(SignInPathPolicies.builder(new InMemoryLoginAttemptPolicy()).clock(clock).build())
-        .freshProof((tenant, subject, binding, maxAge, now) -> true, Duration.ofMinutes(5))
+        // SC004: confirms a proof of every method, also the method-aware check
+        .freshProof(new eu.jsentinel.jcustos.webauthn.FreshProofCheck() {
+              @Override
+              public boolean hasFreshProof(
+                  eu.jsentinel.jcustos.authorization.api.tenant.TenantId tenant,
+                  eu.jsentinel.jcustos.logout.SubjectId subject,
+                  eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding binding,
+                  java.time.Duration maxAge, java.time.Instant now) {
+                return true;
+              }
+
+              @Override
+              public boolean hasFreshProof(
+                  eu.jsentinel.jcustos.authorization.api.tenant.TenantId tenant,
+                  eu.jsentinel.jcustos.logout.SubjectId subject,
+                  eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding binding,
+                  java.time.Duration maxAge, java.time.Instant now,
+                  java.util.Set<
+                      eu.jsentinel.jcustos.authentication.assurance.ProofMethod> accepted) {
+                return true;
+              }
+            }, Duration.ofMinutes(5))
         .audit(new JCustosAuditService() {
           @Override
           public void publish(AuditEvent event) {

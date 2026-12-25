@@ -130,7 +130,8 @@ class WebAuthnCeremonyTypesTest {
         new CeremonyError.Malformed(),
         new CeremonyError.CredentialNotUsable(KeyStatus.SUSPENDED_COUNTER_REGRESSION),
         new CeremonyError.FreshProofRequired(Duration.ofMinutes(5)),
-        new CeremonyError.EnrolmentLinkRejected());
+        new CeremonyError.EnrolmentLinkRejected(),
+        new CeremonyError.EnrolmentPeriodEnded());
     for (CeremonyError error : counted) {
       assertTrue(error.countsAsFailedFactor(), error.code());
     }

@@ -227,6 +227,15 @@ public class SecurityKeyManagementPanel extends Composite<VerticalLayout>
    * security keys has ended. An administrator can restore your access.".
    */
   public static final String KEY_OVERDUE = "jcustos.webauthn.keys.overdue";
+  /**
+   * Translation key of an account past its period that holds some keys, but fewer than the
+   * minimum (SC004, Architecture 5.6), parameters {0} active, {1} required; fallback "{0} of {1}
+   * required security keys are registered, and the period to register them has ended. Confirm
+   * with one of your keys, then register the missing ones.".
+   *
+   * @since 00.87.00
+   */
+  public static final String KEY_OVERDUE_WITH_KEYS = "jcustos.webauthn.keys.overdue-with-keys";
   /** Translation key of a device-bound key; fallback "Device-bound security key". */
   public static final String KEY_KIND_DEVICE_BOUND = "jcustos.webauthn.keys.kind.device-bound";
   /** Translation key of a synchronised passkey; fallback "Synced passkey". */
@@ -307,6 +316,9 @@ public class SecurityKeyManagementPanel extends Composite<VerticalLayout>
       + "are registered. Register the missing keys by {2}.";
   private static final String FALLBACK_OVERDUE = "The period to register the required security "
       + "keys has ended. An administrator can restore your access.";
+  private static final String FALLBACK_OVERDUE_WITH_KEYS = "{0} of {1} required security keys "
+      + "are registered, and the period to register them has ended. Confirm with one of your "
+      + "keys, then register the missing ones.";
   /**
    * Separator between the parts of a key's details line; shared with
    * {@link SecurityKeyAdministrationView}, which renders the same line, as are the fallbacks of
@@ -558,6 +570,15 @@ public class SecurityKeyManagementPanel extends Composite<VerticalLayout>
       case CeremonyError.KeyClassRejected ignored -> show(new Text(KEY_NOT_OFFERED,
           FALLBACK_NOT_OFFERED));
       case CeremonyError.DuplicateCredential ignored -> show(SecurityKeyMessages.ALREADY_REGISTERED);
+      // SC004: past the period only a key of the account (or an administrator's link) opens it
+      case CeremonyError.EnrolmentPeriodEnded ignored -> {
+        if (current != null && current.overdueWithKeys()) {
+          freshProofRequired(Pending.ADD,
+              StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE));
+        } else {
+          show(new Text(KEY_OVERDUE, FALLBACK_OVERDUE));
+        }
+      }
       default -> show(SecurityKeyMessages.of(error));
     }
   }
@@ -974,8 +995,10 @@ public class SecurityKeyManagementPanel extends Composite<VerticalLayout>
       case AccountKeyStatus.UnderProvisioned shortOfKeys -> Optional.of(VaadinTranslations.tr(
           this, KEY_UNDER_PROVISIONED, FALLBACK_UNDER_PROVISIONED, shortOfKeys.active(),
           shortOfKeys.minimum(), format(shortOfKeys.deadline())));
-      case AccountKeyStatus.EnrolmentOverdue ignored ->
-          Optional.of(VaadinTranslations.tr(this, KEY_OVERDUE, FALLBACK_OVERDUE));
+      case AccountKeyStatus.EnrolmentOverdue overdue -> Optional.of(overdue.nothingEnrolled()
+          ? VaadinTranslations.tr(this, KEY_OVERDUE, FALLBACK_OVERDUE)
+          : VaadinTranslations.tr(this, KEY_OVERDUE_WITH_KEYS, FALLBACK_OVERDUE_WITH_KEYS,
+              overdue.active(), overdue.minimum()));
     };
   }
 

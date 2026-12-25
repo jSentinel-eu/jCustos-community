@@ -406,4 +406,72 @@ class SecurityKeyManagementPanelBrowserlessTest extends BrowserlessTest {
         + "nicht entfernt werden; ein Administrator kann Ihre Schlüssel zurücksetzen.",
         text(SecurityKeyManagementPanel.MESSAGE_ID));
   }
+
+  // ---------------------------------------------------------------------------------------
+  // SC004: after the enrolment period
+
+  /** Moves the enrolment period of {@code user} into the past - it ended 30 days ago. */
+  private void periodEnded(String user) {
+    SubjectId subject = SubjectId.of(user);
+    SecurityKeyAccountState state = fixture.accounts.find(TenantId.DEFAULT, subject, RP_ID)
+        .orElseThrow();
+    Instant ended = Instant.now().minus(Duration.ofDays(30));
+    assertTrue(fixture.accounts.update(state,
+        state.withRequirement(ended.minus(Duration.ofDays(7)), ended)).isSuccess());
+  }
+
+  @Test
+  @DisplayName("SC004: never enrolled, period ended - no add button, the overdue text, nothing "
+      + "registered")
+  void overdueWithoutKeys_offersNoRegistration() {
+    fixture.grant("alice", KeyManagementFixture.OFFICE);
+    periodEnded("alice");
+    signInWithPasswordNow();
+    open();
+
+    assertEquals("The period to register the required security keys has ended. An "
+        + "administrator can restore your access.", text(SecurityKeyManagementPanel.STATUS_ID));
+    assertFalse(test(button(SecurityKeyManagementPanel.BTN_ADD_ID)).isUsable(),
+        "only an enrolment link registers the first key");
+    assertTrue(keys(fixture).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC004: one of two keys, period ended - adding asks for a key first, the "
+      + "password is not enough")
+  void overdueWithOneKey_asksForAKeyProof() {
+    fixture.grant("alice", KeyManagementFixture.OFFICE);
+    fixture.register("alice", newKey());
+    periodEnded("alice");
+    signInWithPasswordNow();
+    open();
+
+    assertEquals("1 of 2 required security keys are registered, and the period to register "
+        + "them has ended. Confirm with one of your keys, then register the missing ones.",
+        text(SecurityKeyManagementPanel.STATUS_ID));
+    assertTrue(test(button(SecurityKeyManagementPanel.BTN_ADD_ID)).isUsable());
+
+    click(SecurityKeyManagementPanel.BTN_ADD_ID);
+
+    assertEquals("Confirm with one of your security keys first.",
+        text(SecurityKeyManagementPanel.MESSAGE_ID));
+    assertTrue(button(SecurityKeyManagementPanel.BTN_CONFIRM_WITH_KEY_ID).isVisible());
+    assertEquals(1, keys(fixture).size(), "nothing was registered");
+  }
+
+  @Test
+  @DisplayName("SC004: one of two keys, period ended, signed in with the key - the replacement "
+      + "is registered")
+  void overdueWithOneKey_keyProof_registers() {
+    fixture.grant("alice", KeyManagementFixture.OFFICE);
+    fixture.register("alice", newKey());
+    periodEnded("alice");
+    signInWithKeyNow();
+    open();
+
+    addWith(newKey(), "Replacement");
+
+    assertEquals("The security key was registered.", text(SecurityKeyManagementPanel.MESSAGE_ID));
+    assertEquals(2, keys(fixture).size());
+  }
 }

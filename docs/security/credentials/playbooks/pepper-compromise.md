@@ -59,6 +59,16 @@ operator-supplied HSM-backed implementation must (see
   the **active** reference.
 - The old key remains available **read-only** for the rotation
   window so existing verifications can still re-derive and rehash.
+- **Emergency PUK (since 00.87.00, SC003).** The PUK of the
+  break-glass access (`jcustos-admin emergency-enrolment`) is hashed
+  by the same pipeline but used only in an emergency, so it is never
+  re-encoded on its own. While the old key is still readable, use
+  the PUK of every tenant once ("PUK suspected to be known" in
+  `docs/operations/second-factors.md`: run the emergency enrolment,
+  let the link expire, store the replacement PUK); the replacement
+  is hashed under the new key. Recovery codes are re-hashed only
+  when they are regenerated: have their holders regenerate them in
+  the same window.
 
 ### 3. Re-encode (hours — days)
 
@@ -97,7 +107,12 @@ user base, idle accounts):
 ### 4. Decommission the old key (after re-encoding completes)
 
 - Wait until audit shows no further verifications using the old
-  pepper key id.
+  pepper key id. The emergency PUK and unused recovery codes never
+  show up in that evaluation: replace them first (step 2). A PUK
+  left under a removed key is refused as
+  `emergency/puk-unverifiable` (exit code 5, not counted as a wrong
+  PUK); restore the old key read-only or follow "PUK lost" in
+  `docs/operations/second-factors.md`.
 - Disable the old key entirely in the HSM. Verifications that still
   reference it after this point are guaranteed to fail — the dummy
   KDF preserves observational equivalence to unknown-user lookups
@@ -121,6 +136,9 @@ account has been rehashed.
       with the new id (`CredentialVerificationSucceeded` audit).
 - [ ] (Optional) Force MUST_CHANGE for affected scope via the
       `MassCredentialStatusChange` helper.
+- [ ] Replace the emergency PUK of every tenant and let holders
+      regenerate their recovery codes while the old key is still
+      readable.
 - [ ] Decommission old key after re-encoding completes.
 - [ ] File post-incident review using
       `audit-review-checklist.md`.

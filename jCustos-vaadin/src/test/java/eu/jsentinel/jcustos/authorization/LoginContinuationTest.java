@@ -45,7 +45,10 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluato
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
+import eu.jsentinel.jcustos.credential.webauthn.store.InMemorySecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
@@ -55,8 +58,12 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Proxy;
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
@@ -424,5 +431,109 @@ class LoginContinuationTest {
     assertEquals(new LoginContinuation.Complete(), LoginContinuation.complete());
     assertEquals(EnumSet.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE),
         LoginContinuation.SECOND_FACTORS);
+  }
+
+  // ── SC004: the enrolment period ──
+
+  private static final Instant NOW = Instant.parse("2026-12-24T10:00:00Z");
+  private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+
+  /** {@link Accounts} plus the account states with the enrolment deadline. */
+  private static final class Periods {
+    final Accounts accounts = new Accounts();
+    final InMemorySecurityKeyAccountStateStore states = new InMemorySecurityKeyAccountStateStore();
+
+    /** Records the requirement of {@code subject}: since {@code since}, deadline {@code until}. */
+    void period(SubjectId subject, Instant since, Instant until) {
+      SecurityKeyAccountState created = states.createIfAbsent(SecurityKeyAccountState.initial(
+          TENANT, subject, RP_ID, UserHandle.random(new SecureRandom()))).getOrThrow();
+      states.update(created, created.withRequirement(since, until)).getOrThrow();
+    }
+
+    void ended(SubjectId subject) {
+      period(subject, NOW.minus(Duration.ofDays(37)), NOW.minus(Duration.ofDays(30)));
+    }
+
+    LoginContinuation answer(SubjectId subject, RoleName... roles) {
+      return LoginContinuation.forAccount(EVALUATOR, accounts.source, states, RP_ID, CLOCK,
+          TENANT, subject, Set.of(roles), Div.class);
+    }
+  }
+
+  private static final LoginContinuation OVERDUE =
+      LoginContinuation.refused(LoginContinuation.ENROLMENT_OVERDUE);
+
+  @Test
+  @DisplayName("SC004: never enrolled, period ended - refused; the helper without the period still completes")
+  void neverEnrolled_afterThePeriod_isRefused() {
+    Periods periods = new Periods();
+    SubjectId dave = SubjectId.of("dave");
+    periods.ended(dave);
+
+    assertEquals(OVERDUE, periods.answer(dave, USER, ADMIN));
+    assertEquals(OVERDUE, periods.answer(dave, EDITOR));
+    // the variant without the period cannot tell, documented
+    assertEquals(LoginContinuation.complete(), periods.accounts.answer(dave, USER, ADMIN));
+  }
+
+  @Test
+  @DisplayName("SC004: never enrolled, no deadline recorded - refused (fail closed)")
+  void neverEnrolled_withoutDeadline_isRefused() {
+    Periods periods = new Periods();
+
+    assertEquals(OVERDUE, periods.answer(SubjectId.of("dave"), EDITOR));
+  }
+
+  @Test
+  @DisplayName("SC004: during the period the login completes, so the holder can enrol")
+  void neverEnrolled_duringThePeriod_completes() {
+    Periods periods = new Periods();
+    SubjectId dave = SubjectId.of("dave");
+    periods.period(dave, NOW.minus(Duration.ofDays(1)), NOW.plus(Duration.ofDays(6)));
+
+    assertEquals(LoginContinuation.complete(), periods.answer(dave, EDITOR));
+  }
+
+  @Test
+  @DisplayName("SC004: a rule without a requirement completes whatever the period")
+  void optionalRule_completes() {
+    Periods periods = new Periods();
+    SubjectId dave = SubjectId.of("dave");
+    periods.ended(dave);
+
+    assertEquals(LoginContinuation.complete(), periods.answer(dave, USER));
+  }
+
+  @Test
+  @DisplayName("SC004 / 5.6: one compliant key after the period - the key is asked for, not refused")
+  void underProvisioned_afterThePeriod_asksForTheKey() {
+    Periods periods = new Periods();
+    SubjectId erin = periods.accounts.withKeys("erin", 1, false, Optional.of(NITROKEY),
+        AttestationTrust.TRUSTED_ANCHOR);
+    periods.ended(erin);
+
+    assertEquals(asking(ProofMethod.SECURITY_KEY), periods.answer(erin, USER, ADMIN));
+  }
+
+  @Test
+  @DisplayName("SC004: a failing state store refuses the login (undecidable)")
+  void failingStore_isUndecidable() {
+    Periods periods = new Periods();
+    InMemorySecurityKeyAccountStateStore real = periods.states;
+    SecurityKeyAccountStateStore failing = (SecurityKeyAccountStateStore) Proxy.newProxyInstance(
+        getClass().getClassLoader(), new Class<?>[]{SecurityKeyAccountStateStore.class},
+        (proxy, method, args) -> {
+          if (method.getName().equals("find")) {
+            throw new IllegalStateException("store down");
+          }
+          return method.invoke(real, args);
+        });
+
+    assertEquals(LoginContinuation.refused(LoginContinuation.SECOND_FACTOR_UNDECIDABLE),
+        LoginContinuation.forAccount(EVALUATOR, periods.accounts.source, failing, RP_ID, CLOCK,
+            TENANT, SubjectId.of("dave"), Set.of(EDITOR), Div.class));
+    assertThrows(IllegalArgumentException.class, () -> LoginContinuation.forAccount(EVALUATOR,
+        periods.accounts.source, real, " ", CLOCK, TENANT, SubjectId.of("dave"), Set.of(EDITOR),
+        Div.class));
   }
 }

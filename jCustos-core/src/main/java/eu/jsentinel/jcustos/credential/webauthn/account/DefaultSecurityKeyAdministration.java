@@ -417,7 +417,7 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
     Objects.requireNonNull(action, "action must not be null");
     Optional<KeyAdministrationError> refused = admit(tenant, subject, action, "reset the keys")
         .or(() -> requireKnown(tenant, subject))
-        .or(() -> requireRevocation(subject));
+        .or(() -> requireRevocation(tenant, subject));
     if (refused.isPresent()) {
       return Result.failure(refused.get());
     }
@@ -447,7 +447,8 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
         null, action.reason(), removedKeys, session));
     // the sessions last (RF01): a sign-in or key proof completed while a key still existed
     // captured the old security version or left an assurance - both are retired here
-    if (!accounts.notifyChange(subject, at, CredentialChangeListener.Cause.SECURITY_KEYS_RESET)) {
+    if (!accounts.notifyChange(tenant, subject, at,
+        CredentialChangeListener.Cause.SECURITY_KEYS_RESET)) {
       return incomplete(tenant, subject, link, action, removedKeys, "the sessions and tokens "
           + "could not be revoked");
     }
@@ -577,8 +578,9 @@ public final class DefaultSecurityKeyAdministration implements SecurityKeyAdmini
    * before anything changes, as an emergency link is
    * ({@code EnrolmentLinkRedemption#redeemsEmergencyLinks}).
    */
-  private Optional<KeyAdministrationError> requireRevocation(SubjectId subject) {
-    if (accounts.canNotify(subject)) {
+  private Optional<KeyAdministrationError> requireRevocation(TenantId tenant,
+                                                             SubjectId subject) {
+    if (accounts.canNotify(tenant, subject)) {
       return Optional.empty();
     }
     logger().warn("webauthn/admin-unavailable: a reset is refused because the sessions and "

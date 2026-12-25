@@ -89,7 +89,15 @@ public record EmergencyAccessRejected(
      * could not answer, or the redemption is not configured for emergency links; nothing was
      * issued or admitted (fail closed).
      */
-    UNAVAILABLE
+    UNAVAILABLE,
+    /**
+     * The stored PUK hash cannot be verified under the current password pipeline (a pepper key
+     * removed, an algorithm or provider missing, parameters above the policy's maximum, an
+     * unreadable envelope); any PUK is refused, nothing was counted as a failure (SC003).
+     *
+     * @since 00.87.00
+     */
+    PUK_UNVERIFIABLE
   }
 
   /** Validates the record components. */

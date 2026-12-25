@@ -723,6 +723,35 @@ public final class TokenService implements HasLogger {
   }
 
   /**
+   * Drops every refresh token issued to {@code subjectId} in {@code tenant} -
+   * which need not be this service's tenant - and leaves the "invalid before"
+   * mark of {@code (tenant, subjectId)} at the current instant, as
+   * {@link #revokeAll(SubjectId)} does for this service's tenant (SC002,
+   * CWE-613). It reaches the tokens of {@code tenant} only when the services
+   * of that tenant share this service's store; the
+   * {@code RevokingCredentialChangeListener} uses it for a credential change
+   * in another tenant than the one this service was built for.
+   *
+   * @param tenant    tenant of the subject; non-null
+   * @param subjectId subject; non-null
+   * @return number of records removed
+   * @since 00.87.00
+   */
+  public int revokeAll(TenantId tenant, SubjectId subjectId) {
+    requireNonNull(tenant, "tenant must not be null");
+    requireNonNull(subjectId, "subjectId must not be null");
+    return store.deleteBySubject(tenant, subjectId, clock.instant());
+  }
+
+  /**
+   * @return the tenant this service issues and revokes tokens in
+   * @since 00.87.00
+   */
+  public TenantId tenant() {
+    return tenant;
+  }
+
+  /**
    * Purges every expired record. Spans all tenants.
    *
    * <p>Nothing in jCustos calls this method on a schedule. A store that does

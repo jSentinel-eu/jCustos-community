@@ -379,6 +379,43 @@ deploy.
 | Not part of this change | The sibling `LockoutManagementView` (step 7 of the finding) still lists and unlocks the lockouts of every tenant; it depends on SC008 (lockout counters without a tenant) and stays open as item SC019-F1 (`200d139f`). The diagnostic for a resolver that maps to several tenants while the scope is `allTenants()` reports the explicit choice only. |
 | Tests | `SessionManagementViewTenantScopeTest` (real `InMemorySessionStore`, a real `SubjectIdResolver` with two tenants, the Vaadin subject store): the acme administrator sees the two acme rows and no beta row, revoking the beta record is refused and audited, an acme record is revoked, a grid row whose stored record moved to beta is refused, a missing record is refused, `allTenants()` lists and revokes all three, an unresolvable tenant shows an empty grid and refuses, an own lookup is honoured and a throwing one fails closed, the grid is capped, a recent `ACTIVE` record that the store lists behind 600 terminal ones is the first row and is revoked by its Revoke button, a sweeping store answers per tenant, the scope survives serialisation. `SessionManagementTenantScopeBrowserlessTest` drives the real bootstrap and `/session-management`: two rows, the Revoke click ends the acme session only, `allTenants()` shows three rows and the warning, an unresolvable tenant refuses the navigation. `SessionManagementAccessTest` covers the new refusal, `allTenants()` and the scope conflict. The existing view tests now sign an administrator in, as on a route. With the tenant handling switched off ten of these tests fail. |
 
+### Credential changes are revoked in the tenant of the account (SC002, decision SC002-D1)
+
+| Area | Change |
+|---|---|
+| `CredentialChangeListener` (`jCustos-core`, CWE-613, CWE-668) | New `default` method `credentialChanged(TenantId, username, cause, at)` (experimental). The services that take the tenant per call - `TotpAdministration.reset`, `TotpEnrolmentService.remove` and the replacement of a TOTP credential, `DefaultSecurityKeyAdministration.resetKeys` and `removeKey`, the owner's key removal in `DefaultSecurityKeyAccountService` and `EnrolmentLinkRedemption.redeem` - now report the change with the tenant of the account. Until 00.86.00 the listener received no tenant, so `RevokingCredentialChangeListener` raised the security version and revoked the tokens of its builder tenant (by default `TenantId.DEFAULT`) - for an account of any other tenant the sessions and tokens obtained with the old factor stayed valid. The `default` passes the change on to the three-argument method and warns once per listener class for a tenant other than `DEFAULT` (`credential/change-tenant-ignored`). New `noop()` and `composite(...)` (experimental). |
+| `RevokingCredentialChangeListener` | Raises the version of `(tenant of the change, subject)` and revokes the tokens of that tenant: with a service registered for the tenant (`Builder.refreshTokens(TenantId, TokenService)`, `rememberMe(TenantId, StoreBackedRememberMeService)`, new), otherwise with the general service through its store; services registered per tenant, none for the tenant of the change and no general one is a failed step (`failClosed()` throws; `resetKeys` and the emergency redemption answer `Unavailable`). `subjectResolver(BiFunction<TenantId, String, SubjectId>)` (new) resolves the subject per tenant. The builder tenant applies only to the calls without a tenant (password and account-lifecycle services), which are unchanged. |
+| `TokenService`, `StoreBackedRememberMeService` | `revokeAll(TenantId, SubjectId)` and `tenant()` (new, experimental). |
+| `withUsernameResolver(BiFunction<TenantId, SubjectId, String>)` | New on the four services above, so the user name of the change can depend on the tenant. |
+| Docs and demo | `FEATURES.md`, the account-takeover playbook, the two DX guides and the `TotpAdministrationView` Javadoc describe the tenant; `DemoRestServer` combines its listeners with `composite`. |
+| Tests | `SecondFactorChangeTenantTest` (11) and `TotpChangeTenantTest` (3) drive the real services, the real `RevokingCredentialChangeListener`, `InMemoryJCustosVersionStore`, `TokenService` over `InMemoryRefreshTokenStore` and the remember-me service with two tenants and synthetic accounts: a reset, a removal, a replacement and a link redemption in `acme` raise the version and revoke the tokens in `acme` and leave `DEFAULT` untouched; a listener without a service for the tenant fails closed; a three-argument listener receives the change and is warned about once. `DefaultSecurityKeyAdministrationTest`, `EmergencyLinkRedemptionTest` and `EnrolmentLinkRedemptionTest` gained the tenant cases. Without the change the new tests do not compile. |
+
+### An unverifiable emergency PUK is no longer counted as a wrong one (SC003, decisions SC003-D1 and SC003-D2)
+
+| Area | Change |
+|---|---|
+| `EmergencyPukHasher.check(SecretValue, Optional<String>)` (new, experimental, `jCustos-core`, CWE-703, CWE-645) | Returns the sealed `PukCheck` (new, experimental): `Match`, `Mismatch` or `Unverifiable(reason, pepperKeyId)`. A stored hash the current password pipeline cannot verify - unknown pepper key, retired algorithm or provider, a newer policy version, unsupported format or parameters, a decode or provider error - is `Unverifiable` with its `InternalAuditEventType`; an empty stored value stays `Mismatch`, a foreign envelope is `Unverifiable(DECODE_ERROR)`. Until 00.86.00 `matches` answered `false` for all of them, so every emergency attempt after a pepper rotation or an algorithm retirement counted as a wrong PUK and locked the host out for 24 hours although the right PUK was typed. `matches` is deprecated. |
+| `EmergencyAccessService` (`jCustos-admin-cli`) | `Unverifiable` refuses the attempt with the new `EmergencyAccessError.PukUnverifiable(reason, pepperKeyId)` (code `emergency/puk-unverifiable`) and the audit reason `EmergencyAccessRejected.Reason.PUK_UNVERIFIABLE`, logs a WARN with tenant, type and pepper key id, and counts no failure. A wrong PUK still counts and locks out as before; a right one issues the link as before. |
+| `JCustosAdminCli` | The refusal names the reason and the pepper key and points to "PUK lost" in the operations guide; exit code 5 (`EXIT_UNAVAILABLE`). |
+| Docs | `docs/operations/second-factors.md`: exit code 5 also for `emergency/puk-unverifiable`, the steps for it, "PUK lost" extended (remove the counter lines as well when the host is already locked out, SC003-D1), and a new paragraph "Before a pepper key or an algorithm is retired". The playbooks `pepper-compromise.md` and `algorithm-compromise.md` name the PUK in their steps and checklists. `FEATURES.md` rows of the hasher, the service and the CLI. |
+| Not part of this change | A start check that reports an unverifiable PUK before the emergency (SC003-D2) is recommended as an item of its own. The sibling in `DefaultRecoveryCodeService` - a recovery code the pipeline can no longer verify counts as a failure on `SignInPath.RECOVERY_CODE` - is not changed here; the playbooks already tell holders to regenerate their codes. |
+| Tests | `EmergencyPukHasherTest` (7 new) tells match, mismatch and nothing stored apart, and checks a removed pepper key and a lowered maximum against a second real pipeline, a foreign or broken envelope, a wrong PUK under a rotated pepper (still unverifiable), a shed check and the whitelist of unverifiable reasons. `EmergencyAccessServiceUnverifiablePukTest` (6, new) runs the real service with three real pipelines and the real stores: six attempts against an unverifiable hash count no failure and never lock out, each is audited `PUK_UNVERIFIABLE`; the controls - a wrong PUK locks out, a right PUK issues the link - pass unchanged. With the whitelist of unverifiable reasons switched off three of the six service tests fail. |
+
+### The enrolment period ends the password window of the first enrolment (SC004, decision SC004-D1)
+
+| Area | Change |
+|---|---|
+| `DefaultWebAuthnCeremonyService.startRegistration` (`jCustos-webauthn`, CWE-287, CWE-841) | Under a required rule a `REGISTRATION` from a session of an account whose status is `EnrolmentOverdue` - the enrolment period has ended, or no deadline was recorded - opens only with a fresh `SECURITY_KEY` proof of the session (or a `TOTP` proof where the rule accepts TOTP). Otherwise it is refused with the new `CeremonyError.EnrolmentPeriodEnded` (`webauthn/enrolment-period-ended`) and `SecurityKeyRequirementUnmet(ENROLMENT_OVERDUE)` is published. Until 00.86.00 the deadline changed only the reason of the withheld roles: a session that proved only the password registered the first key of a privileged account at any time after the period. An `ENROLMENT` through an enrolment link is not affected and is the way for an account with nothing enrolled. The status comes from the new `Builder.enrolmentStatus(SecurityKeyPolicyEvaluator)`, otherwise from the evaluator of `SecurityKeyRules.of(...)`, otherwise from an empty policy (fail closed). A store failure answers `Unavailable`. |
+| `FreshProofCheck` (`jCustos-webauthn`) | New `default` method `hasFreshProof(tenant, subject, binding, maxAge, now, Set<ProofMethod> accepted)` (experimental); `fromAssuranceStore` implements it, the `default` of an own implementation answers `false` (fail closed). |
+| `AccountKeyStatus.EnrolmentOverdue(active, minimum)` (`jCustos-core`) | The record now carries the compliant keys and the minimum; `nothingEnrolled()` is `active == 0`. `DefaultSecurityKeyPolicyEvaluator.statusOf` fills them. The no-argument constructor is deprecated and means `(0, 1)`. |
+| `AccountKeys` | `mayAddKeys()` is `false` for an overdue account with nothing enrolled; `overdueWithKeys()` (new, experimental) names the replacement case of Architecture 5.6. The panel and the REST field `mayAddKeys` follow. |
+| `TotpEnrolmentService.withEnrolmentStatus(SecurityKeyAccountService)` (new, experimental) | With a status source the first TOTP enrolment of an account without any second factor is refused after the period (`NotAllowedForAccount`, audited `TotpEnrolmentRejected` with the new reason `ENROLMENT_OVERDUE`); a failing source answers `Unavailable`. Without a status source the behaviour is unchanged - harmless only with the default `OtherSecondFactors.assumed()`. |
+| `LoginContinuation.forAccount(evaluator, inventorySource, accountStateStore, rpId, clock, tenant, subject, roles, view)` (new, experimental, `jCustos-vaadin`) | Reads the deadline and refuses an account without any second factor under a required rule once its period has ended or when no deadline is recorded, with `webauthn/enrolment-overdue` (`LoginContinuation.ENROLMENT_OVERDUE`; SC004-D1, option a). During the period it still completes, and an account with an accepted factor is asked for it as before. The variants without the account states cannot tell the period and keep completing. The Javadoc of `RoleWithholding.accountStatus` describes the reaction. |
+| `SecurityKeyManagementPanel` (`jCustos-webauthn-vaadin`) | **Add** is disabled for an overdue account with nothing enrolled (text `jcustos.webauthn.keys.overdue`); an overdue account with some keys sees the new text `jcustos.webauthn.keys.overdue-with-keys` (`KEY_OVERDUE_WITH_KEYS`, two parameters) and is asked to confirm with one of its keys when the service answers `EnrolmentPeriodEnded`. |
+| `WebAuthnRestHandler`, `AccountEndpoints` (`jCustos-webauthn-rest`) | `EnrolmentPeriodEnded` answers `403 webauthn/enrolment-period-ended`; the `standing` `ENROLMENT_OVERDUE` carries `active` and `minimum`. |
+| Docs | `FEATURES.md`, both DX guides (TOTP wiring with `withEnrolmentStatus`, the login helper, the REST status, the text table), the `jcustos-vaadin` skill guide, `README.md` and the architecture (5.1). |
+| Tests | `OverdueRegistrationGateTest` (9, new; real ceremony service, real in-memory stores and assurance store): a password-only session is refused after the period and without a deadline, the period still opens it, a rule without a requirement and an enrolment link are not affected, the replacement with one key needs a key proof, a TOTP rule accepts a TOTP proof but not a recovery code, a stale key proof is refused, and an application rule without an evaluator fails closed. `TotpOverdueEnrolmentTest` (6, new) runs `TotpEnrolmentService` with `DefaultSecurityKeyAccountService` over the in-memory stores. `DefaultSecurityKeyAccountServiceTest.OverdueSelfService` (4) covers `mayAddKeys` and `overdueWithKeys`. `SecurityKeyManagementPanelBrowserlessTest` (3 new) shows the disabled button, the replacement text and the key proof. `WebAuthnRestOverdueRegistrationHttpTest` (4, new) runs the handler on a loopback JDK `HttpServer`: `403 webauthn/enrolment-period-ended` and `"mayAddKeys":false` beside `ENROLMENT_OVERDUE`. `LoginContinuationTest` (6 new) covers the login refusal, the period, the replacement case and a failing store. With the gate of the ceremony service switched off six of the nine gate tests fail, with the TOTP gate three of six, with the login refusal two of six. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -428,6 +465,10 @@ maintainer's confirmation:
 | SC018-D1 (`196cd311`) | Does the mouse wheel count as user activity for the idle timeout? | (a) No; an application that wants scrolling to count calls `SessionLifetimeListener.recordUserActivity` from its own listener |
 | SC020-D1 (`a37359f4`) | Does `LoginView` get a hook within SC020 that reads the security version before the credential check? | (a) Yes, `versionKeyOf(username)`, empty by default; without it the version is read as soon as the check has bound the subject |
 | SC019-D1 (`f6afdac0`) | Which tenant scope does `SessionManagementView` use when none is given? | (a) The signed-in administrator's tenant (`currentTenant()`); every tenant only with an explicit `allTenants()` |
+| SC002-D1 (`eacc9c9d`) | In which tenant does `RevokingCredentialChangeListener` revoke tokens and raise the security version? | (a) In the tenant of the change, with services registered per tenant or the general service; no service for the tenant is a failed step |
+| SC003-D1 (`3128427c`) | How is a 24-hour emergency lockout lifted that already exists after "PUK lost"? | (a) Documentation only: the operations guide tells the operator to remove the counter lines as well; `installPuk` does not reset the throttle |
+| SC003-D2 (`59849ad1`) | Should the emergency access check at start-up whether the stored PUK hash can still be verified? | (a) Yes, as an item of its own; within SC003 the operations guide describes the check before a key or an algorithm is retired |
+| SC004-D1 (`000e5b70`) | How does the Vaadin sign-in answer an account without a second factor after its enrolment period? | (a) Refuse with `webauthn/enrolment-overdue` in the new variant of `forAccount` with the account states; an account with an accepted factor is asked for it as before |
 
 ## Upgrading
 
@@ -788,3 +829,45 @@ deploying, check:
   the key `jcustos.sessions.description.tenant`; translations of `jcustos.sessions.description`
   are shown for `allTenants()` only. The grid lists at most 500 records, the `ACTIVE` ones first and the newest first (it listed every record in store order before); a translation of `jcustos.sessions.truncated` should say so. A custom
   `SessionStore` should override `findByTenant` when `findAll` is expensive.
+- **Credential changes carry the tenant (SC002), behaviour change.** TOTP resets and removals,
+  key resets and removals and enrolment-link redemptions now raise the security version and
+  revoke the tokens of the account's own tenant. An application that serves several tenants with
+  one `RevokingCredentialChangeListener` should register its token and remember-me services per
+  tenant (`refreshTokens(TenantId, TokenService)`, `rememberMe(TenantId, ...)`) or keep one
+  general service whose store holds every tenant; with services registered per tenant and none
+  for the tenant of a change the revocation fails closed (`resetKeys` and the emergency
+  redemption answer `Unavailable`). A custom `CredentialChangeListener` that implements only the
+  three-argument method keeps working and is warned about once per class
+  (`credential/change-tenant-ignored`) for a tenant other than `DEFAULT`; override
+  `credentialChanged(TenantId, username, cause, at)`.
+- **Unverifiable emergency PUK (SC003), behaviour change.** After a pepper rotation or an
+  algorithm retirement the admin CLI refuses the emergency access with
+  `emergency/puk-unverifiable` (exit code 5) instead of counting a wrong PUK; the throttle is not
+  touched. Restore the old pepper key or algorithm read-only, or follow "PUK lost" in
+  `docs/operations/second-factors.md`; a host already locked out by such attempts before the
+  upgrade needs its counter lines removed as well (SC003-D1). `EmergencyAccessError` is sealed:
+  an exhaustive `switch` needs a case for `PukUnverifiable`, and one over
+  `EmergencyAccessRejected.Reason` for `PUK_UNVERIFIABLE`. `EmergencyPukHasher.matches` is
+  deprecated; call `check(...)`.
+- **Enrolment period enforced (SC004), behaviour change and breaking API change of
+  experimental types.** After the enrolment period of a required rule a session that proved
+  only the password can no longer register a key (`403 webauthn/enrolment-period-ended` over
+  REST, the panel's **Add** disabled) nor - with `withEnrolmentStatus(...)` - set up TOTP; an
+  enrolment link opens it, and an account that still holds a key confirms with it first. A
+  **missing deadline counts as ended**: accounts that received a role with a requirement before
+  the `SecurityKeyRequirementTracker` was wired, or whose deadline could not be stored, lose the
+  self-service enrolment at once. Before the upgrade, find such accounts (status
+  `EnrolmentOverdue` with no deadline) and either set the deadline with
+  `SecurityKeyAccountState.withRequirement(since, deadline)` from a maintenance script or issue
+  enrolment links. `CeremonyError` is sealed: an exhaustive `switch` needs a case for
+  `EnrolmentPeriodEnded`. `AccountKeyStatus.EnrolmentOverdue` now has the components `active` and
+  `minimum`; `new EnrolmentOverdue()` is deprecated. An own `FreshProofCheck` - a lambda
+  included - answers `false` to the new method-aware `hasFreshProof` until it overrides it, so an
+  overdue account cannot register or replace a key through it; test fixtures that confirm every
+  proof with a lambda need an implementation of both methods (as the fixtures of
+  `jCustos-webauthn`, `jCustos-webauthn-vaadin` and the authorisation server now have). Installations that configure `OtherSecondFactors.securityKeys(...)`
+  or `recoveryCodes(...)` for `TotpEnrolmentService` should add
+  `withEnrolmentStatus(securityKeyAccountService)`. A `LoginView` that wants the sign-in refused
+  after the period (SC004-D1) calls the new `LoginContinuation.forAccount` variant with the
+  account state store; such an account then needs an enrolment link to sign in again. Add a
+  translation for `jcustos.webauthn.keys.overdue-with-keys`.

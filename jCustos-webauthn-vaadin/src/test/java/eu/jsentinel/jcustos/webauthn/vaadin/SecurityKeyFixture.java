@@ -137,7 +137,28 @@ final class SecurityKeyFixture {
     DefaultWebAuthnCeremonyService enrolment = DefaultWebAuthnCeremonyService.builder(
             configuration, credentials, accounts, rules())
         .signInPaths(paths)
-        .freshProof((tenant, subject, binding, maxAge, now) -> true, maxAgeOfSetup())
+        // SC004: confirms a proof of every method, also the method-aware check
+        .freshProof(new eu.jsentinel.jcustos.webauthn.FreshProofCheck() {
+              @Override
+              public boolean hasFreshProof(
+                  eu.jsentinel.jcustos.authorization.api.tenant.TenantId tenant,
+                  eu.jsentinel.jcustos.logout.SubjectId subject,
+                  eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding binding,
+                  java.time.Duration maxAge, java.time.Instant now) {
+                return true;
+              }
+
+              @Override
+              public boolean hasFreshProof(
+                  eu.jsentinel.jcustos.authorization.api.tenant.TenantId tenant,
+                  eu.jsentinel.jcustos.logout.SubjectId subject,
+                  eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding binding,
+                  java.time.Duration maxAge, java.time.Instant now,
+                  java.util.Set<
+                      eu.jsentinel.jcustos.authentication.assurance.ProofMethod> accepted) {
+                return true;
+              }
+            }, maxAgeOfSetup())
         .build();
     CeremonyBinding binding = CeremonyBinding.of("account-page-" + user, ORIGIN);
     CeremonyOptions options = success(enrolment.startRegistration(

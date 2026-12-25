@@ -440,4 +440,31 @@ class EnrolmentLinkRedemptionTest {
         () -> new RedeemedEnrolment(open, AuthenticationProof.enrolmentLink(T0)));
     token.destroy();
   }
+
+  @Test
+  @DisplayName("SC002: the redemption of a beta link tells the listener the tenant beta")
+  void linkOfAnotherTenant_tellsTheTenant() {
+    TenantId beta = TenantId.of("beta");
+    List<String> told = new ArrayList<>();
+    EnrolmentLinkRedemption shared = redemption
+        .withUsernameResolver((TenantId tenant, SubjectId subject) -> subject.value())
+        .withChangeListener(new CredentialChangeListener() {
+          @Override
+          public void credentialChanged(String username, Cause cause, Instant at) {
+            told.add("-:" + username);
+          }
+
+          @Override
+          public void credentialChanged(TenantId tenant, String username, Cause cause,
+                                        Instant at) {
+            told.add(tenant.value() + ":" + username + ":" + cause);
+          }
+        });
+    SecretValue link = links.issue(beta, BOB, RP_ID, EnrolmentLinkPurpose.ADMIN_RESET,
+        Optional.of(ADMIN), Duration.ofHours(24)).getOrThrow().token();
+
+    success(shared.redeem(beta, link, Optional.empty(), ADDRESS, SESSION));
+
+    assertEquals(List.of("beta:bob:" + CredentialChangeListener.Cause.SECURITY_KEYS_RESET), told);
+  }
 }

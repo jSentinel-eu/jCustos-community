@@ -399,8 +399,9 @@ public final class MyLoginView extends LoginView {
   @Override
   protected LoginContinuation afterCredentialsVerified() {
     MyUser user = (MyUser) CurrentSubject.current().orElseThrow();
-    return LoginContinuation.forAccount(evaluator, inventorySource,
-        TenantId.DEFAULT, SubjectId.of(user.id()), user.roleNames(), MySecondFactorView.class);
+    return LoginContinuation.forAccount(evaluator, inventorySource, accountStateStore, rpId,
+        Clock.systemUTC(), TenantId.DEFAULT, SubjectId.of(user.id()), user.roleNames(),
+        MySecondFactorView.class);
   }
   // checkCredentials(), navigateToApp(), reactOnFailedLogin() as before
 }
@@ -426,6 +427,15 @@ allow list, any factor under a passwordless rule - is refused with
 access with an enrolment link for a compliant key, or by taking the role back. A custom
 `SecondFactorInventorySource` must override `heldFactors(tenant, subject)`: the default treats
 every account as holding a factor, which refuses the enrolment case as well.
+
+The password window of the first enrolment ends with the enrolment period (Architecture 5.1,
+SC004, 00.87.00). The variant with `accountStateStore` and `rpId` shown above reads the
+deadline the `SecurityKeyRequirementTracker` recorded and refuses an account without any second
+factor once its period has ended - or when no deadline was recorded - with
+`webauthn/enrolment-overdue`; an administrator issues an enrolment link to restore its access.
+An account with an accepted factor is asked for it as before, also after the period. The
+variant without the account states cannot tell the period and keeps completing with the
+password; prefer the one above.
 
 A factor adapter verifies the factor against `pending.subject()` of the state it was handed
 and then calls `completeLogin(proof)`, or `reportFailedFactor(factor, failureCode)` after a
@@ -550,7 +560,8 @@ TotpEligibility eligibility = TotpEligibility.byRoles(evaluator, roleAssignmentS
 TotpEnrolmentService totpEnrolment = new TotpEnrolmentService(credentials, enrolments, cipher,
         eligibility, stepUpService, signInPathPolicies, "Example App")
     .withOtherSecondFactors(OtherSecondFactors.securityKeys(keyStore, rpId)
-        .or(OtherSecondFactors.recoveryCodes(recoveryCodes)));
+        .or(OtherSecondFactors.recoveryCodes(recoveryCodes)))
+    .withEnrolmentStatus(securityKeyAccountService);   // 00.87.00: no first enrolment after the period
 TotpVerificationService totpVerification = new TotpVerificationService(credentials, cipher,
     eligibility, stepUpService, signInPathPolicies);
 TotpAdministration totpAdministration = new TotpAdministration(credentials, enrolments,
@@ -831,6 +842,7 @@ model names and `displayZone()` for the time zone of the dates. The texts:
 | `jcustos.webauthn.keys.enrolment-pending` | Your role requires {0} security key(s). Register them by {1}. | Ihre Rolle verlangt {0} Sicherheitsschlüssel. Registrieren Sie diese bis {1}. |
 | `jcustos.webauthn.keys.under-provisioned` | {0} of {1} required security keys are registered. Register the missing keys by {2}. | {0} von {1} verlangten Sicherheitsschlüsseln sind registriert. Registrieren Sie die fehlenden bis {2}. |
 | `jcustos.webauthn.keys.overdue` | The period to register the required security keys has ended. An administrator can restore your access. | Die Frist zur Registrierung der verlangten Sicherheitsschlüssel ist abgelaufen. Ein Administrator kann Ihren Zugang wiederherstellen. |
+| `jcustos.webauthn.keys.overdue-with-keys` (since 00.87.00) | {0} of {1} required security keys are registered, and the period to register them has ended. Confirm with one of your keys, then register the missing ones. | {0} von {1} verlangten Sicherheitsschlüsseln sind registriert, die Frist zur Registrierung ist abgelaufen. Bestätigen Sie mit einem Ihrer Schlüssel und registrieren Sie dann die fehlenden. |
 | `jcustos.webauthn.keys.kind.device-bound` | Device-bound security key | Gerätegebundener Sicherheitsschlüssel |
 | `jcustos.webauthn.keys.kind.synced` | Synced passkey | Synchronisierter Passkey |
 | `jcustos.webauthn.keys.column.created` | Registered {0} | Registriert am {0} |
@@ -985,6 +997,11 @@ public class MyEnrolmentView extends EnrolmentLinkView {
   When the listener throws, the reset is reported as unavailable too, with the link withdrawn,
   but the keys and codes are already gone - repeat it. A listener that only logs its failures
   (a `RevokingCredentialChangeListener` without `failClosed()`) cannot stop the reset.
+- **Tenants:** the reset tells the listener the tenant of the account (since 00.87.00), so one
+  administration may serve every tenant; the `RevokingCredentialChangeListener` ends the sessions
+  and tokens in that tenant. With one token service per tenant and separate stores, register each
+  with `refreshTokens(tenant, service)` / `rememberMe(tenant, service)`; a tenant without one fails
+  the reset with `failClosed()`.
 - **Last key:** the last key a role requires, and the last key of a passwordless account, are
   only taken by the reset.
 - **The link** is valid once for 24 hours (`withEnrolmentLinkLifetime`, at most 7 days); a newer

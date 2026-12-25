@@ -55,6 +55,7 @@ class WebAuthnRestErrorMappingTest {
     table.put(new CeremonyError.BindingMismatch(), HttpStatus.FORBIDDEN);
     table.put(new CeremonyError.AccountRefused(), HttpStatus.FORBIDDEN);
     table.put(new CeremonyError.EnrolmentLinkRejected(), HttpStatus.FORBIDDEN);
+    table.put(new CeremonyError.EnrolmentPeriodEnded(), HttpStatus.FORBIDDEN);
     table.put(new CeremonyError.DuplicateCredential(), HttpStatus.CONFLICT);
     table.put(new CeremonyError.ChallengeUnknownOrUsed(), HttpStatus.GONE);
     table.put(new CeremonyError.ChallengeExpired(), HttpStatus.GONE);

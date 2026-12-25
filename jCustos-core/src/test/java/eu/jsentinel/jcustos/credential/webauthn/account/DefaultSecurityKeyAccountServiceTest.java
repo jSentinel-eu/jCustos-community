@@ -677,4 +677,56 @@ class DefaultSecurityKeyAccountServiceTest {
           throw new IllegalStateException("store down");
         });
   }
+
+  @Nested
+  @DisplayName("SC004 - self-service after the enrolment period")
+  class OverdueSelfService {
+
+    @Test
+    @DisplayName("never enrolled, period ended: no key may be added from the account page")
+    void neverEnrolled_afterThePeriod_mayNotAddKeys() {
+      grant(ALICE, OFFICE);
+      assertTrue(success(service.myKeys(TENANT, ALICE)).mayAddKeys(), "during the period");
+
+      clock.advance(SecurityKeyPolicy.DEFAULT_ENROLMENT_GRACE_PERIOD.plusDays(1));
+      AccountKeys page = success(service.myKeys(TENANT, ALICE));
+
+      assertEquals(new AccountKeyStatus.EnrolmentOverdue(0, 2), page.status().orElseThrow());
+      assertFalse(page.mayAddKeys(), "only an enrolment link registers the first key");
+      assertFalse(page.overdueWithKeys());
+    }
+
+    @Test
+    @DisplayName("one of two keys, period ended: the replacement may still be added")
+    void underProvisioned_afterThePeriod_mayAddKeys() {
+      grant(ALICE, OFFICE);
+      hardwareKey(ALICE);
+      clock.advance(SecurityKeyPolicy.DEFAULT_ENROLMENT_GRACE_PERIOD.plusDays(1));
+
+      AccountKeys page = success(service.myKeys(TENANT, ALICE));
+
+      assertEquals(new AccountKeyStatus.EnrolmentOverdue(1, 2), page.status().orElseThrow());
+      assertTrue(page.mayAddKeys());
+      assertTrue(page.overdueWithKeys());
+    }
+
+    @Test
+    @DisplayName("no deadline recorded: read as overdue and closed (fail closed)")
+    void noDeadline_mayNotAddKeys() {
+      plainRoles.setRoles(new RoleAssignmentKey(TENANT, BOB), Set.of(FINANCE));
+      AccountKeys page = success(service.myKeys(TENANT, BOB));
+
+      assertInstanceOf(AccountKeyStatus.EnrolmentOverdue.class, page.status().orElseThrow());
+      assertFalse(page.mayAddKeys());
+    }
+
+    @Test
+    @DisplayName("no requirement: keys may be added as before")
+    void optionalRule_mayAddKeys() {
+      grant(ALICE, EDITOR);
+      clock.advance(Duration.ofDays(30));
+
+      assertTrue(success(service.myKeys(TENANT, ALICE)).mayAddKeys());
+    }
+  }
 }

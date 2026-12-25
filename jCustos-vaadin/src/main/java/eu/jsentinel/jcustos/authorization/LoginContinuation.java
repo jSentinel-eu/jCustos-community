@@ -23,6 +23,7 @@ import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AccountKeyStatus;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
 import eu.jsentinel.jcustos.credential.webauthn.policy.HeldSecondFactors;
 import eu.jsentinel.jcustos.credential.webauthn.policy.PolicyConflict;
@@ -31,11 +32,16 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
+import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -57,9 +63,12 @@ import java.util.Set;
  * </ul>
  *
  * <p>The type is neutral: {@code LoginView} knows nothing of security keys or TOTP. The helpers
- * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors, Class)}
- * and {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
- * SubjectId, Set, Class)} translate the security-key policy of 00.86.00 into an answer.</p>
+ * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors, Class)},
+ * {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
+ * SubjectId, Set, Class)} and - with the enrolment period of the account (SC004, 00.87.00) -
+ * {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource,
+ * SecurityKeyAccountStateStore, String, Clock, TenantId, SubjectId, Set, Class)} translate the
+ * security-key policy into an answer.</p>
  *
  * @since 00.86.00
  */
@@ -90,6 +99,17 @@ public sealed interface LoginContinuation {
    * @since 00.87.00
    */
   String HELD_FACTOR_NOT_ACCEPTED = "second-factor/held-factor-not-accepted";
+
+  /**
+   * Code of {@link Refused} when the account holds no second factor at all, its effective rule
+   * requires one, and its enrolment period has ended or was never recorded
+   * ({@link AccountKeyStatus.EnrolmentOverdue}; Architecture-WebAuthn 5.1, SC004, 00.87.00).
+   * The password alone no longer opens a session; an administrator restores access with an
+   * enrolment link.
+   *
+   * @since 00.87.00
+   */
+  String ENROLMENT_OVERDUE = "webauthn/enrolment-overdue";
 
   /**
    * Code of {@link Refused} when {@link LoginView#afterCredentialsVerified()} threw or answered
@@ -196,7 +216,9 @@ public sealed interface LoginContinuation {
    *       ({@link Complete}): during the enrolment period it must be able to sign in and
    *       enrol. The roles that brought a requirement stay withheld then
    *       ({@code WithholdingAuthorizationService}, S5c), because the session holds no proof
-   *       of a second factor.</li>
+   *       of a second factor. This helper does not know the enrolment period; the variant
+   *       with {@link SecurityKeyAccountStateStore} refuses such an account once the period
+   *       has ended ({@value #ENROLMENT_OVERDUE}, SC004).</li>
    *   <li>An account that holds a second factor the rule does not accept - a TOTP credential
    *       under a hardware requirement, a key outside the rule's key class or allow list, any
    *       factor under a passwordless rule - is {@link Refused} with
@@ -324,6 +346,73 @@ public sealed interface LoginContinuation {
     } catch (RuntimeException undecidable) {
       HasLogger.staticLogger().warn("The second factor of a login could not be decided ({}); the "
           + "login is refused", undecidable.getClass().getName());
+      return refused(SECOND_FACTOR_UNDECIDABLE);
+    }
+  }
+
+  /**
+   * {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
+   * SubjectId, Set, Class)}, which also closes the password window of the first enrolment when
+   * the period has ended (Architecture-WebAuthn 5.1, SC004, 00.87.00). Where that helper answers
+   * {@link Complete} for an account under a required rule - the account holds no second factor
+   * at all - the enrolment deadline is read from {@code deadlines} and the status computed with
+   * {@link SecurityKeyPolicyEvaluator#statusOf}; for {@link AccountKeyStatus.EnrolmentOverdue}
+   * (the deadline has passed, or none was recorded) the answer is {@link Refused} with
+   * {@value #ENROLMENT_OVERDUE}. During the period the login still completes, so the holder can
+   * enrol. An account that holds an accepted factor is asked for it as before - also after the
+   * period, so the holder who lost one of two keys replaces it in self-service (5.6). A store,
+   * evaluator or clock that throws answers {@link Refused} with
+   * {@value #SECOND_FACTOR_UNDECIDABLE}.
+   *
+   * <p>The trade-off of the refusal: the account loses its roles without a requirement as well,
+   * until an administrator issues an enrolment link (5.8) or adjusts its roles.</p>
+   *
+   * @param evaluator the evaluator of the policy; non-null
+   * @param inventory the source of what the account holds; non-null
+   * @param deadlines the account states with the enrolment deadline; non-null
+   * @param rpId      the relying party the account states are kept for; non-blank
+   * @param clock     the clock the deadline is compared with; non-null
+   * @param tenant    the account's tenant; non-null
+   * @param subject   the account; non-null
+   * @param roles     the account's roles; non-null
+   * @param view      the route of the second-factor view; non-null
+   * @return the continuation; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  static LoginContinuation forAccount(SecurityKeyPolicyEvaluator evaluator,
+                                      SecondFactorInventorySource inventory,
+                                      SecurityKeyAccountStateStore deadlines, String rpId,
+                                      Clock clock, TenantId tenant, SubjectId subject,
+                                      Set<RoleName> roles, Class<? extends Component> view) {
+    Objects.requireNonNull(deadlines, "deadlines must not be null");
+    Objects.requireNonNull(rpId, "rpId must not be null");
+    if (rpId.isBlank()) {
+      throw new IllegalArgumentException("rpId must not be blank");
+    }
+    Objects.requireNonNull(clock, "clock must not be null");
+    LoginContinuation answer = forAccount(evaluator, inventory, tenant, subject, roles, view);
+    if (!(answer instanceof Complete)) {
+      return answer;
+    }
+    try {
+      EffectiveSecurityKeyRule effective = evaluator.effectiveRule(roles).getOrThrow();
+      if (!effective.isRequired()) {
+        return answer;
+      }
+      SecondFactorInventory accepted = inventory.inventoryOf(tenant, subject, effective);
+      Optional<Instant> deadline = deadlines.find(tenant, subject, rpId)
+          .flatMap(SecurityKeyAccountState::enrolmentDeadline);
+      AccountKeyStatus status = evaluator.statusOf(effective, accepted, deadline, clock.instant());
+      if (status instanceof AccountKeyStatus.EnrolmentOverdue) {
+        HasLogger.staticLogger().warn("{}: a login is refused - the account holds no second "
+            + "factor and its enrolment period has ended", ENROLMENT_OVERDUE);
+        return refused(ENROLMENT_OVERDUE);
+      }
+      return answer;
+    } catch (RuntimeException undecidable) {
+      HasLogger.staticLogger().warn("The enrolment period of a login could not be decided ({}); "
+          + "the login is refused", undecidable.getClass().getName());
       return refused(SECOND_FACTOR_UNDECIDABLE);
     }
   }

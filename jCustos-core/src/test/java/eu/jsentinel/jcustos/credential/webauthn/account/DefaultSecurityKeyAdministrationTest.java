@@ -1024,4 +1024,129 @@ class DefaultSecurityKeyAdministrationTest {
           .reason());
     }
   }
+
+  @Nested
+  @DisplayName("SC002 - one administration serves every tenant; the listener gets the tenant")
+  class TenantOfTheChange {
+
+    final TenantId beta = new TenantId("beta");
+    final InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    final JCustosVersionKey betaBob = new JCustosVersionKey(beta, BOB);
+    final JCustosVersionKey defaultBob = new JCustosVersionKey(TENANT, BOB);
+    final SessionId bobSession = new SessionId("session-bob-beta");
+
+    DefaultSecurityKeyAdministration administrationWith(CredentialChangeListener listener) {
+      return new DefaultSecurityKeyAdministration(withoutListener(keys)
+          .withChangeListener(listener), stepUp, links, recoveryCodes);
+    }
+
+    WebAuthnCredentialRecord betaKey(SubjectId subject) {
+      int number = ++keyCounter;
+      byte[] id = ("beta-" + subject.value() + "-credential-" + number)
+          .getBytes(StandardCharsets.US_ASCII);
+      byte[] publicKey = new byte[77];
+      Arrays.fill(publicKey, (byte) number);
+      UserHandle handle = accountStates.createIfAbsent(SecurityKeyAccountState.initial(beta,
+          subject, RP_ID, UserHandle.random(new SecureRandom()))).getOrThrow().userHandle();
+      WebAuthnCredentialRecord key = new WebAuthnCredentialRecord(beta, subject, RP_ID,
+          new CredentialId(id), handle, publicKey, 0, Optional.of(NITROKEY),
+          Set.of(KeyTransport.USB), "packed", AttestationTrust.TRUSTED_ANCHOR, Optional.of(true),
+          true, false, false, "key " + number, KeyStatus.ACTIVE, clock.instant(),
+          Optional.empty(), 0L);
+      clock.advance(Duration.ofSeconds(1));
+      return keys.add(key).getOrThrow();
+    }
+
+    SecurityKeyAdminAction betaAction() {
+      assurances.recordProof(ADMIN_SESSION, beta, ADMIN,
+          AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant()).getOrThrow();
+      return new SecurityKeyAdminAction(beta, ADMIN, REASON, ADMIN_SESSION);
+    }
+
+    @Test
+    @DisplayName("resetKeys in beta ends bob@beta's session, not bob's of the default tenant")
+    void resetKeys_endsTheSessionOfTheResetTenant() {
+      roles.setRoles(new RoleAssignmentKey(beta, BOB), Set.of(EDITOR));
+      betaKey(BOB);
+      assurances.recordProof(bobSession, beta, BOB,
+          AuthenticationProof.deviceBoundKey(clock.instant(), true), clock.instant()).getOrThrow();
+      JCustosVersion betaSnapshot = versions.current(betaBob);
+      JCustosVersion defaultSnapshot = versions.current(defaultBob);
+      DefaultSecurityKeyAdministration shared = administrationWith(
+          RevokingCredentialChangeListener.builder().versionStore(versions).failClosed().build());
+
+      KeysReset reset = success(shared.resetKeys(beta, BOB, betaAction()));
+
+      assertEquals(1, reset.removedKeys());
+      JCustosVersionCheck check = new JCustosVersionCheck(versions);
+      assertInstanceOf(JCustosVersionStatus.Drifted.class, check.check(betaBob, betaSnapshot),
+          "the session of bob@beta ends");
+      assertInstanceOf(JCustosVersionStatus.Current.class, check.check(defaultBob,
+          defaultSnapshot), "bob of the default tenant is not signed out");
+      assertTrue(assurances.find(bobSession).isEmpty(), "the step-up of bob@beta is gone");
+    }
+
+    @Test
+    @DisplayName("removeKey in beta raises version(beta,bob) only")
+    void removeKey_raisesTheVersionOfTheTenant() {
+      roles.setRoles(new RoleAssignmentKey(beta, BOB), Set.of(EDITOR));
+      WebAuthnCredentialRecord lost = betaKey(BOB);
+      betaKey(BOB);
+      DefaultSecurityKeyAdministration shared = administrationWith(
+          RevokingCredentialChangeListener.builder().versionStore(versions).failClosed().build());
+
+      success(shared.removeKey(beta, BOB, lost.credentialId(), betaAction()));
+
+      assertEquals(new JCustosVersion(1), versions.current(betaBob));
+      assertEquals(new JCustosVersion(0), versions.current(defaultBob));
+    }
+
+    @Test
+    @DisplayName("fail closed: no token service for beta makes the reset unavailable, audited")
+    void resetKeys_withoutTokenServiceForTheTenant_isUnavailable() {
+      roles.setRoles(new RoleAssignmentKey(beta, BOB), Set.of(EDITOR));
+      betaKey(BOB);
+      StoreBackedRememberMeService gammaOnly = new StoreBackedRememberMeService(
+          new InMemoryRememberMeTokenStore(), new Sha256TokenHasher(), new TenantId("gamma"),
+          clock, () -> "unused-token-source");
+      DefaultSecurityKeyAdministration shared = administrationWith(
+          RevokingCredentialChangeListener.builder().versionStore(versions)
+              .rememberMe(new TenantId("gamma"), gammaOnly).failClosed().build());
+
+      assertInstanceOf(KeyAdministrationError.Unavailable.class,
+          failure(shared.resetKeys(beta, BOB, betaAction())));
+
+      assertEquals(List.of(1), audited(SecurityKeysReset.class).stream()
+          .map(SecurityKeysReset::revokedKeys).toList(), "the incomplete reset is audited");
+      assertTrue(links.openFor(beta, BOB).isEmpty(), "the link is withdrawn");
+    }
+
+    @Test
+    @DisplayName("the tenant-aware user-name resolver sees the tenant of the account")
+    void usernameResolver_seesTheTenant() {
+      roles.setRoles(new RoleAssignmentKey(beta, BOB), Set.of(EDITOR));
+      betaKey(BOB);
+      List<String> told = new ArrayList<>();
+      DefaultSecurityKeyAdministration shared = new DefaultSecurityKeyAdministration(
+          withoutListener(keys).withUsernameResolver(
+                  (TenantId tenant, SubjectId subject) -> subject.value() + "@" + tenant.value())
+              .withChangeListener(new CredentialChangeListener() {
+                @Override
+                public void credentialChanged(String username, Cause cause, Instant at) {
+                  told.add("-:" + username);
+                }
+
+                @Override
+                public void credentialChanged(TenantId tenant, String username, Cause cause,
+                                              Instant at) {
+                  told.add(tenant.value() + ":" + username + ":" + cause);
+                }
+              }), stepUp, links, recoveryCodes);
+
+      success(shared.resetKeys(beta, BOB, betaAction()));
+
+      assertEquals(List.of("beta:bob@beta:" + CredentialChangeListener.Cause.SECURITY_KEYS_RESET),
+          told);
+    }
+  }
 }

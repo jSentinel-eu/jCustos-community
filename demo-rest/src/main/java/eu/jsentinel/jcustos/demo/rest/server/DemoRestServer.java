@@ -500,16 +500,11 @@ public final class DemoRestServer {
         .refreshTokens(tokenService)
         .build();
     CredentialChangeListener apiKeyListener = apiKeyIndex.revokingOnAccountShutdown();
+    // independent halves, like the steps of the shipped listener: a failure of the first must
+    // not keep the keys alive. composite(...) calls both and passes on the method it was called
+    // with, so a change reported with its tenant keeps it (SC002).
     CredentialLifecycleService accountLifecycle = statusDecisions.withCredentialChangeListener(
-        (username, cause, at) -> {
-          // independent halves, like the steps of the shipped listener: a failure of the
-          // first must not keep the keys alive
-          try {
-            revokingListener.credentialChanged(username, cause, at);
-          } finally {
-            apiKeyListener.credentialChanged(username, cause, at);
-          }
-        });
+        CredentialChangeListener.composite(revokingListener, apiKeyListener));
     DemoHandlers handlers = new DemoHandlers(
         users, tokens, documents, registry, resolver, loginAttemptPolicy,
         versionStore, passwordResetService, loginRateLimit,

@@ -156,6 +156,14 @@ class JCustosResetAllGuardTest {
           + "it while stores are in use would let two stores on one file interleave"),
       Map.entry("eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#ALLOWED",
           CONSTANT),
+      // SC003: the whitelist of the failures that make a stored PUK hash unverifiable
+      Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukHasher"
+          + "#UNVERIFIABLE_REASONS", CONSTANT),
+      // SC002: warn-once flag per listener class, JVM-wide like the Noop fallback warnings
+      Map.entry("eu.jsentinel.jcustos.credential.change.TenantIgnoredWarning#WARNED",
+          "SC002 warn-once flag of a credential-change listener that ignores the tenant: "
+              + "JVM-wide by design, not state of a context, so a reset does not repeat the "
+              + "warning"),
       Map.entry("eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService"
           + "#VOLUME_DIMENSIONS", CONSTANT),
       Map.entry("eu.jsentinel.jcustos.audit.AuditCorrelation#RESOLVER_FAILURE_WARNED",

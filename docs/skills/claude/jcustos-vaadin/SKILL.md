@@ -824,6 +824,13 @@ password", in this order, and keep these rules:
   account without any second factor completes to enrol. A custom
   inventory source must override `heldFactors(tenant, subject)`, or every
   account counts as holding a factor and the enrolment case is refused.
+  Pass the account state store and the RP id as well
+  (`forAccount(evaluator, inventory, accountStateStore, rpId, clock, ...)`,
+  00.87.00, SC004): after the enrolment period an account without any
+  second factor is refused with `webauthn/enrolment-overdue` instead of
+  enrolling with the password alone. Wire `TotpEnrolmentService` with
+  `withEnrolmentStatus(securityKeyAccountService)` next to
+  `withOtherSecondFactors(...)`.
 - **Texts** of the library views come through the application's
   `I18NProvider` (`jcustos.webauthn.*`, `jcustos.totp.*`); the English and
   German tables are in the setup guide.

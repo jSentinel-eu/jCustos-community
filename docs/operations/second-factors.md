@@ -259,7 +259,7 @@ jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-output con
 | `2` | Usage error (unknown option, missing `--account`, `--puk` on the command line). |
 | `3` | Refused: wrong or malformed PUK, account not eligible, PUK already set up (`emergency/puk-rejected`, `emergency/puk-malformed`, `emergency/not-eligible`, `emergency/puk-already-set`, `emergency/no-puk`). |
 | `4` | Attempt limit reached (`emergency/throttled`). |
-| `5` | Backend or store unavailable (`emergency/unavailable`); also when the PUK was replaced but no link issued (`emergency/link-failed`), or when it is unknown whether it was replaced (`emergency/puk-uncertain`) - the new or candidate PUK is shown all the same. |
+| `5` | Backend or store unavailable (`emergency/unavailable`); also when the PUK was replaced but no link issued (`emergency/link-failed`), or when it is unknown whether it was replaced (`emergency/puk-uncertain`) - the new or candidate PUK is shown all the same; and when the stored PUK hash cannot be verified by the current password pipeline (`emergency/puk-unverifiable`) - not counted as a wrong PUK. |
 
 **Setting up the PUK** (once per instance and tenant, right after the first deployment):
 
@@ -297,6 +297,13 @@ jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-output con
      the command again: first with the old PUK; if that is rejected (`emergency/puk-rejected`),
      with the candidate. Once one of them is accepted, destroy the other sheet. Each try counts
      against the attempt limit below.
+   - `emergency/puk-unverifiable` (since 00.87.00): the stored PUK hash cannot be verified by the
+     current password pipeline - typically the pepper key it was hashed with has been removed after
+     a rotation, or the maximum parameters of the policy were lowered below those of the hash; the
+     message names the reason and the pepper key. **Every PUK is refused, the right one included**;
+     the attempt is not counted as a wrong PUK, so repeating it does not lock the host, but it
+     changes nothing either. Restore the old pepper key or algorithm read-only, run the command
+     again, and retire the key only after the PUK has been replaced; or follow "PUK lost" below.
 5. Start the application again if it was stopped, and open the link within 30 minutes. Redeeming
    it revokes all keys and ends all sessions of the account; the administrator registers two new
    hardware keys before the role takes effect again.
@@ -308,10 +315,21 @@ hours (`EmergencyAttemptLimit.DEFAULT`). A wrong PUK costs one KDF run, like a p
 is used. Use it deliberately for one administrator - after warning the recipients of the alarm - and
 let the link expire unused; the command shows the replacement PUK.
 
-**PUK lost.** Only a repair of the data store remains (Architecture-WebAuthn 8.3): stop the
+**Before a pepper key or an algorithm is retired.** The PUK is hashed by the application's password
+pipeline but used only in an emergency, so it is never re-hashed on its own and never appears in an
+audit evaluation of the verifications that still use the old key. Before a pepper key is removed or
+retired, an algorithm is dropped from the policy or its maximum parameters are lowered, use the PUK
+of every tenant once as described above, while the old key or algorithm can still be read; the
+replacement PUK is hashed under the new configuration. Recovery codes are re-hashed only when they
+are regenerated: let the holders regenerate them as well.
+
+**PUK lost** - or unverifiable (`emergency/puk-unverifiable`) and the old pepper key or algorithm
+cannot be restored. Only a repair of the data store remains (Architecture-WebAuthn 8.3): stop the
 application, back up the data directory, and remove the lines `puk.<tenant>.*` of the tenant from
-the `FileEmergencyAccessStore` file (tenant in base64url; the counter lines `counter.<tenant>.*`
-may stay), keeping owner and mode `0600` of the file. Then run `emergency-puk-setup` again. This
+the `FileEmergencyAccessStore` file (tenant in base64url). The counter lines `counter.<tenant>.*`
+may stay, unless the host is locked out (`emergency/throttled` with a lockout): a new PUK does not
+reset the counters, so remove the counter lines of the tenant as well, or the lockout runs on until
+it expires. Keep owner and mode `0600` of the file. Then run `emergency-puk-setup` again. This
 step leaves no trace in the jCustos audit trail - record it, with the reason and the people
 involved, in the operations log.
 

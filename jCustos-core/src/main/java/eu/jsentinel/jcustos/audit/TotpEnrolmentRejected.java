@@ -99,7 +99,15 @@ public record TotpEnrolmentRejected(
      * removal by the holder ran before the credential was activated; the enrolment is void and
      * the credential is not activated (RF09 of 00.86.00).
      */
-    REMOVED_DURING_CONFIRMATION
+    REMOVED_DURING_CONFIRMATION,
+    /**
+     * The first enrolment of an account whose required rule's enrolment period has ended (or
+     * none was recorded) without a second factor: after the period a password alone no longer
+     * enrols one; an administrator restores the access (SC004, Architecture 5.1).
+     *
+     * @since 00.87.00
+     */
+    ENROLMENT_OVERDUE
   }
 
   /** Validates the record components. */

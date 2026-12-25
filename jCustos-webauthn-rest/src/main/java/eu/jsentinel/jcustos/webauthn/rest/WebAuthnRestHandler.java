@@ -1406,6 +1406,7 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       case CeremonyError.BindingMismatch ignored -> HttpStatus.FORBIDDEN;
       case CeremonyError.AccountRefused ignored -> HttpStatus.FORBIDDEN;
       case CeremonyError.EnrolmentLinkRejected ignored -> HttpStatus.FORBIDDEN;
+      case CeremonyError.EnrolmentPeriodEnded ignored -> HttpStatus.FORBIDDEN;
       case CeremonyError.DuplicateCredential ignored -> HttpStatus.CONFLICT;
       case CeremonyError.ChallengeUnknownOrUsed ignored -> HttpStatus.GONE;
       case CeremonyError.ChallengeExpired ignored -> HttpStatus.GONE;

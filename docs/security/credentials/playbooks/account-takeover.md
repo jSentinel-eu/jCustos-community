@@ -93,6 +93,17 @@ With the listener wired:
   derived from the user name. If the tokens are issued for a user id
   rather than the name, configure
   `RevokingCredentialChangeListener.Builder.subjectResolver(...)`.
+- Tenant (since 00.87.00, SC002): the status services above know no
+  tenant per call and raise the version in the tenant of the listener's
+  builder (`Builder.tenant(...)`); a general token service revokes in
+  its own tenant. The services of the second factors - TOTP reset and
+  removal, the reset and removal of security keys, an emergency link -
+  pass the tenant of the account, and the listener raises the version
+  and revokes the tokens of that tenant. In an installation with several
+  tenants, check the version under `(tenant of the account, subject)`;
+  `credential/change-revocation-failed: step … has no service for
+  tenant` names a tenant for which no token service is registered
+  (`refreshTokens(tenant, …)`, `rememberMe(tenant, …)`).
 
 ### 3. Without the listener: revoke by hand
 

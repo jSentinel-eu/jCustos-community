@@ -165,7 +165,7 @@ class WebAuthnValueTypesTest {
         new CeremonyError.Throttled(Duration.ofSeconds(1)), new CeremonyError.Unavailable(),
         new CeremonyError.Malformed(), new CeremonyError.CredentialNotUsable(KeyStatus.REVOKED),
         new CeremonyError.FreshProofRequired(Duration.ofMinutes(5)), new CeremonyError.AccountRefused(),
-        new CeremonyError.EnrolmentLinkRejected());
+        new CeremonyError.EnrolmentLinkRejected(), new CeremonyError.EnrolmentPeriodEnded());
     assertEquals(errors.size(), errors.stream().map(CeremonyError::code).distinct().count(), "codes are distinct");
     errors.forEach(error -> assertTrue(error.code().matches("webauthn/[a-z-]+"), error.code()));
     assertEquals(CeremonyError.class.getPermittedSubclasses().length, errors.size(), "all variants listed");

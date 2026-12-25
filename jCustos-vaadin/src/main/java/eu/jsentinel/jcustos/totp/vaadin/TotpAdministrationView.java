@@ -97,7 +97,9 @@ import java.util.Optional;
  * </ul>
  *
  * <p>The holder sets the app up again after the next sign-in; the sessions and tokens of the
- * account are revoked when the {@link TotpAdministration} has a revoking change listener. Every
+ * account are revoked when the {@link TotpAdministration} has a revoking change listener. The
+ * listener receives the tenant of the account (SC002, since 00.87.00), so one shared
+ * administration - as in the example above - ends the sessions of the tenant that was reset. Every
  * text comes from the application's {@code I18NProvider} through {@link VaadinTranslations} under
  * {@code jcustos.totp.admin.*}, with an English fallback.</p>
  *

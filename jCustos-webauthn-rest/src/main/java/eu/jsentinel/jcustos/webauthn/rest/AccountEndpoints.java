@@ -359,8 +359,12 @@ final class AccountEndpoints implements HasLogger {
         json.append("\"minimum\":").append(underProvisioned.minimum()).append(',');
         member(json, FIELD_DEADLINE, underProvisioned.deadline().toString());
       }
-      case AccountKeyStatus.EnrolmentOverdue ignored -> member(json, FIELD_STATE,
-          "ENROLMENT_OVERDUE");
+      case AccountKeyStatus.EnrolmentOverdue overdue -> {
+        // SC004: active 0 - only an enrolment link registers the first key (mayAddKeys false)
+        member(json, FIELD_STATE, "ENROLMENT_OVERDUE").append(',');
+        json.append("\"active\":").append(overdue.active()).append(',');
+        json.append("\"minimum\":").append(overdue.minimum());
+      }
     }
     json.append('}');
   }

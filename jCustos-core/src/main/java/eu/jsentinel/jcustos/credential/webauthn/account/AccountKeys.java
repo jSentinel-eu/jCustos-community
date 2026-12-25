@@ -63,10 +63,37 @@ public record AccountKeys(List<SecurityKeySummary> keys,
   /**
    * Whether the holder may register keys at all.
    *
-   * @return {@code true} when the rule is decided and offers security keys
+   * <p>Since 00.87.00 (SC004) not when the enrolment period has ended and the account holds no
+   * accepted key ({@link AccountKeyStatus.EnrolmentOverdue#nothingEnrolled()}): then only an
+   * enrolment link of an administrator registers its first key (Architecture 5.1, 5.8), and the
+   * ceremony service refuses a registration from the session as
+   * {@code webauthn/enrolment-period-ended}. An account that holds some keys, but fewer than the
+   * minimum, may still add one - with a fresh proof of a second factor (Architecture 5.6).</p>
+   *
+   * @return {@code true} when the rule is decided and offers security keys, unless the account
+   *     is overdue without any accepted key
    */
   public boolean mayAddKeys() {
+    if (status.isPresent()
+        && status.get() instanceof AccountKeyStatus.EnrolmentOverdue overdue
+        && overdue.nothingEnrolled()) {
+      return false;
+    }
     return rule.map(EffectiveSecurityKeyRule::offersSecurityKeys).orElse(false);
+  }
+
+  /**
+   * Whether the enrolment period has ended while the account holds some accepted keys, but
+   * fewer than the minimum - the replacement case of Architecture 5.6, in which a key is still
+   * added from a session with a fresh proof of a second factor.
+   *
+   * @return {@code true} for {@link AccountKeyStatus.EnrolmentOverdue} with at least one key
+   * @since 00.87.00
+   */
+  public boolean overdueWithKeys() {
+    return status.isPresent()
+        && status.get() instanceof AccountKeyStatus.EnrolmentOverdue overdue
+        && !overdue.nothingEnrolled();
   }
 
   /**

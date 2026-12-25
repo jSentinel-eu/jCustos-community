@@ -137,7 +137,7 @@ final class DefaultSecurityKeyPolicyEvaluator implements SecurityKeyPolicyEvalua
       return new AccountKeyStatus.Satisfied();
     }
     if (enrolmentDeadline.isEmpty() || !now.isBefore(enrolmentDeadline.get())) {
-      return new AccountKeyStatus.EnrolmentOverdue();
+      return new AccountKeyStatus.EnrolmentOverdue(keysCount ? keys : 0, minimum);
     }
     if (keysCount && keys > 0) {
       return new AccountKeyStatus.UnderProvisioned(keys, minimum, enrolmentDeadline.get());

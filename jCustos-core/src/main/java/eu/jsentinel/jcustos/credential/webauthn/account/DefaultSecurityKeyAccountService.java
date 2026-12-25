@@ -156,7 +156,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
   private final CredentialChangeListener changeListener;
   /** Whether {@link #withChangeListener} replaced the default listener that does nothing. */
   private final boolean changeListenerConfigured;
-  private final Function<SubjectId, String> usernameResolver;
+  private final BiFunction<TenantId, SubjectId, String> usernameResolver;
   private final SecureRandom random;
 
   /**
@@ -205,7 +205,8 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
         DEFAULT_REMOVAL_PROOF,
         new StoreSecondFactorInventorySource(
             Objects.requireNonNull(credentials, "credentials must not be null"), rpId),
-        CredentialChangeListener.noop(), false, SubjectId::value, new SecureRandom());
+        CredentialChangeListener.noop(), false, (tenant, subject) -> subject.value(),
+        new SecureRandom());
   }
 
   private DefaultSecurityKeyAccountService(WebAuthnCredentialStore credentials,
@@ -221,7 +222,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
                                            SecondFactorInventorySource inventory,
                                            CredentialChangeListener changeListener,
                                            boolean changeListenerConfigured,
-                                           Function<SubjectId, String> usernameResolver,
+                                           BiFunction<TenantId, SubjectId, String> usernameResolver,
                                            SecureRandom random) {
     this.credentials = Objects.requireNonNull(credentials, "credentials must not be null");
     this.accountStates = Objects.requireNonNull(accountStates, "accountStates must not be null");
@@ -271,7 +272,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
                                                 StepUpRequirement newRemovalProof,
                                                 SecondFactorInventorySource newInventory,
                                                 CredentialChangeListener newListener,
-                                                Function<SubjectId, String> newResolver) {
+                                                BiFunction<TenantId, SubjectId, String> newResolver) {
     return new DefaultSecurityKeyAccountService(credentials, accountStates, evaluator, roles,
         newHierarchy, stepUp, rpId, newClock, newAudit, newRemovalProof, newInventory, newListener,
         changeListenerConfigured, newResolver, random);
@@ -338,7 +339,10 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
    *                 administrative reset ({@link DefaultSecurityKeyAdministration#resetKeys}) with
    *                 {@link CredentialChangeListener.Cause#SECURITY_KEYS_RESET} - usually a
    *                 {@code RevokingCredentialChangeListener} built with {@code failClosed()}, so
-   *                 that a failed revocation fails the reset; required for the reset; non-null
+   *                 that a failed revocation fails the reset; required for the reset. It
+   *                 receives the tenant of the account
+   *                 ({@link CredentialChangeListener#credentialChanged(TenantId, String,
+   *                 CredentialChangeListener.Cause, Instant)}, SC002); non-null
    * @return a copy with the listener
    */
   public DefaultSecurityKeyAccountService withChangeListener(CredentialChangeListener listener) {
@@ -363,6 +367,18 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
    */
   public DefaultSecurityKeyAccountService withUsernameResolver(
       Function<SubjectId, String> resolver) {
+    Objects.requireNonNull(resolver, "resolver must not be null");
+    return withUsernameResolver((tenant, subject) -> resolver.apply(subject));
+  }
+
+  /**
+   * @param resolver the user name the change listener receives for a subject of a tenant
+   *                 (SC002); non-null
+   * @return a copy with the resolver
+   * @since 00.87.00
+   */
+  public DefaultSecurityKeyAccountService withUsernameResolver(
+      BiFunction<TenantId, SubjectId, String> resolver) {
     return copy(hierarchy, clock, audit, removalProof, inventory, changeListener,
         Objects.requireNonNull(resolver, "resolver must not be null"));
   }
@@ -576,7 +592,7 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
         ? deadline
         : stateOf(tenant, subject).flatMap(SecurityKeyAccountState::enrolmentDeadline);
     AccountKeyStatus statusAfter = statusOf(rule, after, recorded, now);
-    notifyListener(subject, now, CredentialChangeListener.Cause.SECURITY_KEY_REMOVED);
+    notifyListener(tenant, subject, now, CredentialChangeListener.Cause.SECURITY_KEY_REMOVED);
     return Result.success(new KeyRemoved(SecurityKeySummary.of(gone, removal.compliant()),
         Optional.of(statusAfter), deadline, now));
   }
@@ -611,13 +627,14 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
    *     listener is configured ({@link #hasChangeListener()}), the subject has no user name or the
    *     listener threw - each logged
    */
-  boolean notifyChange(SubjectId subject, Instant at, CredentialChangeListener.Cause cause) {
+  boolean notifyChange(TenantId tenant, SubjectId subject, Instant at,
+                       CredentialChangeListener.Cause cause) {
     if (!changeListenerConfigured) {
       logger().warn("webauthn/change-listener-missing: no change listener (withChangeListener) "
           + "for {}", cause);
       return false;
     }
-    return notifyListener(subject, at, cause);
+    return notifyListener(tenant, subject, at, cause);
   }
 
   /**
@@ -628,12 +645,12 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
    * @return {@code false} when no listener is configured or the user name is missing or cannot
    *     be resolved - logged
    */
-  boolean canNotify(SubjectId subject) {
+  boolean canNotify(TenantId tenant, SubjectId subject) {
     if (!changeListenerConfigured) {
       return false;
     }
     try {
-      String username = usernameResolver.apply(subject);
+      String username = usernameResolver.apply(tenant, subject);
       if (username == null || username.isBlank()) {
         logger().warn("webauthn/change-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
@@ -782,14 +799,19 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
                                     Optional<Instant> deadline, Instant now) {
     try {
       AccountKeyStatus status = evaluator.statusOf(rule, counted, deadline, now);
-      return status == null ? new AccountKeyStatus.EnrolmentOverdue() : status;
+      return status == null ? overdue(rule) : status;
     } catch (RuntimeException evaluatorFailure) {
       logger().warn("The status of the account could not be rated ({}); it reads as overdue",
           evaluatorFailure.getClass().getName());
       return rule.isRequired()
-          ? new AccountKeyStatus.EnrolmentOverdue()
+          ? overdue(rule)
           : new AccountKeyStatus.NotRequired();
     }
+  }
+
+  /** Overdue with nothing counted - the fail-closed reading of a status that is not known. */
+  private static AccountKeyStatus overdue(EffectiveSecurityKeyRule rule) {
+    return new AccountKeyStatus.EnrolmentOverdue(0, Math.max(1, rule.minimumKeys()));
   }
 
   private List<SecurityKeySummary> summaries(List<WebAuthnCredentialRecord> keys,
@@ -822,16 +844,17 @@ public final class DefaultSecurityKeyAccountService implements SecurityKeyAccoun
    *
    * @return {@code true} when the listener was told and returned normally
    */
-  private boolean notifyListener(SubjectId subject, Instant at,
+  private boolean notifyListener(TenantId tenant, SubjectId subject, Instant at,
                                  CredentialChangeListener.Cause cause) {
     try {
-      String username = usernameResolver.apply(subject);
+      String username = usernameResolver.apply(tenant, subject);
       if (username == null || username.isBlank()) {
         logger().warn("webauthn/change-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
         return false;
       }
-      changeListener.credentialChanged(username, cause, at);
+      // SC002: the tenant of the account, so that one service may serve every tenant
+      changeListener.credentialChanged(tenant, username, cause, at);
       return true;
     } catch (RuntimeException listenerFailure) {
       logger().warn("webauthn/change-listener-failed: {}", listenerFailure.getClass().getName());

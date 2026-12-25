@@ -33,7 +33,7 @@ import java.util.Objects;
  * {@link WebAuthnCeremonyService} and the ceremony store can name it; S2b added
  * {@link CredentialNotUsable}, {@link FreshProofRequired}, {@link AccountRefused} and
  * {@link EnrolmentLinkRejected}
- * (Architecture 4.1). The interface is sealed: a {@code switch} over it must handle every
+ * (Architecture 4.1); 00.87.00 added {@link EnrolmentPeriodEnded} (SC004). The interface is sealed: a {@code switch} over it must handle every
  * variant, and a later variant is a source break for such a {@code switch}.</p>
  *
  * @since 00.86.00
@@ -81,7 +81,7 @@ public sealed interface CeremonyError {
            UserVerificationMissing _, UserPresenceMissing _, SignCountRegressed _,
            CredentialUnknown _, AttestationRejected _, KeyClassRejected _,
            DuplicateCredential _, Malformed _, CredentialNotUsable _, FreshProofRequired _,
-           EnrolmentLinkRejected _ -> true;
+           EnrolmentLinkRejected _, EnrolmentPeriodEnded _ -> true;
     };
   }
 
@@ -311,6 +311,28 @@ public sealed interface CeremonyError {
     @Override
     public String code() {
       return "webauthn/enrolment-link-rejected";
+    }
+  }
+
+  /**
+   * A registration of kind {@link CeremonyKind#REGISTRATION} from a session after the
+   * enrolment period of a required rule has ended (or none was recorded) without what the rule
+   * demands, and the session holds no fresh proof of a second factor - a password alone no
+   * longer opens the first registration (SC004, Architecture 5.1). An account without any
+   * accepted key is left with an enrolment link of an administrator
+   * ({@link CeremonyKind#ENROLMENT}, Architecture 5.8); one that holds some keys adds the
+   * missing ones after a step-up with one of them (Architecture 5.6).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  record EnrolmentPeriodEnded() implements CeremonyError {
+    /** The stable code of this refusal. */
+    public static final String CODE = "webauthn/enrolment-period-ended";
+
+    @Override
+    public String code() {
+      return CODE;
     }
   }
 }

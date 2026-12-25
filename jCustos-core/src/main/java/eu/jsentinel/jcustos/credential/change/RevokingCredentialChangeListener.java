@@ -34,9 +34,12 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 
@@ -89,6 +92,22 @@ import java.util.function.IntSupplier;
  * the default mapping, at INFO with a configured one, where an account without
  * tokens is the likely reason.</p>
  *
+ * <p><strong>Tenant</strong> (SC002, since 00.87.00): a service that takes the
+ * tenant per call reports the change through
+ * {@link #credentialChanged(TenantId, String, Cause, Instant)}. The listener
+ * then raises the version of {@code (tenant of the change, subject)} and
+ * revokes the tokens of that tenant: with the service registered for the tenant
+ * ({@link Builder#refreshTokens(TenantId, TokenService)},
+ * {@link Builder#rememberMe(TenantId, StoreBackedRememberMeService)}), otherwise
+ * with the general service through its store
+ * ({@link TokenService#revokeAll(TenantId, SubjectId)}). When services are
+ * registered per tenant, none for the tenant of the change and no general one,
+ * the token step counts as failed - with {@link Builder#failClosed()} the
+ * listener throws. The tenant of the builder ({@link Builder#tenant}) applies
+ * only to the calls without a tenant, which keep their behaviour: the version of
+ * {@code (builder tenant, subject)} is raised and a general token service
+ * revokes in its own tenant.</p>
+ *
  * @since 00.84.00
  */
 @ExperimentalJCustosApi
@@ -98,8 +117,10 @@ public final class RevokingCredentialChangeListener
   private final JCustosVersionStore versionStore;
   private final StoreBackedRememberMeService rememberMeService;
   private final TokenService tokenService;
+  private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant;
+  private final Map<TenantId, TokenService> tokensByTenant;
   private final TenantId tenant;
-  private final Function<String, SubjectId> subjectResolver;
+  private final BiFunction<TenantId, String, SubjectId> subjectResolver;
   /** {@code true} while the default {@link SubjectId#of(String)} mapping is in use. */
   private final boolean defaultSubjectResolver;
   /** {@code true} when a failed step is reported by an exception ({@link Builder#failClosed()}). */
@@ -111,6 +132,8 @@ public final class RevokingCredentialChangeListener
     this.versionStore = builder.versionStore;
     this.rememberMeService = builder.rememberMeService;
     this.tokenService = builder.tokenService;
+    this.rememberMeByTenant = Map.copyOf(builder.rememberMeByTenant);
+    this.tokensByTenant = Map.copyOf(builder.tokensByTenant);
     this.tenant = builder.tenant;
     this.subjectResolver = builder.subjectResolver;
     this.defaultSubjectResolver = builder.defaultSubjectResolver;
@@ -125,34 +148,72 @@ public final class RevokingCredentialChangeListener
     return new Builder();
   }
 
+  /**
+   * The change without a tenant - from the password and account-lifecycle
+   * services: raises the version of {@code (builder tenant, subject)}; a general
+   * token service revokes in its own tenant, a service registered for the
+   * builder tenant in that tenant.
+   */
   @Override
   public void credentialChanged(String username, Cause cause, Instant at) {
+    revoke(tenant, false, username, cause);
+  }
+
+  /**
+   * The change of an account in {@code tenant} (SC002): raises the version of
+   * {@code (tenant, subject)} and revokes the tokens of {@code tenant}.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public void credentialChanged(TenantId tenant, String username, Cause cause, Instant at) {
+    Objects.requireNonNull(tenant, "tenant");
+    revoke(tenant, true, username, cause);
+  }
+
+  private void revoke(TenantId changed, boolean tenantPassed, String username, Cause cause) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(cause, "cause");
     SubjectId subject = Objects.requireNonNull(
-        subjectResolver.apply(username), "subjectResolver returned null");
+        subjectResolver.apply(changed, username), "subjectResolver returned null");
     List<String> failedSteps = new ArrayList<>();
     if (versionStore != null && !attempt("security-version", username,
-        () -> versionStore.increment(new JCustosVersionKey(tenant, subject)))) {
+        () -> versionStore.increment(new JCustosVersionKey(changed, subject)))) {
       failedSteps.add("security-version");
     }
     int tokenSteps = 0;
     int revoked = 0;
-    if (rememberMeService != null) {
+    StoreBackedRememberMeService rememberMe = rememberMeByTenant.get(changed);
+    if (rememberMe != null || rememberMeService != null) {
       tokenSteps++;
-      int count = count("remember-me", username, () -> rememberMeService.revokeAll(subject));
+      int count = rememberMe != null
+          ? count("remember-me", username, () -> rememberMe.revokeAll(changed, subject))
+          : count("remember-me", username, tenantPassed
+              ? () -> rememberMeService.revokeAll(changed, subject)
+              : () -> rememberMeService.revokeAll(subject));
       if (count < 0) {
         failedSteps.add("remember-me");
       }
       revoked += Math.max(count, 0);
+    } else if (!rememberMeByTenant.isEmpty()) {
+      reportTenantUnserved("remember-me", changed, cause);
+      failedSteps.add("remember-me");
     }
-    if (tokenService != null) {
+    TokenService tokens = tokensByTenant.get(changed);
+    if (tokens != null || tokenService != null) {
       tokenSteps++;
-      int count = count("refresh-token", username, () -> tokenService.revokeAll(subject));
+      int count = tokens != null
+          ? count("refresh-token", username, () -> tokens.revokeAll(changed, subject))
+          : count("refresh-token", username, tenantPassed
+              ? () -> tokenService.revokeAll(changed, subject)
+              : () -> tokenService.revokeAll(subject));
       if (count < 0) {
         failedSteps.add("refresh-token");
       }
       revoked += Math.max(count, 0);
+    } else if (!tokensByTenant.isEmpty()) {
+      reportTenantUnserved("refresh-token", changed, cause);
+      failedSteps.add("refresh-token");
     }
     boolean tokenStepFailed = failedSteps.contains("remember-me")
         || failedSteps.contains("refresh-token");
@@ -164,6 +225,16 @@ public final class RevokingCredentialChangeListener
           + failedSteps + " failed after the change " + cause + "; the artefacts of these steps "
           + "may still be valid");
     }
+  }
+
+  /**
+   * SC002: services are registered per tenant, none for the tenant of the
+   * change and no general one - the tokens of that tenant cannot be revoked.
+   */
+  private void reportTenantUnserved(String step, TenantId changed, Cause cause) {
+    logger().warn("credential/change-revocation-failed: step {} has no service for tenant '{}' "
+        + "after the change {}; register one with the builder", step,
+        LogFieldScrubber.scrub(changed.value()), cause);
   }
 
   /**
@@ -237,8 +308,11 @@ public final class RevokingCredentialChangeListener
     private JCustosVersionStore versionStore;
     private StoreBackedRememberMeService rememberMeService;
     private TokenService tokenService;
+    private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant = new HashMap<>();
+    private final Map<TenantId, TokenService> tokensByTenant = new HashMap<>();
     private TenantId tenant = TenantId.DEFAULT;
-    private Function<String, SubjectId> subjectResolver = SubjectId::of;
+    private BiFunction<TenantId, String, SubjectId> subjectResolver =
+        (ignored, username) -> SubjectId.of(username);
     private boolean defaultSubjectResolver = true;
     private boolean failClosed;
 
@@ -271,7 +345,10 @@ public final class RevokingCredentialChangeListener
     }
 
     /**
-     * @param rememberMeService service whose tokens of the subject are revoked; non-null
+     * @param rememberMeService the general service whose tokens of the subject are
+     *                          revoked: in its own tenant for a change without a
+     *                          tenant, in the tenant of the change through its
+     *                          store otherwise; non-null
      * @return this builder
      */
     public Builder rememberMe(StoreBackedRememberMeService rememberMeService) {
@@ -280,7 +357,27 @@ public final class RevokingCredentialChangeListener
     }
 
     /**
-     * @param tokenService service whose refresh tokens of the subject are revoked; non-null
+     * Registers the remember-me service of one tenant (SC002). A change in
+     * {@code tenant} revokes with it instead of the general service. Once any
+     * service is registered per tenant, a change in a tenant without one - and
+     * without a general service - counts as a failed step.
+     *
+     * @param tenant            the tenant; non-null
+     * @param rememberMeService the service of that tenant; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    public Builder rememberMe(TenantId tenant, StoreBackedRememberMeService rememberMeService) {
+      rememberMeByTenant.put(Objects.requireNonNull(tenant, "tenant"),
+          Objects.requireNonNull(rememberMeService, "rememberMeService"));
+      return this;
+    }
+
+    /**
+     * @param tokenService the general service whose refresh tokens of the subject
+     *                     are revoked: in its own tenant for a change without a
+     *                     tenant, in the tenant of the change through its store
+     *                     otherwise; non-null
      * @return this builder
      */
     public Builder refreshTokens(TokenService tokenService) {
@@ -289,9 +386,29 @@ public final class RevokingCredentialChangeListener
     }
 
     /**
-     * @param tenant tenant of the security version; {@code null} becomes
-     *               {@link TenantId#DEFAULT}. The remember-me and token services
-     *               carry their own tenant.
+     * Registers the refresh-token service of one tenant (SC002). A change in
+     * {@code tenant} revokes with it instead of the general service. Once any
+     * service is registered per tenant, a change in a tenant without one - and
+     * without a general service - counts as a failed step.
+     *
+     * @param tenant       the tenant; non-null
+     * @param tokenService the service of that tenant; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    public Builder refreshTokens(TenantId tenant, TokenService tokenService) {
+      tokensByTenant.put(Objects.requireNonNull(tenant, "tenant"),
+          Objects.requireNonNull(tokenService, "tokenService"));
+      return this;
+    }
+
+    /**
+     * @param tenant tenant of the security version for a change reported without
+     *               a tenant ({@link #credentialChanged(String, Cause, Instant)});
+     *               {@code null} becomes {@link TenantId#DEFAULT}. A change
+     *               reported with its tenant always uses that tenant (SC002). A
+     *               general remember-me or token service revokes a change without
+     *               a tenant in its own tenant.
      * @return this builder
      */
     public Builder tenant(TenantId tenant) {
@@ -309,6 +426,22 @@ public final class RevokingCredentialChangeListener
      * @return this builder
      */
     public Builder subjectResolver(Function<String, SubjectId> subjectResolver) {
+      Objects.requireNonNull(subjectResolver, "subjectResolver");
+      return subjectResolver((ignored, username) -> subjectResolver.apply(username));
+    }
+
+    /**
+     * The mapping that also sees the tenant of the change (SC002) - for an
+     * application whose subject ids depend on the tenant. A change without a
+     * tenant passes the builder's {@link #tenant}.
+     *
+     * @param subjectResolver maps the tenant and the credential's username to the
+     *                        subject id the sessions and tokens were issued for;
+     *                        non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    public Builder subjectResolver(BiFunction<TenantId, String, SubjectId> subjectResolver) {
       this.subjectResolver = Objects.requireNonNull(subjectResolver, "subjectResolver");
       this.defaultSubjectResolver = false;
       return this;

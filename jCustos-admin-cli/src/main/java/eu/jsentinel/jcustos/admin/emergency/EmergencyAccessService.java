@@ -41,6 +41,7 @@ import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyAttemptLimit;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukFormat;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukHasher;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukRecord;
+import eu.jsentinel.jcustos.credential.webauthn.emergency.PukCheck;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
 import eu.jsentinel.jcustos.credential.webauthn.policy.PolicyConflict;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
@@ -384,21 +385,37 @@ public final class EmergencyAccessService implements HasLogger {
 
     // the PUK, checked like a password: one KDF run whether or not one is stored
     Optional<EmergencyPukRecord> stored;
-    boolean matches;
+    PukCheck check;
     try {
       stored = store.findPuk(tenant);
-      matches = hasher.matches(puk, stored.map(EmergencyPukRecord::pukHash));
+      check = hasher.check(puk, stored.map(EmergencyPukRecord::pukHash));
     } catch (CredentialVerificationUnavailableException shed) {
       return refuseUnavailable(tenant, null, host, "the KDF limiter shed the PUK check", shed);
     } catch (RuntimeException storeFailure) {
       return refuseUnavailable(tenant, null, host, "the PUK could not be checked",
           storeFailure);
     }
-    if (!matches) {
-      recordOutcome(tenant, host, AttemptOutcome.FAILURE);
-      reject(tenant, null, EmergencyAccessRejected.Reason.PUK_INVALID, host);
-      return Result.failure(stored.isEmpty() ? new EmergencyAccessError.NoPuk()
-          : new EmergencyAccessError.PukRejected());
+    switch (check) {
+      case PukCheck.Mismatch ignored -> {
+        recordOutcome(tenant, host, AttemptOutcome.FAILURE);
+        reject(tenant, null, EmergencyAccessRejected.Reason.PUK_INVALID, host);
+        return Result.failure(stored.isEmpty() ? new EmergencyAccessError.NoPuk()
+            : new EmergencyAccessError.PukRejected());
+      }
+      case PukCheck.Unverifiable unverifiable -> {
+        // SC003: the stored hash cannot be verified - no PUK could match it, so this is no
+        // failed attempt of the presented PUK. The attempt admitted above stays in the window.
+        logger().warn("emergency/puk-unverifiable: the stored PUK hash of tenant '{}' cannot be "
+                + "verified by the current password pipeline: type={} pepperKeyId={}",
+            LogFieldScrubber.scrub(tenant.value()), unverifiable.reason(),
+            unverifiable.pepperKeyId().map(LogFieldScrubber::scrub).orElse("-"));
+        reject(tenant, null, EmergencyAccessRejected.Reason.PUK_UNVERIFIABLE, host);
+        return Result.failure(new EmergencyAccessError.PukUnverifiable(unverifiable.reason(),
+            unverifiable.pepperKeyId()));
+      }
+      case PukCheck.Match ignored -> {
+        // the PUK is right: go on
+      }
     }
     recordOutcome(tenant, host, AttemptOutcome.SUCCESS);
     EmergencyPukRecord used = stored.orElseThrow();

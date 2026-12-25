@@ -486,6 +486,13 @@ in again meets it for every account, including one that registers its first key.
 already holds a key may run `/step-up/options` and `/step-up` instead; that key proof counts as
 fresh.
 
+After the enrolment period of a required rule (or when no deadline is recorded) the password no
+longer opens the registration (SC004, 00.87.00): a session without a fresh key proof - or TOTP
+proof, where the rule accepts TOTP - gets `403 webauthn/enrolment-period-ended`, and
+`GET /credentials` reports `"mayAddKeys":false` for an account with nothing enrolled. Such an
+account registers its first key only through an enrolment link; an account that holds a key
+confirms with it through `/step-up` and then adds the missing one.
+
 Every endpoint runs a `RestOriginGuard` first. The default compares an `Origin` header with the
 configured WebAuthn origin only; like every `RestOriginGuard` it also passes requests with
 `Sec-Fetch-Site: same-origin` or `none`, and requests with neither header (a client that is not a
@@ -510,7 +517,8 @@ DefaultSecurityKeyAccountService keys = new DefaultSecurityKeyAccountService(
     credentialStore, accountStateStore, evaluator, roleStore, stepUp, rpId)
     .withChangeListener(RevokingCredentialChangeListener.builder()
         .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
-        .refreshTokens(tokenService)
+        .refreshTokens(tokenService)                // revokes in the tenant of the account;
+                                                    // per tenant: .refreshTokens(tenant, service)
         .failClosed()                               // a failed revocation fails the reset
         .build());                                  // required for the reset below
 SingleUseTokenStore<RecoveryCodeRecord> recoveryCodeStore =     // EclipseStoreJCustosStorage:
@@ -599,7 +607,8 @@ StepUpService stepUp = new StoreBackedStepUpService(assurances,
 TotpEnrolmentService enrolment = new TotpEnrolmentService(totpCredentials, totpEnrolments,
     cipher, eligibility, stepUp, signInPaths, "Example Login")
     .withOtherSecondFactors(OtherSecondFactors.securityKeys(keys, rpId)
-        .or(OtherSecondFactors.recoveryCodes(recoveryCodes)));
+        .or(OtherSecondFactors.recoveryCodes(recoveryCodes)))
+    .withEnrolmentStatus(securityKeyAccountService);   // 00.87.00: no first enrolment after the period
 TotpVerificationService verification =
     new TotpVerificationService(totpCredentials, cipher, eligibility, stepUp, signInPaths);
 TotpAdministration administration = new TotpAdministration(totpCredentials, totpEnrolments, stepUp);

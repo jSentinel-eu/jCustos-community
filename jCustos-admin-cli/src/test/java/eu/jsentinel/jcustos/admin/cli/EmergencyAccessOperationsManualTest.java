@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.admin.cli;
 import eu.jsentinel.jcustos.admin.emergency.EmergencyAccessError;
 import eu.jsentinel.jcustos.admin.emergency.IssuedPuk;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyAttemptLimit;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukFormat;
 import org.junit.jupiter.api.DisplayName;
@@ -34,6 +35,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -125,7 +127,9 @@ class EmergencyAccessOperationsManualTest {
         new EmergencyAccessError.Throttled(Instant.parse("2026-12-14T10:00:00Z"), false),
         new EmergencyAccessError.LinkFailed(puk, "store refused"),
         new EmergencyAccessError.PukUncertain(puk, "store failed"),
-        new EmergencyAccessError.Unavailable("store failed"));
+        new EmergencyAccessError.Unavailable("store failed"),
+        new EmergencyAccessError.PukUnverifiable(
+            InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY, Optional.of("k1")));
     Set<Class<?>> sampled = new HashSet<>();
     samples.forEach(sample -> sampled.add(sample.getClass()));
     assertEquals(Set.of(EmergencyAccessError.class.getPermittedSubclasses()), sampled,

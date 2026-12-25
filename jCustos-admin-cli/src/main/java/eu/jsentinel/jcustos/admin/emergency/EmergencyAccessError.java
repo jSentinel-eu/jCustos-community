@@ -17,10 +17,12 @@
 package eu.jsentinel.jcustos.admin.emergency;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukFormat;
 
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Why the emergency access refused (00.86.00, S12). Every refusal has a stable code of the form
@@ -35,7 +37,7 @@ public sealed interface EmergencyAccessError
     EmergencyAccessError.Malformed, EmergencyAccessError.PukRejected,
     EmergencyAccessError.NotEligible, EmergencyAccessError.Throttled,
     EmergencyAccessError.LinkFailed, EmergencyAccessError.PukUncertain,
-    EmergencyAccessError.Unavailable {
+    EmergencyAccessError.Unavailable, EmergencyAccessError.PukUnverifiable {
 
   /** @return the stable code of the refusal */
   String code();
@@ -203,6 +205,33 @@ public sealed interface EmergencyAccessError
     @Override
     public String code() {
       return "emergency/unavailable";
+    }
+  }
+
+  /**
+   * The stored PUK hash cannot be verified by the current password pipeline (SC003) - for
+   * example the pepper key it names was removed after a rotation, or the policy's maximum
+   * parameters were lowered below those of the hash. Any PUK, the right one included, is
+   * refused; the attempt was <em>not</em> counted as a failure. Restore the old key or algorithm
+   * read-only, or replace the PUK as described under "PUK lost" in the operations guide.
+   *
+   * @param reason      the pipeline's internal classification; non-null
+   * @param pepperKeyId the pepper key the stored hash names, when readable; non-null
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  record PukUnverifiable(InternalAuditEventType reason, Optional<String> pepperKeyId)
+      implements EmergencyAccessError {
+
+    /** Validates the components. */
+    public PukUnverifiable {
+      Objects.requireNonNull(reason, "reason must not be null");
+      Objects.requireNonNull(pepperKeyId, "pepperKeyId must not be null");
+    }
+
+    @Override
+    public String code() {
+      return "emergency/puk-unverifiable";
     }
   }
 }

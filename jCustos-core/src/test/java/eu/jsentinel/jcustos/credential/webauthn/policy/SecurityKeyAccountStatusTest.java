@@ -82,14 +82,14 @@ class SecurityKeyAccountStatusTest {
         Arguments.of("hardware role: TOTP does not count", "admin", 0, true, deadline,
             new AccountKeyStatus.EnrolmentPending(DEADLINE)),
         Arguments.of("hardware role with one key at the deadline", "admin", 1, false,
-            Optional.of(NOW), new AccountKeyStatus.EnrolmentOverdue()),
+            Optional.of(NOW), new AccountKeyStatus.EnrolmentOverdue(1, 2)),
         Arguments.of("hardware role after the deadline", "admin", 0, false,
-            Optional.of(NOW.minusSeconds(1)), new AccountKeyStatus.EnrolmentOverdue()),
+            Optional.of(NOW.minusSeconds(1)), new AccountKeyStatus.EnrolmentOverdue(0, 2)),
         Arguments.of("hardware role one second before the deadline", "admin", 0, false,
             Optional.of(NOW.plusSeconds(1)),
             new AccountKeyStatus.EnrolmentPending(NOW.plusSeconds(1))),
         Arguments.of("no recorded deadline fails closed", "admin", 1, false, Optional.empty(),
-            new AccountKeyStatus.EnrolmentOverdue()),
+            new AccountKeyStatus.EnrolmentOverdue(1, 2)),
         Arguments.of("second-factor role with one key", "office", 1, false, deadline,
             new AccountKeyStatus.Satisfied()),
         Arguments.of("second-factor role with TOTP", "office", 0, true, deadline,
@@ -158,7 +158,16 @@ class SecurityKeyAccountStatusTest {
     assertThrows(IllegalArgumentException.class,
         () -> new AccountKeyStatus.UnderProvisioned(2, 2, DEADLINE));
     assertTrue(new AccountKeyStatus.UnderProvisioned(1, 2, DEADLINE).active() == 1);
-    assertFalse(new AccountKeyStatus.EnrolmentOverdue().meetsRule());
+    assertFalse(new AccountKeyStatus.EnrolmentOverdue(0, 1).meetsRule());
+    // SC004: the overdue status tells "nothing enrolled" from "too few keys"
+    assertTrue(new AccountKeyStatus.EnrolmentOverdue(0, 2).nothingEnrolled());
+    assertFalse(new AccountKeyStatus.EnrolmentOverdue(1, 2).nothingEnrolled());
+    assertThrows(IllegalArgumentException.class,
+        () -> new AccountKeyStatus.EnrolmentOverdue(-1, 2));
+    assertThrows(IllegalArgumentException.class,
+        () -> new AccountKeyStatus.EnrolmentOverdue(2, 2));
+    assertThrows(IllegalArgumentException.class,
+        () -> new AccountKeyStatus.EnrolmentOverdue(0, 0));
     assertFalse(new AccountKeyStatus.UnderProvisioned(1, 2, DEADLINE).meetsRule());
     assertFalse(new AccountKeyStatus.EnrolmentPending(DEADLINE).meetsRule());
     assertThrows(IllegalArgumentException.class, () -> new SecondFactorInventory(-1, false));

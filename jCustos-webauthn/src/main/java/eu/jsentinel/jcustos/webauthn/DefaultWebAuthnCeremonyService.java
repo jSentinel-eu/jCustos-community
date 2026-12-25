@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
 import eu.jsentinel.jcustos.audit.SecurityKeySignCountRegressed;
 import eu.jsentinel.jcustos.audit.SecurityKeySignInFailed;
 import eu.jsentinel.jcustos.audit.SecurityKeySignInSucceeded;
+import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.assurance.StepUpRequirement;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -63,7 +64,10 @@ import eu.jsentinel.jcustos.credential.webauthn.UserVerification;
 import eu.jsentinel.jcustos.credential.webauthn.VerifiedAssertion;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnCeremonyService;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
+import eu.jsentinel.jcustos.credential.webauthn.policy.AccountKeyStatus;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
@@ -83,6 +87,8 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
+import java.time.Instant;
+import java.util.EnumSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -159,7 +165,13 @@ import java.util.stream.Collectors;
  *   <li><strong>Registration</strong> from a session needs a fresh proof
  *       ({@link FreshProofCheck}, default: none is confirmed); an
  *       {@link CeremonyKind#ENROLMENT} needs the redeemed link confirmed by the
- *       {@link EnrolmentLinkStore}.</li>
+ *       {@link EnrolmentLinkStore}. After the enrolment period of a required rule (or without a
+ *       recorded one) an account that does not meet its rule registers from a session only
+ *       with a fresh proof of a second factor - a security key, or TOTP when the rule accepts
+ *       it - never with the password alone: otherwise
+ *       {@link CeremonyError.EnrolmentPeriodEnded}, audited as
+ *       {@code SecurityKeyRequirementUnmet} with {@code ENROLMENT_OVERDUE} (SC004, since
+ *       00.87.00). The enrolment link stays the way for an account without any key.</li>
  *   <li><strong>Audit</strong>: {@code SecurityKeyRegistered},
  *       {@code SecurityKeyRegistrationRejected}, {@code SecurityKeySignInSucceeded},
  *       {@code SecurityKeySignInFailed}, {@code SecurityKeySignCountRegressed} and
@@ -218,6 +230,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   private final SignInPathPolicies paths;
   private final FreshProofCheck freshProof;
   private final Duration freshProofMaxAge;
+  private final SecurityKeyPolicyEvaluator enrolmentStatus;
   private final EnrolmentLinkStore enrolmentLinks;
   private final Supplier<JCustosAuditService> audit;
   private final AbuseDetectionService abuse;
@@ -246,6 +259,12 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
         : SignInPathPolicies.of(JCustosServiceResolver.loginAttemptPolicy());
     this.freshProof = builder.freshProof;
     this.freshProofMaxAge = builder.freshProofMaxAge;
+    this.enrolmentStatus = builder.enrolmentStatus != null
+        ? builder.enrolmentStatus
+        : rules instanceof PolicySecurityKeyRules policyRules
+            ? policyRules.evaluator()
+            // the status does not depend on the policy: the fail-closed reading of the rule
+            : SecurityKeyPolicyEvaluator.of(SecurityKeyPolicy.of(List.of()));
     this.enrolmentLinks = builder.enrolmentLinks;
     this.audit = builder.audit;
     this.abuse = builder.abuse != null
@@ -420,6 +439,12 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     if (!rule.offersSecurityKeys()) {
       return Result.failure(new CeremonyError.KeyClassRejected());
     }
+    if (request.kind() == CeremonyKind.REGISTRATION && rule.isRequired()) {
+      Optional<CeremonyError> ended = refuseAfterEnrolmentPeriod(request, rule, sessionRef);
+      if (ended.isPresent()) {
+        return Result.failure(ended.get());
+      }
+    }
     Optional<CeremonyError> admission = admitRegistration(request);
     if (admission.isPresent()) {
       return Result.failure(admission.get());
@@ -458,6 +483,57 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     return open(CeremonySpec.registration(request.kind(), configuration.rpId(), request.subject(),
             state.userHandle(), userVerification, rule.acceptedKeys(), excluded),
         request.binding(), record -> ceremonies.creationOptionsJson(record.challenge(), start));
+  }
+
+  /**
+   * SC004 (Architecture 5.1, 5.6): after the enrolment period of a required rule - or without a
+   * recorded one (fail closed) - an account that does not meet its rule registers from a
+   * session only with a fresh proof of a second factor: a security key, or TOTP when the rule
+   * accepts it. The password alone no longer opens the first registration; an account without
+   * any key is left with an enrolment link. The status comes from the evaluator of the rules
+   * ({@link Builder#enrolmentStatus}); TOTP is not known here, so an account that meets its
+   * rule with TOTP alone reads as overdue and passes with its fresh TOTP proof.
+   */
+  private Optional<CeremonyError> refuseAfterEnrolmentPeriod(RegistrationRequest request,
+                                                            EffectiveSecurityKeyRule rule,
+                                                            String sessionRef) {
+    Instant now = clock.instant();
+    AccountKeyStatus status;
+    try {
+      Optional<Instant> deadline = accounts.find(tenant, request.subject(), configuration.rpId())
+          .flatMap(SecurityKeyAccountState::enrolmentDeadline);
+      int compliant = (int) credentials.listFor(tenant, request.subject(), configuration.rpId())
+          .stream()
+          .filter(key -> StoreSecondFactorInventorySource.accepts(rule.acceptedKeys(), key))
+          .count();
+      status = enrolmentStatus.statusOf(rule, new SecondFactorInventory(compliant, false),
+          deadline, now);
+    } catch (RuntimeException statusFailure) {
+      logger().warn("webauthn/enrolment-status-unavailable: the status of the account could not "
+          + "be read; the registration is refused: {}", statusFailure.getClass().getName());
+      return Optional.of(new CeremonyError.Unavailable());
+    }
+    if (!(status instanceof AccountKeyStatus.EnrolmentOverdue)) {
+      return Optional.empty();
+    }
+    Set<ProofMethod> secondFactors = EnumSet.of(ProofMethod.SECURITY_KEY);
+    if (rule.acceptsSecondFactor(SecondFactorKind.TOTP)) {
+      secondFactors.add(ProofMethod.TOTP);
+    }
+    boolean proved;
+    try {
+      proved = freshProof.hasFreshProof(tenant, request.subject(), request.binding(),
+          freshProofMaxAge, now, secondFactors);
+    } catch (RuntimeException checkFailure) {
+      logger().warn("webauthn/fresh-proof-unavailable: {}", checkFailure.getClass().getName());
+      proved = false;
+    }
+    if (proved) {
+      return Optional.empty();
+    }
+    publish(new SecurityKeyRequirementUnmet(now, request.subject().value(), null,
+        SecurityKeyRequirementUnmet.Reason.ENROLMENT_OVERDUE, sessionRef));
+    return Optional.of(new CeremonyError.EnrolmentPeriodEnded());
   }
 
   /** Fresh proof for a registration from a session; a confirmed link for an enrolment. */
@@ -1316,6 +1392,7 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     private SignInPathPolicies paths;
     private FreshProofCheck freshProof = FreshProofCheck.refuseAll();
     private Duration freshProofMaxAge = DEFAULT_FRESH_PROOF_MAX_AGE;
+    private SecurityKeyPolicyEvaluator enrolmentStatus;
     private EnrolmentLinkStore enrolmentLinks;
     private Supplier<JCustosAuditService> audit = JCustosServiceResolver::securityAuditService;
     private AbuseDetectionService abuse;
@@ -1390,6 +1467,24 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
         throw new IllegalArgumentException("maxAge must be positive");
       }
       this.freshProofMaxAge = maxAge;
+      return this;
+    }
+
+    /**
+     * The evaluator that rates an account against its rule before a registration from a session
+     * (SC004): after the enrolment period of a required rule only a fresh proof of a second
+     * factor opens it ({@link CeremonyError.EnrolmentPeriodEnded} otherwise).
+     *
+     * @param evaluator the evaluator; default the evaluator of the rules of
+     *                  {@link SecurityKeyRules#of(SecurityKeyPolicyEvaluator, RoleAssignmentStore,
+     *                  Supplier)}, and for rules of the application the status of
+     *                  {@link SecurityKeyPolicyEvaluator#statusOf} over an empty policy (it
+     *                  depends on the rule only)
+     * @return this builder
+     * @since 00.87.00
+     */
+    public Builder enrolmentStatus(SecurityKeyPolicyEvaluator evaluator) {
+      this.enrolmentStatus = Objects.requireNonNull(evaluator, "evaluator must not be null");
       return this;
     }
 

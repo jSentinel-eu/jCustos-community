@@ -55,13 +55,19 @@ final class EmergencyFixture {
   }
 
   static PasswordHashPolicy fastPolicy() {
+    return policy(1000, 2000);
+  }
+
+  /** PBKDF2 with {@code iterations} for new hashes and at most {@code maxIterations} (SC003). */
+  static PasswordHashPolicy policy(int iterations, int maxIterations) {
     Map<String, String> defaults = new LinkedHashMap<>();
-    defaults.put(Pbkdf2ParameterNames.ITERATIONS, "1000");
+    defaults.put(Pbkdf2ParameterNames.ITERATIONS, Integer.toString(iterations));
     defaults.put(Pbkdf2ParameterNames.KEY_LENGTH, "32");
     Map<String, String> min = new LinkedHashMap<>(defaults);
+    min.put(Pbkdf2ParameterNames.ITERATIONS, "1000");
     min.put(Pbkdf2ParameterNames.SALT_LENGTH, "16");
     Map<String, String> max = new LinkedHashMap<>();
-    max.put(Pbkdf2ParameterNames.ITERATIONS, "2000");
+    max.put(Pbkdf2ParameterNames.ITERATIONS, Integer.toString(maxIterations));
     max.put(Pbkdf2ParameterNames.KEY_LENGTH, "64");
     max.put(Pbkdf2ParameterNames.SALT_LENGTH, "64");
     return DefaultPasswordHashPolicy.builder()

@@ -104,7 +104,8 @@ public interface SecurityKeyPolicyEvaluator {
    * {@link AccountKeyStatus.Satisfied}. Otherwise, before the deadline,
    * {@link AccountKeyStatus.UnderProvisioned} when some keys are there and
    * {@link AccountKeyStatus.EnrolmentPending} when none are; from the deadline on, or without a
-   * recorded deadline (fail closed), {@link AccountKeyStatus.EnrolmentOverdue}.</p>
+   * recorded deadline (fail closed), {@link AccountKeyStatus.EnrolmentOverdue} with the accepted
+   * keys the account holds (none when the rule does not count keys).</p>
    *
    * @param rule              the account's effective rule; non-null
    * @param inventory         what the account holds; non-null

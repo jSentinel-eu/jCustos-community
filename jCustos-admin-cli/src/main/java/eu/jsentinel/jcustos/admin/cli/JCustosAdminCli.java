@@ -76,7 +76,9 @@ import java.util.Set;
  * attempt limit, {@value #EXIT_UNAVAILABLE} backend or store unavailable. When the PUK was
  * replaced but no link was issued ({@code emergency/link-failed}), or when it is unknown
  * whether it was replaced ({@code emergency/puk-uncertain}), the new or candidate PUK is shown
- * all the same and the exit code is {@value #EXIT_UNAVAILABLE}.</p>
+ * all the same and the exit code is {@value #EXIT_UNAVAILABLE}. A stored PUK hash the current
+ * password pipeline cannot verify ({@code emergency/puk-unverifiable}, SC003) is refused with
+ * {@value #EXIT_UNAVAILABLE} as well, without counting a failed attempt.</p>
  *
  * @since 00.86.00
  */
@@ -366,6 +368,12 @@ public final class JCustosAdminCli implements HasLogger {
               + " exactly one of the two is in effect - and check the data store.";
       case EmergencyAccessError.Unavailable unavailable ->
           "The emergency access is unavailable: " + unavailable.detail();
+      case EmergencyAccessError.PukUnverifiable unverifiable ->
+          "The stored PUK hash cannot be verified by the current password pipeline ("
+              + unverifiable.reason() + ", pepper key "
+              + unverifiable.pepperKeyId().orElse("-") + "). The PUK was not counted. Restore"
+              + " the old key or algorithm read-only, or follow 'PUK lost' in the operations"
+              + " guide.";
     };
     err.println(error.code() + ": " + message);
     return exitCodeOf(error);
@@ -373,8 +381,8 @@ public final class JCustosAdminCli implements HasLogger {
 
   /**
    * The exit code of a refusal: {@value #EXIT_THROTTLED} for the attempt limit,
-   * {@value #EXIT_UNAVAILABLE} when the store or the link failed or the PUK rotation is
-   * uncertain, {@value #EXIT_REFUSED} otherwise. Package-private for the test that holds the
+   * {@value #EXIT_UNAVAILABLE} when the store or the link failed, the PUK rotation is
+   * uncertain or the stored PUK hash cannot be verified, {@value #EXIT_REFUSED} otherwise. Package-private for the test that holds the
    * operations guide to it.
    */
   static int exitCodeOf(EmergencyAccessError error) {
@@ -383,6 +391,7 @@ public final class JCustosAdminCli implements HasLogger {
       case EmergencyAccessError.Unavailable ignored -> EXIT_UNAVAILABLE;
       case EmergencyAccessError.LinkFailed ignored -> EXIT_UNAVAILABLE;
       case EmergencyAccessError.PukUncertain ignored -> EXIT_UNAVAILABLE;
+      case EmergencyAccessError.PukUnverifiable ignored -> EXIT_UNAVAILABLE;
       default -> EXIT_REFUSED;
     };
   }

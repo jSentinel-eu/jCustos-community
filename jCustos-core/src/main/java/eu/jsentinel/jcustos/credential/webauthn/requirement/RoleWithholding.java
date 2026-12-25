@@ -34,9 +34,17 @@ import java.util.Set;
  * @param reason        why they are withheld; present exactly when {@code withheldRoles} is not
  *                      empty
  * @param accountStatus where the account stands against its rule; empty when the rules of its
- *                      roles cannot be merged. An adapter refuses the sign-in itself for
- *                      {@link AccountKeyStatus.EnrolmentOverdue} (Architecture 5.1) - the
- *                      withheld roles are the floor, not the whole reaction.
+ *                      roles cannot be merged. The withheld roles are the floor, not the whole
+ *                      reaction to {@link AccountKeyStatus.EnrolmentOverdue} (Architecture
+ *                      5.1, SC004 of 00.87.00): an account that holds no second factor at all
+ *                      is refused at sign-in by the adapter
+ *                      ({@code LoginContinuation.forAccount} with the account states, code
+ *                      {@code webauthn/enrolment-overdue}), and the registration of a first
+ *                      key or TOTP credential with a password-only session is refused by the
+ *                      ceremony and TOTP services. An account that still holds an accepted
+ *                      factor ({@link AccountKeyStatus.EnrolmentOverdue#nothingEnrolled()} is
+ *                      {@code false}) signs in with it and replaces the missing keys after a
+ *                      fresh proof with one of them (5.6).
  * @since 00.86.00
  */
 @ExperimentalJCustosApi

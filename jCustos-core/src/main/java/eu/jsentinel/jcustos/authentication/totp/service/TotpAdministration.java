@@ -43,6 +43,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -55,7 +56,10 @@ import java.util.function.Supplier;
  * the store's removal epoch, so that a confirmation already under way is not activated after the
  * reset ({@link TotpCredentialStore#activateIfNotRemovedSince}) - publishes
  * {@link TotpReset} with the administrator and the reason, and calls the
- * {@link CredentialChangeListener} with {@link CredentialChangeListener.Cause#TOTP_RESET}. The
+ * {@link CredentialChangeListener} with {@link CredentialChangeListener.Cause#TOTP_RESET} and the
+ * tenant of the account ({@link CredentialChangeListener#credentialChanged(TenantId, String,
+ * CredentialChangeListener.Cause, Instant)}, SC002), so that one administration may serve every
+ * tenant: the listener ends the sessions and tokens of the tenant that was reset. The
  * default listener is {@link CredentialChangeListener#noop()}: the sessions, remember-me and
  * refresh tokens obtained with the lost factor are revoked only once
  * {@link #withChangeListener} names a {@code RevokingCredentialChangeListener} - an application
@@ -99,7 +103,7 @@ public final class TotpAdministration implements HasLogger {
   private final Clock clock;
   private final Supplier<JCustosAuditService> audit;
   private final CredentialChangeListener changeListener;
-  private final Function<SubjectId, String> usernameResolver;
+  private final BiFunction<TenantId, SubjectId, String> usernameResolver;
   private final StepUpRequirement freshProof;
   private final SingleUseTokenService<TotpEnrolmentRecord> tokens;
 
@@ -117,7 +121,7 @@ public final class TotpAdministration implements HasLogger {
                             StepUpService stepUp) {
     this(credentials, enrolments, stepUp, Clock.systemUTC(),
         JCustosServiceResolver::securityAuditService, CredentialChangeListener.noop(),
-        SubjectId::value, StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE));
+        (tenant, subject) -> subject.value(), StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE));
   }
 
   private TotpAdministration(TotpCredentialStore credentials,
@@ -125,7 +129,7 @@ public final class TotpAdministration implements HasLogger {
                              StepUpService stepUp, Clock clock,
                              Supplier<JCustosAuditService> audit,
                              CredentialChangeListener changeListener,
-                             Function<SubjectId, String> usernameResolver,
+                             BiFunction<TenantId, SubjectId, String> usernameResolver,
                              StepUpRequirement freshProof) {
     this.credentials = Objects.requireNonNull(credentials, "credentials");
     this.enrolments = Objects.requireNonNull(enrolments, "enrolments");
@@ -143,7 +147,7 @@ public final class TotpAdministration implements HasLogger {
 
   private TotpAdministration copy(Clock newClock, Supplier<JCustosAuditService> newAudit,
                                   CredentialChangeListener newListener,
-                                  Function<SubjectId, String> newResolver,
+                                  BiFunction<TenantId, SubjectId, String> newResolver,
                                   StepUpRequirement newFreshProof) {
     return new TotpAdministration(credentials, enrolments, stepUp, newClock, newAudit,
         newListener, newResolver, newFreshProof);
@@ -189,7 +193,22 @@ public final class TotpAdministration implements HasLogger {
    * @return the configured copy
    */
   public TotpAdministration withUsernameResolver(Function<SubjectId, String> resolver) {
-    return copy(clock, audit, changeListener, resolver, freshProof);
+    Objects.requireNonNull(resolver, "resolver");
+    return withUsernameResolver((tenant, subject) -> resolver.apply(subject));
+  }
+
+  /**
+   * The copy that maps the tenant and the subject to the user name the change listener receives
+   * (SC002) - for an application whose user names depend on the tenant.
+   *
+   * @param resolver the mapping; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public TotpAdministration withUsernameResolver(
+      BiFunction<TenantId, SubjectId, String> resolver) {
+    return copy(clock, audit, changeListener, Objects.requireNonNull(resolver, "resolver"),
+        freshProof);
   }
 
   /**
@@ -273,7 +292,7 @@ public final class TotpAdministration implements HasLogger {
     Instant at = clock.instant();
     TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(), action.actor().value(),
         action.reason(), action.actorSession().value()));
-    notifyListener(subject, at);
+    notifyListener(tenant, subject, at);
     return Result.success(new TotpResetOutcome(tenant, subject, removed, retired, at));
   }
 
@@ -284,15 +303,17 @@ public final class TotpAdministration implements HasLogger {
         reason, action.actorSession().value()));
   }
 
-  private void notifyListener(SubjectId subject, Instant at) {
+  /** SC002: the tenant of the account, not the administrator's, reaches the listener. */
+  private void notifyListener(TenantId tenant, SubjectId subject, Instant at) {
     try {
-      String username = usernameResolver.apply(subject);
+      String username = usernameResolver.apply(tenant, subject);
       if (username == null || username.isBlank()) {
         logger().warn("totp/admin-reset-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
         return;
       }
-      changeListener.credentialChanged(username, CredentialChangeListener.Cause.TOTP_RESET, at);
+      changeListener.credentialChanged(tenant, username,
+          CredentialChangeListener.Cause.TOTP_RESET, at);
     } catch (RuntimeException listenerFailure) {
       logger().warn("totp/admin-reset-listener-failed: {}",
           listenerFailure.getClass().getName());

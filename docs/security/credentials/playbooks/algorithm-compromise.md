@@ -151,6 +151,17 @@ templates do. Check before you rely on the numbers:
 
 ### 5. Decommission
 
+- **Emergency PUK and recovery codes first (since 00.87.00, SC003).**
+  The break-glass PUK is hashed by the same pipeline but used only in
+  an emergency, so it is never rehashed and never appears in the audit
+  query above; unused recovery codes are re-hashed only when they are
+  regenerated. Before the algorithm is dropped or its maximum
+  parameters are lowered, use the PUK of every tenant once ("PUK
+  suspected to be known" in `docs/operations/second-factors.md`) and
+  let holders regenerate their recovery codes. A PUK left under a
+  dropped algorithm or above the new maximum is refused as
+  `emergency/puk-unverifiable` (exit code 5, not counted as a wrong
+  PUK).
 - Drop the deprecated algorithm from the policy entirely.
 - Any envelope still using it will fail verification cleanly and
   fall to the dummy KDF path, preserving observational
@@ -188,6 +199,8 @@ envelopes once a verification has rehashed them.
       `EmergencyPolicyOverride.Reason.ALGORITHM_COMPROMISE`.
 - [ ] Track the rehash audit stream until the old-algorithm count
       reaches zero.
+- [ ] Replace the emergency PUK of every tenant and let holders
+      regenerate their recovery codes (SC003).
 - [ ] Drop the deprecated algorithm class from the policy.
 - [ ] Post-incident review.
 

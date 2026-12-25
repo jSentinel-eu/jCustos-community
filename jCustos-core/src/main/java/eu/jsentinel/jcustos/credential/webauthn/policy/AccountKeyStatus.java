@@ -76,7 +76,49 @@ public sealed interface AccountKeyStatus {
     }
   }
 
-  /** The enrolment period ended, or none was recorded, without what the rule demands. */
-  record EnrolmentOverdue() implements AccountKeyStatus {
+  /**
+   * The enrolment period ended, or none was recorded, without what the rule demands.
+   *
+   * <p>Since 00.87.00 (SC004) the status tells an account that never registered an accepted
+   * key - or lost all of them - ({@link #nothingEnrolled()}, {@code active == 0}) from one that
+   * holds some, but fewer than the minimum. After the period only the second may still register
+   * a key from a session, and only with a fresh proof of a second factor (the replacement of
+   * Architecture 5.6); the first is left with an enrolment link of an administrator
+   * (Architecture 5.1, 5.8).</p>
+   *
+   * @param active  the accepted active keys the account holds; {@code 0} when the rule does not
+   *                count keys; not negative and below {@code minimum}
+   * @param minimum the rule's minimum of keys, at least one
+   */
+  record EnrolmentOverdue(int active, int minimum) implements AccountKeyStatus {
+
+    /** Validates the components. */
+    public EnrolmentOverdue {
+      if (active < 0 || minimum < 1 || active >= minimum) {
+        throw new IllegalArgumentException("overdue needs 0 <= active < minimum, was " + active
+            + " of " + minimum);
+      }
+    }
+
+    /**
+     * An overdue account about which nothing is known: read as holding no accepted key (fail
+     * closed).
+     *
+     * @deprecated since 00.87.00; name what the account holds with
+     *     {@link #EnrolmentOverdue(int, int)}
+     */
+    @Deprecated(since = "00.87.00")
+    public EnrolmentOverdue() {
+      this(0, 1);
+    }
+
+    /**
+     * @return {@code true} when the account holds no accepted key - it never registered one, or
+     *     lost all of them
+     * @since 00.87.00
+     */
+    public boolean nothingEnrolled() {
+      return active == 0;
+    }
   }
 }
