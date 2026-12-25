@@ -242,7 +242,7 @@ public final class DefaultJCustosEventBus
       } catch (RuntimeException failure) {
         logger().warn("events/observability-listener-failed: listener {} threw on {} ({})",
             subscription.listener().getClass().getName(), event.eventType().value(),
-            failure.toString());
+            LogFieldScrubber.scrubMessage(failure.toString()));
       }
     }
   }
@@ -316,7 +316,8 @@ public final class DefaultJCustosEventBus
           // bytes here.
           logger().warn("events/envelope-publisher-failed: publisher {} threw on envelope {} ({})",
               entry.publisher().getClass().getName(),
-              LogFieldScrubber.scrub(envelope.envelopeId().value()), failure.toString());
+              LogFieldScrubber.scrub(envelope.envelopeId().value()),
+              LogFieldScrubber.scrubMessage(failure.toString()));
         }
       }
     }
@@ -339,7 +340,8 @@ public final class DefaultJCustosEventBus
       RuntimeException failure) {
     String listenerName = subscription.listener().getClass().getName();
     logger().warn("events/listener-failed: listener {} threw on {} ({})",
-        listenerName, event.eventType().value(), failure.toString());
+        listenerName, event.eventType().value(),
+        LogFieldScrubber.scrubMessage(failure.toString()));
 
     if (subscription.options().critical() || errorStrategy == ListenerErrorStrategy.ABORT_ON_FIRST_ERROR) {
       throw failure;

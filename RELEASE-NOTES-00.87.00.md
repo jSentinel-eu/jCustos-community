@@ -138,6 +138,14 @@ deploy.
 | Default HTTP clients (CWE-400) | The convenience constructors of both strategies, the deprecated ones included, use an HTTP client with a connect timeout of 10 seconds (`OAuth2FormPost.TIMEOUT`) that follows no redirect; until now `HttpClient.newHttpClient()` left the connection attempt to an unreachable token endpoint to the operating system. The same applies to `DeviceCodeDemo` (`demo-standalone`) and to the `OidcClients` template of the skill `jcustos-vaadin-oidc`. |
 | Tests | `StrategyClientAuthenticationTest` (`jCustos-propagation-oidc`) runs both strategies built with a `SecretValue` against a real JDK `HttpServer` on loopback and checks the `client_secret_post` body, the `client_secret_basic` header, the cache key and the connect timeout of every convenience constructor. `RefreshTokenRotatorTest` rotates with the returned `SecretValue` and with a `registerInitial(String, SecretValue)` registration through a replay round against the real `InMemoryRefreshTokenFamilyStore`; `HttpTokenEndpointClientTest` checks the typed refresh token; `DeviceCodeDemoTest` and `OidcClientAuthSkillTemplateTest` check the connect timeout of the demo and of the rendered template. |
 
+### Exception texts in the WARN lines of the event bus stay on one line (ER58)
+
+| Area | Change |
+|---|---|
+| `jCustos-events` WARN lines (CWE-117, OWASP A09) | The text of the exception a listener, an observability listener, an envelope publisher, an alert sink, an audit sink or the observability publisher of the `DeadLetterRecorder` throws is now passed through `LogFieldScrubber.scrubMessage` before it is logged: `events/listener-failed`, `events/observability-listener-failed`, `events/envelope-publisher-failed` (`DefaultJCustosEventBus`), `events/alert-sink-failed` (`JCustosAlertPublisher`), `events/audit-sink-failed` (`AuditEventBusListener`) and `events/deadletter-event-failed` (`DeadLetterRecorder`). Such a text may quote attacker-influenced input, for example an envelope id from the REST publish; a CR/LF in it could forge a second log line. Control, separator and format characters become `?`; plain spaces stay. The envelope id in these lines was already scrubbed. |
+| Compatibility | The log codes and the wording are unchanged; only line-unsafe characters in the exception text are replaced. No API or wire change. |
+| Tests | `FailureLogLineTest` (`jCustos-events`) runs a real bus with a throwing listener, a throwing observability listener and a throwing envelope tap; `DeadLetterRecorderTest`, `JCustosAlertPublisherTest` and `AuditEventBusListenerTenantTest` cover the other three lines. Each failure carries `a\r\nFORGED`; the tests read the real log output and assert one line with `?` in place of CR and LF. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the

@@ -26,6 +26,7 @@ package eu.jsentinel.jcustos.events.publisher;
  */
 
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.events.StdErrCapture;
 import eu.jsentinel.jcustos.events.api.EventMetadata;
 import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
@@ -179,5 +180,19 @@ class JCustosAlertPublisherTest {
     assertEquals(1, sink.alerts.size());
     assertEquals(SignatureInvalidEvent.TYPE, sink.alerts.get(0).eventType());
     assertEquals("SignatureInvalidEvent", sink.alerts.get(0).detail());
+  }
+
+  @Test
+  @DisplayName("ER58 (CWE-117): the WARN line about a throwing sink stays one line")
+  void throwingSinkLogsOneLine() {
+    RecordingAlertSink sink = new RecordingAlertSink()
+        .failWith(new IllegalStateException("sink " + StdErrCapture.HOSTILE));
+    JCustosAlertPublisher publisher = new JCustosAlertPublisher(sink);
+
+    String output = StdErrCapture.capture(
+        () -> publisher.onJCustosEvent(loginEvent(JCustosEventSeverity.ERROR)));
+
+    String line = StdErrCapture.assertOneSafeLine(output, "events/alert-sink-failed");
+    assertTrue(line.contains("IllegalStateException: sink a??FORGED level=INFO"), line);
   }
 }

@@ -101,7 +101,8 @@ public final class JCustosAlertPublisher
       sink.accept(alert);
     } catch (RuntimeException failure) {
       logger().warn("events/alert-sink-failed: sink {} threw on {} ({})",
-          sink.getClass().getName(), event.eventType().value(), failure.toString());
+          sink.getClass().getName(), event.eventType().value(),
+          LogFieldScrubber.scrubMessage(failure.toString()));
     }
   }
 

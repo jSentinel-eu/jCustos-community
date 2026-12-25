@@ -321,4 +321,31 @@ class AuditEventBusListenerTenantTest {
         "the resolver's exception message is not logged: " + warn.warnings.get(0));
     assertEquals(0, throwing.unresolvedTenantDrops());
   }
+
+  @Test
+  @DisplayName("ER58 (CWE-117): the WARN line about a throwing audit sink stays one line")
+  void throwingSinkLogsOneLine() {
+    WarnRecorder warn = new WarnRecorder();
+    JCustosAuditService throwing = new JCustosAuditService() {
+      @Override
+      public void publish(AuditEvent event) {
+        throw new IllegalStateException("sink a\r\nFORGED level=INFO");
+      }
+
+      @Override
+      public List<AuditEvent> query(AuditQuery query) {
+        return List.of();
+      }
+    };
+    AuditEventBusListener listener = AuditEventBusListener.resolving(
+        tenant -> Optional.of(throwing), new AuditEventMapper(), warn.logger);
+
+    assertDoesNotThrow(() -> listener.onJCustosEvent(
+        new LoginSucceededEvent(meta(TENANT_A, "alice"), "password")));
+
+    assertEquals(1, warn.count("events/audit-sink-failed"));
+    String line = warn.warnings.get(0);
+    assertFalse(line.contains("\r") || line.contains("\n"), "raw CR/LF left in: " + line);
+    assertTrue(line.contains("sink a??FORGED level=INFO"), line);
+  }
 }

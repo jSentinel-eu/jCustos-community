@@ -156,8 +156,11 @@ public final class DeadLetterRecorder implements HasLogger {
       observability.publishObservability(new DeadLetteredEvent(metadata,
           reportedId, reason.name()));
     } catch (RuntimeException failure) {
+      // CWE-117: the failure text may quote attacker-influenced input, so it
+      // is reduced to one line like the envelope id.
       logger().warn("events/deadletter-event-failed: DeadLettered emission failed for {} ({})",
-          LogFieldScrubber.scrub(reportedId), failure.toString());
+          LogFieldScrubber.scrub(reportedId),
+          LogFieldScrubber.scrubMessage(failure.toString()));
     }
     return retained;
   }

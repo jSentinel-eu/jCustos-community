@@ -264,7 +264,7 @@ public final class AuditEventBusListener
     } catch (RuntimeException sinkFailure) {
       log.warn("events/audit-sink-failed: {} while auditing {} ({})",
           sinkFailure.getClass().getSimpleName(), event.eventType().value(),
-          sinkFailure.getMessage());
+          LogFieldScrubber.scrubMessage(sinkFailure.getMessage()));
     }
   }
 

@@ -26,6 +26,7 @@ package eu.jsentinel.jcustos.events.store;
  */
 
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.events.StdErrCapture;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
 import eu.jsentinel.jcustos.events.api.JCustosEventSeverity;
 import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
@@ -282,5 +283,21 @@ class DeadLetterRecorderTest {
     recorder.record(envelope, RejectionReason.SEQUENCE_VIOLATION, true);
 
     assertEquals(2, backing.size(), "one record per distinct (envelope, reason)");
+  }
+
+  @Test
+  @DisplayName("ER58 (CWE-117): the WARN line about a failed DeadLettered emission stays one line")
+  void observabilityFailureLogsOneLine() {
+    DeadLetterRecorder recorder = new DeadLetterRecorder(new InMemoryDeadLetterStore(),
+        event -> {
+          throw new IllegalStateException("sink " + StdErrCapture.HOSTILE);
+        }, () -> NOW);
+
+    String output = StdErrCapture.capture(() -> recorder.record(
+        StoreFixtures.envelope(StdErrCapture.HOSTILE), RejectionReason.EXPIRED, true));
+
+    String line = StdErrCapture.assertOneSafeLine(output, "events/deadletter-event-failed");
+    assertTrue(line.contains("failed for a??FORGED?level=INFO"), line);
+    assertTrue(line.contains("IllegalStateException: sink a??FORGED level=INFO"), line);
   }
 }
