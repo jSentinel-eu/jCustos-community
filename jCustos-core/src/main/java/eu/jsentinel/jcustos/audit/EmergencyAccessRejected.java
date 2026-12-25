@@ -36,6 +36,8 @@ import java.util.SequencedMap;
  * @param sessionRef the session or sign-in transaction; a raw identifier is reduced to its
  *                   {@link SessionRef} in the constructor; {@code null} when there is none
  * @param refusals refusals the event stands for (bounded audit, CWE-779); at least one
+ * @param tenant the tenant the attempt was made in, or {@code null} for a record made before
+ *               00.87.00; a blank value is stored as {@code null} (SC011, since 00.87.00)
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -44,7 +46,8 @@ public record EmergencyAccessRejected(
     String subjectId,
     Reason reason,
     String sessionRef,
-    int refusals
+    int refusals,
+    String tenant
 ) implements MultiFactorAuditEvent {
 
   /**
@@ -107,10 +110,29 @@ public record EmergencyAccessRejected(
     Objects.requireNonNull(reason, "reason must not be null");
     sessionRef = AuditValues.sessionRef(sessionRef);
     AuditValues.requireAtLeast(refusals, 1, "refusals");
+    tenant = AuditValues.blankToNull(tenant);
   }
 
   /**
-   * A single refusal.
+   * Refusals without a tenant, the form up to 00.86.00.
+   *
+   * @param timestamp see the record description
+   * @param subjectId see the record description
+   * @param reason see the record description
+   * @param sessionRef see the record description
+   * @param refusals see the record description
+   */
+  public EmergencyAccessRejected(
+      Instant timestamp,
+      String subjectId,
+      Reason reason,
+      String sessionRef,
+      int refusals) {
+    this(timestamp, subjectId, reason, sessionRef, refusals, null);
+  }
+
+  /**
+   * A single refusal without a tenant, the form up to 00.86.00.
    *
    * @param timestamp see the record description
    * @param subjectId see the record description
@@ -122,7 +144,7 @@ public record EmergencyAccessRejected(
       String subjectId,
       Reason reason,
       String sessionRef) {
-    this(timestamp, subjectId, reason, sessionRef, 1);
+    this(timestamp, subjectId, reason, sessionRef, 1, null);
   }
 
   @Override
@@ -132,6 +154,8 @@ public record EmergencyAccessRejected(
         .put("reason", reason)
         .put("sessionRef", sessionRef)
         .put("refusals", refusals)
+        // SC011: last, so that the principal stays first and the former order is kept
+        .put("tenant", tenant)
         .build();
   }
 }

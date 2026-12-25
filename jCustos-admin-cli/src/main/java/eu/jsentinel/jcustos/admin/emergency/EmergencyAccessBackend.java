@@ -75,8 +75,33 @@ public interface EmergencyAccessBackend extends AutoCloseable {
    */
   PasswordHashingService pukHashing();
 
-  /** @return the audit service of the application, with all its sinks */
+  /**
+   * The one audit service of the application. Enough for an application with a single tenant;
+   * an application that binds its audit path per tenant overrides {@link #audit(TenantId)} as
+   * well (SC011).
+   *
+   * @return the audit service of the application, with all its sinks
+   */
   JCustosAuditService audit();
+
+  /**
+   * The audit service of the tenant the command acts in - the one given with {@code --tenant},
+   * otherwise {@link #defaultTenant()}. The command resolves it for every audit record. By
+   * default it is {@link #audit()}, which suits an application with a single tenant. A
+   * multi-tenant application returns the tenant's own service - its
+   * {@code StoreBackedJCustosAuditService}, its audit-to-bus bridge or its audit chain - and
+   * never another tenant's; otherwise the emergency access of one tenant lands in the audit
+   * trail of another (SC011). The records carry the tenant in their field {@code tenant} either
+   * way. A service that cannot be resolved (an exception, {@code null}) is logged as
+   * {@code emergency/audit-unresolved}; the alarm is raised all the same.
+   *
+   * @param tenant the tenant the command acts in; non-null
+   * @return the audit service of that tenant, with all its sinks; non-null
+   * @since 00.87.00
+   */
+  default JCustosAuditService audit(TenantId tenant) {
+    return audit();
+  }
 
   /** @return the alarm beyond the audit trail; none by default */
   default EmergencyAlarm alarm() {

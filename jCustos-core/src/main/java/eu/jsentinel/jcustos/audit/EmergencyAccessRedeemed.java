@@ -36,6 +36,8 @@ import java.util.SequencedMap;
  * @param revokedKeys how many keys were revoked
  * @param sessionRef the session or sign-in transaction; a raw identifier is reduced to its
  *                   {@link SessionRef} in the constructor; {@code null} when there is none
+ * @param tenant the tenant the link was redeemed in, or {@code null} for a record made before
+ *               00.87.00; a blank value is stored as {@code null} (SC011, since 00.87.00)
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -44,7 +46,8 @@ public record EmergencyAccessRedeemed(
     String subjectId,
     String selector,
     int revokedKeys,
-    String sessionRef
+    String sessionRef,
+    String tenant
 ) implements MultiFactorAuditEvent {
 
   /** Validates the record components. */
@@ -54,6 +57,25 @@ public record EmergencyAccessRedeemed(
     selector = AuditValues.requireNonBlank(selector, "selector");
     AuditValues.requireAtLeast(revokedKeys, 0, "revokedKeys");
     sessionRef = AuditValues.sessionRef(sessionRef);
+    tenant = AuditValues.blankToNull(tenant);
+  }
+
+  /**
+   * A record without a tenant, the form up to 00.86.00.
+   *
+   * @param timestamp see the record description
+   * @param subjectId see the record description
+   * @param selector see the record description
+   * @param revokedKeys see the record description
+   * @param sessionRef see the record description
+   */
+  public EmergencyAccessRedeemed(
+      Instant timestamp,
+      String subjectId,
+      String selector,
+      int revokedKeys,
+      String sessionRef) {
+    this(timestamp, subjectId, selector, revokedKeys, sessionRef, null);
   }
 
   @Override
@@ -63,6 +85,8 @@ public record EmergencyAccessRedeemed(
         .put("selector", selector)
         .put("revokedKeys", revokedKeys)
         .put("sessionRef", sessionRef)
+        // SC011: last, so that the principal stays first and the former order is kept
+        .put("tenant", tenant)
         .build();
   }
 }

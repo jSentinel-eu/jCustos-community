@@ -39,6 +39,8 @@ import java.util.SequencedMap;
  * @param selector the non-secret selector of the emergency link
  * @param expiresAt when the link expires; non-null
  * @param host the host the command ran on, or {@code null}
+ * @param tenant the tenant the command acted in, or {@code null} for a record made before
+ *               00.87.00; a blank value is stored as {@code null} (SC011, since 00.87.00)
  * @since 00.86.00
  */
 @ExperimentalJCustosApi
@@ -47,7 +49,8 @@ public record EmergencyAccessIssued(
     String subjectId,
     String selector,
     Instant expiresAt,
-    String host
+    String host,
+    String tenant
 ) implements MultiFactorAuditEvent {
 
   /** Validates the record components. */
@@ -57,6 +60,25 @@ public record EmergencyAccessIssued(
     selector = AuditValues.requireNonBlank(selector, "selector");
     Objects.requireNonNull(expiresAt, "expiresAt must not be null");
     host = AuditValues.blankToNull(host);
+    tenant = AuditValues.blankToNull(tenant);
+  }
+
+  /**
+   * A record without a tenant, the form up to 00.86.00.
+   *
+   * @param timestamp see the record description
+   * @param subjectId see the record description
+   * @param selector see the record description
+   * @param expiresAt see the record description
+   * @param host see the record description
+   */
+  public EmergencyAccessIssued(
+      Instant timestamp,
+      String subjectId,
+      String selector,
+      Instant expiresAt,
+      String host) {
+    this(timestamp, subjectId, selector, expiresAt, host, null);
   }
 
   @Override
@@ -66,6 +88,8 @@ public record EmergencyAccessIssued(
         .put("selector", selector)
         .put("expiresAt", expiresAt)
         .put("host", host)
+        // SC011: last, so that the principal stays first and the former order is kept
+        .put("tenant", tenant)
         .build();
   }
 }

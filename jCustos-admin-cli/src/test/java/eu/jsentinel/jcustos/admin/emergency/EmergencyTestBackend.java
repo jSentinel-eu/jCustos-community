@@ -134,6 +134,10 @@ public final class EmergencyTestBackend implements EmergencyAccessBackend {
   public final MutableClock clock = new MutableClock();
   public final RecordingAudit audit = new RecordingAudit();
   public final List<MultiFactorAuditEvent> alarms = new CopyOnWriteArrayList<>();
+  /** The tenant of every alarm, in the order of {@link #alarms} (SC011). */
+  public final List<TenantId> alarmTenants = new CopyOnWriteArrayList<>();
+  /** The tenant of every audit service the command resolved (SC011). */
+  public final List<TenantId> auditTenants = new CopyOnWriteArrayList<>();
   public final CountingLimiter kdf = new CountingLimiter();
   public final FileEmergencyAccessStore store;
   public final EnrolmentLinkStore links = EnrolmentLinkStore.inMemory(clock);
@@ -173,7 +177,7 @@ public final class EmergencyTestBackend implements EmergencyAccessBackend {
     return new EmergencyAccessService(store, links, new EmergencyPukHasher(hashing),
         accounts(), policy, RP_ID)
         .withClock(clock)
-        .withAudit(audit)
+        .withTenantAudit(this::audit)
         .withAlarm(alarm());
   }
 
@@ -213,8 +217,17 @@ public final class EmergencyTestBackend implements EmergencyAccessBackend {
   }
 
   @Override
+  public JCustosAuditService audit(TenantId tenant) {
+    auditTenants.add(tenant);
+    return audit;
+  }
+
+  @Override
   public EmergencyAlarm alarm() {
-    return (tenant, record) -> alarms.add(record);
+    return (tenant, record) -> {
+      alarmTenants.add(tenant);
+      alarms.add(record);
+    };
   }
 
   @Override

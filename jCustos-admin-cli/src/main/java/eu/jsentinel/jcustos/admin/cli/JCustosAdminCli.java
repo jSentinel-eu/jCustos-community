@@ -341,7 +341,8 @@ public final class JCustosAdminCli implements HasLogger {
         new EmergencyPukHasher(backend.pukHashing()), backend.accounts(),
         backend.securityKeyPolicy(), backend.rpId())
         .withClock(backend.clock())
-        .withAudit(backend.audit())
+        // SC011: every record goes to the audit service of the tenant the command acts in
+        .withTenantAudit(backend::audit)
         .withAlarm(backend.alarm())
         .withAttemptLimit(backend.attemptLimit());
   }

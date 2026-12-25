@@ -55,7 +55,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 /**
  * The emergency access for the last administrator (Architecture-WebAuthn 8 of 00.86.00,
@@ -99,6 +99,12 @@ import java.util.function.Supplier;
  * selector of the link, never the PUK or the link token; the account name is logged only
  * through {@link LogFieldScrubber}.</p>
  *
+ * <p><strong>Tenant of the audit</strong> (SC011, since 00.87.00). Every record carries the
+ * tenant it was made in and goes to the audit service of that tenant: the one
+ * {@link #withTenantAudit} resolves for it, or the one service of {@link #withAudit}. An
+ * application that binds its audit path per tenant therefore uses {@link #withTenantAudit}, so
+ * that the emergency access of one tenant never lands in the audit trail of another.</p>
+ *
  * <p>Redeeming the link - which revokes every key, session and token of the account and
  * demands new keys before the role takes effect - is the task of the application's
  * {@code EnrolmentLinkRedemption} with {@code withEmergencyRevocation}.</p>
@@ -121,6 +127,13 @@ public final class EmergencyAccessService implements HasLogger {
   /** Longest account name accepted. */
   public static final int MAX_ACCOUNT_NAME_LENGTH = 256;
 
+  /**
+   * Log code of a record whose audit service could not be resolved for its tenant (SC011).
+   *
+   * @since 00.87.00
+   */
+  public static final String AUDIT_UNRESOLVED = "emergency/audit-unresolved";
+
   private final EmergencyAccessStore store;
   private final EnrolmentLinkStore links;
   private final EmergencyPukHasher hasher;
@@ -128,7 +141,8 @@ public final class EmergencyAccessService implements HasLogger {
   private final SecurityKeyPolicyEvaluator policy;
   private final String rpId;
   private final Clock clock;
-  private final Supplier<JCustosAuditService> audit;
+  /** The audit service of a tenant, resolved per record (SC011). */
+  private final Function<TenantId, JCustosAuditService> audit;
   private final EmergencyAlarm alarm;
   private final EmergencyAttemptLimit limit;
   private final Duration linkTtl;
@@ -151,7 +165,7 @@ public final class EmergencyAccessService implements HasLogger {
                                 EmergencyPukHasher hasher, EmergencyAccountLookup accounts,
                                 SecurityKeyPolicyEvaluator policy, String rpId) {
     this(store, links, hasher, accounts, policy, rpId, Clock.systemUTC(),
-        JCustosServiceResolver::securityAuditService, EmergencyAlarm.none(),
+        tenant -> JCustosServiceResolver.securityAuditService(), EmergencyAlarm.none(),
         EmergencyAttemptLimit.DEFAULT, MAX_LINK_TTL, DEFAULT_ADMIN_PERMISSION,
         new SecureRandom());
   }
@@ -159,7 +173,8 @@ public final class EmergencyAccessService implements HasLogger {
   private EmergencyAccessService(EmergencyAccessStore store, EnrolmentLinkStore links,
                                  EmergencyPukHasher hasher, EmergencyAccountLookup accounts,
                                  SecurityKeyPolicyEvaluator policy, String rpId, Clock clock,
-                                 Supplier<JCustosAuditService> audit, EmergencyAlarm alarm,
+                                 Function<TenantId, JCustosAuditService> audit,
+                                 EmergencyAlarm alarm,
                                  EmergencyAttemptLimit limit, Duration linkTtl,
                                  PermissionName adminPermission, SecureRandom random) {
     this.store = Objects.requireNonNull(store, "store must not be null");
@@ -197,13 +212,36 @@ public final class EmergencyAccessService implements HasLogger {
   }
 
   /**
-   * @param auditService receives the audit records; non-null
+   * One audit service for every tenant. Enough for an application with a single tenant; an
+   * application that binds its audit path per tenant uses {@link #withTenantAudit} instead
+   * (SC011).
+   *
+   * @param auditService receives the audit records of every tenant; non-null
    * @return the configured copy
    */
   public EmergencyAccessService withAudit(JCustosAuditService auditService) {
     Objects.requireNonNull(auditService, "auditService must not be null");
     return new EmergencyAccessService(store, links, hasher, accounts, policy, rpId, clock,
-        () -> auditService, alarm, limit, linkTtl, adminPermission, random);
+        tenant -> auditService, alarm, limit, linkTtl, adminPermission, random);
+  }
+
+  /**
+   * The audit service per tenant (SC011): every record goes to the service {@code perTenant}
+   * returns for the tenant the command acts in - for a multi-tenant application the tenant's own
+   * {@code StoreBackedJCustosAuditService}, audit-to-bus bridge or audit chain. The function is
+   * asked once per record. When it throws or answers {@code null}, the record is not audited,
+   * that is logged at {@code WARN} ({@code emergency/audit-unresolved}, with the record type
+   * only), and the alarm is raised all the same; the outcome of the command does not change.
+   *
+   * @param perTenant the audit service of a tenant; non-null
+   * @return the configured copy
+   * @since 00.87.00
+   */
+  public EmergencyAccessService withTenantAudit(
+      Function<TenantId, JCustosAuditService> perTenant) {
+    Objects.requireNonNull(perTenant, "perTenant must not be null");
+    return new EmergencyAccessService(store, links, hasher, accounts, policy, rpId, clock,
+        perTenant, alarm, limit, linkTtl, adminPermission, random);
   }
 
   /**
@@ -478,7 +516,7 @@ public final class EmergencyAccessService implements HasLogger {
 
     EnrolmentLinkRecord record = link.record();
     EmergencyAccessIssued event = new EmergencyAccessIssued(clock.instant(), subject.value(),
-        record.lookupKey(), record.expiresAt(), host);
+        record.lookupKey(), record.expiresAt(), host, tenant.value());
     publish(tenant, event);
     logger().warn("emergency/access-issued: emergency link {} for subject '{}' on host '{}', "
             + "valid until {}; PUK generation {} replaced by {}", record.lookupKey(),
@@ -634,15 +672,26 @@ public final class EmergencyAccessService implements HasLogger {
                       String host) {
     logger().warn("emergency/access-rejected: {} on host '{}'", reason,
         LogFieldScrubber.scrub(host));
-    publish(tenant, new EmergencyAccessRejected(clock.instant(), subjectId, reason, null));
+    publish(tenant, new EmergencyAccessRejected(clock.instant(), subjectId, reason, null, 1,
+        tenant.value()));
   }
 
+  /**
+   * Audits {@code event} in the audit service of {@code tenant} and raises the alarm. Neither a
+   * failing sink nor a failing resolution of the service keeps the alarm from being raised.
+   */
   private void publish(TenantId tenant, MultiFactorAuditEvent event) {
-    try {
-      audit.get().publish(event);
-    } catch (RuntimeException sinkFailure) {
-      logger().warn("{} could not be audited: {}", event.getClass().getSimpleName(),
-          sinkFailure.getClass().getName());
+    Result<JCustosAuditService, String> resolved = auditServiceOf(tenant);
+    if (resolved instanceof Result.Failure<JCustosAuditService, String> unresolved) {
+      logger().warn("{}: {} could not be audited: {}", AUDIT_UNRESOLVED,
+          event.getClass().getSimpleName(), unresolved.error());
+    } else {
+      try {
+        resolved.getOrThrow().publish(event);
+      } catch (RuntimeException sinkFailure) {
+        logger().warn("{} could not be audited: {}", event.getClass().getSimpleName(),
+            sinkFailure.getClass().getName());
+      }
     }
     try {
       alarm.raise(tenant, event);
@@ -650,6 +699,19 @@ public final class EmergencyAccessService implements HasLogger {
       logger().warn("emergency/alarm-failed: {} could not be raised: {}",
           event.getClass().getSimpleName(), alarmFailure.getClass().getName());
     }
+  }
+
+  /** The audit service of {@code tenant}; a throwing or {@code null} answer is a failure. */
+  private Result<JCustosAuditService, String> auditServiceOf(TenantId tenant) {
+    JCustosAuditService service;
+    try {
+      service = audit.apply(tenant);
+    } catch (RuntimeException resolutionFailure) {
+      return Result.failure(resolutionFailure.getClass().getName());
+    }
+    return service == null
+        ? Result.failure("no audit service for the tenant")
+        : Result.success(service);
   }
 
   private <T> Result<T, EmergencyAccessError> unavailable(String detail, RuntimeException cause) {

@@ -248,6 +248,20 @@ counters live in an `EmergencyAccessStore`, in practice a `FileEmergencyAccessSt
 application's data directory (owner-only file, atomic replacement, refused when it belongs to
 another user or grants anything to group or others).
 
+**Several tenants** (SC011, since 00.87.00). The command acts in one tenant per run, the one
+given with `--tenant` or else `EmergencyAccessBackend.defaultTenant()`, and audits every record in
+the audit service `EmergencyAccessBackend.audit(TenantId)` returns for that tenant. The default
+returns the one service of `audit()`, which suits an installation with a single tenant. An
+application that binds its audit path per tenant - a `StoreBackedJCustosAuditService`, an
+audit-to-bus bridge (`MultiFactorAuditBusBridge`) or an audit chain per tenant - overrides
+`audit(TenantId)` and returns the service of the tenant named, never another tenant's; until
+00.86.00 the emergency access of every tenant landed in the one service of `audit()`. The records
+`EmergencyAccessIssued`, `EmergencyAccessRejected` and `EmergencyAccessRedeemed` carry the tenant
+in their field `tenant`, so that a shared sink attributes them as well. The redemption in the
+application does the same with `EnrolmentLinkRedemption.withTenantAudit(...)`. A service that
+cannot be resolved for the tenant is logged as `emergency/audit-unresolved`; the alarm is raised
+and the outcome of the command is unchanged.
+
 ```text
 jcustos-admin emergency-puk-setup [--tenant ID] [--puk-output console|file --puk-file PATH]
 jcustos-admin emergency-enrolment --account NAME [--tenant ID] [--puk-input terminal|stdin] [--puk-output console|file --puk-file PATH]
