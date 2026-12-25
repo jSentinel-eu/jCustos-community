@@ -236,6 +236,17 @@ deploy.
 | Not part of this change (ER34-D1, option a) | `AuditEnvelope.tenant` still does not reach the line: `AuditSink.accept` receives only the `AuditEvent`, and carrying the envelope needs a change of the SPI, which is left to the separate item ER34-F. |
 | Tests | `AuditEventFieldsTest` holds one instance of every permitted record, checked for completeness against the sealed hierarchy (36 classic records and the 26 of the group): `forSubject(p).matches(e) == AuditEventFields.of(e).principal().equals(Optional.of(p))`, the principal is the first field and is named `subject`, every line carries at most one principal key and it is `subject=`, no line carries `user=` or `username=`, and the line is the projection in order, scrubbed. `LoggingAuditSinkTest`, `LoggingAuditSinkAllVariantsTest` and `LogFieldScrubberTest` assert `subject=` where they asserted `user=` or `username=`. |
 
+### Operation visibility and permission-based access follow the enforcement matchers (ER35, decision ER35-D1)
+
+| Area | Change |
+|---|---|
+| `OperationVisibilityService` (CWE-710), behaviour change | Roles are now matched with `RoleMatcher.containsAllImplied` under the registered `RoleHierarchy`, permissions with `PermissionMatcher.containsAll`. The ALL/ALL semantics are unchanged and now stated in the Javadoc: every required role must be held or inherited, every required permission held or covered by a terminal wildcard. Until now both comparisons were exact, so a subject holding `doc:*`, or `ADMIN` under a hierarchy `ADMIN -> EDITOR`, did not see an operation requiring `doc:read` or `EDITOR` that `@RequiresPermission`, `@RequiresRole` and `JCustosEnforcer` admit. `GET /api/operations` of `demo-rest` therefore lists such operations now. The registered hierarchy is looked up at every check, so one registered after construction is honoured. |
+| `OperationVisibilityService(SecuredOperationRegistry, RoleHierarchy)` (new, experimental) | Uses the given hierarchy instead of the registered one; `null` is refused with `NullPointerException`. |
+| `RoleMatcher.containsAllImplied` (new, experimental) | Hierarchy-aware ALL matching of roles; an empty requirement is satisfied vacuously, as in `PermissionMatcher.containsAll`, so callers that must not grant on it reject it themselves. A `null` hierarchy throws `NullPointerException`. |
+| `PermissionBasedAccessEvaluator` (experimental) | Matches with `PermissionMatcher.containsAny` (ANY semantics, stated in the Javadoc), as `@RequiresAnyPermission` does, so a wildcard holder is admitted where only an exact grant was before; `doc:*` still does not cover `docs:read`. Without an active subject or with an empty requirement access is denied without consulting the authorization service (the empty requirement was already denied); an authorization service answering no permission collection is denied instead of failing with `NullPointerException`. |
+| Not part of this change (ER35-D1, option b) | `PermissionGuard`, `SecuredVisibility`, `SecureRouteEvaluator` and `SubjectPredicates` still compare exactly; they are handled by their own items (SL023, SL025, SC063). |
+| Tests | `MatcherParityTest` (`jCustos-core`) holds `@RequiresPermission`, `@RequiresAnyPermission`, a concrete `PermissionBasedAccessEvaluator`, `OperationVisibilityService` and `JCustosEnforcer` to the same answer for granted `{doc:*}` and required `doc:read`, for `docs:read`, for an exact grant and for an empty subject, and `@RequiresRole`, `OperationVisibilityService` and `JCustosEnforcer` for `StaticRoleHierarchy` `ADMIN -> EDITOR` in both directions. `OperationVisibilityServiceTest`, `PermissionBasedAccessEvaluatorTest` and `RoleMatcherContainsAllImpliedTest` cover the ALL/ANY semantics, the fail-closed paths and the late lookup of the hierarchy. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -273,6 +284,7 @@ maintainer's confirmation:
 | SA44-F-D2 (`2667ad04`) | How are the Dependabot reports of the GitHub mirror handled? | (c) Alerts stay on and are looked through before every release; the pull requests are switched off; the OSV stage stays the binding check |
 | ER37-D1 (`bf2cf05c`) | Is `InMemoryJtiStore.DEFAULT_MAX_ENTRIES` removed in 00.87.00 or deprecated first? | (a) Deprecated for removal, as an alias of `CapacityBound.DEFAULT_MAX_ENTRIES` |
 | ER34-D1 (`63869c03`) | Does the tenant (`AuditEnvelope.tenant`) reach the audit line within ER34? | (a) No, a separate item (ER34-F); ER34 changes no public signature |
+| ER35-D1 (`73754fdb`) | Are the other exact matchers (`PermissionGuard`, `SecuredVisibility`, `SecureRouteEvaluator`, `SubjectPredicates`) aligned within ER35? | (b) No, they keep their own items SL023, SL025 and SC063 |
 
 ## Upgrading
 
@@ -496,6 +508,14 @@ deploying, check:
   00.85.x receive critical fixes only, each until three months after the release of its successor,
   00.84.x until 12 March 2027 and 00.83.x until 19 February 2027 (`SECURITY.md`). Plan the move to
   00.87.x within that window.
+- **Operation visibility (ER35), behaviour change.** `OperationVisibilityService` - and with it
+  `GET /api/operations` of `demo-rest` - now shows operations that a wildcard permission
+  (`doc:*`) or a role inherited through the registered `RoleHierarchy` allows, as enforcement
+  already admitted them. Clients that rely on the shorter list to hide controls see more entries
+  for such subjects; enforcement is unchanged. A subclass of `PermissionBasedAccessEvaluator`
+  admits wildcard holders and no longer calls the authorization service without an active
+  subject. The public signatures are unchanged; a constructor and `RoleMatcher.containsAllImplied`
+  are added.
 - **Audit line field names (ER34), log-format change.** The `LoggingAuditSink` line names the
   principal `subject=` for every event. Lines of `LoginSucceeded`, `LoginFailed`,
   `BruteForceLimitReached` and the four `Credential*` events no longer carry `user=`, those of

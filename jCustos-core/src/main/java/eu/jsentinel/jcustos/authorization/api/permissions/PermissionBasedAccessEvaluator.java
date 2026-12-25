@@ -23,10 +23,26 @@ import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
 
 import java.lang.annotation.Annotation;
+import java.util.Collection;
 import java.util.Set;
 
 /**
  * Base implementation for permission-based access evaluation.
+ *
+ * <p><b>Semantics (ANY).</b> Access is granted when the active subject holds
+ * at least one of the {@linkplain #requiredPermissions(Annotation) required
+ * permissions}. Granted permissions are matched with
+ * {@link PermissionMatcher#containsAny(java.util.Collection, java.util.Collection)},
+ * the matcher of {@code @RequiresAnyPermission}, {@code @RequiresPermission} and
+ * {@code JCustosEnforcer}: a granted terminal wildcard such as {@code doc:*}
+ * covers {@code doc:read}, but not {@code docs:read}. Until 00.87.00 (ER35) the
+ * comparison was exact, so a wildcard holder was admitted by the enforcer and
+ * refused here.
+ *
+ * <p><b>Fail-closed.</b> Access is denied, without consulting the
+ * authorization service, when there is no active subject or when the
+ * annotation requires no permission at all; it is also denied when the
+ * authorization service answers no permissions.
  *
  * @param <T> the restriction annotation type
  * @param <U> the user/subject type
@@ -75,14 +91,20 @@ public abstract class PermissionBasedAccessEvaluator<T extends Annotation, U>
   @Override
   public AccessDecision evaluate(AccessContext context, T annotation) {
     final Set<PermissionName> permissions = requiredPermissions(annotation);
+    final U subject = activeSubject();
 
-    boolean hasPermission = authorizationService()
-        .permissionsFor(activeSubject())
-        .permissionNames()
-        .stream()
-        .anyMatch(permissions::contains);
+    // ER35 (CWE-710): an empty requirement or a missing subject never grants.
+    if (subject == null || permissions == null || permissions.isEmpty()) {
+      return AccessDecision.denied(
+          alternativeNavigationTarget(context, annotation), subject != null);
+    }
 
-    if (hasPermission) {
+    final HasPermissions held = authorizationService().permissionsFor(subject);
+    final Collection<PermissionName> granted = held == null ? null : held.permissionNames();
+
+    // ER35 (CWE-710): match with the framework's permission semantics
+    // (terminal wildcard), as RequiresAnyPermissionEvaluator and the enforcer do.
+    if (granted != null && PermissionMatcher.containsAny(granted, permissions)) {
       return AccessDecision.granted();
     }
 

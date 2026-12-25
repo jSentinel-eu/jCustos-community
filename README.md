@@ -890,7 +890,10 @@ veto a granted request.
 operations the current subject is allowed to invoke. Built on
 `SecuredOperationRegistry` + `OperationVisibilityService` from
 `jCustos-core` — the same permission model that protects the handlers is
-used to filter the discovery list. Clients never make local authorization
+used to filter the discovery list: an operation is listed when the subject
+holds all its required roles (inherited roles of the registered
+`RoleHierarchy` count) and all its required permissions (a wildcard such as
+`doc:*` covers `doc:read`). Clients never make local authorization
 decisions.
 
 ## Standalone Integration
