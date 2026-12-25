@@ -43,7 +43,12 @@ import java.util.Optional;
  * {@link #tenantOf(Object)}; that makes the stored tenant the authoritative
  * source for {@code JCustosPolicies.sameTenant(..)} and for every resolution
  * through the registry: a reference whose tenant contradicts the stored one
- * no longer resolves, so {@code ResourcePredicates} deny it as well.
+ * no longer resolves. Since 00.87.00 (SC010) {@code @RequiresPolicy} and
+ * {@code JCustosEnforcer.requirePolicy(.., ResourceRef)} refuse such a
+ * reference before the policy runs. Elsewhere {@code ResourcePredicates}
+ * answer {@code false} for it, which denies only inside {@code allowIf(..)}:
+ * inside {@code denyIf(..)} the exclusion does not apply, so a policy that is
+ * also evaluated directly adds {@code PolicyBuilder.denyIfUnresolved()}.
  * Resolvers whose ids are only unique within a tenant additionally override
  * {@link #resolve(ResourceRef)} and look the id up in {@code ref.tenant()}.
  *
@@ -56,9 +61,12 @@ import java.util.Optional;
  * }
  * </pre>
  *
- * <p>One policy decision may resolve the same reference several times (the
- * {@code @RequiresPolicy} evaluator once for the resolved attributes, then
- * each resource predicate); resolvers backed by a remote store should cache.
+ * <p>Since 00.87.00 (SC010) one {@code @RequiresPolicy} decision resolves
+ * the reference once - the stored tenant, then the attributes - and every
+ * predicate of the policy reads that result
+ * ({@code PolicyContext.resourceResolution()}). A policy evaluated directly
+ * with a hand-built context resolves on demand, once per predicate;
+ * resolvers backed by a remote store should cache.
  *
  * @param <T> the domain type for this resolver
  */

@@ -471,6 +471,16 @@ deploy.
 | Docs | Javadoc of `TotpAdministration`, `TotpEnrolmentService`, `RevokingCredentialChangeListener` and `StepUpService.removeAllFor`; `docs/dx/5-minute-setup-rest.md` and `5-minute-setup-vaadin.md` wire the listener; `FEATURES.md`, `README.md`, `asvs-v2-mapping.md` (2.8.6). |
 | Tests | `TotpAdministrationRevocationTest` (8, new; real stores, a fail-closed listener over a version store, JDK proxies for the failing parts): no listener refuses; a blank user name refuses; a failing version store answers `Unavailable` and the repeat answers `NotEnrolled` and revokes; a throwing listener and a failing assurance removal answer `Unavailable`; a working listener ends the version, the refresh token and the step-up assurance; the holder's removal with a failing and a working listener. `TotpRestAdministrationHttpTest` (+3) over the JDK HTTP server: `503` for a failed revocation and without a listener, and a reset ends the attacker's refresh token, version and assurance. `TotpAdministrationViewStatesBrowserlessTest` (+2). `TotpServicesFlowTest` expects the `TotpReset` of a reset without credential. |
 
+### A reference that denotes nothing no longer slips past a deny rule (SC010, decisions SC010-D1 and SC010-D2)
+
+| Area | Change |
+|---|---|
+| `RequiresPolicyEvaluator` (`jCustos-core`, CWE-863, CWE-639, CWE-636) | A `ResourceRef` whose tenant contradicts the tenant its resolver declares for the stored resource is answered with `Forbidden` and the new reason `resource-tenant-mismatch` (`REASON_RESOURCE_TENANT_MISMATCH`), one the registered resolver does not know, fails on or cannot read the attributes of with `resource-not-found` (`REASON_RESOURCE_NOT_FOUND`, SC010-D2, option a) - both before the policy runs and with a `PolicyEvaluated(Denied)` event; neither reason names the stored tenant. Up to 00.86.00 the policy ran with empty `resourceAttributes`, so a `denyIf(..)` rule over resource attributes (archived, legal hold, classification) did not apply and a role-based allow rule granted: an editor could edit an archived document of her own tenant by naming another tenant in the request. A reference of a type no resolver answers for reaches the policy as before. The same holds for `@RequiresPolicy` on every adapter and for `JCustosEnforcer.requirePolicy(.., ResourceRef)`. This completes SB16 (00.84.30), whose release note "a stored tenant that differs from the claimed one is denied" held only for `allowIf(..)` and `sameTenant(..)`, and closes the fail-open path of a throwing resolver (cf. ER32). |
+| `ResourceResolution` (new, experimental) | Sealed `Resolved` / `Unresolved` / `NoReference`, built by `ResourceResolution.of(ref)` from one `resolveTenant` and one `resolveAttributes` call, failing closed. The evaluator resolves the reference once per decision and hands the result over under `ResourceResolution.ATTRIBUTE_KEY` in the access attributes, replacing a value the caller put there (SC010-D1, option b); the new `PolicyContext.resourceResolution()` reads it, or resolves a hand-built context on demand. `ResourcePredicates` and `JCustosPolicies.sameTenant(..)` read the same answer, so the predicates of one policy no longer ask the resolver one after another. |
+| `PolicyBuilder` | New `denyIfUnresolved()` (constant `REASON_RESOURCE_UNRESOLVED = "resource-unresolved"`): denies when the context's reference does not resolve and leaves a context without a reference alone. For policies that are also evaluated outside `@RequiresPolicy` - a direct `PolicyRegistry.evaluate(..)`, `PolicyVisibility`, `@SecureRoute`, own registries. |
+| Docs | Javadoc of `PolicyBuilder.denyIf`, `ContextPredicates.resourceAttributeEquals`, `ResourcePredicates`, `ResourceResolver`, `ResourceResolverRegistry.resolveAttributes`, `InMemoryResourceResolverRegistry`, `RequiresPolicyEvaluator`, `PolicyContext` and `JCustosEnforcer.requirePolicy(.., ResourceRef)` no longer claim that an unresolved reference is denied in general: `false` denies only inside `allowIf(..)`. `FEATURES.md`, `README.md`. |
+| Tests | `RequiresPolicyEvaluatorTest.UnresolvedReferences` (8, new; real registries, resolver over a map): another, an invented and the `DEFAULT` tenant are `Forbidden(resource-tenant-mismatch)` audited as `Denied` for a deny rule over `ContextPredicates` and over `ResourcePredicates`, an unknown id `resource-not-found`, the own tenant meets the deny rule, an open document is granted; a resolver without `tenantOf` and the allow-form policy behave as before; one decision asks the resolver twice; a resolution handed in by the caller is replaced. `JCustosEnforcerUnresolvedResourceTest` (2, new), `ResourceResolutionTest` (6, new; `denyIfUnresolved` on hand-built contexts), `RestDenyRulePolicyHttpTest` (3, new; JDK `HttpServer` on loopback: `PUT` on the archived acme document naming `globex` answers `403`, the handler does not run, one audited denial). `PolicyFailureLogHygieneTest` and `contradictingReferenceIsRefusedBeforeThePolicy` adjusted to the refusal before the policy. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -530,6 +540,8 @@ maintainer's confirmation:
 | SC007-D1 (`2d748b42`) | Does the API-key path refuse `MUST_CHANGE` and `RESET_PENDING`? | (a) Yes, through the shipped `CredentialStatusSignInGate`: denied until the account is active again, not revoked |
 | SC007-D2 (`503b4d4f`) | For which causes does the API-key step of the listener revoke? | (a) `ACCOUNT_DISABLED`, `ACCOUNT_LOCKED`, `ACCOUNT_COMPROMISED` by default; `apiKeys(store, causes)` adds further causes |
 | SC008-D1 (`f48079a0`) | Does a `StoreBackedLoginAttemptPolicy` built for `TenantId.DEFAULT` serve every tenant? | (a) Yes, its administration acts per tenant; a policy bound to another tenant refuses a third tenant, fail closed |
+| SC010-D1 (`b0ba1927`) | How does the single resolution of a `ResourceRef` reach the predicates of the policy? | (b) As a companion object under `ResourceResolution.ATTRIBUTE_KEY` in the access attributes, read through `PolicyContext.resourceResolution()`; the record signature of `PolicyContext` stays unchanged |
+| SC010-D2 (`c9861a82`) | Does the `@RequiresPolicy` path refuse a reference the resolver does not know before the policy runs? | (a) Yes, `Forbidden(resource-not-found)`, also for a throwing resolver and unreadable attributes |
 
 ## Upgrading
 
@@ -982,3 +994,23 @@ deploying, check:
   answer `Unavailable`). Own `LoginAttemptPolicy` implementations should take
   `LoginAttemptContext.tenant()` into their account keys. Replace
   `TotpVerificationService.lockout(attempt)` (deprecated) with `lockout(tenant, attempt)`.
+- **Unresolved resource references on the policy path (SC010), behaviour change.** On
+  `@RequiresPolicy` and `JCustosEnforcer.requirePolicy(.., ResourceRef)` a `ResourceRef` whose
+  claimed tenant differs from the stored one, or whose id the registered resolver does not know
+  (or fails on), now ends with `Forbidden` (`resource-tenant-mismatch`, `resource-not-found`)
+  before the policy runs; REST answers `403`, the enforcer throws `AccessDeniedException`.
+  Endpoints that carry a reference to a resource that does not exist yet - a `PUT` that creates
+  it, say - must leave the reference out or use a policy without a resource. Applications that
+  build references with the two-argument constructor (`TenantId.DEFAULT`) while their resolver
+  declares real tenants through `tenantOf(..)` are now refused and must put the tenant into the
+  reference. Policies with `sameTenant(..)` still deny such references; only the reason in the
+  decision and in `PolicyEvaluated` changes (formerly the reason of the tenant check, now
+  `resource-tenant-mismatch` or `resource-not-found`) - adjust log analyses that match the old
+  text. Do not render these reasons to clients: they tell an id that exists in another tenant
+  from one that does not exist (the shipped REST mappers do not render them). Policies evaluated
+  outside `@RequiresPolicy` (a direct `PolicyRegistry.evaluate(..)`, `PolicyVisibility`,
+  `@SecureRoute`) are unchanged; add `PolicyBuilder.denyIfUnresolved()` to those that combine a
+  deny rule over resource attributes with an allow rule that does not need the resource. A
+  `ResourceResolution` under `ResourceResolution.ATTRIBUTE_KEY` that the caller puts into the
+  access attributes is replaced by the evaluator. The public signatures are unchanged; the API
+  is added to.

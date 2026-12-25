@@ -47,8 +47,10 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -192,24 +194,38 @@ class PolicyFailureLogHygieneTest {
   }
 
   @Test
-  @DisplayName("ER32: ownerMatchesSubject over a throwing resolver denies (Forbidden) and logs no raw id")
+  @DisplayName("ER32/SC010: a throwing resolver is refused as not found before the policy runs, and logs no raw id")
   void ownerPredicateOverThrowingResolverIsForbidden() {
-    registerFailingDocuments();
+    InMemoryResourceResolverRegistry resources = registerFailingDocuments();
+    AtomicReference<PolicyContext> seen = new AtomicReference<>();
     policies.register(Policy.named("owner")
+        .denyIf(ctx -> {
+          seen.set(ctx);
+          return false;
+        })
         .allowIf(ResourcePredicates.ownerMatchesSubject("document", "ownerId"))
         .deny("not the owner").build());
 
     String stderr = captureStdErr(() -> {
       AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(
           ctxFor(new ResourceRef("document", FORGED_ID, TenantId.of("acme"))), "owner");
-      assertInstanceOf(AuthorizationDecision.Forbidden.class, decision);
+      assertEquals(new AuthorizationDecision.Forbidden(
+          RequiresPolicyEvaluator.REASON_RESOURCE_NOT_FOUND), decision);
       return null;
     });
 
     assertCleanWarnLine(stderr);
-    assertTrue(stderr.contains("failed to resolve the attributes"),
-        "the registry names the failure: " + stderr);
-    for (String line : stderr.split("\\R")) {
+    assertNull(seen.get(), "c129/x06: the policy no longer runs without the resource's attributes");
+
+    String registryLine = captureStdErr(() -> {
+      assertTrue(resources.resolveAttributes(
+          new ResourceRef("document", FORGED_ID, TenantId.of("acme"))).isEmpty());
+      return null;
+    });
+    assertCleanWarnLine(registryLine);
+    assertTrue(registryLine.contains("failed to resolve the attributes"),
+        "the registry names the failure: " + registryLine);
+    for (String line : registryLine.split("\\R")) {
       if (line.contains("failed to resolve the attributes")) {
         assertFalse(line.contains("42"), "the registry line carries no id: " + line);
       }

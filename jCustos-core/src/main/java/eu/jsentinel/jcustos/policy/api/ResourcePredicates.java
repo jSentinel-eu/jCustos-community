@@ -31,12 +31,22 @@ import static java.util.Objects.requireNonNull;
  * Predicate factories that branch on the {@link ResourceRef} carried
  * by a {@link PolicyContext}.
  *
- * <p>The predicates consult the
- * {@link ResourceResolverRegistry} resolved via
- * {@link JCustosServiceResolver#resourceResolverRegistry()} to turn
- * the reference into a resolved attribute map. None of them throw on
- * missing references, missing resolvers, or unresolvable ids — they
- * return {@code false} so a policy denies gracefully.
+ * <p>The predicates read the {@link PolicyContext#resourceResolution()} of
+ * the context: on the {@code @RequiresPolicy} path the single resolution the
+ * evaluator made for the decision, otherwise a resolution through the
+ * {@link ResourceResolverRegistry} of
+ * {@link JCustosServiceResolver#resourceResolverRegistry()}. None of them
+ * throw on missing references, missing resolvers, or unresolvable ids — they
+ * return {@code false}.
+ *
+ * <p><strong>{@code false} denies only inside {@code allowIf(..)}</strong>
+ * (SC010, CWE-636). Inside {@code denyIf(..)} it means "the exclusion does not
+ * apply", so an exclusion over resource attributes lets the request pass when
+ * the reference does not resolve - for instance because its tenant
+ * contradicts the stored one. {@code @RequiresPolicy} and
+ * {@code JCustosEnforcer.requirePolicy(.., ResourceRef)} refuse such a
+ * reference before the policy runs; a policy evaluated by other means adds
+ * {@link PolicyBuilder#denyIfUnresolved()}.
  *
  * <p>For a predicate to match, the {@link PolicyContext#resourceRef()}
  * must
@@ -116,12 +126,13 @@ public final class ResourcePredicates {
     if (refOpt.isEmpty()) {
       return Optional.empty();
     }
-    ResourceRef ref = refOpt.get();
-    if (!expectedType.equals(ref.resourceType())) {
+    if (!expectedType.equals(refOpt.get().resourceType())) {
       return Optional.empty();
     }
-    return JCustosServiceResolver.resourceResolverRegistry()
-        .resolveAttributes(ref);
+    // SC010: one resolution per evaluation, shared with the evaluator's pre-check
+    return ctx.resourceResolution() instanceof ResourceResolution.Resolved resolved
+        ? Optional.of(resolved.attributes())
+        : Optional.empty();
   }
 
   private static String requireNonBlank(String value, String name) {

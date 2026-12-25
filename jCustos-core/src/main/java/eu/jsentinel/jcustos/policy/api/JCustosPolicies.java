@@ -440,7 +440,7 @@ public final class JCustosPolicies {
       ResourceRef ref = ctx.resourceRef().get();
       boolean claimAllowed = evidence == TenantEvidence.CLAIMED_ALLOWED;
       // SB16 (CWE-639): the stored tenant decides; the reference's tenant is only a claim
-      return switch (storedTenantOf(ref)) {
+      return switch (storedTenantOf(ctx)) {
         case StoredTenant.Stored stored -> stored.tenant().equals(ref.tenant())
             ? Optional.of(stored.tenant())
             : Optional.empty();
@@ -459,9 +459,19 @@ public final class JCustosPolicies {
     return tenantAttribute(ctx.accessContext().attributes().get(resourceTenantKey), defaultMatches);
   }
 
-  private static StoredTenant storedTenantOf(ResourceRef ref) {
+  /**
+   * The stored tenant of the context's reference. SC010: on the {@code @RequiresPolicy} path it
+   * is read from the evaluator's single resolution of the decision
+   * ({@link PolicyContext#resourceResolution()}), so the tenant check and the resource
+   * predicates of one policy decide on the same answer of the resolver; a hand-built context
+   * asks the registry for the stored tenant alone, once.
+   */
+  private static StoredTenant storedTenantOf(PolicyContext ctx) {
     try {
-      StoredTenant stored = JCustosServiceResolver.resourceResolverRegistry().resolveTenant(ref);
+      StoredTenant stored = ctx.handedOverResolution()
+          .map(ResourceResolution::storedTenant)
+          .orElseGet(() -> JCustosServiceResolver.resourceResolverRegistry()
+              .resolveTenant(ctx.resourceRef().orElseThrow()));
       return stored == null ? StoredTenant.notFound() : stored;
     } catch (RuntimeException unresolvable) {
       // a registry that cannot answer must deny, never fall back to the claim

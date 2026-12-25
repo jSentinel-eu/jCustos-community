@@ -68,8 +68,14 @@ public interface ResourceResolverRegistry {
    * map. Returns empty when no resolver is registered for the
    * resource type, or when the resolver itself returns empty for the
    * reference. Never throws on unknown types or ids, nor when the resolver
-   * itself throws (ER32: implementations return empty then) — policies treat
-   * the absence of attributes as a graceful deny.
+   * itself throws (ER32: implementations return empty then).
+   *
+   * <p>SC010 (CWE-636): empty attributes make resource predicates answer
+   * {@code false}, which denies inside {@code allowIf(..)} but lets the
+   * request pass inside {@code denyIf(..)}. {@code @RequiresPolicy} therefore
+   * refuses a reference that a registered resolver does not resolve before the
+   * policy runs ({@code eu.jsentinel.jcustos.policy.api.ResourceResolution});
+   * a policy evaluated directly adds {@code PolicyBuilder.denyIfUnresolved()}.
    *
    * <p>SB16 (CWE-639): implementations resolve through
    * {@link ResourceResolver#resolve(ResourceRef)}, so the resolver sees the

@@ -32,9 +32,9 @@ import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.PolicyDecisions;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
+import eu.jsentinel.jcustos.policy.api.ResourceResolution;
 import eu.jsentinel.jcustos.policy.spi.PolicyRegistry;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
-import eu.jsentinel.jcustos.policy.spi.StoredTenant;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -56,16 +56,31 @@ import java.util.Optional;
  *       ({@link eu.jsentinel.jcustos.policy.api.Policy#allowsAnonymous()}). A
  *       policy that looks at no subject — a time window, an address
  *       allow-list — used to admit anonymous callers.</li>
+ *   <li>SC010 (CWE-863, CWE-639, CWE-636): when the access attributes carry
+ *       a {@link ResourceRef} (key {@link ResourceRef#ATTRIBUTE_KEY}), it is
+ *       resolved once through the {@link ResourceResolverRegistry}
+ *       ({@link ResourceResolution#of(ResourceRef)}). A reference whose tenant
+ *       contradicts the tenant its resolver declares for the stored resource
+ *       is answered with {@code Forbidden}
+ *       ({@link #REASON_RESOURCE_TENANT_MISMATCH}), one the registered
+ *       resolver does not know, fails on or cannot read the attributes of
+ *       with {@code Forbidden} ({@link #REASON_RESOURCE_NOT_FOUND}) - in both
+ *       cases before the policy runs, with a {@code Denied}
+ *       {@link PolicyEvaluated} event. Up to 00.86.00 the policy ran with an
+ *       empty attribute map, so a {@code denyIf(..)} rule over resource
+ *       attributes did not apply and a role-based allow rule granted. A
+ *       reference of a type no resolver answers for reaches the policy as
+ *       before, without attributes.</li>
  *   <li>Build a {@link PolicyContext} from the inbound
- *       {@link AccessContext}. SB16 (CWE-639): when the access attributes
- *       carry a {@link ResourceRef} (key {@link ResourceRef#ATTRIBUTE_KEY}),
- *       its attributes are resolved once through the
- *       {@link ResourceResolverRegistry} and handed to the policy as
+ *       {@link AccessContext}. SB16 (CWE-639): the attributes of a resolved
+ *       reference are handed to the policy as
  *       {@link PolicyContext#resourceAttributes()}; a stored tenant the
  *       resolver declares is added under
- *       {@link JCustosPolicies#RESOURCE_TENANT_KEY}. A reference the resolver
- *       does not know, or whose tenant contradicts the stored one, yields an
- *       empty map.</li>
+ *       {@link JCustosPolicies#RESOURCE_TENANT_KEY}. The resolution itself
+ *       travels under {@link ResourceResolution#ATTRIBUTE_KEY} in the access
+ *       attributes (replacing a value the caller put there), so the resource
+ *       predicates of the policy read the same answer
+ *       ({@link PolicyContext#resourceResolution()}).</li>
  *   <li>Evaluate the named policy. If the policy is not registered, the
  *       registry returns a {@code Denied("unknown policy: ...")} — this
  *       evaluator never throws.</li>
@@ -95,6 +110,25 @@ public final class RequiresPolicyEvaluator
    */
   public static final String REASON_NO_SUBJECT = "no-subject";
 
+  /**
+   * Reason carried by the {@code Forbidden} decision and the {@link PolicyEvaluated} audit event
+   * when the {@link ResourceRef} of the request claims another tenant than the one its resolver
+   * declares for the stored resource (SC010). The stored tenant is never named.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_RESOURCE_TENANT_MISMATCH =
+      ResourceResolution.REASON_TENANT_MISMATCH;
+
+  /**
+   * Reason carried by the {@code Forbidden} decision and the {@link PolicyEvaluated} audit event
+   * when the registered resolver does not know the {@link ResourceRef} of the request, fails on
+   * it, or cannot read its attributes (SC010).
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_RESOURCE_NOT_FOUND = ResourceResolution.REASON_NOT_FOUND;
+
   /** Creates a new evaluator instance. */
   public RequiresPolicyEvaluator() {
   }
@@ -119,7 +153,10 @@ public final class RequiresPolicyEvaluator
    * @param policyName the registered policy name
    * @return the bridged decision; {@code Unauthenticated} with
    * {@link #REASON_NO_SUBJECT} when no subject is bound and the policy did
-   * not opt in to anonymous evaluation
+   * not opt in to anonymous evaluation; {@code Forbidden} with
+   * {@link #REASON_RESOURCE_TENANT_MISMATCH} or {@link #REASON_RESOURCE_NOT_FOUND}
+   * when the {@link ResourceRef} of the context does not denote a resource
+   * (SC010)
    * @since 00.84.30
    */
   public AuthorizationDecision evaluate(AccessContext context, String policyName) {
@@ -137,9 +174,23 @@ public final class RequiresPolicyEvaluator
     }
 
     // SB16 (CWE-639): the documented source "resolved resource attributes" - the resource is
-    // resolved only once the request is allowed to reach the policy
-    PolicyContext policyContext = new PolicyContext(context, policyName, resourceRef,
-        resourceRef.map(RequiresPolicyEvaluator::resolvedAttributes).orElse(Map.of()));
+    // resolved only once the request is allowed to reach the policy. SC010: exactly once.
+    ResourceResolution resolution = resourceRef
+        .map(ResourceResolution::of)
+        .orElseGet(ResourceResolution::noReference);
+
+    // SC010 (CWE-863, CWE-636): a reference that denotes nothing is refused before the policy
+    // runs - with empty attributes a denyIf rule over the resource would not apply, and an
+    // allow rule that needs no resource would grant. A type without a resolver stays as it was.
+    if (resolution instanceof ResourceResolution.Unresolved unresolved
+        && !ResourceResolution.REASON_NO_RESOLVER.equals(unresolved.reason())) {
+      PolicyDecision refused = PolicyDecision.denied(unresolved.reason());
+      publish(refused, new PolicyContext(context, policyName, resourceRef, Map.of()));
+      return PolicyDecisions.toAuthorizationDecision(refused);
+    }
+
+    PolicyContext policyContext = new PolicyContext(withResolution(context, resolution),
+        policyName, resourceRef, policyAttributes(resolution));
 
     PolicyDecision policyDecision = registry.evaluate(policyName, policyContext);
 
@@ -165,36 +216,44 @@ public final class RequiresPolicyEvaluator
   }
 
   /**
-   * The resolver's attributes of {@code ref}, plus its stored tenant under
-   * {@link JCustosPolicies#RESOURCE_TENANT_KEY} when the resolver declares
-   * one; empty when the reference does not resolve. A failing registry
-   * yields an empty map, so tenant and attribute checks deny.
+   * The attributes a policy sees for {@code resolution}: the resolver's attributes of a
+   * {@link ResourceResolution.Resolved} reference, plus its stored tenant under
+   * {@link JCustosPolicies#RESOURCE_TENANT_KEY} when the resolver declares one; empty
+   * otherwise. A resolver's {@code null} values are left out - an absent key reads as
+   * {@code null} all the same.
    *
-   * <p>RF02 (CWE-532, CWE-117): the WARN line names the failure by its class
-   * only - a resolver's message may quote a JDBC URL or credentials - and
-   * carries the request-supplied resource type and id scrubbed of line and
-   * field separators and cut to {@link LogFieldScrubber#MAX_BOUNDED_LENGTH}
-   * characters ({@link LogFieldScrubber#scrubAndBound(String)}).
+   * <p>RF02 (CWE-532, CWE-117) holds for the resolution itself
+   * ({@link ResourceResolution#of(ResourceRef)}): its WARN lines name a failure by its class
+   * only and carry the request-supplied resource id and type scrubbed and bounded
+   * ({@link LogFieldScrubber#scrubAndBound(String)}).
    */
-  private static Map<String, Object> resolvedAttributes(ResourceRef ref) {
-    try {
-      ResourceResolverRegistry resources = JCustosServiceResolver.resourceResolverRegistry();
-      Optional<Map<String, Object>> attributes = resources.resolveAttributes(ref);
-      if (attributes == null || attributes.isEmpty()) {
-        return Map.of();
-      }
-      Map<String, Object> resolved = new HashMap<>(attributes.get());
-      if (resources.resolveTenant(ref) instanceof StoredTenant.Stored stored) {
-        resolved.put(JCustosPolicies.RESOURCE_TENANT_KEY, stored.tenant());
-      }
-      return resolved;
-    } catch (RuntimeException failure) {
-      HasLogger.staticLogger().warn("Attributes of resource '{}' of type '{}' could not be "
-              + "resolved ({}); the policy sees none",
-          LogFieldScrubber.scrubAndBound(ref.resourceId()),
-          LogFieldScrubber.scrubAndBound(ref.resourceType()), failure.getClass().getName());
+  private static Map<String, Object> policyAttributes(ResourceResolution resolution) {
+    if (!(resolution instanceof ResourceResolution.Resolved resolved)) {
       return Map.of();
     }
+    Map<String, Object> attributes = new HashMap<>();
+    resolved.attributes().forEach((key, value) -> {
+      if (key != null && value != null) {
+        attributes.put(key, value);
+      }
+    });
+    resolved.tenant().ifPresent(tenant -> attributes.put(JCustosPolicies.RESOURCE_TENANT_KEY, tenant));
+    return attributes;
+  }
+
+  /**
+   * The access context with the resolution under {@link ResourceResolution#ATTRIBUTE_KEY},
+   * replacing whatever the caller put there; unchanged when there is no reference.
+   */
+  private static AccessContext withResolution(AccessContext context,
+                                              ResourceResolution resolution) {
+    if (resolution instanceof ResourceResolution.NoReference) {
+      return context;
+    }
+    Map<String, Object> attributes = new HashMap<>(context.attributes());
+    attributes.put(ResourceResolution.ATTRIBUTE_KEY, resolution);
+    return new AccessContext(context.subject(), context.resourceType(), context.resourceName(),
+        context.operation(), attributes);
   }
 
   private static void publish(PolicyDecision decision, PolicyContext context) {

@@ -62,6 +62,14 @@ public final class PolicyBuilder {
 
   static final String GENERIC_DEFAULT_DENY_REASON = "policy denied";
 
+  /**
+   * Reason of the {@code Denied} decision of {@link #denyIfUnresolved()}. Names neither the
+   * resource nor its stored tenant.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_RESOURCE_UNRESOLVED = "resource-unresolved";
+
   private final String name;
   private final List<DenyRule> denyRules = new ArrayList<>();
   private final List<StepUpRule> stepUpRules = new ArrayList<>();
@@ -144,12 +152,47 @@ public final class PolicyBuilder {
    * Adds a deny-predicate. The built policy returns {@code Denied}
    * immediately if any registered deny-predicate matches.
    *
+   * <p>A deny rule applies only when its predicate answers {@code true}
+   * (SC010, CWE-636). {@link ResourcePredicates} and
+   * {@link ContextPredicates#resourceAttributeEquals(String, Object)} answer
+   * {@code false} when the {@link ResourceRef} does not resolve - its tenant
+   * contradicts the stored one, the resolver does not know it, or the
+   * evaluation was handed no attributes - so an exclusion over resource
+   * attributes then does not apply, and an allow rule that does not need the
+   * resource may grant. {@code @RequiresPolicy} and
+   * {@code JCustosEnforcer.requirePolicy(.., ResourceRef)} refuse such a
+   * reference before the policy runs; for a policy that is also evaluated by
+   * other means (a direct {@code PolicyRegistry.evaluate(..)}, component
+   * visibility, route checks), add {@link #denyIfUnresolved()}.
+   *
    * @param predicate predicate; must not be {@code null}
    * @return this builder
    */
   public PolicyBuilder denyIf(Predicate<PolicyContext> predicate) {
     denyRules.add(new DenyRule(predicate, null));
     return this;
+  }
+
+  /**
+   * Adds a deny rule that refuses a {@link ResourceRef} that does not denote a resource
+   * (SC010, CWE-863, CWE-636): when {@link PolicyContext#resourceResolution()} is
+   * {@link ResourceResolution.Unresolved} - its tenant contradicts the stored one, the resolver
+   * does not know it or failed, or no resolver answers for its type - the built policy returns
+   * {@code Denied} with {@link #REASON_RESOURCE_UNRESOLVED}. A context without a reference
+   * ({@link ResourceResolution.NoReference}) is not affected.
+   *
+   * <p>Like every deny rule it is checked before the step-up and allow rules, so an exclusion
+   * over resource attributes cannot be bypassed by a reference that resolves to nothing. The
+   * {@code @RequiresPolicy} path refuses such a reference already (except an unknown resource
+   * type); the rule guards the paths that evaluate the policy directly.
+   *
+   * @return this builder
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PolicyBuilder denyIfUnresolved() {
+    return denyIf(ctx -> ctx.resourceResolution() instanceof ResourceResolution.Unresolved,
+        REASON_RESOURCE_UNRESOLVED);
   }
 
   /**

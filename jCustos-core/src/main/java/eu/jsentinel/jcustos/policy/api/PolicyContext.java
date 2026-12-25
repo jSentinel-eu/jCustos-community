@@ -48,6 +48,12 @@ import static java.util.Objects.requireNonNull;
  *       resolver declares one.</li>
  * </ul>
  *
+ * <p>Since 00.87.00 (SC010) {@link #resourceResolution()} tells a policy whether the
+ * {@link ResourceRef} denotes a resource at all. {@code RequiresPolicyEvaluator} resolves the
+ * reference once and hands its {@link ResourceResolution} over in the access attributes
+ * ({@link ResourceResolution#ATTRIBUTE_KEY}), so every predicate of one evaluation sees the same
+ * answer; a hand-built context resolves on demand through the registry.
+ *
  * <p>Since 00.86.00 (S5a) {@link #authenticationAssurance()} gives a policy the proofs of the
  * current session - the hook of {@code JCustosPolicies.requireFreshProof}. It is resolved on
  * demand through {@link AuthenticationAssuranceLookups}, so the record keeps its components and
@@ -138,6 +144,46 @@ public record PolicyContext(
    */
   public Optional<JCustosSubject> subject() {
     return accessContext.subject();
+  }
+
+  /**
+   * Whether the {@link #resourceRef()} denotes a resource, and what its resolver answered
+   * (00.87.00, SC010).
+   *
+   * <p>Without a reference the answer is {@link ResourceResolution.NoReference}. Otherwise the
+   * resolution handed over under {@link ResourceResolution#ATTRIBUTE_KEY} in the access attributes
+   * counts when it belongs to this reference ({@link ResourceResolution#refersTo(ResourceRef)}) -
+   * {@code RequiresPolicyEvaluator} puts it there once per decision; a hand-built context
+   * without one is resolved now through the registry of
+   * {@link eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver#resourceResolverRegistry()}
+   * ({@link ResourceResolution#of(ResourceRef)}). Never throws for a failing registry: such a
+   * reference reads as {@link ResourceResolution.Unresolved}.
+   *
+   * @return the resolution; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public ResourceResolution resourceResolution() {
+    if (resourceRef.isEmpty()) {
+      return ResourceResolution.noReference();
+    }
+    return handedOverResolution().orElseGet(() -> ResourceResolution.of(resourceRef.get()));
+  }
+
+  /**
+   * The resolution handed over under {@link ResourceResolution#ATTRIBUTE_KEY} when it belongs to
+   * {@link #resourceRef()}; empty otherwise. Lets a check that needs only part of the answer
+   * (the stored tenant of {@code JCustosPolicies.sameTenant(..)}) reuse the evaluator's
+   * resolution without resolving the attributes of a hand-built context.
+   */
+  Optional<ResourceResolution> handedOverResolution() {
+    if (resourceRef.isPresent()
+        && accessContext.attributes().get(ResourceResolution.ATTRIBUTE_KEY)
+        instanceof ResourceResolution handedOver
+        && handedOver.refersTo(resourceRef.get())) {
+      return Optional.of(handedOver);
+    }
+    return Optional.empty();
   }
 
   /**

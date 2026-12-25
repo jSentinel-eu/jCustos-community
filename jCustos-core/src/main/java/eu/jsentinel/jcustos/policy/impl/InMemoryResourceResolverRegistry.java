@@ -48,14 +48,18 @@ import static java.util.Objects.requireNonNull;
  * resolver declares for the stored resource
  * ({@link ResourceResolver#tenantOf(Object)}) resolves to nothing.
  * {@link #resolveTenant(ResourceRef)} is the inherited default of
- * {@link ResourceResolverRegistry}.
+ * {@link ResourceResolverRegistry}. "Nothing" is not a denial by itself
+ * (SC010): {@code RequiresPolicyEvaluator} refuses such a reference before the
+ * policy runs, a directly evaluated policy needs
+ * {@code PolicyBuilder.denyIfUnresolved()}.
  *
  * <p>ER32 (CWE-703, CWE-755): {@link #resolveAttributes(ResourceRef)} keeps the
  * never-throws contract of {@link ResourceResolverRegistry} also when the
  * application's resolver throws - for an id it cannot parse, or because its
  * backing store fails. The reference then resolves to nothing, so a predicate
  * such as {@code ResourcePredicates.ownerMatchesSubject(...)} denies instead of
- * letting the exception run through the policy into the adapter. The WARN line
+ * letting the exception run through the policy into the adapter (and the
+ * {@code @RequiresPolicy} path refuses it as not found, SC010). The WARN line
  * names the failure by its class only and carries the resource type scrubbed
  * and bounded ({@link LogFieldScrubber#scrubAndBound(String)}); neither the
  * exception message nor the request-supplied id reaches the log (RF02).

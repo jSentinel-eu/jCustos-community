@@ -84,6 +84,12 @@ public final class ContextPredicates {
    * Matches when the {@link PolicyContext#resourceAttributes()} map
    * contains {@code key} with the given value.
    *
+   * <p>SC010 (CWE-636): an empty map - a reference that did not resolve, or
+   * a context built without attributes - answers {@code false}, which inside
+   * {@link PolicyBuilder#denyIf(Predicate)} means the exclusion does not
+   * apply. Pair such a deny rule with {@link PolicyBuilder#denyIfUnresolved()}
+   * when the policy is evaluated outside {@code @RequiresPolicy}.
+   *
    * @param key   non-blank attribute key
    * @param value expected value; may be {@code null}
    * @return predicate

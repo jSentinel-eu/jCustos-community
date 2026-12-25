@@ -409,6 +409,13 @@ public final class JCustosEnforcer {
    * the reference claims. Subject check and audit event are those of
    * {@link #requirePolicy(String, String, String, String)}.
    *
+   * <p>SC010 (CWE-863, CWE-636): a reference whose tenant contradicts the
+   * stored one, or which the registered resolver does not know, is refused
+   * before the policy runs ({@code resource-tenant-mismatch},
+   * {@code resource-not-found}); with empty attributes a {@code denyIf(..)}
+   * rule over the resource would not apply. A reference of a type no resolver
+   * is registered for still reaches the policy without attributes.
+   *
    * @param policyName   the registered policy name
    * @param resourceType adapter-neutral resource type
    * @param resourceName adapter-neutral resource name

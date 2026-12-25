@@ -28,17 +28,20 @@ import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.policy.api.ContextPredicates;
 import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.PolicyDecisions;
+import eu.jsentinel.jcustos.policy.api.ResourcePredicates;
 import eu.jsentinel.jcustos.policy.api.ResourceRef;
 import eu.jsentinel.jcustos.policy.api.SubjectPredicates;
 import eu.jsentinel.jcustos.policy.spi.ResourceResolver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.lang.annotation.Annotation;
@@ -468,16 +471,18 @@ class RequiresPolicyEvaluatorTest {
   }
 
   @Test
-  @DisplayName("SB16: a reference with a contradicting tenant yields no resolved attributes")
-  void contradictingReferenceYieldsNoAttributes() {
+  @DisplayName("SC010: a reference with a contradicting tenant is refused before the policy runs")
+  void contradictingReferenceIsRefusedBeforeThePolicy() {
     registerDocuments();
     var captured = capturing("p");
 
-    new RequiresPolicyEvaluator().evaluate(ctxForDocument(
+    AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(ctxForDocument(
         Optional.of(new JCustosSubject("alice", "alice", Set.of(), Set.of())),
         new ResourceRef("document", "42", TenantId.of("acme")), Map.of()), "p");
 
-    assertTrue(captured.get().resourceAttributes().isEmpty());
+    assertEquals(new AuthorizationDecision.Forbidden(
+        RequiresPolicyEvaluator.REASON_RESOURCE_TENANT_MISMATCH), decision);
+    assertNull(captured.get(), "up to 00.86.00 the policy ran with an empty attribute map");
   }
 
   @Test
@@ -547,6 +552,210 @@ class RequiresPolicyEvaluatorTest {
 
     assertInstanceOf(AuthorizationDecision.Unauthenticated.class, decision);
     assertTrue(documents.lookups.isEmpty());
+  }
+
+  // ── SC010: deny rules over resource attributes and unresolved references ──
+
+  /**
+   * SC010 (CWE-863, CWE-639, CWE-636): a policy that excludes archived documents with
+   * {@code denyIf(..)} and grants editors by role. Document 7 is archived, document 8 open, both
+   * stored under acme. Up to 00.86.00 a reference that claimed another tenant resolved to
+   * nothing, the deny rule answered {@code false} and the role granted.
+   */
+  @Nested
+  @DisplayName("SC010 - a reference that denotes nothing is refused before the policy runs")
+  class UnresolvedReferences {
+
+    private static final TenantId ACME = TenantId.of("acme");
+    private static final String EDIT = "docs.edit";
+    private static final String EDIT_RP = "docs.edit.rp";
+    private static final String EDIT_ALLOW_FORM = "docs.edit.allowform";
+    private static final String STATUS = "status";
+    private static final String ARCHIVED = "ARCHIVED";
+
+    private final JCustosSubject alice = new JCustosSubject(
+        "alice", "alice", Set.of(new RoleName("ROLE_EDITOR")), Set.of());
+
+    /** Document 7: acme, ARCHIVED; document 8: acme, OPEN. Declares tenants on request. */
+    private static final class ArchiveDocuments implements ResourceResolver<String[]> {
+      private final Map<String, String[]> documents = Map.of(
+          "7", new String[]{"acme", ARCHIVED},
+          "8", new String[]{"acme", "OPEN"});
+      private final boolean declaresTenants;
+      private final AtomicInteger lookups = new AtomicInteger();
+
+      ArchiveDocuments(boolean declaresTenants) {
+        this.declaresTenants = declaresTenants;
+      }
+
+      @Override
+      public String resourceType() {
+        return "document";
+      }
+
+      @Override
+      public Optional<String[]> resolve(String id) {
+        lookups.incrementAndGet();
+        return Optional.ofNullable(documents.get(id));
+      }
+
+      @Override
+      public Optional<TenantId> tenantOf(String[] resource) {
+        return declaresTenants ? Optional.of(TenantId.of(resource[0])) : Optional.empty();
+      }
+
+      @Override
+      public Map<String, Object> attributes(String[] resource) {
+        return Map.of(STATUS, resource[1]);
+      }
+    }
+
+    private ArchiveDocuments register(boolean declaresTenants) {
+      ArchiveDocuments documents = new ArchiveDocuments(declaresTenants);
+      InMemoryResourceResolverRegistry resources = new InMemoryResourceResolverRegistry();
+      resources.register(documents);
+      JCustosServiceResolver.setResourceResolverRegistry(resources);
+      registry.register(Policy.named(EDIT)
+          .denyIf(ContextPredicates.resourceAttributeEquals(STATUS, ARCHIVED))
+          .allowIf(SubjectPredicates.hasAnyRole("ROLE_EDITOR"))
+          .build());
+      registry.register(Policy.named(EDIT_RP)
+          .denyIf(ResourcePredicates.resourceAttributeEquals("document", STATUS, ARCHIVED))
+          .allowIf(SubjectPredicates.hasAnyRole("ROLE_EDITOR"))
+          .build());
+      registry.register(Policy.named(EDIT_ALLOW_FORM)
+          .allowIf(SubjectPredicates.hasAnyRole("ROLE_EDITOR").and(
+              ResourcePredicates.resourceAttributeEquals("document", STATUS, "OPEN")))
+          .deny("editors only, open docs")
+          .build());
+      return documents;
+    }
+
+    private AuthorizationDecision evaluate(String policy, ResourceRef ref) {
+      auditSink.events.clear();
+      return new RequiresPolicyEvaluator().evaluate(
+          ctxForDocument(Optional.of(alice), ref, Map.of()), annotationFor(policy));
+    }
+
+    private static List<ResourceRef> contradictingClaims() {
+      return List.of(
+          new ResourceRef("document", "7", TenantId.of("globex")),
+          new ResourceRef("document", "7", TenantId.of("nobody")),
+          new ResourceRef("document", "7"));
+    }
+
+    @Test
+    @DisplayName("the archived document claimed for its own tenant is denied by the deny rule")
+    void ownTenantClaimIsDeniedByTheDenyRule() {
+      register(true);
+      for (String policy : List.of(EDIT, EDIT_RP)) {
+        AuthorizationDecision decision = evaluate(policy, new ResourceRef("document", "7", ACME));
+        assertEquals(new AuthorizationDecision.Forbidden(
+            "policy '" + policy + "' explicit-deny"), decision, policy);
+        assertEquals("Denied", auditSink.singlePolicyEvent().decision());
+      }
+    }
+
+    @Test
+    @DisplayName("another tenant, an invented tenant and DEFAULT: Forbidden(resource-tenant-mismatch), audited as Denied")
+    void contradictingClaimsAreRefused() {
+      register(true);
+      for (String policy : List.of(EDIT, EDIT_RP)) {
+        for (ResourceRef claim : contradictingClaims()) {
+          AuthorizationDecision decision = evaluate(policy, claim);
+          assertEquals(new AuthorizationDecision.Forbidden(
+                  RequiresPolicyEvaluator.REASON_RESOURCE_TENANT_MISMATCH), decision,
+              policy + " " + claim + ": up to 00.86.00 Granted, audited as Allowed");
+          PolicyEvaluated audit = auditSink.singlePolicyEvent();
+          assertEquals(policy, audit.policyName());
+          assertEquals("Denied", audit.decision());
+          assertEquals(RequiresPolicyEvaluator.REASON_RESOURCE_TENANT_MISMATCH, audit.reason());
+          assertFalse(audit.reason().contains("acme"), "the stored tenant is never named");
+          assertFalse(((AuthorizationDecision.Forbidden) decision).reason().contains("acme"));
+        }
+      }
+    }
+
+    @Test
+    @DisplayName("an unknown id: Forbidden(resource-not-found) before the policy runs")
+    void unknownIdIsRefused() {
+      register(true);
+      for (String policy : List.of(EDIT, EDIT_RP)) {
+        AuthorizationDecision decision = evaluate(policy, new ResourceRef("document", "99", ACME));
+        assertEquals(new AuthorizationDecision.Forbidden(
+            RequiresPolicyEvaluator.REASON_RESOURCE_NOT_FOUND), decision, policy);
+        assertEquals(RequiresPolicyEvaluator.REASON_RESOURCE_NOT_FOUND,
+            auditSink.singlePolicyEvent().reason());
+      }
+    }
+
+    @Test
+    @DisplayName("control: the open document of the own tenant is granted")
+    void openDocumentIsGranted() {
+      register(true);
+      for (String policy : List.of(EDIT, EDIT_RP, EDIT_ALLOW_FORM)) {
+        assertInstanceOf(AuthorizationDecision.Granted.class,
+            evaluate(policy, new ResourceRef("document", "8", ACME)), policy);
+      }
+    }
+
+    @Test
+    @DisplayName("control: a resolver without tenantOf - every claim is denied by the deny rule, as before")
+    void resolverWithoutTenantsKeepsTheDenyRule() {
+      register(false);
+      for (String policy : List.of(EDIT, EDIT_RP)) {
+        for (ResourceRef claim : contradictingClaims()) {
+          assertEquals(new AuthorizationDecision.Forbidden(
+              "policy '" + policy + "' explicit-deny"), evaluate(policy, claim), policy + " " + claim);
+        }
+      }
+    }
+
+    @Test
+    @DisplayName("control: the exclusion as an allow condition stays Forbidden for every contradicting claim")
+    void allowFormStaysForbidden() {
+      register(true);
+      for (ResourceRef claim : contradictingClaims()) {
+        assertInstanceOf(AuthorizationDecision.Forbidden.class, evaluate(EDIT_ALLOW_FORM, claim));
+      }
+      assertEquals(new AuthorizationDecision.Forbidden("editors only, open docs"),
+          evaluate(EDIT_ALLOW_FORM, new ResourceRef("document", "7", ACME)));
+    }
+
+    @Test
+    @DisplayName("one decision resolves the reference once for the tenant and once for the attributes")
+    void oneResolutionPerDecision() {
+      ArchiveDocuments documents = register(true);
+      Policy sameTenant = JCustosPolicies.sameTenant("docs.tenant");
+      registry.register(Policy.named("docs.many")
+          .denyIf(ResourcePredicates.resourceAttributeEquals("document", STATUS, ARCHIVED))
+          .denyIf(ResourcePredicates.ownerMatchesSubject("document", "ownerId").negate()
+              .and(ResourcePredicates.resourceAttributeEquals("document", STATUS, "LOCKED")))
+          .allowIf(ctx -> sameTenant.evaluate(ctx) instanceof PolicyDecision.Allowed)
+          .orIf(ResourcePredicates.resourceAttributeEquals("document", STATUS, "OPEN"))
+          .build());
+
+      evaluate("docs.many", new ResourceRef("document", "8", ACME));
+
+      assertEquals(2, documents.lookups.get(),
+          "resolveTenant and resolveAttributes once each; the predicates read the same result");
+    }
+
+    @Test
+    @DisplayName("a resolution the caller put into the attributes is replaced by the evaluator's own")
+    void forgedResolutionIsReplaced() {
+      register(true);
+      ResourceRef claim = new ResourceRef("document", "7", TenantId.of("globex"));
+      Map<String, Object> forged = Map.of(eu.jsentinel.jcustos.policy.api.ResourceResolution
+              .ATTRIBUTE_KEY, new eu.jsentinel.jcustos.policy.api.ResourceResolution.Resolved(
+          claim, Map.of(STATUS, "OPEN"), eu.jsentinel.jcustos.policy.spi.StoredTenant.notDeclared()));
+
+      AuthorizationDecision decision = new RequiresPolicyEvaluator().evaluate(
+          ctxForDocument(Optional.of(alice), claim, forged), annotationFor(EDIT_RP));
+
+      assertEquals(new AuthorizationDecision.Forbidden(
+          RequiresPolicyEvaluator.REASON_RESOURCE_TENANT_MISMATCH), decision);
+    }
   }
 
   @Test
