@@ -274,13 +274,16 @@ class LoginViewTest {
   }
 
   @Test
-  @DisplayName("remember-me checkbox is configured with id and starts non-indeterminate")
+  @DisplayName("remember-me checkbox is configured with id, starts non-indeterminate and hidden (ER44)")
   void rememberMeConfigured() throws Exception {
     TestLoginView view = new TestLoginView();
     Checkbox checkbox = field(view, "rememberMe", Checkbox.class);
 
     assertEquals(LoginView.CB_REMEMBER_ME_ID, checkbox.getId().orElseThrow());
     assertFalse(checkbox.isIndeterminate());
+    assertFalse(checkbox.isVisible(), "hidden unless offerRememberMe() answers true");
+    checkbox.setValue(true);
+    assertFalse(view.rememberMe(), "a checkbox that is not offered is never ticked");
   }
 
   @Test

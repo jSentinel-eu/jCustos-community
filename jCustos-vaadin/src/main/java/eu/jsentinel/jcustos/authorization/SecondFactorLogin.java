@@ -192,11 +192,41 @@ public final class SecondFactorLogin {
   public static Result<PendingSecondFactor, String> begin(String username,
                                                           Set<ProofMethod> factors,
                                                           Duration timeout) {
-    return begin(username, factors, timeout, Clock.systemUTC().instant());
+    return begin(username, factors, timeout, false, Clock.systemUTC().instant());
+  }
+
+  /**
+   * As {@link #begin(String, Set, Duration)}, and carries the user's wish to be remembered into
+   * the pending login (ER44). The wish is kept next to the subject, outside the
+   * {@link PendingSecondFactor} record; {@link SecondFactorView} reads it when the second factor
+   * completes the login and only then calls {@link SecondFactorView#onRememberMe}. A login that
+   * expires, is replaced or fails its second factor is never remembered.
+   *
+   * @param username   the user name as entered; non-null, may be empty
+   * @param factors    the methods that may complete the login; see
+   *                   {@link LoginContinuation.SecondFactorRequired}
+   * @param timeout    how long the state lives; positive, at most {@link #MAX_TIMEOUT}
+   * @param rememberMe {@code true} when the user asked to be remembered
+   *                   ({@link LoginView#rememberMe()})
+   * @return the pending state; failures as for {@link #begin(String, Set, Duration)}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Result<PendingSecondFactor, String> begin(String username,
+                                                          Set<ProofMethod> factors,
+                                                          Duration timeout,
+                                                          boolean rememberMe) {
+    return begin(username, factors, timeout, rememberMe, Clock.systemUTC().instant());
   }
 
   static Result<PendingSecondFactor, String> begin(String username, Set<ProofMethod> factors,
                                                    Duration timeout, Instant now) {
+    return begin(username, factors, timeout, false, now);
+  }
+
+  static Result<PendingSecondFactor, String> begin(String username, Set<ProofMethod> factors,
+                                                   Duration timeout, boolean rememberMe,
+                                                   Instant now) {
     Objects.requireNonNull(username, "username must not be null");
     Set<ProofMethod> offered = LoginContinuation.secondFactorsOf(factors);
     Objects.requireNonNull(timeout, "timeout must not be null");
@@ -218,7 +248,7 @@ public final class SecondFactorLogin {
     PendingSecondFactor state = new PendingSecondFactor(newLoginId(), bound.get().tenant(),
         bound.get().subject(), username, offered, now, now.plus(timeout), 0);
     Held held = new Held(state, subject.get(), currentTokenCredential().orElse(null),
-        sessionRefOf(session));
+        sessionRefOf(session), rememberMe);
     // a pending login of another tab is replaced; its adapters are refused with
     // PENDING_MISMATCH because they hold the replaced state
     store(session, held);
@@ -478,6 +508,36 @@ public final class SecondFactorLogin {
   }
 
   /**
+   * Whether the user asked to be remembered when {@code expected} began (ER44). Read by
+   * {@link SecondFactorView} right before it completes the login; the answer counts only when
+   * {@link #complete} then succeeds for the same state.
+   *
+   * @param expected the pending login the caller is about to complete; non-null
+   * @return {@code true} only when the session holds a valid pending login that is
+   *         {@code expected} and carries the wish
+   */
+  static boolean rememberMeRequested(PendingSecondFactor expected) {
+    return rememberMeRequested(expected, Clock.systemUTC().instant());
+  }
+
+  static boolean rememberMeRequested(PendingSecondFactor expected, Instant now) {
+    Objects.requireNonNull(expected, "expected must not be null");
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return false;
+    }
+    session.lock();
+    try {
+      return validHeld(session, now)
+          .filter(held -> held.state().isSameLoginAs(expected))
+          .map(Held::rememberMe)
+          .orElse(false);
+    } finally {
+      session.unlock();
+    }
+  }
+
+  /**
    * Removes the pending login from {@code session}. Never throws.
    *
    * @param session the session; {@code null} is a no-op
@@ -644,9 +704,11 @@ public final class SecondFactorLogin {
     private final Object subject;
     private final TokenCredential tokenCredential;
     private final String sessionRef;
+    // ER44: absent in a state serialised before 00.87.00, which reads as false
+    private final boolean rememberMe;
 
     Held(PendingSecondFactor state, Object subject, TokenCredential tokenCredential,
-         String sessionRef) {
+         String sessionRef, boolean rememberMe) {
       this.loginId = state.loginId();
       this.tenant = state.tenant().value();
       this.subjectId = state.subject().value();
@@ -658,6 +720,7 @@ public final class SecondFactorLogin {
       this.subject = Objects.requireNonNull(subject, "subject must not be null");
       this.tokenCredential = tokenCredential;
       this.sessionRef = sessionRef;
+      this.rememberMe = rememberMe;
     }
 
     PendingSecondFactor state() {
@@ -666,7 +729,7 @@ public final class SecondFactorLogin {
     }
 
     Held withState(PendingSecondFactor state) {
-      return new Held(state, subject, tokenCredential, sessionRef);
+      return new Held(state, subject, tokenCredential, sessionRef, rememberMe);
     }
 
     Object subject() {
@@ -679,6 +742,10 @@ public final class SecondFactorLogin {
 
     String sessionRef() {
       return sessionRef;
+    }
+
+    boolean rememberMe() {
+      return rememberMe;
     }
 
     @Override

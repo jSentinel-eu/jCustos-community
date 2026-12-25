@@ -44,6 +44,7 @@ import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryCodeService;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.RecoveryRedemption;
 import eu.jsentinel.jcustos.credential.webauthn.recovery.vaadin.RecoveryCodeSecondFactor;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.totp.vaadin.TotpSecondFactor;
 
 import java.io.Serial;
@@ -321,7 +322,8 @@ public abstract class SecondFactorView
   /**
    * Completes the login with a verified second factor through
    * {@link SecondFactorLogin#complete}, for the pending login this view shows: on success
-   * {@link #navigateToApp()}, otherwise {@link #reactOnSecondFactorRefused(String)}. Call it
+   * {@link #onRememberMe(SubjectId)} when the user asked to be remembered on the login form, then
+   * {@link #navigateToApp()}; otherwise {@link #reactOnSecondFactorRefused(String)}. Call it
    * only after the factor was verified against the account of the state that
    * {@link #factorComponent(ProofMethod, PendingSecondFactor)} received.
    *
@@ -333,11 +335,16 @@ public abstract class SecondFactorView
     Objects.requireNonNull(proof, "proof must not be null");
     PendingSecondFactor shown = pending;
     pending = null;
+    // ER44: read before complete() takes the state; it counts only if complete() succeeds
+    boolean rememberMeRequested = shown != null && SecondFactorLogin.rememberMeRequested(shown);
     Result<PendingSecondFactor, String> completed = shown == null
         ? Result.failure(SecondFactorLogin.NOT_PENDING)
         : SecondFactorLogin.complete(shown, proof, this::onSessionRotated);
     if (completed.isSuccess()) {
       logger().info("Login was completed with its second factor");
+      if (rememberMeRequested) {
+        LoginView.runRememberMeHook(completed.getOrThrow().subject(), this::onRememberMe);
+      }
       navigateToApp();
     } else {
       String code = completed.fold(ignored -> SecondFactorLogin.NOT_PENDING, failure -> failure);
@@ -436,6 +443,25 @@ public abstract class SecondFactorView
    */
   protected void reactOnSecondFactorRefused(String code) {
     navigateToLogin();
+  }
+
+  /**
+   * Called once when a login whose user ticked the remember-me checkbox of the login form
+   * ({@link LoginView#rememberMe()}) has been completed by its second factor (ER44): after the
+   * session id rotated and both proofs were recorded, right before {@link #navigateToApp()}. It
+   * is never called after the password step alone, nor for a factor that failed, a login that
+   * expired or one replaced by another tab. A view whose login form offers remember-me
+   * ({@link LoginView#offerRememberMe()}) implements it as {@link LoginView#onRememberMe(SubjectId)}
+   * does - typically both delegate to the same code. An exception is logged with its class only
+   * and does not undo the login. The default does nothing.
+   *
+   * @param subjectId the subject of the completed login ({@link PendingSecondFactor#subject()});
+   *                  non-null
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected void onRememberMe(SubjectId subjectId) {
+    // default: remember-me is not wired
   }
 
   /**

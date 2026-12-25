@@ -31,6 +31,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
 import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionPolicy;
@@ -57,12 +58,13 @@ import java.io.Serial;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.function.Consumer;
 
 
 /**
  * Abstract base class for login views.
  * <p>
- * Provides a pre-built login form with username, password, remember-me
+ * Provides a pre-built login form with username, password, an optional remember-me
  * checkbox, and sign-in / clear buttons. Subclasses implement the three
  * abstract methods to wire credential checking, navigation after login,
  * and error handling.
@@ -158,6 +160,17 @@ import java.time.LocalDateTime;
  * back and the user is asked to try again. Any other exception of {@link #checkCredentials()}
  * counts as a failed attempt and is answered exactly like wrong credentials, so a check that
  * can be made to throw cannot be used for unlimited guesses.
+ * <p>
+ * <strong>Remember me (ER44, 00.87.00, CWE-684).</strong> The remember-me checkbox is hidden
+ * unless {@link #offerRememberMe()} answers {@code true}; up to 00.86.00 it was always shown,
+ * although nothing read it, so the form promised a function the application did not have. A
+ * view that offers it implements {@link #onRememberMe(SubjectId)}, which the view calls once
+ * the login has fully completed - after the session id has rotated and the password proof was
+ * recorded, right before {@link #navigateToApp()} - and only when the user ticked the box
+ * ({@link #rememberMe()}). A login that waits for its second factor carries the wish into the
+ * {@link SecondFactorLogin} state; {@link SecondFactorView#onRememberMe(SubjectId)} is called
+ * once the second factor has completed it, never before. A failed, refused or undone login never
+ * reaches the hook.
  */
 public abstract class LoginView
     extends Composite<HorizontalLayout>
@@ -288,10 +301,12 @@ public abstract class LoginView
   /** Container for custom elements added via {@link #setCustomElements(Component)}. */
   private final Div customElements = new Div();
 
-  /** Remember-me checkbox. */
+  /** Remember-me checkbox; hidden unless {@link #offerRememberMe()} answers {@code true}. */
   private final Checkbox rememberMe = new Checkbox() {{
     setId(CB_REMEMBER_ME_ID);
     setIndeterminate(false);
+    // ER44 (CWE-684): never promise a function the application has not wired
+    setVisible(false);
   }};
 
   /** Sign-in button that triggers credential validation. */
@@ -332,6 +347,8 @@ public abstract class LoginView
     wrapper.add(card);
     wrapper.setSizeFull();
     applyTexts();
+    // asked on attach, not here: an override may read fields its constructor has not set yet
+    addAttachListener(event -> rememberMe.setVisible(rememberMeOffered()));
   }
 
   /**
@@ -401,6 +418,30 @@ public abstract class LoginView
     return password.getValue();
   }
 
+  /**
+   * Whether the user asked to be remembered: {@code true} only when the view offers the
+   * checkbox ({@link #offerRememberMe()}) and the user ticked it. A value the client sent for
+   * the hidden checkbox does not count.
+   *
+   * @return {@code true} when the remember-me checkbox is offered and ticked
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean rememberMe() {
+    return rememberMeOffered() && Boolean.TRUE.equals(rememberMe.getValue());
+  }
+
+  /** {@link #offerRememberMe()}, failing closed: an override that throws offers nothing. */
+  private boolean rememberMeOffered() {
+    try {
+      return offerRememberMe();
+    } catch (RuntimeException offerFailure) {
+      logger().warn("offerRememberMe failed with {}; the remember-me checkbox is not offered",
+          offerFailure.getClass().getName());
+      return false;
+    }
+  }
+
   private void validate() {
     try {
       attemptLogin();
@@ -411,6 +452,8 @@ public abstract class LoginView
   }
 
   private void attemptLogin() {
+    // ER44: the wish as it stood when the user signed in
+    final boolean rememberMeRequested = rememberMe();
     // JS-SEC-124 (CWE-307): the view owns the throttle protocol; null = opted out.
     final LoginAttemptPolicy policy = throttleLoginAttempts()
         ? JCustosServiceResolver.loginAttemptPolicy()
@@ -515,7 +558,7 @@ public abstract class LoginView
     Instant passwordVerifiedAt = Instant.now();
     switch (continuation()) {
       case LoginContinuation.SecondFactorRequired required -> {
-        deferToSecondFactor(required);
+        deferToSecondFactor(required, rememberMeRequested);
         return;
       }
       case LoginContinuation.Refused refused -> {
@@ -550,7 +593,31 @@ public abstract class LoginView
       return;
     }
     recordPasswordProof(passwordVerifiedAt);
+    if (rememberMeRequested) {
+      // ER44: only now is the login complete - rotated, confirmed, proof recorded
+      VaadinAuthenticationAssurance.boundSubject().ifPresentOrElse(
+          bound -> runRememberMeHook(bound.subject(), this::onRememberMe),
+          () -> logger().warn("The login asked to be remembered, but its subject id cannot be "
+              + "established; onRememberMe is not called"));
+    }
     navigateToApp();
+  }
+
+  /**
+   * Runs a remember-me hook after a completed login (ER44). A failing hook is logged with its
+   * class only - the message may carry token material - and never undoes the login.
+   *
+   * @param subjectId the subject of the completed login; non-null
+   * @param hook      {@link #onRememberMe(SubjectId)} or
+   *                  {@link SecondFactorView#onRememberMe(SubjectId)}; non-null
+   */
+  static void runRememberMeHook(SubjectId subjectId, Consumer<SubjectId> hook) {
+    try {
+      hook.accept(subjectId);
+    } catch (RuntimeException hookFailure) {
+      HasLogger.staticLogger().warn("onRememberMe failed with {}; the login stands without being "
+          + "remembered", hookFailure.getClass().getName());
+    }
   }
 
   /**
@@ -596,10 +663,12 @@ public abstract class LoginView
    * check bound leaves the session again - and navigates to the second-factor view. A pending
    * login that cannot be set up undoes the login.
    */
-  private void deferToSecondFactor(LoginContinuation.SecondFactorRequired required) {
+  private void deferToSecondFactor(LoginContinuation.SecondFactorRequired required,
+                                   boolean rememberMeRequested) {
     Result<PendingSecondFactor, String> pending;
     try {
-      pending = SecondFactorLogin.begin(username(), required.factors(), secondFactorTimeout());
+      pending = SecondFactorLogin.begin(username(), required.factors(), secondFactorTimeout(),
+          rememberMeRequested);
     } catch (RuntimeException beginFailure) {
       logger().warn("The login could not wait for its second factor: {}",
           beginFailure.getClass().getName());
@@ -788,6 +857,46 @@ public abstract class LoginView
   }
 
   /**
+   * Whether the form offers the remember-me checkbox (ER44, CWE-684). The default is
+   * {@code false}: the checkbox stays hidden and {@link #rememberMe()} answers {@code false}, so
+   * the form never promises a function the application has not wired. Override it to return
+   * {@code true} only together with {@link #onRememberMe(SubjectId)} - and, when logins may wait
+   * for a second factor, {@link SecondFactorView#onRememberMe(SubjectId)}. The view asks when it
+   * is attached and again at every login; an override that throws offers nothing.
+   *
+   * @return {@code true} to show the remember-me checkbox
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected boolean offerRememberMe() {
+    return false;
+  }
+
+  /**
+   * Called once when a login the user asked to be remembered ({@link #rememberMe()}) has fully
+   * completed without a second factor (ER44): after the {@link LoginAttemptPolicy} confirmed it,
+   * the session id rotated and the password proof was recorded, right before
+   * {@link #navigateToApp()}. A failed, refused or undone login never reaches it; a login that
+   * waits for its second factor calls {@link SecondFactorView#onRememberMe(SubjectId)} instead,
+   * once the second factor has completed it. The default does nothing.
+   * <p>
+   * An implementation issues the token with
+   * {@code StoreBackedRememberMeService.issue(subjectId, ttl)} on a service built with
+   * {@code withSignInGate(...)} (SB08), so a locked or disabled account cannot sign in with an
+   * older token, and sets it as a cookie with {@code HttpOnly}, {@code Secure} and
+   * {@code SameSite=Strict} (or {@code Lax}). The plain token is never logged. An exception is
+   * logged with its class only and does not undo the login.
+   *
+   * @param subjectId the subject of the completed login, as the registered
+   *                  {@code SubjectIdResolver} names it; non-null
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected void onRememberMe(SubjectId subjectId) {
+    // default: remember-me is not wired
+  }
+
+  /**
    * Whether this view consults the {@link LoginAttemptPolicy} around
    * {@link #checkCredentials()} (JS-SEC-124, CWE-307). The default is {@code true}.
    * <p>
@@ -887,7 +996,7 @@ public abstract class LoginView
 
   /**
    * Adds a custom UI component to the login form (below the password
-   * field and above the remember-me checkbox).
+   * field and above the remember-me checkbox, when it is offered).
    *
    * @param component the component to add
    */

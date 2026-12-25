@@ -247,6 +247,15 @@ deploy.
 | Not part of this change (ER35-D1, option b) | `PermissionGuard`, `SecuredVisibility`, `SecureRouteEvaluator` and `SubjectPredicates` still compare exactly; they are handled by their own items (SL023, SL025, SC063). |
 | Tests | `MatcherParityTest` (`jCustos-core`) holds `@RequiresPermission`, `@RequiresAnyPermission`, a concrete `PermissionBasedAccessEvaluator`, `OperationVisibilityService` and `JCustosEnforcer` to the same answer for granted `{doc:*}` and required `doc:read`, for `docs:read`, for an exact grant and for an empty subject, and `@RequiresRole`, `OperationVisibilityService` and `JCustosEnforcer` for `StaticRoleHierarchy` `ADMIN -> EDITOR` in both directions. `OperationVisibilityServiceTest`, `PermissionBasedAccessEvaluatorTest` and `RoleMatcherContainsAllImpliedTest` cover the ALL/ANY semantics, the fail-closed paths and the late lookup of the hierarchy. |
 
+### The remember-me checkbox of the login view is offered explicitly (ER44, decision ER44-D1)
+
+| Area | Change |
+|---|---|
+| `LoginView` remember-me checkbox (CWE-684), visible change | The checkbox is hidden unless the view overrides `offerRememberMe()` to answer `true` (ER44-D1, option a). Until now it was always shown, but nothing read it: the form promised a function that did not exist. The field, `CB_REMEMBER_ME_ID` and `KEY_REMEMBER_ME` stay. The view asks `offerRememberMe()` when it is attached and again at every login; an override that throws offers nothing. |
+| `LoginView.rememberMe()`, `offerRememberMe()`, `onRememberMe(SubjectId)` (new, experimental) | `rememberMe()` answers `true` only when the checkbox is offered and ticked; a value sent for the hidden checkbox does not count. `onRememberMe(SubjectId)` is called once with the id of the `SubjectIdResolver` when such a login has fully completed - after the `LoginAttemptPolicy` confirmed it, the session id rotated and the password proof was recorded, right before `navigateToApp()`. Wrong credentials, a lockout before or after the check, a refused continuation and a session id that cannot be rotated never reach it. An exception of the hook is logged with its class only and does not undo the login. The Javadoc recommends `StoreBackedRememberMeService` with `withSignInGate(...)` (SB08) and an `HttpOnly`, `Secure`, `SameSite` cookie. |
+| Second factor | A login that waits for its second factor carries the wish in the `SecondFactorLogin` state, next to the subject and outside the `PendingSecondFactor` record. `SecondFactorView.onRememberMe(SubjectId)` (new, experimental) is called once the second factor has completed the login, before its `navigateToApp()` - never after the password step alone, nor for a failed, expired or replaced login. `SecondFactorLogin.begin(username, factors, timeout, rememberMe)` (new, experimental) carries the wish for a form that does not extend `LoginView`; the three-argument `begin` carries none. A pending login serialised before 00.87.00 reads as not remembered. |
+| Tests | `LoginViewRememberMeBrowserlessTest` covers the hidden and the offered checkbox, a throwing `offerRememberMe`, the hook once with the resolver id after the rotation and before `navigateToApp`, no hook without the tick, on wrong credentials, a lockout before and after the check, a refused continuation and a failed rotation, a throwing hook that leaves the login completed, and on the second-factor path no hook after the password step, the second-factor view's hook once after the factor, no hook for a failed factor or without the tick, and a wish that stays with its own pending login. `LoginViewTest.rememberMeConfigured` asserts the hidden default; `LoginViewTranslationBrowserlessTest` offers the checkbox to check its label. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -285,6 +294,7 @@ maintainer's confirmation:
 | ER37-D1 (`bf2cf05c`) | Is `InMemoryJtiStore.DEFAULT_MAX_ENTRIES` removed in 00.87.00 or deprecated first? | (a) Deprecated for removal, as an alias of `CapacityBound.DEFAULT_MAX_ENTRIES` |
 | ER34-D1 (`63869c03`) | Does the tenant (`AuditEnvelope.tenant`) reach the audit line within ER34? | (a) No, a separate item (ER34-F); ER34 changes no public signature |
 | ER35-D1 (`73754fdb`) | Are the other exact matchers (`PermissionGuard`, `SecuredVisibility`, `SecureRouteEvaluator`, `SubjectPredicates`) aligned within ER35? | (b) No, they keep their own items SL023, SL025 and SC063 |
+| ER44-D1 (`5a377147`) | Is the unwired remember-me checkbox of `LoginView` hidden behind a hook, or removed? | (a) Hidden by default, offered with `offerRememberMe()` and wired through `onRememberMe(SubjectId)`; the public constants stay |
 
 ## Upgrading
 
@@ -526,3 +536,13 @@ deploying, check:
   attempted login name from an authenticated subject by `type=`. Parsers that depend on the
   position of `scope=` in `RateLimitExceeded` must read it by key. Java code is not affected:
   the events, `AuditQuery` and its answers, and the public signatures are unchanged.
+- **Remember-me checkbox of the login view (ER44), visible change.** The checkbox of `LoginView` is
+  no longer shown by default; it never had an effect. Nothing changes for logins. An application
+  that wants to offer remember-me overrides `offerRememberMe()` to answer `true` and implements
+  `onRememberMe(SubjectId)` - and, when logins may need a second factor,
+  `SecondFactorView.onRememberMe(SubjectId)` - for example by issuing a token with
+  `StoreBackedRememberMeService.issue(...)` on a service built with `withSignInGate(...)` and
+  setting it as an `HttpOnly`, `Secure`, `SameSite` cookie. UI tests that look the checkbox up by
+  `CB_REMEMBER_ME_ID` as a visible component must offer it first. The public signatures are
+  unchanged; `rememberMe()`, `offerRememberMe()`, the two `onRememberMe` hooks and the
+  four-argument `SecondFactorLogin.begin` are additions.

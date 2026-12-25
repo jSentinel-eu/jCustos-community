@@ -141,9 +141,16 @@ class LoginViewTranslationBrowserlessTest extends BrowserlessTest {
         $view(Button.class).id(LoginView.BTN_CANCEL_ID).getText());
   }
 
-  /** An application's login view that leaves every text to the base class. */
+  /**
+   * An application's login view that leaves every text to the base class. It offers remember-me,
+   * so the checkbox and its label are shown (hidden by default since 00.87.00, ER44).
+   */
   @Route("test/i18n-login")
   public static class PlainLoginView extends LoginView {
+    @Override protected boolean offerRememberMe() {
+      return true;
+    }
+
     @Override public boolean checkCredentials() {
       return false;
     }

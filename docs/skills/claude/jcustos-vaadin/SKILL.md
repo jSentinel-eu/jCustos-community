@@ -873,7 +873,7 @@ project is the security-for-flow reactor itself, swap to
   | `jcustos.login.username.placeholder` | Enter your username |
   | `jcustos.login.password.label` | Password |
   | `jcustos.login.password.placeholder` | Enter your password |
-  | `jcustos.login.remember-me` | Remember me |
+  | `jcustos.login.remember-me` | Remember me (checkbox hidden unless `offerRememberMe()` answers `true`, 00.87.00) |
   | `jcustos.login.sign-in` | Sign In |
   | `jcustos.login.clear` | Clear |
 

@@ -339,7 +339,7 @@ English text of 00.84.00, so an application without translations sees no change.
 | `jcustos.login.username.placeholder` | Enter your username | placeholder of the username field |
 | `jcustos.login.password.label` | Password | label of the password field |
 | `jcustos.login.password.placeholder` | Enter your password | placeholder of the password field |
-| `jcustos.login.remember-me` | Remember me | the remember-me checkbox |
+| `jcustos.login.remember-me` | Remember me | the remember-me checkbox - hidden unless the view overrides `offerRememberMe()` (since 00.87.00) and wires `onRememberMe(SubjectId)` |
 | `jcustos.login.sign-in` | Sign In | the sign-in button |
 | `jcustos.login.clear` | Clear | the button that empties the fields |
 | `jcustos.logout.confirmation.message` | Do you want to sign out? | text above the confirmation button of the OIDC logout route |
