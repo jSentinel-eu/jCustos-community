@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.credential.webauthn.requirement;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.HeldSecondFactors;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
@@ -28,9 +29,16 @@ import eu.jsentinel.jcustos.logout.SubjectId;
  * (Architecture-WebAuthn 3.3, 6.4 of 00.86.00). {@link StoreSecondFactorInventorySource} is the
  * implementation over the jCustos stores.
  *
- * <p>An implementation counts only keys that are active and match the rule's key class today. It
- * may throw when its store fails; the callers in this package then treat the account as holding
+ * <p>{@link #inventoryOf} counts only keys that are active and match the rule's key class today.
+ * It may throw when its store fails; the callers in this package then treat the account as holding
  * nothing (fail closed).</p>
+ *
+ * <p>{@link #heldFactors} (00.87.00, SC001) is the view without the rule: every active key and the
+ * TOTP credential. The login decision needs it to tell an account without any second factor from
+ * one whose factors the rule no longer accepts. Its {@code default} cannot tell and answers
+ * {@link HeldSecondFactors#assumedHeld()}: a source that does not override it never lets an
+ * account fall back to the password alone, but loses the enrolment case for accounts without a
+ * factor as well.</p>
  *
  * @since 00.86.00
  */
@@ -48,4 +56,22 @@ public interface SecondFactorInventorySource {
    */
   SecondFactorInventory inventoryOf(TenantId tenant, SubjectId subject,
                                     EffectiveSecurityKeyRule rule);
+
+  /**
+   * Every second factor the account holds, whatever its rule accepts: active keys of any key
+   * class and an active TOTP credential. May throw when a store fails; the caller then fails
+   * closed.
+   *
+   * <p>The {@code default} answers {@link HeldSecondFactors#assumedHeld()} (fail closed). An
+   * implementation that can read its stores should override it.</p>
+   *
+   * @param tenant  the tenant; non-null
+   * @param subject the account; non-null
+   * @return what the account holds, never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default HeldSecondFactors heldFactors(TenantId tenant, SubjectId subject) {
+    return HeldSecondFactors.assumedHeld();
+  }
 }

@@ -334,6 +334,17 @@ deploy.
 | Translation keys (new, experimental) | `SessionManagementView.KEY_TITLE` (`jcustos.sessions.title`), `KEY_DESCRIPTION`, `KEY_COLUMN_TENANT`, `KEY_COLUMN_SUBJECT`, `KEY_COLUMN_SESSION_ID`, `KEY_COLUMN_STATUS`, `KEY_COLUMN_CREATED_AT`, `KEY_COLUMN_LAST_ACTIVITY`, `KEY_COLUMN_VERSION`, `KEY_COLUMN_ACTION` (`jcustos.sessions.column.*`), `KEY_REVOKE` (`jcustos.sessions.revoke`) and `KEY_STATUS_PREFIX` (`jcustos.sessions.status.` followed by `active`, `expired` or `revoked`). None takes a parameter. The table of keys and fallbacks is in `docs/dx/5-minute-setup-vaadin.md`. |
 | Tests | `SessionManagementViewBrowserlessTest` shows the German heading, explanation, headers, status names and Revoke caption over Vaadin's `DefaultI18NProvider` and the test bundles, the English fallback for every key the French bundle leaves out, the switch to German and back through `UI.setLocale` after the view is shown, and the documented key names; the existing English assertions now run under an explicit English UI. Without the change the tests do not compile. |
 
+### The Vaadin sign-in no longer drops a held second factor (SC001, decision SC001-D1)
+
+| Area | Change |
+|---|---|
+| `LoginContinuation.forAccount` (`jCustos-vaadin`, CWE-308, CWE-287) | An account that holds a second factor its merged security-key rule does not accept after the password is now refused with the new code `second-factor/held-factor-not-accepted` (`LoginContinuation.HELD_FACTOR_NOT_ACCEPTED`) instead of completing with the password alone (SC001-D1, option b). Typical cases: an account protected by TOTP or a synced passkey receives a role with a hardware requirement (`RoleSecurityKeyRule.required`), a tightened AAGUID allow list or a `DeviceBound` key class no longer recognises its key, or the merged rule is passwordless. Until now such an account answered `Complete`: its enrolled factor was silently switched off at the Vaadin sign-in, and every role without a requirement was usable with the password alone. `LoginView` audits the refusal as `LoginFailed` with `Login refused after the credential check: second-factor/held-factor-not-accepted`. `Complete` remains for a `DISABLED` rule and for an account that holds no second factor at all (the enrolment case); the roles with a requirement stay withheld then, as before. |
+| `forAccount(rule, inventory, held, view)` (new, experimental) | The decision with every held factor passed in. The former `forAccount(rule, inventory, view)` is deprecated: it cannot tell the enrolment case from a held but unaccepted factor and now fails closed - an account without an accepted factor is refused, never let in. |
+| `SecondFactorInventorySource.heldFactors(tenant, subject)` (new, experimental, `jCustos-core`) | Every second factor the account holds, whatever the rule accepts. `StoreSecondFactorInventorySource` counts the active keys of its RP ID of any key class and the TOTP credential. The `default` answers `HeldSecondFactors.assumedHeld()` (fail closed), so a source that only implements `inventoryOf` - a lambda, for instance - never lets an account fall back to the password. A `heldFactors` that throws or answers `null` refuses the login with `second-factor/undecidable`. `inventoryOf` and `SecondFactorInventory` are unchanged; role withholding, the requirement tracker, TOTP removal and the authorisation server keep their rule-filtered count. |
+| `HeldSecondFactors` (new, experimental, `jCustos-core`) | Record of the active keys and the TOTP flag, with `none()`, `assumedHeld()` and `holdsAny()`. |
+| Not part of this change | Asking for the held factor as an interim proof (option a of SC001-D1) would need TOTP and the key ceremony to accept factors a hardware rule refuses; it is not implemented. The expiry of the enrolment period at the sign-in is item SC004, the role hierarchy at the sign-in item SC094, the fresh password proof for key registration item SC049. |
+| Tests | `LoginContinuationTest` drives the real evaluator and the real `StoreSecondFactorInventorySource` over in-memory stores with synthetic accounts: TOTP under `{USER, ADMIN}`, a synced passkey and a device-bound key of another model under `{USER, ADMIN}` and two keys under a passwordless rule are refused; an account without a factor still completes; the controls `{USER}` and `{USER, EDITOR}` still ask for TOTP; a lambda source, a throwing and a `null` `heldFactors` fail closed; the deprecated overload refuses. The table row `{ADMIN}, no key, TOTP`, which expected `Complete`, now expects the refusal. `LoginViewSecondFactorBrowserlessTest` signs carol (TOTP, `ADMIN` with a hardware requirement) in with the password alone: the application is not reached, no subject stays bound, no proof is recorded and `LoginFailed` names the code; dave (no factor, `ADMIN`) still signs in to enrol. `StoreSecondFactorInventorySourceTest` covers `heldFactors` and its fail-closed default. Without the change the tests do not compile; under the former decision the refusal cases answer `Complete`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -379,6 +390,7 @@ maintainer's confirmation:
 | ER59-D1 (`a682bbcd`) | Must both reflection canonicalisers produce byte-identical documents, or byte-identical leaves? | (a) Identical leaves through `CanonicalLeafRenderer`; each keeps its framing, so payload 1, payload 2 and event payloads stay byte-stable |
 | ER59-D2 (`339cd91c`) | What does the publish pipeline do with a request correlation id longer than its field bound? | (a) A random id, as outside a request; the event is published and leaves no sequence hole |
 | ER47-D1 (`84154667`) | Is `AbstractJCustosBootstrap` split into `ConfigurationApplier` classes within ER47? | (b) No; ER47 delivers the typed findings, the gate table and the tests, the split follows as an item of its own |
+| SC001-D1 (`13ed81b0`) | How does the Vaadin sign-in answer when the account holds a second factor its merged rule does not accept? | (b) Refuse with `second-factor/held-factor-not-accepted`; the held factor is not asked for as an interim proof, so no check of TOTP or the key ceremony is relaxed |
 
 ## Upgrading
 
@@ -690,3 +702,19 @@ deploying, check:
   components through reflection or deconstructs the former record pattern
   `PasswordPolicyResult(boolean valid, String reason)` has to switch to the two cases. Policies
   that return `ok()` and `violation(...)` and callers that only use `valid()` see no change.
+- **Vaadin sign-in with a held but unaccepted second factor (SC001), behaviour change.** An
+  application that answers `LoginView.afterCredentialsVerified()` with
+  `LoginContinuation.forAccount(evaluator, inventorySource, ...)` now refuses an account that
+  holds a TOTP credential or a key its merged rule does not accept - after it received a role
+  with a hardware requirement, after a tightened allow list, or under a passwordless rule -
+  instead of letting it in with the password alone. Such a person cannot sign in at the Vaadin
+  login until a compliant key is enrolled through an enrolment link issued by an administrator,
+  or the role is taken back; check the `LoginFailed` events with
+  `second-factor/held-factor-not-accepted` after the upgrade. Accounts without any second factor
+  still sign in to enrol. A custom `SecondFactorInventorySource` must override the new
+  `heldFactors(tenant, subject)`: without it every account counts as holding a factor, so an
+  account without an accepted factor - the enrolment case included - is refused.
+  `StoreSecondFactorInventorySource` overrides it. `forAccount(rule, inventory, view)` is
+  deprecated and fails closed in the same way; call
+  `forAccount(rule, inventory, heldFactors, view)` instead. Installations whose `LoginView` does
+  not call `forAccount` (the default of `VaadinSecurity.bootstrap()`) see no change.

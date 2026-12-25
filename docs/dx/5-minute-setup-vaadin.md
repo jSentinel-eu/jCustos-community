@@ -412,6 +412,18 @@ public final class MySecondFactorView extends SecondFactorView {
 }
 ```
 
+Pass a `StoreSecondFactorInventorySource` (or `WebAuthnServices.inventory()`) as
+`inventorySource`. `forAccount` asks for the factors the merged rule accepts and the account
+holds. An account that holds no second factor at all completes with the password, so that it can
+enrol during the enrolment period; its roles with a requirement stay withheld. Since 00.87.00
+(SC001) an account that holds a second factor the rule does not accept - a TOTP credential or a
+synced passkey after it received a role with a hardware requirement, a key outside a tightened
+allow list, any factor under a passwordless rule - is refused with
+`second-factor/held-factor-not-accepted`; it is never let in with the password alone. Restore its
+access with an enrolment link for a compliant key, or by taking the role back. A custom
+`SecondFactorInventorySource` must override `heldFactors(tenant, subject)`: the default treats
+every account as holding a factor, which refuses the enrolment case as well.
+
 A factor adapter verifies the factor against `pending.subject()` of the state it was handed
 and then calls `completeLogin(proof)`, or `reportFailedFactor(factor, failureCode)` after a
 failed attempt. The view passes that same state on to `SecondFactorLogin`: if another tab of the

@@ -815,7 +815,14 @@ password", in this order, and keep these rules:
 - **The second-factor view** is a `SecondFactorView` subclass with
   `@Route("second-factor")` and, under deny-by-default, `@PublicRoute`;
   it grants nothing. `MyLoginView` answers
-  `afterCredentialsVerified()` with `LoginContinuation.forAccount(...)`.
+  `afterCredentialsVerified()` with `LoginContinuation.forAccount(...)`
+  and passes a `StoreSecondFactorInventorySource` (it overrides
+  `heldFactors`). An account that holds a second factor the merged rule
+  does not accept is refused with `second-factor/held-factor-not-accepted`
+  (00.87.00, SC001) - never let in with the password alone; only an
+  account without any second factor completes to enrol. A custom
+  inventory source must override `heldFactors(tenant, subject)`, or every
+  account counts as holding a factor and the enrolment case is refused.
 - **Texts** of the library views come through the application's
   `I18NProvider` (`jcustos.webauthn.*`, `jcustos.totp.*`); the English and
   German tables are in the setup guide.

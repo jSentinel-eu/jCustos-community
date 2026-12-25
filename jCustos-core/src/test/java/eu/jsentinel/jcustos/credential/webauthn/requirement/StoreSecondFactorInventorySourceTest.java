@@ -19,8 +19,10 @@ package eu.jsentinel.jcustos.credential.webauthn.requirement;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
 import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
+import eu.jsentinel.jcustos.credential.webauthn.policy.HeldSecondFactors;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
+import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -42,6 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * S5c (00.86.00): which keys count for a rule's key class (Architecture-WebAuthn 4.2, 6.4).
+ * SC001 (00.87.00): the view of every held factor, without the rule.
  */
 @DisplayName("StoreSecondFactorInventorySource - compliant keys and TOTP (S5c)")
 class StoreSecondFactorInventorySourceTest {
@@ -108,5 +111,47 @@ class StoreSecondFactorInventorySourceTest {
     assertThrows(NullPointerException.class,
         () -> new StoreSecondFactorInventorySource(f.keys, RP_ID, null));
     assertThrows(NullPointerException.class, () -> f.inventory.inventoryOf(TENANT, ALICE, null));
+  }
+
+  @Test
+  @DisplayName("SC001: heldFactors counts every active key and the TOTP credential, whatever a rule accepts")
+  void heldFactors_ignoreTheRule() {
+    RequirementFixture f = new RequirementFixture();
+    f.registerSyncedPasskey();
+    f.register(false, Optional.of(OTHER_MODEL), AttestationTrust.TRUSTED_ANCHOR);
+    WebAuthnCredentialRecord revoked = f.registerHardwareKey();
+    f.keys.update(revoked, revoked.withStatus(KeyStatus.REVOKED)).getOrThrow();
+    f.activateTotp();
+
+    assertEquals(new SecondFactorInventory(0, false), f.inventory.inventoryOf(TENANT, ALICE,
+        f.evaluator.effectiveRule(Set.of(OFFICE)).getOrThrow()),
+        "the hardware rule accepts none of them");
+    assertEquals(new HeldSecondFactors(2, true), f.inventory.heldFactors(TENANT, ALICE),
+        "the synced passkey and the key of another model are held; the revoked key is not");
+    assertTrue(f.inventory.heldFactors(TENANT, ALICE).holdsAny());
+    assertEquals(new HeldSecondFactors(2, false),
+        new StoreSecondFactorInventorySource(f.keys, RP_ID).heldFactors(TENANT, ALICE),
+        "without a TOTP store");
+    assertEquals(new HeldSecondFactors(0, true),
+        new StoreSecondFactorInventorySource(f.keys, "other.example.com", f.totp)
+            .heldFactors(TENANT, ALICE), "keys per RP ID");
+    assertEquals(HeldSecondFactors.none(),
+        f.inventory.heldFactors(TENANT, SubjectId.of("dave")), "an account without a factor");
+    assertFalse(HeldSecondFactors.none().holdsAny());
+    assertThrows(NullPointerException.class, () -> f.inventory.heldFactors(TENANT, null));
+    assertThrows(NullPointerException.class, () -> f.inventory.heldFactors(null, ALICE));
+  }
+
+  @Test
+  @DisplayName("SC001: a source that does not override heldFactors fails closed - the account is assumed to hold a factor")
+  void heldFactors_defaultFailsClosed() {
+    SecondFactorInventorySource onlyTheRuleView =
+        (tenant, subject, rule) -> new SecondFactorInventory(0, false);
+
+    HeldSecondFactors held = onlyTheRuleView.heldFactors(TENANT, ALICE);
+
+    assertEquals(HeldSecondFactors.assumedHeld(), held);
+    assertTrue(held.holdsAny());
+    assertThrows(IllegalArgumentException.class, () -> new HeldSecondFactors(-1, false));
   }
 }

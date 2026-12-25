@@ -24,10 +24,12 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.HeldSecondFactors;
 import eu.jsentinel.jcustos.credential.webauthn.policy.PolicyConflict;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
+import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
@@ -55,8 +57,8 @@ import java.util.Set;
  * </ul>
  *
  * <p>The type is neutral: {@code LoginView} knows nothing of security keys or TOTP. The helpers
- * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, Class)} and
- * {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
+ * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors, Class)}
+ * and {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
  * SubjectId, Set, Class)} translate the security-key policy of 00.86.00 into an answer.</p>
  *
  * @since 00.86.00
@@ -76,6 +78,18 @@ public sealed interface LoginContinuation {
    * account could not be read: the login fails closed.
    */
   String SECOND_FACTOR_UNDECIDABLE = "second-factor/undecidable";
+
+  /**
+   * Code of {@link Refused} when the account holds a second factor, but none its effective rule
+   * accepts after the password - for instance a TOTP credential or a synced passkey after the
+   * account received a role with a hardware requirement, a key outside a tightened allow list, or
+   * any factor under a passwordless rule (SC001, 00.87.00). The login fails closed instead of
+   * dropping the enrolled factor; an administrator restores access with an enrolment link or by
+   * adjusting the roles.
+   *
+   * @since 00.87.00
+   */
+  String HELD_FACTOR_NOT_ACCEPTED = "second-factor/held-factor-not-accepted";
 
   /**
    * Code of {@link Refused} when {@link LoginView#afterCredentialsVerified()} threw or answered
@@ -168,33 +182,47 @@ public sealed interface LoginContinuation {
   }
 
   /**
-   * The answer for an account under the security-key policy of 00.86.00.
+   * The answer for an account under the security-key policy of 00.86.00, as amended by SC001
+   * (00.87.00).
    * <ul>
-   *   <li>A {@link eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement#DISABLED
-   *       DISABLED} rule: {@link Complete}.</li>
+   *   <li>A {@link SecurityKeyRequirement#DISABLED DISABLED} rule: {@link Complete}.</li>
    *   <li>Otherwise the factors the rule accepts after the password <em>and</em> the account
    *       holds: {@link ProofMethod#SECURITY_KEY} with at least one compliant active key,
    *       {@link ProofMethod#TOTP} with an active TOTP credential; when the rule allows
    *       recovery codes, {@link ProofMethod#RECOVERY_CODE} as well. A rule that is only
    *       {@code OPTIONAL} asks for a factor the account enrolled, too.</li>
-   *   <li>An account that holds none of the accepted factors completes with the password
+   *   <li>An account that holds none of the accepted factors <em>and no other second factor
+   *       either</em> ({@code held} reports nothing) completes with the password
    *       ({@link Complete}): during the enrolment period it must be able to sign in and
    *       enrol. The roles that brought a requirement stay withheld then
    *       ({@code WithholdingAuthorizationService}, S5c), because the session holds no proof
    *       of a second factor.</li>
+   *   <li>An account that holds a second factor the rule does not accept - a TOTP credential
+   *       under a hardware requirement, a key outside the rule's key class or allow list, any
+   *       factor under a passwordless rule - is {@link Refused} with
+   *       {@value #HELD_FACTOR_NOT_ACCEPTED}. The enrolled factor is never silently dropped in
+   *       favour of the password alone.</li>
    * </ul>
    *
    * @param rule      the account's effective rule; non-null
-   * @param inventory what the account holds; non-null
+   * @param inventory what the account holds of the factors the rule accepts; non-null
+   * @param held      every second factor the account holds, whatever the rule accepts; non-null
    * @param view      the route of the second-factor view; non-null
    * @return the continuation; never {@code null}
+   * @since 00.87.00
    */
+  @ExperimentalJCustosApi
   static LoginContinuation forAccount(EffectiveSecurityKeyRule rule,
                                       SecondFactorInventory inventory,
+                                      HeldSecondFactors held,
                                       Class<? extends Component> view) {
     Objects.requireNonNull(rule, "rule must not be null");
     Objects.requireNonNull(inventory, "inventory must not be null");
+    Objects.requireNonNull(held, "held must not be null");
     Objects.requireNonNull(view, "view must not be null");
+    if (rule.requirement() == SecurityKeyRequirement.DISABLED) {
+      return complete();
+    }
     Set<ProofMethod> usable = EnumSet.noneOf(ProofMethod.class);
     if (rule.acceptsSecondFactor(SecondFactorKind.SECURITY_KEY)
         && inventory.compliantActiveKeys() > 0) {
@@ -204,7 +232,7 @@ public sealed interface LoginContinuation {
       usable.add(ProofMethod.TOTP);
     }
     if (usable.isEmpty()) {
-      return complete();
+      return held.holdsAny() ? refused(HELD_FACTOR_NOT_ACCEPTED) : complete();
     }
     if (rule.recoveryCodesAllowed()) {
       usable.add(ProofMethod.RECOVERY_CODE);
@@ -213,13 +241,46 @@ public sealed interface LoginContinuation {
   }
 
   /**
-   * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, Class)} with the rule
-   * merged from the account's roles and the inventory read from {@code inventory}. Fails
-   * closed: roles whose rules cannot be merged answer {@link Refused} with the conflict's code
-   * ({@code webauthn/policy-conflict} or {@code totp/policy-conflict}); an evaluator or an
-   * inventory source that throws answers {@link Refused} with
-   * {@value #SECOND_FACTOR_UNDECIDABLE} - an account that may have enrolled a factor must not
-   * sign in without it because its store failed.
+   * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors, Class)}
+   * without the view of every held factor. It cannot tell an account without a second factor
+   * from one whose factors the rule no longer accepts, so it fails closed and treats the
+   * account as holding one ({@link HeldSecondFactors#assumedHeld()}): when no accepted factor is
+   * held the answer is {@link Refused} with {@value #HELD_FACTOR_NOT_ACCEPTED}, never
+   * {@link Complete} (SC001, 00.87.00 - before, this case completed with the password alone).
+   *
+   * @param rule      the account's effective rule; non-null
+   * @param inventory what the account holds of the factors the rule accepts; non-null
+   * @param view      the route of the second-factor view; non-null
+   * @return the continuation; never {@code null}
+   * @deprecated since 00.87.00: pass what the account holds with
+   *     {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors,
+   *     Class)}, or use
+   *     {@link #forAccount(SecurityKeyPolicyEvaluator, SecondFactorInventorySource, TenantId,
+   *     SubjectId, Set, Class)}
+   */
+  @Deprecated(since = "00.87.00")
+  static LoginContinuation forAccount(EffectiveSecurityKeyRule rule,
+                                      SecondFactorInventory inventory,
+                                      Class<? extends Component> view) {
+    return forAccount(rule, inventory, HeldSecondFactors.assumedHeld(), view);
+  }
+
+  /**
+   * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors, Class)}
+   * with the rule merged from the account's roles, the inventory read from {@code inventory}
+   * with {@link SecondFactorInventorySource#inventoryOf} and every held factor read with
+   * {@link SecondFactorInventorySource#heldFactors}. Fails closed: roles whose rules cannot be
+   * merged answer {@link Refused} with the conflict's code ({@code webauthn/policy-conflict} or
+   * {@code totp/policy-conflict}); an evaluator or an inventory source that throws or answers
+   * {@code null} answers {@link Refused} with {@value #SECOND_FACTOR_UNDECIDABLE} - an account
+   * that may have enrolled a factor must not sign in without it because its store failed. An
+   * account that holds a second factor the merged rule does not accept answers {@link Refused}
+   * with {@value #HELD_FACTOR_NOT_ACCEPTED}.
+   *
+   * <p>A source that does not override {@link SecondFactorInventorySource#heldFactors} (a
+   * lambda, for instance) treats every account as holding a factor, so an account without an
+   * accepted factor is refused rather than let in for enrolment.
+   * {@code StoreSecondFactorInventorySource} overrides it.</p>
    *
    * @param evaluator the evaluator of the policy; non-null
    * @param inventory the source of what the account holds; non-null
@@ -245,11 +306,21 @@ public sealed interface LoginContinuation {
         return refused(rule.fold(ignored -> SECOND_FACTOR_UNDECIDABLE, PolicyConflict::code));
       }
       EffectiveSecurityKeyRule effective = rule.getOrThrow();
-      SecondFactorInventory held = inventory.inventoryOf(tenant, subject, effective);
+      SecondFactorInventory accepted = inventory.inventoryOf(tenant, subject, effective);
+      if (accepted == null) {
+        return refused(SECOND_FACTOR_UNDECIDABLE);
+      }
+      HeldSecondFactors held = inventory.heldFactors(tenant, subject);
       if (held == null) {
         return refused(SECOND_FACTOR_UNDECIDABLE);
       }
-      return forAccount(effective, held, view);
+      LoginContinuation answer = forAccount(effective, accepted, held, view);
+      if (answer instanceof Refused(String code) && HELD_FACTOR_NOT_ACCEPTED.equals(code)) {
+        HasLogger.staticLogger().warn("A login is refused: the account holds a second factor its "
+            + "effective security-key rule (requirement {}, mode {}) does not accept",
+            effective.requirement(), effective.mode());
+      }
+      return answer;
     } catch (RuntimeException undecidable) {
       HasLogger.staticLogger().warn("The second factor of a login could not be decided ({}); the "
           + "login is refused", undecidable.getClass().getName());

@@ -31,18 +31,27 @@ import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthenticationAssurance;
+import eu.jsentinel.jcustos.authentication.totp.AesGcmTotpSecretCipher;
+import eu.jsentinel.jcustos.authentication.totp.EncryptedSecret;
+import eu.jsentinel.jcustos.authentication.totp.InMemoryTotpCredentialStore;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialId;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord;
+import eu.jsentinel.jcustos.authentication.totp.TotpParameters;
+import eu.jsentinel.jcustos.authentication.totp.TotpVerifier;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.RoleSecurityKeyRule;
-import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
+import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
@@ -54,10 +63,12 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -302,6 +313,38 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     assertEquals(Optional.of("bob"), boundSubject());
   }
 
+  @Test
+  @DisplayName("SC001: carol (TOTP enrolled) received a hardware role - the password alone does not log her in")
+  void forAccount_heldFactorTheRuleDoesNotAccept_refuses() {
+    VaadinAuthenticationAssurance.useStore(assurances);
+    TwoFactorLoginView.answer = null; // the fixture asks the evaluator and the real stores
+    TwoFactorLoginView view = navigate(TwoFactorLoginView.class);
+    String before = liveId();
+
+    submitEndingTheSession("carol", PASSWORD);
+
+    assertFalse(view.navigated, "the application must not be reached with the password alone");
+    assertTrue(boundSubject().isEmpty(), "no subject may stay bound");
+    assertEquals(Optional.empty(), SecondFactorLogin.pending());
+    assertEquals(Optional.empty(), assurances.find(SessionId.of(SessionRef.of(before))),
+        "no password proof is recorded for the refused login");
+    assertEquals(1, view.failedReactions);
+    assertEquals(List.of(LoginView.REASON_REFUSED_AFTER_CHECK_PREFIX
+        + LoginContinuation.HELD_FACTOR_NOT_ACCEPTED), loginFailures());
+  }
+
+  @Test
+  @DisplayName("SC001: dave (no factor) with the same hardware role still logs in to enrol")
+  void forAccount_withoutAnyFactor_completesForEnrolment() {
+    TwoFactorLoginView.answer = null;
+    TwoFactorLoginView view = navigate(TwoFactorLoginView.class);
+
+    submit("dave", PASSWORD);
+
+    assertTrue(view.navigated);
+    assertEquals(Optional.of("dave"), boundSubject());
+  }
+
   // ── refusals: fail closed ──
 
   @Test
@@ -438,9 +481,10 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
   }
 
   /**
-   * A view with the hook. Without a fixed {@link #answer} it asks the real evaluator: alice
-   * holds EDITOR (second factor required) and an active TOTP credential, bob holds no role.
-   * {@link ThrowingHookLoginView} throws instead.
+   * A view with the hook. Without a fixed {@link #answer} it asks the real evaluator and the
+   * real stores: alice holds EDITOR (second factor required) and an active TOTP credential, bob
+   * holds no role, carol holds ADMIN (hardware requirement) and an active TOTP credential, dave
+   * holds ADMIN and no factor. {@link ThrowingHookLoginView} throws instead.
    */
   @Route("test/s4a-login")
   public static class TwoFactorLoginView extends LoginView {
@@ -449,10 +493,34 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
     static boolean bindsSubject = true;
 
     private static final RoleName EDITOR = new RoleName("EDITOR");
+    private static final RoleName ADMIN = new RoleName("ADMIN");
+    private static final UUID NITROKEY = UUID.fromString("ec99db19-cd1f-4c06-a2a9-940f17a6a30b");
     private static final SecurityKeyPolicyEvaluator EVALUATOR = SecurityKeyPolicyEvaluator.of(
-        SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.requiredSecondFactor(EDITOR))));
-    private static final Map<String, Set<RoleName>> ROLES =
-        Map.of("alice", Set.of(EDITOR), "bob", Set.of());
+        SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.requiredSecondFactor(EDITOR),
+            RoleSecurityKeyRule.required(ADMIN, Set.of(NITROKEY)))));
+    private static final Map<String, Set<RoleName>> ROLES = Map.of("alice", Set.of(EDITOR),
+        "bob", Set.of(), "carol", Set.of(ADMIN), "dave", Set.of(ADMIN));
+    private static final InMemoryTotpCredentialStore TOTP = new InMemoryTotpCredentialStore();
+    private static final StoreSecondFactorInventorySource INVENTORY =
+        new StoreSecondFactorInventorySource(new InMemoryWebAuthnCredentialStore(),
+            "login.example.test", TOTP);
+
+    static {
+      activateTotp("alice");
+      activateTotp("carol");
+    }
+
+    /** An active TOTP credential; only its existence counts, the sealed secret is a stand-in. */
+    private static void activateTotp(String user) {
+      byte[] nonce = new byte[AesGcmTotpSecretCipher.NONCE_BYTES];
+      Arrays.fill(nonce, (byte) 7);
+      byte[] ciphertext = new byte[36];
+      Arrays.fill(ciphertext, (byte) 0x3c);
+      TOTP.activate(TotpCredentialRecord.activated(TenantId.DEFAULT, SubjectId.of(user),
+          new TotpCredentialId("totp-" + user), TotpParameters.DEFAULT,
+          new EncryptedSecret("fixture-key", nonce, ciphertext), TotpVerifier.NO_ACCEPTED_STEP,
+          Instant.now())).getOrThrow();
+    }
 
     int hookCalls;
     int failedReactions;
@@ -477,8 +545,7 @@ class LoginViewSecondFactorBrowserlessTest extends BrowserlessTest {
         throw new IllegalStateException("rule store unreachable");
       }
       String user = username();
-      return LoginContinuation.forAccount(EVALUATOR,
-          (tenant, subject, rule) -> new SecondFactorInventory(0, subject.value().equals("alice")),
+      return LoginContinuation.forAccount(EVALUATOR, INVENTORY,
           VaadinAuthenticationAssurance.boundSubject().orElseThrow().tenant(),
           SubjectId.of(user), ROLES.get(user), TestSecondFactorView.class);
     }

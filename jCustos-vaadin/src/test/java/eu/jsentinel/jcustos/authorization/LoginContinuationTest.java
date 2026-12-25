@@ -18,10 +18,23 @@ package eu.jsentinel.jcustos.authorization;
 
 import com.vaadin.flow.component.html.Div;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
+import eu.jsentinel.jcustos.authentication.totp.AesGcmTotpSecretCipher;
+import eu.jsentinel.jcustos.authentication.totp.EncryptedSecret;
+import eu.jsentinel.jcustos.authentication.totp.InMemoryTotpCredentialStore;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialId;
+import eu.jsentinel.jcustos.authentication.totp.TotpCredentialRecord;
+import eu.jsentinel.jcustos.authentication.totp.TotpParameters;
+import eu.jsentinel.jcustos.authentication.totp.TotpVerifier;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
+import eu.jsentinel.jcustos.credential.webauthn.CredentialId;
+import eu.jsentinel.jcustos.credential.webauthn.KeyStatus;
+import eu.jsentinel.jcustos.credential.webauthn.KeyTransport;
+import eu.jsentinel.jcustos.credential.webauthn.UserHandle;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.HeldSecondFactors;
 import eu.jsentinel.jcustos.credential.webauthn.policy.PolicyConflict;
 import eu.jsentinel.jcustos.credential.webauthn.policy.RoleSecurityKeyRule;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
@@ -31,6 +44,9 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.StoreSecondFactorInventorySource;
+import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -38,8 +54,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,12 +68,18 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * S4a (00.86.00): {@link LoginContinuation} - the answers of the neutral login hook and the
  * translation of the security-key policy into one. Table-driven over the real
- * {@link SecurityKeyPolicyEvaluator}; the inventory sources are plain lambdas over fixed data.
+ * {@link SecurityKeyPolicyEvaluator}; the inventory sources are fixed data or the real
+ * {@link StoreSecondFactorInventorySource} over in-memory stores with synthetic accounts.
+ *
+ * <p>SC001 (00.87.00): an account that holds a second factor its merged rule does not accept is
+ * refused, never let in with the password alone; only an account without any second factor
+ * completes with the password (the enrolment case).</p>
  */
 @DisplayName("S4a - LoginContinuation")
 class LoginContinuationTest {
@@ -73,62 +100,87 @@ class LoginContinuationTest {
 
   private static final TenantId TENANT = TenantId.DEFAULT;
   private static final SubjectId ALICE = SubjectId.of("alice");
+  private static final String RP_ID = "login.example.test";
+  private static final UUID OTHER_MODEL = UUID.fromString("2fc0579f-8113-47ea-b116-bb5a8db9202a");
+  private static final LoginContinuation HELD_NOT_ACCEPTED =
+      LoginContinuation.refused(LoginContinuation.HELD_FACTOR_NOT_ACCEPTED);
+
+  /** Fixed data: the account holds exactly what the inventory reports, nothing besides. */
+  private record FixedInventory(SecondFactorInventory accepted, HeldSecondFactors held)
+      implements SecondFactorInventorySource {
+
+    @Override public SecondFactorInventory inventoryOf(TenantId tenant, SubjectId subject,
+                                                       EffectiveSecurityKeyRule rule) {
+      return accepted;
+    }
+
+    @Override public HeldSecondFactors heldFactors(TenantId tenant, SubjectId subject) {
+      return held;
+    }
+  }
 
   private static SecondFactorInventorySource holding(int keys, boolean totp) {
-    return (tenant, subject, rule) -> new SecondFactorInventory(keys, totp);
+    return new FixedInventory(new SecondFactorInventory(keys, totp),
+        new HeldSecondFactors(keys, totp));
+  }
+
+  private static LoginContinuation asking(ProofMethod... factors) {
+    return LoginContinuation.secondFactor(Div.class, Set.of(factors));
   }
 
   static Stream<Arguments> accounts() {
+    LoginContinuation complete = LoginContinuation.complete();
     return Stream.of(
-        // roles, keys, totp, expected factors (empty = Complete)
+        // roles, keys, totp, expected answer
         // no role: the optional fallback of SecurityKeyPolicy.of - an enrolled factor is asked for
         Arguments.of(Set.of(), 2, true,
-            Set.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
-        Arguments.of(Set.of(), 0, false, Set.of()),
-        Arguments.of(Set.of(ADMIN), 2, true, Set.of(ProofMethod.SECURITY_KEY)),
-        Arguments.of(Set.of(ADMIN), 1, false, Set.of(ProofMethod.SECURITY_KEY)),
-        Arguments.of(Set.of(ADMIN), 0, true, Set.of()),
+            asking(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
+        Arguments.of(Set.of(), 0, false, complete),
+        Arguments.of(Set.of(ADMIN), 2, true, asking(ProofMethod.SECURITY_KEY)),
+        Arguments.of(Set.of(ADMIN), 1, false, asking(ProofMethod.SECURITY_KEY)),
+        // SC001: the hardware rule does not accept the TOTP credential the account holds - the
+        // login is refused instead of dropping the factor (before 00.87.00: Complete)
+        Arguments.of(Set.of(ADMIN), 0, true, HELD_NOT_ACCEPTED),
+        // the enrolment case: no factor at all, the password completes
+        Arguments.of(Set.of(ADMIN), 0, false, complete),
         Arguments.of(Set.of(EDITOR), 1, false,
-            Set.of(ProofMethod.SECURITY_KEY, ProofMethod.RECOVERY_CODE)),
-        Arguments.of(Set.of(EDITOR), 0, true,
-            Set.of(ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
+            asking(ProofMethod.SECURITY_KEY, ProofMethod.RECOVERY_CODE)),
+        Arguments.of(Set.of(EDITOR), 0, true, asking(ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
         Arguments.of(Set.of(EDITOR), 3, true,
-            Set.of(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
-        Arguments.of(Set.of(EDITOR), 0, false, Set.of()),
-        Arguments.of(Set.of(USER), 0, true, Set.of(ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
-        Arguments.of(Set.of(USER), 0, false, Set.of()),
+            asking(ProofMethod.SECURITY_KEY, ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
+        Arguments.of(Set.of(EDITOR), 0, false, complete),
+        Arguments.of(Set.of(USER), 0, true, asking(ProofMethod.TOTP, ProofMethod.RECOVERY_CODE)),
+        Arguments.of(Set.of(USER), 0, false, complete),
         // the hardware requirement wins: no TOTP, no recovery codes
-        Arguments.of(Set.of(ADMIN, EDITOR, USER), 2, true, Set.of(ProofMethod.SECURITY_KEY)));
+        Arguments.of(Set.of(ADMIN, EDITOR, USER), 2, true, asking(ProofMethod.SECURITY_KEY)),
+        // SC001: a passwordless rule accepts no second factor after the password
+        Arguments.of(Set.of(USER, PUBLISHER), 2, true, HELD_NOT_ACCEPTED),
+        Arguments.of(Set.of(USER, PUBLISHER), 0, false, complete));
   }
 
   @ParameterizedTest(name = "{0} with {1} key(s), TOTP {2} -> {3}")
   @MethodSource("accounts")
   @DisplayName("the factors asked for are those the merged rule accepts and the account holds")
   void factorsFollowRuleAndInventory(Set<RoleName> roles, int keys, boolean totp,
-                                     Set<ProofMethod> expected) {
+                                     LoginContinuation expected) {
     LoginContinuation answer = LoginContinuation.forAccount(EVALUATOR, holding(keys, totp),
         TENANT, ALICE, roles, Div.class);
 
-    if (expected.isEmpty()) {
-      assertInstanceOf(LoginContinuation.Complete.class, answer);
-    } else {
-      LoginContinuation.SecondFactorRequired required =
-          assertInstanceOf(LoginContinuation.SecondFactorRequired.class, answer);
-      assertEquals(expected, required.factors());
-      assertEquals(Div.class, required.view());
-    }
+    assertEquals(expected, answer);
   }
 
   @Test
-  @DisplayName("a passwordless-only rule asks for no second factor after the password")
-  void passwordlessOnlyRule_completes() {
+  @DisplayName("SC001: a passwordless-only rule refuses an account holding factors and completes the enrolment case")
+  void passwordlessOnlyRule_refusesHeldFactors() {
     EffectiveSecurityKeyRule passwordless = new EffectiveSecurityKeyRule(Set.of(PUBLISHER),
         SecurityKeyRequirement.REQUIRED, SecurityKeyMode.PASSWORDLESS,
         new AcceptedKeyClass.AnyAuthenticator(), 1, true, true,
         EnumSet.allOf(SecondFactorKind.class), Set.of(PUBLISHER));
 
-    assertInstanceOf(LoginContinuation.Complete.class,
-        LoginContinuation.forAccount(passwordless, new SecondFactorInventory(2, true), Div.class));
+    assertEquals(HELD_NOT_ACCEPTED, LoginContinuation.forAccount(passwordless,
+        new SecondFactorInventory(2, true), new HeldSecondFactors(2, true), Div.class));
+    assertEquals(LoginContinuation.complete(), LoginContinuation.forAccount(passwordless,
+        new SecondFactorInventory(0, false), HeldSecondFactors.none(), Div.class));
   }
 
   @Test
@@ -136,7 +188,161 @@ class LoginContinuationTest {
   void disabledRule_completes() {
     assertInstanceOf(LoginContinuation.Complete.class, LoginContinuation.forAccount(
         EffectiveSecurityKeyRule.disabled(Set.of()), new SecondFactorInventory(3, true),
+        new HeldSecondFactors(3, true), Div.class));
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  @DisplayName("SC001: the deprecated overload without held factors fails closed instead of completing")
+  void deprecatedOverload_failsClosed() {
+    EffectiveSecurityKeyRule admin = EVALUATOR.effectiveRule(Set.of(ADMIN)).getOrThrow();
+
+    assertEquals(HELD_NOT_ACCEPTED,
+        LoginContinuation.forAccount(admin, new SecondFactorInventory(0, false), Div.class));
+    assertEquals(asking(ProofMethod.SECURITY_KEY),
+        LoginContinuation.forAccount(admin, new SecondFactorInventory(2, false), Div.class));
+    assertEquals(LoginContinuation.complete(), LoginContinuation.forAccount(
+        EffectiveSecurityKeyRule.disabled(Set.of()), new SecondFactorInventory(0, false),
         Div.class));
+    assertThrows(NullPointerException.class, () -> LoginContinuation.forAccount(admin,
+        new SecondFactorInventory(0, false), null, Div.class));
+  }
+
+  // ── SC001 with the real stores ──
+
+  /** Synthetic accounts in the real in-memory stores. */
+  private static final class Accounts {
+    final InMemoryWebAuthnCredentialStore keys = new InMemoryWebAuthnCredentialStore();
+    final InMemoryTotpCredentialStore totp = new InMemoryTotpCredentialStore();
+    final StoreSecondFactorInventorySource source =
+        new StoreSecondFactorInventorySource(keys, RP_ID, totp);
+    private final SecureRandom random = new SecureRandom();
+    private int keyNumber;
+
+    /** An active TOTP credential; only its existence counts, the sealed secret is a stand-in. */
+    SubjectId withTotp(String name) {
+      SubjectId subject = SubjectId.of(name);
+      byte[] nonce = new byte[AesGcmTotpSecretCipher.NONCE_BYTES];
+      Arrays.fill(nonce, (byte) 7);
+      byte[] ciphertext = new byte[36];
+      Arrays.fill(ciphertext, (byte) 0x3c);
+      totp.activate(TotpCredentialRecord.activated(TENANT, subject,
+          new TotpCredentialId("totp-" + name), TotpParameters.DEFAULT,
+          new EncryptedSecret("fixture-key", nonce, ciphertext), TotpVerifier.NO_ACCEPTED_STEP,
+          Instant.now())).getOrThrow();
+      return subject;
+    }
+
+    /** Active keys of one kind for a new account. */
+    SubjectId withKeys(String name, int count, boolean backupEligible, Optional<UUID> aaguid,
+                       AttestationTrust trust) {
+      SubjectId subject = SubjectId.of(name);
+      UserHandle handle = UserHandle.random(random);
+      for (int i = 0; i < count; i++) {
+        int number = ++keyNumber;
+        byte[] publicKey = new byte[77];
+        Arrays.fill(publicKey, (byte) number);
+        keys.add(new WebAuthnCredentialRecord(TENANT, subject, RP_ID,
+            new CredentialId(("credential-" + number).getBytes(StandardCharsets.US_ASCII)),
+            handle, publicKey, 0, aaguid, Set.of(KeyTransport.USB), "packed", trust,
+            Optional.of(true), true, backupEligible, false, "key " + number, KeyStatus.ACTIVE,
+            Instant.now(), Optional.empty(), 0L)).getOrThrow();
+      }
+      return subject;
+    }
+
+    LoginContinuation answer(SubjectId subject, RoleName... roles) {
+      return LoginContinuation.forAccount(EVALUATOR, source, TENANT, subject, Set.of(roles),
+          Div.class);
+    }
+  }
+
+  @Test
+  @DisplayName("SC001: an account with TOTP that receives a hardware role is refused, not let in with the password")
+  void totpAccountPromotedToHardwareRole_isRefused() {
+    Accounts accounts = new Accounts();
+    SubjectId alice = accounts.withTotp("alice");
+
+    assertEquals(HELD_NOT_ACCEPTED, accounts.answer(alice, USER, ADMIN));
+    assertNotEquals(LoginContinuation.complete(), accounts.answer(alice, ADMIN));
+    // controls: without the hardware role the TOTP credential is asked for as before
+    assertEquals(asking(ProofMethod.TOTP, ProofMethod.RECOVERY_CODE),
+        accounts.answer(alice, USER));
+    assertEquals(asking(ProofMethod.TOTP, ProofMethod.RECOVERY_CODE),
+        accounts.answer(alice, USER, EDITOR));
+  }
+
+  @Test
+  @DisplayName("SC001: keys the hardware rule no longer accepts (synced passkey, model outside the allow list) are refused")
+  void keysOutsideTheRule_areRefused() {
+    Accounts accounts = new Accounts();
+    SubjectId carol = accounts.withKeys("carol", 1, true, Optional.empty(),
+        AttestationTrust.NONE);
+    SubjectId erin = accounts.withKeys("erin", 2, false, Optional.of(OTHER_MODEL),
+        AttestationTrust.TRUSTED_ANCHOR);
+
+    assertEquals(HELD_NOT_ACCEPTED, accounts.answer(carol, USER, ADMIN));
+    assertEquals(HELD_NOT_ACCEPTED, accounts.answer(erin, USER, ADMIN));
+    // control: under the optional rule the same keys are asked for
+    assertEquals(asking(ProofMethod.SECURITY_KEY, ProofMethod.RECOVERY_CODE),
+        accounts.answer(carol, USER));
+  }
+
+  @Test
+  @DisplayName("SC001: an account with keys under a passwordless rule is refused after the password")
+  void keysUnderPasswordlessRule_areRefused() {
+    Accounts accounts = new Accounts();
+    SubjectId frank = accounts.withKeys("frank", 2, false, Optional.of(NITROKEY),
+        AttestationTrust.TRUSTED_ANCHOR);
+
+    assertEquals(HELD_NOT_ACCEPTED, accounts.answer(frank, USER, PUBLISHER));
+    // control: compliant hardware keys are asked for under the hardware rule
+    assertEquals(asking(ProofMethod.SECURITY_KEY), accounts.answer(frank, USER, ADMIN));
+  }
+
+  @Test
+  @DisplayName("SC001: an account without any second factor still completes with the password (enrolment case)")
+  void accountWithoutFactor_completes() {
+    Accounts accounts = new Accounts();
+    accounts.withTotp("alice");
+    SubjectId dave = SubjectId.of("dave");
+
+    assertEquals(LoginContinuation.complete(), accounts.answer(dave, USER, ADMIN));
+    assertEquals(LoginContinuation.complete(), accounts.answer(dave, USER, PUBLISHER));
+  }
+
+  @Test
+  @DisplayName("SC001: a source that only implements inventoryOf fails closed - no Complete for an empty inventory")
+  void lambdaSource_failsClosed() {
+    SecondFactorInventorySource onlyTheRuleView =
+        (tenant, subject, rule) -> new SecondFactorInventory(0, false);
+
+    assertEquals(HELD_NOT_ACCEPTED, LoginContinuation.forAccount(EVALUATOR, onlyTheRuleView,
+        TENANT, ALICE, Set.of(USER, ADMIN), Div.class));
+  }
+
+  @Test
+  @DisplayName("SC001: held factors that cannot be read refuse the login as undecidable")
+  void unreadableHeldFactors_refuse() {
+    SecondFactorInventorySource answersNull =
+        new FixedInventory(new SecondFactorInventory(0, false), null);
+    LoginContinuation undecidable =
+        LoginContinuation.refused(LoginContinuation.SECOND_FACTOR_UNDECIDABLE);
+    SecondFactorInventorySource failing = new SecondFactorInventorySource() {
+      @Override public SecondFactorInventory inventoryOf(TenantId tenant, SubjectId subject,
+                                                         EffectiveSecurityKeyRule rule) {
+        return new SecondFactorInventory(0, false);
+      }
+
+      @Override public HeldSecondFactors heldFactors(TenantId tenant, SubjectId subject) {
+        throw new IllegalStateException("TOTP store unreachable");
+      }
+    };
+
+    assertEquals(undecidable, LoginContinuation.forAccount(EVALUATOR, failing, TENANT, ALICE,
+        Set.of(USER, ADMIN), Div.class));
+    assertEquals(undecidable, LoginContinuation.forAccount(EVALUATOR, answersNull, TENANT, ALICE,
+        Set.of(USER, ADMIN), Div.class));
   }
 
   @Test

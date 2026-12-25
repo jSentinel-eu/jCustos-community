@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.AttestationTrust;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
 import eu.jsentinel.jcustos.credential.webauthn.policy.EffectiveSecurityKeyRule;
+import eu.jsentinel.jcustos.credential.webauthn.policy.HeldSecondFactors;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
@@ -38,6 +39,9 @@ import java.util.Optional;
  * <p>A key counts when it is active and matches the rule's key class ({@link #accepts}). The
  * TOTP credential counts when the account has one and the rule accepts TOTP after the password;
  * without a TOTP store it never counts.</p>
+ *
+ * <p>{@link #heldFactors} counts without the rule: every active key of the RP ID and the TOTP
+ * credential when the account has one (00.87.00, SC001).</p>
  *
  * @since 00.86.00
  */
@@ -92,6 +96,28 @@ public final class StoreSecondFactorInventorySource implements SecondFactorInven
     boolean totpActive = rule.acceptsSecondFactor(SecondFactorKind.TOTP)
         && totp.map(store -> store.find(tenant, subject).isPresent()).orElse(false);
     return new SecondFactorInventory(compliant, totpActive);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Counts every active key of the RP ID, whatever its key class, and the TOTP credential when
+   * a TOTP store is configured and the account has one.</p>
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public HeldSecondFactors heldFactors(TenantId tenant, SubjectId subject) {
+    Objects.requireNonNull(tenant, "tenant must not be null");
+    Objects.requireNonNull(subject, "subject must not be null");
+    int usable = 0;
+    for (WebAuthnCredentialRecord key : keys.listFor(tenant, subject, rpId)) {
+      if (key.usable()) {
+        usable++;
+      }
+    }
+    boolean totpActive = totp.map(store -> store.find(tenant, subject).isPresent()).orElse(false);
+    return new HeldSecondFactors(usable, totpActive);
   }
 
   /**
