@@ -18,7 +18,9 @@ import java.util.Objects;
  *
  * @param severity     informational severity level
  * @param code         stable diagnostic code (e.g. {@code "missing-authentication-service"});
- *                     callers may pattern-match on this for tooling
+ *                     callers may pattern-match on this for tooling; since 00.87.00 the
+ *                     shared bootstrap takes its codes and their mode gate from one internal
+ *                     enumeration ({@code FindingCode}, ER47), the strings are unchanged
  * @param message      human-readable description; must not contain secrets
  * @param suggestedFix concrete fix recommendation; must not contain secrets
  *

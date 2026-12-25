@@ -20,7 +20,10 @@ import java.util.Objects;
  * @param impl      the concrete implementation class
  * @param source    where the registration came from: {@code "bootstrap-explicit"},
  *                  {@code "bootstrap-default"}, {@code "@JCustosAutoService"},
- *                  {@code "manual"}, etc. Free-form but should use stable strings.
+ *                  {@code "manual"}, etc. Free-form but should use stable strings;
+ *                  since 00.87.00 the bootstraps take every value they write from one
+ *                  internal enumeration ({@code ServiceSource}, ER47), the strings are
+ *                  unchanged.
  * @param defaulted {@code true} if this entry was applied as a default
  *                  by the bootstrap (not requested explicitly)
  *

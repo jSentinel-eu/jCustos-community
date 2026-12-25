@@ -26,8 +26,6 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.WithholdingAuthorizationService;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemorySecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
-import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
-import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 
 import java.net.URI;
@@ -89,55 +87,21 @@ public final class SecurityKeyChecks {
   }
 
   /**
-   * How grave a finding is; the bootstrap mode turns it into a {@link Severity}.
-   */
-  public enum Gravity {
-    /** The ceremonies cannot work or the policy cannot be decided: ERROR in STRICT and PRODUCTION. */
-    BROKEN,
-    /** Acceptable for local development only: ERROR in STRICT and PRODUCTION, INFO otherwise. */
-    DEVELOPMENT_ONLY,
-    /** A protection is missing: ERROR in STRICT, WARNING otherwise. */
-    UNSAFE,
-    /** Data is lost with the process: ERROR in STRICT, WARNING in PRODUCTION, INFO otherwise. */
-    NOT_DURABLE,
-    /** Worth knowing, never a reason to refuse the start: WARNING in every mode. */
-    ADVISORY,
-    /** A hint: INFO in every mode. */
-    NOTE;
-
-    /**
-     * @param mode the bootstrap mode; non-null
-     * @return the severity of a finding of this gravity in {@code mode}
-     */
-    public Severity severityIn(JCustosBootstrapMode mode) {
-      Objects.requireNonNull(mode, "mode");
-      boolean strict = mode == JCustosBootstrapMode.STRICT;
-      boolean production = mode == JCustosBootstrapMode.PRODUCTION;
-      return switch (this) {
-        case BROKEN -> strict || production ? Severity.ERROR : Severity.WARNING;
-        case DEVELOPMENT_ONLY -> strict || production ? Severity.ERROR : Severity.INFO;
-        case UNSAFE -> strict ? Severity.ERROR : Severity.WARNING;
-        case NOT_DURABLE -> strict ? Severity.ERROR : production ? Severity.WARNING : Severity.INFO;
-        case ADVISORY -> Severity.WARNING;
-        case NOTE -> Severity.INFO;
-      };
-    }
-  }
-
-  /**
    * One finding.
    *
    * @param code    the stable code; non-null
-   * @param gravity how grave it is; non-null
+   * @param gate    how grave it is - the bootstrap mode turns it into a severity (ER47: the
+   *                {@link GateClass} table shared with the bootstrap findings, until 00.87.00 a
+   *                gravity enum of its own); non-null
    * @param message what is wrong, without secrets; non-null
    * @param hint    how to fix it; non-null
    */
-  public record Finding(String code, Gravity gravity, String message, String hint) {
+  public record Finding(String code, GateClass gate, String message, String hint) {
 
     /** Validates the components. */
     public Finding {
       Objects.requireNonNull(code, "code");
-      Objects.requireNonNull(gravity, "gravity");
+      Objects.requireNonNull(gate, "gate");
       Objects.requireNonNull(message, "message");
       Objects.requireNonNull(hint, "hint");
     }
@@ -184,7 +148,7 @@ public final class SecurityKeyChecks {
     boolean rpIdValid = rpId.length() <= MAX_DOMAIN_LENGTH && DOMAIN.matcher(rpId).matches()
         && !NUMERIC_HOST.matcher(rpId).matches();
     if (!rpIdValid) {
-      findings.add(new Finding(INVALID_RP_ID, Gravity.BROKEN,
+      findings.add(new Finding(INVALID_RP_ID, GateClass.BROKEN,
           "The RP ID is not a lower-case domain name without scheme, port or path: '" + rpId + "'.",
           "Configure the host name the users see, for example publication.jsentinel.eu, as RP ID ("
               + WebAuthnConfigurationKeys.RP_ID_PROPERTY + ")."));
@@ -198,7 +162,7 @@ public final class SecurityKeyChecks {
                                   List<Finding> findings) {
     Optional<URI> parsed = originUri(origin);
     if (parsed.isEmpty()) {
-      findings.add(new Finding(INVALID_ORIGIN, Gravity.BROKEN,
+      findings.add(new Finding(INVALID_ORIGIN, GateClass.BROKEN,
           "The origin '" + origin + "' is not scheme://host[:port].",
           "List each origin exactly as the browser reports it, for example "
               + "https://publication.jsentinel.eu (" + WebAuthnConfigurationKeys.ORIGINS_PROPERTY
@@ -210,7 +174,7 @@ public final class SecurityKeyChecks {
     if (!EndpointSecurity.isHttpsEndpoint(uri)) {
       boolean acceptedForDevelopment = acceptedForDevelopment(uri);
       findings.add(new Finding(INSECURE_ORIGIN,
-          acceptedForDevelopment ? Gravity.DEVELOPMENT_ONLY : Gravity.BROKEN,
+          acceptedForDevelopment ? GateClass.DEVELOPMENT_ONLY : GateClass.BROKEN,
           acceptedForDevelopment
               ? "The origin '" + origin + "' is plain HTTP to a loopback host, accepted only with -D"
                   + EndpointSecurity.DEV_MODE_PROPERTY + "=true."
@@ -219,7 +183,7 @@ public final class SecurityKeyChecks {
           "Serve the application over HTTPS and list the https:// origin."));
     }
     if (rpIdValid && !host.equals(rpId) && !host.endsWith("." + rpId)) {
-      findings.add(new Finding(RP_ID_ORIGIN_MISMATCH, Gravity.BROKEN,
+      findings.add(new Finding(RP_ID_ORIGIN_MISMATCH, GateClass.BROKEN,
           "The host of the origin '" + origin + "' is neither the RP ID '" + rpId
               + "' nor a subdomain of it; browsers refuse every ceremony from it.",
           "Use the registrable domain of the origins as RP ID, or list only origins of the RP ID."));
@@ -291,7 +255,7 @@ public final class SecurityKeyChecks {
       volatileStores.add("recovery codes (InMemorySingleUseTokenStore)");
     }
     if (!volatileStores.isEmpty()) {
-      findings.add(new Finding(IN_MEMORY_STORE, Gravity.NOT_DURABLE,
+      findings.add(new Finding(IN_MEMORY_STORE, GateClass.NOT_DURABLE,
           "Security-key data is kept in memory only and lost with the process: "
               + String.join(", ", volatileStores) + ".",
           "Use the Eclipse Store adapters of jCustos-persistence-eclipsestore (for the "
@@ -302,7 +266,7 @@ public final class SecurityKeyChecks {
 
   private static void checkSignInGate(WebAuthnServices services, List<Finding> findings) {
     if (!services.signInPaths().hasAccountAwareSignInGate()) {
-      findings.add(new Finding(SIGN_IN_GATE_ALLOW_ALL, Gravity.UNSAFE,
+      findings.add(new Finding(SIGN_IN_GATE_ALLOW_ALL, GateClass.UNSAFE,
           "The sign-in path policies ask no account gate (SubjectSignInGate.allowAll()): a "
               + "locked, disabled or compromised account still signs in with its security key, "
               + "TOTP or a recovery code.",
@@ -326,7 +290,7 @@ public final class SecurityKeyChecks {
       String label = labelOf(rule, policy);
       if (rule.requirement() == SecurityKeyRequirement.REQUIRED
           && rule.acceptedKeys() instanceof AcceptedKeyClass.DeviceBound) {
-        findings.add(new Finding(REQUIRED_ROLE_WITHOUT_ALLOWLIST, Gravity.UNSAFE,
+        findings.add(new Finding(REQUIRED_ROLE_WITHOUT_ALLOWLIST, GateClass.UNSAFE,
             "The hardware requirement of " + label + " accepts any device-bound key: no AAGUID "
                 + "allow list and no attestation decide which models count.",
             "Use RoleSecurityKeyRule.required(role, aaguidAllowList) - attested hardware of the "
@@ -334,14 +298,14 @@ public final class SecurityKeyChecks {
       }
       if (rule.acceptedKeys() instanceof AcceptedKeyClass.AttestedHardware attested) {
         if (services.attestationTrustAnchorCount() == 0) {
-          findings.add(new Finding(ATTESTED_HARDWARE_WITHOUT_TRUST_ANCHOR, Gravity.BROKEN,
+          findings.add(new Finding(ATTESTED_HARDWARE_WITHOUT_TRUST_ANCHOR, GateClass.BROKEN,
               label + " accepts attested hardware only, but the ceremony service holds no "
                   + "attestation trust anchor; every registration is refused.",
               "Add the vendor root certificates with "
                   + "WebAuthnConfiguration.Builder.attestationTrustAnchor(...)."));
         }
         if (attested.consultMetadataService() && !metadataCurrent(services, now)) {
-          findings.add(new Finding(MDS_STALE, Gravity.ADVISORY,
+          findings.add(new Finding(MDS_STALE, GateClass.ADVISORY,
               label + " consults the FIDO Metadata Service, but "
                   + (services.metadataNextUpdate().isEmpty()
                   ? "no metadata BLOB is loaded."
@@ -356,14 +320,14 @@ public final class SecurityKeyChecks {
     try {
       conflicts = services.evaluator().conflicts();
     } catch (RuntimeException failure) {
-      findings.add(new Finding(POLICY_CONFLICT, Gravity.BROKEN,
+      findings.add(new Finding(POLICY_CONFLICT, GateClass.BROKEN,
           "The security-key policy could not be checked for conflicts ("
               + failure.getClass().getName() + "); sign-ins fail closed where it cannot decide.",
           "Check the SecurityKeyPolicyEvaluator of the bundle."));
       return;
     }
     for (PolicyConflict conflict : conflicts) {
-      findings.add(new Finding(conflict.code(), Gravity.BROKEN,
+      findings.add(new Finding(conflict.code(), GateClass.BROKEN,
           "The rules of " + names(conflict.roles()) + " cannot be merged ("
               + conflict.reason() + "): " + conflict.detail()
               + " Every sign-in of an account with these roles fails closed.",
@@ -431,7 +395,7 @@ public final class SecurityKeyChecks {
       }
     }
     if (!pairs.isEmpty()) {
-      findings.add(new Finding(REQUIRING_ROLE_IMPLIED, Gravity.ADVISORY,
+      findings.add(new Finding(REQUIRING_ROLE_IMPLIED, GateClass.ADVISORY,
           "A role with a security-key requirement is implied by another role ("
               + String.join("; ", pairs) + "). Until the account meets the requirement, the "
               + "implying role is withheld as well, with all its rights.",
@@ -445,7 +409,7 @@ public final class SecurityKeyChecks {
 
   private static void checkNotificationSender(WebAuthnServices services, List<Finding> findings) {
     if (hasRequiringRule(services) && services.notificationSender().isEmpty()) {
-      findings.add(new Finding(REQUIRING_ROLE_WITHOUT_NOTIFICATION_SENDER, Gravity.NOTE,
+      findings.add(new Finding(REQUIRING_ROLE_WITHOUT_NOTIFICATION_SENDER, GateClass.NOTE,
           "A role has a security-key requirement, but the bundle has no JCustosNotificationSender: "
               + "the account is not told of a new key, a used recovery code or a suspended key; "
               + "only the audit trail records them.",
@@ -494,7 +458,7 @@ public final class SecurityKeyChecks {
         || authorization.get() instanceof WithholdingAuthorizationService) {
       return Optional.empty();
     }
-    return Optional.of(new Finding(WITHHOLDING_NOT_IN_EFFECT, Gravity.UNSAFE,
+    return Optional.of(new Finding(WITHHOLDING_NOT_IN_EFFECT, GateClass.UNSAFE,
         "A role has a security-key requirement, but the registered authorization service ("
             + authorization.get().getClass().getName() + ") does not withhold it: an account "
             + "that does not meet the rule receives the role with all its rights.",
@@ -521,7 +485,7 @@ public final class SecurityKeyChecks {
     if (!keys.policyKeysSet().isEmpty()) {
       Result<SecurityKeyPolicy, String> configured = keys.applyTo(services.policy());
       if (configured instanceof Result.Failure<SecurityKeyPolicy, String> invalid) {
-        findings.add(new Finding(CONFIG_KEY_INVALID, Gravity.UNSAFE,
+        findings.add(new Finding(CONFIG_KEY_INVALID, GateClass.UNSAFE,
             "The configuration key " + invalid.error() + " cannot be read or is out of range.",
             "Use an ISO-8601 duration (for example PT5M or P7D) for the periods and a number "
                 + "from 1 to " + SecurityKeyPolicy.MAX_RECOVERY_CODE_COUNT
@@ -533,7 +497,7 @@ public final class SecurityKeyChecks {
     if (!ignored.isEmpty()) {
       // UNSAFE: inert security configuration refuses STRICT, like dx/*-recorded-not-wired
       // (JS-SEC-055) - a step-up age or RP ID set by the operator must not silently not apply
-      findings.add(new Finding(CONFIG_KEYS_IGNORED, Gravity.UNSAFE,
+      findings.add(new Finding(CONFIG_KEYS_IGNORED, GateClass.UNSAFE,
           "Security-key configuration keys are set (" + String.join(", ", ignored)
               + "), but the bundle passed to .securityKeys(...) runs with other values; the keys "
               + "have no effect.",

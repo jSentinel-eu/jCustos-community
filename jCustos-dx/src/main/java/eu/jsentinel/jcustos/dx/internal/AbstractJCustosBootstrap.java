@@ -82,7 +82,6 @@ import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
 import eu.jsentinel.jcustos.dx.bootstrap.SecurityKeyBootstrap;
 import eu.jsentinel.jcustos.dx.diagnostics.OAuth2DiagnosticState;
 import eu.jsentinel.jcustos.dx.diagnostics.OidcDiagnosticState;
-import eu.jsentinel.jcustos.dx.diagnostics.SecurityKeyDiagnosticCodes;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
@@ -439,54 +438,86 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * @param warnings findings, appended to
    * @return {@code true} when at least one ambiguous registration was reported
    */
-  private static boolean reportAmbiguousRegistrations(List<JCustosBootstrapWarning> warnings) {
+  private boolean reportAmbiguousRegistrations(List<JCustosBootstrapWarning> warnings) {
     int before = warnings.size();
-    reportAmbiguity(JCustosAuditService.class, "audit-service",
+    reportAmbiguity(JCustosAuditService.class, FindingCode.AMBIGUOUS_AUDIT_SERVICE,
         ".audit(a -> a.securityAuditService(...))",
         JCustosServiceResolver::findJCustosAuditService, warnings);
-    reportAmbiguity(LoginAttemptPolicy.class, "login-attempt-policy", ".bruteForce(...)",
-        JCustosServiceResolver::findLoginAttemptPolicy, warnings);
-    reportAmbiguity(SessionPolicy.class, "session-policy", ".sessions(s -> s.policy(...))",
-        JCustosServiceResolver::findSessionPolicy, warnings);
-    reportAmbiguity(PasswordHasher.class, "password-hasher",
+    reportAmbiguity(LoginAttemptPolicy.class, FindingCode.AMBIGUOUS_LOGIN_ATTEMPT_POLICY,
+        ".bruteForce(...)", JCustosServiceResolver::findLoginAttemptPolicy, warnings);
+    reportAmbiguity(SessionPolicy.class, FindingCode.AMBIGUOUS_SESSION_POLICY,
+        ".sessions(s -> s.policy(...))", JCustosServiceResolver::findSessionPolicy, warnings);
+    reportAmbiguity(PasswordHasher.class, FindingCode.AMBIGUOUS_PASSWORD_HASHER,
         ".credentials(c -> c.passwordHasher(...))",
         JCustosServiceResolver::findPasswordHashingService, warnings);
-    reportAmbiguity(PasswordHashingService.class, "credential-hashing-service",
-        ".credentials(c -> c.hashing(...))",
+    reportAmbiguity(PasswordHashingService.class,
+        FindingCode.AMBIGUOUS_CREDENTIAL_HASHING_SERVICE, ".credentials(c -> c.hashing(...))",
         JCustosServiceResolver::findCredentialHashingService, warnings);
-    reportAmbiguity(ClientAddressResolver.class, "client-address-resolver",
+    reportAmbiguity(ClientAddressResolver.class, FindingCode.AMBIGUOUS_CLIENT_ADDRESS_RESOLVER,
         ".clientAddress(...)", JCustosServiceResolver::findClientAddressResolver, warnings);
-    reportAmbiguity(LogoutService.class, "logout-service", ".logout(...)",
+    reportAmbiguity(LogoutService.class, FindingCode.AMBIGUOUS_LOGOUT_SERVICE, ".logout(...)",
         JCustosServiceResolver::findLogoutService, warnings);
-    reportAmbiguity(PolicyRegistry.class, "policy-registry", ".policies(p -> p.registry(...))",
-        JCustosServiceResolver::findPolicyRegistry, warnings);
-    reportAmbiguity(ResourceResolverRegistry.class, "resource-resolver-registry",
-        ".policies(p -> p.resourceRegistry(...))",
+    reportAmbiguity(PolicyRegistry.class, FindingCode.AMBIGUOUS_POLICY_REGISTRY,
+        ".policies(p -> p.registry(...))", JCustosServiceResolver::findPolicyRegistry, warnings);
+    reportAmbiguity(ResourceResolverRegistry.class,
+        FindingCode.AMBIGUOUS_RESOURCE_RESOLVER_REGISTRY, ".policies(p -> p.resourceRegistry(...))",
         JCustosServiceResolver::findResourceResolverRegistry, warnings);
-    reportAmbiguity(RoleHierarchy.class, "role-hierarchy", ".roles(r -> r.hierarchy(...))",
-        JCustosServiceResolver::findRoleHierarchy, warnings);
-    reportAmbiguity(SubjectIdResolver.class, "subject-id-resolver",
+    reportAmbiguity(RoleHierarchy.class, FindingCode.AMBIGUOUS_ROLE_HIERARCHY,
+        ".roles(r -> r.hierarchy(...))", JCustosServiceResolver::findRoleHierarchy, warnings);
+    reportAmbiguity(SubjectIdResolver.class, FindingCode.AMBIGUOUS_SUBJECT_ID_RESOLVER,
         ".sessions(s -> s.subjectIdResolver(...))",
         JCustosServiceResolver::findSubjectIdResolver, warnings);
-    reportAmbiguity(JCustosVersionStore.class, "version-store",
+    reportAmbiguity(JCustosVersionStore.class, FindingCode.AMBIGUOUS_VERSION_STORE,
         ".sessions(s -> s.securityVersion(...))",
         JCustosServiceResolver::findJCustosVersionStore, warnings);
     return warnings.size() > before;
   }
 
-  private static <T> void reportAmbiguity(Class<?> spi,
-                                          String concern,
-                                          String explicitCall,
-                                          Supplier<Optional<T>> lookup,
-                                          List<JCustosBootstrapWarning> warnings) {
-    registration(lookup).peekFailure(ambiguity -> warnings.add(new JCustosBootstrapWarning(
-        Severity.ERROR,
-        AMBIGUOUS_REGISTRATION_PREFIX + concern,
+  private <T> void reportAmbiguity(Class<?> spi,
+                                   FindingCode code,
+                                   String explicitCall,
+                                   Supplier<Optional<T>> lookup,
+                                   List<JCustosBootstrapWarning> warnings) {
+    registration(lookup).peekFailure(ambiguity -> report(warnings, code,
         "Several " + spi.getSimpleName() + " implementations are registered and none was "
             + "configured explicitly; the resolver refuses to pick one and throws on every "
             + "use, so the start is refused: " + ambiguity,
         "Register exactly one " + spi.getSimpleName() + " via META-INF/services, or call "
-            + explicitCall + ".")));
+            + explicitCall + "."));
+  }
+
+  /**
+   * ER47: appends the finding {@code code} with the severity its {@link GateClass} has in the
+   * mode of this bootstrap; nothing in a mode the class does not report in.
+   *
+   * @param warnings     findings, appended to
+   * @param code         the finding
+   * @param message      what is wrong, without secrets
+   * @param suggestedFix how to fix it, without secrets
+   */
+  private void report(List<JCustosBootstrapWarning> warnings, FindingCode code, String message,
+                      String suggestedFix) {
+    report(warnings, code, false, message, suggestedFix);
+  }
+
+  /**
+   * ER47: appends the finding {@code code}, or its milder form - see
+   * {@link FindingCode#relaxedGate()} - when the caller has established the milder situation.
+   *
+   * @param warnings     findings, appended to
+   * @param code         the finding
+   * @param relaxed      whether the milder form applies; the finding must have one then
+   * @param message      what is wrong, without secrets
+   * @param suggestedFix how to fix it, without secrets
+   * @return whether an ERROR was appended
+   */
+  private boolean report(List<JCustosBootstrapWarning> warnings, FindingCode code,
+                         boolean relaxed, String message, String suggestedFix) {
+    Optional<JCustosBootstrapWarning> finding = relaxed
+        ? code.relaxedWarningIn(state.mode(), message, suggestedFix)
+        : code.warningIn(state.mode(), message, suggestedFix);
+    finding.ifPresent(warnings::add);
+    return finding.filter(warning -> warning.severity() == Severity.ERROR).isPresent();
   }
 
   /**
@@ -532,7 +563,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       services.add(new RegisteredJCustosService(
           eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore.class,
           propagation.credentialStore().getClass(),
-          "bootstrap-explicit",
+          ServiceSource.EXPLICIT.value(),
           false));
     } else {
       // SPI default. Applications that bring two adapter modules (e.g. Vaadin starter +
@@ -544,17 +575,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             services.add(new RegisteredJCustosService(
                 eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore.class,
                 spi.getClass(),
-                "spi-default",
+                ServiceSource.SPI_DEFAULT.value(),
                 true)));
       } catch (IllegalStateException multipleSpi) {
-        warnings.add(new JCustosBootstrapWarning(
-            SecurityKeyChecks.Gravity.UNSAFE.severityIn(state.mode()),
-            PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS,
+        report(warnings, FindingCode.PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS,
             "Several TokenCredentialStore implementations are registered and none was passed "
                 + "explicitly; no store is set, so token propagation fails on every outbound "
                 + "call: " + multipleSpi.getMessage(),
             "Call .propagation(p -> p.credentialStore(...)) or register exactly one "
-                + "TokenCredentialStore via META-INF/services."));
+                + "TokenCredentialStore via META-INF/services.");
       }
     }
 
@@ -568,7 +597,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       services.add(new RegisteredJCustosService(
           eu.jsentinel.jcustos.credential.propagation.OutboundTokenStrategy.class,
           propagation.defaultStrategy().getClass(),
-          "bootstrap-default-strategy",
+          ServiceSource.DEFAULT_STRATEGY.value(),
           false));
     }
 
@@ -578,56 +607,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       services.add(new RegisteredJCustosService(
           eu.jsentinel.jcustos.credential.propagation.OutboundTokenStrategy.class,
           strategy.getClass(),
-          "bootstrap-strategy:" + name,
+          ServiceSource.STRATEGY.value(name),
           false));
     });
   }
-
-  /**
-   * ER50: code of the finding for several registered {@code TokenCredentialStore}
-   * implementations while none was passed through
-   * {@code .propagation(p -> p.credentialStore(...))}.
-   */
-  private static final String PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS =
-      "propagation/credential-store-ambiguous";
-
-  /**
-   * Code of the finding for a JWKS URI the JWKS client refuses, or accepts only for local
-   * development; also the error code passed to {@code EndpointSecurity.requireHttps}.
-   */
-  private static final String JWKS_URI_NOT_HTTPS = "jwks/uri-not-https";
-
-  /**
-   * SB28: code of the finding for a {@code .policy(...)} that inherits the default
-   * {@code SessionPolicy.evaluate(SessionMetadata)} and therefore enforces no lifetime.
-   */
-  static final String SESSION_POLICY_WITHOUT_EVALUATE = "sessions/policy-without-evaluate";
-
-  /**
-   * SB66: code of the finding for an unbounded {@code InMemoryAuditEventStore} behind
-   * {@code .audit(a -> a.storeBacked(...))}.
-   */
-  static final String AUDIT_IN_MEMORY_STORE_UNBOUNDED = "audit/in-memory-store-unbounded";
-
-  /**
-   * SB67: code of the finding for a {@code LoggingAuditSink} whose logger has
-   * {@code INFO} disabled, so the audit stream writes nothing.
-   */
-  static final String AUDIT_LOGGING_SINK_DISABLED = "audit/logging-sink-disabled";
-
-  /**
-   * ER32: prefix of the findings for an optional service registered more than once through
-   * {@code META-INF/services} - followed by the concern, for example
-   * {@code ambiguous-audit-service}.
-   */
-  static final String AMBIGUOUS_REGISTRATION_PREFIX = "ambiguous-";
-
-  /**
-   * SB42: code of the finding for a pre-built {@code .validator(...)} recorded together with
-   * values of the {@code .jwksUri(...)} shape, which the bootstrap cannot apply to it.
-   */
-  static final String JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR =
-      "jwt/expectations-ignored-with-validator";
 
   /**
    * V00.76 — consume the {@link eu.jsentinel.jcustos.dx.internal.JwtState}
@@ -663,29 +646,27 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       // validator instead, so STRICT stops the start and no path runs with weaker checks.
       java.util.List<String> ignored = jwt.jwksShapeSelection();
       if (!ignored.isEmpty()) {
-        warnings.add(new JCustosBootstrapWarning(Severity.ERROR,
-            JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR,
+        report(warnings, FindingCode.JWT_EXPECTATIONS_IGNORED_WITH_VALIDATOR,
             ".jwt(...) has a pre-built .validator(...) and also " + String.join(", ", ignored)
                 + "; the bootstrap cannot add these to a finished validator, so the validator "
                 + "was not installed.",
             "Move the expectations into the pre-built validator (its ClaimExpectations / the "
                 + "JwtValidatorSpec it is built from), or drop .validator(...) and use the "
-                + ".jwksUri(...) shape."));
+                + ".jwksUri(...) shape.");
         return;
       }
       JCustosServiceResolver.setJwtValidator(jwt.validator());
       services.add(new RegisteredJCustosService(
           eu.jsentinel.jcustos.jwt.api.JwtValidator.class,
-          jwt.validator().getClass(), "bootstrap-explicit", false));
+          jwt.validator().getClass(), ServiceSource.EXPLICIT.value(), false));
       return;
     }
 
     // jwksUri path.
     if (jwt.jwksUri() == null) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR,
-          "jwt/missing-jwks-uri-or-validator",
+      report(warnings, FindingCode.JWT_MISSING_JWKS_URI_OR_VALIDATOR,
           ".jwt(...) needs either .jwksUri(...) or .validator(...).",
-          "Add .jwksUri(URI.create(\"https://idp/.well-known/jwks.json\")) or pass .validator(...)."));
+          "Add .jwksUri(URI.create(\"https://idp/.well-known/jwks.json\")) or pass .validator(...).");
       return;
     }
 
@@ -696,18 +677,16 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       if (jwt.profile() == eu.jsentinel.jcustos.jwt.api.AlgorithmProfile.CUSTOM) {
         // RF02: CUSTOM has no intrinsic allow-list (toAllowList() would throw) — fail
         // gracefully as a STRICT-class warning instead of an uncaught exception.
-        warnings.add(new JCustosBootstrapWarning(Severity.ERROR,
-            "jwt/custom-profile-needs-allow-list",
+        report(warnings, FindingCode.JWT_CUSTOM_PROFILE_NEEDS_ALLOW_LIST,
             ".algorithmProfile(CUSTOM) has no intrinsic allow-list.",
-            "Pass an explicit .algorithmAllowList(...) instead of the CUSTOM profile."));
+            "Pass an explicit .algorithmAllowList(...) instead of the CUSTOM profile.");
         return;
       }
       allowList = jwt.profile().toAllowList();
     } else {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR,
-          "jwt/no-algorithm-allow-list",
+      report(warnings, FindingCode.JWT_NO_ALGORITHM_ALLOW_LIST,
           ".jwt(...) was configured without an algorithm profile or allow-list.",
-          "Add .algorithmProfile(AlgorithmProfile.STRICT_MODERN) or .algorithmAllowList(...)."));
+          "Add .algorithmProfile(AlgorithmProfile.STRICT_MODERN) or .algorithmAllowList(...).");
       return;
     }
 
@@ -723,44 +702,41 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // "https:///jwks" passed here and the factory threw out of install().
     String jwksRefusal = null;
     try {
-      EndpointSecurity.requireHttps(jwt.jwksUri(), JWKS_URI_NOT_HTTPS);
+      EndpointSecurity.requireHttps(jwt.jwksUri(), FindingCode.JWKS_URI_NOT_HTTPS.code());
     } catch (IllegalArgumentException refused) {
       jwksRefusal = refused.getMessage();
     }
     boolean acceptedOnlyForDevelopment =
         jwksRefusal == null && !EndpointSecurity.isHttpsEndpoint(jwt.jwksUri());
     if (jwksRefusal != null || acceptedOnlyForDevelopment) {
-      Severity severity = switch (state.mode()) {
-        case STRICT, PRODUCTION -> Severity.ERROR;
-        default -> acceptedOnlyForDevelopment ? Severity.INFO : Severity.ERROR;
-      };
-      warnings.add(new JCustosBootstrapWarning(severity, JWKS_URI_NOT_HTTPS,
+      boolean reportedAsError = report(warnings, FindingCode.JWKS_URI_NOT_HTTPS,
+          acceptedOnlyForDevelopment,
           jwksRefusal != null
               ? "JWKS URI is refused by the JWKS client: " + jwksRefusal
               : "JWKS URI is plain http to a loopback host (" + jwt.jwksUri().getHost()
                   + "), accepted only with -D" + EndpointSecurity.DEV_MODE_PROPERTY + "=true.",
           "Use an https JWKS endpoint. Plain http is accepted only to a loopback host "
               + "and only with -D" + EndpointSecurity.DEV_MODE_PROPERTY + "=true, never in "
-              + "production."));
-      if (severity == Severity.ERROR) {
+              + "production.");
+      if (reportedAsError) {
         return;
       }
     }
 
     if (jwt.issuer() == null) {
-      warnings.add(new JCustosBootstrapWarning(Severity.INFO, "jwt/issuer-missing",
+      report(warnings, FindingCode.JWT_ISSUER_MISSING,
           ".jwt(...) has no .issuer(...); inbound tokens will not be issuer-checked.",
-          "Add .issuer(\"https://idp/\")."));
+          "Add .issuer(\"https://idp/\").");
     }
 
     if (jwt.audiences() == null || jwt.audiences().isEmpty()) {
       // JS-SEC-005 (CWE-345): an empty acceptedAudiences accepts any aud. Surface
       // it (Konzept §567 / ClaimExpectations JavaDoc promised this INFO). Not an
       // ERROR — RFC 7519 makes aud validation conditional; STRICT stays on .oidc().
-      warnings.add(new JCustosBootstrapWarning(Severity.INFO, "claims/audience-empty",
+      report(warnings, FindingCode.CLAIMS_AUDIENCE_EMPTY,
           ".jwt(...) has no .audience(...); inbound tokens will not be audience-checked "
               + "(any aud is accepted). Unsafe behind a multi-RP shared IdP.",
-          "Add .audience(\"<your-client-id>\")."));
+          "Add .audience(\"<your-client-id>\").");
     }
 
     eu.jsentinel.jcustos.jwt.api.ClaimExpectations expectations =
@@ -777,9 +753,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         java.util.ServiceLoader.load(eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory.class)
             .findFirst();
     if (factory.isEmpty()) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "jwt/factory-missing",
+      report(warnings, FindingCode.JWT_FACTORY_MISSING,
           "No JwtValidatorFactory on the classpath (the jCustos-jwt module).",
-          "Add the jCustos-jwt dependency, or pass a pre-built .validator(...)."));
+          "Add the jCustos-jwt dependency, or pass a pre-built .validator(...).");
       return;
     }
     eu.jsentinel.jcustos.jwt.api.JwtValidator validator = factory.get().create(
@@ -787,26 +763,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     JCustosServiceResolver.setJwtValidator(validator);
     services.add(new RegisteredJCustosService(
         eu.jsentinel.jcustos.jwt.api.JwtValidator.class,
-        validator.getClass(), "bootstrap-jwks", false));
+        validator.getClass(), ServiceSource.JWKS.value(), false));
   }
-
-  /**
-   * SB41: code of the finding for a {@code .oauth2(...)} block. No shipped jCustos module reads
-   * the recorded configuration, so it is reported instead of being listed as a service.
-   */
-  static final String OAUTH2_RECORDED_NOT_WIRED = "dx/oauth2-recorded-not-wired";
-
-  /**
-   * SB41: code of the finding for a {@code .oidc(...)} block; see
-   * {@link #OAUTH2_RECORDED_NOT_WIRED}.
-   */
-  static final String OIDC_RECORDED_NOT_WIRED = "dx/oidc-recorded-not-wired";
-
-  /** SB41: code of the finding for an OAuth2 endpoint that is not {@code https}. */
-  static final String OAUTH2_ENDPOINT_NOT_HTTPS = "oauth2/endpoint-not-https";
-
-  /** SB41: code of the finding for an OIDC issuer that is not an {@code https} URL. */
-  static final String OIDC_ISSUER_NOT_HTTPS = "oidc/issuer-not-https";
 
   /**
    * SB41: appended to the messages of the gates that judge a recorded flag - the flag reaches no
@@ -848,54 +806,54 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     validateOAuth2(oauth2, warnings);
     // SB41 (CWE-684): the recorded configuration reaches no flow. Say so - also after a failed
     // validation - instead of listing OAuth2State as a registered service.
-    warnings.add(new JCustosBootstrapWarning(recordedNotWiredSeverity(), OAUTH2_RECORDED_NOT_WIRED,
+    report(warnings, FindingCode.OAUTH2_RECORDED_NOT_WIRED,
         ".oauth2(...) was recorded and validated but is NOT consumed by any shipped jCustos "
             + "module — no authorization-code, refresh or device flow, no PKCE or "
             + "refresh-rotation setting and no state store is wired from it.",
         "Pass the values to the flow you build yourself (OAuth2ClientConfig, "
             + "HttpAuthorizationCodeFlow; see the jcustos-vaadin-oidc skill), or drop the "
-            + ".oauth2(...) call."));
+            + ".oauth2(...) call.");
   }
 
   private void validateOAuth2(OAuth2State oauth2, List<JCustosBootstrapWarning> warnings) {
     if (oauth2.clientId() == null || oauth2.clientId().isBlank()) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oauth2/missing-client-id",
+      report(warnings, FindingCode.OAUTH2_MISSING_CLIENT_ID,
           ".oauth2(...) was configured without a .clientId(...).",
-          "Add .oauth2(o -> o.clientId(\"my-rp\") ...)."));
+          "Add .oauth2(o -> o.clientId(\"my-rp\") ...).");
       return;
     }
     if (oauth2.tokenEndpoint() == null) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oauth2/missing-token-endpoint",
+      report(warnings, FindingCode.OAUTH2_MISSING_TOKEN_ENDPOINT,
           ".oauth2(...) has no .tokenEndpoint(...).",
-          "Add .tokenEndpoint(URI.create(\"https://idp.example/token\"))."));
+          "Add .tokenEndpoint(URI.create(\"https://idp.example/token\")).");
       return;
     }
     // SB41: until 00.84.30 only the redirect URI was checked, so a plain-http token endpoint
     // passed STRICT. Every endpoint is reported, then the first ERROR ends the validation.
     boolean endpointRefused = false;
     endpointRefused |= reportEndpointNotHttps(oauth2.tokenEndpoint(),
-        OAUTH2_ENDPOINT_NOT_HTTPS, ".tokenEndpoint", warnings);
+        FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, ".tokenEndpoint", warnings);
     endpointRefused |= reportEndpointNotHttps(oauth2.authorizationEndpoint(),
-        OAUTH2_ENDPOINT_NOT_HTTPS, ".authorizationEndpoint", warnings);
+        FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, ".authorizationEndpoint", warnings);
     endpointRefused |= reportEndpointNotHttps(oauth2.revocationEndpoint(),
-        OAUTH2_ENDPOINT_NOT_HTTPS, ".revocationEndpoint", warnings);
+        FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, ".revocationEndpoint", warnings);
     endpointRefused |= reportEndpointNotHttps(oauth2.introspectionEndpoint(),
-        OAUTH2_ENDPOINT_NOT_HTTPS, ".introspectionEndpoint", warnings);
+        FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, ".introspectionEndpoint", warnings);
     endpointRefused |= reportEndpointNotHttps(oauth2.deviceAuthorizationEndpoint(),
-        OAUTH2_ENDPOINT_NOT_HTTPS, ".deviceAuthorizationEndpoint", warnings);
+        FindingCode.OAUTH2_ENDPOINT_NOT_HTTPS, ".deviceAuthorizationEndpoint", warnings);
     if (endpointRefused) {
       return;
     }
     if (oauth2.redirectUri() != null && !isHttpsOrLoopback(oauth2.redirectUri())) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oauth2/redirect-uri-not-https",
+      report(warnings, FindingCode.OAUTH2_REDIRECT_URI_NOT_HTTPS,
           ".redirectUri(" + oauth2.redirectUri() + ") is neither https nor http://localhost*.",
-          "Use an https redirect URI (or http://localhost... for local development)."));
+          "Use an https redirect URI (or http://localhost... for local development).");
       return;
     }
     if (oauth2.scopes().isEmpty()) {
-      warnings.add(new JCustosBootstrapWarning(Severity.INFO, "oauth2/scope-empty",
+      report(warnings, FindingCode.OAUTH2_SCOPE_EMPTY,
           ".oauth2(...) requested no scopes.",
-          "Add .scope(\"openid\", \"profile\") if the IdP expects scopes."));
+          "Add .scope(\"openid\", \"profile\") if the IdP expects scopes.");
     }
 
     // Publish a non-secret snapshot for OAuth2DiagnosticContributor (Konzept §13.3). Like the
@@ -916,28 +874,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // JCustosRuntime.warnings() and the log. SB41: the gate judges the recorded flag - no shipped
     // flow reads it (HttpAuthorizationCodeFlow always sends an S256 challenge).
     if (publicClient && !oauth2.pkceRequired()) {
-      Severity sev = switch (state.mode()) {
-        case STRICT, PRODUCTION -> Severity.ERROR;
-        default -> Severity.INFO;
-      };
-      warnings.add(new JCustosBootstrapWarning(sev, "oauth2/public-client-without-pkce",
+      report(warnings, FindingCode.OAUTH2_PUBLIC_CLIENT_WITHOUT_PKCE,
           "OAuth2 public client (no client authentication) has PKCE disabled"
               + RECORDED_VALUE_ONLY + ".",
           "Enable PKCE with .pkceRequired(true) — a public client without PKCE is exposed to "
-              + "authorization-code interception (RFC 7636)."));
+              + "authorization-code interception (RFC 7636).");
     }
-  }
-
-  /**
-   * SB41: the severity of {@code dx/oauth2-recorded-not-wired} and
-   * {@code dx/oidc-recorded-not-wired} - the same rule as JS-SEC-055: ERROR in STRICT, so STRICT
-   * refuses to boot on an inert sub-builder, WARNING otherwise.
-   */
-  private Severity recordedNotWiredSeverity() {
-    return switch (state.mode()) {
-      case STRICT -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
   }
 
   /**
@@ -950,19 +892,20 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * misconfigured URI may carry a credential.
    *
    * @param endpoint the endpoint, or {@code null} when it was not configured
-   * @param code     the finding code
+   * @param code     the finding; refused is its {@link FindingCode#gate()}, plain {@code http}
+   *                 to a loopback host its {@link FindingCode#relaxedGate()}
    * @param setter   the builder method that recorded it, for the message
    * @param warnings the running warning list to append to
    * @return whether an ERROR was reported
    */
-  private boolean reportEndpointNotHttps(java.net.URI endpoint, String code, String setter,
+  private boolean reportEndpointNotHttps(java.net.URI endpoint, FindingCode code, String setter,
       List<JCustosBootstrapWarning> warnings) {
     if (endpoint == null) {
       return false;
     }
     String refusal = null;
     try {
-      EndpointSecurity.requireHttps(endpoint, code);
+      EndpointSecurity.requireHttps(endpoint, code.code());
     } catch (IllegalArgumentException refused) {
       refusal = refused.getMessage();
     }
@@ -971,19 +914,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (refusal == null && !acceptedOnlyForDevelopment) {
       return false;
     }
-    Severity severity = switch (state.mode()) {
-      case STRICT, PRODUCTION -> Severity.ERROR;
-      default -> acceptedOnlyForDevelopment ? Severity.INFO : Severity.ERROR;
-    };
-    warnings.add(new JCustosBootstrapWarning(severity, code,
+    return report(warnings, code, acceptedOnlyForDevelopment,
         refusal != null
             ? setter + "(...) is refused: " + refusal
             : setter + "(...) is plain http to a loopback host (" + endpoint.getHost()
                 + "), accepted only with -D" + EndpointSecurity.DEV_MODE_PROPERTY + "=true.",
         "Use an https endpoint. Plain http is accepted only to a loopback host "
             + "and only with -D" + EndpointSecurity.DEV_MODE_PROPERTY + "=true, never in "
-            + "production."));
-    return severity == Severity.ERROR;
+            + "production.");
   }
 
   /**
@@ -1035,26 +973,26 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
     validateOidc(oidc, warnings);
     // SB41 (CWE-684): see applyOAuth2Configuration.
-    warnings.add(new JCustosBootstrapWarning(recordedNotWiredSeverity(), OIDC_RECORDED_NOT_WIRED,
+    report(warnings, FindingCode.OIDC_RECORDED_NOT_WIRED,
         ".oidc(...) was recorded and validated but is NOT consumed by any shipped jCustos "
             + "module — no login flow, nonce, acr_values/max_age, vendor mapping or logout "
             + "allow-list is wired.",
         "Pass the values to the flow you build yourself (AbstractOAuth2CallbackView, "
             + "HttpAuthorizationCodeFlow, DefaultIdTokenValidator; see the jcustos-vaadin-oidc "
-            + "skill), or drop the .oidc(...) call."));
+            + "skill), or drop the .oidc(...) call.");
   }
 
   private void validateOidc(OidcState oidc, List<JCustosBootstrapWarning> warnings) {
     if (oidc.issuer() == null || oidc.issuer().isBlank()) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oidc/missing-issuer",
+      report(warnings, FindingCode.OIDC_MISSING_ISSUER,
           ".oidc(...) was configured without an .issuer(...).",
-          "Add .oidc(o -> o.issuer(\"https://idp.example/realm\") ...)."));
+          "Add .oidc(o -> o.issuer(\"https://idp.example/realm\") ...).");
       return;
     }
     if (oidc.clientId() == null || oidc.clientId().isBlank()) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oidc/missing-client-id",
+      report(warnings, FindingCode.OIDC_MISSING_CLIENT_ID,
           ".oidc(...) has no .clientId(...).",
-          "Add .clientId(\"my-app\")."));
+          "Add .clientId(\"my-app\").");
       return;
     }
     // SB41: OpenID Connect Discovery 1.0 requires an https issuer; until 00.84.30 a plain-http
@@ -1063,31 +1001,30 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     try {
       issuer = new java.net.URI(oidc.issuer());
     } catch (java.net.URISyntaxException invalid) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, OIDC_ISSUER_NOT_HTTPS,
+      report(warnings, FindingCode.OIDC_ISSUER_NOT_HTTPS,
           ".issuer(...) is not a valid URI: " + invalid.getReason(),
-          "Use the https issuer URL the provider publishes in its discovery document."));
+          "Use the https issuer URL the provider publishes in its discovery document.");
       return;
     }
-    if (reportEndpointNotHttps(issuer, OIDC_ISSUER_NOT_HTTPS, ".issuer", warnings)) {
+    if (reportEndpointNotHttps(issuer, FindingCode.OIDC_ISSUER_NOT_HTTPS, ".issuer", warnings)) {
       return;
     }
     if (!oidc.scopes().contains("openid")) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oidc/scope-without-openid",
+      report(warnings, FindingCode.OIDC_SCOPE_WITHOUT_OPENID,
           ".oidc(...) scope must include \"openid\" (it is an OIDC spec requirement).",
-          "Add .scope(\"openid\", ...)."));
+          "Add .scope(\"openid\", ...).");
       return;
     }
     if (oidc.redirectUri() != null && !isHttpsOrLoopback(oidc.redirectUri())) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR, "oidc/redirect-uri-not-https",
+      report(warnings, FindingCode.OIDC_REDIRECT_URI_NOT_HTTPS,
           ".redirectUri(" + oidc.redirectUri() + ") is neither https nor http://localhost*.",
-          "Use an https redirect URI (or http://localhost... for local development)."));
+          "Use an https redirect URI (or http://localhost... for local development).");
       return;
     }
     if (oidc.logoutEnabled() && oidc.postLogoutRedirectUri() == null) {
-      warnings.add(new JCustosBootstrapWarning(Severity.ERROR,
-          "oidc/logout-without-post-logout-redirect-uri",
+      report(warnings, FindingCode.OIDC_LOGOUT_WITHOUT_POST_LOGOUT_REDIRECT_URI,
           ".logoutEnabled(true) needs a .postLogoutRedirectUri(...).",
-          "Add .postLogoutRedirectUri(URI.create(\"https://app.example/\"))."));
+          "Add .postLogoutRedirectUri(URI.create(\"https://app.example/\")).");
       return;
     }
 
@@ -1104,19 +1041,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // shipped flow reads it, and HttpAuthorizationCodeFlow sends a nonce only when the caller
     // passes one.
     if (!oidc.requireNonce()) {
-      Severity sev = switch (state.mode()) {
-        case STRICT, PRODUCTION -> Severity.ERROR;
-        default -> Severity.INFO;
-      };
-      warnings.add(new JCustosBootstrapWarning(sev, "oidc/nonce-disabled",
+      report(warnings, FindingCode.OIDC_NONCE_DISABLED,
           "OIDC nonce is disabled (.requireNonce(false))" + RECORDED_VALUE_ONLY + ".",
           "Keep the nonce enabled — it binds the id_token to this login and defends the code flow "
-              + "against id_token replay / login-CSRF."));
+              + "against id_token replay / login-CSRF.");
     }
   }
-
-  /** Registration source of a service the bootstrap found through {@code META-INF/services}. */
-  protected static final String SOURCE_SPI_REGISTERED = "spi-registered";
 
   /**
    * Wires the {@link AuthenticationService} and the {@link AuthorizationService}: the one
@@ -1145,9 +1075,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (authn != null) {
       JCustosServiceResolver.setAuthenticationService(authn);
       services.add(new RegisteredJCustosService(
-          AuthenticationService.class, authn.getClass(), "bootstrap-explicit", false));
+          AuthenticationService.class, authn.getClass(), ServiceSource.EXPLICIT.value(), false));
     } else {
-      registeredService(AuthenticationService.class, "authentication", bootstrapName,
+      registeredService(AuthenticationService.class, "authentication",
+          FindingCode.AMBIGUOUS_AUTHENTICATION_SERVICE, FindingCode.MISSING_AUTHENTICATION_SERVICE,
+          bootstrapName,
           JCustosServiceResolver::findAuthenticationService, services, warnings);
     }
 
@@ -1155,44 +1087,44 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (authz != null) {
       JCustosServiceResolver.setAuthorizationService(authz);
       services.add(new RegisteredJCustosService(
-          AuthorizationService.class, authz.getClass(), "bootstrap-explicit", false));
+          AuthorizationService.class, authz.getClass(), ServiceSource.EXPLICIT.value(), false));
     } else {
-      registeredService(AuthorizationService.class, "authorization", bootstrapName,
+      registeredService(AuthorizationService.class, "authorization",
+          FindingCode.AMBIGUOUS_AUTHORIZATION_SERVICE, FindingCode.MISSING_AUTHORIZATION_SERVICE,
+          bootstrapName,
           JCustosServiceResolver::findAuthorizationService, services, warnings);
     }
   }
 
-  private static void registeredService(Class<?> spi,
-                                        String concern,
-                                        String bootstrapName,
-                                        Supplier<? extends Optional<?>> lookup,
-                                        List<RegisteredJCustosService> services,
-                                        List<JCustosBootstrapWarning> warnings) {
+  private void registeredService(Class<?> spi,
+                                 String concern,
+                                 FindingCode ambiguous,
+                                 FindingCode missing,
+                                 String bootstrapName,
+                                 Supplier<? extends Optional<?>> lookup,
+                                 List<RegisteredJCustosService> services,
+                                 List<JCustosBootstrapWarning> warnings) {
     String name = spi.getSimpleName();
     Optional<?> registered;
     try {
       registered = lookup.get();
     } catch (IllegalStateException severalImplementations) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          AMBIGUOUS_REGISTRATION_PREFIX + concern + "-service",
+      report(warnings, ambiguous,
           "Several " + name + " implementations are registered for " + bootstrapName
               + " and none was passed explicitly: " + severalImplementations.getMessage(),
           "Register exactly one via @JCustosAutoService(" + name + ".class), or call ."
-              + concern + "(...)."));
+              + concern + "(...).");
       return;
     }
     if (registered.isPresent()) {
       services.add(new RegisteredJCustosService(
-          spi, registered.get().getClass(), SOURCE_SPI_REGISTERED, false));
+          spi, registered.get().getClass(), ServiceSource.SPI_REGISTERED.value(), false));
       return;
     }
-    warnings.add(new JCustosBootstrapWarning(
-        Severity.ERROR,
-        "missing-" + concern + "-service",
+    report(warnings, missing,
         "No " + name + " configured for " + bootstrapName + ".",
         "Call ." + concern + "(...) or register an implementation via "
-            + "@JCustosAutoService(" + name + ".class)."));
+            + "@JCustosAutoService(" + name + ".class).");
   }
 
   /**
@@ -1209,23 +1141,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       JCustosServiceResolver.setDenyByDefault(configured);
       services.add(new RegisteredJCustosService(
           JCustosServiceResolver.class, Boolean.class,
-          "bootstrap-deny-by-default=" + configured, false));
+          ServiceSource.DENY_BY_DEFAULT.value(configured), false));
     }
     if (JCustosServiceResolver.isDenyByDefault()) {
       return;
     }
-    Severity severity = switch (state.mode()) {
-      case STRICT -> Severity.ERROR;
-      case PRODUCTION -> Severity.WARNING;
-      default -> null;
-    };
-    if (severity != null) {
-      warnings.add(new JCustosBootstrapWarning(
-          severity,
-          "authorization/allow-by-omission",
-          "Deny-by-default is off: an element without a security annotation is served to everyone.",
-          "Call .denyByDefault(true) and mark public entry points with @PublicRoute."));
-    }
+    // PRODUCTION_RISK: nothing in the development modes
+    report(warnings, FindingCode.AUTHORIZATION_ALLOW_BY_OMISSION,
+        "Deny-by-default is off: an element without a security annotation is served to everyone.",
+        "Call .denyByDefault(true) and mark public entry points with @PublicRoute.");
   }
 
   /**
@@ -1279,13 +1203,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       // JS-SEC-080 (CWE-778): no .audit(...) and nothing registered elsewhere means the
       // application runs without an audit trail. Say so - as an error in STRICT.
       if (registered.isEmpty()) {
-        Severity severity = state.mode() == JCustosBootstrapMode.STRICT ? Severity.ERROR : Severity.WARNING;
-        warnings.add(new JCustosBootstrapWarning(
-            severity,
-            "audit/noop-fallback",
+        report(warnings, FindingCode.AUDIT_NOOP_FALLBACK,
             "No JCustosAuditService is configured; security events are discarded.",
             "Call .audit(a -> a.logging()) (or .ringBuffer(n), .storeBacked(...)) or register a "
-                + "JCustosAuditService via META-INF/services."));
+                + "JCustosAuditService via META-INF/services.");
       }
       // SB67 (CWE-778): a DefaultCompositeAuditService from META-INF/services whose
       // logging sink writes nothing keeps events in the ring buffer only.
@@ -1329,32 +1250,26 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
 
     // empty .audit(a -> {})
     if (!audit.hasAnySelection()) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "audit/missing-service",
+      report(warnings, FindingCode.AUDIT_MISSING_SERVICE,
           ".audit(...) was called without a selection method.",
-          "Choose one of .securityAuditService(...), .storeBacked(...), .logging(), .ringBuffer(n)."));
+          "Choose one of .securityAuditService(...), .storeBacked(...), .logging(), .ringBuffer(n).");
       return;
     }
 
     boolean directWithComposition = audit.directService() != null
         && audit.hasCompositionInputs();
     if (directWithComposition) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "audit/conflicting-direct-service",
+      report(warnings, FindingCode.AUDIT_CONFLICTING_DIRECT_SERVICE,
           ".securityAuditService(...) was combined with another audit selection method.",
-          "Either pass a pre-built service via .securityAuditService(...), or compose via .storeBacked(...) / .logging() / .ringBuffer(...). Not both."));
+          "Either pass a pre-built service via .securityAuditService(...), or compose via .storeBacked(...) / .logging() / .ringBuffer(...). Not both.");
       // do not register anything when configuration is ambiguous
       return;
     }
 
     if (audit.storeBackedRequested() && audit.storeBackedStore() == null) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "audit/store-backed-without-store",
+      report(warnings, FindingCode.AUDIT_STORE_BACKED_WITHOUT_STORE,
           ".storeBacked(null) is not a valid audit configuration.",
-          "Pass a non-null AuditEventStore to .storeBacked(...)."));
+          "Pass a non-null AuditEventStore to .storeBacked(...).");
       return;
     }
 
@@ -1362,11 +1277,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
 
     if (audit.ringBufferEnabled() && audit.ringBufferCapacityProvided()
         && audit.ringBufferCapacity() <= 0) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "audit/invalid-ring-buffer-capacity",
+      report(warnings, FindingCode.AUDIT_INVALID_RING_BUFFER_CAPACITY,
           ".ringBuffer(" + audit.ringBufferCapacity() + ") — capacity must be > 0.",
-          "Pass a positive int (RingBufferAuditSink.DEFAULT_CAPACITY = 256)."));
+          "Pass a positive int (RingBufferAuditSink.DEFAULT_CAPACITY = 256).");
       return;
     }
 
@@ -1374,14 +1287,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     String source;
     if (audit.directService() != null) {
       finalService = audit.directService();
-      source = "bootstrap-explicit";
+      source = ServiceSource.EXPLICIT.value();
       if (finalService instanceof DefaultCompositeAuditService composite) {
         reportIneffectiveLoggingSink(composite.loggingSink(), false, warnings);
       }
     } else {
       LoggingAuditSink loggingSink = audit.loggingEnabled() ? new LoggingAuditSink() : null;
       finalService = buildComposedAuditService(audit, loggingSink);
-      source = "bootstrap-composed";
+      source = ServiceSource.COMPOSED.value();
       reportIneffectiveLoggingSink(loggingSink, audit.storeBackedRequested(), warnings);
     }
 
@@ -1408,20 +1321,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         || inMemory.capacity().isPresent()) {
       return;
     }
-    Severity severity = switch (state.mode()) {
-      case STRICT -> Severity.ERROR;
-      case PRODUCTION -> Severity.WARNING;
-      default -> null;
-    };
-    if (severity != null) {
-      warnings.add(new JCustosBootstrapWarning(
-          severity,
-          AUDIT_IN_MEMORY_STORE_UNBOUNDED,
-          "The audit store keeps every event on the heap; without a scheduled purgeOlderThan "
-              + "an unauthenticated client can exhaust memory.",
-          "Use a persistent AuditEventStore with a scheduled purgeOlderThan, or construct "
-              + "InMemoryAuditEventStore with an explicit capacity."));
-    }
+    // PRODUCTION_RISK: nothing in the development modes
+    report(warnings, FindingCode.AUDIT_IN_MEMORY_STORE_UNBOUNDED,
+        "The audit store keeps every event on the heap; without a scheduled purgeOlderThan "
+            + "an unauthenticated client can exhaust memory.",
+        "Use a persistent AuditEventStore with a scheduled purgeOlderThan, or construct "
+            + "InMemoryAuditEventStore with an explicit capacity.");
   }
 
   /**
@@ -1442,9 +1347,6 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (loggingSink == null || loggingSink.isEffective()) {
       return;
     }
-    Severity severity = !storeBacked && state.mode() == JCustosBootstrapMode.STRICT
-        ? Severity.ERROR
-        : Severity.WARNING;
     String message = storeBacked
         ? "Audit logging sink is configured but INFO is disabled for logger '"
             + LoggingAuditSink.AUDIT_LOGGER_NAME
@@ -1452,12 +1354,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         : "Audit logging sink is configured but INFO is disabled for logger '"
             + LoggingAuditSink.AUDIT_LOGGER_NAME
             + "'; only the in-memory ring buffer records events.";
-    warnings.add(new JCustosBootstrapWarning(
-        severity,
-        AUDIT_LOGGING_SINK_DISABLED,
+    // the relaxed form: the store keeps a durable record beside the silent sink
+    report(warnings, FindingCode.AUDIT_LOGGING_SINK_DISABLED, storeBacked,
         message,
         "Enable INFO for " + LoggingAuditSink.AUDIT_LOGGER_NAME
-            + " (dedicated appender recommended) or add .storeBacked(...)."));
+            + " (dedicated appender recommended) or add .storeBacked(...).");
   }
 
   /**
@@ -1482,7 +1383,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     JCustosServiceResolver.setCredentialAuditPublisher(new CredentialAuditPublisher(auditService));
     services.add(new RegisteredJCustosService(
         CredentialAuditPublisher.class, CredentialAuditPublisher.class,
-        "bootstrap-composed", false));
+        ServiceSource.COMPOSED.value(), false));
   }
 
   private static JCustosAuditService buildComposedAuditService(AuditState audit,
@@ -1576,29 +1477,23 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
 
     if (adapter == AdapterKind.STANDALONE) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.INFO,
-          "standalone/sessions-not-applicable",
+      report(warnings, FindingCode.STANDALONE_SESSIONS_NOT_APPLICABLE,
           ".sessions(...) was configured on StandaloneSecurity.bootstrap(); the CLI adapter has no session model.",
-          "Drop the .sessions(...) call or use Vaadin / REST adapters."));
+          "Drop the .sessions(...) call or use Vaadin / REST adapters.");
       return;
     }
 
     // Validate timeout/lifetime up front
     if (session.timeoutConfigured() && !isValidDuration(session.idleTimeout())) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "sessions/invalid-timeout",
+      report(warnings, FindingCode.SESSIONS_INVALID_TIMEOUT,
           ".timeout(" + session.idleTimeout() + ") — must be a positive, finite Duration.",
-          "Pass Duration.ofMinutes(n) with n > 0."));
+          "Pass Duration.ofMinutes(n) with n > 0.");
       return;
     }
     if (session.absoluteLifetimeConfigured() && !isValidDuration(session.absoluteLifetime())) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "sessions/invalid-timeout",
+      report(warnings, FindingCode.SESSIONS_INVALID_TIMEOUT,
           ".absoluteLifetime(" + session.absoluteLifetime() + ") — must be a positive, finite Duration.",
-          "Pass Duration.ofHours(n) with n > 0."));
+          "Pass Duration.ofHours(n) with n > 0.");
       return;
     }
 
@@ -1607,11 +1502,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         && session.sessionStore() == null
         && session.policy() == null;
     if (timeoutWithoutHome) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "sessions/missing-store",
+      report(warnings, FindingCode.SESSIONS_MISSING_STORE,
           ".timeout(...) / .absoluteLifetime(...) were configured without a SessionStore or SessionPolicy.",
-          "Pair the timeout with .storeBacked(...) or .policy(...)."));
+          "Pair the timeout with .storeBacked(...) or .policy(...).");
       return;
     }
 
@@ -1632,12 +1525,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       // TimeoutSessionPolicy (30 min idle / 12 h absolute), so an unconfigured lifetime is no
       // longer a silent no-op and no longer gates STRICT or PRODUCTION; the finding stays as
       // INFO so the implicit choice is visible in the bootstrap report.
-      warnings.add(new JCustosBootstrapWarning(Severity.INFO, "sessions/no-timeout-policy",
+      report(warnings, FindingCode.SESSIONS_NO_TIMEOUT_POLICY,
           ".storeBacked(...) sessions are configured without .timeout(...) / "
               + ".absoluteLifetime(...) / .policy(...) — the secure default applies "
               + "(30 min idle, 12 h absolute, rotation after login).",
           "Configure .timeout(Duration) and .absoluteLifetime(Duration) to choose your own "
-              + "limits, or supply a custom .policy(...)."));
+              + "limits, or supply a custom .policy(...).");
     }
 
     // SB28 (CWE-613, CWE-636): the Vaadin and REST adapters ask a policy only
@@ -1647,13 +1540,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // custom .policy(...) wins below, it also replaces the secure default. NoopSessionPolicy
     // is the documented opt-out and is not reported here.
     if (session.policy() != null && SessionPolicies.inheritsDefaultEvaluate(session.policy())) {
-      Severity severity = switch (state.mode()) {
-        case STRICT, PRODUCTION -> Severity.ERROR;
-        default -> Severity.WARNING;
-      };
-      warnings.add(new JCustosBootstrapWarning(severity, SESSION_POLICY_WITHOUT_EVALUATE,
+      report(warnings, FindingCode.SESSIONS_POLICY_WITHOUT_EVALUATE,
           SessionPolicies.inheritedEvaluateMessage(session.policy(), "the Vaadin and REST adapters"),
-          SessionPolicies.inheritedEvaluateRemedy()));
+          SessionPolicies.inheritedEvaluateRemedy());
     }
 
     // Policy: custom .policy(...) wins; otherwise construct TimeoutSessionPolicy
@@ -1666,7 +1555,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       registerSessionPolicy(effectivePolicy);
       services.add(new RegisteredJCustosService(
           SessionPolicy.class, effectivePolicy.getClass(),
-          session.policy() != null ? "bootstrap-explicit" : "bootstrap-composed",
+          (session.policy() != null ? ServiceSource.EXPLICIT : ServiceSource.COMPOSED).value(),
           false));
     }
 
@@ -1675,24 +1564,22 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       JCustosServiceResolver.setJCustosVersionStore(session.securityVersionStore());
       services.add(new RegisteredJCustosService(
           JCustosVersionStore.class, session.securityVersionStore().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
       // ER32: an ambiguous registration is reported as ambiguous-subject-id-resolver, which
       // refuses the start once the configuration pass is complete
       if (session.subjectIdResolver() == null
           && registration(JCustosServiceResolver::findSubjectIdResolver)
               .map(Optional::isEmpty).getOrElse(false)) {
-        warnings.add(new JCustosBootstrapWarning(
-            Severity.ERROR,
-            "security-version-without-subject-id-resolver",
+        report(warnings, FindingCode.SECURITY_VERSION_WITHOUT_SUBJECT_ID_RESOLVER,
             ".securityVersion(...) was configured without a SubjectIdResolver; drift detection cannot resolve subjects.",
-            "Call .subjectIdResolver(...) or register one via @JCustosAutoService."));
+            "Call .subjectIdResolver(...) or register one via @JCustosAutoService.");
       }
     }
     if (session.subjectIdResolver() != null) {
       registerSubjectIdResolver(session.subjectIdResolver());
       services.add(new RegisteredJCustosService(
           SubjectIdResolver.class, session.subjectIdResolver().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
 
     // SessionStore — recorded here, wired by the adapter: Vaadin hands it to the session
@@ -1702,7 +1589,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (session.sessionStore() != null) {
       services.add(new RegisteredJCustosService(
           SessionStore.class, session.sessionStore().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
   }
 
@@ -1879,8 +1766,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     for (SecurityKeyChecks.Finding finding : SecurityKeyChecks.check(bundle,
         hierarchy, securityKeys.knownRoles(),
         securityKeys.configurationKeys(), clock.instant())) {
-      warnings.add(new JCustosBootstrapWarning(finding.gravity().severityIn(state.mode()),
-          finding.code(), finding.message(), finding.hint()));
+      finding.gate().severityIn(state.mode()).ifPresent(severity -> warnings.add(
+          new JCustosBootstrapWarning(severity, finding.code(), finding.message(),
+              finding.hint())));
     }
 
     RoleAssignmentStore roleStore = wireRoleChanges(bundle, clock, services, warnings);
@@ -1897,13 +1785,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       }
       if (current == null) {
         current = Optional::empty;
-        warnings.add(new JCustosBootstrapWarning(
-            SecurityKeyChecks.Gravity.ADVISORY.severityIn(state.mode()),
-            SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE,
+        report(warnings, FindingCode.SECURITY_KEYS_WITHHOLDING_WITHOUT_ASSURANCE,
             "No source of the session assurance is configured: every role with a security-key "
                 + "requirement is withheld from every request.",
             "Pass .securityKeys(services, k -> k.currentAssurance(...)) with the assurance of the "
-                + "current request."));
+                + "current request.");
       }
       wrapAuthorization(bundle, assuranceStore, current, clock, services, warnings);
     }
@@ -1919,7 +1805,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     SecurityKeyCheckInputs.publish(new SecurityKeyCheckInputs.Snapshot(registered,
         securityKeys.knownRoles(), securityKeys.configurationKeys(), clock));
     services.add(new RegisteredJCustosService(WebAuthnServices.class,
-        bundle.ceremonies().getClass(), "bootstrap-security-keys", false));
+        bundle.ceremonies().getClass(), ServiceSource.SECURITY_KEYS.value(), false));
   }
 
   /**
@@ -1941,14 +1827,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         versionStore = Optional.empty();
       }
       if (versionStore.isEmpty()) {
-        warnings.add(new JCustosBootstrapWarning(
-            SecurityKeyChecks.Gravity.UNSAFE.severityIn(state.mode()),
-            SecurityKeyDiagnosticCodes.NO_VERSION_STORE,
+        report(warnings, FindingCode.SECURITY_KEYS_NO_VERSION_STORE,
             "No single JCustosVersionStore is registered: a role change does not end the "
                 + "subject's sessions, and no enrolment period starts when a role with a "
                 + "requirement is granted.",
             "Call .sessions(s -> s.securityVersion(versionStore)) - an "
-                + "ObservableJCustosVersionStore ends Vaadin sessions at once."));
+                + "ObservableJCustosVersionStore ends Vaadin sessions at once.");
         return roleStore;
       }
       decorated = new VersionBumpingRoleAssignmentStore(roleStore, versionStore.get());
@@ -1957,7 +1841,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         bundle.accountStates(), bundle.inventory(), bundle.rpId(),
         auditResolvedPerRecord(), clock, new SecureRandom()));
     services.add(new RegisteredJCustosService(RoleAssignmentStore.class,
-        VersionBumpingRoleAssignmentStore.class, "bootstrap-security-keys", false));
+        VersionBumpingRoleAssignmentStore.class, ServiceSource.SECURITY_KEYS.value(), false));
     return decorated;
   }
 
@@ -2015,7 +1899,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         Optional.ofNullable(securityKeys.permissionMapping()));
     JCustosServiceResolver.setAuthorizationService(wrapped);
     services.add(new RegisteredJCustosService(AuthorizationService.class,
-        WithholdingAuthorizationService.class, "bootstrap-security-keys", false));
+        WithholdingAuthorizationService.class, ServiceSource.SECURITY_KEYS.value(), false));
   }
 
   /** The subject id of the registered resolver, or {@code null} (withholds every requiring role). */
@@ -2062,24 +1946,20 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
     RoleState roles = state.roleState();
     if (roles.hierarchy() == null) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.INFO,
-          "roles/missing-hierarchy",
+      report(warnings, FindingCode.ROLES_MISSING_HIERARCHY,
           ".roles(...) was called without .hierarchy(...).",
-          "Configure a RoleHierarchy or drop the .roles(...) call."));
+          "Configure a RoleHierarchy or drop the .roles(...) call.");
       return;
     }
     try {
       JCustosServiceResolver.setRoleHierarchy(roles.hierarchy());
       services.add(new RegisteredJCustosService(
           RoleHierarchy.class, roles.hierarchy().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     } catch (IllegalStateException cycle) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "roles/hierarchy-cycle",
+      report(warnings, FindingCode.ROLES_HIERARCHY_CYCLE,
           "Role hierarchy is invalid: " + cycle.getMessage(),
-          "Inspect the RoleHierarchy.Builder includes() chain and remove the cycle."));
+          "Inspect the RoleHierarchy.Builder includes() chain and remove the cycle.");
     }
   }
 
@@ -2124,9 +2004,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (cred.modernRequested()) {
       Object loaded = loadModernHashingService(handedOver == null ? pepper : null);
       if (loaded == null) {
-        warnings.add(new JCustosBootstrapWarning(
-            Severity.ERROR,
-            "credentials/modern-without-bc",
+        report(warnings, FindingCode.CREDENTIALS_MODERN_WITHOUT_BC,
             pepper == null
                 ? ".modern() requires the jCustos-crypto-bc module on the classpath."
                 : ".modern() with .pepper(...) requires the jCustos-crypto-bc module, version"
@@ -2136,7 +2014,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
                 + "    <groupId>eu.jsentinel.jcustos</groupId>\n"
                 + "    <artifactId>jCustos-crypto-bc</artifactId>\n"
                 + "    <version>${jcustos.version}</version>\n"
-                + "  </dependency>"));
+                + "  </dependency>");
         // do not register anything further when the explicit modern
         // request can't be honored
         return;
@@ -2167,7 +2045,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       JCustosServiceResolver.setPasswordHashingService(cred.passwordHasher());
       services.add(new RegisteredJCustosService(
           PasswordHasher.class, cred.passwordHasher().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
 
     // V00.71 pipeline. JS-SEC-073 (CWE-684): the hashing service IS wired —
@@ -2178,7 +2056,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       JCustosServiceResolver.setCredentialHashingService(cred.hashingService());
       services.add(new RegisteredJCustosService(
           PasswordHashingService.class, cred.hashingService().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
       kdfBudgetProblem(cred.hashingService()).ifPresent(warnings::add);
     }
     // A pepper composed into that pipeline is active and listed as a service.
@@ -2187,59 +2065,49 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // as "bootstrap-explicit", indistinguishable from the wired entries above and
     // falsely reading as "configured and active" — the JS-SEC-055 pattern.
     // Report them as recorded-not-wired instead: WARNING, and in STRICT a hard
-    // boot failure, so nobody ships an inert pepper or credential store.
-    Severity credentialRecordedNotWired = switch (state.mode()) {
-      case STRICT -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
+    // boot failure (GateClass.UNSAFE), so nobody ships an inert pepper or credential store.
     if (pepper != null) {
       if (pepperComposed) {
         // the pepper is part of the wired pipeline: an active service, no finding
         services.add(new RegisteredJCustosService(
-            PepperService.class, pepper.getClass(), "bootstrap-explicit", false));
+            PepperService.class, pepper.getClass(), ServiceSource.EXPLICIT.value(), false));
         pepperActiveKeyProblem(pepper).ifPresent(warnings::add);
       } else {
-        warnings.add(pepperNotWired(credentialRecordedNotWired, pepper.getClass(),
-            handedOver != null));
+        reportPepperNotWired(pepper.getClass(), handedOver != null, warnings);
       }
     }
     if (cred.credentialStore() != null) {
-      warnings.add(recordedNotWired(credentialRecordedNotWired, "store", ".credentialStore(...)",
-          cred.credentialStore().getClass(),
-          "Hand the store to your application's credential wiring; drop the call if nothing reads it."));
+      reportRecordedNotWired(FindingCode.CREDENTIAL_STORE_RECORDED_NOT_WIRED,
+          ".credentialStore(...)", cred.credentialStore().getClass(),
+          "Hand the store to your application's credential wiring; drop the call if nothing reads it.",
+          warnings);
     }
     if (cred.passwordChangeService() != null) {
-      warnings.add(recordedNotWired(credentialRecordedNotWired, "change", ".passwordChange(...)",
-          cred.passwordChangeService().getClass(),
-          "Expose the service through your application's wiring; drop the call if nothing reads it."));
+      reportRecordedNotWired(FindingCode.CREDENTIAL_CHANGE_RECORDED_NOT_WIRED,
+          ".passwordChange(...)", cred.passwordChangeService().getClass(),
+          "Expose the service through your application's wiring; drop the call if nothing reads it.",
+          warnings);
     }
     if (cred.passwordResetService() != null) {
-      warnings.add(recordedNotWired(credentialRecordedNotWired, "reset", ".passwordReset(...)",
-          cred.passwordResetService().getClass(),
-          "Expose the service through your application's wiring; drop the call if nothing reads it."));
+      reportRecordedNotWired(FindingCode.CREDENTIAL_RESET_RECORDED_NOT_WIRED,
+          ".passwordReset(...)", cred.passwordResetService().getClass(),
+          "Expose the service through your application's wiring; drop the call if nothing reads it.",
+          warnings);
     }
 
     // STRICT-ERROR validation: change/reset need a hashing service
     boolean needsHashing = cred.passwordChangeService() != null
         || cred.passwordResetService() != null;
     if (needsHashing && cred.hashingService() == null) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.ERROR,
-          "credentials/missing-hashing",
+      report(warnings, FindingCode.CREDENTIALS_MISSING_HASHING,
           "PasswordChangeService / PasswordResetService configured without .hashing(...).",
-          "Call .hashing(...) or .pbkdf2Defaults() before .passwordChange(...) / .passwordReset(...)."));
+          "Call .hashing(...) or .pbkdf2Defaults() before .passwordChange(...) / .passwordReset(...).");
     }
   }
 
-  /** Code of the finding for a pepper the bootstrap could not compose into a pipeline. */
-  private static final String PEPPER_RECORDED_NOT_WIRED =
-      "dx/credential-pepper-recorded-not-wired";
-
-  private static JCustosBootstrapWarning recordedNotWired(Severity severity, String entry,
-                                                        String call, Class<?> impl, String remedy) {
-    return new JCustosBootstrapWarning(
-        severity,
-        "dx/credential-" + entry + "-recorded-not-wired",
+  private void reportRecordedNotWired(FindingCode code, String call, Class<?> impl,
+                                      String remedy, List<JCustosBootstrapWarning> warnings) {
+    report(warnings, code,
         call + " recorded " + impl.getName() + " but NO shipped jCustos module consumes it from the "
             + "bootstrap; the entry is inert unless your application wires it itself (JS-SEC-073).",
         remedy);
@@ -2250,29 +2118,27 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * or there is no pipeline at all and {@code credentialHashingService()} falls back to the
    * unpeppered PBKDF2 defaults.
    */
-  private static JCustosBootstrapWarning pepperNotWired(Severity severity, Class<?> impl,
-                                                       boolean handedOver) {
-    return handedOver
-        ? new JCustosBootstrapWarning(
-            severity,
-            PEPPER_RECORDED_NOT_WIRED,
-            ".pepper(...) recorded " + impl.getName() + ", but .hashing(...) handed over a"
-                + " finished PasswordHashingService, which cannot be peppered afterwards; that"
-                + " pipeline hashes and verifies with the pepper it was built with, not with this"
-                + " one (JS-SEC-073).",
-            "Build the pipeline with the pepper and drop .pepper(...):"
-                + " .hashing(BouncyCastleHashingServices.modern(policy, limiter, pepper)) or"
-                + " .hashing(PasswordHashingServices.defaults(policy, limiter, pepper)); or replace"
-                + " .hashing(...) with .modern() or .pbkdf2Defaults() next to .pepper(...).")
-        : new JCustosBootstrapWarning(
-            severity,
-            PEPPER_RECORDED_NOT_WIRED,
-            ".pepper(...) recorded " + impl.getName() + ", but neither .modern() nor"
-                + " .pbkdf2Defaults() builds a pipeline it could be composed into;"
-                + " credentialHashingService() falls back to the unpeppered PBKDF2 defaults"
-                + " (JS-SEC-073).",
-            "Add .modern() (Argon2id, jCustos-crypto-bc) or .pbkdf2Defaults() next to"
-                + " .pepper(...).");
+  private void reportPepperNotWired(Class<?> impl, boolean handedOver,
+                                    List<JCustosBootstrapWarning> warnings) {
+    if (handedOver) {
+      report(warnings, FindingCode.CREDENTIAL_PEPPER_RECORDED_NOT_WIRED,
+          ".pepper(...) recorded " + impl.getName() + ", but .hashing(...) handed over a"
+              + " finished PasswordHashingService, which cannot be peppered afterwards; that"
+              + " pipeline hashes and verifies with the pepper it was built with, not with this"
+              + " one (JS-SEC-073).",
+          "Build the pipeline with the pepper and drop .pepper(...):"
+              + " .hashing(BouncyCastleHashingServices.modern(policy, limiter, pepper)) or"
+              + " .hashing(PasswordHashingServices.defaults(policy, limiter, pepper)); or replace"
+              + " .hashing(...) with .modern() or .pbkdf2Defaults() next to .pepper(...).");
+      return;
+    }
+    report(warnings, FindingCode.CREDENTIAL_PEPPER_RECORDED_NOT_WIRED,
+        ".pepper(...) recorded " + impl.getName() + ", but neither .modern() nor"
+            + " .pbkdf2Defaults() builds a pipeline it could be composed into;"
+            + " credentialHashingService() falls back to the unpeppered PBKDF2 defaults"
+            + " (JS-SEC-073).",
+        "Add .modern() (Argon2id, jCustos-crypto-bc) or .pbkdf2Defaults() next to"
+            + " .pepper(...).");
   }
 
   /**
@@ -2283,7 +2149,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * Since 00.85.00 the check asks {@link PepperService#containsKey(String)}, so a source whose
    * keys never leave a token is checked without reading key material.
    */
-  private static Optional<JCustosBootstrapWarning> pepperActiveKeyProblem(PepperService pepper) {
+  private Optional<JCustosBootstrapWarning> pepperActiveKeyProblem(PepperService pepper) {
     String problem;
     try {
       Optional<String> active = pepper.activeKeyId();
@@ -2298,12 +2164,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     } catch (RuntimeException lookupFailed) {
       problem = "looking up the active key failed (" + lookupFailed.getClass().getName() + ")";
     }
-    return Optional.of(new JCustosBootstrapWarning(
-        Severity.ERROR,
-        "credentials/pepper-active-key-unresolvable",
+    return FindingCode.CREDENTIALS_PEPPER_ACTIVE_KEY_UNRESOLVABLE.warningIn(state.mode(),
         ".pepper(...) recorded " + pepper.getClass().getName() + ": " + problem
             + "; every new password hash would fail.",
-        "Provision the active key in the pepper source, or make a key the source holds active."));
+        "Provision the active key in the pepper source, or make a key the source holds active.");
   }
 
   /**
@@ -2349,18 +2213,17 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           .append(" MiB, more than half of the heap, so an anonymous login burst can exhaust it");
     }
     message.append('.');
-    Severity severity = state.mode() == JCustosBootstrapMode.STRICT && r.admitsMoreThanHalfHeap()
-        ? Severity.ERROR
-        : Severity.WARNING;
-    return Optional.of(new JCustosBootstrapWarning(
-        severity,
-        "credentials/kdf-budget-exceeds-heap",
-        message.toString(),
-        "Enlarge the heap (heap >= baseline + maxConcurrent x " + r.bytesPerRun() / mib
-            + " MiB), pass a SemaphoreKdfExecutionLimiter whose KdfResourceBudget matches"
-            + " the heap (for example new KdfResourceBudget(" + r.concurrentRuns()
-            + ", Duration.ofMillis(250))), or bound"
-            + " LoginAttemptLimits.maxConcurrentCredentialChecks."));
+    // the relaxed form: the memory budget binds, and the limiter sheds load instead of
+    // exhausting the heap
+    FindingCode code = FindingCode.CREDENTIALS_KDF_BUDGET_EXCEEDS_HEAP;
+    String fix = "Enlarge the heap (heap >= baseline + maxConcurrent x " + r.bytesPerRun() / mib
+        + " MiB), pass a SemaphoreKdfExecutionLimiter whose KdfResourceBudget matches"
+        + " the heap (for example new KdfResourceBudget(" + r.concurrentRuns()
+        + ", Duration.ofMillis(250))), or bound"
+        + " LoginAttemptLimits.maxConcurrentCredentialChecks.";
+    return r.admitsMoreThanHalfHeap()
+        ? code.warningIn(state.mode(), message.toString(), fix)
+        : code.relaxedWarningIn(state.mode(), message.toString(), fix);
   }
 
   /**
@@ -2412,13 +2275,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       JCustosServiceResolver.setPolicyRegistry(policies.registry());
       services.add(new RegisteredJCustosService(
           PolicyRegistry.class, policies.registry().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
     if (policies.resourceRegistry() != null) {
       JCustosServiceResolver.setResourceResolverRegistry(policies.resourceRegistry());
       services.add(new RegisteredJCustosService(
           ResourceResolverRegistry.class, policies.resourceRegistry().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
 
     // ER32: with several registered registries there is no active one to register into; the
@@ -2461,30 +2324,22 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * <p>Both are a WARNING, and an ERROR in PRODUCTION and STRICT - STRICT refuses to boot.
    */
   private void reportDisabledProtections(List<JCustosBootstrapWarning> warnings) {
-    Severity severity = switch (state.mode()) {
-      case STRICT, PRODUCTION -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
     // ER32: an ambiguous registration is reported as ambiguous-login-attempt-policy /
     // ambiguous-logout-service and refuses the start with JCustosBootstrapException in every
     // mode, as the raw exception thrown here did before 00.87.00
     if (registration(JCustosServiceResolver::isLoginThrottlingDisabled).getOrElse(false)) {
-      warnings.add(new JCustosBootstrapWarning(
-          severity,
-          "bruteforce/noop-policy",
+      report(warnings, FindingCode.BRUTEFORCE_NOOP_POLICY,
           "Login throttling is explicitly disabled: the registered LoginAttemptPolicy is "
               + "NoopLoginAttemptPolicy, so failed logins are neither counted nor limited.",
           "Remove the NoopLoginAttemptPolicy registration to get the default "
-              + "InMemoryLoginAttemptPolicy, or pass a throttling policy to .bruteForce(...)."));
+              + "InMemoryLoginAttemptPolicy, or pass a throttling policy to .bruteForce(...).");
     }
     if (registration(JCustosServiceResolver::findLogoutService)
         .map(Optional::isEmpty).getOrElse(false)) {
-      warnings.add(new JCustosBootstrapWarning(
-          severity,
-          "logout/missing-service",
+      report(warnings, FindingCode.LOGOUT_MISSING_SERVICE,
           "No LogoutService is configured; logout requests are discarded and sessions stay valid.",
           "Call .logout(...) (for example with a SubjectClearingLogoutService) or register a "
-              + "LogoutService via META-INF/services."));
+              + "LogoutService via META-INF/services.");
     }
   }
 
@@ -2574,14 +2429,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         || registered.get() instanceof InMemoryLoginAttemptPolicy
         || registered.get() instanceof StoreBackedLoginAttemptPolicy storeBacked
             && storeBacked.isStoreProcessScoped();
-    boolean production = state.mode() == JCustosBootstrapMode.PRODUCTION
-        || state.mode() == JCustosBootstrapMode.STRICT;
     if (adapter == AdapterKind.STANDALONE) {
       if (inMemory) {
         // SB80: also in the development modes - the shipped CLI demos run in DEVELOPMENT
-        warnings.add(new JCustosBootstrapWarning(
-            production ? Severity.WARNING : Severity.INFO,
-            "bruteforce/in-memory-standalone",
+        report(warnings, FindingCode.BRUTEFORCE_IN_MEMORY_STANDALONE,
             "The login throttle of this standalone application keeps its counters in process "
                 + "memory (an InMemoryLoginAttemptPolicy, or a StoreBackedLoginAttemptPolicy over "
                 + "a process-scoped store such as InMemoryLoginAttemptStore): they end with the "
@@ -2590,16 +2441,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             "Pass .bruteForce(new StoreBackedLoginAttemptPolicy(store)) with a persistent "
                 + "LoginAttemptStore (for example EclipseStoreJCustosStorage.loginAttemptStore()), "
                 + "not an InMemoryLoginAttemptStore; a long-running process whose accounts end "
-                + "with it can ignore this finding."));
+                + "with it can ignore this finding.");
       }
       return;
     }
     boolean sessionsStoreBacked = state.sessionsConfigured()
         && state.sessionState().sessionStore() != null;
-    if (inMemory && sessionsStoreBacked && production) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.WARNING,
-          "bruteforce/in-memory-with-shared-sessions",
+    // PRODUCTION_ADVISORY: nothing in the development modes
+    if (inMemory && sessionsStoreBacked) {
+      report(warnings, FindingCode.BRUTEFORCE_IN_MEMORY_WITH_SHARED_SESSIONS,
           "Sessions are store-backed, but the login throttle keeps its counters in process "
               + "memory (an InMemoryLoginAttemptPolicy, or a StoreBackedLoginAttemptPolicy over "
               + "a process-scoped store such as InMemoryLoginAttemptStore): every node counts "
@@ -2607,19 +2457,17 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           "Pass .bruteForce(new StoreBackedLoginAttemptPolicy(store, ...)) with a "
               + "LoginAttemptStore that every node shares (docs/security/deployment/cluster.md), "
               + "not an InMemoryLoginAttemptStore; a single node that may lose its lockouts on "
-              + "restart can ignore this finding."));
+              + "restart can ignore this finding.");
     }
     boolean addressLimit = effectiveLimits.flatMap(LoginAttemptLimits::perAddress).isPresent();
     if (addressLimit && state.clientAddressResolver() == null && !clientAddressResolverRegistered()) {
-      warnings.add(new JCustosBootstrapWarning(
-          Severity.WARNING,
-          "bruteforce/address-limit-without-resolver",
+      report(warnings, FindingCode.BRUTEFORCE_ADDRESS_LIMIT_WITHOUT_RESOLVER,
           "The login policy counts failed logins per client address, but no "
               + "ClientAddressResolver is registered: behind a reverse proxy every client has the "
               + "proxy's address, shares one counter and is locked out with the others.",
           "Behind a proxy call .clientAddress(ClientAddressResolver.trustedProxies(...)) with "
               + "the proxy addresses; without one confirm the connection peer with "
-              + ".clientAddress(ClientAddressResolver.remoteAddress())."));
+              + ".clientAddress(ClientAddressResolver.remoteAddress()).");
     }
   }
 
@@ -2629,8 +2477,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * @param policy   the registered policy
    * @param warnings findings, appended to
    */
-  private static void reportIgnoredConfigKeys(LoginAttemptPolicy policy,
-                                              List<JCustosBootstrapWarning> warnings) {
+  private void reportIgnoredConfigKeys(LoginAttemptPolicy policy,
+                                       List<JCustosBootstrapWarning> warnings) {
     LoginAttemptConfigurationLoader loader = new LoginAttemptConfigurationLoader();
     Set<String> keys = loader.loginKeysSet();
     if (keys.isEmpty()) {
@@ -2657,13 +2505,11 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             + "no effect."
         : "the registered " + policyType + " is not a shipped policy, and jCustos cannot tell "
             + "whether it reads them.";
-    warnings.add(new JCustosBootstrapWarning(
-        Severity.WARNING,
-        "bruteforce/config-keys-ignored",
+    report(warnings, FindingCode.BRUTEFORCE_CONFIG_KEYS_IGNORED,
         "Login throttle keys are set (" + String.join(", ", keys) + "), but " + effect + invalid,
         "Build the policy from new LoginAttemptConfigurationLoader().loadLimits() - for example "
             + "new InMemoryLoginAttemptPolicy(new LoginAttemptConfigurationLoader().loadLimits(), "
-            + "clock, audit) -, use the no-argument constructor, or remove the keys."));
+            + "clock, audit) -, use the no-argument constructor, or remove the keys.");
   }
 
   /** The limits of a shipped login policy; empty for any other implementation. */
@@ -2714,13 +2560,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       LogoutService raw = state.logoutService();
       JCustosServiceResolver.setLogoutService(raw);
       services.add(new RegisteredJCustosService(
-          LogoutService.class, raw.getClass(), "bootstrap-explicit", false));
+          LogoutService.class, raw.getClass(), ServiceSource.EXPLICIT.value(), false));
     }
     if (state.loginAttemptPolicy() != null) {
       JCustosServiceResolver.setLoginAttemptPolicy(state.loginAttemptPolicy());
       services.add(new RegisteredJCustosService(
           LoginAttemptPolicy.class, state.loginAttemptPolicy().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
     reportDisabledProtections(warnings);
     if (state.clientAddressResolver() != null) {
@@ -2728,14 +2574,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       JCustosServiceResolver.setClientAddressResolver(state.clientAddressResolver());
       services.add(new RegisteredJCustosService(
           ClientAddressResolver.class, state.clientAddressResolver().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
     if (state.correlationIdResolver() != null) {
       // R5 (JS-SEC-066, CWE-778): the resolver decides which correlation id audit records carry.
       JCustosServiceResolver.setCorrelationIdResolver(state.correlationIdResolver());
       services.add(new RegisteredJCustosService(
           CorrelationIdResolver.class, state.correlationIdResolver().getClass(),
-          "bootstrap-explicit", false));
+          ServiceSource.EXPLICIT.value(), false));
     }
     // R029: rateLimit / apiKeys / refreshTokens have no global resolver setter,
     // so the bootstrap cannot wire them. Previously they were added to
@@ -2749,54 +2595,42 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     // modules read it from the bootstrap state", so a developer who opted into rate-limiting could
     // ship an inert control believing it active. State the truth, and raise the severity so it is
     // loud (WARNING) and, in STRICT, a hard boot failure — a developer cannot silently ship an inert
-    // hardening control.
-    Severity recordedNotWired = switch (state.mode()) {
-      case STRICT -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
+    // hardening control (GateClass.UNSAFE).
     if (state.rateLimitPolicy() != null) {
-      warnings.add(new JCustosBootstrapWarning(
-          recordedNotWired,
-          "dx/rate-limit-recorded-not-wired",
+      report(warnings, FindingCode.RATE_LIMIT_RECORDED_NOT_WIRED,
           "RateLimitPolicy (" + state.rateLimitPolicy().getClass().getName()
               + ") was recorded via .rateLimit(...) but is NOT consumed by any shipped jCustos "
               + "module — no enforcement is wired.",
           "Read BootstrapState / JCustosRuntime and wire enforcement yourself, or drop the "
-              + ".rateLimit(...) call so the control is not falsely assumed active."));
+              + ".rateLimit(...) call so the control is not falsely assumed active.");
     }
     if (state.apiKeyAuthenticationService() != null) {
-      warnings.add(new JCustosBootstrapWarning(
-          recordedNotWired,
-          "dx/api-keys-recorded-not-wired",
+      report(warnings, FindingCode.API_KEYS_RECORDED_NOT_WIRED,
           "ApiKeyAuthenticationService ("
               + state.apiKeyAuthenticationService().getClass().getName()
               + ") was recorded via .apiKeys(...) but is NOT consumed by any shipped jCustos "
               + "module — no enforcement is wired.",
           "Read BootstrapState / JCustosRuntime and wire enforcement yourself, or drop the "
-              + ".apiKeys(...) call."));
+              + ".apiKeys(...) call.");
     }
     if (state.tokenService() != null) {
-      warnings.add(new JCustosBootstrapWarning(
-          recordedNotWired,
-          "dx/refresh-tokens-recorded-not-wired",
+      report(warnings, FindingCode.REFRESH_TOKENS_RECORDED_NOT_WIRED,
           "TokenService (" + state.tokenService().getClass().getName()
               + ") was recorded via .refreshTokens(...) but is NOT consumed by any shipped "
               + "jCustos module — no enforcement is wired.",
           "Read BootstrapState / JCustosRuntime and wire enforcement yourself, or drop the "
-              + ".refreshTokens(...) call."));
+              + ".refreshTokens(...) call.");
       // SB08 (CWE-613, CWE-285): without a sign-in gate the service renews the tokens
       // of a disabled, locked or compromised account, without end.
       if (!state.tokenService().checksAccountState()) {
-        warnings.add(new JCustosBootstrapWarning(
-            Severity.WARNING,
-            "dx/refresh-tokens-without-account-check",
+        report(warnings, FindingCode.REFRESH_TOKENS_WITHOUT_ACCOUNT_CHECK,
             "TokenService was registered without a SubjectSignInGate: rotate(...) and "
                 + "issue(...) do not check the account, so a disabled, locked or compromised "
                 + "account keeps renewing its refresh tokens.",
             "Build the service with .withSignInGate(new CredentialStatusSignInGate("
                 + "credentialStore)), or check the account in the refresh handler before a "
                 + "pair is handed out; wire a RevokingCredentialChangeListener into "
-                + "CredentialLifecycleService as well."));
+                + "CredentialLifecycleService as well.");
       }
     }
   }

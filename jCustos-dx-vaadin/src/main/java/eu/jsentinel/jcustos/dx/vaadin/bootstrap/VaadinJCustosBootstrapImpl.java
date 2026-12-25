@@ -23,6 +23,8 @@ import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
 import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
+import eu.jsentinel.jcustos.dx.internal.GateClass;
+import eu.jsentinel.jcustos.dx.internal.ServiceSource;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
@@ -189,7 +191,8 @@ final class VaadinJCustosBootstrapImpl
       // listener and the logout default consult.
       JCustosServiceResolver.setLoginRouteName(loginRoute);
       services.add(new RegisteredJCustosService(
-          JCustosServiceResolver.class, String.class, "bootstrap-login-route=" + loginRoute, false));
+          JCustosServiceResolver.class, String.class, ServiceSource.LOGIN_ROUTE.value(loginRoute),
+          false));
     }
     if (subjectType != null && authn != null && authn.subjectType() != null
         && !subjectType.equals(authn.subjectType())) {
@@ -238,11 +241,11 @@ final class VaadinJCustosBootstrapImpl
       SubjectStore defaultStore = new VaadinSessionSubjectStore();
       SubjectStores.setSubjectStore(defaultStore);
       services.add(new RegisteredJCustosService(
-          SubjectStore.class, defaultStore.getClass(), "bootstrap-default", true));
+          SubjectStore.class, defaultStore.getClass(), ServiceSource.DEFAULT.value(), true));
     } else {
       SubjectStore existing = SubjectStores.subjectStore();
       services.add(new RegisteredJCustosService(
-          SubjectStore.class, existing.getClass(), "bootstrap-explicit", false));
+          SubjectStore.class, existing.getClass(), ServiceSource.EXPLICIT.value(), false));
     }
 
     // JS-SEC-131 (CWE-613): store-backed sessions are revocable, with or without the
@@ -275,22 +278,18 @@ final class VaadinJCustosBootstrapImpl
         // published. Opting in without one is a configuration error in PRODUCTION
         // and STRICT and a warning in DEVELOPMENT — never a silently open route.
         if (sessionManagementRequirement == null) {
-          Severity severity = switch (state.mode()) {
-            case STRICT, PRODUCTION -> Severity.ERROR;
-            default -> Severity.WARNING;
-          };
-          warnings.add(new JCustosBootstrapWarning(
-              severity,
+          GateClass.BROKEN.warningIn(state.mode(),
               "session-management-view-without-requirement",
               ".sessionManagementView() was set without an access requirement; "
                   + "the route denies every subject.",
               "Call .sessionManagementView(SecuredVisibility.Requirement.permission(...)) "
-                  + "(or .role(...)) so administrators can reach it."));
+                  + "(or .role(...)) so administrators can reach it.")
+              .ifPresent(warnings::add);
         }
         SessionManagementContext.publish(sessionStore, null, sessionManagementRequirement);
         services.add(new RegisteredJCustosService(
             SessionManagementRoute.class, SessionManagementRoute.class,
-            "bootstrap-activated", false));
+            ServiceSource.ACTIVATED.value(), false));
       }
     }
 
@@ -300,19 +299,19 @@ final class VaadinJCustosBootstrapImpl
     if (errorView != null) {
       VaadinRouteContext.publishErrorView(errorView);
       services.add(new RegisteredJCustosService(
-          VaadinRouteContext.class, errorView, "bootstrap-error-view", false));
+          VaadinRouteContext.class, errorView, ServiceSource.ERROR_VIEW.value(), false));
     }
     if (afterLoginRoute != null) {
       VaadinRouteContext.publishAfterLoginRoute(afterLoginRoute);
       services.add(new RegisteredJCustosService(
           VaadinRouteContext.class, String.class,
-          "bootstrap-after-login=" + afterLoginRoute, false));
+          ServiceSource.AFTER_LOGIN.value(afterLoginRoute), false));
     }
     if (passwordResetRoute != null) {
       VaadinRouteContext.publishPasswordResetRoute(passwordResetRoute);
       services.add(new RegisteredJCustosService(
           VaadinRouteContext.class, String.class,
-          "bootstrap-password-reset=" + passwordResetRoute, false));
+          ServiceSource.PASSWORD_RESET.value(passwordResetRoute), false));
     }
 
     // SA12-2-D1: editions learn the mode here and may add findings or refuse the start
@@ -358,7 +357,7 @@ final class VaadinJCustosBootstrapImpl
             assuranceSessionLifetime()));
     VaadinAuthenticationAssurance.useStore(store);
     services.add(new RegisteredJCustosService(AuthenticationAssuranceStore.class, store.getClass(),
-        configured.isPresent() ? "bootstrap-security-keys" : "bootstrap-default",
+        (configured.isPresent() ? ServiceSource.SECURITY_KEYS : ServiceSource.DEFAULT).value(),
         configured.isEmpty()));
     VaadinService service = VaadinService.getCurrent();
     if (service != null) {
@@ -412,7 +411,7 @@ final class VaadinJCustosBootstrapImpl
     VaadinSessionRevocation.useSessionStore(sessionStore);
     services.add(new RegisteredJCustosService(
         VaadinSessionRevocation.class, sessionStore.getClass(),
-        "bootstrap-session-revocation", false));
+        ServiceSource.SESSION_REVOCATION.value(), false));
   }
 
   /** Key of the finding {@link #checkLogoutOfAllSessions(List)} reports (SB26). */
@@ -500,11 +499,10 @@ final class VaadinJCustosBootstrapImpl
 
   private void checkSubjectIdResolver(List<JCustosBootstrapWarning> warnings) {
     VaadinDiagnosticContributor.subjectIdResolverProblem().ifPresent(message ->
-        warnings.add(new JCustosBootstrapWarning(
-            state.mode() == JCustosBootstrapMode.STRICT ? Severity.ERROR : Severity.WARNING,
+        GateClass.UNSAFE.warningIn(state.mode(),
             VaadinDiagnosticContributor.NO_SUBJECT_ID_RESOLVER,
             message,
-            VaadinDiagnosticContributor.NO_SUBJECT_ID_RESOLVER_FIX)));
+            VaadinDiagnosticContributor.NO_SUBJECT_ID_RESOLVER_FIX).ifPresent(warnings::add));
   }
 
   /**
@@ -529,10 +527,6 @@ final class VaadinJCustosBootstrapImpl
    * </ul>
    */
   private void checkRerouteTargets(List<JCustosBootstrapWarning> warnings) {
-    Severity gated = switch (state.mode()) {
-      case STRICT, PRODUCTION -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
     String login = JCustosServiceResolver.loginRouteName();
     RouteNameCheck.Result loginResult = RouteNameCheck.check(login);
     if (loginResult == RouteNameCheck.Result.UNAVAILABLE) {
@@ -548,20 +542,19 @@ final class VaadinJCustosBootstrapImpl
       return;
     }
     if (loginResult == RouteNameCheck.Result.UNREGISTERED) {
-      warnings.add(new JCustosBootstrapWarning(
-          gated,
+      GateClass.BROKEN.warningIn(state.mode(),
           VaadinDiagnosticContributor.LOGIN_ROUTE_UNRESOLVED,
           VaadinDiagnosticContributor.loginRouteUnresolvedMessage(login),
-          VaadinDiagnosticContributor.LOGIN_ROUTE_UNRESOLVED_FIX));
+          VaadinDiagnosticContributor.LOGIN_ROUTE_UNRESOLVED_FIX).ifPresent(warnings::add);
     }
     String stepUp = JCustosServiceResolver.stepUpRouteName();
     if (RouteNameCheck.check(stepUp) == RouteNameCheck.Result.UNREGISTERED) {
       boolean configured = JCustosServiceResolver.findStepUpRouteName().isPresent();
-      warnings.add(new JCustosBootstrapWarning(
-          configured ? gated : Severity.WARNING,
+      // an unconfigured default name is worth knowing, never a reason to refuse the start
+      (configured ? GateClass.BROKEN : GateClass.ADVISORY).warningIn(state.mode(),
           VaadinDiagnosticContributor.STEP_UP_ROUTE_UNRESOLVED,
           VaadinDiagnosticContributor.stepUpRouteUnresolvedMessage(stepUp),
-          VaadinDiagnosticContributor.STEP_UP_ROUTE_UNRESOLVED_FIX));
+          VaadinDiagnosticContributor.STEP_UP_ROUTE_UNRESOLVED_FIX).ifPresent(warnings::add);
     }
   }
 
@@ -578,16 +571,11 @@ final class VaadinJCustosBootstrapImpl
    * route check reports that case as {@code vaadin/route-check-unavailable}.
    */
   private void checkErrorViews(List<JCustosBootstrapWarning> warnings) {
-    Severity gated = switch (state.mode()) {
-      case STRICT, PRODUCTION -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
     ErrorViewRestrictionCheck.check().peek(restricted -> restricted.forEach(finding ->
-        warnings.add(new JCustosBootstrapWarning(
-            gated,
+        GateClass.BROKEN.warningIn(state.mode(),
             VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED,
             ErrorViewRestrictionCheck.message(finding),
-            VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED_FIX))));
+            VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED_FIX).ifPresent(warnings::add)));
   }
 
   /**

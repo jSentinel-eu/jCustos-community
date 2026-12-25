@@ -15,11 +15,12 @@ import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
+import eu.jsentinel.jcustos.dx.internal.GateClass;
+import eu.jsentinel.jcustos.dx.internal.ServiceSource;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
-import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
 
 import java.util.ArrayList;
@@ -123,7 +124,7 @@ final class StandaloneJCustosBootstrapImpl
     services.add(new RegisteredJCustosService(
         SubjectStore.class,
         effectiveSubjectStore.getClass(),
-        subjectStoreDefaulted ? "bootstrap-default" : "bootstrap-explicit",
+        subjectStoreDefaulted ? ServiceSource.DEFAULT.value() : ServiceSource.EXPLICIT.value(),
         subjectStoreDefaulted));
 
     // V00.74: apply direct-set services from CommonJCustosBootstrap
@@ -141,7 +142,7 @@ final class StandaloneJCustosBootstrapImpl
       services.add(new RegisteredJCustosService(
           StandaloneThreadPropagationContext.class,
           ThreadPropagationStrategy.class,
-          "bootstrap-thread-propagation=" + threadPropagation.mode(),
+          ServiceSource.THREAD_PROPAGATION.value(threadPropagation.mode()),
           false));
       reportPropagationIntoSharedStore(effectiveSubjectStore, warnings);
     }
@@ -151,7 +152,7 @@ final class StandaloneJCustosBootstrapImpl
       services.add(new RegisteredJCustosService(
           StandaloneInteractiveLoginContext.class,
           InteractiveLoginConfiguration.class,
-          "bootstrap-interactive-login", false));
+          ServiceSource.INTERACTIVE_LOGIN.value(), false));
     }
 
     // SA12-2-D1: editions learn the mode here and may add findings or refuse the start
@@ -178,17 +179,14 @@ final class StandaloneJCustosBootstrapImpl
         || effectiveSubjectStore.threadConfined()) {
       return;
     }
-    Severity severity = switch (state.mode()) {
-      case STRICT, PRODUCTION -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
-    warnings.add(new JCustosBootstrapWarning(severity, THREAD_PROPAGATION_WITH_SHARED_STORE,
+    GateClass.BROKEN.warningIn(state.mode(), THREAD_PROPAGATION_WITH_SHARED_STORE,
         "threadPropagation(t -> t.inheritOnSubmit()) is configured, but the subject store "
             + effectiveSubjectStore.getClass().getName()
             + " is not thread-confined (SubjectStore#threadConfined() is false). Rebinding "
             + "the subject on a worker thread would change the login state of every thread, "
             + "so StandaloneThreadPropagationContext.wrap(...) does not propagate into it.",
         "Use the default ThreadLocalSubjectStore with inheritOnSubmit(), or drop "
-            + "inheritOnSubmit() when the store is shared by all threads."));
+            + "inheritOnSubmit() when the store is shared by all threads.")
+        .ifPresent(warnings::add);
   }
 }

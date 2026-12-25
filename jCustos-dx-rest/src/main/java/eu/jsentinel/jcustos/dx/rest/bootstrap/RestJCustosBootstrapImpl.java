@@ -13,6 +13,8 @@ package eu.jsentinel.jcustos.dx.rest.bootstrap;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.internal.AbstractJCustosBootstrap;
+import eu.jsentinel.jcustos.dx.internal.GateClass;
+import eu.jsentinel.jcustos.dx.internal.ServiceSource;
 import eu.jsentinel.jcustos.dx.internal.SessionState;
 import eu.jsentinel.jcustos.dx.runtime.RegisteredJCustosService;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
@@ -112,7 +114,7 @@ final class RestJCustosBootstrapImpl
   private static final String CORS_NULL_ORIGIN = "null";
 
   /** Source under which {@code .originGuard(...)} lists the installed guard. */
-  static final String SOURCE_ORIGIN_GUARD = "bootstrap-origin-guard";
+  static final String SOURCE_ORIGIN_GUARD = ServiceSource.ORIGIN_GUARD.value();
 
   private static final String RESOLVE_SESSION_ID = "resolveSessionId";
   private static final String RESOLVE_SESSION_METADATA = "resolveSessionMetadata";
@@ -221,19 +223,15 @@ final class RestJCustosBootstrapImpl
     if (!corsConfiguration.allowCredentials() || RestOriginGuard.installed().isPresent()) {
       return;
     }
-    Severity severity = switch (state.mode()) {
-      case PRODUCTION, STRICT -> Severity.WARNING;
-      default -> Severity.INFO;
-    };
-    warnings.add(new JCustosBootstrapWarning(
-        severity,
+    GateClass.PRODUCTION_NOTICE.warningIn(state.mode(),
         CODE_CREDENTIALED_CORS_WITHOUT_ORIGIN_GUARD,
         "CORS allows credentials, but no RestOriginGuard is installed: if the REST session "
             + "rides on a cookie, any web page can send state-changing requests in the "
             + "user's name (CSRF).",
         "Install the guard with .originGuard(RestOriginGuard.sameOrigin().withAllowedOrigins("
             + "Set.of(...))), naming the API's own public origin and the allowed CORS origins; "
-            + "with bearer tokens only, drop allowCredentials(true)."));
+            + "with bearer tokens only, drop allowCredentials(true).")
+        .ifPresent(warnings::add);
   }
 
   /**
@@ -338,7 +336,7 @@ final class RestJCustosBootstrapImpl
     RestSessionRevocation.useSessionStore(sessionStore);
     services.add(new RegisteredJCustosService(
         RestSessionRevocation.class, sessionStore.getClass(),
-        "bootstrap-session-revocation", false));
+        ServiceSource.SESSION_REVOCATION.value(), false));
     registeredResolverClass(services)
         .filter(resolverClass -> !overrides(resolverClass, RESOLVE_SESSION_ID))
         .ifPresent(resolverClass -> warnings.add(new JCustosBootstrapWarning(
@@ -374,17 +372,13 @@ final class RestJCustosBootstrapImpl
       // missing-rest-subject-resolver / ambiguous-rest-subject-resolver already said so
       return;
     }
-    Severity severity = switch (state.mode()) {
-      case PRODUCTION, STRICT -> Severity.ERROR;
-      default -> Severity.WARNING;
-    };
+    GateClass gate = GateClass.BROKEN;
     SessionState session = state.sessionState();
     if (sessionPolicyInEffect(services, session)
         && !overrides(resolverClass, RESOLVE_SESSION_METADATA)) {
       boolean recordFallback = session.sessionStore() != null
           && overrides(resolverClass, RESOLVE_SESSION_ID);
-      warnings.add(new JCustosBootstrapWarning(
-          severity,
+      gate.warningIn(state.mode(),
           CODE_SESSION_LIFETIME_INERT,
           "A SessionPolicy is in effect, but the RestSubjectResolver " + resolverClass.getName()
               + " does not override " + RESOLVE_SESSION_METADATA + "(...): the REST filters "
@@ -397,13 +391,13 @@ final class RestJCustosBootstrapImpl
           "Override RestSubjectResolver." + RESOLVE_SESSION_METADATA + "(...) in a resolver "
               + "class (a lambda cannot) to return the session's createdAt and "
               + "lastActivityAt, or remove the session lifetime configuration REST does not "
-              + "use."));
+              + "use.")
+          .ifPresent(warnings::add);
     }
     boolean versionStoreRegistered = services.stream()
         .anyMatch(service -> service.spi() == JCustosVersionStore.class);
     if (versionStoreRegistered && !overrides(resolverClass, RESOLVE_JCUSTOS_VERSION_CONTEXT)) {
-      warnings.add(new JCustosBootstrapWarning(
-          severity,
+      gate.warningIn(state.mode(),
           CODE_SECURITY_VERSION_INERT,
           ".securityVersion(...) is configured, but the RestSubjectResolver "
               + resolverClass.getName() + " does not override "
@@ -413,7 +407,8 @@ final class RestJCustosBootstrapImpl
           "Override RestSubjectResolver." + RESOLVE_JCUSTOS_VERSION_CONTEXT + "(...) in a "
               + "resolver class (a lambda cannot) and put RestJCustosVersionFilter into the "
               + "request chain yourself - the bootstrap does not install it; or drop "
-              + ".securityVersion(...)."));
+              + ".securityVersion(...).")
+          .ifPresent(warnings::add);
     }
   }
 
@@ -497,7 +492,8 @@ final class RestJCustosBootstrapImpl
     }
     if (registered.size() == 1) {
       services.add(new RegisteredJCustosService(
-          RestSubjectResolver.class, registered.getFirst(), SOURCE_SPI_REGISTERED, false));
+          RestSubjectResolver.class, registered.getFirst(), ServiceSource.SPI_REGISTERED.value(),
+          false));
     } else if (registered.isEmpty()) {
       warnings.add(new JCustosBootstrapWarning(
           Severity.ERROR,
@@ -631,7 +627,8 @@ final class RestJCustosBootstrapImpl
 
     if (subjectResolver != null) {
       services.add(new RegisteredJCustosService(
-          RestSubjectResolver.class, subjectResolver.getClass(), "bootstrap-explicit", false));
+          RestSubjectResolver.class, subjectResolver.getClass(), ServiceSource.EXPLICIT.value(),
+          false));
     } else {
       registeredSubjectResolver(services, warnings);
     }
@@ -647,7 +644,7 @@ final class RestJCustosBootstrapImpl
     services.add(new RegisteredJCustosService(
         RestErrorBodyStrategy.class,
         effectiveErrorBodies.getClass(),
-        errorBodiesDefaulted ? "bootstrap-default" : "bootstrap-explicit",
+        errorBodiesDefaulted ? ServiceSource.DEFAULT.value() : ServiceSource.EXPLICIT.value(),
         errorBodiesDefaulted));
 
     RestDecisionMapper effectiveDecisionMapper = decisionMapper;
@@ -659,7 +656,7 @@ final class RestJCustosBootstrapImpl
     services.add(new RegisteredJCustosService(
         RestDecisionMapper.class,
         effectiveDecisionMapper.getClass(),
-        decisionMapperDefaulted ? "bootstrap-default" : "bootstrap-explicit",
+        decisionMapperDefaulted ? ServiceSource.DEFAULT.value() : ServiceSource.EXPLICIT.value(),
         decisionMapperDefaulted));
 
     // JS-SEC-026: publish so the enforcing filter can pick it up. Until
@@ -703,7 +700,7 @@ final class RestJCustosBootstrapImpl
       if (refusesCorsPublication()) {
         services.add(new RegisteredJCustosService(
             RestCorsContext.class, RestCorsConfiguration.class,
-            "bootstrap-cors-refused-credentialed-wildcard", false));
+            ServiceSource.CORS_REFUSED_CREDENTIALED_WILDCARD.value(), false));
       } else {
         try {
           RestCorsContext.publish(corsConfiguration);
@@ -715,7 +712,7 @@ final class RestJCustosBootstrapImpl
         }
         services.add(new RegisteredJCustosService(
             RestCorsContext.class, RestCorsConfiguration.class,
-            "bootstrap-cors", false));
+            ServiceSource.CORS.value(), false));
       }
       reportCredentialedCorsWithoutOriginGuard(warnings);
       reportCredentialedCorsOriginsTheGuardRefuses(warnings);
@@ -725,7 +722,7 @@ final class RestJCustosBootstrapImpl
       RestOpenApiContext.publish(openApiMetadata);
       services.add(new RegisteredJCustosService(
           RestOpenApiContext.class, RestOpenApiMetadata.class,
-          "bootstrap-openapi-metadata", false));
+          ServiceSource.OPENAPI_METADATA.value(), false));
     }
 
     crossCheckHandlers(warnings);

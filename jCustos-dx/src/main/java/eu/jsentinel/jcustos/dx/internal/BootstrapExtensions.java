@@ -16,7 +16,6 @@ import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapExtension;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
-import eu.jsentinel.jcustos.dx.runtime.Severity;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -26,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -92,19 +92,20 @@ final class BootstrapExtensions {
         Result<List<JCustosBootstrapWarning>, List<JCustosBootstrapWarning>> result =
             extension.onInstall(new JCustosBootstrapExtension.Context(mode, warnings));
         if (result == null) {
-          warnings.add(failed(id, "it returned no result", mode));
+          failed(id, "it returned no result", mode).ifPresent(warnings::add);
           continue;
         }
         refusal = result.isFailure();
         findings = result.fold(List::copyOf, List::copyOf);
       } catch (RuntimeException | LinkageError failure) {
         // Only the class name: the message of a failure may quote anything.
-        warnings.add(failed(id, "it threw " + failure.getClass().getName(), mode));
+        failed(id, "it threw " + failure.getClass().getName(), mode)
+            .ifPresent(warnings::add);
         continue;
       }
       if (refusal) {
         refused = true;
-        warnings.addAll(findings.isEmpty() ? List.of(refusedWithoutReason(id)) : findings);
+        warnings.addAll(findings.isEmpty() ? refusedWithoutReason(id, mode) : findings);
       } else {
         warnings.addAll(findings);
       }
@@ -149,43 +150,32 @@ final class BootstrapExtensions {
           return;
         }
         if (reported.add(message)) {
-          warnings.add(new JCustosBootstrapWarning(
-              severityOfAFailure(mode),
-              JCustosBootstrapExtension.LOAD_FAILURE_CODE,
+          FindingCode.EXTENSION_LOAD_FAILURE.warningIn(mode,
               "A bootstrap extension could not be loaded: "
                   + LogFieldScrubber.scrubMessage(message),
               "Correct or remove the META-INF/services/"
                   + JCustosBootstrapExtension.class.getName()
-                  + " entry, and check that the class path of the application is complete."));
+                  + " entry, and check that the class path of the application is complete.")
+              .ifPresent(warnings::add);
         }
       }
     }
   }
 
-  private static JCustosBootstrapWarning failed(
+  /** A failing extension is an error where the deployment counts, a warning elsewhere. */
+  private static Optional<JCustosBootstrapWarning> failed(
       String id, String what, JCustosBootstrapMode mode) {
-    return new JCustosBootstrapWarning(
-        severityOfAFailure(mode),
-        JCustosBootstrapExtension.FAILED_CODE,
+    return FindingCode.EXTENSION_FAILED.warningIn(mode,
         "The bootstrap extension " + id + " failed: " + what + ".",
         "Report this to the supplier of the extension; an extension must answer with a "
             + "result and must not throw.");
   }
 
-  private static JCustosBootstrapWarning refusedWithoutReason(String id) {
-    return new JCustosBootstrapWarning(
-        Severity.ERROR,
-        JCustosBootstrapExtension.REFUSED_CODE,
+  private static List<JCustosBootstrapWarning> refusedWithoutReason(
+      String id, JCustosBootstrapMode mode) {
+    return FindingCode.EXTENSION_REFUSED.warningIn(mode,
         "The bootstrap extension " + id + " refused the start.",
-        "Consult the documentation of the extension.");
-  }
-
-  /** A failing extension is an error where the deployment counts, a warning elsewhere. */
-  private static Severity severityOfAFailure(JCustosBootstrapMode mode) {
-    return switch (mode) {
-      case PRODUCTION, STRICT -> Severity.ERROR;
-      case COMMUNITY_DEFAULTS, DEVELOPMENT -> Severity.WARNING;
-    };
+        "Consult the documentation of the extension.").stream().toList();
   }
 
   /** An id that throws or is {@code null} must not break the ordering or the findings. */

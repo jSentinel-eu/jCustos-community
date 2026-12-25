@@ -305,6 +305,16 @@ deploy.
 | `PublishPipeline` (F24, follow-up of R5 / JS-SEC-066) | An event published on a thread inside an `AuditCorrelation` scope is signed with the correlation id of that request - the id its audit records and audit lines (`corr=`) carry - instead of a random one, so envelope, audit entry and proxy line can be joined. The id is read when the event is prepared, on the publishing thread. Outside a scope, inside `AuditCorrelation.withoutCorrelation`, or when the request id is longer than the pipeline's field bound (SB54), the envelope keeps a random id. The id is covered by the signature as before; the wire format is unchanged. |
 | Tests | `CanonicalLeafRendererTest` pins the leaf texts and refusals. `CanonicalWhitelistArchitectureTest` walks every record of the sealed `AuditEvent` hierarchy, sub-groups included, and every record of `eu.jsentinel.jcustos.events.types` through `isCanonicalizable`, and canonicalises a generated sample of each event record; a new record with a component outside the whitelist fails the build. `RecordReflectionCanonicalizerTest` adds the temporal components and a golden payload whose bytes were captured before the change. `PublishPipelineCorrelationTest` publishes inside and outside a scope, through the pipeline and the bus, checks the signature and the wire round trip, and the fallback for an over-long request id. Without the fix the temporal test fails with `PayloadCodecException` and the correlation tests find a random id. |
 
+### The bootstrap findings and service sources are typed (ER47, decision ER47-D1)
+
+| Area | Change |
+|---|---|
+| `FindingCode` and `GateClass` (new, internal, `jCustos-dx`, CWE-1068) | Every finding of the shared DX bootstrap now comes from one enumeration, `FindingCode`, that pairs its wire code with a gate class - and, for the findings that have a milder form (a plain-`http` endpoint the dev flag admits, a disabled logging sink beside a store, a KDF budget below half the heap), a second one. `GateClass` is the one table that turns the bootstrap mode into a severity, or into no finding: `FATAL`, `BROKEN`, `DEVELOPMENT_ONLY`, `UNSAFE`, `NOT_DURABLE`, `PRODUCTION_RISK`, `PRODUCTION_ADVISORY`, `PRODUCTION_NOTICE`, `ADVISORY` and `NOTE`. Until now 16 call sites each carried their own copy of the mode switch, and several had drifted apart in shape (ER06); they all take the severity from the table now. The security-key findings (`SecurityKeyChecks`) and the bootstrap-extension findings use the same classes, and so do the gated findings of the REST, Vaadin and standalone adapters. |
+| `ServiceSource` (new, internal, `jCustos-dx`) | The source strings of `JCustosRuntime.services()` (`bootstrap-explicit`, `bootstrap-default`, `spi-registered`, `bootstrap-strategy:<name>`, ...) come from one enumeration in the shared bootstrap and in the three adapters instead of free text at each registration. |
+| Behaviour | Unchanged. Every wire code, every source string and every severity in every mode is the one of 00.86.00; the mapping was checked call site by call site. No check is relaxed. `RegisteredJCustosService` and `JCustosBootstrapWarning` keep their components. |
+| Not in this release (ER47-D1, option b) | Splitting `AbstractJCustosBootstrap` into one package-private `XConfigurationApplier` per configuration pass, the second part of ER47, follows as an item of its own. It changes no behaviour; the source of the drift is removed by the gate table. The findings that only an adapter emits keep their codes as constants of that adapter and are not yet in `FindingCode`. |
+| Tests | `FindingCodeGateTableTest` iterates every `FindingCode` constant and checks its wire code and its severity in every mode, and that of its milder form, against a table written out by hand; it also checks that every code is unique and that no milder form is graver. `GateClassTest` pins the table of the gate classes, `ServiceSourceTest` the source strings and their detail separators. `FindingCodeEmissionTest` runs real configuration passes in every mode and finds each emitted finding with the severity of its `FindingCode`. `BootstrapGateLiteralScanTest` scans the production sources of `jCustos-dx`, `jCustos-dx-rest`, `jCustos-dx-vaadin` and `jCustos-dx-standalone`: no `bootstrap-...` source literal outside `ServiceSource`, no switch over the mode outside `GateClass`, and no severity chosen by a ternary. Without the change the scan finds the literals and the copied switches, and the table tests do not compile. The existing bootstrap tests of the four modules pass unchanged. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -349,6 +359,7 @@ maintainer's confirmation:
 | ER42-D2 (`bacbad48`) | Are the session attributes of jCustos (version snapshot and others) made serialisable within ER42, or handled as a separate item? | (a) A separate item; ER42 stays with the listeners a UI holds, and the release notes and the serialisation policy name the remaining limit |
 | ER59-D1 (`a682bbcd`) | Must both reflection canonicalisers produce byte-identical documents, or byte-identical leaves? | (a) Identical leaves through `CanonicalLeafRenderer`; each keeps its framing, so payload 1, payload 2 and event payloads stay byte-stable |
 | ER59-D2 (`339cd91c`) | What does the publish pipeline do with a request correlation id longer than its field bound? | (a) A random id, as outside a request; the event is published and leaves no sequence hole |
+| ER47-D1 (`84154667`) | Is `AbstractJCustosBootstrap` split into `ConfigurationApplier` classes within ER47? | (b) No; ER47 delivers the typed findings, the gate table and the tests, the split follows as an item of its own |
 
 ## Upgrading
 
@@ -642,3 +653,11 @@ deploying, check:
   against 00.86.00 or earlier and not recompiled fails with `AbstractMethodError` at the first
   publish or consumed envelope: recompile it against 00.87.00. Applications that only use the
   shipped stores, and code that only calls the store, see no change.
+- **Internal bootstrap types (ER47), internal API change.** Applications are not affected: the
+  wire codes of the bootstrap findings, the source strings of `JCustosRuntime.services()` and
+  every severity are unchanged. Code that used the internal package `eu.jsentinel.jcustos.dx.internal`
+  directly - which is not supported - has to adapt: `SecurityKeyChecks.Gravity` is replaced by
+  `GateClass`, and `SecurityKeyChecks.Finding.gravity()` by `gate()`; the protected constant
+  `AbstractJCustosBootstrap.SOURCE_SPI_REGISTERED` is removed, use
+  `ServiceSource.SPI_REGISTERED.value()`. Tooling that matches finding codes keeps working; the
+  codes are now listed in `FindingCode`.
