@@ -56,6 +56,14 @@ package eu.jsentinel.jcustos.bruteforce;
  * Between {@link #beforeAttempt} and the check, the
  * {@link #credentialCheckGate() gate} bounds how many checks run at once
  * (JS-SEC-063).
+ *
+ * <p><strong>Tenant (SC008, CWE-307, CWE-639, since 00.87.00).</strong> An
+ * implementation must take {@link LoginAttemptContext#tenant()} into its
+ * account and (account, address) keys: two accounts of the same name in two
+ * tenants must neither clear nor lock each other's counters. A counter of the
+ * address alone may stay shared by all tenants. With {@link
+ * eu.jsentinel.jcustos.authorization.api.tenant.TenantId#DEFAULT} - every
+ * context built without a tenant - the behaviour is the one before 00.87.00.
  */
 public interface LoginAttemptPolicy {
 

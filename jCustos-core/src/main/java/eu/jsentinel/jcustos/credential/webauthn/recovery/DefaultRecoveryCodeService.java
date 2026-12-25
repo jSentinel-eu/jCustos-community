@@ -309,14 +309,17 @@ public final class DefaultRecoveryCodeService implements RecoveryCodeService, Ha
 
   @Override
   public Result<RecoveryRedemption, RecoveryCodeError> redeem(TenantId tenant, SubjectId subject,
-                                                              LoginAttemptContext attempt,
+                                                              LoginAttemptContext given,
                                                               SecretValue code) {
     Objects.requireNonNull(tenant, "tenant");
     Objects.requireNonNull(subject, "subject");
-    Objects.requireNonNull(attempt, "attempt");
+    Objects.requireNonNull(given, "attempt");
     Objects.requireNonNull(code, "code");
+    // SC008 (CWE-307, CWE-639): every count of this attempt is keyed on the account's tenant
+    LoginAttemptContext attempt;
     SignInPathDecision admission;
     try {
+      attempt = SignInPathPolicies.keyedContext(given, tenant);
       admission = paths.admit(SignInPath.RECOVERY_CODE, attempt, tenant, subject);
     } catch (RuntimeException counterFailure) {
       logger().warn("recovery-code/counter-failed: the attempt could not be admitted: {}",

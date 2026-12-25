@@ -173,11 +173,28 @@ import static java.util.Objects.requireNonNull;
  * in code of one's own - undocumented and unaudited -, and with the Eclipse-Store
  * adapter a lockout survives a restart, so a restart was no way out at all.
  *
- * <p>Bound to one {@link TenantId} at construction. Multi-tenant
- * deployments instantiate one policy per tenant or wrap with a
- * resolver. The administration answers for that tenant only: a lookup for
- * another tenant finds nothing, an unlock for another tenant is refused with
- * {@link UnlockError.ForeignTenant}.
+ * <p><strong>Tenants (SC008, CWE-307, CWE-639, since 00.87.00).</strong> The
+ * account and tuple keys carry the tenant of the attempt,
+ * {@link LoginAttemptContext#tenant()}, so that accounts of the same name in
+ * two tenants count apart; the address key stays on the tenant of the
+ * constructor and is shared by all tenants - an address belongs to no tenant.
+ * A context in {@link TenantId#DEFAULT} is counted in the tenant of the
+ * constructor, as before 00.87.00. A tenant text longer than
+ * {@link InMemoryLoginAttemptPolicy#MAX_TENANT_KEY_LENGTH} is keyed on its
+ * digest key (CWE-770).
+ * <ul>
+ *   <li>A policy built for {@link TenantId#DEFAULT} (or {@code null}) serves
+ *       every tenant: its administration looks up, lists and lifts the
+ *       lockouts of the tenant it is asked for.</li>
+ *   <li>A policy built for another tenant serves that tenant only: an attempt
+ *       whose context is in a third tenant other than the default is refused
+ *       with an {@link IllegalArgumentException} before any key is written - a
+ *       misconfiguration, which the services above answer with
+ *       {@code Unavailable} (fail closed) - and its administration finds
+ *       nothing for another tenant and refuses an unlock for it with
+ *       {@link UnlockError.ForeignTenant}.</li>
+ * </ul>
+ * {@link LoginAttemptKey} is unchanged; persisted keys stay valid.
  */
 @ExperimentalJCustosApi
 public final class StoreBackedLoginAttemptPolicy
@@ -662,7 +679,8 @@ public final class StoreBackedLoginAttemptPolicy
     }
     Instant now = clock.instant();
     String canonical = canonicalUsername(userName);
-    LoginAttemptKey account = LoginAttemptKey.forAccount(this.tenant, canonical);
+    TenantId keyTenant = accountTenant(tenant);
+    LoginAttemptKey account = LoginAttemptKey.forAccount(keyTenant, canonical);
     int failures = store.failureCount(account);
     if (failures < limits.failureThreshold()) {
       return Optional.empty();
@@ -670,14 +688,15 @@ public final class StoreBackedLoginAttemptPolicy
     return store.lastFailureAt(account)
         .map(last -> plusLockout(last, limits))
         .filter(now::isBefore)
-        .map(until -> new LockoutInfo(LockoutInfo.Scope.ACCOUNT, this.tenant, canonical, "",
+        .map(until -> new LockoutInfo(LockoutInfo.Scope.ACCOUNT, keyTenant, canonical, "",
             failures, until, 0, signInPath()));
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>Reports what {@link LoginAttemptStore#lockedKeys} reports for this policy's tenant; a
+   * <p>Reports what {@link LoginAttemptStore#lockedKeys} reports for this policy's tenant - for
+   * every tenant when the policy was built for {@link TenantId#DEFAULT} (SC008); a
    * store that keeps the SPI default reports nothing. The store is asked for {@code limit} keys
    * of all tenants, so a store shared by several tenants may return fewer.
    *
@@ -689,7 +708,7 @@ public final class StoreBackedLoginAttemptPolicy
     List<LockoutInfo> found = new ArrayList<>();
     for (LockedKey locked : store.lockedKeys(clock.instant(), limit, limits, addressLimits)) {
       LoginAttemptKey key = locked.key();
-      if (!key.tenant().equals(tenant)) {
+      if (!TenantId.DEFAULT.equals(tenant) && !key.tenant().equals(tenant)) {
         continue;
       }
       found.add(lockoutInfo(locked));
@@ -713,14 +732,15 @@ public final class StoreBackedLoginAttemptPolicy
       return Result.failure(foreignTenant());
     }
     String canonical = canonicalUsername(userName);
+    TenantId keyTenant = accountTenant(tenant);
     int reset;
     try {
-      reset = store.resetAccount(this.tenant, canonical, clock.instant());
+      reset = store.resetAccount(keyTenant, canonical, clock.instant());
     } catch (RuntimeException storeFailure) {
       return LockoutAdministrationSupport.storeFailed(storeFailure);
     }
     return LockoutAdministrationSupport.lifted(auditService, clock.instant(),
-        UnlockOutcome.onPath(this.tenant, canonical, "", reset, signInPath()),
+        UnlockOutcome.onPath(keyTenant, canonical, "", reset, signInPath()),
         signInPath().accountLockoutAuditRole(), actor);
   }
 
@@ -757,7 +777,44 @@ public final class StoreBackedLoginAttemptPolicy
   }
 
   private boolean servesTenant(TenantId requested) {
-    return LockoutAdministrationSupport.tenantOrDefault(requested).equals(tenant);
+    return TenantId.DEFAULT.equals(tenant)
+        || LockoutAdministrationSupport.tenantOrDefault(requested).equals(tenant);
+  }
+
+  /**
+   * SC008: the tenant the account keys of {@code requested} live in - the requested one (bounded)
+   * for a policy that serves every tenant, the tenant of the constructor otherwise.
+   */
+  private TenantId accountTenant(TenantId requested) {
+    TenantId effective = LockoutAdministrationSupport.tenantOrDefault(requested);
+    if (TenantId.DEFAULT.equals(effective) || !TenantId.DEFAULT.equals(tenant)) {
+      return tenant;
+    }
+    return boundedTenant(effective);
+  }
+
+  /**
+   * SC008 (CWE-307, CWE-639): the tenant the account and tuple keys of {@code context} carry. A
+   * context in the default tenant is counted in the tenant of the constructor; a context in a
+   * tenant that a policy bound to another tenant does not serve is refused.
+   */
+  private TenantId attemptTenant(LoginAttemptContext context) {
+    TenantId requested = context.tenant();
+    if (TenantId.DEFAULT.equals(requested) || requested.equals(tenant)) {
+      return tenant;
+    }
+    if (!TenantId.DEFAULT.equals(tenant)) {
+      throw new IllegalArgumentException("this login-attempt policy counts the attempts of another "
+          + "tenant; build one policy for the default tenant to serve several tenants");
+    }
+    return boundedTenant(requested);
+  }
+
+  /** SB06/RF06 (CWE-770): the tenant, or the digest key of a tenant text that is too long. */
+  private static TenantId boundedTenant(TenantId requested) {
+    String bounded = SubjectKeyCanonicalizer.boundedKey(requested.value(),
+        InMemoryLoginAttemptPolicy.MAX_TENANT_KEY_LENGTH);
+    return bounded.equals(requested.value()) ? requested : new TenantId(bounded);
   }
 
   private static UnlockError foreignTenant() {
@@ -800,11 +857,12 @@ public final class StoreBackedLoginAttemptPolicy
    * its reserved prefix (JS-SEC-166).
    */
   private Keys keys(LoginAttemptContext context) {
+    TenantId keyTenant = attemptTenant(context);
     String canonical = canonicalUsername(context.username());
     String address = address(context.clientAddress());
     return new Keys(
-        new LoginAttemptKey(tenant, LoginAttemptKey.accountUserId(canonical), address),
-        LoginAttemptKey.forAccount(tenant, canonical),
+        new LoginAttemptKey(keyTenant, LoginAttemptKey.accountUserId(canonical), address),
+        LoginAttemptKey.forAccount(keyTenant, canonical),
         addressKey(context));
   }
 

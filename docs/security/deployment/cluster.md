@@ -128,6 +128,16 @@ policy (JS-SEC-166):
   same key. The address counts failures only: it takes no reservation, and logins of different
   accounts in flight from one NAT address do not throttle each other (exit review RF03).
 
+Since 00.87.00 (SC008, CWE-307, CWE-639) the tenant of the tuple and the account key is the
+tenant of the attempt (`LoginAttemptContext.tenant()`, set by `SignInPathPolicies` from the tenant
+of the account), so the accounts of one user name in several tenants count apart. A context in the
+default tenant is counted in the tenant of the constructor, as before; the address key stays on
+the tenant of the constructor and is shared by all tenants. A policy built for
+`TenantId.DEFAULT` serves every tenant - its administration looks up, lists and lifts the lockouts
+of the tenant it is asked for -, a policy built for another tenant refuses an attempt of a third
+tenant with an `IllegalArgumentException` before any key is written (the services answer
+`Unavailable`). Persisted keys stay valid: `LoginAttemptKey` carried the tenant before.
+
 The account counter is always on, as it is in the in-memory policy. The consequence is the same as
 there: whoever knows a user name can lock that account for `initialLockout` by failing
 `failureThreshold` times, from any addresses. A successful login never lifts a lockout in force.

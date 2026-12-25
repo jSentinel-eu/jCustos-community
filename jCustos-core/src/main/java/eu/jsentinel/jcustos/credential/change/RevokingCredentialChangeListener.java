@@ -24,6 +24,8 @@ package eu.jsentinel.jcustos.credential.change;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.authentication.ApiKeyRecord;
+import eu.jsentinel.jcustos.authentication.ApiKeyStore;
 import eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService;
 import eu.jsentinel.jcustos.authentication.TokenService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -34,10 +36,12 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -61,10 +65,16 @@ import java.util.function.IntSupplier;
  *       remember-me service is supplied.</li>
  *   <li>It calls {@link TokenService#revokeAll} when a token service is
  *       supplied.</li>
+ *   <li>It revokes every active API key of the subject in the supplied
+ *       {@link ApiKeyStore} ({@link Builder#apiKeys(ApiKeyStore)}, SC007,
+ *       since 00.87.00) - by default only when the account was disabled,
+ *       locked or marked compromised, since an API key does not depend on the
+ *       password or a second factor; {@link Builder#apiKeys(ApiKeyStore, Set)}
+ *       names the causes (decision SC007-D2).</li>
  * </ul>
  *
  * <p>Every part is optional; a listener built with none of them does nothing.
- * The three steps are independent: a failure of one is logged and the others
+ * The steps are independent: a failure of one is logged and the others
  * still run, because a half-revoked subject is better than an untouched one.
  * The current session of the user is hit by the version bump as well — an
  * adapter that wants to keep it signs the user in again after the change.</p>
@@ -75,9 +85,10 @@ import java.util.function.IntSupplier;
  * listener built with {@code failClosed()} still runs every step, but then
  * throws an {@link IllegalStateException} naming the failed steps
  * ({@code credential/change-revocation-incomplete}). The flows that depend on
- * the listener - the administrative reset of security keys and the redemption
- * of an emergency link - report that as a failure; every other flow logs it
- * and keeps its result, as for any listener that throws. A fail-closed
+ * the listener - the administrative reset of security keys, the administrative
+ * reset of TOTP and the holder's removal of TOTP (SC009, since 00.87.00) and
+ * the redemption of an emergency link - report that as a failure; every other
+ * flow logs it and keeps its result, as for any listener that throws. A fail-closed
  * listener needs the version store, because without it no session ends.</p>
  *
  * <p>The credential services identify the account by username. The listener
@@ -114,9 +125,25 @@ import java.util.function.IntSupplier;
 public final class RevokingCredentialChangeListener
     implements CredentialChangeListener, HasLogger {
 
+  /**
+   * The causes after which {@link Builder#apiKeys(ApiKeyStore)} revokes the
+   * subject's API keys: the account was disabled, locked or marked compromised
+   * (SC007, decision SC007-D2).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Set<Cause> DEFAULT_API_KEY_CAUSES =
+      Set.of(Cause.ACCOUNT_DISABLED, Cause.ACCOUNT_LOCKED, Cause.ACCOUNT_COMPROMISED);
+
+  /** Name of the API-key step in the logs and in the fail-closed message. */
+  private static final String API_KEY_STEP = "api-key";
+
   private final JCustosVersionStore versionStore;
   private final StoreBackedRememberMeService rememberMeService;
   private final TokenService tokenService;
+  private final ApiKeyStore apiKeyStore;
+  private final Set<Cause> apiKeyCauses;
   private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant;
   private final Map<TenantId, TokenService> tokensByTenant;
   private final TenantId tenant;
@@ -132,6 +159,8 @@ public final class RevokingCredentialChangeListener
     this.versionStore = builder.versionStore;
     this.rememberMeService = builder.rememberMeService;
     this.tokenService = builder.tokenService;
+    this.apiKeyStore = builder.apiKeyStore;
+    this.apiKeyCauses = builder.apiKeyCauses;
     this.rememberMeByTenant = Map.copyOf(builder.rememberMeByTenant);
     this.tokensByTenant = Map.copyOf(builder.tokensByTenant);
     this.tenant = builder.tenant;
@@ -156,7 +185,7 @@ public final class RevokingCredentialChangeListener
    */
   @Override
   public void credentialChanged(String username, Cause cause, Instant at) {
-    revoke(tenant, false, username, cause);
+    revoke(tenant, false, username, cause, at);
   }
 
   /**
@@ -168,10 +197,11 @@ public final class RevokingCredentialChangeListener
   @Override
   public void credentialChanged(TenantId tenant, String username, Cause cause, Instant at) {
     Objects.requireNonNull(tenant, "tenant");
-    revoke(tenant, true, username, cause);
+    revoke(tenant, true, username, cause, at);
   }
 
-  private void revoke(TenantId changed, boolean tenantPassed, String username, Cause cause) {
+  private void revoke(TenantId changed, boolean tenantPassed, String username, Cause cause,
+                      Instant at) {
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(cause, "cause");
     SubjectId subject = Objects.requireNonNull(
@@ -215,8 +245,16 @@ public final class RevokingCredentialChangeListener
       reportTenantUnserved("refresh-token", changed, cause);
       failedSteps.add("refresh-token");
     }
+    if (apiKeyStore != null && apiKeyCauses.contains(cause)) {
+      tokenSteps++;
+      int count = count(API_KEY_STEP, username, () -> revokeApiKeys(changed, subject, at));
+      if (count < 0) {
+        failedSteps.add(API_KEY_STEP);
+      }
+      revoked += Math.max(count, 0);
+    }
     boolean tokenStepFailed = failedSteps.contains("remember-me")
-        || failedSteps.contains("refresh-token");
+        || failedSteps.contains("refresh-token") || failedSteps.contains(API_KEY_STEP);
     if (tokenSteps > 0 && !tokenStepFailed && revoked == 0) {
       reportEmptyRevocation(username, subject, cause);
     }
@@ -225,6 +263,33 @@ public final class RevokingCredentialChangeListener
           + failedSteps + " failed after the change " + cause + "; the artefacts of these steps "
           + "may still be valid");
     }
+  }
+
+  /**
+   * SC007: revokes every key of the subject in the tenant of the change that is
+   * not revoked yet.
+   *
+   * @return the number of keys revoked
+   */
+  private int revokeApiKeys(TenantId changed, SubjectId subject, Instant at) {
+    Instant when = at == null ? Instant.now() : at;
+    int revoked = 0;
+    for (ApiKeyRecord record : apiKeyStore.listBySubject(changed, subject)) {
+      if (!record.isRevoked() && apiKeyStore.revoke(record.keyHash(), when)) {
+        revoked++;
+      }
+    }
+    return revoked;
+  }
+
+  /**
+   * @return whether the listener revokes API keys ({@link Builder#apiKeys}) for
+   *     at least one cause (SC007)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean revokesApiKeys() {
+    return apiKeyStore != null && !apiKeyCauses.isEmpty();
   }
 
   /**
@@ -264,7 +329,7 @@ public final class RevokingCredentialChangeListener
   private void reportEmptyRevocation(String username, SubjectId subject, Cause cause) {
     emptyRevocations.incrementAndGet();
     String message = "credential/change-revoked-nothing: after the change {} of user '{}'"
-        + " no remember-me or refresh token of subject '{}' was found. If the tokens are issued"
+        + " no remember-me token, refresh token or API key of subject '{}' was found. If the tokens are issued"
         + " for another subject id than this, they survived the change - configure"
         + " RevokingCredentialChangeListener.Builder.subjectResolver(...).";
     String user = LogFieldScrubber.scrub(username);
@@ -308,6 +373,8 @@ public final class RevokingCredentialChangeListener
     private JCustosVersionStore versionStore;
     private StoreBackedRememberMeService rememberMeService;
     private TokenService tokenService;
+    private ApiKeyStore apiKeyStore;
+    private Set<Cause> apiKeyCauses = Set.of();
     private final Map<TenantId, StoreBackedRememberMeService> rememberMeByTenant = new HashMap<>();
     private final Map<TenantId, TokenService> tokensByTenant = new HashMap<>();
     private TenantId tenant = TenantId.DEFAULT;
@@ -323,7 +390,8 @@ public final class RevokingCredentialChangeListener
      * Makes the listener report a failed step: it still runs every step, then
      * throws an {@link IllegalStateException} naming the failed ones. Use it for
      * the flows that depend on the revocation (the administrative reset of
-     * security keys, the redemption of an emergency link); every other calling
+     * security keys and of TOTP, the holder's removal of TOTP, the redemption of
+     * an emergency link); every other calling
      * flow logs the exception and keeps its result. Requires
      * {@link #versionStore}.
      *
@@ -382,6 +450,40 @@ public final class RevokingCredentialChangeListener
      */
     public Builder refreshTokens(TokenService tokenService) {
       this.tokenService = Objects.requireNonNull(tokenService, "tokenService");
+      return this;
+    }
+
+    /**
+     * Revokes the subject's API keys after the account was disabled, locked or
+     * marked compromised ({@link #DEFAULT_API_KEY_CAUSES}; SC007, CWE-613,
+     * CWE-285) - in the tenant of the change, or the builder tenant for a
+     * change without one. A password change or reset, and the change of a
+     * second factor, leave the keys alone: they do not depend on either.
+     *
+     * @param store the store whose keys of the subject are revoked; non-null
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder apiKeys(ApiKeyStore store) {
+      return apiKeys(store, DEFAULT_API_KEY_CAUSES);
+    }
+
+    /**
+     * Revokes the subject's API keys after each of {@code causes} (SC007,
+     * decision SC007-D2) - for example with {@link Cause#PASSWORD_CHANGED} and
+     * {@link Cause#PASSWORD_RESET} added where a key must not outlive the
+     * password.
+     *
+     * @param store  the store whose keys of the subject are revoked; non-null
+     * @param causes the causes that revoke; non-null, may be empty
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder apiKeys(ApiKeyStore store, Set<Cause> causes) {
+      this.apiKeyStore = Objects.requireNonNull(store, "store");
+      this.apiKeyCauses = causes.isEmpty() ? Set.of() : EnumSet.copyOf(causes);
       return this;
     }
 

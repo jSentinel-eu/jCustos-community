@@ -239,7 +239,8 @@ public final class TotpVerificationService implements HasLogger {
    * @param tenant  the tenant of the account; non-null
    * @param subject the account; non-null
    * @param attempt the user name and client address the counter of the TOTP path is keyed on, and
-   *                the session, if any, for the audit; non-null
+   *                the session, if any, for the audit; non-null. The counter is keyed on
+   *                {@code tenant} as well (SC008)
    * @param code    the code as the holder typed it; blanks are ignored; non-null, not destroyed
    * @return the verification, or {@link TotpVerificationError.Rejected},
    *     {@link TotpVerificationError.Throttled} or {@link TotpVerificationError.Unavailable}
@@ -325,16 +326,41 @@ public final class TotpVerificationService implements HasLogger {
    * {@code WebAuthnCeremonyService.securityKeyLockout}). The query reserves nothing and counts
    * nothing.
    *
-   * @param attempt the counter key - the same user name and client address as the checks; non-null
+   * @param attempt the counter key - the same user name and client address as the checks; non-null.
+   *                Its tenant keys the lookup: an adapter that serves several tenants asks
+   *                {@link #lockout(TenantId, LoginAttemptContext)}
    * @return the remaining lockout, or empty when the path is open; or
    *     {@link TotpVerificationError.Unavailable} when the counter does not answer
    * @since 00.86.00
+   * @deprecated since 00.87.00 (SC008): the counters are keyed on the tenant of the account; use
+   *     {@link #lockout(TenantId, LoginAttemptContext)} with the tenant the checks were given
    */
+  @Deprecated(since = "00.87.00")
   public Result<Optional<Duration>, TotpVerificationError> lockout(LoginAttemptContext attempt) {
+    Objects.requireNonNull(attempt, "attempt");
+    return lockout(attempt.tenant(), attempt);
+  }
+
+  /**
+   * Whether the TOTP path is locked for the account of {@code attempt} in {@code tenant}; see
+   * {@link #lockout(LoginAttemptContext)}. The lookup forms the same key as the checks
+   * (SC008, CWE-307, CWE-639).
+   *
+   * @param tenant  the tenant of the account, as given to the checks; {@code null} keeps the
+   *                tenant of {@code attempt}
+   * @param attempt the counter key - the same user name and client address as the checks; non-null
+   * @return the remaining lockout, or empty when the path is open; or
+   *     {@link TotpVerificationError.Unavailable} when the counter does not answer - also when
+   *     {@code tenant} and the tenant of {@code attempt} are two different tenants
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Result<Optional<Duration>, TotpVerificationError> lockout(TenantId tenant,
+                                                                   LoginAttemptContext attempt) {
     Objects.requireNonNull(attempt, "attempt");
     LoginAttemptDecision decision;
     try {
-      decision = paths.policy(SignInPath.TOTP).peek(attempt);
+      decision = paths.peek(SignInPath.TOTP, attempt, tenant);
     } catch (RuntimeException counterFailure) {
       logger().warn("totp/counter-failed: the lockout could not be read: {}",
           counterFailure.getClass().getName());
@@ -351,14 +377,17 @@ public final class TotpVerificationService implements HasLogger {
 
   private Result<TotpVerification, TotpVerificationError> verify(ProofUse use, TenantId tenant,
                                                                  SubjectId subject,
-                                                                 LoginAttemptContext attempt,
+                                                                 LoginAttemptContext given,
                                                                  SecretValue code) {
     Objects.requireNonNull(tenant, "tenant");
     Objects.requireNonNull(subject, "subject");
-    Objects.requireNonNull(attempt, "attempt");
+    Objects.requireNonNull(given, "attempt");
     Objects.requireNonNull(code, "code");
+    // SC008 (CWE-307, CWE-639): every count of this attempt is keyed on the account's tenant
+    LoginAttemptContext attempt;
     SignInPathDecision admission;
     try {
+      attempt = SignInPathPolicies.keyedContext(given, tenant);
       admission = paths.admit(SignInPath.TOTP, attempt, tenant, subject);
     } catch (RuntimeException counterFailure) {
       logger().warn("totp/counter-failed: the attempt could not be admitted: {}",

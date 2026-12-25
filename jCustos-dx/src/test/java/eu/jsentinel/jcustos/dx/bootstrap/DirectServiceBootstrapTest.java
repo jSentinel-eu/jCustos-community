@@ -172,6 +172,26 @@ class DirectServiceBootstrapTest {
   }
 
   @Test
+  @DisplayName("SC007: .apiKeys(svc) without a sign-in gate warns that the account is not checked")
+  void apiKeysWithoutAccountCheck() {
+    ApiKeyAuthenticationService withoutGate = new ApiKeyAuthenticationService(
+        new InMemoryApiKeyStore(), new Sha256TokenHasher(), new NoopJCustosAuditService());
+    JCustosRuntime plain = new TestBootstrap()
+        .apiKeys(withoutGate)
+        .install();
+    assertTrue(plain.warnings().stream()
+        .anyMatch(w -> "dx/api-keys-without-account-check".equals(w.code())
+            && w.severity() == Severity.WARNING));
+
+    JCustosRuntime gated = new TestBootstrap()
+        .apiKeys(withoutGate.withSignInGate(
+            new CredentialStatusSignInGate(new InMemoryCredentialStore())))
+        .install();
+    assertFalse(gated.warnings().stream()
+        .anyMatch(w -> "dx/api-keys-without-account-check".equals(w.code())));
+  }
+
+  @Test
   @DisplayName(".refreshTokens(svc) is recorded-not-wired: INFO warning, NOT a registered service (R029)")
   void refreshTokensDxStateOnly() {
     TokenService svc = new TokenService(

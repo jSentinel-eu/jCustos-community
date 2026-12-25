@@ -31,9 +31,10 @@ import java.util.Objects;
  * not the spelling a client typed.
  *
  * @param scope          which counter is locked; non-null
- * @param tenant         tenant of the key; {@code null} becomes {@link TenantId#DEFAULT}. The
- *                       in-memory policy keeps one set of counters for all tenants and reports
- *                       {@link TenantId#DEFAULT}
+ * @param tenant         tenant of the key; {@code null} becomes {@link TenantId#DEFAULT}. Since
+ *                       00.87.00 (SC008) the in-memory policy reports the tenant of the account
+ *                       key (until then {@link TenantId#DEFAULT}); an address lockout of it
+ *                       belongs to no tenant and reports {@link TenantId#DEFAULT}
  * @param userName       canonical user name; empty for {@link Scope#ADDRESS}
  * @param address        client address, or the address bucket for {@link Scope#ADDRESS}; empty
  *                       for {@link Scope#ACCOUNT}

@@ -30,14 +30,16 @@ One or more of:
   sessions with a security version (`JCustosVersionStore`),
   remember-me tokens (`StoreBackedRememberMeService`), refresh tokens
   (`TokenService`, e.g. via `.refreshTokens(...)` in the DX
-  bootstrap), password-reset links (`PasswordResetService`).
+  bootstrap), API keys (`ApiKeyAuthenticationService` over an
+  `ApiKeyStore`), password-reset links (`PasswordResetService`).
 
 ## What a status change does — and what it does not do
 
 Moving an account to `COMPROMISED`, `DISABLED` or `LOCKED` blocks the
 next **password** sign-in. It does **not**, by itself, end what the
-account already holds: sessions, remember-me tokens and refresh tokens
-issued before the change stay valid until they expire. Audit shows
+account already holds: sessions, remember-me tokens, refresh tokens and
+API keys issued before the change stay valid until they expire - an API
+key without an expiry for good. Audit shows
 `CredentialStatusChanged` and the administration UI shows the account
 as compromised or disabled either way, so the status alone gives a
 false picture of the incident.
@@ -47,9 +49,10 @@ of the change when they are wired for it:
 
 | Wiring | Effect after `COMPROMISED`, `DISABLED`, `LOCKED` |
 |---|---|
-| `withCredentialChangeListener(RevokingCredentialChangeListener)` | security version of the subject raised (every session that captured the older version is refused by the version check), `StoreBackedRememberMeService.revokeAll`, `TokenService.revokeAll` |
+| `withCredentialChangeListener(RevokingCredentialChangeListener)` | security version of the subject raised (every session that captured the older version is refused by the version check), `StoreBackedRememberMeService.revokeAll`, `TokenService.revokeAll`; since 00.87.00 (SC007) with `Builder.apiKeys(apiKeyStore)` every active API key of the subject revoked (by default only after `DISABLED`, `LOCKED`, `COMPROMISED`; `apiKeys(store, causes)` adds password changes and resets) |
 | `withResetTokenStore(resetTokenStore)` | open reset links retired after `DISABLED` and `COMPROMISED`, so that a link requested before the lock-out cannot be redeemed after the account is re-enabled; `LOCKED` keeps them. A link that a reset request stores while the status is being changed is retired by `PasswordResetService.issue` itself, which reads the status again after the save and refuses the request (RF05) |
 | `TokenService` / `StoreBackedRememberMeService` `.withSignInGate(CredentialStatusSignInGate)` | renewal of a refresh or remember-me token refused for an account whose status blocks sign-in (SB08); while the credential store cannot be read the renewal is refused too, but nothing is revoked or audited as an inactive account (RF04) |
+| `ApiKeyAuthenticationService.withSignInGate(CredentialStatusSignInGate)` | since 00.87.00 (SC007): a key of an account whose status blocks sign-in is denied (`ApiKeyDenied` reason `AccountInactive`), without revoking it - also while the account is `MUST_CHANGE` or `RESET_PENDING`, until it is active again; an unreadable credential store refuses the key without the audit (RF04). The DX bootstrap warns about `.apiKeys(service)` without a gate (`dx/api-keys-without-account-check`) |
 
 `MUST_CHANGE` and `RESET_PENDING` revoke nothing: the first still lets
 the owner sign in to change the password, the second is set by an
@@ -79,7 +82,8 @@ With the listener wired:
   (`JCustosVersionStore.current(key)`); a request with an older
   session is answered with `401` and a `SessionStale` audit event.
 - The remember-me and refresh-token stores hold no record of the
-  subject any more.
+  subject any more; with `apiKeys(...)` every key of
+  `ApiKeyStore.listBySubject(tenant, subject)` is revoked.
 - Open reset links of the account have the status `EXPIRED` (with a
   reset store wired, after `DISABLED` and `COMPROMISED`).
 - `Report.revocationFailures()` is `0`. A non-zero count names how
@@ -89,7 +93,7 @@ With the listener wired:
   `credential/status-change-reset-links-not-retired` with the scrubbed
   user name.
 - `credential/change-revoked-nothing` in the log means that no
-  remember-me or refresh token was found for the subject the listener
+  remember-me token, refresh token or API key was found for the subject the listener
   derived from the user name. If the tokens are issued for a user id
   rather than the name, configure
   `RevokingCredentialChangeListener.Builder.subjectResolver(...)`.
@@ -113,6 +117,8 @@ step 2 reported a failure, revokes explicitly through its admin path:
 - `JCustosVersionStore.increment(new JCustosVersionKey(tenant, subject))`
 - `StoreBackedRememberMeService.revokeAll(subject)`
 - `TokenService.revokeAll(subject)`
+- for every record of `ApiKeyStore.listBySubject(tenant, subject)` that
+  is not revoked: `ApiKeyStore.revoke(record.keyHash(), now)`
 - `ResetTokenStore.retireOpenTokens(username)` (the stored spelling of
   the user name)
 
@@ -139,6 +145,8 @@ Revoking twice is harmless; the security version then rises by two.
 - [ ] Shut the account(s) with the incident or ticket id as reason.
 - [ ] Confirm the security version rose and no remember-me or refresh
       record of the subject is left.
+- [ ] Confirm no API key of the subject is active
+      (`ApiKeyStore.listBySubject`), or revoke the keys by hand (step 3).
 - [ ] `Report.revocationFailures()` is `0`, or the failed accounts were
       revoked by hand (step 3).
 - [ ] Open reset links retired (`DISABLED`, `COMPROMISED`).

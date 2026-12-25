@@ -561,11 +561,14 @@ TotpEnrolmentService totpEnrolment = new TotpEnrolmentService(credentials, enrol
         eligibility, stepUpService, signInPathPolicies, "Example App")
     .withOtherSecondFactors(OtherSecondFactors.securityKeys(keyStore, rpId)
         .or(OtherSecondFactors.recoveryCodes(recoveryCodes)))
-    .withEnrolmentStatus(securityKeyAccountService);   // 00.87.00: no first enrolment after the period
+    .withEnrolmentStatus(securityKeyAccountService)    // 00.87.00: no first enrolment after the period
+    .withChangeListener(revokingCredentialChangeListener);  // a removal ends the sessions of a lost phone
 TotpVerificationService totpVerification = new TotpVerificationService(credentials, cipher,
     eligibility, stepUpService, signInPathPolicies);
 TotpAdministration totpAdministration = new TotpAdministration(credentials, enrolments,
-    stepUpService).withChangeListener(revokingListener);
+    stepUpService).withChangeListener(revokingCredentialChangeListener);
+    // required (00.87.00): without it every reset is refused; the RevokingCredentialChangeListener
+    // is built with .versionStore(...) and .failClosed(), see "The security keys on the account page" below
 ```
 
 Second factor and account page:

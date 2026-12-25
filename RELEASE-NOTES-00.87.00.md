@@ -438,6 +438,39 @@ deploy.
 | Docs | Javadoc of `PasswordHashingService.verifyAgainstNothing`, `ConstantCostCredentialCheck`, `DefaultPasswordHashingService`, `DummyVerificationService` and `VerificationCostFloor`; `docs/security/credentials/standards/pkcs11-hsm-pepper-key.md` ("Token unreachable": same answer for unknown accounts, one tag per login attempt, the floor includes the round trip), `gaps.md` (JS-SEC-009 residual), `FEATURES.md`. |
 | Tests | `PepperOutageAccountOracleTest` (9, new; real PBKDF2 and `InMemoryPepperService` behind an outage switch): a known and an unknown account answer alike during an outage of either kind, also through `ConstantCostCredentialCheck` and `CredentialVerificationUnavailableException`; a damaged hash, a hash with an unknown key and a missing hash answer alike; the dummy path asks exactly one tag and none without a pepper; a dummy service with only the old method still depends on the source; a hash without a pepper answers alike (SC006-D1); the floor calibrated on a test clock grows by the round trip plus ten per cent; the pipeline calibrates with the active key; an unavailable source at start-up still yields a floor. `SoftHsmPkcs11PepperTest` checks the unknown account against a real PKCS#11 token after the logout. `PepperRoundTripTimingTest` (opt-in, `-Djcustos.timing=true`) measures it on the wall clock with a 60 ms round trip. With the old dummy path restored, seven of the nine new tests, the SoftHSM test and the timing test fail. |
 
+### API keys end with the account (SC007, decisions SC007-D1 and SC007-D2)
+
+| Area | Change |
+|---|---|
+| `ApiKeyAuthenticationService` (`jCustos-core`, CWE-613, CWE-285) | New `withSignInGate(SubjectSignInGate)` and `checksAccountState()` (experimental), as on `TokenService`. With `new CredentialStatusSignInGate(credentialStore)` every use of a key asks the account: a key of a disabled, locked or compromised account - and, until the account is active again, of one in `MUST_CHANGE` or `RESET_PENDING` (SC007-D1, option a) - is denied with the new `ApiKeyDenied` reason `AccountInactive` (`REASON_ACCOUNT_INACTIVE`), without revoking it. A credential store that cannot be read refuses the key without that audit reason (RF04). Without a gate the record alone decides, as before; until 00.86.00 a key without an expiry of a closed account authenticated for good. |
+| `RevokingCredentialChangeListener` | New step `Builder.apiKeys(ApiKeyStore)` and `apiKeys(ApiKeyStore, Set<Cause>)`, accessor `revokesApiKeys()`, constant `DEFAULT_API_KEY_CAUSES`: after `ACCOUNT_DISABLED`, `ACCOUNT_LOCKED` and `ACCOUNT_COMPROMISED` (SC007-D2, option a; the overload adds further causes) every key of `ApiKeyStore.listBySubject(tenant of the change, subject)` that is not revoked is revoked. The step counts in the "revoked nothing" diagnosis and fails closed with the step `api-key` named. |
+| `jCustos-dx` | New WARNING `dx/api-keys-without-account-check` (advisory) for `.apiKeys(service)` without a sign-in gate. |
+| `demo-rest` | The API-key service is gated by `CredentialStatusSignInGate`, the shipped listener revokes the keys the account holds; the demo's own listener keeps only the keys the account issued for other subjects. A key whose account is gone is now refused by the gate (`AccountInactive`) before the resolver's `SubjectRemoved` check, which stays as a second line (`DemoApiKeyRevocationTest`). |
+| Docs | `docs/security/credentials/playbooks/account-takeover.md` (pre-conditions, wiring table, checks, revoking by hand, checklist), `FEATURES.md`, `README.md`, the skills `jcustos-rest` and `jcustos-rest-hardening`, Javadoc of `SignInPath` and `SubjectSignInGate`. |
+| Tests | `ApiKeyAccountShutdownTest` (12, new; real credential, API-key and version stores): the gate denies a key of a `DISABLED`, `LOCKED` or `COMPROMISED` account without revoking it; the listener step revokes the keys for each of the three; `MassCredentialStatusChange` revokes the keys of both accounts; an unreadable credential store refuses without `AccountInactive` and revokes nothing; `MUST_CHANGE` and `RESET_PENDING` revoke nothing and deny until `ACTIVE`; a password change keeps the keys by default and revokes them with the cause configured; the diagnosis counts the step and a failing key store fails closed. `DirectServiceBootstrapTest` (+1) and `FindingCodeGateTableTest` cover the new finding. |
+
+### Two-factor counters are kept per tenant (SC008, decision SC008-D1)
+
+| Area | Change |
+|---|---|
+| `LoginAttemptContext` (`jCustos-core`, CWE-307, CWE-639) | New component `tenant` (last; `null` becomes `TenantId.DEFAULT`), the four-argument constructor and `now(username, address, session)` stay and use `TenantId.DEFAULT`; new `now(TenantId, ...)` and `withTenant(TenantId)` (experimental). |
+| `SignInPathPolicies` | Every call sets the tenant of the account into the context before the policy counts it, so the counters of the security key, TOTP, recovery code and enrolment link paths are keyed on tenant, user name and address. Until 00.86.00 the tenant reached only the sign-in gate: a success of `alice` in one tenant cleared the failures of `alice` in another, and five failures of `admin` in one tenant locked `admin` in every other. Two different tenants in argument and context (neither the default) are refused with `IllegalArgumentException`; the services answer `Unavailable`. New `peek(path, context, tenant)`, `recordFailure(path, context, tenant, reason)`, `abandonAttempt(path, context, tenant)` and `keyedContext(context, tenant)` (experimental). |
+| `InMemoryLoginAttemptPolicy` | User-name and (user, address) counters keyed on tenant records; the tenant text bounded at the new `MAX_TENANT_KEY_LENGTH` (256, digest key beyond). The address counter stays shared by all tenants. `LockoutInfo` reports the tenant of the key (address lockouts `default`); `lockoutOf` and `unlock` act in the tenant given. |
+| `StoreBackedLoginAttemptPolicy` | Tuple and account keys carry the context tenant (a default context keeps the constructor tenant; the address key stays on the constructor tenant). A policy built for `TenantId.DEFAULT` serves every tenant, a policy built for another tenant refuses a context of a third tenant before it writes a key (SC008-D1, option a). `LoginAttemptKey` and persisted keys are unchanged. `LoginAttemptAdministrationTest` now checks the `ForeignTenant` refusal with a policy bound to a tenant and, for a default policy, that an unlock in another tenant lifts nothing. |
+| Services and adapters | `TotpVerificationService`, `TotpEnrolmentService`, `DefaultRecoveryCodeService`, `EnrolmentLinkRedemption` and `DefaultWebAuthnCeremonyService` key every count of an attempt on the account's tenant. New `TotpVerificationService.lockout(TenantId, LoginAttemptContext)`; `lockout(LoginAttemptContext)` is deprecated. `TotpRestHandler` and `TotpStepUpForm` ask with the tenant. |
+| Docs | Javadoc of `LoginAttemptPolicy` (tenant rule for own policies), `LoginAttemptContext`, `LockoutInfo` and both policies; `FEATURES.md`; `docs/operations/second-factors.md` ("Counters of several tenants"); `docs/security/deployment/cluster.md`. |
+| Tests | `SignInPathPoliciesTenantIsolationTest` (11, new; parametrised over the in-memory and the store-backed policy): a success in `evil` leaves the four failures of `alice@acme` and the fifth locks; five failures of `admin@evil` leave `admin@acme` admitted, the administration lists and lifts per tenant; `(a/b, c)` and `(a, b/c)` do not collide; the default tenant is unchanged; a 10 000-character tenant stays within the key bound; a policy bound to `acme` refuses `evil` and writes nothing; argument and context mismatch is refused. `TotpTenantIsolationTest` (4, new; real enrolment and verification services): rounds of four wrong codes for `alice@acme` and one valid code for `alice@evil` end in `Throttled` on the sixth try; five failures of `admin@evil` leave `admin@acme` signing in, `lockout(tenant, ...)` answers per tenant; one tenant still locks after five; a mismatching context is `Unavailable`. |
+
+### A TOTP reset revokes the holder's sessions and step-ups (SC009, decisions SC009-D1 and SC009-D2)
+
+| Area | Change |
+|---|---|
+| `TotpAdministration` (`jCustos-core`, CWE-613, CWE-287) | `reset` now requires a change listener (`withChangeListener(...)`); without one it answers `Unavailable` and changes nothing, logging `totp/admin-unavailable`. The revocation runs after the removal and before the success: a failing listener or a failing removal of the holder's step-up assurances (`StepUpService.removeAllFor`) answers `Unavailable` and logs ERROR `totp/admin-reset-incomplete` - the credential stays removed, a repeat revokes again. A reset that finds nothing to remove still publishes `TotpReset` and tells the listener before it answers `NotEnrolled` (SC009-D1, option a), so a repeat after a failed revocation finishes it. New `revokesSessions()`; a `RevokingCredentialChangeListener` that does not fail closed or ends no sessions is logged as INFO `totp/admin-reset-not-fail-closed`. Until 00.86.00 the reset ended neither the sessions nor the step-up assurances of the holder, so an attacker who had enrolled the factor kept the session he took over. |
+| `TotpEnrolmentService` | The holder's removal answers `Unavailable` with ERROR `totp/removal-incomplete` when the listener fails; the credential stays removed (SC009-D2, option b). A failing listener after a replacement is logged as ERROR `totp/replacement-revocation-failed`, the replacement stays successful. |
+| `TotpRestHandler`, `TotpAdministrationView` | Log WARN `totp/admin-reset-unavailable` at build time when the administration does not revoke sessions; the reset of such an administration answers `503` (REST) or the "cannot be reset at the moment" message (Vaadin). |
+| Docs | Javadoc of `TotpAdministration`, `TotpEnrolmentService`, `RevokingCredentialChangeListener` and `StepUpService.removeAllFor`; `docs/dx/5-minute-setup-rest.md` and `5-minute-setup-vaadin.md` wire the listener; `FEATURES.md`, `README.md`, `asvs-v2-mapping.md` (2.8.6). |
+| Tests | `TotpAdministrationRevocationTest` (8, new; real stores, a fail-closed listener over a version store, JDK proxies for the failing parts): no listener refuses; a blank user name refuses; a failing version store answers `Unavailable` and the repeat answers `NotEnrolled` and revokes; a throwing listener and a failing assurance removal answer `Unavailable`; a working listener ends the version, the refresh token and the step-up assurance; the holder's removal with a failing and a working listener. `TotpRestAdministrationHttpTest` (+3) over the JDK HTTP server: `503` for a failed revocation and without a listener, and a reset ends the attacker's refresh token, version and assurance. `TotpAdministrationViewStatesBrowserlessTest` (+2). `TotpServicesFlowTest` expects the `TotpReset` of a reset without credential. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -492,6 +525,11 @@ maintainer's confirmation:
 | SC003-D2 (`59849ad1`) | Should the emergency access check at start-up whether the stored PUK hash can still be verified? | (a) Yes, as an item of its own; within SC003 the operations guide describes the check before a key or an algorithm is retired |
 | SC006-D1 (`0916d4f4`) | How does the pipeline answer a stored hash without a pepper while a pepper is active and its source is unavailable? | (a) One discarded tag of the active key; an outage answers `TEMPORARILY_UNAVAILABLE` as for every other account, so accounts not yet rehashed under the pepper cannot sign in during an outage either |
 | SC004-D1 (`000e5b70`) | How does the Vaadin sign-in answer an account without a second factor after its enrolment period? | (a) Refuse with `webauthn/enrolment-overdue` in the new variant of `forAccount` with the account states; an account with an accepted factor is asked for it as before |
+| SC009-D1 (`09133a01`) | What does a TOTP reset do that finds no credential? | (a) It publishes `TotpReset` and tells the listener before it answers `NotEnrolled`, so a repeat after a failed revocation finishes it |
+| SC009-D2 (`7d0abb10`) | How does the holder's own TOTP removal answer a failing listener? | (b) `Unavailable` with ERROR `totp/removal-incomplete`; the credential stays removed |
+| SC007-D1 (`2d748b42`) | Does the API-key path refuse `MUST_CHANGE` and `RESET_PENDING`? | (a) Yes, through the shipped `CredentialStatusSignInGate`: denied until the account is active again, not revoked |
+| SC007-D2 (`503b4d4f`) | For which causes does the API-key step of the listener revoke? | (a) `ACCOUNT_DISABLED`, `ACCOUNT_LOCKED`, `ACCOUNT_COMPROMISED` by default; `apiKeys(store, causes)` adds further causes |
+| SC008-D1 (`f48079a0`) | Does a `StoreBackedLoginAttemptPolicy` built for `TenantId.DEFAULT` serve every tenant? | (a) Yes, its administration acts per tenant; a policy bound to another tenant refuses a third tenant, fail closed |
 
 ## Upgrading
 
@@ -917,3 +955,30 @@ deploying, check:
   floor rises by about the round trip plus ten per cent, and the calibration asks the source
   for `1 + CALIBRATION_RUNS` tags per provider at start-up. The public API stays compatible:
   only a `default` method and overloads are added.
+- **TOTP reset needs a change listener (SC009), behaviour change.** `TotpAdministration.reset`
+  without `withChangeListener(...)` now answers `Unavailable` and changes nothing; wire the
+  same `RevokingCredentialChangeListener` (with a version store and `failClosed()`) as for the
+  enrolment service. A reset whose revocation fails answers `Unavailable` (REST `503`) although
+  the credential is already removed - repeat it; the repeat answers `NotEnrolled` and revokes
+  again. A reset without credential now publishes `TotpReset`. The holder's own removal answers
+  `Unavailable` when its listener fails. `TotpRestHandler` and `TotpAdministrationView` log
+  `totp/admin-reset-unavailable` at start when the administration has no listener.
+- **API keys and the account state (SC007), additive.** Nothing changes until you wire it.
+  Installations that authenticate API keys build `ApiKeyAuthenticationService` with
+  `.withSignInGate(new CredentialStatusSignInGate(credentialStore))` and add
+  `.apiKeys(apiKeyStore)` to the `RevokingCredentialChangeListener` of the
+  `CredentialLifecycleService` and of `MassCredentialStatusChange`; the DX bootstrap warns with
+  `dx/api-keys-without-account-check` until the gate is wired. With the gate, a key of an account
+  in `MUST_CHANGE` or `RESET_PENDING` is denied until the account is active again; evaluations of
+  `ApiKeyDenied` see the new reason `AccountInactive`.
+- **Two-factor counters per tenant (SC008), behaviour change.** `LoginAttemptContext` has a fifth
+  component `tenant`; code that deconstructs the record (`LoginAttemptContext(var u, ...)`) or
+  compares contexts with `equals` must take it into account, constructors and `now(...)` stay
+  source-compatible. Installations that pass several tenants for one account name to one
+  `SignInPathPolicies` now get one budget per tenant; the lockout administration lists the
+  in-memory lockouts under their tenant instead of `default` and lifts only the tenant given. A
+  `StoreBackedLoginAttemptPolicy` built for `TenantId.DEFAULT` now serves every tenant, one built
+  for another tenant refuses contexts of a third tenant (`IllegalArgumentException`, services
+  answer `Unavailable`). Own `LoginAttemptPolicy` implementations should take
+  `LoginAttemptContext.tenant()` into their account keys. Replace
+  `TotpVerificationService.lockout(attempt)` (deprecated) with `lockout(tenant, attempt)`.

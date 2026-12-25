@@ -41,9 +41,11 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 
@@ -103,8 +105,14 @@ public final class TotpTestKit {
   public final Set<SubjectId> otherFactorHolders = ConcurrentHashMap.newKeySet();
   public final TotpEnrolmentService enrolment;
   public final TotpVerificationService verification;
+  /** The security versions the administration's revoking listener raises (SC009). */
+  public final InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+  /** The listener as the Vaadin guide wires it; without one every reset is refused (SC009). */
+  public final RevokingCredentialChangeListener revoking = RevokingCredentialChangeListener
+      .builder().versionStore(versions).failClosed().build();
   public final TotpAdministration administration =
-      new TotpAdministration(credentials, enrolments, stepUp).withClock(clock).withAudit(audit);
+      new TotpAdministration(credentials, enrolments, stepUp).withClock(clock).withAudit(audit)
+          .withChangeListener(revoking);
 
   /** The kit with the default limits of the TOTP path: five failures in 15 minutes. */
   public TotpTestKit() {

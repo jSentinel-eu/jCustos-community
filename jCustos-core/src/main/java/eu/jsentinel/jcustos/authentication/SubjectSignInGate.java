@@ -35,7 +35,9 @@ import eu.jsentinel.jcustos.logout.SubjectId;
  * issued, rotated or accepted, and a refusal revokes every token of the
  * subject.</p>
  *
- * <p>{@link #allowAll()} is the default of both services and keeps the
+ * <p>{@link #allowAll()} is the default of both services - and of
+ * {@link ApiKeyAuthenticationService#withSignInGate} (SC007, since 00.87.00),
+ * which denies a key of a refused account without revoking it - and keeps the
  * behaviour before 00.84.30. The shipped account-aware gate is
  * {@link eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate},
  * which reads the account from a

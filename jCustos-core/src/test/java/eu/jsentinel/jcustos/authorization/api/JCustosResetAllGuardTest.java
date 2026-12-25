@@ -156,6 +156,9 @@ class JCustosResetAllGuardTest {
           + "it while stores are in use would let two stores on one file interleave"),
       Map.entry("eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService#ALLOWED",
           CONSTANT),
+      // SC007: the immutable default causes of the API-key step
+      Map.entry("eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener"
+          + "#DEFAULT_API_KEY_CAUSES", CONSTANT),
       // SC003: the whitelist of the failures that make a stored PUK hash unverifiable
       Map.entry("eu.jsentinel.jcustos.credential.webauthn.emergency.EmergencyPukHasher"
           + "#UNVERIFIABLE_REASONS", CONSTANT),

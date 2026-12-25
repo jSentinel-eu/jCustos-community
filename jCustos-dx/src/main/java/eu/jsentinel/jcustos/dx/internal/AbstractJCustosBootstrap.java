@@ -2612,6 +2612,18 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
               + "module — no enforcement is wired.",
           "Read BootstrapState / JCustosRuntime and wire enforcement yourself, or drop the "
               + ".apiKeys(...) call.");
+      // SC007 (CWE-613, CWE-285): without a sign-in gate a key of a disabled, locked or
+      // compromised account keeps authenticating, without end when it has no expiry.
+      if (!state.apiKeyAuthenticationService().checksAccountState()) {
+        report(warnings, FindingCode.API_KEYS_WITHOUT_ACCOUNT_CHECK,
+            "ApiKeyAuthenticationService was registered without a SubjectSignInGate: "
+                + "authenticate(...) does not check the account, so a key of a disabled, "
+                + "locked or compromised account keeps authenticating.",
+            "Build the service with .withSignInGate(new CredentialStatusSignInGate("
+                + "credentialStore)), and wire RevokingCredentialChangeListener.builder()"
+                + ".apiKeys(apiKeyStore) into CredentialLifecycleService, so that the keys are "
+                + "revoked when the account is closed.");
+      }
     }
     if (state.tokenService() != null) {
       report(warnings, FindingCode.REFRESH_TOKENS_RECORDED_NOT_WIRED,

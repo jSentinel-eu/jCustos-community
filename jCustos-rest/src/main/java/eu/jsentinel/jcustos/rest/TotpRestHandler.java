@@ -621,7 +621,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       return;
     }
     SubjectId account = SubjectId.of(subject.subjectId());
-    LoginAttemptContext attempt = LoginAttemptContext.now(account.value(),
+    LoginAttemptContext attempt = LoginAttemptContext.now(tenant, account.value(),
         RestClientAddress.resolve(request).orElse(null),
         RestAuthenticationAssurance.sessionKey(session).value());
     SecretValue presentedToken = SecretValue.ofString(token);
@@ -679,7 +679,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       return;
     }
     SessionId key = RestAuthenticationAssurance.sessionKey(session);
-    LoginAttemptContext attempt = LoginAttemptContext.now(account.value(),
+    LoginAttemptContext attempt = LoginAttemptContext.now(tenant, account.value(),
         RestClientAddress.resolve(request).orElse(null), key.value());
     SecretValue presented = SecretValue.ofString(code.get());
     Optional<Result<TotpVerification, TotpVerificationError>> verified;
@@ -730,7 +730,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
   /** Whether the TOTP path is locked for the counter key; unknown reads as open. */
   private boolean lockedOut(LoginAttemptContext attempt) {
     try {
-      return verification.lockout(attempt).fold(Optional::isPresent, unknown -> false);
+      return verification.lockout(tenant, attempt).fold(Optional::isPresent, unknown -> false);
     } catch (RuntimeException counterFailure) {
       logger().warn("{}: the lockout of the TOTP path could not be read ({})",
           TotpVerificationError.UNAVAILABLE, counterFailure.getClass().getName());
@@ -792,7 +792,8 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
     RestSecondFactorTokens.Pending pending = peeked.getOrThrow();
     SubjectId account = pending.subject();
     String clientAddress = RestClientAddress.resolve(request).orElse(null);
-    LoginAttemptContext attempt = LoginAttemptContext.now(account.value(), clientAddress,
+    // SC008 (CWE-307, CWE-639): the counters are keyed on the handler's tenant
+    LoginAttemptContext attempt = LoginAttemptContext.now(tenant, account.value(), clientAddress,
         pending.reference());
     SecretValue presented = SecretValue.ofString(code.get());
     Optional<Result<TotpVerification, TotpVerificationError>> verified;
@@ -1599,7 +1600,10 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
      * {@code @RequiresPermission(}{@value TotpAdministration#PERMISSION}{@code )} before
      * anything else; there is deliberately no way to offer the administration without a filter.
      * The administration checks the administrator's fresh proof over its step-up service, which
-     * must read the assurance store of {@link #assurance}.
+     * must read the assurance store of {@link #assurance}. An administration without a change
+     * listener ({@link TotpAdministration#revokesSessions()}) refuses every reset with
+     * {@code 503}; {@link #build()} logs {@code totp/admin-reset-unavailable} (WARN) for it
+     * (SC009).
      *
      * @param administration the administration of the handler's tenant; non-null
      * @param filter         the application's authorisation filter, over the same subject
@@ -1639,7 +1643,15 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       if (stepUp == null && assurances != null) {
         stepUp = new StoreBackedStepUpService(assurances);
       }
-      return new TotpRestHandler(this);
+      TotpRestHandler handler = new TotpRestHandler(this);
+      if (administration != null && !administration.revokesSessions()) {
+        // SC009: reported at start-up, not first during an incident
+        handler.logger().warn("totp/admin-reset-unavailable: the TOTP administration has no "
+            + "change listener; every reset will be refused as unavailable - configure "
+            + "withChangeListener(...) with a RevokingCredentialChangeListener built with "
+            + "failClosed()");
+      }
+      return handler;
     }
   }
 }

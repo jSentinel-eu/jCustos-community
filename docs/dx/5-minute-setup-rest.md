@@ -604,14 +604,21 @@ TotpEligibility eligibility = TotpEligibility.byRoles(securityKeyPolicy, roleSto
 StepUpService stepUp = new StoreBackedStepUpService(assurances,
     TotpProofMethods.including(AvailableProofMethods.accepted(), totpCredentials, eligibility),
     AssuranceVocabulary.standard(), auditService, Clock.systemUTC());
+RevokingCredentialChangeListener revoking = RevokingCredentialChangeListener.builder()
+    .versionStore(versionStore)                 // the JCustosVersionStore of .sessions(...)
+    .refreshTokens(tokenService)
+    .failClosed()                               // a failed revocation fails the reset
+    .build();
 TotpEnrolmentService enrolment = new TotpEnrolmentService(totpCredentials, totpEnrolments,
     cipher, eligibility, stepUp, signInPaths, "Example Login")
     .withOtherSecondFactors(OtherSecondFactors.securityKeys(keys, rpId)
         .or(OtherSecondFactors.recoveryCodes(recoveryCodes)))
-    .withEnrolmentStatus(securityKeyAccountService);   // 00.87.00: no first enrolment after the period
+    .withEnrolmentStatus(securityKeyAccountService)    // 00.87.00: no first enrolment after the period
+    .withChangeListener(revoking);              // a removal ends the sessions of a lost phone
 TotpVerificationService verification =
     new TotpVerificationService(totpCredentials, cipher, eligibility, stepUp, signInPaths);
-TotpAdministration administration = new TotpAdministration(totpCredentials, totpEnrolments, stepUp);
+TotpAdministration administration = new TotpAdministration(totpCredentials, totpEnrolments, stepUp)
+    .withChangeListener(revoking);              // required (00.87.00): without it every reset is refused
 
 TotpRestHandler totp = TotpRestHandler.builder()
     .subjectResolver(subjects)
@@ -641,7 +648,7 @@ The password login names TOTP among the factors of the interim token:
 | `POST /auth/totp/verify` `{"interimToken", "code"}` | The token pair, after the password. |
 | `POST /auth/totp/step-up` `{"code"}` | `{"satisfied": true, ...}`; the session holds a fresh `TOTP` proof. |
 | `GET /admin/second-factors/totp?user=alice` | The TOTP status of `alice` (permission `admin:second-factors`). |
-| `POST /admin/second-factors/totp/reset?user=alice` `{"reason"}` | Removes the TOTP of `alice`. |
+| `POST /admin/second-factors/totp/reset?user=alice` `{"reason"}` | Removes the TOTP of `alice`, ends its sessions, refresh tokens and step-up assurances; `503` when the administration has no change listener, or when the sessions could not be revoked - repeat the reset. |
 
 - **Fresh proof.** The first set-up of an account without a second factor accepts any fresh
   proof; without one the answer is `401` with `StepUp method="REAUTH"` (sign in again). Replacing

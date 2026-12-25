@@ -990,13 +990,15 @@ class TotpServicesFlowTest {
     }
 
     @Test
-    @DisplayName("an account without TOTP is not reset and not audited")
+    @DisplayName("an account without TOTP is answered NotEnrolled, its sessions are revoked all "
+        + "the same (SC009-D1)")
     void notEnrolled() {
       f.freshTotpProof(ADMIN);
       assertInstanceOf(TotpAdministrationError.NotEnrolled.class,
           error(administration.reset(TENANT, ALICE, action(ADMIN))));
-      assertTrue(f.events(TotpReset.class).isEmpty());
-      assertTrue(changes.isEmpty());
+      // the repeat of an incomplete reset completes the revocation, and is audited
+      assertEquals(1, f.events(TotpReset.class).size());
+      assertEquals(List.of("alice/" + CredentialChangeListener.Cause.TOTP_RESET), changes);
     }
 
     @Test

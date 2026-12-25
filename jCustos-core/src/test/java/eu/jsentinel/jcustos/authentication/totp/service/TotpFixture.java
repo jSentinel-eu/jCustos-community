@@ -38,6 +38,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
@@ -55,6 +56,7 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluato
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCredentialRecord;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionId;
 
 import java.nio.charset.StandardCharsets;
@@ -116,6 +118,8 @@ final class TotpFixture {
       new InMemorySingleUseTokenStore<>();
   final DefaultRecoveryCodeService recoveryCodes;
   final OtherSecondFactors otherFactors;
+  /** The security versions the administration's revoking listener raises (SC009). */
+  final InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
 
   TotpFixture() {
     for (SubjectId subject : List.of(ALICE, BOB, CAROL, ADMIN)) {
@@ -171,9 +175,16 @@ final class TotpFixture {
         .withClock(kit.clock).withAudit(kit.audit);
   }
 
+  /**
+   * The administration as an application wires it (SC009): a fail-closed
+   * {@link RevokingCredentialChangeListener} over {@link #versions}; without one every reset is
+   * refused.
+   */
   TotpAdministration administration() {
     return new TotpAdministration(credentials, enrolments, stepUp)
-        .withClock(kit.clock).withAudit(kit.audit);
+        .withClock(kit.clock).withAudit(kit.audit)
+        .withChangeListener(RevokingCredentialChangeListener.builder().versionStore(versions)
+            .failClosed().build());
   }
 
   static SessionId session(SubjectId subject) {

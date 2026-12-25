@@ -32,7 +32,10 @@ import java.util.Locale;
  * only. An administrative lock of the account - {@code CredentialStatus.LOCKED} or
  * {@code DISABLED} - is not a counter; it refuses every path through the
  * {@link eu.jsentinel.jcustos.authentication.SubjectSignInGate SubjectSignInGate} of
- * {@link SignInPathPolicies}.
+ * {@link SignInPathPolicies}. API keys are no sign-in path: a key of a locked account is refused
+ * only when {@link eu.jsentinel.jcustos.authentication.ApiKeyAuthenticationService} is wired
+ * with a gate ({@code withSignInGate(...)}, SC007), and revoked for good by the
+ * {@code RevokingCredentialChangeListener} with {@code Builder.apiKeys(...)}.
  *
  * <p>Every path has a stable, lower-case {@link #code()} - used as the {@code path} parameter of
  * the REST lockout administration and in translation keys - and {@link #parse(String)} reads it

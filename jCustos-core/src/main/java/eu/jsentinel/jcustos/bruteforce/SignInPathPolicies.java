@@ -71,6 +71,20 @@ import java.util.Objects;
  *       {@link #recordFailure} or {@link #abandonAttempt}.</li>
  * </ol>
  *
+ * <p><strong>Tenant (SC008, CWE-307, CWE-639, since 00.87.00).</strong> Every call sets the
+ * tenant it is given into the context before the policy counts it
+ * ({@link LoginAttemptContext#withTenant}), so the account and (account, address) counters are
+ * keyed on tenant, user name and address: an account of the same name in another tenant neither
+ * clears nor locks them. A {@code null} tenant keeps the tenant of the context, and so does
+ * {@link TenantId#DEFAULT} next to a context in another tenant: the more specific tenant keys the
+ * counters and is the one the sign-in gate judges. A tenant other
+ * than {@link TenantId#DEFAULT} that differs from a context tenant other than
+ * {@link TenantId#DEFAULT} is refused with an {@link IllegalArgumentException} - the services
+ * above answer {@code Unavailable}, fail closed. The address counter stays shared by all tenants.
+ * The reports {@link #recordFailure(SignInPath, LoginAttemptContext, TenantId, String)} and
+ * {@link #abandonAttempt(SignInPath, LoginAttemptContext, TenantId)} take the tenant like
+ * {@link #admit} does; {@link #peek} asks with the same key.
+ *
  * <p><strong>Administration.</strong> {@link #administration()} combines the
  * {@link LoginAttemptAdministration} of every path: {@link LockoutInfo#path()} names the path of
  * each lockout, and an unlock lifts one path or, without a path, all of them. The
@@ -193,28 +207,48 @@ public final class SignInPathPolicies implements HasLogger {
    * without counting a failure: the credential was not checked.
    *
    * @param path    the path of the attempt; non-null
-   * @param context user name and client address the counters are keyed on; non-null
-   * @param tenant  tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @param context user name and client address the counters are keyed on, together with the
+   *                tenant (SC008); non-null
+   * @param tenant  tenant of the account; {@code null} means the tenant of {@code context}
    * @param subject the account the attempt is for; non-null on every path but the password,
    *                ignored on the password path
    * @return {@link SignInPathDecision.Admitted} with a reservation the caller must report, or a
    *         refusal without one
+   * @throws IllegalArgumentException when {@code tenant} and the tenant of {@code context} are two
+   *                                  different tenants, neither of them {@link TenantId#DEFAULT}
    */
   public SignInPathDecision admit(SignInPath path, LoginAttemptContext context, TenantId tenant,
                                   SubjectId subject) {
     LoginAttemptPolicy policy = policy(path);
-    Objects.requireNonNull(context, "context");
+    LoginAttemptContext keyed = inTenant(context, tenant);
     if (path != SignInPath.PASSWORD) {
       Objects.requireNonNull(subject, "subject");
     }
-    if (policy.beforeAttempt(context) instanceof LoginAttemptDecision.LockedOut lockedOut) {
+    if (policy.beforeAttempt(keyed) instanceof LoginAttemptDecision.LockedOut lockedOut) {
       return new SignInPathDecision.LockedOut(path, lockedOut.remaining());
     }
-    SignInPathDecision account = judgeAccount(path, tenant, subject);
+    SignInPathDecision account = judgeAccount(path, keyed.tenant(), subject);
     if (!account.admitted()) {
-      policy.abandonAttempt(context);
+      policy.abandonAttempt(keyed);
     }
     return account;
+  }
+
+  /**
+   * Whether {@code path} is locked for the account of {@code context} in {@code tenant}, without
+   * taking a reservation - the question a form asks before it offers the path. It forms the same
+   * key as {@link #admit} (SC008).
+   *
+   * @param path    the path; non-null
+   * @param context user name and client address; non-null
+   * @param tenant  tenant of the account; {@code null} means the tenant of {@code context}
+   * @return the decision of {@link LoginAttemptPolicy#peek}
+   * @throws IllegalArgumentException as {@link #admit}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public LoginAttemptDecision peek(SignInPath path, LoginAttemptContext context, TenantId tenant) {
+    return policy(path).peek(inTenant(context, tenant));
   }
 
   /**
@@ -227,23 +261,24 @@ public final class SignInPathPolicies implements HasLogger {
    *
    * @param path    the path of the attempt; non-null
    * @param context the context {@link #admit} was called with; non-null
-   * @param tenant  tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @param tenant  tenant of the account; {@code null} means the tenant of {@code context}
    * @param subject the account; non-null on every path but the password
    * @return {@link SignInPathDecision.Admitted} when the session may be established
+   * @throws IllegalArgumentException as {@link #admit}
    */
   public SignInPathDecision confirmSuccess(SignInPath path, LoginAttemptContext context,
                                            TenantId tenant, SubjectId subject) {
     LoginAttemptPolicy policy = policy(path);
-    Objects.requireNonNull(context, "context");
+    LoginAttemptContext keyed = inTenant(context, tenant);
     if (path != SignInPath.PASSWORD) {
       Objects.requireNonNull(subject, "subject");
     }
-    SignInPathDecision account = judgeAccount(path, tenant, subject);
+    SignInPathDecision account = judgeAccount(path, keyed.tenant(), subject);
     if (!account.admitted()) {
-      policy.abandonAttempt(context);
+      policy.abandonAttempt(keyed);
       return account;
     }
-    if (policy.confirmSuccess(context) instanceof LoginAttemptDecision.LockedOut lockedOut) {
+    if (policy.confirmSuccess(keyed) instanceof LoginAttemptDecision.LockedOut lockedOut) {
       return new SignInPathDecision.LockedOut(path, lockedOut.remaining());
     }
     return SignInPathDecision.Admitted.INSTANCE;
@@ -255,10 +290,13 @@ public final class SignInPathPolicies implements HasLogger {
    * {@code "<path code>: credentials rejected"}, for example {@code totp: credentials rejected}.
    *
    * @param path    the path of the attempt; non-null
-   * @param context the context {@link #admit} was called with; non-null
+   * @param context the context {@link #admit} was called with; non-null. Its tenant keys the
+   *                counters - pass the tenant through
+   *                {@link #recordFailure(SignInPath, LoginAttemptContext, TenantId, String)} when
+   *                {@link #admit} was given it separately
    */
   public void recordFailure(SignInPath path, LoginAttemptContext context) {
-    recordFailure(path, context, null);
+    recordFailure(path, context, null, null);
   }
 
   /**
@@ -271,12 +309,31 @@ public final class SignInPathPolicies implements HasLogger {
    *                {@code "<path code>: credentials rejected"}
    */
   public void recordFailure(SignInPath path, LoginAttemptContext context, String reason) {
+    recordFailure(path, context, null, reason);
+  }
+
+  /**
+   * Reports that the credential of an admitted attempt was rejected, in the tenant
+   * {@link #admit} was given (SC008).
+   *
+   * @param path    the path of the attempt; non-null
+   * @param context the context {@link #admit} was called with; non-null
+   * @param tenant  the tenant {@link #admit} was called with; {@code null} means the tenant of
+   *                {@code context}
+   * @param reason  reason for the audit event, without secrets; {@code null} or blank means
+   *                {@code "<path code>: credentials rejected"}
+   * @throws IllegalArgumentException as {@link #admit}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public void recordFailure(SignInPath path, LoginAttemptContext context, TenantId tenant,
+                            String reason) {
     LoginAttemptPolicy policy = policy(path);
-    Objects.requireNonNull(context, "context");
+    LoginAttemptContext keyed = inTenant(context, tenant);
     String effective = reason == null || reason.isBlank()
         ? path.code() + ": credentials rejected"
         : reason;
-    policy.recordFailure(context, effective);
+    policy.recordFailure(keyed, effective);
   }
 
   /**
@@ -287,7 +344,56 @@ public final class SignInPathPolicies implements HasLogger {
    * @param context the context {@link #admit} was called with; non-null
    */
   public void abandonAttempt(SignInPath path, LoginAttemptContext context) {
-    policy(path).abandonAttempt(Objects.requireNonNull(context, "context"));
+    abandonAttempt(path, context, null);
+  }
+
+  /**
+   * Gives back an admitted attempt in the tenant {@link #admit} was given (SC008).
+   *
+   * @param path    the path of the attempt; non-null
+   * @param context the context {@link #admit} was called with; non-null
+   * @param tenant  the tenant {@link #admit} was called with; {@code null} means the tenant of
+   *                {@code context}
+   * @throws IllegalArgumentException as {@link #admit}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public void abandonAttempt(SignInPath path, LoginAttemptContext context, TenantId tenant) {
+    policy(path).abandonAttempt(inTenant(context, tenant));
+  }
+
+  /**
+   * SC008 (CWE-307, CWE-639): {@code context} in the tenant of the account - the context every
+   * call of this class hands its policy. {@code null}, or {@link TenantId#DEFAULT} next to a
+   * context in another tenant, keeps the tenant of the context; two different tenants, neither of
+   * them the default, are refused - a caller that keys the counters on one tenant and judges the
+   * account in another would let the accounts of two tenants share or skip a counter. A service
+   * that hands the context on to further calls - a report after the check, an audit event - keys
+   * it once with this method.
+   *
+   * @param context the context as the adapter built it; non-null
+   * @param tenant  tenant of the account; {@code null} keeps the tenant of {@code context}
+   * @return the context the counters are keyed on
+   * @throws IllegalArgumentException when the two are different tenants, neither the default
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static LoginAttemptContext keyedContext(LoginAttemptContext context, TenantId tenant) {
+    return inTenant(context, tenant);
+  }
+
+  private static LoginAttemptContext inTenant(LoginAttemptContext context, TenantId tenant) {
+    Objects.requireNonNull(context, "context");
+    if (tenant == null || tenant.equals(context.tenant())) {
+      return context;
+    }
+    if (!TenantId.DEFAULT.equals(context.tenant()) && !TenantId.DEFAULT.equals(tenant)) {
+      throw new IllegalArgumentException("the login-attempt context is in another tenant than "
+          + "the account; pass the tenant of the account to both");
+    }
+    // a context built without a tenant takes the account's; a default tenant argument keeps the
+    // context's, which is the more specific of the two
+    return TenantId.DEFAULT.equals(tenant) ? context : context.withTenant(tenant);
   }
 
   /**

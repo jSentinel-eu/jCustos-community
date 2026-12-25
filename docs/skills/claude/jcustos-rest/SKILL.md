@@ -372,6 +372,13 @@ wire `RevokingCredentialChangeListener` into
 `MassCredentialStatusChange`), so that disabling an account revokes
 its tokens at once. A service registered through `.refreshTokens(...)`
 without a gate is reported as `dx/refresh-tokens-without-account-check`.
+The same holds for API keys (SC007, 00.87.00): `ApiKeyAuthenticationService`
+judges a key by its record only, so a key without an expiry of a disabled
+account authenticates for good. Build it with
+`.withSignInGate(new CredentialStatusSignInGate(credentialStore))` and add
+`.apiKeys(apiKeyStore)` to the `RevokingCredentialChangeListener`; a
+service registered through `.apiKeys(...)` without a gate is reported as
+`dx/api-keys-without-account-check`.
 `demo-rest` (`DemoRestServer`) shows both halves.
 
 ### Cookie sessions need the origin guard

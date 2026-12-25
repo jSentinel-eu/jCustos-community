@@ -294,19 +294,43 @@ class LoginAttemptAdministrationTest {
   }
 
   @Test
-  @DisplayName("The store-backed policy answers for its own tenant only")
+  @DisplayName("A store-backed policy bound to a tenant answers for that tenant only")
   void storeBackedPolicyRefusesAForeignTenant() {
+    MutableClock clock = new MutableClock(T0);
+    TenantId home = new TenantId("home");
+    TenantId other = new TenantId("other");
+    StoreBackedLoginAttemptPolicy bound = new StoreBackedLoginAttemptPolicy(
+        new InMemoryLoginAttemptStore(), LIMITS, home, clock, SubjectKeyCanonicalizer.defaults(),
+        new DefaultCompositeAuditService());
+    for (int i = 0; i < THRESHOLD; i++) {
+      assertTrue(failedLogin(bound, ctx("admin", attacker(i), clock)));
+    }
+
+    assertTrue(bound.lockoutOf(home, "admin").isPresent());
+    assertEquals(Optional.empty(), bound.lockoutOf(other, "admin"));
+    UnlockError error = bound.unlock(other, "admin", OPERATOR)
+        .fold(ok -> null, failure -> failure);
+    assertInstanceOf(UnlockError.ForeignTenant.class, error);
+    assertEquals("lockout/foreign-tenant", error.code());
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class,
+        bound.beforeAttempt(ctx("admin", VICTIM_HOME, clock)));
+  }
+
+  @Test
+  @DisplayName("SC008-D1: a store-backed policy for the default tenant serves every tenant, and an "
+      + "unlock in another tenant lifts nothing of the default one")
+  void storeBackedDefaultPolicyKeepsTenantsApart() {
     Subject subject = bothPolicies(LIMITS).get(1);
     lockFromAttackerPool(subject, "admin");
     TenantId other = new TenantId("other");
 
     assertEquals(Optional.empty(), subject.administration().lockoutOf(other, "admin"));
-    UnlockError error = subject.administration().unlock(other, "admin", OPERATOR)
-        .fold(ok -> null, failure -> failure);
-    assertInstanceOf(UnlockError.ForeignTenant.class, error);
-    assertEquals("lockout/foreign-tenant", error.code());
-    assertInstanceOf(LoginAttemptDecision.LockedOut.class, probe(subject, "admin", VICTIM_HOME));
-    assertEquals(List.of(), subject.unlockEvents());
+    UnlockOutcome outcome = subject.administration().unlock(other, "admin", OPERATOR)
+        .getOrThrow();
+    assertEquals(other, outcome.tenant());
+    assertEquals(0, outcome.keysReset());
+    assertInstanceOf(LoginAttemptDecision.LockedOut.class, probe(subject, "admin", VICTIM_HOME),
+        "the unlock in another tenant must not lift the lockout of the default tenant");
   }
 
   @Test

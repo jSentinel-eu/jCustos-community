@@ -48,9 +48,28 @@ import static java.util.Objects.requireNonNull;
  *       {@link ApiKeyUsed}, returns the record;</li>
  *   <li>on failure: publishes {@link ApiKeyDenied} with a short
  *       reason ({@code "Unknown"}, {@code "ForeignTenant"},
- *       {@code "Revoked"}, {@code "Expired"}) and returns
+ *       {@code "Revoked"}, {@code "Expired"},
+ *       {@value #REASON_ACCOUNT_INACTIVE}) and returns
  *       {@link Optional#empty()}.</li>
  * </ul>
+ *
+ * <p><strong>Account state</strong> (SC007, since 00.87.00, CWE-613,
+ * CWE-285). Without a gate the service judges a key by its record alone: a
+ * key of an account that is disabled, locked or marked compromised still
+ * authenticates, and since an expiry is optional it may do so for good. Wire
+ * {@link #withSignInGate(SubjectSignInGate)} with the shipped
+ * {@code CredentialStatusSignInGate} over the credential store (with
+ * {@code withSubjectResolver(...)} when the keys are issued for subject ids
+ * that are not user names, such as service accounts): a key whose account the
+ * gate refuses is denied with {@value #REASON_ACCOUNT_INACTIVE} and stays in
+ * the store - a refused state may be temporary ({@code MUST_CHANGE},
+ * {@code RESET_PENDING}, a lock that is lifted), and the lasting revocation
+ * belongs to the {@code RevokingCredentialChangeListener} with
+ * {@code Builder.apiKeys(...)}. A gate that cannot decide (its store fails)
+ * refuses the key at hand without an audit of the account and revokes nothing
+ * ({@code authentication/sign-in-gate-failed}, RF04). {@link #checksAccountState()}
+ * tells whether a gate is configured; the DX bootstrap warns about a recorded
+ * service without one ({@code dx/api-keys-without-account-check}).</p>
  *
  * <p>The caller (REST adapter / app code) reads the returned
  * record's {@link ApiKeyRecord#scopes() scopes} and treats them as
@@ -80,6 +99,15 @@ public final class ApiKeyAuthenticationService implements HasLogger {
   @ExperimentalJCustosApi
   public static final String MARK_USED_FAILED_CODE = "authentication/api-key-mark-used-failed";
 
+  /**
+   * Reason of the {@link ApiKeyDenied} published when the sign-in gate refuses
+   * the account of the key (SC007).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_ACCOUNT_INACTIVE = "AccountInactive";
+
   /** Characters of the key hash the {@value #MARK_USED_FAILED_CODE} line shows. */
   static final int HASH_PREFIX_LENGTH = 8;
 
@@ -88,6 +116,7 @@ public final class ApiKeyAuthenticationService implements HasLogger {
   private final JCustosAuditService auditService;
   private final TenantId tenant;
   private final Clock clock;
+  private final SubjectSignInGate signInGate;
   private final SafeAuditPublisher audit = new SafeAuditPublisher(ApiKeyAuthenticationService.class);
   private final RateLimitedWarning markUsedWarnings =
       new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
@@ -122,11 +151,47 @@ public final class ApiKeyAuthenticationService implements HasLogger {
                                      JCustosAuditService auditService,
                                      TenantId tenant,
                                      Clock clock) {
+    this(store, hasher, auditService, tenant, clock, SubjectSignInGate.allowAll());
+  }
+
+  private ApiKeyAuthenticationService(ApiKeyStore store,
+                                      TokenHasher hasher,
+                                      JCustosAuditService auditService,
+                                      TenantId tenant,
+                                      Clock clock,
+                                      SubjectSignInGate signInGate) {
     this.store = requireNonNull(store, "store must not be null");
     this.hasher = requireNonNull(hasher, "hasher must not be null");
     this.auditService = requireNonNull(auditService, "auditService must not be null");
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.clock = requireNonNull(clock, "clock must not be null");
+    this.signInGate = requireNonNull(signInGate, "signInGate must not be null");
+  }
+
+  /**
+   * Returns a copy of this service that asks {@code gate} whether the account
+   * of a key may still sign in before the key authenticates (SC007) - see the
+   * class comment, section "Account state". The copy shares the store.
+   *
+   * @param gate the gate; non-null. {@link SubjectSignInGate#allowAll()}
+   *             restores the behaviour without a gate
+   * @return a new service; this instance is unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public ApiKeyAuthenticationService withSignInGate(SubjectSignInGate gate) {
+    return new ApiKeyAuthenticationService(store, hasher, auditService, tenant, clock,
+        requireNonNull(gate, "gate must not be null"));
+  }
+
+  /**
+   * @return {@code true} when a gate other than {@link SubjectSignInGate#allowAll()}
+   *     is configured, so that a key of an inactive account is denied (SC007)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean checksAccountState() {
+    return signInGate != SubjectSignInGate.allowAll();
   }
 
   /**
@@ -191,6 +256,17 @@ public final class ApiKeyAuthenticationService implements HasLogger {
     }
     if (record.isExpired(now)) {
       publishDenied(hash, record.subjectId().value(), "Expired");
+      return Optional.empty();
+    }
+    // SC007: the account of the key, after the record's own checks and before the use is
+    // recorded; a refusal is not a revocation - the listener step revokes for good
+    SignInGateAnswer account = SignInGateAnswer.ask(signInGate, tenant, record.subjectId());
+    if (account == SignInGateAnswer.REFUSED) {
+      publishDenied(hash, record.subjectId().value(), REASON_ACCOUNT_INACTIVE);
+      return Optional.empty();
+    }
+    if (account != SignInGateAnswer.ADMITTED) {
+      // undecidable (RF04): this key is refused, nothing is audited or revoked
       return Optional.empty();
     }
     // Touch last-used; persist via store. Failure here must not

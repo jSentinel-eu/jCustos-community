@@ -426,6 +426,19 @@ ended since:
 The audit events reach the event bus, SIEM and webhooks through `MultiFactorEvents`; link
 selectors stay in the audit trail and are not forwarded.
 
+### Counters of several tenants (SC008, since 00.87.00)
+
+The counters of the paths beyond the password - security key, TOTP, recovery code, enrolment
+link - are keyed on the **tenant**, the user name and the client address. A service that serves
+several tenants with one `SignInPathPolicies` (for example Vaadin with a `SubjectIdResolver` whose
+`tenantFor(...)` answers per user) keeps one budget of five failures per account and tenant: a
+success of `alice` in one tenant does not clear the failures of `alice` in another, and failures
+of `admin` in one tenant do not lock `admin` in another. The address counter is shared by all
+tenants. The lockout view and the REST administration list each lockout under its tenant and lift
+only the lockout of the tenant given; an address lockout is listed under `default`. Adapters that
+ask whether the TOTP path is locked use `TotpVerificationService.lockout(tenant, attempt)`; the
+variant without a tenant is deprecated. Installations with one tenant are unchanged.
+
 ## Known limits
 
 - **Capacity of the ceremony store (S4b, closed by WA-CAP in 00.87.00; decisions S4b-D3,

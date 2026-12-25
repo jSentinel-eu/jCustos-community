@@ -22,6 +22,7 @@ import eu.jsentinel.jcustos.audit.ApiKeyDenied;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.UserCreated;
+import eu.jsentinel.jcustos.authentication.ApiKeyAuthenticationService;
 import eu.jsentinel.jcustos.authentication.ApiKeyRecord;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
@@ -308,8 +309,9 @@ class DemoApiKeyRevocationTest {
     assertEquals(BAD_REQUEST.code(), unknownSubject.statusCode(),
         "a key needs an existing account");
 
-    // A key in the store whose account is gone - written past the handler - is refused
-    // by the resolver itself, with an ApiKeyDenied/SubjectRemoved event.
+    // A key in the store whose account is gone - written past the handler - is refused.
+    // Since SC007 the sign-in gate of the API-key service refuses it first (ApiKeyDenied /
+    // AccountInactive); the resolver's own check (SubjectRemoved) stays as a second line.
     String plainKey = HexFormat.of().formatHex(UUID.randomUUID().toString().getBytes());
     String keyHash = new Sha256TokenHasher().hash(plainKey.toCharArray());
     server.apiKeyStore().save(new ApiKeyRecord(keyHash, TenantId.DEFAULT,
@@ -319,7 +321,7 @@ class DemoApiKeyRevocationTest {
     assertTrue(auditEvents(ApiKeyDenied.class).stream()
         .map(ApiKeyDenied.class::cast)
         .anyMatch(e -> keyHash.equals(e.keyHash())
-            && DemoSubjectResolver.REASON_SUBJECT_REMOVED.equals(e.reason())));
+            && ApiKeyAuthenticationService.REASON_ACCOUNT_INACTIVE.equals(e.reason())));
   }
 
   @Test

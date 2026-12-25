@@ -96,8 +96,11 @@ import java.util.Optional;
  *       {@link #retryPending()} repeats the reset for the same account.</li>
  * </ul>
  *
- * <p>The holder sets the app up again after the next sign-in; the sessions and tokens of the
- * account are revoked when the {@link TotpAdministration} has a revoking change listener. The
+ * <p>The holder sets the app up again after the next sign-in; the reset revokes the sessions and
+ * tokens of the account through the change listener of the {@link TotpAdministration}, which is
+ * required (SC009, since 00.87.00): without one every reset shows the unavailable message, and
+ * the constructor logs {@code totp/admin-reset-unavailable} (WARN). A revocation that fails after
+ * the removal shows the same message; repeating the reset completes it. The
  * listener receives the tenant of the account (SC002, since 00.87.00), so one shared
  * administration - as in the example above - ends the sessions of the tenant that was reset. Every
  * text comes from the application's {@code I18NProvider} through {@link VaadinTranslations} under
@@ -289,6 +292,13 @@ public class TotpAdministrationView extends Composite<VerticalLayout>
     this.administration = Objects.requireNonNull(administration,
         "administration must not be null");
     this.requirement = Objects.requireNonNull(requirement, "requirement must not be null");
+    if (!administration.revokesSessions()) {
+      // SC009: every reset would answer KEY_UNAVAILABLE; said once the view is built
+      logger().warn("totp/admin-reset-unavailable: the TOTP administration has no change "
+          + "listener; every reset will be refused as unavailable - configure "
+          + "withChangeListener(...) with a RevokingCredentialChangeListener built with "
+          + "failClosed()");
+    }
     title.setId(TITLE_ID);
     accountField.setId(TF_ACCOUNT_ID);
     btnShow.setId(BTN_SHOW_ID);

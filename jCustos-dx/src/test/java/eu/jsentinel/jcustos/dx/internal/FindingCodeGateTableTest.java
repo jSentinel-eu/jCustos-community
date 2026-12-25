@@ -154,6 +154,8 @@ class FindingCodeGateTableTest {
     row(FindingCode.BRUTEFORCE_CONFIG_KEYS_IGNORED, "bruteforce/config-keys-ignored", "WWWW");
     row(FindingCode.RATE_LIMIT_RECORDED_NOT_WIRED, "dx/rate-limit-recorded-not-wired", "WWWE");
     row(FindingCode.API_KEYS_RECORDED_NOT_WIRED, "dx/api-keys-recorded-not-wired", "WWWE");
+    row(FindingCode.API_KEYS_WITHOUT_ACCOUNT_CHECK, "dx/api-keys-without-account-check",
+        "WWWW");
     row(FindingCode.REFRESH_TOKENS_RECORDED_NOT_WIRED, "dx/refresh-tokens-recorded-not-wired",
         "WWWE");
     row(FindingCode.REFRESH_TOKENS_WITHOUT_ACCOUNT_CHECK,

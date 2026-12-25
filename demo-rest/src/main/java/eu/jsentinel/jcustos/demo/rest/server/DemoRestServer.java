@@ -141,8 +141,10 @@ import java.util.concurrent.TimeUnit;
  * reports the key's security-version snapshot to the version filter (see
  * {@link DemoSubjectResolver} and {@link DemoHandlers#deleteUser}). The account lifecycle
  * does the same for a status change: disabling, locking or marking an account compromised
- * revokes the keys it holds and the keys it issued, next to what
- * {@link RevokingCredentialChangeListener} revokes.
+ * revokes the keys it holds - the shipped {@link RevokingCredentialChangeListener} with
+ * {@code apiKeys(...)} (SC007) - and the keys it issued, through the demo's own listener; the
+ * {@link ApiKeyAuthenticationService} refuses a key of such an account through a
+ * {@link CredentialStatusSignInGate} even before the revocation.
  * <p>
  * SB34 (CWE-645, CWE-307, CWE-778): the login rate limit and the abuse detection count per
  * client address. A tier in front of this server - {@code demo-vaadin-rest-client} - reaches
@@ -427,9 +429,16 @@ public final class DemoRestServer {
     // ahead of the Bearer token (scopes win over session perms).
     ApiKeyStore apiKeyStore = new InMemoryApiKeyStore();
     Sha256TokenHasher apiKeyHasher = new Sha256TokenHasher();
+    // SB08 (CWE-613, CWE-285): the status decisions of the account store, shared by the gates
+    // of the API keys and of the refresh tokens.
+    CredentialLifecycleService statusDecisions = new CredentialLifecycleService(
+        users, JCustosServiceResolver.securityAuditService(), Clock.systemUTC());
+    // SC007: the gate refuses a key whose account is not ACTIVE - without it, a key of a
+    // disabled, locked or compromised account keeps authenticating.
     ApiKeyAuthenticationService apiKeyAuth = new ApiKeyAuthenticationService(
         apiKeyStore, apiKeyHasher,
-        JCustosServiceResolver.securityAuditService());
+        JCustosServiceResolver.securityAuditService())
+        .withSignInGate(new CredentialStatusSignInGate(users, statusDecisions));
     // SB32 (CWE-613, CWE-269): the resolver checks every key against its account and
     // reports the key's version snapshot, so deleting or demoting the account ends the key.
     DemoApiKeyIndex apiKeyIndex = new DemoApiKeyIndex(apiKeyStore, apiKeyHasher);
@@ -486,18 +495,18 @@ public final class DemoRestServer {
     // default) and sheds expired records itself; size it for the expected clients.
     // SB08 (CWE-613, CWE-285): the gate refuses issue and rotation for an account that
     // is not ACTIVE - without it, a disabled account renews its tokens without end.
-    CredentialLifecycleService statusDecisions = new CredentialLifecycleService(
-        users, JCustosServiceResolver.securityAuditService(), Clock.systemUTC());
     TokenService tokenService = new TokenService(
         new InMemoryRefreshTokenStore(),
         apiKeyHasher,
         JCustosServiceResolver.securityAuditService())
         .withSignInGate(new CredentialStatusSignInGate(users, statusDecisions));
-    // ... and a status change that shuts the account revokes what it holds at once. SB32:
-    // the API keys it holds and the keys it issued for other subjects go with it.
+    // ... and a status change that shuts the account revokes what it holds at once: the
+    // shipped listener revokes its refresh tokens and the API keys it holds (SC007); SB32: the
+    // keys it issued for other subjects go with it through the demo's own listener.
     CredentialChangeListener revokingListener = RevokingCredentialChangeListener.builder()
         .versionStore(versionStore)
         .refreshTokens(tokenService)
+        .apiKeys(apiKeyStore)
         .build();
     CredentialChangeListener apiKeyListener = apiKeyIndex.revokingOnAccountShutdown();
     // independent halves, like the steps of the shipped listener: a failure of the first must

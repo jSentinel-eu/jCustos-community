@@ -881,11 +881,12 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
                                                                       CeremonyBinding binding) {
     Objects.requireNonNull(subject, "subject must not be null");
     Objects.requireNonNull(binding, "binding must not be null");
-    LoginAttemptContext attempt = LoginAttemptContext.now(subject.value(),
+    // SC008 (CWE-307, CWE-639): the same key as the admission - in the tenant of this service
+    LoginAttemptContext attempt = LoginAttemptContext.now(tenant, subject.value(),
         binding.clientAddress().orElse(null), null);
     LoginAttemptDecision decision;
     try {
-      decision = paths.policy(SignInPath.SECURITY_KEY).peek(attempt);
+      decision = paths.peek(SignInPath.SECURITY_KEY, attempt, tenant);
     } catch (RuntimeException counterFailure) {
       return unavailable("lockout query", counterFailure);
     }
@@ -929,7 +930,9 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
       WebAuthnCredentialRecord key, ProofUse use, String sessionRef, AbuseReport report) {
     SubjectId subject = key.subject();
     String clientAddress = binding.clientAddress().orElse(null);
-    LoginAttemptContext attempt = LoginAttemptContext.now(subject.value(), clientAddress, null);
+    // SC008 (CWE-307, CWE-639): the counter of the path is keyed on the tenant of this service
+    LoginAttemptContext attempt = LoginAttemptContext.now(tenant, subject.value(), clientAddress,
+        null);
     SignInPathDecision admission;
     try {
       admission = paths.admit(SignInPath.SECURITY_KEY, attempt, tenant, subject);

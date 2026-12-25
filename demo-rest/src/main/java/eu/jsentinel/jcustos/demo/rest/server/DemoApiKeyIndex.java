@@ -144,11 +144,12 @@ final class DemoApiKeyIndex {
 
   /**
    * A {@link CredentialChangeListener} for the demo's account lifecycle: when an account is
-   * disabled, locked or marked compromised, it revokes the keys the account holds and every
-   * key it is accountable for as issuer (SB32 follow-up to SB08). The shipped
-   * {@code RevokingCredentialChangeListener} bumps the account's version, which ends its own
-   * keys through their snapshot, but cannot reach the keys it issued for other subjects.
-   * A password change or reset leaves the keys alone, as the issuer keeps its rights.
+   * disabled, locked or marked compromised, it revokes every key the account is accountable
+   * for as issuer (SB32 follow-up to SB08). The keys the account holds itself are revoked by
+   * the shipped {@code RevokingCredentialChangeListener} with {@code Builder.apiKeys(...)}
+   * (SC007, since 00.87.00); it cannot reach the keys an account issued for other subjects,
+   * which only this index knows. A password change or reset leaves the keys alone, as the
+   * issuer keeps its rights.
    *
    * @return the listener; to be composed with the shipped one
    */
@@ -161,10 +162,9 @@ final class DemoApiKeyIndex {
       if (!shut) {
         return;
       }
-      int held = revokeHeldBy(store, SubjectId.of(username), at);
       int issued = revokeAccountableTo(username, at);
-      HasLogger.staticLogger().info("Account {} shut ({}): {} held and {} issued API keys revoked",
-          username, cause, held, issued);
+      HasLogger.staticLogger().info("Account {} shut ({}): {} issued API keys revoked",
+          username, cause, issued);
     };
   }
 

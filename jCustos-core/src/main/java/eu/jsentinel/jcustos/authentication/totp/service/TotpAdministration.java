@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.single.OpaqueHashTokenFormat;
 import eu.jsentinel.jcustos.credential.token.single.SiblingRule;
@@ -55,21 +56,41 @@ import java.util.function.Supplier;
  * <p>{@link #reset} retires the account's pending enrolments, removes its credential - which raises
  * the store's removal epoch, so that a confirmation already under way is not activated after the
  * reset ({@link TotpCredentialStore#activateIfNotRemovedSince}) - publishes
- * {@link TotpReset} with the administrator and the reason, and calls the
- * {@link CredentialChangeListener} with {@link CredentialChangeListener.Cause#TOTP_RESET} and the
- * tenant of the account ({@link CredentialChangeListener#credentialChanged(TenantId, String,
+ * {@link TotpReset} with the administrator and the reason, and only then ends the account's
+ * sessions: it calls the {@link CredentialChangeListener} with
+ * {@link CredentialChangeListener.Cause#TOTP_RESET} and the tenant of the account
+ * ({@link CredentialChangeListener#credentialChanged(TenantId, String,
  * CredentialChangeListener.Cause, Instant)}, SC002), so that one administration may serve every
- * tenant: the listener ends the sessions and tokens of the tenant that was reset. The
- * default listener is {@link CredentialChangeListener#noop()}: the sessions, remember-me and
- * refresh tokens obtained with the lost factor are revoked only once
- * {@link #withChangeListener} names a {@code RevokingCredentialChangeListener} - an application
- * configures it. The holder enrols again after the next sign-in; while the rule demands a second
+ * tenant, and removes the step-up assurances of all the account's sessions
+ * ({@link StepUpService#removeAllFor}), so that no proof of the reset factor still satisfies a
+ * step-up. The revocation comes after the removal on purpose, as for the reset of security keys
+ * (RF01): a sign-in completed with the old code while the credential still existed captured the
+ * old security version or left an assurance that the revocation then retires.</p>
+ *
+ * <p><strong>A change listener is required</strong> (SC009, since 00.87.00). Configure
+ * {@link #withChangeListener} with a {@code RevokingCredentialChangeListener} over the
+ * {@code JCustosVersionStore}, built with {@code failClosed()}. Without a listener, or when the
+ * subject has no user name, every reset is refused with
+ * {@link TotpAdministrationError.Unavailable} before anything changes ({@link #revokesSessions()};
+ * {@code totp/admin-unavailable}): a reset whose occasion is a leaked secret must not report
+ * success while the sessions and tokens obtained with it stay valid. When the listener throws or
+ * the assurances cannot be removed, the credential stays removed and the reset reports
+ * {@link TotpAdministrationError.Unavailable} ({@code totp/admin-reset-incomplete}, ERROR);
+ * repeating the reset completes the revocation - an account without credential or pending
+ * enrolment is still revoked and audited, then answered with
+ * {@link TotpAdministrationError.NotEnrolled} (decision SC009-D1). The reset sees a failed
+ * revocation only when the listener throws: a {@code RevokingCredentialChangeListener} without
+ * {@code failClosed()} logs a failing step and returns normally;
+ * {@code totp/admin-reset-not-fail-closed} (INFO) reports such a listener when it is
+ * configured. The holder enrols again after the next sign-in; while the rule demands a second
  * factor, the role withholding of 00.86.00 holds the roles back until then.</p>
  *
  * <p>A refused reset - the four-eyes rule, or no fresh proof of the administrator - is audited as
  * {@link TotpEnrolmentRejected} with {@link TotpEnrolmentRejected.Reason#RESET_SELF_REFUSED} or
  * {@link TotpEnrolmentRejected.Reason#RESET_FRESH_PROOF_MISSING} for the account concerned and
- * the administrator's session. Notifications to the holder are not sent by this service.</p>
+ * the administrator's session. A reset refused for want of a change listener or a user name is
+ * logged, not audited, as for the reset of security keys (decision RF01-D3). Notifications to the
+ * holder are not sent by this service.</p>
  *
  * <p>Rules, as for security keys (Architecture 4.5, 5.8):</p>
  * <ul>
@@ -103,12 +124,15 @@ public final class TotpAdministration implements HasLogger {
   private final Clock clock;
   private final Supplier<JCustosAuditService> audit;
   private final CredentialChangeListener changeListener;
+  /** {@code true} once {@link #withChangeListener} named a listener (SC009). */
+  private final boolean changeListenerConfigured;
   private final BiFunction<TenantId, SubjectId, String> usernameResolver;
   private final StepUpRequirement freshProof;
   private final SingleUseTokenService<TotpEnrolmentRecord> tokens;
 
   /**
-   * An administration with the default fresh-proof requirement, no change listener, the subject
+   * An administration with the default fresh-proof requirement, no change listener - so that
+   * every reset is refused until {@link #withChangeListener} names one (SC009) -, the subject
    * id as user name, the UTC system clock and the registered audit service
    * ({@link JCustosServiceResolver#securityAuditService()}).
    *
@@ -120,8 +144,9 @@ public final class TotpAdministration implements HasLogger {
                             SingleUseTokenStore<TotpEnrolmentRecord> enrolments,
                             StepUpService stepUp) {
     this(credentials, enrolments, stepUp, Clock.systemUTC(),
-        JCustosServiceResolver::securityAuditService, CredentialChangeListener.noop(),
-        (tenant, subject) -> subject.value(), StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE));
+        JCustosServiceResolver::securityAuditService, CredentialChangeListener.noop(), false,
+        (tenant, subject) -> subject.value(),
+        StepUpRequirement.secondFactor(StepUpRequirement.DEFAULT_MAX_AGE));
   }
 
   private TotpAdministration(TotpCredentialStore credentials,
@@ -129,6 +154,7 @@ public final class TotpAdministration implements HasLogger {
                              StepUpService stepUp, Clock clock,
                              Supplier<JCustosAuditService> audit,
                              CredentialChangeListener changeListener,
+                             boolean changeListenerConfigured,
                              BiFunction<TenantId, SubjectId, String> usernameResolver,
                              StepUpRequirement freshProof) {
     this.credentials = Objects.requireNonNull(credentials, "credentials");
@@ -137,6 +163,7 @@ public final class TotpAdministration implements HasLogger {
     this.clock = Objects.requireNonNull(clock, "clock");
     this.audit = Objects.requireNonNull(audit, "audit");
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
+    this.changeListenerConfigured = changeListenerConfigured;
     this.usernameResolver = Objects.requireNonNull(usernameResolver, "usernameResolver");
     this.freshProof = Objects.requireNonNull(freshProof, "freshProof");
     // the format only reads tokens; the administration never issues or redeems one
@@ -150,7 +177,7 @@ public final class TotpAdministration implements HasLogger {
                                   BiFunction<TenantId, SubjectId, String> newResolver,
                                   StepUpRequirement newFreshProof) {
     return new TotpAdministration(credentials, enrolments, stepUp, newClock, newAudit,
-        newListener, newResolver, newFreshProof);
+        newListener, changeListenerConfigured, newResolver, newFreshProof);
   }
 
   /**
@@ -176,13 +203,37 @@ public final class TotpAdministration implements HasLogger {
 
   /**
    * The copy that informs {@code listener} after every reset - usually a
-   * {@code RevokingCredentialChangeListener}, without which a reset revokes no session or token.
+   * {@code RevokingCredentialChangeListener} over the {@code JCustosVersionStore}, built with
+   * {@code failClosed()}. <strong>Required</strong> (SC009, since 00.87.00): without it every
+   * reset is refused with {@link TotpAdministrationError.Unavailable}. A
+   * {@code RevokingCredentialChangeListener} that logs a failed step instead of throwing, or that
+   * has no version store, is reported as {@code totp/admin-reset-not-fail-closed} (INFO).
    *
    * @param listener the listener; non-null
    * @return the configured copy
    */
   public TotpAdministration withChangeListener(CredentialChangeListener listener) {
-    return copy(clock, audit, listener, usernameResolver, freshProof);
+    Objects.requireNonNull(listener, "listener");
+    if (listener instanceof RevokingCredentialChangeListener revoking
+        && (!revoking.failsClosed() || !revoking.endsSessions())) {
+      logger().info("totp/admin-reset-not-fail-closed: the change listener logs a failed "
+          + "revocation instead of reporting it, or has no version store; a reset may complete "
+          + "while sessions survive - build the RevokingCredentialChangeListener with "
+          + "versionStore(...) and failClosed()");
+    }
+    return new TotpAdministration(credentials, enrolments, stepUp, clock, audit, listener, true,
+        usernameResolver, freshProof);
+  }
+
+  /**
+   * @return whether a reset can run - {@code true} once {@link #withChangeListener} named a
+   *     listener; without one every {@link #reset} is refused with
+   *     {@link TotpAdministrationError.Unavailable} (SC009). It tells that a listener is
+   *     configured, not what it revokes
+   * @since 00.87.00
+   */
+  public boolean revokesSessions() {
+    return changeListenerConfigured;
   }
 
   /**
@@ -246,10 +297,13 @@ public final class TotpAdministration implements HasLogger {
    * @param tenant  the tenant of the account; non-null
    * @param subject the account; non-null
    * @param action  the administrator, the reason and the administrator's session; non-null
-   * @return the outcome; or {@link TotpAdministrationError.SelfResetRefused},
+   * @return the outcome once the credential is removed and the sessions are revoked; or
+   *     {@link TotpAdministrationError.SelfResetRefused},
    *     {@link TotpAdministrationError.FreshProofRequired},
-   *     {@link TotpAdministrationError.NotEnrolled} or
-   *     {@link TotpAdministrationError.Unavailable}
+   *     {@link TotpAdministrationError.NotEnrolled} (nothing to remove; the sessions are revoked
+   *     all the same, SC009-D1) or {@link TotpAdministrationError.Unavailable} - a store or the
+   *     step-up check failed, no change listener is configured or the subject has no user name
+   *     (nothing changed), or the revocation failed after the removal (repeat the reset)
    */
   public Result<TotpResetOutcome, TotpAdministrationError> reset(TenantId tenant,
                                                                  SubjectId subject,
@@ -274,6 +328,9 @@ public final class TotpAdministration implements HasLogger {
       refuse(subject, TotpEnrolmentRejected.Reason.RESET_FRESH_PROOF_MISSING, action);
       return Result.failure(new TotpAdministrationError.FreshProofRequired(freshProof));
     }
+    if (!requireRevocation(tenant, subject)) {
+      return Result.failure(new TotpAdministrationError.Unavailable());
+    }
     boolean removed;
     int retired;
     try {
@@ -286,14 +343,67 @@ public final class TotpAdministration implements HasLogger {
       logger().warn("totp/admin-reset-failed: {}", storeFailure.getClass().getName());
       return Result.failure(new TotpAdministrationError.Unavailable());
     }
-    if (!removed && retired == 0) {
-      return Result.failure(new TotpAdministrationError.NotEnrolled());
-    }
+    boolean enrolled = removed || retired > 0;
     Instant at = clock.instant();
+    // audited before the revocation, so that the removal stays traceable when the revocation
+    // fails; a repeat that only completes the revocation is audited as well (SC009-D1)
     TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(), action.actor().value(),
         action.reason(), action.actorSession().value()));
-    notifyListener(tenant, subject, at);
+    // the sessions last (RF01, SC009): a sign-in completed with the old code while the credential
+    // still existed captured the old security version or left an assurance - both end here
+    if (!notifyListener(tenant, subject, at)) {
+      return incomplete(subject, action, "the sessions and tokens could not be revoked");
+    }
+    int removedAssurances;
+    try {
+      removedAssurances = stepUp.removeAllFor(tenant, subject);
+    } catch (RuntimeException storeFailure) {
+      return incomplete(subject, action, "the step-up assurances could not be removed ("
+          + storeFailure.getClass().getName() + ")");
+    }
+    logger().warn("totp/admin-reset: administrator '{}' reset the TOTP of subject '{}', revoked "
+            + "its sessions and {} step-up assurance(s)",
+        LogFieldScrubber.scrub(action.actor().value()), LogFieldScrubber.scrub(subject.value()),
+        removedAssurances);
+    if (!enrolled) {
+      return Result.failure(new TotpAdministrationError.NotEnrolled());
+    }
     return Result.success(new TotpResetOutcome(tenant, subject, removed, retired, at));
+  }
+
+  /**
+   * {@code true} when the change listener can be told about the subject - configured and a user
+   * name to tell it (SC009); otherwise the reset is refused before anything changes.
+   */
+  private boolean requireRevocation(TenantId tenant, SubjectId subject) {
+    boolean named;
+    try {
+      String username = usernameResolver.apply(tenant, subject);
+      named = username != null && !username.isBlank();
+    } catch (RuntimeException resolverFailure) {
+      named = false;
+    }
+    if (changeListenerConfigured && named) {
+      return true;
+    }
+    logger().warn("totp/admin-unavailable: a reset is refused because the sessions and tokens "
+        + "of subject '{}' cannot be revoked - no change listener (withChangeListener, usually a "
+        + "RevokingCredentialChangeListener built with failClosed()) or no user name",
+        LogFieldScrubber.scrub(subject.value()));
+    return false;
+  }
+
+  /**
+   * A reset whose credential is gone but whose revocation failed: reported as
+   * {@link TotpAdministrationError.Unavailable}; repeating the reset completes the revocation.
+   */
+  private Result<TotpResetOutcome, TotpAdministrationError> incomplete(SubjectId subject,
+                                                                       TotpAdminAction action,
+                                                                       String what) {
+    logger().error("totp/admin-reset-incomplete: administrator '{}' removed the TOTP of subject "
+            + "'{}', but {}; repeat the reset", LogFieldScrubber.scrub(action.actor().value()),
+        LogFieldScrubber.scrub(subject.value()), what);
+    return Result.failure(new TotpAdministrationError.Unavailable());
   }
 
   /** Audits a refused reset for the account concerned and the administrator's session. */
@@ -303,20 +413,26 @@ public final class TotpAdministration implements HasLogger {
         reason, action.actorSession().value()));
   }
 
-  /** SC002: the tenant of the account, not the administrator's, reaches the listener. */
-  private void notifyListener(TenantId tenant, SubjectId subject, Instant at) {
+  /**
+   * SC002: the tenant of the account, not the administrator's, reaches the listener.
+   *
+   * @return {@code false} when the subject has no user name or the listener threw (SC009)
+   */
+  private boolean notifyListener(TenantId tenant, SubjectId subject, Instant at) {
     try {
       String username = usernameResolver.apply(tenant, subject);
       if (username == null || username.isBlank()) {
         logger().warn("totp/admin-reset-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
-        return;
+        return false;
       }
       changeListener.credentialChanged(tenant, username,
           CredentialChangeListener.Cause.TOTP_RESET, at);
+      return true;
     } catch (RuntimeException listenerFailure) {
       logger().warn("totp/admin-reset-listener-failed: {}",
           listenerFailure.getClass().getName());
+      return false;
     }
   }
 }

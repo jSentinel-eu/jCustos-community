@@ -416,8 +416,9 @@ public final class EnrolmentLinkRedemption implements HasLogger {
       emergencyRejected(record, EmergencyAccessRejected.Reason.UNAVAILABLE, sessionId);
       return Result.failure(new EnrolmentRedemptionError.Unavailable());
     }
+    // SC008 (CWE-307, CWE-639): the counter of the path is keyed on the account's tenant
     LoginAttemptContext attempt =
-        new LoginAttemptContext(username, clientAddress, sessionId, clock.instant());
+        new LoginAttemptContext(username, clientAddress, sessionId, clock.instant(), tenant);
     SignInPathDecision admission;
     try {
       admission = paths.admit(SignInPath.ENROLMENT_LINK, attempt, tenant, subject);

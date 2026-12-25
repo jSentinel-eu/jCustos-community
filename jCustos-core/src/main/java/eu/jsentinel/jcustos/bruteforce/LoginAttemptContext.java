@@ -16,6 +16,9 @@
  */
 package eu.jsentinel.jcustos.bruteforce;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+
 import java.time.Instant;
 import java.util.Objects;
 
@@ -33,6 +36,17 @@ import java.util.Objects;
  * literal - as {@code InetAddress.getHostAddress()} or a
  * {@code ClientAddressResolver} renders it -, not a socket address with a
  * leading slash.
+ * <p>
+ * <strong>Tenant (SC008, CWE-307, CWE-639, since 00.87.00).</strong> The
+ * account and (account, address) counters of the shipped policies are keyed on
+ * {@link #tenant()} as well: two accounts of the same user name in two
+ * tenants count apart, so a success in one tenant does not clear the failures
+ * of the other, and failures in one tenant do not lock the other. The address
+ * counter stays shared across tenants - an address belongs to no tenant.
+ * {@link SignInPathPolicies} sets the tenant of the account it is given; a
+ * caller of a policy outside of it passes the tenant itself. The constructor
+ * and the factory without a tenant keep {@link TenantId#DEFAULT}, the
+ * behaviour before 00.87.00.
  *
  * @param username      the username being attempted; may be {@code null}
  *                      if not yet known (e.g. raw form submission)
@@ -42,16 +56,36 @@ import java.util.Objects;
  *                      session yet
  * @param timestamp     when the attempt is observed; defaults to "now"
  *                      via {@link #now(String, String, String)}
+ * @param tenant        tenant of the account; {@code null} becomes
+ *                      {@link TenantId#DEFAULT} (since 00.87.00)
  */
 public record LoginAttemptContext(
     String username,
     String clientAddress,
     String sessionId,
-    Instant timestamp
+    Instant timestamp,
+    TenantId tenant
 ) {
 
+  /**
+   * Validates the timestamp and maps a {@code null} tenant to {@link TenantId#DEFAULT}.
+   */
   public LoginAttemptContext {
     Objects.requireNonNull(timestamp, "timestamp");
+    tenant = tenant == null ? TenantId.DEFAULT : tenant;
+  }
+
+  /**
+   * Context in {@link TenantId#DEFAULT} - the shape before 00.87.00.
+   *
+   * @param username      the username being attempted; may be {@code null}
+   * @param clientAddress the remote client address; may be {@code null}
+   * @param sessionId     session identifier; may be {@code null}
+   * @param timestamp     when the attempt is observed; non-null
+   */
+  public LoginAttemptContext(String username, String clientAddress, String sessionId,
+                             Instant timestamp) {
+    this(username, clientAddress, sessionId, timestamp, TenantId.DEFAULT);
   }
 
   /**
@@ -61,9 +95,38 @@ public record LoginAttemptContext(
    *                      anonymous flows; throttling does not apply)
    * @param clientAddress remote client address (may be {@code null})
    * @param sessionId     bound session id, if available (may be {@code null})
-   * @return a context with {@link Instant#now()} as the timestamp
+   * @return a context in {@link TenantId#DEFAULT} with {@link Instant#now()} as the timestamp
    */
   public static LoginAttemptContext now(String username, String clientAddress, String sessionId) {
     return new LoginAttemptContext(username, clientAddress, sessionId, Instant.now());
+  }
+
+  /**
+   * Factory for the common case in a tenant (SC008).
+   *
+   * @param tenant        tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @param username      attempted username (may be {@code null})
+   * @param clientAddress remote client address (may be {@code null})
+   * @param sessionId     bound session id, if available (may be {@code null})
+   * @return a context in {@code tenant} with {@link Instant#now()} as the timestamp
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static LoginAttemptContext now(TenantId tenant, String username, String clientAddress,
+                                        String sessionId) {
+    return new LoginAttemptContext(username, clientAddress, sessionId, Instant.now(), tenant);
+  }
+
+  /**
+   * @param other tenant of the account; {@code null} means {@link TenantId#DEFAULT}
+   * @return this context in {@code other}; {@code this} when it already is in it
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public LoginAttemptContext withTenant(TenantId other) {
+    TenantId effective = other == null ? TenantId.DEFAULT : other;
+    return effective.equals(tenant)
+        ? this
+        : new LoginAttemptContext(username, clientAddress, sessionId, timestamp, effective);
   }
 }

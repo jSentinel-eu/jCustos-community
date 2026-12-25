@@ -259,6 +259,8 @@ public enum FindingCode {
   RATE_LIMIT_RECORDED_NOT_WIRED("dx/rate-limit-recorded-not-wired", GateClass.UNSAFE),
   /** {@code .apiKeys(...)} is recorded, but nothing consumes it. */
   API_KEYS_RECORDED_NOT_WIRED("dx/api-keys-recorded-not-wired", GateClass.UNSAFE),
+  /** SC007: API keys without an account check. */
+  API_KEYS_WITHOUT_ACCOUNT_CHECK("dx/api-keys-without-account-check", GateClass.ADVISORY),
   /** {@code .refreshTokens(...)} is recorded, but nothing consumes it. */
   REFRESH_TOKENS_RECORDED_NOT_WIRED("dx/refresh-tokens-recorded-not-wired", GateClass.UNSAFE),
   /** Refresh tokens without an account check. */

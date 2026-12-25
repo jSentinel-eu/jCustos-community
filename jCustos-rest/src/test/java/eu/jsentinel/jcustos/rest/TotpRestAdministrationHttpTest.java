@@ -18,9 +18,16 @@ package eu.jsentinel.jcustos.rest;
 
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.audit.TotpReset;
+import eu.jsentinel.jcustos.authentication.TokenService;
+import eu.jsentinel.jcustos.authentication.totp.service.TotpAdministration;
 import eu.jsentinel.jcustos.authentication.totp.service.TotpAdministrationError;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.JCustosVersionStore;
+import eu.jsentinel.jcustos.session.SessionId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -148,5 +155,72 @@ class TotpRestAdministrationHttpTest {
         HttpStatus.BAD_REQUEST, TotpRestHandler.CODE_INVALID_REQUEST);
     assertProblem(fixture.request("GET", TotpRestHandler.DEFAULT_ADMINISTRATION_PATH, null, admin),
         HttpStatus.BAD_REQUEST, TotpRestHandler.CODE_INVALID_REQUEST);
+  }
+
+  @Test
+  @DisplayName("SC009: a revocation that fails after the removal answers 503, not 200")
+  void reset_failedRevocationIsUnavailable() throws IOException {
+    fixture.close();
+    JCustosVersionStore down = new JCustosVersionStore() {
+      @Override
+      public JCustosVersion current(JCustosVersionKey key) {
+        return JCustosVersion.INITIAL;
+      }
+
+      @Override
+      public JCustosVersion increment(JCustosVersionKey key) {
+        throw new IllegalStateException("store down");
+      }
+
+      @Override
+      public void reset(JCustosVersionKey key) {
+        throw new IllegalStateException("store down");
+      }
+    };
+    fixture = new TotpRestFixture((fx, builder) -> builder.administration(
+        fx.administration.withChangeListener(RevokingCredentialChangeListener.builder()
+            .versionStore(down).failClosed().build()),
+        new RestAuthorizationFilter(fx.sessions)));
+    fixture.enrol("alice");
+
+    assertProblem(fixture.request("POST", RESET + "?user=alice", REASON, adminSession()),
+        HttpStatus.SERVICE_UNAVAILABLE, TotpAdministrationError.UNAVAILABLE);
+    assertTrue(fixture.credentials.find(TenantId.DEFAULT, SubjectId.of("alice")).isEmpty(),
+        "the credential stays removed; repeating the reset completes the revocation");
+  }
+
+  @Test
+  @DisplayName("SC009: without a change listener every reset answers 503 and nothing changes")
+  void reset_withoutListenerIsUnavailable() throws IOException {
+    fixture.close();
+    fixture = new TotpRestFixture((fx, builder) -> builder.administration(
+        new TotpAdministration(fx.credentials, fx.enrolments, fx.stepUp)
+            .withClock(fx.clock).withAudit(fx.audit),
+        new RestAuthorizationFilter(fx.sessions)));
+    fixture.enrol("alice");
+
+    assertProblem(fixture.request("POST", RESET + "?user=alice", REASON, adminSession()),
+        HttpStatus.SERVICE_UNAVAILABLE, TotpAdministrationError.UNAVAILABLE);
+    assertTrue(fixture.credentials.find(TenantId.DEFAULT, SubjectId.of("alice")).isPresent());
+    assertTrue(fixture.audit.all(TotpReset.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SC009: a reset ends the attacker's refresh token, version and step-up")
+  void reset_endsTheAttackersAccess() {
+    fixture.enrol("alice");
+    String attacker = fixture.session("alice");
+    fixture.freshTotpProof(attacker, "alice");
+    TokenService.TokenPair pair = fixture.tokens.issue(SubjectId.of("alice"));
+
+    HttpResponse<String> reset = fixture.request("POST", RESET + "?user=alice", REASON,
+        adminSession());
+
+    assertEquals(HttpStatus.OK.code(), reset.statusCode(), reset.body());
+    assertTrue(fixture.tokens.rotate(pair.refreshToken()).isEmpty(), "the refresh token is dead");
+    assertEquals(new JCustosVersion(1), fixture.versions.current(
+        new JCustosVersionKey(TenantId.DEFAULT, SubjectId.of("alice"))));
+    assertTrue(fixture.assuranceOf(SessionId.of(attacker)).isEmpty(),
+        "a step-up of the attacker's session needs a new proof");
   }
 }

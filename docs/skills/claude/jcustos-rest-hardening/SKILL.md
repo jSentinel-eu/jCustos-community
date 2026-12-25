@@ -115,7 +115,9 @@ and build the `CredentialLifecycleService` that disables accounts with
 `.withCredentialChangeListener(RevokingCredentialChangeListener.builder()
 .versionStore(...).refreshTokens(...).rememberMe(...).build())`, so the
 change revokes the tokens and bumps the version in one step. Without the
-gate the services do not look at the account at all.
+gate the services do not look at the account at all. API keys follow the
+same pattern since 00.87.00 (SC007): `ApiKeyAuthenticationService
+.withSignInGate(...)` and `.apiKeys(apiKeyStore)` on the listener builder.
 
 **A status change alone revokes nothing (SB20).** Moving an account to
 `COMPROMISED`, `DISABLED` or `LOCKED` through `CredentialLifecycleService`

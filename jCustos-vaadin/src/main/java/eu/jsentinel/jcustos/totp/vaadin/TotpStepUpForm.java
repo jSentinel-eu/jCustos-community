@@ -217,8 +217,9 @@ public class TotpStepUpForm extends Composite<VerticalLayout>
         show(KEY_UNAVAILABLE, FALLBACK_UNAVAILABLE);
         return;
       }
-      LoginAttemptContext attempt =
-          TotpUi.attempt(bound.get().subject(), session.get().value());
+      // SC008 (CWE-307, CWE-639): the counter and the lockout query are keyed on the tenant
+      LoginAttemptContext attempt = TotpUi.attempt(bound.get().subject(), session.get().value())
+          .withTenant(bound.get().tenant());
       Result<TotpVerification, TotpVerificationError> verified;
       try {
         verified = service.stepUp(session.get(), bound.get().tenant(), bound.get().subject(),
@@ -269,7 +270,7 @@ public class TotpStepUpForm extends Composite<VerticalLayout>
   private boolean pathLocked(LoginAttemptContext attempt) {
     Result<Optional<Duration>, TotpVerificationError> lockout;
     try {
-      lockout = service.lockout(attempt);
+      lockout = service.lockout(attempt.tenant(), attempt);
     } catch (RuntimeException serviceFailure) {
       logger().warn("The lockout of the TOTP path could not be read: {}",
           serviceFailure.getClass().getName());

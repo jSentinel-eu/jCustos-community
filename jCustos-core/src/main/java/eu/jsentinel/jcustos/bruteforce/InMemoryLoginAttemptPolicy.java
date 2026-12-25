@@ -21,6 +21,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.BruteForceLimitReached;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.net.AddressBucket;
@@ -173,9 +174,19 @@ import java.util.function.BiFunction;
  * under the monitor, and keeps the attempts in flight. Finding the (user, address) counters
  * walks the map once, at most {@code maxEntries} keys, while logins wait on the monitor; it is
  * an operator's action, not a per-request one. {@link #lockouts} visits only the entries the
- * table protects - live lockouts and attempts in flight. The policy keeps one set of counters
- * for all tenants: the tenant argument does not narrow the keys, and every
- * {@link LockoutInfo} reports {@link TenantId#DEFAULT}.</p>
+ * table protects - live lockouts and attempts in flight.</p>
+ *
+ * <h2>Tenants (SC008, CWE-307, CWE-639)</h2>
+ *
+ * <p>Since 00.87.00 the user-name counter and the (user, address) counter are keyed on
+ * {@link LoginAttemptContext#tenant()} as well - records, not joined text, so that no tenant and
+ * user name pair can collide with another. The tenant text is bounded at
+ * {@link #MAX_TENANT_KEY_LENGTH} like the user name (SB06/RF06, CWE-770). The address counter
+ * stays shared by all tenants: an address belongs to no tenant, and a spray across the tenants
+ * locks it as a spray across the accounts of one does. Every {@link LockoutInfo} reports the
+ * tenant of its key; {@link #lockoutOf} and {@link #unlock} look up and lift only the counters of
+ * the tenant they are given, {@link #lockouts} lists the lockouts of all tenants. Until 00.87.00
+ * the policy kept one set of counters for all tenants and reported {@link TenantId#DEFAULT}.</p>
  */
 public final class InMemoryLoginAttemptPolicy
     implements LoginAttemptPolicy, LoginAttemptAdministration, HasLogger {
@@ -188,6 +199,18 @@ public final class InMemoryLoginAttemptPolicy
    * @since 00.84.00
    */
   public static final Duration ATTEMPT_RESERVATION_TTL = Duration.ofSeconds(30);
+
+  /**
+   * The longest tenant text a key holds (SC008, SB06/RF06, CWE-770): a longer tenant is keyed on
+   * its digest key, see {@link SubjectKeyCanonicalizer#boundedKey(String, int)}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_TENANT_KEY_LENGTH = SubjectKeyCanonicalizer.MAX_KEY_LENGTH;
+
+  /** The tenant the address lockouts are reported under: they belong to no tenant (SC008). */
+  private static final String DEFAULT_TENANT_KEY = TenantId.DEFAULT.value();
 
   /** At most one {@code bruteforce/capacity-exhausted} line per this interval. */
   private static final Duration CAPACITY_WARNING_INTERVAL = Duration.ofMinutes(1);
@@ -205,7 +228,7 @@ public final class InMemoryLoginAttemptPolicy
   private final int maxEntries;
   private final Object monitor = new Object();
   private final BoundedAttemptTable<CombinedKey, State> byCombinedKey;
-  private final BoundedAttemptTable<String, State> byUsername;
+  private final BoundedAttemptTable<AccountKey, State> byUsername;
   /** {@code null} while the address counter is off. */
   private final BoundedAttemptTable<String, State> byAddress;
   private Instant lastCapacityWarning;
@@ -364,8 +387,10 @@ public final class InMemoryLoginAttemptPolicy
     synchronized (monitor) {
       int[] longest = {0};
       byCombinedKey.forEach((key, state) -> longest[0] = Math.max(longest[0],
-          Math.max(key.username().length(), key.clientAddress().length())));
-      byUsername.forEach((key, state) -> longest[0] = Math.max(longest[0], key.length()));
+          Math.max(Math.max(key.username().length(), key.clientAddress().length()),
+              key.tenant().length())));
+      byUsername.forEach((key, state) -> longest[0] = Math.max(longest[0],
+          Math.max(key.username().length(), key.tenant().length())));
       if (byAddress != null) {
         byAddress.forEach((key, state) -> longest[0] = Math.max(longest[0], key.length()));
       }
@@ -399,7 +424,7 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    String usernameKey = combinedKey.username();
+    AccountKey usernameKey = combinedKey.account();
     String addressKey = addressKey(context);
 
     boolean capacityExhausted = false;
@@ -473,7 +498,7 @@ public final class InMemoryLoginAttemptPolicy
     String addressKey = addressKey(context);
     synchronized (monitor) {
       return firstLockout(now,
-          byCombinedKey.get(combinedKey, now), byUsername.get(combinedKey.username(), now),
+          byCombinedKey.get(combinedKey, now), byUsername.get(combinedKey.account(), now),
           addressKey == null ? null : byAddress.get(addressKey, now))
           .orElseGet(LoginAttemptDecision::allowed);
     }
@@ -489,7 +514,7 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    String usernameKey = combinedKey.username();
+    AccountKey usernameKey = combinedKey.account();
     String addressKey = addressKey(context);
 
     synchronized (monitor) {
@@ -530,7 +555,7 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    String usernameKey = combinedKey.username();
+    AccountKey usernameKey = combinedKey.account();
 
     // JS-SEC-126 (CWE-703): the check produced no verdict - release the slot, count nothing.
     synchronized (monitor) {
@@ -558,7 +583,7 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    String usernameKey = combinedKey.username();
+    AccountKey usernameKey = combinedKey.account();
     String addressKey = addressKey(context);
 
     State justLocked;
@@ -661,8 +686,8 @@ public final class InMemoryLoginAttemptPolicy
   /**
    * {@inheritDoc}
    *
-   * <p>The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
-   * lookup.
+   * <p>Looks up the counter of {@code userName} in {@code tenant} only ({@code null} means
+   * {@link TenantId#DEFAULT}; SC008, since 00.87.00).
    *
    * @since 00.84.30
    */
@@ -672,12 +697,14 @@ public final class InMemoryLoginAttemptPolicy
       return Optional.empty();
     }
     Instant now = Instant.now(clock);
-    String usernameKey = canonicalUsername(userName);
+    AccountKey usernameKey = new AccountKey(
+        tenantKey(LockoutAdministrationSupport.tenantOrDefault(tenant)), canonicalUsername(userName));
     synchronized (monitor) {
       State user = byUsername.get(usernameKey, now);
       return user == null || !user.isLocked(now)
           ? Optional.empty()
-          : Optional.of(lockoutInfo(LockoutInfo.Scope.ACCOUNT, usernameKey, "", user));
+          : Optional.of(lockoutInfo(LockoutInfo.Scope.ACCOUNT, usernameKey.tenant(),
+              usernameKey.username(), "", user));
     }
   }
 
@@ -694,13 +721,16 @@ public final class InMemoryLoginAttemptPolicy
     synchronized (monitor) {
       // every table contributes at most limit entries, the soonest-ending first
       collectLockouts(byUsername, now, limit, found,
-          (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT, key, "", state));
+          (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT, key.tenant(), key.username(),
+              "", state));
       collectLockouts(byCombinedKey, now, limit, found,
-          (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.username(),
-              key.clientAddress(), state));
+          (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.tenant(),
+              key.username(), key.clientAddress(), state));
       if (byAddress != null) {
+        // the address counter belongs to no tenant (SC008); it is reported under the default
         collectLockouts(byAddress, now, limit, found,
-            (key, state) -> lockoutInfo(LockoutInfo.Scope.ADDRESS, "", key, state));
+            (key, state) -> lockoutInfo(LockoutInfo.Scope.ADDRESS, DEFAULT_TENANT_KEY, "", key,
+                state));
       }
     }
     found.sort(Comparator.comparing(LockoutInfo::lockedUntil));
@@ -710,9 +740,9 @@ public final class InMemoryLoginAttemptPolicy
   /**
    * {@inheritDoc}
    *
-   * <p>Resets the user-name counter and every (user, address) counter of the canonical name.
-   * The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
-   * keys and is reported back as given.
+   * <p>Resets the user-name counter and every (user, address) counter of the canonical name in
+   * {@code tenant} ({@code null} means {@link TenantId#DEFAULT}); the counters of the same name in
+   * other tenants stay (SC008, since 00.87.00).
    *
    * @since 00.84.30
    */
@@ -724,12 +754,13 @@ public final class InMemoryLoginAttemptPolicy
       return Result.failure(invalid.get());
     }
     Instant now = Instant.now(clock);
-    String usernameKey = canonicalUsername(userName);
+    AccountKey usernameKey = new AccountKey(
+        tenantKey(LockoutAdministrationSupport.tenantOrDefault(tenant)), canonicalUsername(userName));
     int reset = 0;
     synchronized (monitor) {
       List<CombinedKey> combinedKeys = new ArrayList<>();
       byCombinedKey.forEach((key, state) -> {
-        if (key.username().equals(usernameKey)) {
+        if (key.account().equals(usernameKey)) {
           combinedKeys.add(key);
         }
       });
@@ -739,15 +770,15 @@ public final class InMemoryLoginAttemptPolicy
       reset += lift(byUsername, usernameKey, now, config) ? 1 : 0;
     }
     return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
-        UnlockOutcome.onPath(LockoutAdministrationSupport.tenantOrDefault(tenant), usernameKey,
-            "", reset, signInPath()),
+        UnlockOutcome.onPath(LockoutAdministrationSupport.tenantOrDefault(tenant),
+            usernameKey.username(), "", reset, signInPath()),
         signInPath().accountLockoutAuditRole(), actor);
   }
 
   /**
    * {@inheritDoc}
    *
-   * <p>The policy keeps one set of counters for all tenants; {@code tenant} does not narrow the
+   * <p>The address counter is shared by all tenants (SC008); {@code tenant} does not narrow the
    * key and is reported back as given.
    *
    * @since 00.84.30
@@ -808,9 +839,9 @@ public final class InMemoryLoginAttemptPolicy
     });
   }
 
-  private LockoutInfo lockoutInfo(LockoutInfo.Scope scope, String userName, String address,
-                                  State state) {
-    return new LockoutInfo(scope, TenantId.DEFAULT, userName, address,
+  private LockoutInfo lockoutInfo(LockoutInfo.Scope scope, String tenant, String userName,
+                                  String address, State state) {
+    return new LockoutInfo(scope, new TenantId(tenant), userName, address,
         state.totalFailuresObserved, state.lockedUntil, state.lockoutLevel, signInPath());
   }
 
@@ -946,8 +977,18 @@ public final class InMemoryLoginAttemptPolicy
   }
 
   private CombinedKey combinedKey(LoginAttemptContext context) {
-    return new CombinedKey(canonicalUsername(context.username()),
+    return new CombinedKey(tenantKey(context.tenant()), canonicalUsername(context.username()),
         normaliseAddress(context.clientAddress()));
+  }
+
+  /**
+   * SC008 (CWE-307, CWE-639): the tenant as a key - its text, or the digest key of a text longer
+   * than {@link #MAX_TENANT_KEY_LENGTH} (SB06/RF06, CWE-770): {@link TenantId} rejects only blank
+   * values, and an application may take the tenant from a request.
+   */
+  private static String tenantKey(TenantId tenant) {
+    String value = tenant == null ? TenantId.DEFAULT.value() : tenant.value();
+    return SubjectKeyCanonicalizer.boundedKey(value, MAX_TENANT_KEY_LENGTH);
   }
 
   /**
@@ -1012,10 +1053,22 @@ public final class InMemoryLoginAttemptPolicy
   // ── State ─────────────────────────────────────────────────────
 
   /**
-   * The (user, client) key. A record instead of a joined string, so a separator inside a user
-   * name cannot make two different pairs collide.
+   * The (tenant, user, client) key. A record instead of a joined string, so a separator inside a
+   * tenant or a user name cannot make two different triples collide.
    */
-  private record CombinedKey(String username, String clientAddress) {
+  private record CombinedKey(String tenant, String username, String clientAddress) {
+
+    /** @return the key of the user-name counter of the same tenant and user */
+    AccountKey account() {
+      return new AccountKey(tenant, username);
+    }
+  }
+
+  /**
+   * SC008: the (tenant, user) key of the user-name counter; a record for the same reason as
+   * {@link CombinedKey}.
+   */
+  private record AccountKey(String tenant, String username) {
   }
 
   /**

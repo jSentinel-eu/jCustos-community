@@ -92,7 +92,8 @@ public interface StepUpService {
   /**
    * Removes the assurance of every session of a subject, so that no proof recorded before
    * meets a requirement any more - when the subject's sessions are revoked, for example by the
-   * administrative reset of its security keys (Architecture 5.8; RF01 of 00.86.00).
+   * administrative reset of its security keys (Architecture 5.8; RF01 of 00.86.00) or of its
+   * TOTP credential (SC009 of 00.87.00).
    *
    * @param tenant  the tenant of the subject; non-null
    * @param subject the subject; non-null

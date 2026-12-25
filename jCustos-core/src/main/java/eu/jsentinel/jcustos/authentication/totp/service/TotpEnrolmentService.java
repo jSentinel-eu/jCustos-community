@@ -134,8 +134,12 @@ import java.util.function.Supplier;
  * {@link CredentialChangeListener.Cause#TOTP_RESET} - but the default is
  * {@link CredentialChangeListener#noop()}: the sessions and tokens obtained with the old factor
  * are revoked only once {@link #withChangeListener} names a
- * {@code RevokingCredentialChangeListener}. Notifications to the holder are not sent by this
- * service.</p>
+ * {@code RevokingCredentialChangeListener} (built with {@code failClosed()}), as the DX guides
+ * wire it. Since 00.87.00 (SC009-D2) a listener that throws, or a subject without a user name,
+ * makes the removal answer {@link TotpEnrolmentError.Unavailable} - the credential stays removed,
+ * the holder is not told of a success while the sessions of a lost phone survive - and a
+ * replacement log {@code totp/replacement-revocation-failed} (ERROR); the new credential stays
+ * active. Notifications to the holder are not sent by this service.</p>
  *
  * <p><strong>Policy.</strong> An account whose rule does not accept TOTP - above all a role with a
  * hardware requirement - is refused at the start and again at the confirmation
@@ -644,8 +648,8 @@ public final class TotpEnrolmentService implements HasLogger {
    *
    * @param tenant         the tenant of the subject bound to the session; non-null
    * @param subject        the subject bound to the session; non-null
-   * @param attempt        the counter key of the TOTP path, the client address and the session
-   *                       for the audit; non-null
+   * @param given          the counter key of the TOTP path, the client address and the session
+   *                       for the audit; non-null; keyed on {@code tenant} as well (SC008)
    * @param enrolmentToken the token of {@link TotpEnrolment#enrolmentToken()}; non-null, not
    *                       destroyed
    * @param code           the code the app shows; blanks are ignored; non-null, not destroyed
@@ -655,16 +659,19 @@ public final class TotpEnrolmentService implements HasLogger {
    *     or {@link TotpEnrolmentError.Unavailable}
    */
   public Result<TotpActivation, TotpEnrolmentError> confirm(TenantId tenant, SubjectId subject,
-                                                            LoginAttemptContext attempt,
+                                                            LoginAttemptContext given,
                                                             SecretValue enrolmentToken,
                                                             SecretValue code) {
     Objects.requireNonNull(tenant, "tenant");
     Objects.requireNonNull(subject, "subject");
-    Objects.requireNonNull(attempt, "attempt");
+    Objects.requireNonNull(given, "attempt");
     Objects.requireNonNull(enrolmentToken, "enrolmentToken");
     Objects.requireNonNull(code, "code");
+    // SC008 (CWE-307, CWE-639): every count of this attempt is keyed on the account's tenant
+    LoginAttemptContext attempt;
     SignInPathDecision admission;
     try {
+      attempt = SignInPathPolicies.keyedContext(given, tenant);
       admission = paths.admit(SignInPath.TOTP, attempt, tenant, subject);
     } catch (RuntimeException counterFailure) {
       logger().warn("totp/counter-failed: the attempt could not be admitted: {}",
@@ -860,8 +867,13 @@ public final class TotpEnrolmentService implements HasLogger {
     }
     TotpServiceSupport.publish(audit, new TotpEnrolled(now, subject.value(), record.algorithm(),
         record.digits(), replacing, attempt.sessionId()));
-    if (replacing) {
-      notifyListener(tenant, subject, now);
+    if (replacing && !notifyListener(tenant, subject, now)) {
+      // the new credential is active and stays so; the holder is told of success, the operator
+      // by the ERROR line (SC009-D2)
+      logger().error("totp/replacement-revocation-failed: the TOTP of subject '{}' was "
+          + "replaced, but the sessions and tokens obtained with the old one could not be "
+          + "revoked; reset the account's TOTP or end its sessions",
+          LogFieldScrubber.scrub(subject.value()));
     }
     return Result.success(new TotpActivation(tenant, subject, record.credentialId(), replacing,
         now));
@@ -933,23 +945,36 @@ public final class TotpEnrolmentService implements HasLogger {
     Instant at = clock.instant();
     TotpServiceSupport.publish(audit, new TotpReset(at, subject.value(),
         subject.value(), HOLDER_REMOVAL_REASON, freshSession.value()));
-    notifyListener(tenant, subject, at);
+    if (!notifyListener(tenant, subject, at)) {
+      // SC009-D2: a listener that reports a failed revocation fails the removal; the credential
+      // stays removed, so that the lost phone no longer signs in
+      logger().error("totp/removal-incomplete: the TOTP of subject '{}' was removed, but the "
+              + "sessions and tokens obtained with it could not be revoked",
+          LogFieldScrubber.scrub(subject.value()));
+      return Result.failure(new TotpEnrolmentError.Unavailable());
+    }
     return Result.success(Boolean.TRUE);
   }
 
-  /** Informs the change listener; a failing listener is logged and never fails the flow. */
-  private void notifyListener(TenantId tenant, SubjectId subject, Instant at) {
+  /**
+   * Informs the change listener.
+   *
+   * @return {@code false} when the subject has no user name or the listener threw - logged
+   */
+  private boolean notifyListener(TenantId tenant, SubjectId subject, Instant at) {
     try {
       String username = usernameResolver.apply(tenant, subject);
       if (username == null || username.isBlank()) {
         logger().warn("totp/change-listener-skipped: no user name for subject '{}'",
             LogFieldScrubber.scrub(subject.value()));
-        return;
+        return false;
       }
       changeListener.credentialChanged(tenant, username,
           CredentialChangeListener.Cause.TOTP_RESET, at);
+      return true;
     } catch (RuntimeException listenerFailure) {
       logger().warn("totp/change-listener-failed: {}", listenerFailure.getClass().getName());
+      return false;
     }
   }
 

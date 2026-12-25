@@ -38,6 +38,7 @@ import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.totp.vaadin.TotpAdministrationViewBrowserlessTest.AdminView;
@@ -308,7 +309,7 @@ class TotpAdministrationViewStatesBrowserlessTest extends BrowserlessTest {
           throw new IllegalStateException("store down");
         });
     AdminView.administration = new TotpAdministration(broken, kit.enrolments, kit.stepUp)
-        .withClock(kit.clock).withAudit(kit.audit);
+        .withClock(kit.clock).withAudit(kit.audit).withChangeListener(kit.revoking);
     signInAdminWithTotp();
     TotpAdministrationView view = open(AdminView.class);
 
@@ -317,6 +318,47 @@ class TotpAdministrationViewStatesBrowserlessTest extends BrowserlessTest {
     assertEquals("The authenticator app cannot be reset at the moment. Please try again later.",
         text(TotpAdministrationView.MESSAGE_ID));
     assertEquals(Optional.empty(), view.shownAccount());
+  }
+
+  @Test
+  @DisplayName("SC009: a revocation that fails after the removal shows the unavailable message, "
+      + "not the success")
+  void failedRevocationIsUnavailable() {
+    kit.enrolOutsideTheUi(ALICE);
+    AdminView.administration = kit.administration.withChangeListener(
+        (CredentialChangeListener) (username, cause, at) -> {
+          throw new IllegalStateException("version store down");
+        });
+    signInAdminWithTotp();
+    open(AdminView.class);
+    showAccount("alice");
+    reason(REASON);
+
+    click(TotpAdministrationView.BTN_RESET_ID);
+    click(TotpAdministrationView.BTN_CONFIRM_ID);
+
+    assertEquals("The authenticator app cannot be reset at the moment. Please try again later.",
+        text(TotpAdministrationView.MESSAGE_ID));
+  }
+
+  @Test
+  @DisplayName("SC009: without a change listener the reset is refused and the app stays")
+  void withoutListenerNothingIsReset() {
+    kit.enrolOutsideTheUi(ALICE);
+    AdminView.administration = new TotpAdministration(kit.credentials, kit.enrolments,
+        kit.stepUp).withClock(kit.clock).withAudit(kit.audit);
+    signInAdminWithTotp();
+    open(AdminView.class);
+    showAccount("alice");
+    reason(REASON);
+
+    click(TotpAdministrationView.BTN_RESET_ID);
+    click(TotpAdministrationView.BTN_CONFIRM_ID);
+
+    assertEquals("The authenticator app cannot be reset at the moment. Please try again later.",
+        text(TotpAdministrationView.MESSAGE_ID));
+    assertTrue(kit.credentials.find(TenantId.DEFAULT, ALICE).isPresent());
+    assertTrue(kit.audit.all(TotpReset.class).isEmpty());
   }
 
   @Test

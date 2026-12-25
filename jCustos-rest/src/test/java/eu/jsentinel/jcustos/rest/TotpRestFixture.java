@@ -49,12 +49,14 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
+import eu.jsentinel.jcustos.credential.change.RevokingCredentialChangeListener;
 import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
 import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.webauthn.policy.RoleSecurityKeyRule;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicy;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.SessionId;
@@ -130,6 +132,8 @@ final class TotpRestFixture implements AutoCloseable {
   final TotpAdministration administration;
   final InMemoryRefreshTokenStore refreshTokens = new InMemoryRefreshTokenStore();
   final TokenService tokens;
+  /** The security versions the administration's revoking listener raises (SC009). */
+  final InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
   final RestSecondFactorTokens interim;
   final Sessions sessions = new Sessions();
   final InMemorySessionStore sessionStore = new InMemorySessionStore();
@@ -179,9 +183,13 @@ final class TotpRestFixture implements AutoCloseable {
         .withClock(clock).withAudit(audit).withOtherSecondFactors(OtherSecondFactors.none());
     verification = new TotpVerificationService(credentials, cipher, eligibility, stepUp, paths)
         .withClock(clock).withAudit(audit);
-    administration = new TotpAdministration(credentials, enrolments, stepUp)
-        .withClock(clock).withAudit(audit);
     tokens = new TokenService(refreshTokens, new Sha256TokenHasher(), audit);
+    // SC009: the administration as the REST guide wires it - without a listener every reset is
+    // refused
+    administration = new TotpAdministration(credentials, enrolments, stepUp)
+        .withClock(clock).withAudit(audit)
+        .withChangeListener(RevokingCredentialChangeListener.builder().versionStore(versions)
+            .refreshTokens(tokens).failClosed().build());
     interim = RestSecondFactorTokens.builder().audit(audit).clock(clock).build();
     for (String user : List.of("alice", "bob", "carol", ADMIN)) {
       roles.setRoles(new RoleAssignmentKey(TenantId.DEFAULT, SubjectId.of(user)), Set.of(EDITOR));
