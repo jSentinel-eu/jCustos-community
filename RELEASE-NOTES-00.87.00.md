@@ -111,6 +111,15 @@ deploy.
 | Demo, skill templates and shipped adapters | Unchanged: `DemoHttpResponse`, the `Router` of the REST skill demos and the enterprise adapters already implemented the method. The test fixtures of `jCustos-rest`, `jCustos-dx-rest`, `jCustos-oauth2-rest`, `jCustos-identity-oidc-rest` and `demo-rest` that relied on the default now record their headers. |
 | Tests | `RestResponseHeaderContractTest` (`jCustos-rest`) asserts that the method is abstract, drives `HttpStatusDecisionMapper` with an adapter generated with the class-file API as the bytecode of a 00.86.00 adapter (status and body only) - a step-up and an unauthenticated decision end in `AbstractMethodError`, a granted request still passes - and shows over a real JDK `HttpServer` on loopback that a `401` carries `WWW-Authenticate: StepUp method="MFA"` and `Bearer`. |
 
+### The Entra profile keeps app roles, directory roles and groups apart (ER53, decision ER53-D1)
+
+| Area | Change |
+|---|---|
+| `EntraProfile.RolesMapper` (CWE-269, OWASP A01) | The three role sources of an Entra ID token no longer share one unqualified role space. App roles from `roles`, which the owner of the application defines and assigns, stay unqualified (`admin`); directory roles from `wids` are emitted as `wid:<template-id>` and group memberships from `groups` as `group:<object-id>`. Until now all three were merged unqualified, so a group or directory role whose identifier equalled an app role name satisfied `@RequiresRole` for that app role - in a default tenant every user may create security groups, and a tenant that emits group names instead of object ids made this a privilege escalation. A token with `roles=["admin"]` and `groups=["admin"]` now maps to `{admin, group:admin}`, and a token with only `groups=["admin"]` no longer satisfies `@RequiresRole("admin")`. This is the separation the Keycloak profile received with JS-SEC-042. There is no opt-in for the former flat merging (ER53-D1, option a). Blank and non-string array entries are skipped; until now a blank entry made the mapper throw `IllegalArgumentException`. |
+| `EntraProfile.RolesMapper.DIRECTORY_ROLE_PREFIX`, `GROUP_PREFIX` (new, experimental) | The namespaces `wid:` and `group:` as constants, for applications that build the role names of their checks. |
+| Documentation | The class Javadoc, `docs/dx/5-minute-setup-oidc.md`, the skill `jcustos-vaadin-oidc` and the Javadoc of `VendorProfileOidcExample` describe the namespaces. |
+| Tests | `EntraProfileTest` maps real ID-token claim sets and evaluates `@RequiresRole("admin")` with `RequiresRoleEvaluator`: a group or a directory role named `admin` is `Forbidden`, the app role `admin` is `Granted`; missing, wrong-typed and blank claims give no roles. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -133,6 +142,7 @@ maintainer's confirmation:
 | ER46-D2 (`efadb8d6`) | Which exception refuses a conflicting CORS configuration in the REST bootstrap? | (b) `JCustosBootstrapException` with the ERROR finding `cors/conflicting-configuration`, in every mode |
 | ER32-D1 (`99dece82`) | With which severity does the DX bootstrap report an ambiguous registration of an optional service? | (c) Refuse the start in every mode with `JCustosBootstrapException`; option (a) would have let `PRODUCTION` start where the raw exception refused it before (corrected after review) |
 | ER48-D1 (`75f78af8`) | May the default of `RestResponse.header` be dropped in the minor 00.87.00 as a breaking change? | (a) Yes, `header` is abstract; checked when the adapter is compiled, an older binary fails with `AbstractMethodError` |
+| ER53-D1 (`bdb31682`) | Does `EntraProfile.RolesMapper` offer an opt-in for the former flat merging of `roles`, `wids` and `groups`? | (a) No; app roles stay unqualified, directory roles and groups are namespaced `wid:` and `group:` |
 
 ## Upgrading
 
@@ -275,3 +285,15 @@ deploying, check:
   `verification_uri_complete`, are now refused with `OAuth2Error.MalformedResponse`; local
   stubs on `127.0.0.1` or `localhost` keep working with `-Djcustos.dev=true`. Fix the
   provider's metadata to use `https`. The public signatures are unchanged.
+- **Entra role namespaces (ER53), behaviour change.** `EntraProfile.RolesMapper` emits directory
+  roles from `wids` as `wid:<template-id>` and groups from `groups` as `group:<object-id>`; app
+  roles from `roles` are unchanged. An application that checks a group object id, a group name
+  or a directory-role template id as a bare role name - `@RequiresRole("6f1e2a3b-...")`,
+  `@SecureRoute(roles = ...)`, `JCustosEnforcer.requireRole`, a `RoleHierarchy` entry or a stored
+  role assignment - no longer matches after the upgrade and denies access. Change such names to
+  `group:<id>` or `wid:<id>` (`EntraProfile.RolesMapper.GROUP_PREFIX`,
+  `DIRECTORY_ROLE_PREFIX`), or, where a directory group should grant an app role, assign the app
+  role to that group in Entra instead, so that it arrives in `roles`. A flat merging is not
+  offered (ER53-D1); an application that really needs it has to supply its own
+  `ClaimsToRolesMapper` - not recommended, as it reopens CWE-269. The public signatures are
+  unchanged.

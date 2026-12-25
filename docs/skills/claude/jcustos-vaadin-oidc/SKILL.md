@@ -442,6 +442,14 @@ mappers (`vp.rolesMapper()`, …) — so don't hand-roll a mapper unless the use
 claims, in which case replace the profile's mapper in `OidcClients`. A `.rolesMapper(...)`
 on the `.oidc(...)` bootstrap is recorded only and changes nothing (SB41).
 
+Entra's three sources carry different trust, so `EntraProfile` keeps them in separate
+namespaces (00.87.00, ER53): app roles from `roles` stay unqualified, directory roles from
+`wids` become `wid:<template-id>`, groups from `groups` become `group:<object-id>`. Generate
+`@RequiresRole`/`@SecureRoute` checks for app roles unqualified; when the user authorises by
+an Entra group or directory role, use the namespaced name (`group:<object-id>`,
+`wid:<template-id>`), never the bare id - a self-created group named like an app role must
+not grant it.
+
 ### State store is session-scoped
 `VaadinSessionStateStore` is per-Vaadin-session and single-use; a login started in one
 browser cannot complete in another. That is correct CSRF behaviour.

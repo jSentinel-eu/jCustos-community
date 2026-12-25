@@ -33,8 +33,9 @@ import java.util.function.Consumer;
 /**
  * V00.79.20 B9 — reference wiring for an OIDC Relying Party against the three most
  * common IdPs via their {@link VendorProfile}. One line per vendor selects the
- * IdP-specific claim mappers (Keycloak realm/resource roles, Entra wids/roles/groups +
- * tid tenant, Auth0 namespaced claims); everything else (discovery, JWKS rotation,
+ * IdP-specific claim mappers (Keycloak realm/resource roles, Entra app roles unqualified
+ * with {@code wid:}/{@code group:} namespaced directory roles and groups + tid tenant,
+ * Auth0 namespaced claims); everything else (discovery, JWKS rotation,
  * ID-token validation, auth-code + PKCE) is identical.
  *
  * <p>This class is a compile-checked example of the public vendor-profile API — it does

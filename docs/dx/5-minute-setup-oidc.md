@@ -206,11 +206,18 @@ so you don't write each by hand. Add the vendor module and hand the profile's ma
 code that turns the validated ID-token claims into a subject:
 
 ```java
-VendorProfile entra = EntraProfile.INSTANCE;          // wids/roles/groups → roles, tid → tenant
+VendorProfile entra = EntraProfile.INSTANCE;          // roles/wids/groups → roles, tid → tenant
 ClaimsToRolesMapper roles = entra.rolesMapper().orElseThrow();
 ClaimsToTenantMapper tenant = entra.tenantMapper().orElseThrow();
 Set<RoleName> granted = roles.mapRoles(validatedIdToken, Optional.empty());
 ```
+
+The Entra profile keeps its three role sources apart (ER53, CWE-269): app roles from `roles`
+stay unqualified (`admin`), directory roles from `wids` become `wid:<template-id>` and group
+memberships from `groups` become `group:<object-id>` (`EntraProfile.RolesMapper.DIRECTORY_ROLE_PREFIX`,
+`GROUP_PREFIX`). A group that happens to be called `admin` therefore does not satisfy
+`@RequiresRole("admin")`; to authorise by group, name the namespaced role, for example
+`@RequiresRole("group:6f1e2a3b-...")`.
 
 `.oidc(o -> o.vendor(EntraProfile.INSTANCE))` only **records** the profile (SB41): no shipped
 flow applies its mappers, and the bootstrap reports `dx/oidc-recorded-not-wired`.

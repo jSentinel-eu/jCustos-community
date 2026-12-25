@@ -39,8 +39,9 @@ import java.util.Set;
 /**
  * The Entra ID (Azure AD) vendor profile (V00.79). Entra emits app roles in
  * {@code roles}, directory roles in {@code wids} and group memberships in
- * {@code groups} (depending on app configuration) — all combined into roles here.
- * The tenant is the {@code tid} claim. Reads only the signed ID-token claims.
+ * {@code groups} (depending on app configuration); {@link RolesMapper} maps all three,
+ * each in its own namespace. The tenant is the {@code tid} claim. Reads only the signed
+ * ID-token claims.
  */
 public final class EntraProfile implements VendorProfile {
 
@@ -76,23 +77,68 @@ public final class EntraProfile implements VendorProfile {
     return Optional.of(new TenantMapper());
   }
 
-  /** Combines {@code roles} + {@code wids} + {@code groups} string arrays into roles. */
+  /**
+   * Maps the three Entra role sources to {@link RoleName}s, each in its own namespace.
+   *
+   * <p><strong>ER53 (CWE-269):</strong> the three claims come from authorities of different
+   * trust. {@code roles} are app roles that the owner of this application defines and assigns;
+   * {@code wids} are the template ids of the user's directory roles, which tenant administrators
+   * assign; {@code groups} are group memberships, and in a default tenant every user may create
+   * security groups and add members to them. Merging them into one unqualified role space let a
+   * group, or a directory role, whose identifier equals an app role name satisfy
+   * {@code @RequiresRole} for that app role - the privilege escalation that the Keycloak profile
+   * closed with JS-SEC-042. Since 00.87.00 the mapper therefore emits:
+   * <ul>
+   *   <li>each {@code roles} value unqualified, for example {@code admin};</li>
+   *   <li>each {@code wids} value as {@value #DIRECTORY_ROLE_PREFIX}{@code <id>};</li>
+   *   <li>each {@code groups} value as {@value #GROUP_PREFIX}{@code <id>}.</li>
+   * </ul>
+   * A token with {@code roles=["admin"]} and {@code groups=["admin"]} therefore maps to
+   * <code>{admin, group:admin}</code>, and a token with only {@code groups=["admin"]} does not
+   * satisfy {@code @RequiresRole("admin")}. An application that authorises by group or
+   * directory role names the namespaced role, for example
+   * {@code @RequiresRole("group:6f1e...")}. There is no opt-in for the former flat merging
+   * (decision ER53-D1). A claim that is missing or not an array of strings contributes no
+   * roles; blank and non-string entries are skipped.
+   */
   public static final class RolesMapper implements ClaimsToRolesMapper {
+
+    /**
+     * Namespace of the directory roles taken from the {@code wids} claim.
+     *
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public static final String DIRECTORY_ROLE_PREFIX = "wid:";
+
+    /**
+     * Namespace of the group memberships taken from the {@code groups} claim.
+     *
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public static final String GROUP_PREFIX = "group:";
+
+    private static final String CLAIM_ROLES = "roles";
+    private static final String CLAIM_WIDS = "wids";
+    private static final String CLAIM_GROUPS = "groups";
+    private static final String NO_PREFIX = "";
+
     @Override
     public Set<RoleName> mapRoles(ValidatedIdToken idToken, Optional<UserInfoResponse> userInfo) {
       Map<String, Object> claims = idToken.jwt().claims();
       Set<RoleName> roles = new LinkedHashSet<>();
-      addStrings(claims.get("roles"), roles);
-      addStrings(claims.get("wids"), roles);
-      addStrings(claims.get("groups"), roles);
+      addStrings(claims.get(CLAIM_ROLES), NO_PREFIX, roles);
+      addStrings(claims.get(CLAIM_WIDS), DIRECTORY_ROLE_PREFIX, roles);
+      addStrings(claims.get(CLAIM_GROUPS), GROUP_PREFIX, roles);
       return roles;
     }
 
-    private static void addStrings(Object value, Set<RoleName> roles) {
+    private static void addStrings(Object value, String prefix, Set<RoleName> roles) {
       if (value instanceof List<?> list) {
         for (Object o : list) {
-          if (o instanceof String s) {
-            roles.add(new RoleName(s));
+          if (o instanceof String s && !s.isBlank()) {
+            roles.add(new RoleName(prefix + s));
           }
         }
       }
