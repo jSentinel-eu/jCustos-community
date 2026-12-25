@@ -29,7 +29,11 @@ JC_SNAPSHOTS_URL="https://repo.jsentinel.eu/snapshots"
 # gpg --local-user), refuse a release tag that is not signed with it, and
 # refuse to bundle or to accept an upload whose signatures come from another
 # key. Consumers compare against the same value; it is published in
-# docs/security/release-verification.md and SECURITY.md.
+# docs/security/release-verification.md, SECURITY.md and README.md, which the
+# gate and the release scripts check against this value (jc_security_policy),
+# and on https://jsentinel.eu/docs/release-verification/ and in
+# https://jsentinel.eu/.well-known/security.txt, which have to be changed with
+# it by hand.
 #
 # The key that signed 00.81.10 to 00.83.00 on Maven Central, pinned since
 # 00.84.00 (decision SA42-D1, 2026-11-17). It stays the trust anchor until a
@@ -238,29 +242,46 @@ Scope
 Supported versions
 Verifying a release"
 
+# The documents besides SECURITY.md that publish the fingerprint of the release
+# signing key, relative to the repository root, one per line (SA42).
+JC_RELEASE_KEY_DOCUMENTS="README.md
+docs/security/release-verification.md"
+
 # Runs scripts/security-policy.py on SECURITY.md for version $1: the sections
 # above are present and "Supported versions" marks exactly the minor line of $1
 # as supported, or, for a critical fix of an older line, marks that line as
 # receiving critical fixes and exactly one newer line as supported. Up to
 # 00.86.00 nothing compared the table with the release:
-# 00.85.00 was published with a policy that called it unsupported. Prints the
-# script's output; succeeds when the policy passes.
+# 00.85.00 was published with a policy that called it unsupported.
+# SECURITY.md and every document in JC_RELEASE_KEY_DOCUMENTS also have to name
+# $JCUSTOS_RELEASE_KEY_FINGERPRINT, the key the scripts sign with and verify
+# against (SA42): up to 00.86.00 nothing tied the published trust anchor to the
+# pinned value, so a change of either went unnoticed. Prints the script's
+# output; succeeds when every document passes.
 jc_security_policy() {
-  local version="$1" section arguments=()
+  local version="$1" section document status=0 arguments=()
   while IFS= read -r section; do
     arguments+=(--section "$section")
   done <<EOF
 $JC_SECURITY_SECTIONS
 EOF
-  python3 -I "$JC_REPO_ROOT/scripts/security-policy.py" "$JC_REPO_ROOT/SECURITY.md" --version "$version" "${arguments[@]}"
+  python3 -I "$JC_REPO_ROOT/scripts/security-policy.py" "$JC_REPO_ROOT/SECURITY.md" --version "$version" \
+    --release-key "$JCUSTOS_RELEASE_KEY_FINGERPRINT" "${arguments[@]}" || status=1
+  while IFS= read -r document; do
+    python3 -I "$JC_REPO_ROOT/scripts/security-policy.py" "$JC_REPO_ROOT/$document" \
+      --release-key "$JCUSTOS_RELEASE_KEY_FINGERPRINT" || status=1
+  done <<EOF
+$JC_RELEASE_KEY_DOCUMENTS
+EOF
+  return "$status"
 }
 
 jc_check_security_policy() {
   local output
   if output=$(jc_security_policy "$1" 2>&1); then
-    jc_pass "SECURITY.md has its sections and a supported-versions table that is current for $1"
+    jc_pass "SECURITY.md has its sections and a supported-versions table that is current for $1; it, README.md and docs/security/release-verification.md name the release key $JCUSTOS_RELEASE_KEY_FINGERPRINT"
   else
-    jc_fail "SECURITY.md is incomplete or not current for $1: $(printf '%s' "$output" | paste -sd ';' -)"
+    jc_fail "SECURITY.md is incomplete or not current for $1, or a document does not name the release key: $(printf '%s' "$output" | paste -sd ';' -)"
   fi
 }
 

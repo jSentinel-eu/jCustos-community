@@ -15,7 +15,9 @@
 #      SECURITY.md has no decision left open and marks the minor line of the
 #      version as the supported one, or, for a critical fix of an older line,
 #      as receiving critical fixes next to one newer supported line
-#      (scripts/security-policy.py, SA45), no
+#      (scripts/security-policy.py, SA45), SECURITY.md, README.md and
+#      docs/security/release-verification.md name the pinned release key
+#      (the same script, SA42), no
 #      tracked file carries a credential or exceeds 1 MiB (scripts/secret-scan.py,
 #      SA45), every Claude Code skill names the version and the jcustos-* skills
 #      installed on this workstation match the tag (scripts/install-skills.sh,

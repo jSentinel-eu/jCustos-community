@@ -26,8 +26,9 @@
 #     tag (scripts/install-skills.sh, security analysis 2026-12-02, SB35).
 #   * A release also requires that SECURITY.md marks the minor line of the
 #     version as the supported one - for a critical fix of an older line: as
-#     receiving critical fixes, next to exactly one newer supported line
-#     (scripts/security-policy.py) - and that no
+#     receiving critical fixes, next to exactly one newer supported line -,
+#     that SECURITY.md, README.md and docs/security/release-verification.md
+#     name the pinned release key (scripts/security-policy.py, SA42) and that no
 #     tracked file carries a credential or exceeds 1 MiB
 #     (scripts/secret-scan.py; security analysis 2026-11-10, SA45).
 #   * A snapshot version is deployed unsigned and from any tree; the commit and

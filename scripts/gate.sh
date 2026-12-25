@@ -24,7 +24,10 @@
 #                    reactor's minor line as the supported one (on a
 #                    maintenance line: as receiving critical fixes, next to
 #                    one newer supported line; scripts/security-policy.py,
-#                    SA45), the reverse-proxy guide still shows the nginx
+#                    SA45), SECURITY.md, README.md and
+#                    docs/security/release-verification.md name the release
+#                    key pinned in scripts/lib/release-common.sh (the same
+#                    script, SA42), the reverse-proxy guide still shows the nginx
 #                    X-Forwarded-For line
 #                    (SB27), no tracked file is covered by .gitignore, every
 #                    Claude Code skill is written for the reactor's version
@@ -171,6 +174,7 @@ if [ "$(grep -c -E '^distributionSha256Sum=[0-9a-f]{64}$' .mvn/wrapper/maven-wra
 fi
 if [ -f SECURITY.md ]; then
   # SA45: the sections, and a supported-versions table that is current for this reactor's minor line.
+  # SA42: SECURITY.md, README.md and the verification guide name the pinned release key.
   if ! jc_security_policy "$VERSION" >"$GATE_DIR/security-policy.log" 2>&1; then
     problems=$((problems + 1))
     cat "$GATE_DIR/security-policy.log"
@@ -201,7 +205,7 @@ if [ "$ignored_but_tracked" != 0 ]; then
   jc_say "$ignored_but_tracked tracked file(s) are covered by .gitignore:"
   git ls-files -ci --exclude-standard | head -20
 fi
-DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}"
+DETAIL="scripts parse and their tests pass, wrapper checksum set, SECURITY.md complete and current for ${VERSION%-SNAPSHOT}, published release key matches the pinned one, reverse-proxy guide shows the nginx X-Forwarded-For line, skills written for ${VERSION%-SNAPSHOT}"
 if [ "$problems" != 0 ]; then
   record preflight FAIL "$problems problem(s), see above"
 elif [ "$open_decisions" != 0 ]; then

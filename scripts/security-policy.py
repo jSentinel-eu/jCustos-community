@@ -11,10 +11,12 @@
 #
 """
 Checks that a SECURITY.md is complete and current (security analysis
-2026-11-10, SA45).
+2026-11-10, SA45), and that a published document names the pinned release
+signing key (SA42).
 
 Usage:
-  security-policy.py <SECURITY.md> --version <version> [--section <title>]...
+  security-policy.py <file> [--version <version>] [--section <title>]...
+                     [--release-key <fingerprint>]
 
   --version <version>  The version of the reactor, for example 00.87.00 or
                        00.87.00-SNAPSHOT. Its minor line (00.87.x) is the one
@@ -22,9 +24,27 @@ Usage:
                        critical fixes (maintenance release, see below).
   --section <title>    A heading the policy must have (any level, exact text).
                        Repeatable.
+  --release-key <fingerprint>
+                       The OpenPGP fingerprint the release scripts sign with and
+                       verify against (40 hex digits, or 64 for a v5 key;
+                       spaces and case do not matter). The file has to name it.
+
+  At least one of --version and --release-key is required. Without --version
+  the file is not read as a policy: only --section and --release-key apply, so
+  the same check covers README.md and docs/security/release-verification.md.
 
 Checks:
   * every --section heading is present;
+  * with --release-key: a line outside fenced code blocks names that
+    fingerprint, contiguous or in groups of four hex digits separated by up to
+    two spaces (the form gpg prints), on one line. The fingerprint in these
+    documents is the trust anchor users compare a signature with; when the key
+    pinned in the release scripts changes, a document left on the old one would
+    make every new release look forged, and a document changed to a foreign key
+    would make a forged release look genuine. The check only asks that the
+    pinned key is named: during a change of keys the old one stays named too,
+    because earlier releases are still verified against it.
+  With --version, in addition:
   * the section "Supported versions" holds a table with rows
     "| <minor>.x | <status> |";
   * exactly one row has the status "supported". A policy that still calls an
@@ -73,6 +93,10 @@ FENCES = ("```", "~~~")
 VERSION = re.compile(r"^(\d+)\.(\d+)(?:\.\d+)*(?:-SNAPSHOT)?$")
 HEADING = re.compile(r"^(#+)\s+(.*?)\s*$")
 VERSION_ROW = re.compile(r"^\|\s*(\d+)\.(\d+)\.x\s*\|\s*([^|]*?)\s*\|\s*$")
+# A run of hex digits in groups of four, separated by at most two spaces (gpg prints two between
+# the halves of a fingerprint); not preceded or followed by a further hex digit.
+FINGERPRINT_RUN = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{4}(?: {0,2}[0-9A-Fa-f]{4})+(?![0-9A-Fa-f])")
+FINGERPRINT = re.compile(r"^(?:[0-9A-F]{40}|[0-9A-F]{64})$")
 
 
 def usage():
@@ -115,18 +139,37 @@ def section_lines(lines, title):
     return None
 
 
-def check(text, version, sections):
+def normalised_fingerprint(value):
+    """`value` without spaces and in upper case, or None unless that is 40 or 64 hex digits."""
+    candidate = "".join(value.split()).upper()
+    return candidate if FINGERPRINT.match(candidate) else None
+
+
+def names_fingerprint(lines, fingerprint):
+    """True when one of `lines` names `fingerprint` (normalised), in any grouping gpg or a reader uses."""
+    return any("".join(run.group(0).split()).upper() == fingerprint
+               for line in lines for run in FINGERPRINT_RUN.finditer(line))
+
+
+def check(text, version, sections, release_key=None):
     problems = []
-    match = VERSION.match(version)
-    if not match:
-        return [f"--version {version!r} is not a version of the form 00.87.00 or 00.87.00-SNAPSHOT"]
-    current = (int(match.group(1)), int(match.group(2)))
-    current_line = f"{match.group(1)}.{match.group(2)}.x"
+    match = None
+    if version is not None:
+        match = VERSION.match(version)
+        if not match:
+            return [f"--version {version!r} is not a version of the form 00.87.00 or 00.87.00-SNAPSHOT"]
     lines = unfenced(text.splitlines())
     present = {title for _, _, title in headings(lines)}
     for title in sections:
         if title not in present:
             problems.append(f"section '{title}' is missing")
+    if release_key is not None and not names_fingerprint(lines, release_key):
+        problems.append(f"does not name the pinned release key {release_key} outside code blocks; "
+                        f"the published trust anchor and the key the release scripts use have drifted apart")
+    if match is None:
+        return problems
+    current = (int(match.group(1)), int(match.group(2)))
+    current_line = f"{match.group(1)}.{match.group(2)}.x"
 
     body = section_lines(lines, SUPPORTED_SECTION)
     if body is None:
@@ -163,6 +206,7 @@ def check(text, version, sections):
 def main(argv):
     path = None
     version = None
+    release_key = None
     sections = []
     args = list(argv)
     while args:
@@ -171,11 +215,18 @@ def main(argv):
             version = args.pop(0)
         elif arg == "--section" and args:
             sections.append(args.pop(0))
+        elif arg == "--release-key" and args and release_key is None:
+            given = args.pop(0)
+            release_key = normalised_fingerprint(given)
+            if release_key is None:
+                print(f"--release-key {given!r} is not an OpenPGP fingerprint of 40 or 64 hex digits",
+                      file=sys.stderr)
+                return EXIT_USAGE
         elif path is None and not arg.startswith("--"):
             path = arg
         else:
             return usage()
-    if path is None or version is None:
+    if path is None or (version is None and release_key is None):
         return usage()
     try:
         with open(path, encoding="utf-8") as handle:
@@ -183,13 +234,18 @@ def main(argv):
     except OSError as error:
         print(f"{path}: {error}")
         return EXIT_USAGE
-    problems = check(text, version, sections)
+    problems = check(text, version, sections, release_key)
     for problem in problems:
         print(f"{path}: {problem}")
     if problems:
         return EXIT_FAIL
-    line = ".".join(VERSION.match(version).group(1, 2))
-    print(f"{path}: {len(sections)} section(s) present, '{SUPPORTED_SECTION}' passes for the line {line}.x")
+    passed = [f"{len(sections)} section(s) present"] if sections or release_key is None else []
+    if release_key is not None:
+        passed.append(f"names the release key {release_key}")
+    if version is not None:
+        line = ".".join(VERSION.match(version).group(1, 2))
+        passed.append(f"'{SUPPORTED_SECTION}' passes for the line {line}.x")
+    print(f"{path}: {', '.join(passed)}")
     return EXIT_PASS
 
 

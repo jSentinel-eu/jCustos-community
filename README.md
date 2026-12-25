@@ -553,6 +553,12 @@ Every release is on `https://repo.jsentinel.eu/releases` the day it is made and 
 Central with the next monthly deploy; list the registry before Central to get it at once (see
 [docs/security/release-verification.md](docs/security/release-verification.md)).
 
+Every file of a release is signed with the release signing key
+`4CCC E751 C38A D66A B1DC  94D0 44A7 EECD 3701 0CF3`. Compare the fingerprint gpg reports with this
+one, with [SECURITY.md](SECURITY.md) and with the key on `keys.openpgp.org`; a signature from any
+other key did not come from this project
+([docs/security/release-verification.md](docs/security/release-verification.md) shows the steps).
+
 For a Vaadin Flow application:
 
 ```xml

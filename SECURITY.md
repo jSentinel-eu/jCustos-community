@@ -177,8 +177,11 @@ Fingerprint of the release signing key:
 
 - `4CCC E751 C38A D66A B1DC  94D0 44A7 EECD 3701 0CF3` (RSA 2048, user ID
   `Sven Ruppert <sven.ruppert@gmail.com>`), published in addition to this file
-  in [docs/security/release-verification.md](docs/security/release-verification.md)
-  and on the key servers `keys.openpgp.org` and `keyserver.ubuntu.com`.
+  in [docs/security/release-verification.md](docs/security/release-verification.md),
+  in [README.md](README.md), on `https://jsentinel.eu/docs/release-verification/`
+  and on the key servers `keys.openpgp.org` and `keyserver.ubuntu.com`. The
+  release scripts refuse to release while this file, the README or the
+  verification guide does not name the key they sign with.
 - This key signs every release until a dedicated release key is announced
   here. Such a key will be certified by this key and announced in this file
   and in [docs/security/release-verification.md](docs/security/release-verification.md)

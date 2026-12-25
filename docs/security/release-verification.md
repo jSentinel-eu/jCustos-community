@@ -99,8 +99,11 @@ obtained from a place the attacker does not control.
 - Fingerprint: `4CCC E751 C38A D66A B1DC  94D0 44A7 EECD 3701 0CF3`
   (without spaces `4CCCE751C38AD66AB1DC94D044A7EECD37010CF3`), RSA 2048,
   created 2013-08-08, user ID `Sven Ruppert <sven.ruppert@gmail.com>`.
-- Published at: this page and `SECURITY.md` in the repository, and the key
-  servers `keys.openpgp.org` and `keyserver.ubuntu.com`:
+- Published at: this page, `SECURITY.md` and `README.md` in the repository,
+  the website (`https://jsentinel.eu/docs/release-verification/`, and as the
+  `Encryption` key of `https://jsentinel.eu/.well-known/security.txt`, from
+  00.87.00 on), and the key servers `keys.openpgp.org` and
+  `keyserver.ubuntu.com`:
 
   ```bash
   gpg --keyserver hkps://keys.openpgp.org --recv-keys 4CCCE751C38AD66AB1DC94D044A7EECD37010CF3
@@ -115,7 +118,13 @@ stays valid, so earlier releases can still be verified.
 
 The same value is configured in `scripts/lib/release-common.sh`
 (`JC_DEFAULT_RELEASE_KEY_FINGERPRINT`); the release scripts sign with that key
-and refuse artefacts and tags signed with another one.
+and refuse artefacts and tags signed with another one. From 00.87.00 on the
+gate (`scripts/gate.sh`, stage `preflight`) and the release scripts also
+refuse a tree in which this page, `SECURITY.md` or `README.md` does not name
+that key (`scripts/security-policy.py --release-key`), so the published anchor
+and the pinned one cannot drift apart unnoticed. The website is not part of
+the repository; compare it with this page when in doubt, and report a
+difference through the channel in `SECURITY.md`.
 
 Earlier versions of the documentation pointed to `gpg.svenruppert.com` for the
 key. That host does not exist; do not rely on it.

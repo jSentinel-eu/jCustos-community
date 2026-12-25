@@ -177,6 +177,15 @@ deploy.
 | `scripts/hooks/pre-commit` (new, opt-in) | Runs the scan on the staged content and refuses the commit on a finding or when the scan cannot run. Enabled per clone with `git config core.hooksPath scripts/hooks` (described in `CONTRIBUTING.md`). |
 | Tests | `scripts/tests` (38 tests, run by the gate's `preflight`) builds throw-away git repositories: a planted key - as a PEM file, in a single string literal, in a Java text block, in a YAML block scalar, as concatenated literals, as a JSON list of lines and with armour headers - a 2 MiB blob and each token format make the scan fail without printing the value; a header next to code that encodes the key at run time passes; a pinned allowlist entry reports a further value; the index is scanned in hook mode, the hook refuses a commit. A synthetic policy whose table is left on an older line, has two supported lines or names a newer one makes the policy check fail; a critical-fix release of an older line passes with exactly one newer supported line and fails without it; a `# comment` or a table row inside a fenced code block counts neither as a heading nor as a row. That the committed `SECURITY.md` of 00.86.00 fails the check for 00.87.00 was confirmed by hand (`git show HEAD:SECURITY.md`); no test reads it. |
 
+### The published release key is tied to the pinned one (SA42, remediation point 5)
+
+| Area | Change |
+|---|---|
+| Trust anchor (CWE-345, CWE-494) | Nothing tied the fingerprint users compare a signature with to the key the release scripts sign with: a change of `JC_DEFAULT_RELEASE_KEY_FINGERPRINT` (or of `JCUSTOS_RELEASE_KEY_FINGERPRINT` in the environment) left `SECURITY.md` and `docs/security/release-verification.md` on the old key without notice, so a genuine release would no longer verify, and a document changed to a foreign key would make a forged one look genuine. `scripts/security-policy.py` gained `--release-key <fingerprint>`: the document has to name that fingerprint outside fenced code blocks, contiguous or in the groups of four gpg prints, on one line; a longer hex run that merely contains it does not count, and an old key named next to the new one during a change of keys is allowed. Without `--version` the script checks only the sections and the key, so it covers other documents too. |
+| Gate and release scripts | `jc_security_policy` (`scripts/lib/release-common.sh`) now checks `SECURITY.md`, `README.md` and `docs/security/release-verification.md` (list `JC_RELEASE_KEY_DOCUMENTS`) against `JCUSTOS_RELEASE_KEY_FINGERPRINT`. The gate (`preflight`), `deploy-jsentinel.sh` and `clean-bundle-for-central.sh` refuse a tree in which one of them does not name the key they sign with. |
+| Documentation | `README.md` names the fingerprint next to the dependency coordinates. `SECURITY.md` and `docs/security/release-verification.md` name the further places it is published: the README, the page `https://jsentinel.eu/docs/release-verification/` and, as its `Encryption` key, `https://jsentinel.eu/.well-known/security.txt` (RFC 9116). The website is not part of the repository; the release scripts cannot check it. |
+| Tests | `scripts/tests/test_security_policy.py` (now 24 tests, 48 in `scripts/tests`): the fingerprint in the grouping gpg prints, contiguous and in lower case passes; a document naming another key, only a fenced command line, a longer hex run, a fingerprint with one group missing and a policy without the key fail; both keys during a change of keys pass; a malformed `--release-key` and a call with neither `--version` nor `--release-key` are usage errors. All of them fail against the script of 00.86.00. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -409,6 +418,9 @@ deploying, check:
   store: an `InMemorySingleUseTokenStore` then still shares its total bound - pass two stores to
   separate the budgets. A passwordless ceremony opened before the upgrade is not found by its
   finish afterwards; it expires within two minutes and the user starts again.
+- **Release key in the published documents (SA42).** Whoever builds releases with a key of their own
+  (`JCUSTOS_RELEASE_KEY_FINGERPRINT`) has to name that fingerprint in `SECURITY.md`, `README.md` and
+  `docs/security/release-verification.md` as well; the release scripts refuse otherwise.
 - **Supported versions (SA45).** With 00.87.00 the line 00.87.x is the supported one; 00.86.x and
   00.85.x receive critical fixes only, each until three months after the release of its successor,
   00.84.x until 12 March 2027 and 00.83.x until 19 February 2027 (`SECURITY.md`). Plan the move to

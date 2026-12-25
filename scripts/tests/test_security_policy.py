@@ -9,7 +9,7 @@
 # https://joinup.ec.europa.eu/software/page/eupl
 #
 """
-Tests of scripts/security-policy.py (SA45): the script runs as a separate
+Tests of scripts/security-policy.py (SA45, and the release key check of SA42): the script runs as a separate
 process on policies written to a temporary directory. The SECURITY.md of this
 repository is checked by the gate and the release scripts, with the reactor's
 version and the sections that edition requires.
@@ -25,6 +25,10 @@ import unittest
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLICY = os.path.join(SCRIPTS, "security-policy.py")
 SECTIONS = ["Reporting a vulnerability", "Scope", "Supported versions"]
+# Synthetic fingerprints: test values, not the keys of the project.
+RELEASE_KEY = "0123456789ABCDEF0123456789ABCDEF01234567"
+GROUPED_KEY = "0123 4567 89AB CDEF 0123  4567 89AB CDEF 0123 4567"
+GROUPED_OTHER_KEY = "FEDC BA98 7654 3210 FEDC  BA98 7654 3210 FEDC BA98"
 
 
 def policy(rows, sections=SECTIONS):
@@ -51,6 +55,13 @@ class SecurityPolicyTest(unittest.TestCase):
         result = subprocess.run([sys.executable, "-I", POLICY, self.path, "--version", version, *arguments],
                                 capture_output=True, text=True)
         return result.returncode, result.stdout
+
+    def run_key_check(self, text, key, *extra):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        result = subprocess.run([sys.executable, "-I", POLICY, self.path, "--release-key", key, *extra],
+                                capture_output=True, text=True)
+        return result.returncode, result.stdout + result.stderr
 
     def test_current_line_marked_supported_passes(self):
         rows = [("00.87.x", "supported"), ("00.86.x", "critical fixes only, until 1 April 2027"),
@@ -155,6 +166,69 @@ class SecurityPolicyTest(unittest.TestCase):
     def test_malformed_version_fails(self):
         status, output = self.run_check(policy([("00.87.x", "supported")]), "latest")
         self.assertEqual(1, status, output)
+
+    # --- release key (SA42) ---------------------------------------------------------------------
+
+    def test_fingerprint_in_the_grouping_gpg_prints_passes(self):
+        text = f"Fingerprint of the release signing key:\n\n- `{GROUPED_KEY}` (RSA 2048)\n"
+        for key in (RELEASE_KEY, RELEASE_KEY.lower(), GROUPED_KEY):
+            with self.subTest(key=key):
+                status, output = self.run_key_check(text, key)
+                self.assertEqual(0, status, output)
+                self.assertIn(f"names the release key {RELEASE_KEY}", output)
+
+    def test_contiguous_fingerprint_passes(self):
+        status, output = self.run_key_check(f"Key: `{RELEASE_KEY.lower()}`.\n", RELEASE_KEY)
+        self.assertEqual(0, status, output)
+
+    def test_document_naming_another_key_fails(self):
+        # The pinned key changed, the document was left on the old one (or the other way round).
+        status, output = self.run_key_check(f"- `{GROUPED_OTHER_KEY}`\n", RELEASE_KEY)
+        self.assertEqual(1, status, output)
+        self.assertIn(f"does not name the pinned release key {RELEASE_KEY}", output)
+
+    def test_document_naming_both_keys_during_a_change_of_keys_passes(self):
+        text = f"New key: `{GROUPED_KEY}`.\n\nPrevious key, still valid: `{GROUPED_OTHER_KEY}`.\n"
+        status, output = self.run_key_check(text, RELEASE_KEY)
+        self.assertEqual(0, status, output)
+
+    def test_fingerprint_only_inside_a_fenced_block_fails(self):
+        text = f"See below.\n\n```bash\ngpg --recv-keys {RELEASE_KEY}\n```\n"
+        status, output = self.run_key_check(text, RELEASE_KEY)
+        self.assertEqual(1, status, output)
+
+    def test_longer_hex_run_does_not_count_as_the_fingerprint(self):
+        # A run that merely contains the fingerprint is a different value.
+        status, output = self.run_key_check(f"Digest: `{RELEASE_KEY}ABCD`\n", RELEASE_KEY)
+        self.assertEqual(1, status, output)
+        status, output = self.run_key_check(f"Digest: `ABCD {GROUPED_KEY}`\n", RELEASE_KEY)
+        self.assertEqual(1, status, output)
+
+    def test_fingerprint_with_one_group_missing_fails(self):
+        shortened = GROUPED_KEY.rsplit(" ", 1)[0]
+        status, output = self.run_key_check(f"- `{shortened}`\n", RELEASE_KEY)
+        self.assertEqual(1, status, output)
+
+    def test_key_check_together_with_the_policy(self):
+        text = policy([("00.87.x", "supported")]) + f"## Verifying a release\n\n- `{GROUPED_KEY}`\n"
+        status, output = self.run_key_check(text, RELEASE_KEY, "--version", "00.87.00")
+        self.assertEqual(0, status, output)
+        status, output = self.run_key_check(policy([("00.87.x", "supported")]), RELEASE_KEY,
+                                            "--version", "00.87.00")
+        self.assertEqual(1, status, output)
+        self.assertIn("does not name the pinned release key", output)
+
+    def test_malformed_release_key_is_a_usage_error(self):
+        for key in ("", "4CCC", RELEASE_KEY[:-1], RELEASE_KEY[:-1] + "G"):
+            with self.subTest(key=key):
+                status, output = self.run_key_check(f"- `{GROUPED_KEY}`\n", key)
+                self.assertEqual(2, status, output)
+
+    def test_neither_version_nor_release_key_is_a_usage_error(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(f"- `{GROUPED_KEY}`\n")
+        result = subprocess.run([sys.executable, "-I", POLICY, self.path], capture_output=True, text=True)
+        self.assertEqual(2, result.returncode, result.stderr)
 
 
 if __name__ == "__main__":
