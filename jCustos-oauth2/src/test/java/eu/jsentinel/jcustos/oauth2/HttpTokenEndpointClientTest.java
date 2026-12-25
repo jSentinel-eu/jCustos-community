@@ -62,7 +62,9 @@ import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -146,6 +148,22 @@ class HttpTokenEndpointClientTest {
     assertEquals(null, capturedAuth.get(), "no Authorization header for client_secret_post");
     assertTrue(capturedBody.get().contains("client_id=svc"));
     assertTrue(capturedBody.get().contains("client_secret=s3cr3t"));
+  }
+
+  @Test
+  @DisplayName("ER54: an issued refresh_token arrives as a SecretValue, and its absence as empty")
+  void refreshTokenIsTyped() {
+    responseBody = "{\"access_token\":\"AT-3\",\"token_type\":\"Bearer\",\"refresh_token\":\"RT-3\"}";
+    TokenResponse issued = client(new ClientAuthentication.NoneAuthentication("svc"))
+        .refresh(SecretValue.ofString("RT-2")).toOptional().orElseThrow();
+    SecretValue refresh = issued.refreshToken().orElseThrow();
+    assertArrayEquals("RT-3".toCharArray(), refresh.asChars());
+    assertFalse(issued.toString().contains("RT-3"), "the refresh token stays masked");
+
+    responseBody = "{\"access_token\":\"AT-4\",\"token_type\":\"Bearer\"}";
+    TokenResponse withoutRefresh = client(new ClientAuthentication.NoneAuthentication("svc"))
+        .refresh(SecretValue.ofString("RT-3")).toOptional().orElseThrow();
+    assertTrue(withoutRefresh.refreshToken().isEmpty());
   }
 
   @Test

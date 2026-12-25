@@ -10,10 +10,12 @@
  */
 package eu.jsentinel.jcustos.propagation.oidc.strategy;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.OutboundCall;
 import eu.jsentinel.jcustos.credential.propagation.OutboundTokenStrategy;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 import eu.jsentinel.jcustos.oauth2.api.ClientAuthentication;
 import eu.jsentinel.jcustos.oauth2.http.OAuth2FormPost;
@@ -38,6 +40,11 @@ import java.util.Optional;
  * client; since 00.84.00 the request goes through the shared
  * {@link OAuth2FormPost} of {@code jCustos-core} (JS-SEC-098).
  *
+ * <p>Since 00.87.00 the client authentication is passed as a {@link ClientAuthentication}, so
+ * the secret is a {@link SecretValue} from the start (ER54, CWE-316); the constructors that
+ * take the secret as a {@code String} are deprecated. The convenience factory uses an HTTP
+ * client with a connect timeout that follows no redirects.
+ *
  * @since 00.74.00
  */
 public final class ClientCredentialsStrategy implements OutboundTokenStrategy, HasLogger {
@@ -56,20 +63,92 @@ public final class ClientCredentialsStrategy implements OutboundTokenStrategy, H
   private final TokenExchangeCache cache;
   private final String name;
 
+  /**
+   * A strategy with the default HTTP client (connect timeout, no redirects) and an in-memory
+   * cache, registered under {@link #NAME}.
+   *
+   * @param tokenEndpoint        the token endpoint; https, or loopback http with
+   *                             {@code -Djcustos.dev=true}
+   * @param clientAuthentication how the service authenticates to the token endpoint, for
+   *                             instance {@code client_secret_post} with a {@link SecretValue}
+   * @return the strategy
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static ClientCredentialsStrategy forClient(URI tokenEndpoint,
+                                                    ClientAuthentication clientAuthentication) {
+    return new ClientCredentialsStrategy(tokenEndpoint, clientAuthentication,
+        BoundedTokenHttp.defaultClient(), new InMemoryTokenExchangeCache(), NAME);
+  }
+
+  /**
+   * A strategy with the default HTTP client (connect timeout, no redirects) and an in-memory
+   * cache, registered under {@link #NAME}.
+   *
+   * @param tokenEndpoint the token endpoint
+   * @param clientId      the client id
+   * @param clientSecret  the client secret, {@code null} for a public client
+   * @return the strategy
+   * @deprecated since 00.87.00 (ER54, CWE-316): the secret arrives as a {@code String}, which
+   *     cannot be zeroed. Use {@link #forClient(URI, ClientAuthentication)} with
+   *     {@code new ClientAuthentication.ClientSecretPost(clientId, secret)}.
+   */
+  @Deprecated(since = "00.87.00")
   public static ClientCredentialsStrategy forClient(URI tokenEndpoint,
                                                     String clientId,
                                                     String clientSecret) {
-    return new ClientCredentialsStrategy(tokenEndpoint, clientId, clientSecret,
-        HttpClient.newHttpClient(), new InMemoryTokenExchangeCache(), NAME);
+    return new ClientCredentialsStrategy(tokenEndpoint, clientId,
+        BoundedTokenHttp.clientAuthentication(clientId, clientSecret),
+        BoundedTokenHttp.defaultClient(), new InMemoryTokenExchangeCache(), NAME);
   }
 
+  /**
+   * A strategy with its own HTTP client and cache.
+   *
+   * @param tokenEndpoint        the token endpoint; https, or loopback http with
+   *                             {@code -Djcustos.dev=true}
+   * @param clientAuthentication how the service authenticates to the token endpoint; any
+   *                             {@link ClientAuthentication} that the shared
+   *                             {@link OAuth2FormPost} applies
+   * @param http                 the HTTP client
+   * @param cache                the token cache
+   * @param name                 the lookup key, {@link #NAME} when {@code null} or empty
+   * @since 00.87.00, experimental ({@code @ExperimentalJCustosApi} does not apply to constructors)
+   */
+  public ClientCredentialsStrategy(URI tokenEndpoint, ClientAuthentication clientAuthentication,
+                                   HttpClient http, TokenExchangeCache cache, String name) {
+    this(tokenEndpoint, clientAuthentication == null ? null : clientAuthentication.clientId(),
+        BoundedTokenHttp.required(clientAuthentication), http, cache, name);
+  }
+
+  /**
+   * A strategy with its own HTTP client and cache.
+   *
+   * @param tokenEndpoint the token endpoint
+   * @param clientId      the client id
+   * @param clientSecret  the client secret, {@code null} for a public client
+   * @param http          the HTTP client
+   * @param cache         the token cache
+   * @param name          the lookup key
+   * @deprecated since 00.87.00 (ER54, CWE-316): the secret arrives as a {@code String}, which
+   *     cannot be zeroed. Use
+   *     {@link #ClientCredentialsStrategy(URI, ClientAuthentication, HttpClient, TokenExchangeCache, String)}.
+   */
+  @Deprecated(since = "00.87.00")
   public ClientCredentialsStrategy(URI tokenEndpoint, String clientId, String clientSecret,
                                    HttpClient http, TokenExchangeCache cache, String name) {
+    this(tokenEndpoint, clientId, BoundedTokenHttp.clientAuthentication(clientId, clientSecret),
+        http, cache, name);
+  }
+
+  private ClientCredentialsStrategy(URI tokenEndpoint, String clientId,
+                                    Optional<ClientAuthentication> clientAuth,
+                                    HttpClient http, TokenExchangeCache cache, String name) {
     if (tokenEndpoint == null) throw new IllegalArgumentException("tokenEndpoint");
     // JS-SEC-098: the one https rule of jCustos (loopback http only with -Djcustos.dev=true).
     this.tokenEndpoint = EndpointSecurity.requireHttps(tokenEndpoint, CODE);
     this.clientId = clientId;
-    this.clientAuth = BoundedTokenHttp.clientAuthentication(clientId, clientSecret);
+    this.clientAuth = clientAuth;
     this.http = http;
     this.cache = cache;
     this.name = (name == null || name.isEmpty()) ? NAME : name;

@@ -54,6 +54,37 @@ final class BoundedTokenHttp {
   }
 
   /**
+   * The HTTP client of the strategies' convenience constructors (ER54). Up to 00.86.00 they used
+   * {@code HttpClient.newHttpClient()}, which has no connect timeout: the request timeout of
+   * {@link OAuth2FormPost} bounds the exchange, but a connection attempt to an unreachable token
+   * endpoint was left to the operating system. This client gives up connecting after
+   * {@link OAuth2FormPost#TIMEOUT} and never follows a redirect, so the client secret of a
+   * {@code client_secret_post} form cannot be replayed to another host.
+   *
+   * @return a new client with a connect timeout and redirects off
+   */
+  static HttpClient defaultClient() {
+    return HttpClient.newBuilder()
+        .connectTimeout(OAuth2FormPost.TIMEOUT)
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .build();
+  }
+
+  /**
+   * The client authentication of a strategy built with a {@link ClientAuthentication}.
+   *
+   * @param clientAuthentication the authentication, not {@code null}
+   * @return the authentication
+   * @throws IllegalArgumentException when {@code clientAuthentication} is {@code null}
+   */
+  static Optional<ClientAuthentication> required(ClientAuthentication clientAuthentication) {
+    if (clientAuthentication == null) {
+      throw new IllegalArgumentException("clientAuthentication");
+    }
+    return Optional.of(clientAuthentication);
+  }
+
+  /**
    * The client authentication the strategies' constructor arguments describe:
    * {@code client_secret_post} with id and secret, a public client with an id only, none
    * without an id.

@@ -42,15 +42,16 @@ package eu.jsentinel.jcustos.oauth2;
  */
 
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
 import eu.jsentinel.jcustos.oauth2.api.RefreshTokenFamilyStore;
 import eu.jsentinel.jcustos.oauth2.api.TokenEndpointClient;
 import eu.jsentinel.jcustos.oauth2.api.TokenResponse;
 
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
@@ -93,13 +94,7 @@ public final class RefreshTokenRotator {
   public Result<TokenResponse, OAuth2Error> rotate(String familyId, SecretValue presentedRefreshToken) {
     Objects.requireNonNull(familyId, "familyId");
     Objects.requireNonNull(presentedRefreshToken, "presentedRefreshToken");
-    byte[] presentedBytes = presentedRefreshToken.asUtf8Bytes();
-    String presentedHash;
-    try {
-      presentedHash = sha256Hex(presentedBytes);
-    } finally {
-      java.util.Arrays.fill(presentedBytes, (byte) 0);
-    }
+    String presentedHash = sha256Hex(presentedRefreshToken);
 
     // R-EXIT-1: detect a replayed (already-rotated) token BEFORE forwarding it to
     // the AS. A correctly-rotating AS rejects a replayed token, so gating the
@@ -119,8 +114,10 @@ public final class RefreshTokenRotator {
     }
 
     TokenResponse tokens = success.get();
+    // ER54 (CWE-316): the new refresh token stays a SecretValue the caller owns; only the
+    // temporary UTF-8 copy hashed here is zeroed.
     String newHash = tokens.refreshToken()
-        .map(rt -> sha256Hex(rt.getBytes(StandardCharsets.UTF_8)))
+        .map(RefreshTokenRotator::sha256Hex)
         .orElse(presentedHash);
 
     RefreshTokenFamilyStore.RotationResult rotation =
@@ -131,9 +128,47 @@ public final class RefreshTokenRotator {
     return Result.success(tokens);
   }
 
-  /** Registers the initial refresh token of a freshly-issued family. */
+  /**
+   * Registers the initial refresh token of a freshly-issued family. Only its SHA-256 hash is
+   * recorded; the temporary UTF-8 copy of the token is zeroed, the {@link SecretValue} itself
+   * stays the caller's and is not destroyed.
+   *
+   * @param familyId          the token-family identifier (e.g. the subject id)
+   * @param refreshTokenValue the refresh token the authorization server issued first, for
+   *                          instance {@code TokenResponse.refreshToken()} of the code exchange
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public void registerInitial(String familyId, SecretValue refreshTokenValue) {
+    Objects.requireNonNull(familyId, "familyId");
+    Objects.requireNonNull(refreshTokenValue, "refreshTokenValue");
+    familyStore.recordIssued(familyId, sha256Hex(refreshTokenValue));
+  }
+
+  /**
+   * Registers the initial refresh token of a freshly-issued family.
+   *
+   * @param familyId          the token-family identifier (e.g. the subject id)
+   * @param refreshTokenValue the refresh token as a {@code String}
+   * @deprecated since 00.87.00 (ER54, CWE-316): a {@code String} cannot be zeroed. Use
+   *     {@link #registerInitial(String, SecretValue)}; this overload delegates to it.
+   */
+  @Deprecated(since = "00.87.00")
   public void registerInitial(String familyId, String refreshTokenValue) {
-    familyStore.recordIssued(familyId, sha256Hex(refreshTokenValue.getBytes(StandardCharsets.UTF_8)));
+    Objects.requireNonNull(refreshTokenValue, "refreshTokenValue");
+    try (SecretValue secret = SecretValue.ofString(refreshTokenValue)) {
+      registerInitial(familyId, secret);
+    }
+  }
+
+  /** The SHA-256 hash of {@code secret}; the UTF-8 copy it is computed from is zeroed. */
+  private static String sha256Hex(SecretValue secret) {
+    byte[] bytes = secret.asUtf8Bytes();
+    try {
+      return sha256Hex(bytes);
+    } finally {
+      Arrays.fill(bytes, (byte) 0);
+    }
   }
 
   private static String sha256Hex(byte[] bytes) {

@@ -27,6 +27,7 @@ import eu.jsentinel.jcustos.oauth2.api.TokenResponse;
 
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -41,6 +42,12 @@ import java.util.function.Consumer;
  */
 public final class DeviceCodeDemo {
 
+  /**
+   * How long the demo waits for a connection to the authorization server (ER54). Without it a
+   * connection attempt to an unreachable host would only end when the operating system gives up.
+   */
+  static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+
   private final HttpDeviceAuthorizationClient deviceClient;
   private final DeviceTokenPoller poller;
   private final Consumer<String> instructions;
@@ -50,12 +57,24 @@ public final class DeviceCodeDemo {
       Set<String> scopes, Consumer<String> instructions) {
     ClientAuthentication auth = new ClientAuthentication.NoneAuthentication(
         Objects.requireNonNull(clientId, "clientId"));
-    HttpClient http = HttpClient.newHttpClient();
+    HttpClient http = httpClient();
     this.deviceClient = new HttpDeviceAuthorizationClient(http, deviceAuthorizationEndpoint, auth);
     this.poller = new DeviceTokenPoller(
         new HttpTokenEndpointClient(tokenEndpoint, auth, http));
     this.scopes = Set.copyOf(Objects.requireNonNull(scopes, "scopes"));
     this.instructions = Objects.requireNonNull(instructions, "instructions");
+  }
+
+  /**
+   * The demo's HTTP client: a connect timeout of {@link #CONNECT_TIMEOUT}, no redirects.
+   *
+   * @return a new client
+   */
+  static HttpClient httpClient() {
+    return HttpClient.newBuilder()
+        .connectTimeout(CONNECT_TIMEOUT)
+        .followRedirects(HttpClient.Redirect.NEVER)
+        .build();
   }
 
   /**

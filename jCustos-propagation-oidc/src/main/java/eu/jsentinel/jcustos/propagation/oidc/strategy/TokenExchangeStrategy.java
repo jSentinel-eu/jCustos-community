@@ -14,6 +14,7 @@ import eu.jsentinel.jcustos.credential.propagation.HeaderValue;
 import eu.jsentinel.jcustos.credential.propagation.OutboundCall;
 import eu.jsentinel.jcustos.credential.propagation.OutboundTokenStrategy;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 import eu.jsentinel.jcustos.oauth2.api.ClientAuthentication;
 import eu.jsentinel.jcustos.oauth2.http.OAuth2FormPost;
@@ -45,6 +46,11 @@ import java.util.Optional;
  * <p>Hard-fails on 4xx / 5xx via {@link JCustosPropagationException}
  * — there is no silent fallback to the no-header path.
  *
+ * <p>Since 00.87.00 the client authentication is passed as a {@link ClientAuthentication}, so
+ * the secret is a {@link SecretValue} from the start (ER54, CWE-316); the constructors that
+ * take the secret as a {@code String} are deprecated. The convenience constructors use an HTTP
+ * client with a connect timeout that follows no redirects.
+ *
  * @since 00.74.00
  */
 public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLogger {
@@ -61,18 +67,79 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
   private final HttpClient http;
   private final TokenExchangeCache cache;
 
-  /** Convenience: default {@link HttpClient} + {@link InMemoryTokenExchangeCache}. */
-  public TokenExchangeStrategy(URI tokenEndpoint, String clientId, String clientSecret) {
-    this(tokenEndpoint, clientId, clientSecret, HttpClient.newHttpClient(),
+  /**
+   * Convenience: the default HTTP client (connect timeout, no redirects) and an
+   * {@link InMemoryTokenExchangeCache}.
+   *
+   * @param tokenEndpoint        the token endpoint; https, or loopback http with
+   *                             {@code -Djcustos.dev=true}
+   * @param clientAuthentication how the client authenticates to the token endpoint, for
+   *                             instance {@code client_secret_post} with a {@link SecretValue}
+   * @since 00.87.00, experimental ({@code @ExperimentalJCustosApi} does not apply to constructors)
+   */
+  public TokenExchangeStrategy(URI tokenEndpoint, ClientAuthentication clientAuthentication) {
+    this(tokenEndpoint, clientAuthentication, BoundedTokenHttp.defaultClient(),
         new InMemoryTokenExchangeCache());
   }
 
+  /**
+   * A strategy with its own HTTP client and cache.
+   *
+   * @param tokenEndpoint        the token endpoint; https, or loopback http with
+   *                             {@code -Djcustos.dev=true}
+   * @param clientAuthentication how the client authenticates to the token endpoint; any
+   *                             {@link ClientAuthentication} that the shared
+   *                             {@link OAuth2FormPost} applies
+   * @param http                 the HTTP client
+   * @param cache                the token cache
+   * @since 00.87.00, experimental ({@code @ExperimentalJCustosApi} does not apply to constructors)
+   */
+  public TokenExchangeStrategy(URI tokenEndpoint, ClientAuthentication clientAuthentication,
+                               HttpClient http, TokenExchangeCache cache) {
+    this(tokenEndpoint, BoundedTokenHttp.required(clientAuthentication), http, cache);
+  }
+
+  /**
+   * Convenience: the default HTTP client (connect timeout, no redirects) and an
+   * {@link InMemoryTokenExchangeCache}.
+   *
+   * @param tokenEndpoint the token endpoint
+   * @param clientId      the client id, {@code null} for no client authentication
+   * @param clientSecret  the client secret, {@code null} for a public client
+   * @deprecated since 00.87.00 (ER54, CWE-316): the secret arrives as a {@code String}, which
+   *     cannot be zeroed. Use {@link #TokenExchangeStrategy(URI, ClientAuthentication)} with
+   *     {@code new ClientAuthentication.ClientSecretPost(clientId, secret)}.
+   */
+  @Deprecated(since = "00.87.00")
+  public TokenExchangeStrategy(URI tokenEndpoint, String clientId, String clientSecret) {
+    this(tokenEndpoint, BoundedTokenHttp.clientAuthentication(clientId, clientSecret),
+        BoundedTokenHttp.defaultClient(), new InMemoryTokenExchangeCache());
+  }
+
+  /**
+   * A strategy with its own HTTP client and cache.
+   *
+   * @param tokenEndpoint the token endpoint
+   * @param clientId      the client id, {@code null} for no client authentication
+   * @param clientSecret  the client secret, {@code null} for a public client
+   * @param http          the HTTP client
+   * @param cache         the token cache
+   * @deprecated since 00.87.00 (ER54, CWE-316): the secret arrives as a {@code String}, which
+   *     cannot be zeroed. Use
+   *     {@link #TokenExchangeStrategy(URI, ClientAuthentication, HttpClient, TokenExchangeCache)}.
+   */
+  @Deprecated(since = "00.87.00")
   public TokenExchangeStrategy(URI tokenEndpoint, String clientId, String clientSecret,
                                HttpClient http, TokenExchangeCache cache) {
+    this(tokenEndpoint, BoundedTokenHttp.clientAuthentication(clientId, clientSecret), http, cache);
+  }
+
+  private TokenExchangeStrategy(URI tokenEndpoint, Optional<ClientAuthentication> clientAuth,
+                                HttpClient http, TokenExchangeCache cache) {
     if (tokenEndpoint == null) throw new IllegalArgumentException("tokenEndpoint");
     // JS-SEC-098: the one https rule of jCustos (loopback http only with -Djcustos.dev=true).
     this.tokenEndpoint = EndpointSecurity.requireHttps(tokenEndpoint, CODE);
-    this.clientAuth = BoundedTokenHttp.clientAuthentication(clientId, clientSecret);
+    this.clientAuth = clientAuth;
     this.http = http;
     this.cache = cache;
   }

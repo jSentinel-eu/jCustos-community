@@ -34,11 +34,13 @@ import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -360,6 +362,17 @@ class OidcClientAuthSkillTemplateTest {
       ClientAuthentication.NoneAuthentication none =
           assertInstanceOf(ClientAuthentication.NoneAuthentication.class, auth);
       assertEquals(CLIENT_ID, none.clientId());
+    }
+
+    @Test
+    @DisplayName("ER54: the shared HTTP client of OidcClients has a connect timeout and follows no redirect")
+    void httpClient_hasConnectTimeout() throws Exception {
+      Class<?> clients = Class.forName(BASE_PACKAGE + ".security.oidc.OidcClients", true, loader);
+      Field field = clients.getDeclaredField("HTTP");
+      field.setAccessible(true);
+      HttpClient http = (HttpClient) field.get(null);
+      assertTrue(http.connectTimeout().isPresent(), "the rendered client must bound the connect");
+      assertEquals(HttpClient.Redirect.NEVER, http.followRedirects());
     }
   }
 

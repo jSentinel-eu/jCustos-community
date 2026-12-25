@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.oauth2.api;
 
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -69,7 +70,7 @@ class OAuth2ApiTest {
   @DisplayName("TokenResponse.toString masks access/refresh/id tokens")
   void tokenResponseMasking() {
     TokenResponse tr = new TokenResponse(
-        "AT-secret", Optional.of("RT-secret"), Optional.of("ID-secret"),
+        "AT-secret", Optional.of(SecretValue.ofString("RT-secret")), Optional.of("ID-secret"),
         "Bearer", Optional.of(Instant.parse("2026-06-26T12:00:00Z")), Set.of("openid"));
     String s = tr.toString();
     assertFalse(s.contains("AT-secret"));

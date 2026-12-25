@@ -172,7 +172,9 @@ public final class HttpTokenEndpointClient implements TokenEndpointClient {
     String tokenType = OAuth2Json.string(json, "token_type").orElse("Bearer");
     Optional<Instant> expiresAt = OAuth2Json.longValue(json, "expires_in")
         .map(seconds -> clock.get().plusSeconds(seconds));
-    Optional<String> refreshToken = OAuth2Json.string(json, "refresh_token");
+    // ER54 (CWE-316): the refresh token leaves this client as a SecretValue the caller can zero.
+    Optional<SecretValue> refreshToken = OAuth2Json.string(json, "refresh_token")
+        .map(SecretValue::ofString);
     Optional<String> idToken = OAuth2Json.string(json, "id_token");
     Set<String> scopes = OAuth2Json.string(json, "scope")
         .map(OAuth2Json::parseScopes)

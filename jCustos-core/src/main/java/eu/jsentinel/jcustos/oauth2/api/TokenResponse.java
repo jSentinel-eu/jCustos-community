@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.oauth2.api;
 
+import eu.jsentinel.jcustos.credential.secret.SecretValue;
+
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
@@ -29,8 +31,14 @@ import java.util.Set;
  * {@code access_token} / {@code refresh_token} / {@code id_token} values so they
  * never leak into a log line.
  *
+ * <p>Since 00.87.00 the refresh token is a {@link SecretValue} (ER54, CWE-316): it is the
+ * long-lived credential of the response, the one a caller keeps and presents again, so it is
+ * held in the same type as a client secret and can be zeroed with {@link SecretValue#destroy()}
+ * once it is no longer needed. Up to 00.86.00 it was an {@code Optional<String>}. The ID token
+ * stays a {@code String}: it is a JWT that goes straight to the ID-token validator.
+ *
  * @param accessToken  the bearer access token (opaque or JWT)
- * @param refreshToken the refresh token, if issued
+ * @param refreshToken the refresh token, if issued; the caller owns it
  * @param idToken      the OIDC ID token, if present (unvalidated in V00.77)
  * @param tokenType    the token type (almost always {@code "Bearer"})
  * @param expiresAt    absolute access-token expiry, if {@code expires_in} was present
@@ -39,7 +47,7 @@ import java.util.Set;
  */
 public record TokenResponse(
     String accessToken,
-    Optional<String> refreshToken,
+    Optional<SecretValue> refreshToken,
     Optional<String> idToken,
     String tokenType,
     Optional<Instant> expiresAt,

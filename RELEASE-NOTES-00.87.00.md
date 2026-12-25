@@ -128,6 +128,16 @@ deploy.
 | `PropagationDiagnosticContributor` (`jCustos-propagation`) | Reports the same ambiguity as `propagation/credential-store-ambiguous`, naming the implementations, instead of the generic `propagation/rule-failed`. |
 | Tests | `PropagationAmbiguousStoreTest` (`jCustos-dx`) registers two real stores through a `META-INF/services` directory on a context class loader and runs the shared configuration pass: `STRICT` refuses the start with the ERROR as its only error, the other modes start with the WARNING and set no store, an explicit store is not reported in any mode, and a single registration stays the `spi-default`. `RestPropagationAmbiguousStoreTest` (`jCustos-dx-rest`) adds one store next to the REST adapter's own registration and drives `RestSecurity.bootstrap()`. `PropagationDiagnosticContributorTest` covers the contributor with two registrations. |
 
+### Refresh tokens and client secrets of the OIDC clients are typed secrets (ER54, decision ER54-D1)
+
+| Area | Change |
+|---|---|
+| `TokenResponse.refreshToken()` (CWE-316, breaking) | Returns `Optional<SecretValue>` instead of `Optional<String>` (ER54-D1, option a). The refresh token is the long-lived credential of a token response; it is now held in the type of a client secret and can be zeroed with `destroy()` once the caller no longer needs it. `HttpTokenEndpointClient` and with it `DeviceTokenPoller` and `HttpAuthorizationCodeFlow` fill it as a `SecretValue`; the ID token stays a `String`, as it goes straight to the ID-token validator. `toString()` still masks all three tokens. |
+| `RefreshTokenRotator` | `registerInitial(String, SecretValue)` is new (experimental); the `String` overload is deprecated and delegates to it. Both the presented and the newly issued token are hashed from a UTF-8 copy that is zeroed afterwards; the `SecretValue` the caller passes in or receives is not destroyed. |
+| `ClientCredentialsStrategy`, `TokenExchangeStrategy` (`jCustos-propagation-oidc`) | New constructors and `ClientCredentialsStrategy.forClient(URI, ClientAuthentication)` (experimental) take the client authentication as a `ClientAuthentication`, so the secret is a `SecretValue` from the start, and every authentication of the shared form-POST applies: `client_secret_post`, `client_secret_basic`, `client_secret_jwt`, `private_key_jwt` or a public client. The constructors with a `String` secret are deprecated and keep working. |
+| Default HTTP clients (CWE-400) | The convenience constructors of both strategies, the deprecated ones included, use an HTTP client with a connect timeout of 10 seconds (`OAuth2FormPost.TIMEOUT`) that follows no redirect; until now `HttpClient.newHttpClient()` left the connection attempt to an unreachable token endpoint to the operating system. The same applies to `DeviceCodeDemo` (`demo-standalone`) and to the `OidcClients` template of the skill `jcustos-vaadin-oidc`. |
+| Tests | `StrategyClientAuthenticationTest` (`jCustos-propagation-oidc`) runs both strategies built with a `SecretValue` against a real JDK `HttpServer` on loopback and checks the `client_secret_post` body, the `client_secret_basic` header, the cache key and the connect timeout of every convenience constructor. `RefreshTokenRotatorTest` rotates with the returned `SecretValue` and with a `registerInitial(String, SecretValue)` registration through a replay round against the real `InMemoryRefreshTokenFamilyStore`; `HttpTokenEndpointClientTest` checks the typed refresh token; `DeviceCodeDemoTest` and `OidcClientAuthSkillTemplateTest` check the connect timeout of the demo and of the rendered template. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -152,6 +162,7 @@ maintainer's confirmation:
 | ER48-D1 (`75f78af8`) | May the default of `RestResponse.header` be dropped in the minor 00.87.00 as a breaking change? | (a) Yes, `header` is abstract; checked when the adapter is compiled, an older binary fails with `AbstractMethodError` |
 | ER53-D1 (`bdb31682`) | Does `EntraProfile.RolesMapper` offer an opt-in for the former flat merging of `roles`, `wids` and `groups`? | (a) No; app roles stay unqualified, directory roles and groups are namespaced `wid:` and `group:` |
 | ER50-D1 (`dd55be2f`) | With which severity does the DX bootstrap report several registered `TokenCredentialStore` implementations? | (a) WARNING, ERROR in `STRICT`, like `propagation/missing-credential-store`; the calls that need the store fail closed |
+| ER54-D1 (`510a4605`) | How is `TokenResponse.refreshToken()` typed, although `TokenResponse` is stable API since 00.83.00? | (a) `Optional<SecretValue>` as the record component, a breaking change with a migration note |
 
 ## Upgrading
 
@@ -318,3 +329,20 @@ deploying, check:
   `demo-jcustos-vaadin-rest-client` does, or keep only one adapter's registration. Code that
   matched `propagation/rule-failed` in the diagnostic report for this case must match
   `propagation/credential-store-ambiguous`. The public signatures are unchanged.
+- **Typed refresh token (ER54), breaking API change.** `TokenResponse.refreshToken()` returns
+  `Optional<SecretValue>` instead of `Optional<String>`, and the canonical constructor of
+  `TokenResponse` takes an `Optional<SecretValue>`. Code that reads the refresh token no longer
+  compiles; read it with `asChars()` and zero the array after use, pass the `SecretValue` on as it
+  is (`TokenEndpointClient.refresh`, `RefreshTokenRotator.rotate` and
+  `RefreshTokenRotator.registerInitial(String, SecretValue)` take one), and call `destroy()` once
+  the token is no longer needed. Where a `String` is unavoidable, for example to store the token,
+  use `new String(secret.asChars())`. Code that builds a `TokenResponse` itself, typically a test,
+  wraps the value with `SecretValue.ofString(...)`. The erased signatures are unchanged, so code
+  compiled against 00.86.00 still links, but fails with `ClassCastException` where it takes a
+  `String` out of the `Optional`: recompile it. Deprecated, still
+  working: `RefreshTokenRotator.registerInitial(String, String)` and the constructors of
+  `ClientCredentialsStrategy` and `TokenExchangeStrategy` that take the client secret as a
+  `String`; move to the `ClientAuthentication` overloads, for example
+  `ClientCredentialsStrategy.forClient(endpoint, new ClientAuthentication.ClientSecretPost(id, SecretValue.ofChars(secret)))`.
+  The convenience constructors of the two strategies now give up connecting to the token endpoint
+  after 10 seconds; the time bound of the whole exchange is unchanged.

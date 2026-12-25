@@ -26,7 +26,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -96,5 +98,14 @@ class DeviceCodeDemoTest {
     assertTrue(prompt.get().contains("ABCD-EFGH"), "the user_code must be shown to the user");
     assertTrue(prompt.get().contains("https://idp.example/device"), "the verification URI is shown");
     assertTrue(tokenCalls.get() >= 2, "polled through authorization_pending to success");
+  }
+
+  @Test
+  @DisplayName("ER54: the demo's HTTP client gives up connecting after a timeout and follows no redirect")
+  void httpClientHasConnectTimeout() {
+    HttpClient http = DeviceCodeDemo.httpClient();
+
+    assertEquals(Optional.of(DeviceCodeDemo.CONNECT_TIMEOUT), http.connectTimeout());
+    assertEquals(HttpClient.Redirect.NEVER, http.followRedirects());
   }
 }

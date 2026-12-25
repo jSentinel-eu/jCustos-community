@@ -52,7 +52,12 @@ public final class OidcClients {
   public static final String REDIRECT_URI = "{{REDIRECT_URI}}";
   public static final String POST_LOGOUT_URI = "{{POST_LOGOUT_URI}}";
 
-  private static final HttpClient HTTP = HttpClient.newHttpClient();
+  // ER54: a connect timeout, so an unreachable IdP does not hang the first sign-in until the
+  // operating system gives up; redirects stay off, as with HttpClient.newHttpClient().
+  private static final HttpClient HTTP = HttpClient.newBuilder()
+      .connectTimeout(Duration.ofSeconds(10))
+      .followRedirects(HttpClient.Redirect.NEVER)
+      .build();
   private static volatile OidcClients instance;
 
   private final ClientAuthentication clientAuthentication;
