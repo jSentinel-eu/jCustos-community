@@ -315,6 +315,17 @@ deploy.
 | Not in this release (ER47-D1, option b) | Splitting `AbstractJCustosBootstrap` into one package-private `XConfigurationApplier` per configuration pass, the second part of ER47, follows as an item of its own. It changes no behaviour; the source of the drift is removed by the gate table. The findings that only an adapter emits keep their codes as constants of that adapter and are not yet in `FindingCode`. |
 | Tests | `FindingCodeGateTableTest` iterates every `FindingCode` constant and checks its wire code and its severity in every mode, and that of its milder form, against a table written out by hand; it also checks that every code is unique and that no milder form is graver. `GateClassTest` pins the table of the gate classes, `ServiceSourceTest` the source strings and their detail separators. `FindingCodeEmissionTest` runs real configuration passes in every mode and finds each emitted finding with the severity of its `FindingCode`. `BootstrapGateLiteralScanTest` scans the production sources of `jCustos-dx`, `jCustos-dx-rest`, `jCustos-dx-vaadin` and `jCustos-dx-standalone`: no `bootstrap-...` source literal outside `ServiceSource`, no switch over the mode outside `GateClass`, and no severity chosen by a ternary. Without the change the scan finds the literals and the copied switches, and the table tests do not compile. The existing bootstrap tests of the four modules pass unchanged. |
 
+### Password-policy outcomes, response status and endpoint codes follow the standing rules (ER40)
+
+| Area | Change |
+|---|---|
+| `PasswordPolicy.PasswordPolicyResult` (breaking) | No longer a record of a `boolean` and a nullable reason, but a sealed interface with two cases: `Ok`, which carries no reason, and `Violation(String reason)`, whose reason is never `null` or blank (the compact constructor throws `NullPointerException` or `IllegalArgumentException`). Until now `ok().reason()` answered `null`, and every caller that showed the reason had to guard against it. The factories `ok()` and `violation(String)` and the predicate `valid()` remain, so policies and callers that only branch on the outcome compile unchanged; a `switch` over the two cases is exhaustive without a `default`. `InitialAdminBootstrapService` takes the reason from the `Violation` it matches and, as before, fails when a policy returns no outcome at all. |
+| `PasswordPolicyResult.Ok`, `PasswordPolicyResult.Violation` (new, experimental) | The two cases as records. |
+| `RestResponse.status(HttpStatus)` (new, experimental, `jCustos-rest`) | A default method that delegates to `status(int)` with `HttpStatus.code()`, so callers pass the constant instead of its code; `null` is refused. Adapters implement `status(int)` as before and need no change, also when compiled against an older version. The handlers of `jCustos-rest`, `jCustos-oauth2-rest`, `jCustos-identity-oidc-rest`, `jCustos-webauthn-rest` and `demo-rest` use it; the status codes they answer are unchanged. |
+| `OAuth2Error.EndpointError`, `JCustosPropagationException` | Keep the status as the raw `int` the endpoint sent: a remote endpoint may answer with any three-digit code, and `HttpStatus.fromCode` throws for a code the enum does not know, which would turn an unusual refusal into an exception on the error path. The Javadoc says so. `knownStatus()` (new, experimental) answers the matching `HttpStatus`, or empty for an unknown code and, for the propagation exception, for a failure before any response (`0`). |
+| Not changed | The named stream loggers (audit and metrics lines) stay as they are; they are not hand-rolled class loggers. The demos and skill templates that show a bootstrap refusal read `InitialAdminCreationResult.PasswordPolicyViolation`, whose shape is unchanged. |
+| Tests | `MinimumLengthPasswordPolicyTest` checks that `ok()` is an `Ok` without a reason component or accessor, that a violation keeps its reason and refuses `null`, empty and blank reasons, that the type permits exactly `Ok` and `Violation`, and drives an exhaustive `switch` without `default` over real policy outcomes. `RestResponseStatusOverloadTest` (`jCustos-rest`) checks that the overload is a default method, that it records `429` through `status(int)` and refuses `null`, and that a throttled answer of `RestThrottleResponses` arrives as `429` with `Retry-After` over a real JDK `HttpServer` on loopback. `OAuth2ApiTest` and `JCustosPropagationExceptionStatusTest` (`jCustos-propagation-oidc`) map known codes and keep `599` and `0` without a typed view. Without the change the tests do not compile. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -661,3 +672,13 @@ deploying, check:
   `AbstractJCustosBootstrap.SOURCE_SPI_REGISTERED` is removed, use
   `ServiceSource.SPI_REGISTERED.value()`. Tooling that matches finding codes keeps working; the
   codes are now listed in `FindingCode`.
+- **`PasswordPolicyResult` is a sealed interface (ER40), breaking API change.** Code that called
+  `reason()` on a `PasswordPolicyResult` no longer compiles: match the `Violation` and read its
+  reason, for example `if (result instanceof PasswordPolicyResult.Violation(String reason))` or
+  a `switch` over `Ok` and `Violation`. The reason of a violation is never `null` any more, so
+  null checks on it can go. A policy that called `violation(null)` or `violation("")` now fails
+  with `NullPointerException` or `IllegalArgumentException`: give it a reason the person who
+  chose the password can act on, without echoing the password. Code that reads the record
+  components through reflection or deconstructs the former record pattern
+  `PasswordPolicyResult(boolean valid, String reason)` has to switch to the two cases. Policies
+  that return `ok()` and `violation(...)` and callers that only use `valid()` see no change.

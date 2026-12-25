@@ -10,6 +10,10 @@
  */
 package eu.jsentinel.jcustos.propagation.oidc.strategy;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.Optional;
 
 /**
  * Hard failure of a V00.74 outbound-token strategy — token endpoint
@@ -37,8 +41,31 @@ public class JCustosPropagationException extends RuntimeException {
     this.httpStatus = httpStatus;
   }
 
-  /** @return HTTP status received from the token endpoint (or 0 if pre-call) */
+  /**
+   * The status is kept as the raw {@code int} the token endpoint sent, not as an
+   * {@link HttpStatus}: a remote endpoint may answer with any three-digit code, including codes
+   * the enum does not know, and {@link HttpStatus#fromCode(int)} throws for those. {@code 0}
+   * marks a failure before any response arrived. Use {@link #knownStatus()} for the typed view.
+   *
+   * @return HTTP status received from the token endpoint (or 0 if pre-call)
+   */
   public int httpStatus() {
     return httpStatus;
+  }
+
+  /**
+   * The status as an {@link HttpStatus}, when there was a response and the enum knows its code.
+   *
+   * @return the matching constant; empty before any response ({@code 0}) and for a code
+   *         {@link HttpStatus} does not define
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<HttpStatus> knownStatus() {
+    try {
+      return Optional.of(HttpStatus.fromCode(httpStatus));
+    } catch (IllegalArgumentException unknownCode) {
+      return Optional.empty();
+    }
   }
 }

@@ -128,9 +128,10 @@ public final class InitialAdminBootstrapService implements HasLogger {
           return new InitialAdminCreationResult.InvalidUsername(
               "username must be 1-64 chars of [A-Za-z0-9._-]");
         }
-        var policyResult = passwordPolicy.validate(command.password());
-        if (!policyResult.valid()) {
-          return new InitialAdminCreationResult.PasswordPolicyViolation(policyResult.reason());
+        var policyResult = Objects.requireNonNull(
+            passwordPolicy.validate(command.password()), "password policy returned no result");
+        if (policyResult instanceof PasswordPolicy.PasswordPolicyResult.Violation(String reason)) {
+          return new InitialAdminCreationResult.PasswordPolicyViolation(reason);
         }
         String passwordHash;
         try {

@@ -406,7 +406,7 @@ public final class RestSecondFactorTokens implements HasLogger {
     response.header(RestHeaders.WWW_AUTHENTICATE,
         HttpStatusDecisionMapper.STEP_UP_SCHEME + " method=\"" + CHALLENGE_METHOD + "\"");
     response.header(HEADER_CONTENT_TYPE, MediaType.APPLICATION_JSON.withCharsetUtf8());
-    response.status(HttpStatus.UNAUTHORIZED.code());
+    response.status(HttpStatus.UNAUTHORIZED);
     response.body(json.toString());
   }
 

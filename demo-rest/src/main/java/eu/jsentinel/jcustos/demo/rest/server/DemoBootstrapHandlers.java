@@ -84,7 +84,7 @@ public final class DemoBootstrapHandlers {
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("bootstrapRequired", snapshot.bootstrapRequired());
     payload.put("mode", snapshot.mode().name());
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 

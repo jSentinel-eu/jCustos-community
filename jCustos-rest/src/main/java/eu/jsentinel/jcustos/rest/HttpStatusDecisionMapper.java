@@ -111,13 +111,13 @@ public final class HttpStatusDecisionMapper implements RestDecisionMapping {
         // JS-SEC-086 (RFC 7235 §3.1): a 401 carries a challenge. Bearer is the REST adapter's
         // credential scheme; filters that know a more specific challenge (SessionStale) set it
         // after the mapper has run.
-        response.status(HttpStatus.UNAUTHORIZED.code());
+        response.status(HttpStatus.UNAUTHORIZED);
         response.header(RestHeaders.WWW_AUTHENTICATE, BEARER_CHALLENGE);
         response.body(errorBodies.bodyFor(decision));
         yield false;
       }
       case AuthorizationDecision.Forbidden(String ignored) -> {
-        response.status(HttpStatus.FORBIDDEN.code());
+        response.status(HttpStatus.FORBIDDEN);
         response.body(errorBodies.bodyFor(decision));
         yield false;
       }
@@ -125,7 +125,7 @@ public final class HttpStatusDecisionMapper implements RestDecisionMapping {
         // RFC 7235 — return 401 with a syntactically-conformant
         // challenge so strict HTTP clients (curl --location, Postman,
         // OWASP tools) accept the response without ad-hoc parsing.
-        response.status(HttpStatus.UNAUTHORIZED.code());
+        response.status(HttpStatus.UNAUTHORIZED);
         response.header(
             RestHeaders.WWW_AUTHENTICATE,
             stepUpChallenge(stepUp.method(), stepUpHints));

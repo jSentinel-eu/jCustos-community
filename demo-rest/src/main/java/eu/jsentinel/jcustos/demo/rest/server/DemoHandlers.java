@@ -561,7 +561,7 @@ public final class DemoHandlers {
     payload.put("id", doc.get().id());
     payload.put("title", doc.get().title());
     payload.put("ownerId", doc.get().ownerId());
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -761,7 +761,7 @@ public final class DemoHandlers {
     payload.put("roles", subject.roles().stream().map(r -> r.value()).sorted().toList());
     payload.put("permissions",
         subject.permissions().stream().map(p -> p.value()).sorted().toList());
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -804,7 +804,7 @@ public final class DemoHandlers {
     payload.put("roles", subject.roles().stream().map(r -> r.value()).sorted().toList());
     payload.put("permissions",
         subject.permissions().stream().map(p -> p.value()).sorted().toList());
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -832,7 +832,7 @@ public final class DemoHandlers {
     payload.put("issuer", jwt.issuer().orElse(null));
     payload.put("subject", jwt.subject().orElse(null));
     payload.put("algorithm", jwt.header().alg());
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -841,7 +841,7 @@ public final class DemoHandlers {
     List<Map<String, Object>> ops = registry.visibleFor(subject).stream()
         .map(DemoHandlers::descriptorToJson)
         .toList();
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("operations", ops)));
   }
 
@@ -851,7 +851,7 @@ public final class DemoHandlers {
     token.ifPresent(tokenStore::revoke);
     user.ifPresent(u -> JCustosServiceResolver.logoutService()
         .logout(SubjectId.of(u.username()), LogoutScope.CurrentSession));
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("status", "logged-out")));
   }
 
@@ -964,7 +964,7 @@ public final class DemoHandlers {
     payload.put("scopes", scopes.stream().map(PermissionName::value).sorted().toList());
     payload.put("createdAt", now.toString());
     payload.put("expiresAt", expiresAt.toString());
-    response.status(HttpStatus.CREATED.code());
+    response.status(HttpStatus.CREATED);
     response.body(DemoJson.encode(payload));
   }
 
@@ -1064,7 +1064,7 @@ public final class DemoHandlers {
       return;
     }
     apiKeyStore.revoke(keyHash, Instant.now(Clock.systemUTC()));
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("keyHash", keyHash, "revoked", true)));
   }
 
@@ -1134,7 +1134,7 @@ public final class DemoHandlers {
       unauthenticated(response, "token-issue-refused");
       return;
     }
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(tokenPairToJson(pair)));
   }
 
@@ -1180,7 +1180,7 @@ public final class DemoHandlers {
       response.header(RestHeaders.WWW_AUTHENTICATE, "TokenRotated");
       return;
     }
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(tokenPairToJson(rotated.get())));
   }
 
@@ -1216,7 +1216,7 @@ public final class DemoHandlers {
       return;
     }
     boolean revoked = tokenService.revoke(refreshToken);
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("revoked", revoked)));
   }
 
@@ -1314,7 +1314,7 @@ public final class DemoHandlers {
         });
       }
     }
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -1366,7 +1366,7 @@ public final class DemoHandlers {
       // Race — became valid then consumed between validate + consume.
       Map<String, Object> payload = new LinkedHashMap<>();
       payload.put("subjectId", consumed.get().subjectId().value());
-      response.status(HttpStatus.OK.code());
+      response.status(HttpStatus.OK);
       response.body(DemoJson.encode(payload));
       return;
     }
@@ -1379,7 +1379,7 @@ public final class DemoHandlers {
     }
     Map<String, Object> payload = new LinkedHashMap<>();
     payload.put("subjectId", consumed.get().subjectId().value());
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -1393,7 +1393,7 @@ public final class DemoHandlers {
    */
   @RequiresAnyPermission({"document:read", "document:create"})
   public void inspectDocuments(RestRequest request, RestResponse response) {
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of(
         "documentCount", documents.list().size(),
         "permissions", List.of("document:read", "document:create"),
@@ -1405,7 +1405,7 @@ public final class DemoHandlers {
     List<Map<String, Object>> docs = documents.list().stream()
         .map(DemoHandlers::documentToJson)
         .toList();
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("documents", docs)));
   }
 
@@ -1431,7 +1431,7 @@ public final class DemoHandlers {
       return;
     }
     DemoDocument created = documents.create(title);
-    response.status(HttpStatus.CREATED.code());
+    response.status(HttpStatus.CREATED);
     response.body(DemoJson.encode(documentToJson(created)));
   }
 
@@ -1454,13 +1454,13 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.NOT_FOUND);
       return;
     }
-    response.status(HttpStatus.NO_CONTENT.code());
+    response.status(HttpStatus.NO_CONTENT);
     response.body("");
   }
 
   @RequiresPermission("admin:access")
   public void adminStatus(RestRequest request, RestResponse response) {
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("status", "ok", "message", "Admin endpoint executed.")));
   }
 
@@ -1473,7 +1473,7 @@ public final class DemoHandlers {
     List<Map<String, Object>> users = userStore.listAll().stream()
         .map(DemoHandlers::userToJson)
         .toList();
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("users", users)));
   }
 
@@ -1534,7 +1534,7 @@ public final class DemoHandlers {
     }
     Map<String, Object> payload = new LinkedHashMap<>(userToJson(updated.get()));
     payload.put("changed", changed);
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(payload));
   }
 
@@ -1656,7 +1656,7 @@ public final class DemoHandlers {
       writeError(response, HttpStatus.CONFLICT);
       return;
     }
-    response.status(HttpStatus.CREATED.code());
+    response.status(HttpStatus.CREATED);
     response.body(DemoJson.encode(userToJson(created)));
   }
 
@@ -1689,7 +1689,7 @@ public final class DemoHandlers {
     if (ownedDocumentStore != null) {
       ownedDocumentStore.removeByOwner(username);
     }
-    response.status(HttpStatus.NO_CONTENT.code());
+    response.status(HttpStatus.NO_CONTENT);
     response.body("");
   }
 
@@ -1729,7 +1729,7 @@ public final class DemoHandlers {
       events.add(auditEventToJson(filtered.get(i)));
     }
 
-    response.status(HttpStatus.OK.code());
+    response.status(HttpStatus.OK);
     response.body(DemoJson.encode(Map.of("events", events)));
   }
 
@@ -1966,7 +1966,7 @@ public final class DemoHandlers {
    * code per the {@code HttpStatus} discipline.
    */
   private static void writeError(RestResponse response, HttpStatus status) {
-    response.status(status.code());
+    response.status(status);
     response.body(status.reason());
   }
 

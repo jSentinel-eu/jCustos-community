@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.oauth2.api;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -91,5 +92,19 @@ class OAuth2ApiTest {
     assertTrue(new OAuth2Error.EndpointError(503).message().contains("503"));
     // a malformed-response message must not echo the raw body detail
     assertFalse(new OAuth2Error.MalformedResponse("super-secret-body").message().contains("super-secret-body"));
+  }
+
+  @Test
+  @DisplayName("ER40: EndpointError keeps any code an endpoint sends and maps known ones to HttpStatus")
+  void endpointErrorKnownStatus() {
+    assertEquals(Optional.of(HttpStatus.SERVICE_UNAVAILABLE),
+        new OAuth2Error.EndpointError(503).knownStatus());
+    assertEquals(Optional.of(HttpStatus.TOO_MANY_REQUESTS),
+        new OAuth2Error.EndpointError(429).knownStatus());
+    // A well-formed but non-standard code stays representable; the typed view is simply empty.
+    OAuth2Error.EndpointError unusual = new OAuth2Error.EndpointError(599);
+    assertEquals(599, unusual.statusCode());
+    assertEquals(Optional.empty(), unusual.knownStatus());
+    assertTrue(unusual.message().contains("599"));
   }
 }

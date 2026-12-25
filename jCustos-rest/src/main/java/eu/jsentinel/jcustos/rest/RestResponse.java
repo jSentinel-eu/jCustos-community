@@ -16,6 +16,11 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.Objects;
+
 /**
  * Minimal framework-independent REST response abstraction.
  */
@@ -27,6 +32,20 @@ public interface RestResponse {
    * @param statusCode HTTP status code
    */
   void status(int statusCode);
+
+  /**
+   * Sets the response status from the {@link HttpStatus} constant, so callers need not reach
+   * for {@link HttpStatus#code()} themselves. It delegates to {@link #status(int)}, which stays
+   * the one method an adapter implements; adapters therefore need no change.
+   *
+   * @param status HTTP status; non-{@code null}
+   * @throws NullPointerException if {@code status} is {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default void status(HttpStatus status) {
+    status(Objects.requireNonNull(status, "status").code());
+  }
 
   /**
    * Sets the response body.

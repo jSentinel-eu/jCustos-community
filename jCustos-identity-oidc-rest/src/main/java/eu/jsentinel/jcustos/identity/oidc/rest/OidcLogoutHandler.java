@@ -166,20 +166,20 @@ public final class OidcLogoutHandler implements RestHandler {
   public void handle(RestRequest request, RestResponse response) {
     // JS-SEC-147 (CWE-352): a logout is a state change - never on GET, HEAD or a link.
     if (!METHOD_POST.equalsIgnoreCase(request.method())) {
-      response.status(HttpStatus.METHOD_NOT_ALLOWED.code());
+      response.status(HttpStatus.METHOD_NOT_ALLOWED);
       response.header(HEADER_ALLOW, METHOD_POST);
       return;
     }
     // JS-SEC-147 (CWE-352): a cross-origin POST carries the foreign Origin.
     if (!originGuard.originAccepted(request)) {
-      response.status(HttpStatus.FORBIDDEN.code());
+      response.status(HttpStatus.FORBIDDEN);
       return;
     }
     LogoutRequest logout = resolver.resolve(request);
     URI redirect = initiator.buildLogoutUri(endSessionEndpoint, logout);
     // RF02 (CWE-770): the proofs of the session leave the bounded assurance store with it
     RestAuthenticationAssurance.forgetSessionOf(request);
-    response.status(HttpStatus.FOUND.code());
+    response.status(HttpStatus.FOUND);
     response.header(HEADER_LOCATION, redirect.toString());
   }
 

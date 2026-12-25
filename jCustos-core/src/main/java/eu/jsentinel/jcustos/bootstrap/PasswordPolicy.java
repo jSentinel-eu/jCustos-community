@@ -16,6 +16,9 @@
  */
 package eu.jsentinel.jcustos.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
+import java.util.Objects;
 import java.util.OptionalInt;
 
 /**
@@ -53,13 +56,88 @@ public interface PasswordPolicy {
     return OptionalInt.empty();
   }
 
-  record PasswordPolicyResult(boolean valid, String reason) {
-    public static PasswordPolicyResult ok() {
-      return new PasswordPolicyResult(true, null);
+  /**
+   * Outcome of {@link #validate(char[])}: either {@link Ok} or a {@link Violation} that carries
+   * the reason the password was refused.
+   * <p>
+   * Until 00.86.00 this was a record of a {@code boolean} and a nullable reason, so
+   * {@code ok().reason()} answered {@code null} and every caller had to guard against it. Since
+   * 00.87.00 the reason exists only on {@link Violation}, where it is never {@code null} or
+   * blank; callers switch over the two cases instead:
+   * <pre>{@code
+   * switch (policy.validate(password)) {
+   *   case PasswordPolicyResult.Ok ok -> proceed();
+   *   case PasswordPolicyResult.Violation violation -> refuse(violation.reason());
+   * }
+   * }</pre>
+   * The factories {@link #ok()} and {@link #violation(String)} and the predicate
+   * {@link #valid()} remain, so producers and callers that only branch on the outcome keep
+   * compiling.
+   */
+  sealed interface PasswordPolicyResult
+      permits PasswordPolicyResult.Ok, PasswordPolicyResult.Violation {
+
+    /**
+     * The password satisfies the policy.
+     *
+     * @return the accepting outcome
+     */
+    static PasswordPolicyResult ok() {
+      return new Ok();
     }
 
-    public static PasswordPolicyResult violation(String reason) {
-      return new PasswordPolicyResult(false, reason);
+    /**
+     * The password does not satisfy the policy.
+     *
+     * @param reason why the password was refused; non-{@code null}, non-blank
+     * @return the refusing outcome
+     * @throws NullPointerException     if {@code reason} is {@code null}
+     * @throws IllegalArgumentException if {@code reason} is blank
+     */
+    static PasswordPolicyResult violation(String reason) {
+      return new Violation(reason);
+    }
+
+    /**
+     * Whether the password satisfies the policy.
+     *
+     * @return {@code true} for {@link Ok}, {@code false} for {@link Violation}
+     */
+    default boolean valid() {
+      return this instanceof Ok;
+    }
+
+    /**
+     * The password satisfies the policy. It carries no reason.
+     *
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    record Ok() implements PasswordPolicyResult {
+    }
+
+    /**
+     * The password does not satisfy the policy.
+     *
+     * @param reason why the password was refused; never {@code null} or blank, and suitable for
+     *               the person who chose the password (it must not echo the password)
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    record Violation(String reason) implements PasswordPolicyResult {
+
+      /**
+       * Validates the reason.
+       *
+       * @throws NullPointerException     if {@code reason} is {@code null}
+       * @throws IllegalArgumentException if {@code reason} is blank
+       */
+      public Violation {
+        Objects.requireNonNull(reason, "reason");
+        if (reason.isBlank()) {
+          throw new IllegalArgumentException("reason must not be blank");
+        }
+      }
     }
   }
 }

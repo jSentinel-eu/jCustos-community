@@ -1274,7 +1274,7 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
 
   private static void json(RestResponse response, HttpStatus status, String body) {
     response.header(HEADER_CONTENT_TYPE, MediaType.APPLICATION_JSON.withCharsetUtf8());
-    response.status(status.code());
+    response.status(status);
     response.body(body);
   }
 

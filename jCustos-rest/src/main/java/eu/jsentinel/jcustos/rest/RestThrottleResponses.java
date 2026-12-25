@@ -111,7 +111,7 @@ public final class RestThrottleResponses {
     Objects.requireNonNull(response, "response");
     Objects.requireNonNull(body, "body");
     String header = retryAfterValue(retryAfter);
-    response.status(HttpStatus.TOO_MANY_REQUESTS.code());
+    response.status(HttpStatus.TOO_MANY_REQUESTS);
     response.header(RETRY_AFTER, header);
     response.body(body);
   }

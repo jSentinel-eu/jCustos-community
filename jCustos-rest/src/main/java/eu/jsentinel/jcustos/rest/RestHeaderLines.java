@@ -242,7 +242,7 @@ public final class RestHeaderLines {
     // JS-SEC-113 (CWE-348, CWE-290): two lines of a credential header are never legitimate;
     // refuse instead of letting each component pick the line it likes. Generic body - the
     // refusal does not say which header tripped it.
-    response.status(HttpStatus.BAD_REQUEST.code());
+    response.status(HttpStatus.BAD_REQUEST);
     response.body(DUPLICATE_HEADER_BODY);
     return true;
   }

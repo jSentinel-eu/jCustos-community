@@ -16,7 +16,11 @@
  */
 package eu.jsentinel.jcustos.oauth2.api;
 
+import com.svenruppert.dependencies.core.net.HttpStatus;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Sealed failure of an OAuth2 RP operation (V00.77). Each variant carries a
@@ -112,8 +116,34 @@ public sealed interface OAuth2Error
     }
   }
 
-  /** A non-2xx HTTP status from an OAuth2 endpoint (no parseable OAuth2 error body). */
+  /**
+   * A non-2xx HTTP status from an OAuth2 endpoint (no parseable OAuth2 error body).
+   * <p>
+   * The status is kept as the raw {@code int} the endpoint sent, not as an {@link HttpStatus}:
+   * a remote endpoint may answer with any three-digit code, including codes the enum does not
+   * know, and {@link HttpStatus#fromCode(int)} throws for those. Converting eagerly would turn
+   * an unusual but well-formed refusal into an {@link IllegalArgumentException} on the error
+   * path. Use {@link #knownStatus()} for the typed view.
+   *
+   * @param statusCode the HTTP status code exactly as the endpoint sent it
+   */
   record EndpointError(int statusCode) implements OAuth2Error {
+
+    /**
+     * The status as an {@link HttpStatus}, when the enum knows the code.
+     *
+     * @return the matching constant, or empty for a code {@link HttpStatus} does not define
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Optional<HttpStatus> knownStatus() {
+      try {
+        return Optional.of(HttpStatus.fromCode(statusCode));
+      } catch (IllegalArgumentException unknownCode) {
+        return Optional.empty();
+      }
+    }
+
     @Override
     public String code() {
       return "oauth2/endpoint-error";

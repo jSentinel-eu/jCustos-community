@@ -228,7 +228,7 @@ public final class DemoHttpRouter implements HttpHandler {
       }
     } catch (RuntimeException e) {
       DemoHttpResponse fallback = new DemoHttpResponse();
-      fallback.status(HttpStatus.INTERNAL_SERVER_ERROR.code());
+      fallback.status(HttpStatus.INTERNAL_SERVER_ERROR);
       fallback.body(HttpStatus.INTERNAL_SERVER_ERROR.reason());
       answer = fallback;
     }
@@ -280,7 +280,7 @@ public final class DemoHttpRouter implements HttpHandler {
    * connection cannot carry a further request.
    */
   private static void refuseBody(DemoHttpResponse response, HttpStatus status) {
-    response.status(status.code());
+    response.status(status);
     response.body(status.reason());
     response.header(CONNECTION, CONNECTION_CLOSE);
   }
@@ -462,12 +462,12 @@ public final class DemoHttpRouter implements HttpHandler {
   }
 
   private static void notAllowed(RestRequest request, RestResponse response) {
-    response.status(HttpStatus.METHOD_NOT_ALLOWED.code());
+    response.status(HttpStatus.METHOD_NOT_ALLOWED);
     response.body(HttpStatus.METHOD_NOT_ALLOWED.reason());
   }
 
   private static void notFound(RestRequest request, RestResponse response) {
-    response.status(HttpStatus.NOT_FOUND.code());
+    response.status(HttpStatus.NOT_FOUND);
     response.body(HttpStatus.NOT_FOUND.reason());
   }
 

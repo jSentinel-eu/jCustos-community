@@ -478,7 +478,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
       String reason = callback.fold(ok -> "",
           e -> e instanceof OAuth2Error.StateInvalid invalid ? invalid.detail() : e.code());
       logger().debug("oauth2/callback-refused: {}", reason);
-      response.status(HttpStatus.BAD_REQUEST.code());
+      response.status(HttpStatus.BAD_REQUEST);
       response.body(INVALID_CALLBACK_BODY);
       return;
     }
@@ -486,7 +486,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     // BL01 (CWE-352): reject an unbound callback BEFORE driving the flow — the
     // single-use state stays unconsumed, so the legitimate browser still wins.
     if (!stateBinding.matches(params.state(), request)) {
-      response.status(HttpStatus.BAD_REQUEST.code());
+      response.status(HttpStatus.BAD_REQUEST);
       response.body(INVALID_CALLBACK_BODY);
       return;
     }
@@ -499,7 +499,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
         return;
       }
       tokenSink.accept(outcome, request);
-      response.status(HttpStatus.NO_CONTENT.code());
+      response.status(HttpStatus.NO_CONTENT);
       return;
     }
     OAuth2Error error = result.fold(ok -> (OAuth2Error) null, e -> e);
@@ -531,7 +531,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
         ? sameSubject(step.session().get(), token, request)
         : SubjectCheck.LOGIN;
     if (check == SubjectCheck.REFUSED) {
-      response.status(HttpStatus.FORBIDDEN.code());
+      response.status(HttpStatus.FORBIDDEN);
       response.body(LOGIN_REFUSED_BODY);
       return;
     }
@@ -539,7 +539,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     if (check == SubjectCheck.SAME_SUBJECT) {
       auditStepUpSatisfied(step.session().orElseThrow(), outcome, request);
     }
-    response.status(HttpStatus.NO_CONTENT.code());
+    response.status(HttpStatus.NO_CONTENT);
   }
 
   /**
@@ -651,7 +651,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   private void refuse(String code, RestResponse response) {
     logger().warn("oauth2/id-token-refused: the ID token does not meet the expectations of the "
         + "request ({})", code);
-    response.status(HttpStatus.FORBIDDEN.code());
+    response.status(HttpStatus.FORBIDDEN);
     response.body(LOGIN_REFUSED_BODY);
   }
 

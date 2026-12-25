@@ -20,10 +20,10 @@ import eu.jsentinel.jcustos.bootstrap.PasswordPolicy.PasswordPolicyResult;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -56,7 +56,7 @@ class MinimumLengthPasswordPolicyTest {
     PasswordPolicy policy = new MinimumLengthPasswordPolicy(8);
     PasswordPolicyResult result = policy.validate(new char[8]);
     assertTrue(result.valid());
-    assertNull(result.reason());
+    assertInstanceOf(PasswordPolicyResult.Ok.class, result);
   }
 
   @Test
@@ -65,8 +65,8 @@ class MinimumLengthPasswordPolicyTest {
     PasswordPolicy policy = new MinimumLengthPasswordPolicy(8);
     PasswordPolicyResult result = policy.validate(new char[7]);
     assertFalse(result.valid());
-    assertNotNull(result.reason());
-    assertTrue(result.reason().contains("8"),
+    var violation = assertInstanceOf(PasswordPolicyResult.Violation.class, result);
+    assertTrue(violation.reason().contains("8"),
         "violation reason should mention the configured minimum length");
   }
 
@@ -83,6 +83,7 @@ class MinimumLengthPasswordPolicyTest {
     PasswordPolicy policy = new MinimumLengthPasswordPolicy(4);
     PasswordPolicyResult result = policy.validate(null);
     assertFalse(result.valid());
+    assertInstanceOf(PasswordPolicyResult.Violation.class, result);
   }
 
   // ── Counting unit: Unicode code points (PWLEN, NIST SP 800-63B-4 §3.1.1.2) ──
@@ -102,7 +103,8 @@ class MinimumLengthPasswordPolicyTest {
     assertEquals(16, password.length, "precondition: two UTF-16 units per character");
     PasswordPolicyResult result = new MinimumLengthPasswordPolicy(15).validate(password);
     assertFalse(result.valid(), "8 code points are below a minimum of 15");
-    assertEquals("Password must be at least 15 characters long.", result.reason());
+    assertEquals("Password must be at least 15 characters long.",
+        assertInstanceOf(PasswordPolicyResult.Violation.class, result).reason());
   }
 
   @Test
@@ -118,7 +120,7 @@ class MinimumLengthPasswordPolicyTest {
   void fifteenSupplementaryAreAccepted() {
     PasswordPolicyResult result = new MinimumLengthPasswordPolicy(15).validate(supplementary(15));
     assertTrue(result.valid());
-    assertNull(result.reason());
+    assertInstanceOf(PasswordPolicyResult.Ok.class, result);
   }
 
   @Test
@@ -157,18 +159,51 @@ class MinimumLengthPasswordPolicyTest {
   }
 
   @Test
-  @DisplayName("PasswordPolicyResult.ok carries true and no reason")
+  @DisplayName("ER40: PasswordPolicyResult.ok is an Ok that carries no reason")
   void okResultShape() {
     PasswordPolicyResult ok = PasswordPolicyResult.ok();
     assertTrue(ok.valid());
-    assertNull(ok.reason());
+    assertInstanceOf(PasswordPolicyResult.Ok.class, ok);
+    assertEquals(0, PasswordPolicyResult.Ok.class.getRecordComponents().length,
+        "an accepting outcome has no reason component");
+    assertThrows(NoSuchMethodException.class,
+        () -> PasswordPolicyResult.Ok.class.getMethod("reason"));
   }
 
   @Test
-  @DisplayName("PasswordPolicyResult.violation carries false and the given reason")
+  @DisplayName("ER40: PasswordPolicyResult.violation is a Violation with the given reason")
   void violationResultShape() {
     PasswordPolicyResult v = PasswordPolicyResult.violation("too short");
     assertFalse(v.valid());
-    assertEquals("too short", v.reason());
+    assertEquals("too short", assertInstanceOf(PasswordPolicyResult.Violation.class, v).reason());
+  }
+
+  @Test
+  @DisplayName("ER40: a violation without a reason is refused")
+  void violationRequiresReason() {
+    assertThrows(NullPointerException.class, () -> PasswordPolicyResult.violation(null));
+    assertThrows(IllegalArgumentException.class, () -> PasswordPolicyResult.violation(""));
+    assertThrows(IllegalArgumentException.class, () -> PasswordPolicyResult.violation(" \t"));
+  }
+
+  @Test
+  @DisplayName("ER40: the result is sealed to Ok and Violation, so a switch is exhaustive")
+  void resultIsSealedToTwoCases() {
+    assertTrue(PasswordPolicyResult.class.isSealed());
+    assertArrayEquals(
+        new Class<?>[]{PasswordPolicyResult.Ok.class, PasswordPolicyResult.Violation.class},
+        PasswordPolicyResult.class.getPermittedSubclasses());
+    PasswordPolicy policy = new MinimumLengthPasswordPolicy(4);
+    assertEquals("accepted", describe(policy.validate("long enough".toCharArray())));
+    assertEquals("refused: Password must be at least 4 characters long.",
+        describe(policy.validate("abc".toCharArray())));
+  }
+
+  /** Exhaustive switch without a default branch: it compiles only while the type is sealed. */
+  private static String describe(PasswordPolicyResult result) {
+    return switch (result) {
+      case PasswordPolicyResult.Ok ignored -> "accepted";
+      case PasswordPolicyResult.Violation(String reason) -> "refused: " + reason;
+    };
   }
 }
