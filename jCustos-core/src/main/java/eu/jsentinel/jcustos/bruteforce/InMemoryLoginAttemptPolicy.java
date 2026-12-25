@@ -41,6 +41,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 
 /**
  * In-memory {@link LoginAttemptPolicy} suitable for single-node demos
@@ -185,7 +186,9 @@ import java.util.function.BiFunction;
  * stays shared by all tenants: an address belongs to no tenant, and a spray across the tenants
  * locks it as a spray across the accounts of one does. Every {@link LockoutInfo} reports the
  * tenant of its key; {@link #lockoutOf} and {@link #unlock} look up and lift only the counters of
- * the tenant they are given, {@link #lockouts} lists the lockouts of all tenants. Until 00.87.00
+ * the tenant they are given, {@link #lockouts(int)} lists the lockouts of all tenants and
+ * {@link #lockouts(TenantId, int)} those of one (SC013). The address lockouts are listed under,
+ * and lifted only for, {@link TenantId#DEFAULT}. Until 00.87.00
  * the policy kept one set of counters for all tenants and reported {@link TenantId#DEFAULT}.</p>
  */
 public final class InMemoryLoginAttemptPolicy
@@ -715,20 +718,56 @@ public final class InMemoryLoginAttemptPolicy
    */
   @Override
   public List<LockoutInfo> lockouts(int limit) {
+    return collectLockouts(limit, null);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Filters on the tenant of each key during the walk, so the limit counts the lockouts of
+   * {@code tenant} alone (SC013). The address lockouts are listed for {@link TenantId#DEFAULT}
+   * only: the address counter is shared by all tenants (SC008).
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public List<LockoutInfo> lockouts(TenantId tenant, int limit) {
+    return collectLockouts(limit,
+        tenantKey(LockoutAdministrationSupport.tenantOrDefault(tenant)));
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>{@code true} since 00.87.00 (SC008): the account and tuple counters are kept per tenant,
+   * and the shared address counter is reported under, and lifted only for,
+   * {@link TenantId#DEFAULT}.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public boolean separatesTenants() {
+    return true;
+  }
+
+  /** The lockouts of every tenant, or of the tenant with key {@code tenantKey} only. */
+  private List<LockoutInfo> collectLockouts(int limit, String tenantKey) {
     LockoutAdministrationSupport.requirePositiveLimit(limit);
     Instant now = Instant.now(clock);
     List<LockoutInfo> found = new ArrayList<>();
     synchronized (monitor) {
       // every table contributes at most limit entries, the soonest-ending first
       collectLockouts(byUsername, now, limit, found,
+          key -> tenantKey == null || key.tenant().equals(tenantKey),
           (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT, key.tenant(), key.username(),
               "", state));
       collectLockouts(byCombinedKey, now, limit, found,
+          key -> tenantKey == null || key.tenant().equals(tenantKey),
           (key, state) -> lockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.tenant(),
               key.username(), key.clientAddress(), state));
-      if (byAddress != null) {
+      if (byAddress != null && (tenantKey == null || DEFAULT_TENANT_KEY.equals(tenantKey))) {
         // the address counter belongs to no tenant (SC008); it is reported under the default
-        collectLockouts(byAddress, now, limit, found,
+        collectLockouts(byAddress, now, limit, found, key -> true,
             (key, state) -> lockoutInfo(LockoutInfo.Scope.ADDRESS, DEFAULT_TENANT_KEY, "", key,
                 state));
       }
@@ -778,8 +817,11 @@ public final class InMemoryLoginAttemptPolicy
   /**
    * {@inheritDoc}
    *
-   * <p>The address counter is shared by all tenants (SC008); {@code tenant} does not narrow the
-   * key and is reported back as given.
+   * <p>The address counter is shared by all tenants (SC008) and belongs to
+   * {@link TenantId#DEFAULT}, the tenant it is listed under: an unlock for another tenant is
+   * refused with {@link UnlockError.ForeignTenant}, so that an administrator limited to one tenant
+   * cannot lift the counter that protects every tenant (SC013, CWE-639). Until 00.87.00 any
+   * tenant was accepted and reported back as given.
    *
    * @since 00.84.30
    */
@@ -791,6 +833,10 @@ public final class InMemoryLoginAttemptPolicy
     if (invalid.isPresent()) {
       return Result.failure(invalid.get());
     }
+    if (!TenantId.DEFAULT.equals(LockoutAdministrationSupport.tenantOrDefault(tenant))) {
+      return Result.failure(new UnlockError.ForeignTenant(
+          "the address counter is shared by all tenants and belongs to the default tenant"));
+    }
     Instant now = Instant.now(clock);
     String bucket = LockoutAdministrationSupport.addressBucket(addressLimit, address);
     int reset = 0;
@@ -800,8 +846,7 @@ public final class InMemoryLoginAttemptPolicy
       }
     }
     return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
-        UnlockOutcome.onPath(LockoutAdministrationSupport.tenantOrDefault(tenant), "", bucket,
-            reset, signInPath()),
+        UnlockOutcome.onPath(TenantId.DEFAULT, "", bucket, reset, signInPath()),
         signInPath().addressLockoutAuditRole(), actor);
   }
 
@@ -825,13 +870,17 @@ public final class InMemoryLoginAttemptPolicy
     return held;
   }
 
-  /** Caller holds the monitor. Adds the live lockouts of {@code table}, at most {@code limit}. */
+  /**
+   * Caller holds the monitor. Adds the live lockouts of {@code table} whose key {@code include}
+   * accepts, at most {@code limit}.
+   */
   private static <K> void collectLockouts(BoundedAttemptTable<K, State> table, Instant now,
                                           int limit, List<LockoutInfo> found,
+                                          Predicate<K> include,
                                           BiFunction<K, State, LockoutInfo> info) {
     int[] taken = {0};
     table.forEachProtected((key, state) -> {
-      if (state.isLocked(now)) {
+      if (include.test(key) && state.isLocked(now)) {
         found.add(info.apply(key, state));
         taken[0]++;
       }

@@ -54,7 +54,7 @@ public final class Authz implements AuthorizationService<User> { /* ... */ }
 public final class HeaderResolver implements RestSubjectResolver {
   @Override public Optional<JCustosSubject> resolveSubject(RestRequest request) { /* ... */ }
 
-  // Needed as soon as .sessions(...) is configured - a lambda cannot override them:
+  // Needed unless your tokens carry their own lifetime - a lambda cannot override them:
   @Override public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) { /* createdAt, lastActivityAt */ }
   @Override public Optional<RestJCustosVersionContext> resolveJCustosVersionContext(RestRequest request) { /* version at login */ }
   @Override public Optional<SessionId> resolveSessionId(RestRequest request) { /* key of the session record */ }
@@ -72,6 +72,14 @@ var runtime = RestSecurity.bootstrap()
     .install();
 System.out.println(runtime.log());
 ```
+
+Since 00.87.00 (SC015) the secure default session policy (30 min idle, 12 h absolute) counts as
+in effect without `.sessions(...)` as well: a resolver without `resolveSessionMetadata` - every
+lambda resolver - is reported as `rest/session-lifetime-inert`, an ERROR in PRODUCTION and STRICT.
+Implement the method in a resolver class, or declare with
+`.sessions(s -> s.lifetimeBoundByToken())` that your tokens carry their own lifetime (INFO
+`rest/session-lifetime-delegated`; the policy of the resolver stays in effect for every other
+check).
 
 Handlers stay as before — the resolver and decision mapper auto-defaults
 to `HttpStatusDecisionMapper` and a generic-strings error body strategy.
@@ -123,7 +131,7 @@ JDK `HttpServer`.
 | `.roles(...)` | `.hierarchy(...)` only (V00.73 deliberately keeps `RolePermissionMapping` out) |
 | `.credentials(...)` | `.passwordHasher(...)` wires the legacy `PasswordHasher` slot; `.hashing(...)`, `.modern()` and `.pbkdf2Defaults()` wire the V00.71 pipeline into `JCustosServiceResolver.credentialHashingService()` (00.84.00, JS-SEC-073). `.pepper(...)` is composed into the pipeline of `.modern()` or `.pbkdf2Defaults()` (00.84.00; next to `.hashing(...)` it is reported as `dx/credential-pepper-recorded-not-wired`). `.credentialStore(...)`, `.passwordChange(...)` and `.passwordReset(...)` are recorded only and reported as `dx/credential-<entry>-recorded-not-wired` (WARNING; STRICT → ERROR) — hand them to your own wiring. `.modern()` requires `jCustos-crypto-bc` |
 | `.sessions(...)` | `SessionPolicy` / `JCustosVersionStore` / `SubjectIdResolver`; `.storeBacked(...)` publishes the store to `RestSessionRevocation` (00.84.00, JS-SEC-131). Effective only with a resolver that overrides `resolveSessionMetadata` / `resolveJCustosVersionContext` / `resolveSessionId` — the bootstrap reports a missing one (00.84.30, SB60) |
-| `.securityKeys(services, k -> ...)` | 00.86.00 (S9, experimental). Checks the `WebAuthnServices` bundle and wires it as in Vaadin (`docs/dx/5-minute-setup-vaadin.md`, "Wiring through the bootstrap"): version-raising role store with the requirement tracker, role withholding around the authorization service, registration for `WebAuthnServices.registered()`. Name the store of the recovery-code service in the bundle with `.recoveryCodes(recoveryCodeStore)`, built with `storage.recoveryCodeStore(policy.recoveryCodeCount())`: the bootstrap then reports an in-memory store under `webauthn/in-memory-store` (see "Own keys, recovery codes, enrolment links and administration"). REST has no session assurance of its own: pass the assurance of the current request with `k.currentAssurance(...)`, otherwise every role with a requirement is withheld from every request (`webauthn/withholding-without-assurance`, WARNING). STRICT refuses `webauthn/rp-id-origin-mismatch`, `webauthn/insecure-origin`, `webauthn/in-memory-store`, `webauthn/required-role-without-allowlist`, `webauthn/policy-conflict`, `webauthn/sign-in-gate-allow-all` and `webauthn/config-keys-ignored`; `webauthn/mds-stale` stays a WARNING |
+| `.securityKeys(services, k -> ...)` | 00.86.00 (S9, experimental). Checks the `WebAuthnServices` bundle and wires it as in Vaadin (`docs/dx/5-minute-setup-vaadin.md`, "Wiring through the bootstrap"): version-raising role store with the requirement tracker, role withholding around the authorization service, registration for `WebAuthnServices.registered()`. Name the store of the recovery-code service in the bundle with `.recoveryCodes(recoveryCodeStore)`, built with `storage.recoveryCodeStore(policy.recoveryCodeCount())`: the bootstrap then reports an in-memory store under `webauthn/in-memory-store` (see "Own keys, recovery codes, enrolment links and administration"). Since 00.87.00 (SC014) the role withholding holds on REST whatever source the resolver reads the roles from: `RestAuthorizationFilter` restricts the subject the `RestSubjectResolver` reports - a role withheld in the request's session goes, its permissions with it - before any annotation is decided, so a key-requiring role from a token claim or a directory is refused (`403`) until the session holds the key proof. The session assurance is the one the `RestAuthenticationAssurance` you install finds for the request; without `k.currentAssurance(...)` the bootstrap uses it as the source of the withholding as well (`RestAuthenticationAssurance::ofCurrentRequest`), and `webauthn/withholding-without-assurance` is no longer reported for REST. Without an installed `RestAuthenticationAssurance` every role with a requirement stays withheld from every request (fail closed). Until 00.86.00 the filter decided on the resolver's roles unchanged. STRICT refuses `webauthn/rp-id-origin-mismatch`, `webauthn/insecure-origin`, `webauthn/in-memory-store`, `webauthn/required-role-without-allowlist`, `webauthn/policy-conflict`, `webauthn/sign-in-gate-allow-all` and `webauthn/config-keys-ignored`; `webauthn/mds-stale` stays a WARNING |
 
 ## Session store and revocation (00.84.00)
 
@@ -148,6 +156,8 @@ interface, so a lambda answers `resolveSubject` and nothing else.
 | Configured | Resolver method | Without it | Bootstrap code |
 |---|---|---|---|
 | `.timeout(...)`, `.absoluteLifetime(...)`, `.policy(...)`, or `.storeBacked(...)` with the secure default | `resolveSessionMetadata` | no idle timeout; the absolute lifetime only from the `createdAt` of a record that `resolveSessionId` finds, otherwise none | `rest/session-lifetime-inert` |
+| no `.sessions(...)`, or an empty `.sessions(s -> {})` - the secure default (since 00.87.00, SC015) | `resolveSessionMetadata` | no lifetime check at all - a token is served for as long as the application accepts it | `rest/session-lifetime-inert` |
+| `.sessions(s -> s.lifetimeBoundByToken())` (since 00.87.00) | - | the tokens bound the lifetime; the REST filters check none | `rest/session-lifetime-delegated` (INFO) |
 | `.securityVersion(...)` | `resolveJCustosVersionContext`, plus a `RestJCustosVersionFilter` you put into the chain | no drift check — a role change does not reach existing sessions | `rest/security-version-inert` |
 | `.storeBacked(...)` | `resolveSessionId` | no revocation | `rest/session-revocation-inert` |
 
@@ -294,6 +304,10 @@ return new BearerTokenExtractor().extract(req)
       return toSubject(validated);
     });
 ```
+
+Take the roles from wherever your application keeps them - the registered `AuthorizationService`
+or a claim of the token. With `.securityKeys(...)` the filter takes a key-requiring role out of the
+subject while the session holds no key proof, whatever the source (00.87.00, SC014).
 
 The REST credential store is a `ThreadLocal` on the worker thread, and the
 server hands that thread to the next request. A credential bound here must

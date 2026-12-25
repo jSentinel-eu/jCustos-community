@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.permissions.RolePermissionMapping;
@@ -76,6 +77,13 @@ import java.util.function.Supplier;
  *
  * <p>The current assurance comes from the adapter, in Vaadin
  * {@code VaadinAuthenticationAssurance::current}.</p>
+ *
+ * <p><strong>A subject built elsewhere (since 00.87.00, SC014, CWE-863).</strong> An adapter that
+ * decides over a {@link JCustosSubject} built by the application - the REST
+ * {@code RestAuthorizationFilter} over the subject its {@code RestSubjectResolver} reports, whose
+ * roles may come from a token claim or a directory - never asks {@link #rolesFor}. It hands that
+ * subject to {@link #restrict}, which takes out the same roles and permissions with the same
+ * decision, so that the withholding holds whatever the source of the roles.</p>
  *
  * @param <U> application user type
  * @since 00.86.00
@@ -178,6 +186,67 @@ public final class WithholdingAuthorizationService<U> implements AuthorizationSe
     return Set.copyOf(withheld);
   }
 
+  /**
+   * The {@code subject} an adapter decides over, with the roles withheld in the session of
+   * {@code assurance} taken out (SC014, CWE-863, CWE-308): the same decision {@link #rolesFor}
+   * and {@link #permissionsFor} make for a user of the wrapped service, applied to the roles and
+   * permissions the subject carries. When a role is withheld its permissions go as well - with
+   * the permission mapping only those the remaining roles do not grant, without one all of them.
+   *
+   * <p>Fail closed: an assurance of another tenant or subject counts as none; a {@code null}
+   * tenant or a failing evaluation withholds every role that could carry a requirement, or every
+   * role. A subject without a role that carries a requirement is returned unchanged.
+   *
+   * @param subject   the subject as the adapter resolved it; non-null
+   * @param tenant    the tenant of the subject; {@code null} withholds every requiring role
+   * @param assurance the assurance of the subject's session; non-null, may be empty
+   * @return the subject with the withheld roles and their permissions removed; {@code subject}
+   *         itself when nothing is withheld
+   * @since 00.87.00
+   */
+  public JCustosSubject restrict(JCustosSubject subject, TenantId tenant,
+                                 Optional<AuthenticationAssurance> assurance) {
+    Objects.requireNonNull(subject, "subject must not be null");
+    Objects.requireNonNull(assurance, "assurance must not be null");
+    return restrict(subject, tenant, () -> assurance);
+  }
+
+  /**
+   * {@link #restrict(JCustosSubject, TenantId, Optional)} with the assurance the decorator's own
+   * source answers - the {@code currentAssurance} of its constructor. For an adapter without a
+   * lookup of its own, inside the scope that source reads.
+   *
+   * @param subject the subject as the adapter resolved it; non-null
+   * @param tenant  the tenant of the subject; {@code null} withholds every requiring role
+   * @return the subject with the withheld roles and their permissions removed
+   * @since 00.87.00
+   */
+  public JCustosSubject restrict(JCustosSubject subject, TenantId tenant) {
+    Objects.requireNonNull(subject, "subject must not be null");
+    return restrict(subject, tenant, currentAssurance);
+  }
+
+  private JCustosSubject restrict(JCustosSubject subject, TenantId tenant,
+                                  Supplier<Optional<AuthenticationAssurance>> source) {
+    Set<RoleName> roles = subject.roles();
+    Set<RoleName> withheld = withheldFrom(SubjectId.of(subject.subjectId()), tenant, roles,
+        source);
+    if (withheld.isEmpty() || roles.stream().noneMatch(withheld::contains)) {
+      return subject;
+    }
+    Set<RoleName> remaining = new LinkedHashSet<>(roles);
+    remaining.removeAll(withheld);
+    Set<PermissionName> permissions;
+    if (permissionMapping.isEmpty()) {
+      permissions = Set.of();
+    } else {
+      Set<PermissionName> allowed = allowedPermissions(Set.copyOf(remaining));
+      permissions = new LinkedHashSet<>(subject.permissions());
+      permissions.retainAll(allowed);
+    }
+    return new JCustosSubject(subject.subjectId(), subject.displayName(), remaining, permissions);
+  }
+
   private List<RoleName> assigned(U subject) {
     return List.copyOf(new LinkedHashSet<>(delegate.rolesFor(subject).roleNames()));
   }
@@ -201,12 +270,34 @@ public final class WithholdingAuthorizationService<U> implements AuthorizationSe
       if (potential.isEmpty()) {
         return Set.of();
       }
-      SubjectId subjectId = subjectIdResolver.apply(subject);
-      TenantId tenant = tenantResolver.apply(subject);
+      return withheldFrom(subjectIdResolver.apply(subject), tenantResolver.apply(subject), roles,
+          currentAssurance);
+    } catch (RuntimeException evaluationFailure) {
+      logger().warn("The withheld roles could not be decided ({}); every role of the subject is "
+          + "withheld", evaluationFailure.getClass().getName());
+      return roles;
+    }
+  }
+
+  /**
+   * The one decision of {@link #rolesFor}, {@link #permissionsFor} and {@link #restrict}: the
+   * roles of {@code roles} withheld for {@code subjectId} in {@code tenant} with the assurance
+   * {@code source} answers.
+   */
+  private Set<RoleName> withheldFrom(SubjectId subjectId, TenantId tenant, Set<RoleName> roles,
+                                     Supplier<Optional<AuthenticationAssurance>> source) {
+    if (roles.isEmpty()) {
+      return Set.of();
+    }
+    try {
+      Set<RoleName> potential = withholding.withheldWithoutAccount(roles);
+      if (potential.isEmpty()) {
+        return Set.of();
+      }
       if (subjectId == null || tenant == null) {
         return potential;
       }
-      Optional<AuthenticationAssurance> assurance = assuranceOf(tenant, subjectId);
+      Optional<AuthenticationAssurance> assurance = assuranceOf(tenant, subjectId, source);
       Set<RoleName> withheld = new HashSet<>(
           withholding.evaluate(tenant, subjectId, roles, assurance).withheldRoles());
       assurance.ifPresent(stored -> withheld.addAll(stored.withheldRoles()));
@@ -234,9 +325,10 @@ public final class WithholdingAuthorizationService<U> implements AuthorizationSe
   }
 
   /** The current assurance, if it is the subject's; empty otherwise (fail closed). */
-  private Optional<AuthenticationAssurance> assuranceOf(TenantId tenant, SubjectId subjectId) {
+  private Optional<AuthenticationAssurance> assuranceOf(
+      TenantId tenant, SubjectId subjectId, Supplier<Optional<AuthenticationAssurance>> source) {
     try {
-      Optional<AuthenticationAssurance> assurance = currentAssurance.get();
+      Optional<AuthenticationAssurance> assurance = source.get();
       if (assurance == null || assurance.isEmpty()
           || !assurance.get().belongsTo(tenant, subjectId)) {
         return Optional.empty();

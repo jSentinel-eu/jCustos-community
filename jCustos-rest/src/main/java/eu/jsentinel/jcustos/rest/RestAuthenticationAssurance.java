@@ -354,6 +354,44 @@ public final class RestAuthenticationAssurance implements AuthenticationAssuranc
   }
 
   /**
+   * The assurance of the session of the request in scope, as the registered lookup finds it:
+   * the source the REST bootstrap hands to {@code .securityKeys(...)} when the application names
+   * none (SC014, since 00.87.00). The caller checks the subject - a
+   * {@code WithholdingAuthorizationService} counts an assurance only for the subject it belongs
+   * to.
+   *
+   * @return the stored assurance of the session, when it belongs to the tenant of the
+   *         registered lookup; empty outside {@link #withRequest(RestRequest, Supplier)}, without
+   *         a registered lookup, without a session id, or when the store fails (fail closed)
+   * @since 00.87.00
+   */
+  public static Optional<AuthenticationAssurance> ofCurrentRequest() {
+    RestRequest request = CURRENT.get();
+    if (request == null) {
+      return Optional.empty();
+    }
+    return RestRoleWithholding.registeredLookup().flatMap(lookup -> lookup.storedFor(request));
+  }
+
+  /** The stored assurance of the request's session, when it belongs to this lookup's tenant. */
+  private Optional<AuthenticationAssurance> storedFor(RestRequest request) {
+    Optional<SessionId> key = sessionKeyOf(request);
+    if (key.isEmpty()) {
+      return Optional.empty();
+    }
+    try {
+      Optional<AuthenticationAssurance> stored = store.find(key.get());
+      return stored == null
+          ? Optional.empty()
+          : stored.filter(assurance -> tenant.equals(assurance.tenant()));
+    } catch (RuntimeException storeFailure) {
+      logger().warn("The assurance store failed ({}); the request counts as holding no proof",
+          storeFailure.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  /**
    * Registers this lookup process-wide with
    * {@link AuthenticationAssuranceLookups#addReplacing}: it takes the place of a
    * {@code RestAuthenticationAssurance} installed before - one REST lookup per JVM, as until

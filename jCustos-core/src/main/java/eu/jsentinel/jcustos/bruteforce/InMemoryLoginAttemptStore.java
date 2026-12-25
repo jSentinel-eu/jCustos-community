@@ -406,6 +406,27 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
   @Override
   public List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
                                     AttemptLimits addressLimits) {
+    return collectLockedKeys(now, limit, accountLimits, addressLimits, null);
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Filters during the one walk over the protected entries, so the limit counts the keys of
+   * {@code tenant} alone (SC013).
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                    AttemptLimits addressLimits, TenantId tenant) {
+    return collectLockedKeys(now, limit, accountLimits, addressLimits,
+        tenant == null ? TenantId.DEFAULT : tenant);
+  }
+
+  /** The locked keys, of {@code tenant} only unless it is {@code null}. */
+  private List<LockedKey> collectLockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                            AttemptLimits addressLimits, TenantId tenant) {
     requireNonNull(now, "now must not be null");
     requireNonNull(accountLimits, "accountLimits must not be null");
     if (limit < 1) {
@@ -418,6 +439,9 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
         adopt(true, addressLimits, now);
       }
       table.forEachProtected((key, ledger) -> {
+        if (tenant != null && !key.tenant().equals(tenant)) {
+          return true;
+        }
         AttemptLimits effective = ledger.limits != null ? ledger.limits : knownLimitsFor(key);
         Instant lockedUntil = effective == null ? null : lockedUntil(ledger, effective);
         if (lockedUntil != null && now.isBefore(lockedUntil)) {

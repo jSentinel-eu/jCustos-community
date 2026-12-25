@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.dx.rest.bootstrap;
 
+import eu.jsentinel.jcustos.session.SessionMetadata;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
@@ -65,6 +66,12 @@ class RestStrictInstallRollbackTest {
   private static final RestSubjectResolver RESOLVER = new RestSubjectResolver() {
     @Override
     public Optional<JCustosSubject> resolveSubject(RestRequest request) {
+      return Optional.empty();
+    }
+
+    // SC015: the session lifetime is checked from this method; the tests have no session
+    @Override
+    public Optional<SessionMetadata> resolveSessionMetadata(RestRequest request) {
       return Optional.empty();
     }
   };

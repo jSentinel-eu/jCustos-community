@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.SecurityKeyRequirementUnmet;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
+import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.permissions.RolePermissionMapping;
@@ -260,6 +261,46 @@ class WithholdingAuthorizationServiceTest {
 
     f.roles.clearRoles(ALICE_ROLES);
     assertEquals(Set.of(), rolesOf(authz));
+  }
+
+  @Test
+  @DisplayName("SC014: restrict takes a withheld role and its permissions out of a subject built elsewhere")
+  void restrictSubjectBuiltElsewhere() {
+    RequirementFixture f = new RequirementFixture();
+    f.roles.setRoles(ALICE_ROLES, Set.of(EDITOR));
+    f.registerHardwareKey();
+    f.registerHardwareKey();
+    WithholdingAuthorizationService<SubjectId> authz =
+        decorator(f, Optional::empty, Optional.of(MAPPING));
+    // the roles come from a token claim, not from the wrapped service
+    JCustosSubject claimed = new JCustosSubject(ALICE.value(), "Alice", Set.of(OFFICE, EDITOR),
+        Set.of(OFFICE_READ, EDIT));
+
+    JCustosSubject passwordOnly = authz.restrict(claimed, TENANT, Optional.empty());
+    assertEquals(Set.of(EDITOR), passwordOnly.roles());
+    assertEquals(Set.of(EDIT), passwordOnly.permissions(), "office:read goes with office");
+    assertEquals(Set.of(EDITOR), authz.restrict(claimed, TENANT).roles(),
+        "the decorator's own source answers no proof");
+    assertEquals(Set.of(EDITOR), authz.restrict(claimed, null, Optional.empty()).roles(),
+        "no tenant: fail closed");
+    assertEquals(Set.of(), decorator(f, Optional::empty, Optional.empty())
+        .restrict(claimed, TENANT, Optional.empty()).permissions(),
+        "without a mapping no permission while a role is withheld");
+
+    f.signInWithPassword();
+    f.proveHardwareKey();
+    assertSame(claimed, authz.restrict(claimed, TENANT, f.assurance()),
+        "with the key proof nothing is withheld");
+    assertSame(claimed, decorator(f, f::assurance, Optional.of(MAPPING)).restrict(claimed, TENANT));
+    AuthenticationAssurance mallorys = AuthenticationAssurance.first(SESSION, TENANT,
+        SubjectId.of("mallory"), AuthenticationProof.password(T0), T0)
+        .withProof(AuthenticationProof.deviceBoundKey(T0, true), T0);
+    assertEquals(Set.of(EDITOR), authz.restrict(claimed, TENANT, Optional.of(mallorys)).roles(),
+        "another subject's proof does not count");
+
+    JCustosSubject unaffected = new JCustosSubject(ALICE.value(), "Alice", Set.of(EDITOR),
+        Set.of(EDIT));
+    assertSame(unaffected, authz.restrict(unaffected, TENANT, Optional.empty()));
   }
 
   @Test

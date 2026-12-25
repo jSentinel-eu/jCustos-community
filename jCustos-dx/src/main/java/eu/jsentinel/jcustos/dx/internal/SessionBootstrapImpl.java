@@ -75,4 +75,10 @@ final class SessionBootstrapImpl implements SessionBootstrap {
     state.policy(Objects.requireNonNull(policy, "policy"));
     return this;
   }
+
+  @Override
+  public SessionBootstrap lifetimeBoundByToken() {
+    state.lifetimeBoundByToken(true);
+    return this;
+  }
 }

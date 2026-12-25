@@ -39,6 +39,7 @@ import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -52,6 +53,7 @@ import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -69,6 +71,12 @@ class LockoutManagementViewBrowserlessTest extends BrowserlessTest {
   private final RecordingAuditSink audit = new RecordingAuditSink();
   private final InMemoryLoginAttemptPolicy policy = new InMemoryLoginAttemptPolicy(
       LoginAttemptConfiguration.defaults(), Clock.fixed(T0, ZoneOffset.UTC), audit);
+
+  @BeforeEach
+  void signInAdministrator() {
+    // SC013: the default scope is the signed-in administrator's tenant, here DEFAULT
+    SubjectStores.subjectStore().setCurrentSubject("operator", String.class);
+  }
 
   @AfterEach
   void resetSecurityState() {
@@ -95,7 +103,9 @@ class LockoutManagementViewBrowserlessTest extends BrowserlessTest {
 
   private LockoutManagementView attached(Locale locale) {
     UI.getCurrent().setLocale(locale);
-    LockoutManagementView view = new LockoutManagementView(policy);
+    // a single-tenant application: the explicit scope that accepts the default tenant (SC013)
+    LockoutManagementView view = new LockoutManagementView(policy,
+        SecuredVisibility.Requirement.none(), SessionManagementScope.currentTenantAllowingDefault());
     UI.getCurrent().add(view);
     return view;
   }
@@ -133,12 +143,13 @@ class LockoutManagementViewBrowserlessTest extends BrowserlessTest {
     assertEquals("100%", root.getWidth());
     assertEquals("100%", root.getHeight());
     List<Component> children = children(view);
-    assertEquals(4, children.size(), String.valueOf(children));
+    assertEquals(5, children.size(), String.valueOf(children));
     assertEquals("Locked Accounts", title(view));
     assertTrue(assertInstanceOf(Paragraph.class, children.get(1)).getText()
-        .startsWith("Login lockouts in force."));
+        .startsWith("Login lockouts in force in your tenant."));
     assertEquals("", assertInstanceOf(Span.class, children.get(2)).getText());
     assertEquals(view.grid(), children.get(3));
+    assertFalse(children.get(4).isVisible(), "the notice is shown only when needed (SC013)");
     assertEquals("100%", view.grid().getWidth());
     assertEquals("100%", view.grid().getHeight());
     assertEquals(List.of("Scope", "Tenant", "User", "Address", "Failures", "Locked until",
@@ -196,7 +207,7 @@ class LockoutManagementViewBrowserlessTest extends BrowserlessTest {
     var grid = test(view.grid());
 
     assertEquals("Gesperrte Konten", title(view));
-    assertEquals("Sperren nach fehlgeschlagenen Anmeldungen.",
+    assertEquals("Sperren Ihres Mandanten nach fehlgeschlagenen Anmeldungen.",
         assertInstanceOf(Paragraph.class, children(view).get(1)).getText());
     assertEquals(List.of("Bereich", "Mandant", "Benutzer", "Adresse", "Fehlversuche",
         "Gesperrt bis", "Stufe", "Aktion"), headers(grid));

@@ -18,6 +18,7 @@ import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnConfigurationKeys;
 import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
+import eu.jsentinel.jcustos.dx.internal.GateClass;
 import eu.jsentinel.jcustos.dx.internal.SecurityKeyCheckInputs;
 import eu.jsentinel.jcustos.dx.internal.SecurityKeyChecks;
 
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * Reports the security-key findings of the registered {@link WebAuthnServices} bundle
@@ -34,8 +36,11 @@ import java.util.Set;
  * {@code .securityKeys(...)}, judged again whenever the diagnostics run - so, for example,
  * {@code webauthn/mds-stale} appears once the metadata BLOB is due. In addition it reports
  * {@code webauthn/withholding-not-in-effect} when the registered authorization service no
- * longer withholds the roles with a requirement. Silent when no bundle is registered. The
- * codes are in {@link SecurityKeyDiagnosticCodes}.
+ * longer withholds the roles with a requirement, and (since 00.87.00, SC014)
+ * {@code webauthn/withholding-without-assurance} when a role has a requirement and the
+ * adapter's runtime source of the session assurance is missing - on REST, no
+ * {@code RestAuthenticationAssurance} installed - so that every such role stays withheld.
+ * Silent when no bundle is registered. The codes are in {@link SecurityKeyDiagnosticCodes}.
  *
  * @since 00.86.00
  */
@@ -64,6 +69,15 @@ public final class WebAuthnDiagnosticContributor implements DiagnosticContributo
         builder.addWarning(new ServiceWarning(finding.code(), finding.message(), finding.hint()));
       }
     });
+  }
+
+  /** A failing check counts as "missing": the roles stay withheld either way (fail closed). */
+  private static boolean missing(BooleanSupplier sourceMissing) {
+    try {
+      return sourceMissing.getAsBoolean();
+    } catch (RuntimeException failure) {
+      return true;
+    }
   }
 
   private static List<SecurityKeyChecks.Finding> findings(WebAuthnServices services,
@@ -98,6 +112,17 @@ public final class WebAuthnDiagnosticContributor implements DiagnosticContributo
       authorization = Optional.empty();
     }
     SecurityKeyChecks.checkWithholdingInEffect(services, authorization).ifPresent(findings::add);
+    boolean sourceMissing = inputs.map(SecurityKeyCheckInputs.Snapshot::assuranceSourceMissing)
+        .map(WebAuthnDiagnosticContributor::missing)
+        .orElse(false);
+    if (sourceMissing && SecurityKeyChecks.hasRequiringRule(services)) {
+      findings.add(new SecurityKeyChecks.Finding(
+          SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE, GateClass.ADVISORY,
+          "The adapter's source of the session assurance is not installed: every role with a "
+              + "security-key requirement is withheld from every request.",
+          "REST: install the application's RestAuthenticationAssurance (install()), or pass "
+              + ".securityKeys(services, k -> k.currentAssurance(...))."));
+    }
     return findings;
   }
 }

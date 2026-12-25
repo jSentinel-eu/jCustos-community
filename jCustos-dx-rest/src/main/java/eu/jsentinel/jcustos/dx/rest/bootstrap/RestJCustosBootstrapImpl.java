@@ -21,6 +21,9 @@ import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
 import eu.jsentinel.jcustos.dx.runtime.Severity;
+import eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
+import eu.jsentinel.jcustos.rest.RestAuthenticationAssurance;
 import eu.jsentinel.jcustos.rest.RestDecisionContext;
 import eu.jsentinel.jcustos.rest.RestDecisionMapping;
 import eu.jsentinel.jcustos.rest.RestOriginGuard;
@@ -29,7 +32,6 @@ import eu.jsentinel.jcustos.rest.RestSessionRevocation;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.NoopSessionPolicy;
-import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionStore;
 
 import java.util.ArrayList;
@@ -69,6 +71,15 @@ final class RestJCustosBootstrapImpl
    * @since 00.84.30
    */
   static final String CODE_SESSION_LIFETIME_INERT = "rest/session-lifetime-inert";
+
+  /**
+   * SC015 (CWE-613): {@code .sessions(s -> s.lifetimeBoundByToken())} declares that the
+   * application's tokens carry their own lifetime; reported as INFO in every mode in place of
+   * {@value #CODE_SESSION_LIFETIME_INERT}, so the declaration stays visible.
+   *
+   * @since 00.87.00
+   */
+  static final String CODE_SESSION_LIFETIME_DELEGATED = "rest/session-lifetime-delegated";
 
   /**
    * SB60 (CWE-613): {@code .securityVersion(...)} is configured, but the subject resolver
@@ -348,7 +359,7 @@ final class RestJCustosBootstrapImpl
                 + "session keeps working over REST.",
             "Override RestSubjectResolver.resolveSessionId(...) to return the SessionId the "
                 + "session record is saved under, or drop .storeBacked(...) if REST does not "
-                + "record sessions.")));
+                + "record sessions - REST then revokes no session.")));
   }
 
   /**
@@ -361,12 +372,18 @@ final class RestJCustosBootstrapImpl
    * a session store, as {@value #CODE_SESSION_LIFETIME_INERT} and
    * {@value #CODE_SECURITY_VERSION_INERT}; the severity follows JS-SEC-056, so STRICT does not
    * start.
+   *
+   * <p>SC015 (CWE-613, CWE-1188, since 00.87.00): reported independently of {@code .sessions(...)}
+   * as well. Without it - or with an empty {@code .sessions(s -> {})} - the resolver's secure
+   * default policy (30 min idle, 12 h absolute) is in effect, and a resolver without
+   * {@code resolveSessionMetadata} leaves it as inert as a configured one. Until 00.86.00 the
+   * check ran only after {@code .sessions(...)}, and a REST application without it started in
+   * STRICT without a finding. An application whose tokens carry their own lifetime declares so
+   * with {@code .sessions(s -> s.lifetimeBoundByToken())}: INFO
+   * {@value #CODE_SESSION_LIFETIME_DELEGATED} in place of the finding.
    */
   private void reportInertSessionChecks(List<RegisteredJCustosService> services,
                                         List<JCustosBootstrapWarning> warnings) {
-    if (!state.sessionsConfigured()) {
-      return;
-    }
     Class<?> resolverClass = registeredResolverClass(services).orElse(null);
     if (resolverClass == null) {
       // missing-rest-subject-resolver / ambiguous-rest-subject-resolver already said so
@@ -374,13 +391,28 @@ final class RestJCustosBootstrapImpl
     }
     GateClass gate = GateClass.BROKEN;
     SessionState session = state.sessionState();
-    if (sessionPolicyInEffect(services, session)
-        && !overrides(resolverClass, RESOLVE_SESSION_METADATA)) {
+    boolean metadataMissing = !overrides(resolverClass, RESOLVE_SESSION_METADATA);
+    if (session.lifetimeBoundByToken() && metadataMissing) {
+      warnings.add(new JCustosBootstrapWarning(
+          Severity.INFO,
+          CODE_SESSION_LIFETIME_DELEGATED,
+          ".sessions(s -> s.lifetimeBoundByToken()) declares that the tokens carry their own "
+              + "lifetime: the REST filters check no session lifetime for the RestSubjectResolver "
+              + resolverClass.getName() + ", which does not override "
+              + RESOLVE_SESSION_METADATA + "(...). The SessionPolicy of the resolver stays in "
+              + "effect for every other check.",
+          "Make sure every token expires - a signed token through exp, an opaque token through "
+              + "its table entry - or override " + RESOLVE_SESSION_METADATA + "(...)."));
+    } else if (sessionPolicyInEffect(session) && metadataMissing) {
       boolean recordFallback = session.sessionStore() != null
           && overrides(resolverClass, RESOLVE_SESSION_ID);
       gate.warningIn(state.mode(),
           CODE_SESSION_LIFETIME_INERT,
-          "A SessionPolicy is in effect, but the RestSubjectResolver " + resolverClass.getName()
+          (state.sessionsConfigured() && session.hasAnySelection()
+              ? "A SessionPolicy is in effect"
+              : "No session lifetime is configured, so the secure default SessionPolicy (30 min "
+                  + "idle, 12 h absolute) applies")
+              + ", but the RestSubjectResolver " + resolverClass.getName()
               + " does not override " + RESOLVE_SESSION_METADATA + "(...): the REST filters "
               + "cannot check the idle timeout, "
               + (recordFallback
@@ -390,8 +422,8 @@ final class RestJCustosBootstrapImpl
                       + "is accepted."),
           "Override RestSubjectResolver." + RESOLVE_SESSION_METADATA + "(...) in a resolver "
               + "class (a lambda cannot) to return the session's createdAt and "
-              + "lastActivityAt, or remove the session lifetime configuration REST does not "
-              + "use.")
+              + "lastActivityAt, or declare with .sessions(s -> s.lifetimeBoundByToken()) that "
+              + "your tokens carry their own lifetime.")
           .ifPresent(warnings::add);
     }
     boolean versionStoreRegistered = services.stream()
@@ -413,24 +445,51 @@ final class RestJCustosBootstrapImpl
   }
 
   /**
-   * Whether a {@code SessionPolicy} that enforces a lifetime is in effect: one the shared
-   * base registered from {@code .policy(...)}, {@code .timeout(...)} or
-   * {@code .absoluteLifetime(...)}, or the resolver's secure default that applies to
-   * {@code .storeBacked(...)} without limits. {@link NoopSessionPolicy} is the documented
-   * opt-out and enforces nothing.
+   * Whether a {@code SessionPolicy} that enforces a lifetime is in effect. SC015 (since
+   * 00.87.00): always, unless {@code .policy(NoopSessionPolicy.instance())} is configured or
+   * the resolver answers a {@link NoopSessionPolicy} at install time (registered through
+   * {@code META-INF/services} or {@code setSessionPolicy} outside the bootstrap) - with or
+   * without {@code .sessions(...)} and a session store, because the resolver applies its secure
+   * default either way. Until 00.86.00 the secure default counted only next to
+   * {@code .storeBacked(...)}.
    */
-  private static boolean sessionPolicyInEffect(List<RegisteredJCustosService> services,
-                                               SessionState session) {
+  private static boolean sessionPolicyInEffect(SessionState session) {
     if (session.policy() instanceof NoopSessionPolicy) {
       return false;
     }
-    boolean registered = services.stream()
-        .anyMatch(service -> service.spi() == SessionPolicy.class);
-    boolean secureDefault = session.sessionStore() != null
-        && session.policy() == null
-        && !session.timeoutConfigured()
-        && !session.absoluteLifetimeConfigured();
-    return registered || secureDefault;
+    try {
+      return !(JCustosServiceResolver.sessionPolicy() instanceof NoopSessionPolicy);
+    } catch (IllegalStateException ambiguous) {
+      // ambiguous-session-policy refuses the start; whichever wins enforces as far as known
+      return true;
+    }
+  }
+
+  /**
+   * SC014 (CWE-863, since 00.87.00): the source of the session assurance on REST is the
+   * {@link RestAuthenticationAssurance} the application installs - read for the request in
+   * scope, which {@code RestAuthorizationFilter} opens before it resolves the subject. A
+   * resolver that reads its roles through the registered authorization service then sees the
+   * proofs of its session, and {@code install()} no longer reports
+   * {@code webauthn/withholding-without-assurance} for a REST application. Whether a
+   * {@link RestAuthenticationAssurance} is installed is only known at runtime - the application
+   * may install it after the bootstrap - so the diagnostics ask whenever they run and report
+   * the code while none is. The store stays the application's: the bundle's assurance store,
+   * when it carries one, is left as it is.
+   */
+  @Override
+  protected Optional<AdapterAssurance> adapterAssurance(WebAuthnServices bundle,
+                                                        List<RegisteredJCustosService> services,
+                                                        List<JCustosBootstrapWarning> warnings) {
+    return Optional.of(new AdapterAssurance(bundle.assurances().orElse(null),
+        RestAuthenticationAssurance::ofCurrentRequest,
+        RestJCustosBootstrapImpl::noRestAssuranceInstalled));
+  }
+
+  /** SC014: no {@link RestAuthenticationAssurance} is registered with the lookups. */
+  private static boolean noRestAssuranceInstalled() {
+    return AuthenticationAssuranceLookups.registered().stream()
+        .noneMatch(RestAuthenticationAssurance.class::isInstance);
   }
 
   /**

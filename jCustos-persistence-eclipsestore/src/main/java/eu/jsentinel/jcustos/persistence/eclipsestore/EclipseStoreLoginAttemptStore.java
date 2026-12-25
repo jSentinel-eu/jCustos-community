@@ -242,6 +242,31 @@ final class EclipseStoreLoginAttemptStore implements LoginAttemptStore {
     });
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Filters during the walk of the working state, so the limit counts the keys of
+   * {@code tenant} alone (SC013).
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                    AttemptLimits addressLimits, TenantId tenant) {
+    requireNonNull(now, "now must not be null");
+    requireNonNull(accountLimits, "accountLimits must not be null");
+    if (limit < 1) {
+      throw new IllegalArgumentException("limit must be >= 1: " + limit);
+    }
+    return storage.write(() -> {
+      WorkingState runtime = runtime();
+      List<LockedKey> locked =
+          runtime.live.lockedKeys(now, limit, accountLimits, addressLimits, tenant);
+      removeDropped(runtime, storage.tables().loginAttempts);
+      return locked;
+    });
+  }
+
   // ── working state and its persistent copy ──────────────────────────
 
   /**

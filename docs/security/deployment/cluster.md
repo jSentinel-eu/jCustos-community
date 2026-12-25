@@ -188,7 +188,15 @@ it takes about five requests every 15 minutes.
        .orElseThrow();                                  // empty for NoopLoginAttemptPolicy
    Optional<LockoutInfo> lockout = admin.lockoutOf(TenantId.DEFAULT, "admin");
    List<LockoutInfo> all = admin.lockouts(100);         // account, (account, address), address
+   List<LockoutInfo> acme = admin.lockouts(TenantId.ofExternal("acme"), 100);   // one tenant
    ```
+
+   Since 00.87.00 (SC013) `lockouts(tenant, limit)` lists the lockouts of one tenant, and the limit
+   counts that tenant's lockouts alone - lockouts of other tenants sharing the store no longer crowd
+   them out. An address lockout belongs to the tenant it is listed under: the in-memory policy
+   shares its address counter among all tenants and lists it under `default`, the store-backed
+   policy under the tenant of its constructor; `unlockAddress` refuses any other tenant
+   (`lockout/foreign-tenant`).
 
    `LockoutInfo` carries the canonical user name, the address or address bucket, the failures, the
    end of the lockout and - for the in-memory policy - the lockout level; no secrets. With the
@@ -226,8 +234,8 @@ it takes about five requests every 15 minutes.
    without the permission gets `403` and the handler does not run.
 
    ```java
-   RestHandler lockouts = new RestLockoutAdministrationHandler(admin, subjectResolver)
-       .guardedBy(new RestAuthorizationFilter(subjectResolver));
+   RestHandler lockouts = new RestLockoutAdministrationHandler(admin, subjectResolver, tenants)
+       .guardedBy(new RestAuthorizationFilter(subjectResolver));     // tenants: RestTenantResolver
    // GET  /admin/lockouts[?limit=100]           list (JSON array, soonest end first)
    // GET  /admin/lockouts?user=admin[&tenant=]  the lockout of one account, or []
    // POST /admin/lockouts?user=admin[&tenant=]  lift an account lockout
@@ -236,6 +244,32 @@ it takes about five requests every 15 minutes.
 
    The unlock is attributed to the subject the resolver reports for the request. A `POST` changes
    state: behind a cookie-based session install the `RestOriginGuard` as well.
+
+   **Tenant scope (since 00.87.00, SC013, CWE-639).** `admin:lockouts` names no tenant, so both
+   adapters keep the administrator to a tenant themselves. In a multi-tenant installation where an
+   administrator of one tenant holds the permission, build the REST handler with a tenant source,
+   `new RestLockoutAdministrationHandler(admin, subjectResolver, RestTenantResolver.of(userOf,
+   subjectIdResolver))`: a `GET` lists the caller's tenant only, a request without `tenant` acts in
+   it, a `tenant` that names another tenant is refused with `403` `lockout/tenant-mismatch`, and a
+   caller whose tenant cannot be established with `403` `lockout/tenant-unresolved`; both are
+   audited as `AccessDenied` (`lockout-administration:tenant-mismatch`,
+   `lockout-administration:tenant-unresolved`). A caller the resolver names `TenantId.DEFAULT`
+   for - every administrator `SubjectIdResolver.tenantFor` does not map - counts as unresolved as
+   well (SB69, the rule of `JCustosPolicies.sameTenant`): an unmapped administrator would
+   otherwise reach the default tenant and, over the in-memory policy, the address lockouts of
+   every tenant. Map every administrator to the tenant they administer. The two-argument
+   constructor is the explicit single-tenant scope: every caller acts in `TenantId.DEFAULT`, which
+   this scope alone accepts - right for a single-tenant installation, where nothing changes, and
+   never to be mounted in a multi-tenant one. An operator console over every tenant uses
+   `RestLockoutAdministrationHandler.allTenants(admin, subjectResolver)`; there a `GET` without
+   `tenant` lists every tenant and `tenant` picks any tenant, as every handler did until 00.86.00.
+   `LockoutManagementView` takes the `SessionManagementScope` of the session-management view: every
+   constructor without a scope limits it to `SessionManagementScope.currentTenant()`, which treats
+   an administrator of `TenantId.DEFAULT` as unresolved in the same way (empty grid, notice, every
+   unlock refused). A single-tenant application passes
+   `SessionManagementScope.currentTenantAllowingDefault()` explicitly, and `allTenants()` is the
+   explicit choice of an operator view. An administration of the application that does not report
+   `separatesTenants()` is served in the single-tenant scopes only.
 
 **What a restart does.** With the in-memory policy a restart forgets every counter - the lockouts
 of real attackers as well - and the attacker locks the account again with `failureThreshold`

@@ -195,6 +195,10 @@ import static java.util.Objects.requireNonNull;
  *       {@link UnlockError.ForeignTenant}.</li>
  * </ul>
  * {@link LoginAttemptKey} is unchanged; persisted keys stay valid.
+ * {@link #lockouts(TenantId, int)} lists the lockouts of one tenant, the limit counting that
+ * tenant's alone, and {@link #unlockAddress} lifts the address key only for the tenant of the
+ * constructor, which the address lockouts are listed under; any other tenant is refused with
+ * {@link UnlockError.ForeignTenant} (SC013, CWE-639, since 00.87.00).
  */
 @ExperimentalJCustosApi
 public final class StoreBackedLoginAttemptPolicy
@@ -697,23 +701,55 @@ public final class StoreBackedLoginAttemptPolicy
    *
    * <p>Reports what {@link LoginAttemptStore#lockedKeys} reports for this policy's tenant - for
    * every tenant when the policy was built for {@link TenantId#DEFAULT} (SC008); a
-   * store that keeps the SPI default reports nothing. The store is asked for {@code limit} keys
-   * of all tenants, so a store shared by several tenants may return fewer.
+   * store that keeps the SPI default reports nothing. A policy bound to a tenant asks the store
+   * for the keys of that tenant ({@link LoginAttemptStore#lockedKeys(Instant, int,
+   * LoginAttemptStore.AttemptLimits, LoginAttemptStore.AttemptLimits, TenantId)}), so lockouts of
+   * other tenants sharing the store no longer crowd its own out of the list (SC013).
    *
    * @since 00.84.30
    */
   @Override
   public List<LockoutInfo> lockouts(int limit) {
     LockoutAdministrationSupport.requirePositiveLimit(limit);
-    List<LockoutInfo> found = new ArrayList<>();
-    for (LockedKey locked : store.lockedKeys(clock.instant(), limit, limits, addressLimits)) {
-      LoginAttemptKey key = locked.key();
-      if (!TenantId.DEFAULT.equals(tenant) && !key.tenant().equals(tenant)) {
-        continue;
-      }
-      found.add(lockoutInfo(locked));
+    List<LockedKey> locked = TenantId.DEFAULT.equals(tenant)
+        ? store.lockedKeys(clock.instant(), limit, limits, addressLimits)
+        : store.lockedKeys(clock.instant(), limit, limits, addressLimits, tenant);
+    return locked.stream().map(this::lockoutInfo).toList();
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>A policy built for {@link TenantId#DEFAULT} serves every tenant and lists the keys of
+   * {@code tenant} - its address lockouts only for {@link TenantId#DEFAULT}, the tenant the
+   * address key is written in; a policy bound to a tenant lists its own lockouts for that tenant
+   * and nothing for any other. The limit counts the lockouts of {@code tenant} alone (SC013).
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public List<LockoutInfo> lockouts(TenantId tenant, int limit) {
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    if (!servesTenant(tenant)) {
+      return List.of();
     }
-    return List.copyOf(found);
+    return store.lockedKeys(clock.instant(), limit, limits, addressLimits, accountTenant(tenant))
+        .stream()
+        .map(this::lockoutInfo)
+        .toList();
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>{@code true} since 00.87.00 (SC008): the account and tuple keys carry the tenant of the
+   * attempt, and the address key belongs to the tenant of the constructor.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public boolean separatesTenants() {
+    return true;
   }
 
   /**
@@ -757,7 +793,9 @@ public final class StoreBackedLoginAttemptPolicy
     if (invalid.isPresent()) {
       return Result.failure(invalid.get());
     }
-    if (!servesTenant(tenant)) {
+    if (!LockoutAdministrationSupport.tenantOrDefault(tenant).equals(this.tenant)) {
+      // SC013 (CWE-639): the address key belongs to the tenant of the constructor - for a policy
+      // that serves every tenant it is shared by all of them, and no other tenant may lift it
       return Result.failure(foreignTenant());
     }
     String bucket = LockoutAdministrationSupport.addressBucket(addressLimit, address);

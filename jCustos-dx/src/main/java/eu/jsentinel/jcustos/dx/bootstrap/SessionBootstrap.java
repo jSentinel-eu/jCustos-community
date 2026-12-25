@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.dx.bootstrap;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.SubjectIdResolver;
 import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionPolicy;
@@ -98,4 +99,25 @@ public interface SessionBootstrap {
    * @return this builder
    */
   SessionBootstrap policy(SessionPolicy<?> policy);
+
+  /**
+   * Declares that the application's REST tokens carry their own lifetime - a signed token with
+   * {@code exp}, an opaque token whose table entry expires - so the REST filters need not check
+   * the session lifetime through {@code RestSubjectResolver.resolveSessionMetadata(...)}
+   * (SC015, CWE-613).
+   *
+   * <p>Effect in the REST bootstrap only: instead of {@code rest/session-lifetime-inert} it
+   * reports the INFO {@code rest/session-lifetime-delegated}, which keeps the declaration
+   * visible. The policy of {@code JCustosServiceResolver} stays as configured - the secure
+   * default unless another policy is set -, so every other lifetime check keeps working; unlike
+   * {@code .policy(NoopSessionPolicy.instance())}, which switches the lifetime off for every
+   * adapter in the JVM. The Vaadin bootstrap, which reads the lifetime from its own session,
+   * reports {@code vaadin/session-lifetime-delegation-not-applicable} (INFO); the standalone
+   * bootstrap reports {@code standalone/sessions-not-applicable} as for every selection.
+   *
+   * @return this builder
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  SessionBootstrap lifetimeBoundByToken();
 }

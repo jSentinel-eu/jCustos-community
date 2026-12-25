@@ -37,6 +37,7 @@ public final class SessionState {
   private SessionPolicy<?> policy;
   private boolean timeoutConfigured;
   private boolean absoluteLifetimeConfigured;
+  private boolean lifetimeBoundByToken;
 
   public SessionStore sessionStore() {
     return sessionStore;
@@ -97,6 +98,18 @@ public final class SessionState {
   }
 
   /**
+   * @return whether {@code .sessions(s -> s.lifetimeBoundByToken())} declared that the REST
+   *         tokens carry their own lifetime (SC015, since 00.87.00)
+   */
+  public boolean lifetimeBoundByToken() {
+    return lifetimeBoundByToken;
+  }
+
+  public void lifetimeBoundByToken(boolean bound) {
+    this.lifetimeBoundByToken = bound;
+  }
+
+  /**
    * @return {@code true} when any selection method ran at all —
    *         {@code .sessions(s -> {})} returns {@code false} here
    */
@@ -106,6 +119,7 @@ public final class SessionState {
         || subjectIdResolver != null
         || timeoutConfigured
         || absoluteLifetimeConfigured
-        || policy != null;
+        || policy != null
+        || lifetimeBoundByToken;
   }
 }

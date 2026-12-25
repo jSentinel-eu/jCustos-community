@@ -18,6 +18,7 @@ import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * The inputs of {@link SecurityKeyChecks} that {@code .securityKeys(...)} was configured with -
@@ -48,9 +49,22 @@ public final class SecurityKeyCheckInputs {
    * @param knownRoles the known roles of the sub-builder; non-null
    * @param keys       the configuration-key source; non-null
    * @param clock      the clock; non-null
+   * @param assuranceSourceMissing whether the adapter's runtime source of the session assurance
+   *                   is missing, asked whenever the diagnostics run (SC014, since 00.87.00);
+   *                   non-null
    */
   public record Snapshot(WebAuthnServices bundle, Set<RoleName> knownRoles,
-                         WebAuthnConfigurationKeys keys, Clock clock) {
+                         WebAuthnConfigurationKeys keys, Clock clock,
+                         BooleanSupplier assuranceSourceMissing) {
+
+    /**
+     * The answer of a source that cannot go missing at runtime: an explicit
+     * {@code .currentAssurance(...)}, the Vaadin adapter, or no source at all - which
+     * {@code install()} reports itself.
+     *
+     * @since 00.87.00
+     */
+    public static final BooleanSupplier SOURCE_PRESENT = () -> false;
 
     /** Validates the components. */
     public Snapshot {
@@ -58,6 +72,20 @@ public final class SecurityKeyCheckInputs {
       knownRoles = Set.copyOf(Objects.requireNonNull(knownRoles, "knownRoles"));
       Objects.requireNonNull(keys, "keys");
       Objects.requireNonNull(clock, "clock");
+      Objects.requireNonNull(assuranceSourceMissing, "assuranceSourceMissing");
+    }
+
+    /**
+     * Inputs without a runtime source to check.
+     *
+     * @param bundle     as in the canonical constructor
+     * @param knownRoles as in the canonical constructor
+     * @param keys       as in the canonical constructor
+     * @param clock      as in the canonical constructor
+     */
+    public Snapshot(WebAuthnServices bundle, Set<RoleName> knownRoles,
+                    WebAuthnConfigurationKeys keys, Clock clock) {
+      this(bundle, knownRoles, keys, clock, SOURCE_PRESENT);
     }
   }
 

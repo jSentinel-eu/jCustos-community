@@ -108,7 +108,8 @@ class LockoutManagementViewTest {
     lock("bob");
     bindSubject("operator", Set.of(ADMIN_LOCKOUTS));
     LockoutManagementView view = new LockoutManagementView(policy,
-        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS));
+        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS),
+        SessionManagementScope.currentTenantAllowingDefault());
     LockoutInfo admin = accountRow(view, "admin");
     assertEquals(T0.plus(LoginAttemptConfiguration.defaults().initialLockout()), admin.lockedUntil());
 
@@ -134,7 +135,8 @@ class LockoutManagementViewTest {
     bindSubject("mallory", Set.of());
     JCustosServiceResolver.setJCustosAuditService(audit);
     LockoutManagementView view = new LockoutManagementView(policy,
-        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS));
+        SecuredVisibility.Requirement.permission(ADMIN_LOCKOUTS),
+        SessionManagementScope.currentTenantAllowingDefault());
 
     assertEquals(Optional.empty(), view.unlockIfAllowed(accountRow(view, "admin")));
     assertEquals("Unlock refused: missing permission.", view.statusText());
@@ -152,7 +154,9 @@ class LockoutManagementViewTest {
   @DisplayName("an unlock nobody can be held to account for is refused by the policy")
   void unattributedUnlockIsRefused() {
     lock("admin");
-    LockoutManagementView view = new LockoutManagementView(policy);
+    // SC013: over every tenant, so that the policy's own check is the one that refuses
+    LockoutManagementView view = new LockoutManagementView(policy,
+        SecuredVisibility.Requirement.none(), SessionManagementScope.allTenants());
 
     Result<UnlockOutcome, UnlockError> result =
         view.unlockIfAllowed(accountRow(view, "admin")).orElseThrow();

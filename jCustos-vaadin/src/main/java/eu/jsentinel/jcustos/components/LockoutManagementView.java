@@ -34,6 +34,7 @@ import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptAdministration;
 import eu.jsentinel.jcustos.bruteforce.SignInPath;
@@ -45,6 +46,7 @@ import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
@@ -81,6 +83,27 @@ import static java.util.Objects.requireNonNull;
  * refused attempt as {@code AccessDenied}. An unlock is always attributed: without a resolvable
  * current subject the policy refuses it with {@link UnlockError.MissingActor}.
  *
+ * <p><strong>Tenant scope (since 00.87.00, SC013, CWE-639, CWE-668).</strong> The permission
+ * names no tenant, so the view keeps the administrator to a tenant itself, with the
+ * {@link SessionManagementScope} the {@link SessionManagementView} uses as well. Every
+ * constructor without a scope limits the view to {@link SessionManagementScope#currentTenant()},
+ * the tenant the registered {@code SubjectIdResolver} names for the signed-in administrator: the
+ * grid lists {@link LoginAttemptAdministration#lockouts(eu.jsentinel.jcustos.authorization.api.tenant.TenantId, int)}
+ * of that tenant, and the Unlock handler refuses a row of another tenant - nothing lifted,
+ * {@code AccessDenied} with {@link #REASON_TENANT_MISMATCH}. When no tenant can be resolved, and
+ * when the administrator resolves to {@link TenantId#DEFAULT} - the tenant of a user the
+ * resolver does not map, which counts as unknown as in {@code JCustosPolicies.sameTenant}
+ * (SB69) - the grid stays empty, a notice says so and every unlock is refused (fail closed).
+ * Without that rule an unmapped administrator would reach the default tenant and, over a policy
+ * that keeps one counter for all tenants, the address lockouts of every tenant. An
+ * administration that does not {@link LoginAttemptAdministration#separatesTenants() separate the
+ * tenants} is therefore shown in {@link SessionManagementScope#currentTenantAllowingDefault()}
+ * only, to an administrator of the default tenant. A single-tenant application, where every
+ * lockout and every administrator carry the default tenant, passes
+ * {@link SessionManagementScope#currentTenantAllowingDefault()} explicitly; with a constructor
+ * without a scope its view stays empty. {@link SessionManagementScope#allTenants()} is the
+ * explicit choice of an operator view over every tenant, as every view was until 00.86.00.
+ *
  * <p><strong>Sign-in paths (since 00.86.00, WebAuthn-6).</strong> Hand the view the combined
  * administration of {@code SignInPathPolicies.administration()} and it lists the lockouts of
  * every path - password, security key, TOTP, recovery code, enrolment link - with a column
@@ -110,6 +133,14 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   static final String AUDIT_ROUTE = "lockout-management";
   /** Audit reason when the unlock guard refuses. */
   static final String REASON_REQUIREMENT_NOT_MET = "lockout-management:requirement-not-met";
+  /**
+   * Audit reason when an unlock is refused because the lockout belongs to another tenant than
+   * the administrator's, or no tenant can be resolved (SC013).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_TENANT_MISMATCH = "lockout-management:tenant-mismatch";
 
   /** Translation key of the heading; fallback "Locked Accounts". */
   public static final String KEY_TITLE = "jcustos.lockout.title";
@@ -118,6 +149,33 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    * begins "Login lockouts in force.".
    */
   public static final String KEY_DESCRIPTION = "jcustos.lockout.description";
+  /**
+   * Translation key of the explanation below the heading of a view limited to the
+   * administrator's tenant (SC013) - the default scope; fallback the English paragraph that
+   * begins "Login lockouts in force in your tenant.". {@link #KEY_DESCRIPTION} is the explanation
+   * of a view over every tenant.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_DESCRIPTION_TENANT = "jcustos.lockout.description.tenant";
+  /**
+   * Translation key of the notice of a tenant-scoped view whose tenant cannot be resolved, or
+   * whose administration keeps one counter for all tenants (SC013); fallback "Your tenant could
+   * not be determined, or the lockouts are not kept per tenant, so no lockouts are listed.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_TENANT_UNRESOLVED = "jcustos.lockout.tenant-unresolved";
+  /**
+   * Translation key of the status after an unlock refused for the tenant (SC013); fallback
+   * "Unlock refused: the lockout does not belong to your tenant.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_STATUS_REFUSED_TENANT = "jcustos.lockout.status.refused-tenant";
   /** Translation key of the scope column header; fallback "Scope". */
   public static final String KEY_COLUMN_SCOPE = "jcustos.lockout.column.scope";
   /** Translation key of the tenant column header; fallback "Tenant". */
@@ -169,10 +227,17 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   public static final String KEY_STATUS_FAILED = "jcustos.lockout.status.failed";
 
   private static final String FALLBACK_TITLE = "Locked Accounts";
-  private static final String FALLBACK_DESCRIPTION =
-      "Login lockouts in force. Unlock resets the failures, the lockout and its escalation "
+  private static final String UNLOCK_EXPLANATION =
+      " Unlock resets the failures, the lockout and its escalation "
           + "level of the account - from every address - or of the address. Attempts that are "
           + "being checked at that moment keep their slot. Every unlock is audited.";
+  private static final String FALLBACK_DESCRIPTION = "Login lockouts in force." + UNLOCK_EXPLANATION;
+  private static final String FALLBACK_DESCRIPTION_TENANT =
+      "Login lockouts in force in your tenant." + UNLOCK_EXPLANATION;
+  private static final String FALLBACK_TENANT_UNRESOLVED = "Your tenant could not be determined, "
+      + "or the lockouts are not kept per tenant, so no lockouts are listed.";
+  private static final String FALLBACK_STATUS_REFUSED_TENANT =
+      "Unlock refused: the lockout does not belong to your tenant.";
   private static final String FALLBACK_COLUMN_SCOPE = "Scope";
   private static final String FALLBACK_COLUMN_TENANT = "Tenant";
   private static final String FALLBACK_COLUMN_USER = "User";
@@ -191,8 +256,11 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
 
   private final LoginAttemptAdministration administration;
   private final Requirement requirement;
+  private final SessionManagementScope scope;
   private final Grid<LockoutInfo> grid;
   private final Span status = new Span();
+  private final Span notice = new Span();
+  private boolean tenantUnresolved;
   private final Title title = new Title();
   private final Paragraph description = new Paragraph();
   private Grid.Column<LockoutInfo> scopeColumn;
@@ -207,8 +275,11 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   private Grid.Column<LockoutInfo> actionColumn;
 
   /**
-   * Creates a view without a view-level unlock guard. Protect the route with
-   * {@code @RequiresPermission(LoginAttemptAdministration.PERMISSION)}.
+   * Creates a view without a view-level unlock guard, limited to the administrator's tenant
+   * ({@link SessionManagementScope#currentTenant()}, SC013; until 00.86.00 every tenant), which
+   * refuses an administrator of the default tenant; a single-tenant application uses the
+   * constructor with {@link SessionManagementScope#currentTenantAllowingDefault()}. Protect the
+   * route with {@code @RequiresPermission(LoginAttemptAdministration.PERMISSION)}.
    *
    * @param administration the administration of the resolved login-attempt policy; non-null
    */
@@ -218,7 +289,10 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
 
   /**
    * Creates a view whose Unlock handler re-checks {@code requirement} against the current
-   * subject before it unlocks.
+   * subject before it unlocks, limited to the administrator's tenant
+   * ({@link SessionManagementScope#currentTenant()}, SC013; until 00.86.00 every tenant), which
+   * refuses an administrator of the default tenant; a single-tenant application uses the
+   * constructor with {@link SessionManagementScope#currentTenantAllowingDefault()}.
    *
    * @param administration the administration of the resolved login-attempt policy; non-null
    * @param requirement    roles and permissions a subject must hold to unlock; non-null,
@@ -226,8 +300,26 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    */
   public LockoutManagementView(LoginAttemptAdministration administration,
                                Requirement requirement) {
+    this(administration, requirement, SessionManagementScope.currentTenant());
+  }
+
+  /**
+   * Creates a view over the lockouts of {@code scope} whose Unlock handler re-checks
+   * {@code requirement} and the tenant of the row before it unlocks (SC013).
+   *
+   * @param administration the administration of the resolved login-attempt policy; non-null
+   * @param requirement    roles and permissions a subject must hold to unlock; non-null,
+   *                       {@link Requirement#none()} disables the role guard, never the tenant
+   *                       check
+   * @param scope          whose lockouts the view lists and may lift; non-null
+   * @since 00.87.00 (experimental, as the view)
+   */
+  public LockoutManagementView(LoginAttemptAdministration administration,
+                               Requirement requirement,
+                               SessionManagementScope scope) {
     this.administration = requireNonNull(administration, "administration must not be null");
     this.requirement = requireNonNull(requirement, "requirement must not be null");
+    this.scope = requireNonNull(scope, "scope must not be null");
     this.grid = buildGrid();
 
     VerticalLayout root = getContent();
@@ -235,6 +327,9 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     root.setSizeFull();
     root.add(title, description);
     root.add(status, grid);
+    notice.addClassName("lockout-management-notice");
+    notice.setVisible(false);
+    root.add(notice);
     applyTexts();
 
     refresh();
@@ -247,7 +342,10 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
    */
   private void applyTexts() {
     title.setText(tr(KEY_TITLE, FALLBACK_TITLE));
-    description.setText(tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION));
+    description.setText(scope.isAllTenants()
+        ? tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION)
+        : tr(KEY_DESCRIPTION_TENANT, FALLBACK_DESCRIPTION_TENANT));
+    applyNotice();
     scopeColumn.setHeader(tr(KEY_COLUMN_SCOPE, FALLBACK_COLUMN_SCOPE));
     if (pathColumn != null) {
       pathColumn.setHeader(tr(KEY_COLUMN_PATH, FALLBACK_COLUMN_PATH));
@@ -259,6 +357,11 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     lockedUntilColumn.setHeader(tr(KEY_COLUMN_LOCKED_UNTIL, FALLBACK_COLUMN_LOCKED_UNTIL));
     levelColumn.setHeader(tr(KEY_COLUMN_LEVEL, FALLBACK_COLUMN_LEVEL));
     actionColumn.setHeader(tr(KEY_COLUMN_ACTION, FALLBACK_COLUMN_ACTION));
+  }
+
+  private void applyNotice() {
+    notice.setText(tenantUnresolved ? tr(KEY_TENANT_UNRESOLVED, FALLBACK_TENANT_UNRESOLVED) : "");
+    notice.setVisible(tenantUnresolved);
   }
 
   private String tr(String key, String fallback, Object... params) {
@@ -321,7 +424,8 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
   /**
    * Lifts the lockout of {@code info} - on the sign-in path of {@code info} only - if the
    * current subject satisfies the requirement this view
-   * was constructed with, attributing the unlock to that subject. A refused attempt is audited as
+   * was constructed with and, in a tenant scope, {@code info} belongs to the administrator's
+   * tenant (SC013), attributing the unlock to that subject. A refused attempt is audited as
    * {@code AccessDenied} and changes nothing.
    *
    * @param info the lockout to lift
@@ -334,7 +438,7 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
           .map(v -> SecuredVisibility.isAllowed(requirement, v.roles(), v.permissions()))
           .orElse(false);
       if (!allowed) {
-        auditRefusedUnlock();
+        auditRefusedUnlock(REASON_REQUIREMENT_NOT_MET, null);
         status.setText(tr(KEY_STATUS_REFUSED, FALLBACK_STATUS_REFUSED));
         return Optional.empty();
       }
@@ -342,6 +446,15 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     String actor = CurrentSubject.currentJCustosSubject()
         .map(JCustosSubject::subjectId)
         .orElse(null);
+    if (!scope.isAllTenants()) {
+      // SC013 (CWE-639): the administrator's tenant, resolved now, decides - not the grid
+      Optional<TenantId> tenant = servedTenant();
+      if (tenant.isEmpty() || !tenant.get().equals(info.tenant())) {
+        auditRefusedUnlock(REASON_TENANT_MISMATCH, actor);
+        status.setText(tr(KEY_STATUS_REFUSED_TENANT, FALLBACK_STATUS_REFUSED_TENANT));
+        return Optional.empty();
+      }
+    }
     Result<UnlockOutcome, UnlockError> result = info.scope() == LockoutInfo.Scope.ADDRESS
         ? administration.unlockAddress(info.path(), info.tenant(), info.address(), actor)
         : administration.unlock(info.path(), info.tenant(), info.userName(), actor);
@@ -352,11 +465,22 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     return Optional.of(result);
   }
 
-  private void auditRefusedUnlock() {
+  /**
+   * The tenant a tenant-scoped view serves: the administrator's, when it can be resolved, is not
+   * the default tenant - unless the scope {@link SessionManagementScope#allowsDefaultTenant()
+   * allows it} (SB69) - and the administration keeps its counters per tenant, or the tenant is
+   * the default tenant; empty otherwise (SC013, fail closed).
+   */
+  private Optional<TenantId> servedTenant() {
+    return scope.tenant()
+        .filter(tenant -> scope.allowsDefaultTenant() || !TenantId.DEFAULT.equals(tenant))
+        .filter(tenant -> administration.separatesTenants() || TenantId.DEFAULT.equals(tenant));
+  }
+
+  private void auditRefusedUnlock(String reason, String actor) {
     try {
       JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-      sink.publish(new AccessDenied(
-          Instant.now(Clock.systemUTC()), null, AUDIT_ROUTE, REASON_REQUIREMENT_NOT_MET));
+      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE, reason));
     } catch (RuntimeException auditFailure) {
       logger().warn("lockout-management: AccessDenied audit for a refused unlock failed: {}",
           auditFailure.toString());
@@ -368,9 +492,36 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
     return requirement;
   }
 
-  /** Re-reads the lockouts and rebinds the grid. */
+  /**
+   * @return whose lockouts the view lists and may lift
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public final SessionManagementScope scope() {
+    return scope;
+  }
+
+  /**
+   * Re-reads the lockouts of the scope and rebinds the grid: the lockouts of the
+   * administrator's tenant, or of every tenant for {@link SessionManagementScope#allTenants()}. A
+   * tenant scope whose tenant cannot be resolved shows an empty grid and a notice (SC013).
+   */
   public final void refresh() {
-    grid.setItems(administration.lockouts(MAX_LISTED_LOCKOUTS));
+    if (scope.isAllTenants()) {
+      tenantUnresolved = false;
+      grid.setItems(administration.lockouts(MAX_LISTED_LOCKOUTS));
+    } else {
+      Optional<TenantId> tenant = servedTenant();
+      tenantUnresolved = tenant.isEmpty();
+      if (tenantUnresolved) {
+        logger().warn("lockout-management: the administrator's tenant cannot be resolved, or the"
+            + " administration does not keep its lockouts per tenant; no lockouts are listed");
+        grid.setItems(List.of());
+      } else {
+        grid.setItems(administration.lockouts(tenant.get(), MAX_LISTED_LOCKOUTS));
+      }
+    }
+    applyNotice();
   }
 
   /** @return the grid the view renders - exposed for tests */

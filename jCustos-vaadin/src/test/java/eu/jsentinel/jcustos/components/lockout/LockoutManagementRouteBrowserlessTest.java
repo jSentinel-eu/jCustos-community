@@ -40,6 +40,8 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptConfiguration;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptContext;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.components.LockoutManagementView;
+import eu.jsentinel.jcustos.components.SecuredVisibility;
+import eu.jsentinel.jcustos.components.SessionManagementScope;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
@@ -203,8 +205,10 @@ class LockoutManagementRouteBrowserlessTest extends BrowserlessTest {
     static final AtomicInteger INSTANCES = new AtomicInteger();
 
     public AdminLockoutsView() {
+      // a single-tenant application: the explicit scope that accepts the default tenant (SC013)
       super(LoginAttemptAdministration.of(JCustosServiceResolver.loginAttemptPolicy())
-          .orElseThrow());
+          .orElseThrow(), SecuredVisibility.Requirement.none(),
+          SessionManagementScope.currentTenantAllowingDefault());
       INSTANCES.incrementAndGet();
     }
   }

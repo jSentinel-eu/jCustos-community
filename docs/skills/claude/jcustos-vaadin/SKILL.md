@@ -624,6 +624,14 @@ admin route that extends `LockoutManagementView` and carries
 `@RequiresPermission(LoginAttemptAdministration.PERMISSION)`
 (`admin:lockouts`), next to the session-management route. Every unlock
 is audited as `RoleRevoked` with the administrator as `revokedBy`.
+Since 00.87.00 (SC013) the view is limited to the administrator's
+tenant (`SessionManagementScope.currentTenant()`, as the session view),
+and an administrator of `TenantId.DEFAULT` counts as unresolved there:
+the grid stays empty. A single-tenant application, where every
+administrator is of the default tenant, calls
+`super(admin, Requirement.none(), SessionManagementScope.currentTenantAllowingDefault())`;
+an operator view over every tenant passes
+`SessionManagementScope.allTenants()` as third constructor argument.
 
 ### A denial points to another route
 

@@ -80,7 +80,20 @@ import java.util.Set;
  *
  * <p><strong>Authorisation.</strong> The interface does not check who calls it. An adapter that
  * offers it - a view, a REST route - guards it with {@link #PERMISSION} and passes the subject
- * id of the caller as {@code actor}.
+ * id of the caller as {@code actor}. {@link #PERMISSION} names no tenant: in a multi-tenant
+ * application where an administrator of one tenant holds it, the adapter must in addition keep
+ * the caller to the caller's own tenant (SC013, CWE-639) - list with
+ * {@link #lockouts(TenantId, int)}, and lift only a lockout of that tenant. The shipped adapters
+ * {@code RestLockoutAdministrationHandler} and {@code LockoutManagementView} do so unless they
+ * are built explicitly for every tenant.
+ *
+ * <p><strong>Tenants (since 00.87.00, SC013).</strong> {@link #lockouts(TenantId, int)} lists the
+ * lockouts of one tenant; the limit counts that tenant's lockouts alone. {@link #separatesTenants()}
+ * tells an adapter whether every {@link LockoutInfo} names the tenant whose counter is locked -
+ * the shipped policies do since SC008. An address counter belongs to the tenant it is reported
+ * under: the {@link InMemoryLoginAttemptPolicy} shares it among all tenants and reports it under
+ * {@link TenantId#DEFAULT}, a {@link StoreBackedLoginAttemptPolicy} under the tenant of its
+ * constructor.
  *
  * @since 00.84.30
  */
@@ -119,6 +132,68 @@ public interface LoginAttemptAdministration {
    * @throws IllegalArgumentException when {@code limit} is below 1
    */
   List<LockoutInfo> lockouts(int limit);
+
+  /**
+   * The lockouts in force in one tenant, as {@link #lockouts(int)} lists them for every tenant
+   * (SC013, CWE-639): only entries whose {@link LockoutInfo#tenant()} is {@code tenant}.
+   *
+   * <p>The default filters {@link #lockouts(int)}, so lockouts of other tenants may take up part
+   * of the limit. The shipped policies and the combined administration of
+   * {@link SignInPathPolicies} override it and apply the limit to the tenant's lockouts alone.
+   *
+   * @param tenant the tenant; {@code null} means {@link TenantId#DEFAULT}
+   * @param limit  the most entries to return; at least 1
+   * @return at most {@code limit} lockouts of {@code tenant}; never {@code null}
+   * @throws IllegalArgumentException when {@code limit} is below 1
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default List<LockoutInfo> lockouts(TenantId tenant, int limit) {
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    TenantId wanted = LockoutAdministrationSupport.tenantOrDefault(tenant);
+    return lockouts(limit).stream().filter(info -> info.tenant().equals(wanted)).toList();
+  }
+
+  /**
+   * The lockouts in force in one tenant on one sign-in path; the limit applies to that tenant
+   * and path alone.
+   *
+   * <p>The default answers {@link #lockouts(TenantId, int)}, tagged with {@code path}, for a
+   * path of {@link #signInPaths()} and an empty list for any other path.
+   *
+   * @param path   the sign-in path; non-null
+   * @param tenant the tenant; {@code null} means {@link TenantId#DEFAULT}
+   * @param limit  the most entries to return; at least 1
+   * @return at most {@code limit} lockouts of {@code tenant} on {@code path}; never {@code null}
+   * @throws IllegalArgumentException when {@code limit} is below 1
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default List<LockoutInfo> lockouts(SignInPath path, TenantId tenant, int limit) {
+    Objects.requireNonNull(path, "path");
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    return signInPaths().contains(path)
+        ? lockouts(tenant, limit).stream().map(info -> info.withPath(path)).toList()
+        : List.of();
+  }
+
+  /**
+   * Whether every {@link LockoutInfo} this administration hands out names the tenant whose
+   * counter is locked, and every unlock acts on the counters of the tenant it is given alone
+   * (SC013). An adapter limited to the caller's tenant shows an administration that answers
+   * {@code false} only to an administrator of {@link TenantId#DEFAULT}.
+   *
+   * <p>The default is {@code false}: an administration written by an application before 00.87.00
+   * may keep one counter for all tenants. The shipped policies answer {@code true} (SC008), the
+   * combined administration of {@link SignInPathPolicies} when every path's administration does.
+   *
+   * @return {@code true} when the counters and their reports are kept per tenant
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean separatesTenants() {
+    return false;
+  }
 
   /**
    * Lifts the lockout of an account: the account key and every (account, address) key of that

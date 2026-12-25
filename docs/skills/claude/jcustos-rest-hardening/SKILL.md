@@ -304,6 +304,13 @@ apply on top:
   store in a `VersionBumpingRoleAssignmentStore`: change roles only
   through `WebAuthnServices.registered().orElseThrow().roleStore()`, so
   a grant ends the subject's sessions and starts the enrolment period.
+- **The withholding holds on REST (00.87.00, SC014).** The
+  `RestAuthorizationFilter` restricts the subject the resolver reports:
+  a key-requiring role - from the registered service, a token claim or
+  a directory - is taken out, with its permissions, while the session
+  holds no key proof, and the request is refused (`403`). Install the
+  `RestAuthenticationAssurance` over the store the sign-in records the
+  proofs in; without it every requiring role stays withheld.
 - **One store per sign-in path.** `SignInPathPolicies` refuses one
   `LoginAttemptStore` for two paths; a password lockout must not lock
   the key, and failed TOTP codes must not lock the password.

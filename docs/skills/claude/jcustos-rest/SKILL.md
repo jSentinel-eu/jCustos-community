@@ -213,7 +213,11 @@ Do this before anything else, and stop when it fails:
   lifetime or drift unchecked, and since 00.84.30 the bootstrap reports
   that as `rest/session-lifetime-inert` / `rest/security-version-inert`
   (WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS, ERROR in PRODUCTION
-  and STRICT, SB60).
+  and STRICT, SB60). Since 00.87.00 (SC015) the lifetime finding also
+  appears without `.sessions(...)`, because the secure default policy
+  applies; an application whose tokens expire on their own declares
+  `.sessions(s -> s.lifetimeBoundByToken())` instead (INFO
+  `rest/session-lifetime-delegated`).
 - **Record activity only for an accepted request (SB33, SB39, 00.84.30).**
   `resolveSessionMetadata` only reads: it returns `lastActivityAt` as it
   stood before the request and asks the registered `SessionPolicy` about
@@ -327,7 +331,18 @@ Do this before anything else, and stop when it fails:
   ?user=admin` or `?address=...` lifts. The class carries
   `@RequiresPermission(LoginAttemptAdministration.PERMISSION)`
   (`admin:lockouts`); without it the filter answers 403. The unlock is
-  attributed to the resolved subject. Procedure:
+  attributed to the resolved subject. Since 00.87.00 (SC013) the
+  handler keeps the caller to a tenant: the two-argument constructor
+  serves `TenantId.DEFAULT` only (single-tenant installations); a
+  multi-tenant application passes a `RestTenantResolver`, for example
+  `RestTenantResolver.of(userOf, subjectIdResolver)`, as third
+  argument, and an operator console over every tenant uses
+  `RestLockoutAdministrationHandler.allTenants(admin, subjectResolver)`
+  explicitly. Another tenant is `403 lockout/tenant-mismatch`; with a
+  `RestTenantResolver` a caller resolved to `TenantId.DEFAULT` (an
+  administrator the `SubjectIdResolver` does not map) is
+  `403 lockout/tenant-unresolved` - the two-argument constructor is the
+  only scope that accepts the default tenant. Procedure:
   `docs/security/deployment/cluster.md`, "Emergency procedure: a locked
   account".
 - **Errors as plain text.** Production swaps the body strategy via

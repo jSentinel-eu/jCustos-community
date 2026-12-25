@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.dx.rest.bootstrap;
 
+import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
@@ -79,6 +80,8 @@ class RestOriginGuardBootstrapTest {
         .authentication(FakeAuthenticationService.forType(String.class))
         .authorization(new FakeAuthorizationService<String>())
         .subjectResolver((RestSubjectResolver) request -> Optional.empty())
+        // SC015: a lambda resolver supplies no session metadata; the tokens carry the lifetime
+        .sessions(SessionBootstrap::lifetimeBoundByToken)
         .logout(new SubjectClearingLogoutService<>(new InMemorySubjectStore(), String.class));
   }
 

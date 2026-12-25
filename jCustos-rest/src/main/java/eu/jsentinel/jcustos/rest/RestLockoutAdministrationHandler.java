@@ -16,11 +16,15 @@
  */
 package eu.jsentinel.jcustos.rest;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import com.svenruppert.functional.result.Result;
+import eu.jsentinel.jcustos.audit.AccessDenied;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.LockoutInfo;
@@ -29,6 +33,8 @@ import eu.jsentinel.jcustos.bruteforce.SignInPath;
 import eu.jsentinel.jcustos.bruteforce.UnlockError;
 import eu.jsentinel.jcustos.bruteforce.UnlockOutcome;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -79,7 +85,8 @@ import static java.util.Objects.requireNonNull;
  * A refused request is answered with a JSON object {@code {"code": ..., "message": ...}}: the
  * codes of {@link UnlockError} - {@code lockout/invalid-target} and
  * {@code lockout/foreign-tenant} as {@link HttpStatus#BAD_REQUEST} and
- * {@link HttpStatus#NOT_FOUND}, {@code lockout/missing-actor} as
+ * {@link HttpStatus#NOT_FOUND}, {@value #CODE_TENANT_MISMATCH} and {@value #CODE_TENANT_UNRESOLVED}
+ * as {@link HttpStatus#FORBIDDEN}, {@code lockout/missing-actor} as
  * {@link HttpStatus#UNAUTHORIZED}, {@code lockout/store-failed} as
  * {@link HttpStatus#SERVICE_UNAVAILABLE} - and {@value #CODE_INVALID_REQUEST} as
  * {@link HttpStatus#BAD_REQUEST} for a malformed request. Every answer carries
@@ -94,6 +101,40 @@ import static java.util.Objects.requireNonNull;
  * handler does not run. A {@code POST} changes state; behind a cookie-based session install the
  * {@link RestOriginGuard} as well (CSRF, CWE-352).
  *
+ * <p><strong>Tenant scope (since 00.87.00, SC013, CWE-639, CWE-668).</strong> The permission
+ * names no tenant, so the handler keeps the caller to a tenant itself:
+ * <ul>
+ *   <li>{@link #RestLockoutAdministrationHandler(LoginAttemptAdministration, RestSubjectResolver,
+ *       RestTenantResolver)} - the tenant the {@link RestTenantResolver} names for the caller of
+ *       the request. A {@code GET} lists the lockouts of that tenant only
+ *       ({@link LoginAttemptAdministration#lockouts(TenantId, int)}), a request without
+ *       {@code tenant} acts in it, and a {@code tenant} parameter that names another tenant is
+ *       refused with {@link HttpStatus#FORBIDDEN} and {@value #CODE_TENANT_MISMATCH}. When the
+ *       caller's tenant cannot be established, and when the resolver names
+ *       {@link TenantId#DEFAULT} - the tenant of an unmapped user, which counts as unknown as in
+ *       {@code JCustosPolicies.sameTenant} (SB69) - the request is refused with
+ *       {@value #CODE_TENANT_UNRESOLVED} (fail closed). Without the second rule an unmapped
+ *       administrator would reach the default tenant and, over a policy that keeps one counter
+ *       for all tenants, the address lockouts of every tenant. An administration that does not
+ *       {@link LoginAttemptAdministration#separatesTenants() separate the tenants} is therefore
+ *       refused to every caller of this scope. Every refusal is audited as
+ *       {@code AccessDenied} with {@value #REASON_TENANT_MISMATCH} or
+ *       {@value #REASON_TENANT_UNRESOLVED}.</li>
+ *   <li>{@link #RestLockoutAdministrationHandler(LoginAttemptAdministration, RestSubjectResolver)}
+ *       - the explicit single-tenant scope, the counterpart of
+ *       {@code JCustosPolicies.sameTenantAllowingDefault}: every caller acts in
+ *       {@link TenantId#DEFAULT}, which this scope alone accepts. Right for a single-tenant
+ *       installation, where nothing changes; never mount it in a multi-tenant one, where it
+ *       reaches the default tenant and, over a tenant-blind policy, the counters of every
+ *       tenant.</li>
+ *   <li>{@link #allTenants(LoginAttemptAdministration, RestSubjectResolver)} - the explicit
+ *       choice of an operator console that manages every tenant: a {@code GET} without
+ *       {@code tenant} lists the lockouts of every tenant, and {@code tenant} picks any tenant.
+ *       This was the behaviour of every handler until 00.86.00.</li>
+ * </ul>
+ * An address counter belongs to the tenant it is listed under; the shipped policies refuse to
+ * lift it for another tenant ({@code lockout/foreign-tenant}).
+ *
  * <p><strong>Attribution and audit.</strong> The unlock is attributed to the subject id the
  * subject resolver reports for the request; the policy audits it as {@code RoleRevoked} with
  * that id as {@code revokedBy} (decision {@code b780bf50}). Without a resolvable subject the
@@ -101,9 +142,10 @@ import static java.util.Objects.requireNonNull;
  *
  * <pre>{@code
  *   RestSubjectResolver subjects = ...;
+ *   RestTenantResolver tenants = RestTenantResolver.of(request -> users.of(request), subjectIds);
  *   RestHandler lockouts = new RestLockoutAdministrationHandler(
  *           LoginAttemptAdministration.of(JCustosServiceResolver.loginAttemptPolicy()).orElseThrow(),
- *           subjects)
+ *           subjects, tenants)
  *       .guardedBy(new RestAuthorizationFilter(subjects));
  *   router.mount("/admin/lockouts", lockouts);
  * }</pre>
@@ -112,7 +154,7 @@ import static java.util.Objects.requireNonNull;
  */
 @ExperimentalJCustosApi
 @RequiresPermission(LoginAttemptAdministration.PERMISSION)
-public final class RestLockoutAdministrationHandler implements RestHandler {
+public final class RestLockoutAdministrationHandler implements RestHandler, HasLogger {
 
   /** Entries a {@code GET} lists without a {@code limit}: {@value}. */
   public static final int DEFAULT_LIMIT = 100;
@@ -124,7 +166,11 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   public static final String PARAM_USER = "user";
   /** Query parameter: the address or address bucket to unlock. */
   public static final String PARAM_ADDRESS = "address";
-  /** Query parameter: the tenant; absent means {@link TenantId#DEFAULT}. */
+  /**
+   * Query parameter: the tenant. Absent, it means the caller's tenant in a tenant scope; under
+   * {@link #allTenants} it means {@link TenantId#DEFAULT} for a lookup or an unlock, and every
+   * tenant for a {@code GET} that lists without {@code user}.
+   */
   public static final String PARAM_TENANT = "tenant";
   /** Query parameter: the most entries a {@code GET} lists. */
   public static final String PARAM_LIMIT = "limit";
@@ -140,6 +186,33 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
   public static final String CODE_INVALID_REQUEST = "lockout/invalid-request";
   /** Error code of a method other than {@code GET} and {@code POST}: {@value}. */
   public static final String CODE_METHOD_NOT_ALLOWED = "lockout/method-not-allowed";
+  /**
+   * Error code of a request for another tenant than the caller's (SC013): {@value}.
+   *
+   * @since 00.87.00
+   */
+  public static final String CODE_TENANT_MISMATCH = "lockout/tenant-mismatch";
+  /**
+   * Error code of a request whose caller's tenant cannot be established, or is
+   * {@link TenantId#DEFAULT} in a {@link RestTenantResolver} scope (SC013, SB69): {@value}.
+   *
+   * @since 00.87.00
+   */
+  public static final String CODE_TENANT_UNRESOLVED = "lockout/tenant-unresolved";
+  /**
+   * Audit reason of a request refused with {@value #CODE_TENANT_MISMATCH}: {@value}.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_TENANT_MISMATCH = "lockout-administration:tenant-mismatch";
+  /**
+   * Audit reason of a request refused with {@value #CODE_TENANT_UNRESOLVED}: {@value}.
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_TENANT_UNRESOLVED = "lockout-administration:tenant-unresolved";
+  /** Resource name the refusals are audited under. */
+  static final String AUDIT_ROUTE = "lockout-administration";
 
   /* JSON field names of an error answer. */
   static final String FIELD_CODE = "code";
@@ -169,15 +242,83 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
 
   private final LoginAttemptAdministration administration;
   private final RestSubjectResolver subjectResolver;
+  /** {@code null} for {@link #allTenants}. */
+  private final RestTenantResolver tenantResolver;
+  /**
+   * {@code true} only for the single-tenant scope of the two-argument constructor, which accepts
+   * {@link TenantId#DEFAULT}; a {@link RestTenantResolver} scope refuses it (SC013, SB69).
+   */
+  private final boolean allowsDefaultTenant;
 
   /**
+   * A handler limited to {@link TenantId#DEFAULT} (SC013): the explicit single-tenant scope, the
+   * only one that accepts the default tenant. A multi-tenant application passes a
+   * {@link RestTenantResolver}, an operator console over every tenant uses {@link #allTenants}.
+   * Until 00.86.00 this constructor reached every tenant.
+   *
    * @param administration  the administration of the resolved login-attempt policy; non-null
    * @param subjectResolver resolves the subject the unlock is attributed to; non-null
    */
   public RestLockoutAdministrationHandler(LoginAttemptAdministration administration,
                                           RestSubjectResolver subjectResolver) {
+    this(administration, subjectResolver, RestTenantResolver.defaultTenant(), true);
+  }
+
+  /**
+   * A handler limited to the tenant {@code tenantResolver} names for the caller of each request
+   * (SC013, CWE-639). A caller the resolver names {@link TenantId#DEFAULT} for is refused with
+   * {@value #CODE_TENANT_UNRESOLVED} (fail closed, SB69); a single-tenant installation uses
+   * {@link #RestLockoutAdministrationHandler(LoginAttemptAdministration, RestSubjectResolver)}.
+   *
+   * @param administration  the administration of the resolved login-attempt policy; non-null
+   * @param subjectResolver resolves the subject the unlock is attributed to; non-null
+   * @param tenantResolver  names the caller's tenant; non-null
+   * @since 00.87.00 (experimental, as the handler)
+   */
+  public RestLockoutAdministrationHandler(LoginAttemptAdministration administration,
+                                          RestSubjectResolver subjectResolver,
+                                          RestTenantResolver tenantResolver) {
+    this(administration, subjectResolver,
+        requireNonNull(tenantResolver, "tenantResolver must not be null"), false);
+  }
+
+  /**
+   * {@code tenantResolver} {@code null} for {@link #allTenants}; {@code allowsDefaultTenant}
+   * only for the single-tenant scope.
+   */
+  private RestLockoutAdministrationHandler(LoginAttemptAdministration administration,
+                                           RestSubjectResolver subjectResolver,
+                                           RestTenantResolver tenantResolver,
+                                           boolean allowsDefaultTenant) {
     this.administration = requireNonNull(administration, "administration must not be null");
     this.subjectResolver = requireNonNull(subjectResolver, "subjectResolver must not be null");
+    this.tenantResolver = tenantResolver;
+    this.allowsDefaultTenant = allowsDefaultTenant;
+  }
+
+  /**
+   * A handler over the lockouts of every tenant - only for an operator who manages every tenant
+   * (SC013). A {@code GET} without {@code tenant} lists every tenant, and {@code tenant} picks
+   * any tenant, as every handler did until 00.86.00.
+   *
+   * @param administration  the administration of the resolved login-attempt policy; non-null
+   * @param subjectResolver resolves the subject the unlock is attributed to; non-null
+   * @return the handler
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static RestLockoutAdministrationHandler allTenants(
+      LoginAttemptAdministration administration, RestSubjectResolver subjectResolver) {
+    return new RestLockoutAdministrationHandler(administration, subjectResolver, null, false);
+  }
+
+  /**
+   * @return {@code true} for a handler built with {@link #allTenants}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean isAllTenants() {
+    return tenantResolver == null;
   }
 
   /**
@@ -205,8 +346,10 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
       return;
     }
     switch (method) {
-      case METHOD_GET -> list(parameters.getOrThrow(), response);
-      case METHOD_POST -> unlock(request, parameters.getOrThrow(), response);
+      case METHOD_GET -> scoped(request, parameters.getOrThrow(), response)
+          .ifPresent(scope -> list(scope, parameters.getOrThrow(), response));
+      case METHOD_POST -> scoped(request, parameters.getOrThrow(), response)
+          .ifPresent(scope -> unlock(request, scope, parameters.getOrThrow(), response));
       default -> {
         response.header(HEADER_ALLOW, ALLOWED_METHODS);
         problem(response, HttpStatus.METHOD_NOT_ALLOWED, CODE_METHOD_NOT_ALLOWED,
@@ -215,14 +358,82 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     }
   }
 
-  private void list(Map<String, String> parameters, RestResponse response) {
-    Optional<TenantId> tenant;
+  /**
+   * The tenant a request acts in (SC013, CWE-639): the {@code tenant} parameter under
+   * {@link #allTenants} (empty when absent), the caller's tenant otherwise. A refused request has
+   * been answered and audited; the result is then empty.
+   */
+  private Optional<Optional<TenantId>> scoped(RestRequest request, Map<String, String> parameters,
+                                              RestResponse response) {
+    Optional<TenantId> requested;
     try {
-      tenant = tenantOf(parameters);
+      requested = tenantOf(parameters);
     } catch (IllegalArgumentException invalidTenant) {
       problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, MESSAGE_TENANT_BLANK);
-      return;
+      return Optional.empty();
     }
+    if (tenantResolver == null) {
+      return Optional.of(requested);
+    }
+    Optional<TenantId> caller = callerTenant(request);
+    if (caller.isEmpty()) {
+      refuse(request, response, CODE_TENANT_UNRESOLVED, REASON_TENANT_UNRESOLVED,
+          "the tenant of the caller cannot be established");
+      return Optional.empty();
+    }
+    if (!allowsDefaultTenant && TenantId.DEFAULT.equals(caller.get())) {
+      // SB69: the default tenant is the tenant of an unmapped user - unknown, not a tenant
+      refuse(request, response, CODE_TENANT_UNRESOLVED, REASON_TENANT_UNRESOLVED,
+          "the caller resolves to the default tenant, which a tenant scope treats as unknown");
+      return Optional.empty();
+    }
+    if (requested.isPresent() && !requested.get().equals(caller.get())) {
+      refuse(request, response, CODE_TENANT_MISMATCH, REASON_TENANT_MISMATCH,
+          "the request names another tenant than the caller's");
+      return Optional.empty();
+    }
+    if (!administration.separatesTenants() && !TenantId.DEFAULT.equals(caller.get())) {
+      refuse(request, response, CODE_TENANT_MISMATCH, REASON_TENANT_MISMATCH,
+          "the administration keeps one counter for all tenants; it serves the default tenant only");
+      return Optional.empty();
+    }
+    return Optional.of(caller);
+  }
+
+  /** The caller's tenant; empty when the resolver answers nothing, {@code null} or throws. */
+  private Optional<TenantId> callerTenant(RestRequest request) {
+    try {
+      Optional<TenantId> tenant = tenantResolver.resolveTenant(request);
+      return tenant == null ? Optional.empty() : tenant;
+    } catch (RuntimeException unresolvable) {
+      logger().warn("lockout-administration: the tenant resolver failed: {}",
+          unresolvable.getClass().getName());
+      return Optional.empty();
+    }
+  }
+
+  /** Answers {@link HttpStatus#FORBIDDEN} and audits the refusal under the caller. */
+  private void refuse(RestRequest request, RestResponse response, String code, String reason,
+                      String message) {
+    String actor;
+    try {
+      actor = subjectResolver.resolveSubject(request).map(JCustosSubject::subjectId).orElse(null);
+    } catch (RuntimeException unresolvable) {
+      actor = null;
+    }
+    logger().warn("lockout-administration: request of {} refused: {}", actor, reason);
+    try {
+      JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
+      sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE, reason));
+    } catch (RuntimeException auditFailure) {
+      logger().warn("lockout-administration: AccessDenied audit for a refused request failed: {}",
+          auditFailure.getClass().getName());
+    }
+    problem(response, HttpStatus.FORBIDDEN, code, message);
+  }
+
+  private void list(Optional<TenantId> tenant, Map<String, String> parameters,
+                    RestResponse response) {
     Result<Optional<SignInPath>, String> path = pathOf(parameters);
     if (path.isFailure()) {
       problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST,
@@ -245,12 +456,14 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
       }
       // narrow to the path before the limit applies, so other paths cannot crowd it out
       int most = limit.getOrThrow();
-      lockouts = onePath
-          .map(p -> administration.lockouts(p, most))
-          .orElseGet(() -> administration.lockouts(most))
-          .stream()
-          .filter(info -> tenant.map(info.tenant()::equals).orElse(true))
-          .toList();
+      // SC013: narrow to the tenant before the limit applies, so other tenants cannot crowd it out
+      lockouts = tenant
+          .map(t -> onePath
+              .map(p -> administration.lockouts(p, t, most))
+              .orElseGet(() -> administration.lockouts(t, most)))
+          .orElseGet(() -> onePath
+              .map(p -> administration.lockouts(p, most))
+              .orElseGet(() -> administration.lockouts(most)));
     }
     StringBuilder json = new StringBuilder("[");
     for (LockoutInfo info : lockouts) {
@@ -272,8 +485,8 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
     json(response, HttpStatus.OK, json.toString());
   }
 
-  private void unlock(RestRequest request, Map<String, String> parameters,
-                      RestResponse response) {
+  private void unlock(RestRequest request, Optional<TenantId> scope,
+                      Map<String, String> parameters, RestResponse response) {
     String user = parameters.get(PARAM_USER);
     String address = parameters.get(PARAM_ADDRESS);
     if ((user == null) == (address == null)) {
@@ -281,13 +494,7 @@ public final class RestLockoutAdministrationHandler implements RestHandler {
           "name exactly one of the query parameters user and address");
       return;
     }
-    TenantId tenant;
-    try {
-      tenant = tenantOf(parameters).orElse(null);
-    } catch (IllegalArgumentException invalidTenant) {
-      problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST, MESSAGE_TENANT_BLANK);
-      return;
-    }
+    TenantId tenant = scope.orElse(null);
     Result<Optional<SignInPath>, String> path = pathOf(parameters);
     if (path.isFailure()) {
       problem(response, HttpStatus.BAD_REQUEST, CODE_INVALID_REQUEST,

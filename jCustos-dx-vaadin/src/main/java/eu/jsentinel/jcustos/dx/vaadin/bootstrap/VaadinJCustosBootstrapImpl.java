@@ -64,6 +64,15 @@ final class VaadinJCustosBootstrapImpl
     extends AbstractJCustosBootstrap<VaadinJCustosBootstrap>
     implements VaadinJCustosBootstrap {
 
+  /**
+   * SC015: {@code .sessions(s -> s.lifetimeBoundByToken())} on the Vaadin bootstrap, where it
+   * has no effect (INFO).
+   *
+   * @since 00.87.00
+   */
+  static final String CODE_LIFETIME_DELEGATION_NOT_APPLICABLE =
+      "vaadin/session-lifetime-delegation-not-applicable";
+
   private Class<?> subjectType;
   private String loginRoute;
   private String stepUpRoute;
@@ -270,6 +279,17 @@ final class VaadinJCustosBootstrapImpl
     // SB26 (CWE-613): after the store is published - with neither a resolver nor a store a
     // logout of all sessions of a subject cannot find a single session.
     checkLogoutOfAllSessions(warnings);
+
+    // SC015 (since 00.87.00): the declaration concerns REST tokens; Vaadin reads the lifetime
+    // from its own session and keeps checking it
+    if (state.sessionsConfigured() && state.sessionState().lifetimeBoundByToken()) {
+      warnings.add(new JCustosBootstrapWarning(
+          Severity.INFO,
+          CODE_LIFETIME_DELEGATION_NOT_APPLICABLE,
+          ".sessions(s -> s.lifetimeBoundByToken()) has no effect on VaadinSecurity.bootstrap(): "
+              + "the Vaadin adapter checks the session lifetime of its own sessions.",
+          "Drop the call, or keep it for the REST bootstrap of the same application."));
+    }
 
     // V00.73 (Prompt 008): SessionManagementView activation.
     // Validates the prerequisite (SessionStore present) and

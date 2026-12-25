@@ -32,6 +32,7 @@ import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.NoopSessionPolicy;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionMetadata;
+import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.test.FakeAuthenticationService;
 import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
@@ -50,6 +51,7 @@ import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -61,7 +63,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * registered, announced the secure default and reported nothing, in every mode. The real
  * bootstrap, real stores, no mocks.
  */
-@DisplayName("SB60 - the REST bootstrap reports a resolver that leaves lifetime or drift inert")
+@DisplayName("SB60, SC015 - the REST bootstrap reports a resolver that leaves lifetime or drift inert")
 class RestInertSessionChecksBootstrapTest {
 
   private static final String NO_TIMEOUT_POLICY = "sessions/no-timeout-policy";
@@ -173,14 +175,94 @@ class RestInertSessionChecksBootstrapTest {
     assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
   }
 
+  // ── SC015: the secure default without .sessions(...) ──
+
   @Test
-  @DisplayName("without .sessions(...) nothing is reported")
-  void noSessionConfiguration_isNotReported() {
+  @DisplayName("SC015 (a) STRICT without .sessions(...) and a lambda resolver: refused, rest/session-lifetime-inert")
+  void noSessionConfiguration_failsStrict() {
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT).install(),
+        "until 00.86.00 the start succeeded without a finding");
+
+    JCustosBootstrapWarning inert =
+        single(refused.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
+    assertEquals(Severity.ERROR, inert.severity());
+    assertTrue(inert.message().startsWith("No session lifetime is configured, so the secure "
+        + "default SessionPolicy"), inert.message());
+    assertFalse(inert.suggestedFix().contains("remove the session lifetime configuration"),
+        inert.suggestedFix());
+    assertTrue(inert.suggestedFix().contains("lifetimeBoundByToken()"), inert.suggestedFix());
+    assertNone(refused.warnings(), RestJCustosBootstrapImpl.CODE_SECURITY_VERSION_INERT);
+  }
+
+  @Test
+  @DisplayName("SC015 (b) PRODUCTION without .sessions(...): rest/session-lifetime-inert is an ERROR")
+  void noSessionConfiguration_isAnErrorInProduction() {
     JCustosRuntime runtime = bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.PRODUCTION)
         .install();
 
+    assertEquals(Severity.ERROR,
+        single(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT).severity());
+  }
+
+  @Test
+  @DisplayName("SC015 (f) an empty .sessions(s -> {}) behaves as no .sessions(...)")
+  void emptySessionConfiguration_failsStrict() {
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT)
+            .sessions(s -> { })
+            .install());
+
+    assertEquals(Severity.ERROR,
+        single(refused.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT).severity());
+  }
+
+  @Test
+  @DisplayName("SC015 (c) control: a resolver with resolveSessionMetadata and no .sessions(...) is not reported")
+  void noSessionConfigurationWithMetadata_isNotReported() {
+    JCustosRuntime runtime = bootstrap(new FullResolver(), JCustosBootstrapMode.STRICT)
+        .denyByDefault(true)
+        .install();
+
     assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
-    assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SECURITY_VERSION_INERT);
+  }
+
+  @Test
+  @DisplayName("SC015 (d, g) lifetimeBoundByToken(): STRICT starts with the INFO rest/session-lifetime-delegated; the global policy stays enforcing")
+  void lifetimeBoundByToken_isDelegated() {
+    JCustosRuntime runtime = bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT)
+        .denyByDefault(true)
+        .sessions(SessionBootstrap::lifetimeBoundByToken)
+        .install();
+
+    assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
+    assertEquals(Severity.INFO, single(runtime.warnings(),
+        RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_DELEGATED).severity());
+    assertInstanceOf(TimeoutSessionPolicy.class, JCustosServiceResolver.sessionPolicy(),
+        "the declaration does not switch the lifetime off for other adapters");
+  }
+
+  @Test
+  @DisplayName("SC015 (d) the NoopSessionPolicy opt-out still starts STRICT without the finding")
+  void noopPolicy_startsStrict() {
+    JCustosRuntime runtime = bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT)
+        .denyByDefault(true)
+        .sessions(s -> s.policy(new NoopSessionPolicy<>()))
+        .install();
+
+    assertNone(runtime.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
+  }
+
+  @Test
+  @DisplayName("SC015 (i) .storeBacked(...) and a lambda resolver are still refused in STRICT (SB60 unchanged)")
+  void storeBackedLambda_stillFailsStrict() {
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> bootstrap(request -> Optional.of(alice()), JCustosBootstrapMode.STRICT)
+            .sessions(s -> s.storeBacked(new InMemorySessionStore()))
+            .install());
+
+    assertTrue(single(refused.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT)
+        .message().startsWith("A SessionPolicy is in effect"));
   }
 
   // ── (c): the security version ──
@@ -197,7 +279,9 @@ class RestInertSessionChecksBootstrapTest {
     assertTrue(inert.message().contains(SessionIdOnlyResolver.class.getName()), inert.message());
     assertTrue(inert.suggestedFix().contains("RestJCustosVersionFilter"),
         "the filter has to be put into the chain by the application: " + inert.suggestedFix());
-    assertNone(development.warnings(), RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT);
+    // SC015: the secure default applies without lifetime settings as well
+    assertEquals(Severity.WARNING, single(development.warnings(),
+        RestJCustosBootstrapImpl.CODE_SESSION_LIFETIME_INERT).severity());
 
     resetGlobals();
     JCustosRuntime production = bootstrap(new SessionIdOnlyResolver(), JCustosBootstrapMode.PRODUCTION)

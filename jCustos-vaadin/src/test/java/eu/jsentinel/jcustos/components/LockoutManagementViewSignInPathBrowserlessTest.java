@@ -38,6 +38,7 @@ import eu.jsentinel.jcustos.test.FakeAuthorizationService;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -71,6 +72,12 @@ class LockoutManagementViewSignInPathBrowserlessTest extends BrowserlessTest {
       .clock(CLOCK)
       .auditService(audit)
       .build();
+
+  @BeforeEach
+  void signInAdministrator() {
+    // SC013: the default scope is the signed-in administrator's tenant, here DEFAULT
+    SubjectStores.subjectStore().setCurrentSubject("operator", String.class);
+  }
 
   @AfterEach
   void resetSecurityState() {
@@ -106,7 +113,9 @@ class LockoutManagementViewSignInPathBrowserlessTest extends BrowserlessTest {
 
   private LockoutManagementView attached(Locale locale) {
     UI.getCurrent().setLocale(locale);
-    LockoutManagementView view = new LockoutManagementView(policies.administration());
+    // a single-tenant application: the explicit scope that accepts the default tenant (SC013)
+    LockoutManagementView view = new LockoutManagementView(policies.administration(),
+        SecuredVisibility.Requirement.none(), SessionManagementScope.currentTenantAllowingDefault());
     UI.getCurrent().add(view);
     return view;
   }
@@ -189,7 +198,8 @@ class LockoutManagementViewSignInPathBrowserlessTest extends BrowserlessTest {
     InMemoryLoginAttemptPolicy single = new InMemoryLoginAttemptPolicy(
         LoginAttemptConfiguration.defaults(), CLOCK, audit);
     UI.getCurrent().setLocale(Locale.ENGLISH);
-    LockoutManagementView view = new LockoutManagementView(single);
+    LockoutManagementView view = new LockoutManagementView(single,
+        SecuredVisibility.Requirement.none(), SessionManagementScope.currentTenantAllowingDefault());
     UI.getCurrent().add(view);
 
     assertEquals(8, view.grid().getColumns().size());

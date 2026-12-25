@@ -35,6 +35,15 @@ import java.util.Optional;
  * reports each one that is missing while the matching session configuration is in effect
  * ({@code rest/session-lifetime-inert}, {@code rest/security-version-inert},
  * {@code rest/session-revocation-inert}).
+ * <p>
+ * <strong>Roles (since 00.87.00, SC014).</strong> The resolver may read the roles and
+ * permissions of the subject from any source - the registered {@code AuthorizationService}, a
+ * token claim, a directory. With {@code .securityKeys(...)} {@link RestAuthorizationFilter}
+ * restricts the subject before it decides: a role withheld in the request's session, and its
+ * permissions, are taken out. {@link #resolveSubject(RestRequest)} runs inside
+ * {@link RestAuthenticationAssurance#withRequest(RestRequest, java.util.function.Supplier)}, so
+ * a resolver that reads its roles through the registered service sees the proofs of the
+ * session as well.
  */
 @FunctionalInterface
 public interface RestSubjectResolver {

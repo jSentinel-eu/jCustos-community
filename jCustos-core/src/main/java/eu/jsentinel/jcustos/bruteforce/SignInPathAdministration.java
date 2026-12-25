@@ -123,6 +123,42 @@ final class SignInPathAdministration implements LoginAttemptAdministration {
     return administration.lockouts(limit).stream().map(info -> info.withPath(path)).toList();
   }
 
+  /** As {@link #lockouts(int)}, for one tenant; every path contributes at most {@code limit}. */
+  @Override
+  public List<LockoutInfo> lockouts(TenantId tenant, int limit) {
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    List<LockoutInfo> found = new ArrayList<>();
+    byPath.forEach((path, administration) -> {
+      for (LockoutInfo info : administration.lockouts(tenant, limit)) {
+        found.add(info.withPath(path));
+      }
+    });
+    found.sort(Comparator.comparing(LockoutInfo::lockedUntil)
+        .thenComparing(LockoutInfo::path));
+    return List.copyOf(found.size() > limit ? found.subList(0, limit) : found);
+  }
+
+  /** Asks the administration of {@code path} alone for the lockouts of {@code tenant}. */
+  @Override
+  public List<LockoutInfo> lockouts(SignInPath path, TenantId tenant, int limit) {
+    Objects.requireNonNull(path, "path");
+    LockoutAdministrationSupport.requirePositiveLimit(limit);
+    LoginAttemptAdministration administration = byPath.get(path);
+    if (administration == null) {
+      return List.of();
+    }
+    return administration.lockouts(tenant, limit).stream()
+        .map(info -> info.withPath(path))
+        .toList();
+  }
+
+  /** {@code true} when the administration of every path separates the tenants. */
+  @Override
+  public boolean separatesTenants() {
+    return !byPath.isEmpty()
+        && byPath.values().stream().allMatch(LoginAttemptAdministration::separatesTenants);
+  }
+
   @Override
   public Result<UnlockOutcome, UnlockError> unlock(TenantId tenant, String userName,
                                                    String actor) {

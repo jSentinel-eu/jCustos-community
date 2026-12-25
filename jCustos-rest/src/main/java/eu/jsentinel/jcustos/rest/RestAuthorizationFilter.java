@@ -102,7 +102,18 @@ import java.util.function.BooleanSupplier;
  * <p>00.86.00 (S10a): the access decision runs inside
  * {@link RestAuthenticationAssurance#withRequest(RestRequest, java.util.function.Supplier)}, so a
  * registered {@link RestAuthenticationAssurance} finds the assurance of the request's session
- * for a fresh-proof policy. Without a registered lookup nothing changes.
+ * for a fresh-proof policy. Without a registered lookup nothing changes. Since 00.87.00 (SC014)
+ * the scope covers the subject resolution and the session checks as well; the handler runs after
+ * it has closed.
+ *
+ * <p>SC014 (CWE-863, CWE-308, since 00.87.00): when the registered authorization service is a
+ * {@code WithholdingAuthorizationService} - {@code .securityKeys(...)} with a role that requires
+ * a security key - the subject the resolver reports is restricted before anything is decided on
+ * it: a role withheld in the request's session is taken out, and its permissions with it,
+ * whatever source the resolver read the roles from. A request that
+ * needs such a role is then refused like any other request without it ({@code 403}). Until
+ * 00.86.00 the filter decided on the resolver's roles unchanged, and a resolver that read them
+ * from a token claim granted a key-requiring role without a key.
  */
 public final class RestAuthorizationFilter {
 
@@ -381,6 +392,30 @@ public final class RestAuthorizationFilter {
     if (RestOriginGuard.refuseIfCrossOrigin(request, response, decisionMapper(), auditService)) {
       return;
     }
+    // SC014 (CWE-863): subject resolution, the session checks, the role withholding and the
+    // evaluation share one request scope, so an assurance source that reads
+    // RestAuthenticationAssurance.currentRequest() sees the request inside resolveSubject as
+    // well. The handler runs after the scope has closed, as before.
+    boolean proceed = RestAuthenticationAssurance.withRequest(request,
+        () -> decideInScope(request, response, handler, pair, publicRoute, operation, attributes));
+    if (proceed) {
+      handler.handle(request, response);
+    }
+  }
+
+  /**
+   * Decides the request and renders every refusal.
+   *
+   * @return {@code true} when the handler is to run
+   */
+  private boolean decideInScope(
+      RestRequest request,
+      RestResponse response,
+      RestHandler handler,
+      Optional<AnnotationAccessEvaluatorPair<Annotation>> pair,
+      BooleanSupplier publicRoute,
+      String operation,
+      Map<String, Object> attributes) {
     if (pair.isEmpty()) {
       // JS-SEC-024 (CWE-862): fail closed on an un-annotated handler when
       // deny-by-default is enabled, unless the element opts back in via
@@ -398,10 +433,9 @@ public final class RestAuthorizationFilter {
             : AuthorizationDecision.unauthenticated("deny-by-default:no-security-annotation");
         audit(denied, denyContext, denySubject);
         decisionMapper().apply(denied, response);
-        return;
+        return false;
       }
-      handler.handle(request, response);
-      return;
+      return true;
     }
 
     Optional<JCustosSubject> subject = subjectResolver.resolveSubject(request);
@@ -414,7 +448,7 @@ public final class RestAuthorizationFilter {
       RestSessionRevocation.Check revocation = RestSessionRevocation.check(
           subjectResolver, request, response, subject.get(), decisionMapper(), auditService);
       if (revocation.refused()) {
-        return;
+        return false;
       }
       // SB60 (CWE-613): without metadata from the resolver, the record the revocation check
       // found bounds the absolute lifetime; until 00.84.30 the lifetime check was skipped.
@@ -433,9 +467,13 @@ public final class RestAuthorizationFilter {
           // denials and left this one as plain text.
           decisionMapper().apply(
               AuthorizationDecision.unauthenticated("session-expired"), response);
-          return;
+          return false;
         }
       }
+      // SC014 (CWE-863, CWE-308): the roles a resolver reports - from a token claim, a
+      // directory or a cache - pass through the role withholding of .securityKeys(...) before
+      // anything is decided on them; until 00.87.00 only Vaadin applied it.
+      subject = Optional.of(RestRoleWithholding.restrict(request, subject.get()));
     }
 
     // SB82 (CWE-863): the facts of a federated login come from the resolver's session, never
@@ -445,9 +483,9 @@ public final class RestAuthorizationFilter {
         : Optional.empty();
     AccessContext context = contextFactory.create(
         request, subject, operation, attributes, federatedLogin);
-    // S10a (S5a-D2): the assurance lookup reaches the request being decided through this scope
-    Evaluated evaluated = RestAuthenticationAssurance.withRequest(request,
-        () -> evaluate(pair.get().evaluatorClass(), context, pair.get().annotation()));
+    // S10a (S5a-D2): the assurance lookup reaches the request being decided through the scope
+    // decideInScope runs in
+    Evaluated evaluated = evaluate(pair.get().evaluatorClass(), context, pair.get().annotation());
     AuthorizationDecision decision = evaluated.decision();
     audit(decision, context, subject);
     // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision
@@ -456,14 +494,13 @@ public final class RestAuthorizationFilter {
     RestDecisionMapping mapper = decisionMapper();
     boolean proceed = mapper.apply(decision, response, evaluated.stepUpHints());
     boolean granted = decision instanceof AuthorizationDecision.Granted;
-    if (granted && proceed) {
-      handler.handle(request, response);
-    } else if (!granted && proceed) {
+    if (!granted && proceed) {
       mapperAdmittedDenial.warn("decision mapper " + mapper.getClass().getName()
           + " returned true for a " + decision.getClass().getSimpleName()
           + " decision; the request was refused all the same - a mapper renders a refusal,"
           + " it does not decide it");
     }
+    return granted && proceed;
   }
 
   /**

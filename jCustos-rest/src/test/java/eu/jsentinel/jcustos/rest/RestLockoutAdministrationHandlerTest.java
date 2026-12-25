@@ -63,7 +63,9 @@ class RestLockoutAdministrationHandlerTest {
       new InMemoryLoginAttemptStore(), LoginAttemptLimits.defaults(), ACME,
       Clock.fixed(T0, ZoneOffset.UTC), SubjectKeyCanonicalizer.defaults(),
       NoopJCustosAuditService.INSTANCE);
-  private final RestLockoutAdministrationHandler handler = new RestLockoutAdministrationHandler(
+  // SC013: the operator console over every tenant - the protocol of the tenant parameter; the
+  // tenant scope is RestLockoutAdministrationTenantScopeTest
+  private final RestLockoutAdministrationHandler handler = RestLockoutAdministrationHandler.allTenants(
       policy, request -> Optional.of(new JCustosSubject("operator", "Operator", Set.of(), Set.of())));
 
   private void lock(String user) {

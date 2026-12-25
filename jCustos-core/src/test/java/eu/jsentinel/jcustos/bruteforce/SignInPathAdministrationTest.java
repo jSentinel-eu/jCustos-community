@@ -259,7 +259,7 @@ class SignInPathAdministrationTest {
     assertEquals(List.of(), administration.lockouts(SignInPath.SECURITY_KEY, 10));
     assertThrows(IllegalArgumentException.class,
         () -> administration.lockouts(SignInPath.TOTP, 0));
-    assertThrows(NullPointerException.class, () -> administration.lockouts(null, 10));
+    assertThrows(NullPointerException.class, () -> administration.lockouts((SignInPath) null, 10));
   }
 
   @Test

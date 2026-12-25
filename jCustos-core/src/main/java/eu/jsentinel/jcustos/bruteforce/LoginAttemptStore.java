@@ -297,6 +297,52 @@ public interface LoginAttemptStore {
   }
 
   /**
+   * The keys of one tenant that are locked at {@code now} (SC013, CWE-639, CWE-668): as
+   * {@link #lockedKeys(Instant, int, AttemptLimits, AttemptLimits)}, but only keys whose
+   * {@link LoginAttemptKey#tenant()} is {@code tenant}, and the limit counts those keys alone -
+   * the lockouts of other tenants sharing the store never crowd them out of the list.
+   *
+   * <p>The default asks {@link #lockedKeys(Instant, int, AttemptLimits, AttemptLimits)} for
+   * {@code limit} keys, filters them and asks again for twice as many while the answer was full
+   * and fewer than {@code limit} keys of the tenant were found. {@link InMemoryLoginAttemptStore}
+   * and the Eclipse-Store adapter override it and filter during their one walk.
+   *
+   * @param now           current instant; must not be {@code null}
+   * @param limit         the most keys of {@code tenant} to report; at least 1
+   * @param accountLimits the limits the policy counts account and (account, address) keys with;
+   *                      must not be {@code null}
+   * @param addressLimits the limits of the address keys; {@code null} when the policy keeps no
+   *                      address counter
+   * @param tenant        the tenant whose keys are reported; {@code null} means
+   *                      {@link TenantId#DEFAULT}
+   * @return at most {@code limit} locked keys of {@code tenant}; never {@code null}
+   * @throws IllegalArgumentException when {@code limit} is below 1
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default List<LockedKey> lockedKeys(Instant now, int limit, AttemptLimits accountLimits,
+                                     AttemptLimits addressLimits, TenantId tenant) {
+    Objects.requireNonNull(now, "now must not be null");
+    Objects.requireNonNull(accountLimits, "accountLimits must not be null");
+    if (limit < 1) {
+      throw new IllegalArgumentException("limit must be >= 1: " + limit);
+    }
+    TenantId wanted = tenant == null ? TenantId.DEFAULT : tenant;
+    int asked = limit;
+    while (true) {
+      List<LockedKey> all = lockedKeys(now, asked, accountLimits, addressLimits);
+      List<LockedKey> own = all.stream()
+          .filter(locked -> locked.key().tenant().equals(wanted))
+          .limit(limit)
+          .toList();
+      if (own.size() >= limit || all.size() < asked || asked == Integer.MAX_VALUE) {
+        return own;
+      }
+      asked = asked > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : asked * 2;
+    }
+  }
+
+  /**
    * The thresholds a policy hands to the atomic attempt operations.
    *
    * <p><strong>The window (ER55).</strong> On the store path the window is an

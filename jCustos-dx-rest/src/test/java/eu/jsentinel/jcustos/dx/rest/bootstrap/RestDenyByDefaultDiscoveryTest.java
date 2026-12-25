@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.dx.rest.bootstrap;
 
+import eu.jsentinel.jcustos.dx.bootstrap.SessionBootstrap;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -52,6 +53,8 @@ class RestDenyByDefaultDiscoveryTest {
         .authentication(FakeAuthenticationService.forType(String.class))
         .authorization(new FakeAuthorizationService<String>())
         .subjectResolver((RestSubjectResolver) request -> Optional.empty())
+        // SC015: a lambda resolver supplies no session metadata; the tokens carry the lifetime
+        .sessions(SessionBootstrap::lifetimeBoundByToken)
         // JS-SEC-124: without a LogoutService the bootstrap reports logout/missing-service
         .logout(new SubjectClearingLogoutService<>(new InMemorySubjectStore(), String.class));
   }

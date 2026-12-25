@@ -97,6 +97,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -1673,17 +1674,37 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * What an adapter contributes to the security-key wiring: the assurance store it publishes
    * and the source of the current session's assurance (00.86.00, S9).
    *
-   * @param store   the assurance store the adapter records proofs in; non-null
+   * @param store   the assurance store the adapter records proofs in; {@code null} when the
+   *                application keeps the proofs in a store of its own that the adapter reads
+   *                through its lookup (REST: the store of the application's
+   *                {@code RestAuthenticationAssurance}, since 00.87.00)
    * @param current the assurance of the current session; non-null
+   * @param sourceMissing answers, whenever the diagnostics run, whether the source that
+   *                {@code current} reads is missing at runtime - REST: no
+   *                {@code RestAuthenticationAssurance} installed - so that
+   *                {@code webauthn/withholding-without-assurance} still names it (SC014, since
+   *                00.87.00); non-null
    * @since 00.86.00
    */
   protected record AdapterAssurance(AuthenticationAssuranceStore store,
-                                    Supplier<Optional<AuthenticationAssurance>> current) {
+                                    Supplier<Optional<AuthenticationAssurance>> current,
+                                    BooleanSupplier sourceMissing) {
 
     /** Validates the components. */
     public AdapterAssurance {
-      Objects.requireNonNull(store, "store");
       Objects.requireNonNull(current, "current");
+      Objects.requireNonNull(sourceMissing, "sourceMissing");
+    }
+
+    /**
+     * An adapter whose source is always present (Vaadin).
+     *
+     * @param store   as in the canonical constructor
+     * @param current as in the canonical constructor
+     */
+    public AdapterAssurance(AuthenticationAssuranceStore store,
+                            Supplier<Optional<AuthenticationAssurance>> current) {
+      this(store, current, () -> false);
     }
   }
 
@@ -1707,8 +1728,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   /**
    * Adapter hook of {@link #applySecurityKeyConfiguration}: publishes the assurance store where
    * the adapter records proofs and answers the source of the current session's assurance. The
-   * default - REST and standalone - has none; the Vaadin bootstrap publishes the store to
-   * {@code VaadinAuthenticationAssurance}.
+   * default - standalone - has none; the Vaadin bootstrap publishes the store to
+   * {@code VaadinAuthenticationAssurance}; the REST bootstrap answers the assurance its
+   * registered {@code RestAuthenticationAssurance} finds for the request in scope (SC014, since
+   * 00.87.00).
    *
    * @param bundle   the bundle passed to {@code .securityKeys(...)}
    * @param services registered services, appended to
@@ -1778,10 +1801,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         .or(() -> adapter.map(AdapterAssurance::store))
         .orElse(null);
 
+    // SC014: the adapter's runtime source, which the diagnostics check whenever they run
+    BooleanSupplier sourceMissing = SecurityKeyCheckInputs.Snapshot.SOURCE_PRESENT;
     if (SecurityKeyChecks.hasRequiringRule(bundle)) {
       Supplier<Optional<AuthenticationAssurance>> current = securityKeys.currentAssurance();
       if (current == null) {
         current = adapter.map(AdapterAssurance::current).orElse(null);
+        sourceMissing = adapter.map(AdapterAssurance::sourceMissing)
+            .orElse(SecurityKeyCheckInputs.Snapshot.SOURCE_PRESENT);
       }
       if (current == null) {
         current = Optional::empty;
@@ -1803,7 +1830,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     }
     WebAuthnServices.register(registered);
     SecurityKeyCheckInputs.publish(new SecurityKeyCheckInputs.Snapshot(registered,
-        securityKeys.knownRoles(), securityKeys.configurationKeys(), clock));
+        securityKeys.knownRoles(), securityKeys.configurationKeys(), clock, sourceMissing));
     services.add(new RegisteredJCustosService(WebAuthnServices.class,
         bundle.ceremonies().getClass(), ServiceSource.SECURITY_KEYS.value(), false));
   }

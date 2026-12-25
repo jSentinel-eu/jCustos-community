@@ -107,6 +107,9 @@ public final class MyRestSubjectResolver implements RestSubjectResolver {
   }
 
   private JCustosSubject toSubject(User user) {
+    // Roles through the registered service: with .securityKeys(...) that is the role
+    // withholding, and RestAuthorizationFilter restricts the subject once more before it
+    // decides (SC014) - a key-requiring role needs the key proof of the session either way.
     AuthorizationService<User> authz =
         JCustosServiceResolver.authorizationService();
     Set<RoleName> roles = authz.rolesFor(user).roleNames().stream()

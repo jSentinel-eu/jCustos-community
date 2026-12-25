@@ -43,6 +43,18 @@ import static java.util.Objects.requireNonNull;
  * of every tenant, as every view did until 00.86.00. {@link #of(SerializableSupplier)} takes the
  * tenant from the application's own lookup instead of the bound subject.
  *
+ * <p>The {@link LockoutManagementView} takes the same scope (SC013): with a tenant scope its grid
+ * lists the lockouts of that tenant and its Unlock handler refuses a lockout of another tenant,
+ * so that both administration views of the Vaadin adapter follow one tenant rule. The lockout
+ * view applies one rule more: under {@link #currentTenant()} and {@link #of(SerializableSupplier)}
+ * it treats {@link TenantId#DEFAULT} - the tenant the {@code SubjectIdResolver} names for a user
+ * it does not map - as unknown, as {@code JCustosPolicies.sameTenant} does (SB69), because over
+ * a policy that keeps one counter for all tenants the default tenant reaches the address lockouts
+ * of every tenant. {@link #currentTenantAllowingDefault()} is the explicit single-tenant scope
+ * that accepts it, the counterpart of {@code JCustosPolicies.sameTenantAllowingDefault}. The
+ * {@link SessionManagementView} accepts the default tenant under both (decision SC019-D1);
+ * {@link #allowsDefaultTenant()} tells the scopes apart.
+ *
  * @since 00.87.00
  */
 @ExperimentalJCustosApi
@@ -51,16 +63,20 @@ public final class SessionManagementScope implements Serializable {
   private static final long serialVersionUID = 1L;
 
   private static final SessionManagementScope CURRENT_TENANT =
-      new SessionManagementScope(false, SessionManagementScope::tenantOfBoundSubject);
+      new SessionManagementScope(false, false, SessionManagementScope::tenantOfBoundSubject);
+  private static final SessionManagementScope CURRENT_TENANT_ALLOWING_DEFAULT =
+      new SessionManagementScope(false, true, SessionManagementScope::tenantOfBoundSubject);
   private static final SessionManagementScope ALL_TENANTS =
-      new SessionManagementScope(true, Optional::empty);
+      new SessionManagementScope(true, false, Optional::empty);
 
   private final boolean allTenants;
+  private final boolean allowsDefaultTenant;
   private final SerializableSupplier<Optional<TenantId>> tenant;
 
-  private SessionManagementScope(boolean allTenants,
+  private SessionManagementScope(boolean allTenants, boolean allowsDefaultTenant,
                                  SerializableSupplier<Optional<TenantId>> tenant) {
     this.allTenants = allTenants;
+    this.allowsDefaultTenant = allowsDefaultTenant;
     this.tenant = tenant;
   }
 
@@ -71,6 +87,19 @@ public final class SessionManagementScope implements Serializable {
    */
   public static SessionManagementScope currentTenant() {
     return CURRENT_TENANT;
+  }
+
+  /**
+   * The tenant of the signed-in administrator, {@link TenantId#DEFAULT} included: the explicit
+   * single-tenant scope of the {@link LockoutManagementView} (SC013), which under
+   * {@link #currentTenant()} treats the default tenant as unknown. Never use it in a multi-tenant
+   * application, where every unmapped administrator resolves to the default tenant.
+   *
+   * @return the scope
+   * @since 00.87.00
+   */
+  public static SessionManagementScope currentTenantAllowingDefault() {
+    return CURRENT_TENANT_ALLOWING_DEFAULT;
   }
 
   /**
@@ -92,12 +121,23 @@ public final class SessionManagementScope implements Serializable {
    * @return the scope
    */
   public static SessionManagementScope of(SerializableSupplier<Optional<TenantId>> tenant) {
-    return new SessionManagementScope(false, requireNonNull(tenant, "tenant must not be null"));
+    return new SessionManagementScope(false, false,
+        requireNonNull(tenant, "tenant must not be null"));
   }
 
   /** @return {@code true} for {@link #allTenants()} */
   public boolean isAllTenants() {
     return allTenants;
+  }
+
+  /**
+   * @return {@code true} for {@link #currentTenantAllowingDefault()}, the only scope in which the
+   *     {@link LockoutManagementView} accepts {@link TenantId#DEFAULT} as the administrator's
+   *     tenant (SC013)
+   * @since 00.87.00
+   */
+  public boolean allowsDefaultTenant() {
+    return allowsDefaultTenant;
   }
 
   /**
@@ -126,11 +166,16 @@ public final class SessionManagementScope implements Serializable {
     if (allTenants) {
       return ALL_TENANTS;
     }
-    return this;
+    return allowsDefaultTenant ? CURRENT_TENANT_ALLOWING_DEFAULT : this;
   }
 
   @Override
   public String toString() {
-    return allTenants ? "SessionManagementScope[allTenants]" : "SessionManagementScope[tenant]";
+    if (allTenants) {
+      return "SessionManagementScope[allTenants]";
+    }
+    return allowsDefaultTenant
+        ? "SessionManagementScope[tenant, default allowed]"
+        : "SessionManagementScope[tenant]";
   }
 }

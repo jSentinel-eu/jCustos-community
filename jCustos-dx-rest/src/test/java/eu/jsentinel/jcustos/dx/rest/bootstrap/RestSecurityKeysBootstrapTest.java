@@ -11,6 +11,8 @@
 package eu.jsentinel.jcustos.dx.rest.bootstrap;
 
 import eu.jsentinel.jcustos.accountlifecycle.LoggingNotificationSender;
+import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssuranceLookups;
+import eu.jsentinel.jcustos.authentication.assurance.InMemoryAuthenticationAssuranceStore;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -18,6 +20,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleAssignmentStore;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.roles.VersionBumpingRoleAssignmentStore;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.SignInPathPolicies;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialStatusSignInGate;
@@ -33,7 +36,13 @@ import eu.jsentinel.jcustos.credential.webauthn.requirement.WithholdingAuthoriza
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemorySecurityKeyAccountStateStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.InMemoryWebAuthnCredentialStore;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException;
+import eu.jsentinel.jcustos.dx.diagnostics.DiagnosticReportBuilder;
+import eu.jsentinel.jcustos.dx.diagnostics.DiscoveredService;
+import eu.jsentinel.jcustos.dx.diagnostics.DuplicateService;
+import eu.jsentinel.jcustos.dx.diagnostics.MissingRecommendedService;
 import eu.jsentinel.jcustos.dx.diagnostics.SecurityKeyDiagnosticCodes;
+import eu.jsentinel.jcustos.dx.diagnostics.ServiceWarning;
+import eu.jsentinel.jcustos.dx.diagnostics.WebAuthnDiagnosticContributor;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
@@ -41,6 +50,7 @@ import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
+import eu.jsentinel.jcustos.rest.RestAuthenticationAssurance;
 import eu.jsentinel.jcustos.rest.RestDecisionContext;
 import eu.jsentinel.jcustos.rest.RestJCustosVersionContext;
 import eu.jsentinel.jcustos.rest.RestRequest;
@@ -60,12 +70,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -94,6 +106,7 @@ class RestSecurityKeysBootstrapTest {
   void resetGlobals() {
     JCustosServiceResolver.resetAll();
     RestDecisionContext.reset();
+    AuthenticationAssuranceLookups.reset();
     JCustosServiceResolver.setDenyByDefault(false);
     JCustosServiceResolver.setAuthenticationService((AuthenticationService<?, ?>) null);
     JCustosServiceResolver.setAuthorizationService((AuthorizationService<?>) null);
@@ -152,17 +165,86 @@ class RestSecurityKeysBootstrapTest {
   }
 
   @Test
-  @DisplayName("without .currentAssurance(...) REST reports webauthn/withholding-without-assurance and still boots STRICT")
+  @DisplayName("without .currentAssurance(...) REST reads the registered RestAuthenticationAssurance: no webauthn/withholding-without-assurance (SC014)")
   void noAssuranceSource() {
     try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
       JCustosRuntime runtime = base(JCustosBootstrapMode.STRICT, storage)
           .securityKeys(bundle(storage, "correct").build(), k -> k.configurationKeys(NO_KEYS))
           .install();
 
-      assertEquals(Optional.of(Severity.WARNING), severity(runtime.warnings(),
+      // until 00.86.00 REST had no source of its own and reported the WARNING
+      assertEquals(Optional.empty(), severity(runtime.warnings(),
           SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE));
-      assertTrue(WebAuthnServices.registered().orElseThrow().assurances().isEmpty());
+      assertTrue(WebAuthnServices.registered().orElseThrow().assurances().isEmpty(),
+          "the proofs stay in the application's store");
     }
+  }
+
+  @Test
+  @DisplayName("the diagnostics report webauthn/withholding-without-assurance while no RestAuthenticationAssurance is installed (SC014)")
+  void diagnosticsNameAMissingRestAssurance() {
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      base(JCustosBootstrapMode.STRICT, storage)
+          .securityKeys(bundle(storage, "correct").build(), k -> k.configurationKeys(NO_KEYS))
+          .install();
+
+      assertTrue(diagnosticCodes().contains(SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE),
+          "no source installed: every key-requiring role stays withheld, the operator is told");
+
+      RestAuthenticationAssurance lookup = new RestAuthenticationAssurance(
+          new InMemoryAuthenticationAssuranceStore(), new MetadataResolver(), TenantId.DEFAULT);
+      lookup.install();
+      try {
+        assertFalse(diagnosticCodes().contains(
+            SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE),
+            "installed after the bootstrap: the source is there");
+      } finally {
+        lookup.uninstall();
+      }
+      assertTrue(diagnosticCodes().contains(SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE));
+    }
+  }
+
+  @Test
+  @DisplayName("an explicit .currentAssurance(...) is a source: the diagnostics stay silent (SC014)")
+  void explicitSourceKeepsTheDiagnosticsSilent() {
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      base(JCustosBootstrapMode.STRICT, storage)
+          .securityKeys(bundle(storage, "correct").build(),
+              k -> k.configurationKeys(NO_KEYS).currentAssurance(Optional::empty))
+          .install();
+
+      assertFalse(diagnosticCodes().contains(
+          SecurityKeyDiagnosticCodes.WITHHOLDING_WITHOUT_ASSURANCE));
+    }
+  }
+
+  /** The codes the WebAuthn diagnostics report now. */
+  private static List<String> diagnosticCodes() {
+    List<String> codes = new ArrayList<>();
+    new WebAuthnDiagnosticContributor().contribute(new DiagnosticReportBuilder() {
+      @Override
+      public DiagnosticReportBuilder addDiscovered(DiscoveredService entry) {
+        return this;
+      }
+
+      @Override
+      public DiagnosticReportBuilder addMissing(MissingRecommendedService entry) {
+        return this;
+      }
+
+      @Override
+      public DiagnosticReportBuilder addDuplicate(DuplicateService entry) {
+        return this;
+      }
+
+      @Override
+      public DiagnosticReportBuilder addWarning(ServiceWarning warning) {
+        codes.add(warning.code());
+        return this;
+      }
+    });
+    return codes;
   }
 
   // ---------------------------------------------------------------------------------------
