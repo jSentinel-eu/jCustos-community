@@ -70,6 +70,10 @@ The same holds for every store that consumes a token once or rotates it: `Refres
 (`RefreshTokenRotator`), `RememberMeTokenStore` (`StoreBackedRememberMeService`),
 the `SingleUseTokenStore` of the account-lifecycle services and `ResetTokenStore`. A single-use token
 held per node can be used once on every node.
+`RefreshTokenRotator` coalesces concurrent refreshes of one family with the same token only
+within its own JVM (ER52); with a shared `RefreshTokenFamilyStore`, route the refreshes of one
+session to the same node (sticky sessions), otherwise two concurrent refreshes on different nodes
+still revoke the family.
 
 Two notes on sessions:
 
