@@ -43,8 +43,6 @@ import eu.jsentinel.jcustos.session.SessionPolicy;
 
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 
 /**
  * Central resolver for security-related SPI services.
@@ -978,8 +976,9 @@ public final class JCustosServiceResolver {
   /**
    * Returns the default context to the state of a freshly constructed one
    * ({@link JCustosContext#resetAll()}, which also forgets the installed
-   * {@link eu.jsentinel.jcustos.jwt.api.JwtValidator}) and resets
-   * {@link SubjectStores} and the warning throttle of {@link CurrentSubject}.
+   * {@link eu.jsentinel.jcustos.jwt.api.JwtValidator} and, since 00.87.00 (ER36),
+   * the {@link SubjectStore} that {@link SubjectStores} hands out) and resets the
+   * warning throttle of {@link CurrentSubject}.
    * Intended for testing scenarios where SPI registrations change between runs.
    * <p>
    * Exit review RF21 (ER29, CWE-459): it also ends the request-scoped state the
@@ -1001,50 +1000,11 @@ public final class JCustosServiceResolver {
    */
   public static void resetAll() {
     DEFAULT.resetAll();
-    SubjectStores.reset();
     CurrentSubject.resetResolverWarnings();
     AuditCorrelation.resetCurrentThread();
     OutboundHeaderContext.clear();
     AuthenticationAssuranceLookups.reset();
     eu.jsentinel.jcustos.credential.webauthn.WebAuthnServices.clearRegistration();
     eu.jsentinel.jcustos.oidc.api.UpstreamAssuranceMappers.reset();
-  }
-
-  static <S> S requireSingleService(Class<S> serviceType, Iterable<? extends S> services) {
-    return findSingleService(serviceType, services)
-        .orElseThrow(() -> missingService(serviceType));
-  }
-
-  static <S> Optional<S> findSingleService(Class<S> serviceType, Iterable<? extends S> services) {
-    var found = StreamSupport.stream(services.spliterator(), false)
-        .toList();
-    if (found.isEmpty()) {
-      return Optional.empty();
-    }
-    if (found.size() > 1) {
-      throw multipleServices(serviceType, found);
-    }
-    return Optional.of(found.getFirst());
-  }
-
-  private static IllegalStateException missingService(Class<?> serviceType) {
-    return new IllegalStateException(
-        "Unable to resolve " + serviceType.getSimpleName() + " — "
-            + "no implementation found in META-INF/services/"
-            + serviceType.getName()
-            + ". Provide an implementation and register it "
-            + "via the ServiceLoader mechanism.");
-  }
-
-  private static IllegalStateException multipleServices(Class<?> serviceType, Iterable<?> services) {
-    String implementations = StreamSupport.stream(services.spliterator(), false)
-        .map(service -> service.getClass().getName())
-        .collect(Collectors.joining(", "));
-    return new IllegalStateException(
-        "Unable to resolve " + serviceType.getSimpleName() + " — "
-            + "multiple implementations found in META-INF/services/"
-            + serviceType.getName()
-            + ": " + implementations
-            + ". Register exactly one implementation to avoid classpath-order dependent security behavior.");
   }
 }

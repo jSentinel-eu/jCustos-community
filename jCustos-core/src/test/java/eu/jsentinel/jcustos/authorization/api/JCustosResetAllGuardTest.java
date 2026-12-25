@@ -393,8 +393,10 @@ class JCustosResetAllGuardTest {
           }
         }
       }
-      assertTrue(saved.containsKey(SubjectStores.class.getDeclaredField("SUBJECT_STORE_REF")),
-          "the guard must at least see the SubjectStores slot");
+      // ER36: SubjectStores holds no slot of its own since 00.87.00; its store is an instance
+      // slot of the default context, which the instance guards cover.
+      assertTrue(saved.containsKey(CurrentSubject.class.getDeclaredField("RESOLVER_WARNINGS")),
+          "the guard must at least see the CurrentSubject warning throttle");
       assertTrue(saved.containsKey(AuditCorrelation.class.getDeclaredField("CURRENT")),
           "the guard must see the thread-local correlation scope (RF21)");
 

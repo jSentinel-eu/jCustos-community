@@ -297,7 +297,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *   <li>every slot of the default {@link JCustosContext} behind
    *       {@link JCustosServiceResolver} ({@link JCustosContext#snapshot()}) - authentication,
    *       authorisation, audit, session policy, deny-by-default, hashers, registries, route
-   *       names, propagation and the JWT validator;</li>
+   *       names, propagation, the JWT validator and (ER36) the subject store that
+   *       {@link eu.jsentinel.jcustos.authorization.api.SubjectStores} hands out;</li>
    *   <li>the bundle registered with {@link WebAuthnServices#register} and the diagnostic
    *       holders the base publishes ({@link OAuth2DiagnosticState},
    *       {@link OidcDiagnosticState}, {@link SecurityKeyCheckInputs});</li>

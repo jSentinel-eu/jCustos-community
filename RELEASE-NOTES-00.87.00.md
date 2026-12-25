@@ -217,6 +217,16 @@ deploy.
 | Capacity | The default capacity is `CapacityBound.DEFAULT_MAX_ENTRIES` (100 000, unchanged), and a capacity below one is refused by `CapacityBound.requirePositiveCapacity` - still with `IllegalArgumentException`, now with the message `capacity must be >= 1, was <n>`. `InMemoryJtiStore.DEFAULT_MAX_ENTRIES` is deprecated for removal and is an alias of `CapacityBound.DEFAULT_MAX_ENTRIES` (ER37-D1, option a). |
 | Tests | `InMemoryJtiStoreCapacityTest` (`jCustos-core`) fills a real store to 100 000 live entries and records 100 000 more within a bound of five seconds (the linear scan exceeded it); the acceptance bound of one second runs with `-Djcustos.timing=true`. Further tests cover the purge of expired entries before a live one is evicted, an index that stays in step with the map when an expired `jti` is recorded again a thousand times, the replay detection after evictions and the refused capacity. |
 
+### The subject store is a slot of the context (ER36)
+
+| Area | Change |
+|---|---|
+| `JCustosContext` (CWE-1041) | The `SubjectStore` is now a slot of the context like every other SPI service, with `subjectStore()`, `findSubjectStore()` and `setSubjectStore(SubjectStore)` (new, experimental). An isolated context (`JCustosContext.createIsolated()`) owns its own store; until now every context shared the one process-wide cache in `SubjectStores`. `resetAll()` of a context clears its store, and `snapshot()` / `restore(Snapshot)` capture it. |
+| `SubjectStores` | A stateless facade over the slot of the default context (`JCustosServiceResolver.current()`); the signatures are unchanged. `SubjectStores.reset()` still clears the subject store only. `JCustosServiceResolver.resetAll()` clears it through the default context. |
+| Refused REST bootstrap (ER46) | Because the snapshot of the default context now holds the subject store, a refused `RestSecurity.bootstrap().install()` also puts back the store it found. |
+| Resolver helpers | The single-service lookup (`requireSingleService`, `findSingleService` and their error messages) has one home, `JCustosContext`; the verbatim copy in `JCustosServiceResolver` is removed. Both were package-private. |
+| Tests | `SubjectStoresTest` (`jCustos-core`): two isolated contexts keep their own stores, a store set through the facade is not visible to an isolated context and vice versa, the facade reads and writes the default context, `SubjectStores.reset()` clears no other slot, `resetAll()` of an isolated context leaves the default store alone, a restored snapshot puts the store back, an ambiguous registration is refused, and `SubjectStores` declares no static state. `JCustosResetAllGuardTest` covers the new slot through its reflection guards. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -457,6 +467,12 @@ deploying, check:
   removal; use `CapacityBound.DEFAULT_MAX_ENTRIES`, which has the same value. Code that asserts the
   message of the `IllegalArgumentException` for a capacity below one now reads
   `capacity must be >= 1, was <n>`. The behaviour of the store and its eviction order are unchanged.
+- **Subject store per context (ER36), behaviour change.** `JCustosContext.resetAll()` on the
+  default context (`JCustosServiceResolver.current().resetAll()`) now also clears the store set
+  through `SubjectStores.setSubjectStore(...)`; set it again after such a reset. An isolated context
+  no longer sees the store of the default context: install one with
+  `context.setSubjectStore(...)`. Enforcement (`CurrentSubject`, the adapters) still reads the
+  default context only. The public signatures of `SubjectStores` are unchanged.
 - **Release key in the published documents (SA42).** Whoever builds releases with a key of their own
   (`JCUSTOS_RELEASE_KEY_FINGERPRINT`) has to name that fingerprint in `SECURITY.md`, `README.md` and
   `docs/security/release-verification.md` as well; the release scripts refuse otherwise.

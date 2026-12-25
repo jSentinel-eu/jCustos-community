@@ -88,10 +88,14 @@ import java.util.stream.StreamSupport;
  * </ul>
  * <p>
  * Thread-safe: resolved services are cached via {@link AtomicReference} so
- * repeated lookups do not trigger SPI discovery again. Unlike the static
- * {@link JCustosServiceResolver#resetAll()}, the instance
- * {@link #resetAll()} clears only this context's fields and does
- * <strong>not</strong> touch the global {@link SubjectStores} state.
+ * repeated lookups do not trigger SPI discovery again. The instance
+ * {@link #resetAll()} clears only this context's fields.
+ * <p>
+ * Since 00.87.00 (ER36, CWE-1041) the {@link SubjectStore} is a slot of the
+ * context like every other SPI service: an isolated context owns its own
+ * subject store, and the static {@link SubjectStores} facade delegates to the
+ * default context. Enforcement paths ({@link CurrentSubject}, the adapters)
+ * still read the default context only.
  *
  * @since 00.75.10
  */
@@ -186,6 +190,8 @@ public final class JCustosContext {
   // JwtValidatorFactory and installed explicitly through the .jwt(...) sub-builder.
   private final AtomicReference<eu.jsentinel.jcustos.jwt.api.JwtValidator>
       jwtValidatorRef = new AtomicReference<>();
+  // ER36 (CWE-1041): the subject store, formerly a process-wide cache in SubjectStores.
+  private final AtomicReference<SubjectStore> subjectStoreRef = new AtomicReference<>();
 
   /**
    * Creates a fresh, empty context. Use {@link #createIsolated()} for a
@@ -1647,6 +1653,79 @@ public final class JCustosContext {
     denyByDefaultRef.set(denyByDefault);
   }
 
+  // ── SubjectStore (ER36) ────────────────────────────────────────
+
+  /**
+   * Returns the {@link SubjectStore} of this context: the one installed through
+   * {@link #setSubjectStore(SubjectStore)}, otherwise the single implementation
+   * registered through {@link ServiceLoader}. The result is cached.
+   * <p>
+   * ER36 (CWE-1041): before 00.87.00 the store lived in a process-wide cache of
+   * {@link SubjectStores}, so isolated contexts shared it.
+   *
+   * @return the resolved subject store
+   * @throws IllegalStateException if no implementation, or more than one, is registered
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public SubjectStore subjectStore() {
+    SubjectStore cached = subjectStoreRef.get();
+    if (cached != null) {
+      return cached;
+    }
+
+    SubjectStore loaded = requireSingleService(
+        SubjectStore.class,
+        ServiceLoader.load(SubjectStore.class));
+
+    subjectStoreRef.compareAndSet(null, loaded);
+    return subjectStoreRef.get();
+  }
+
+  /**
+   * Returns the {@link SubjectStore} of this context, or empty if none is
+   * installed and none is registered through {@link ServiceLoader}. A store
+   * found through the {@link ServiceLoader} is cached.
+   *
+   * @return the subject store, or empty
+   * @throws IllegalStateException if more than one implementation is registered
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<SubjectStore> findSubjectStore() {
+    SubjectStore cached = subjectStoreRef.get();
+    if (cached != null) {
+      return Optional.of(cached);
+    }
+
+    Optional<SubjectStore> loaded = findSingleService(
+        SubjectStore.class,
+        ServiceLoader.load(SubjectStore.class));
+    loaded.ifPresent(store -> subjectStoreRef.compareAndSet(null, store));
+    return Optional.ofNullable(subjectStoreRef.get());
+  }
+
+  /**
+   * Installs the {@link SubjectStore} of this context, overriding any
+   * SPI-discovered or previously cached store. Pass {@code null} to clear the
+   * slot so that the next lookup consults the {@link ServiceLoader} again.
+   *
+   * @param store the subject store, or {@code null} to reset
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public void setSubjectStore(SubjectStore store) {
+    subjectStoreRef.set(store);
+  }
+
+  /**
+   * Clears only the subject-store slot; backs {@link SubjectStores#reset()},
+   * which must not wipe the other slots of the default context.
+   */
+  void resetSubjectStore() {
+    subjectStoreRef.set(null);
+  }
+
   // ── TokenCredentialStore / OutboundTokenStrategy ───────────────
 
   /**
@@ -1756,8 +1835,9 @@ public final class JCustosContext {
    * ER46 (CWE-665): captures every slot of this context - the same slots {@link #resetAll()}
    * clears: cached SPI lookups, services installed through the setters, the remembered secure
    * defaults, the route names, the deny-by-default flag, the token credential store, the
-   * {@link eu.jsentinel.jcustos.jwt.api.JwtValidator} and the registered
-   * {@link OutboundTokenStrategy outbound token strategies}.
+   * {@link eu.jsentinel.jcustos.jwt.api.JwtValidator}, the registered
+   * {@link OutboundTokenStrategy outbound token strategies} and, since ER36, the
+   * {@link SubjectStore}.
    * <p>
    * A bootstrap takes a snapshot before it publishes anything and hands it to
    * {@link #restore(Snapshot)} when it refuses to start, so a failed {@code install()} leaves
@@ -1814,6 +1894,7 @@ public final class JCustosContext {
       outboundStrategies.putAll(keptStrategies);
     });
     keep(restorers, jwtValidatorRef);
+    keep(restorers, subjectStoreRef);
     return new Snapshot(this, restorers);
   }
 
@@ -1871,12 +1952,13 @@ public final class JCustosContext {
    * Returns every slot of this context to the state of a freshly constructed
    * one: cached SPI lookups, services installed through the setters
    * (including the {@link eu.jsentinel.jcustos.jwt.api.JwtValidator}), the
-   * remembered secure defaults, the route names, the deny-by-default flag and
-   * the registered {@link OutboundTokenStrategy outbound token strategies}.
+   * remembered secure defaults, the route names, the deny-by-default flag,
+   * the registered {@link OutboundTokenStrategy outbound token strategies}
+   * and the {@link SubjectStore} of this context.
    * <p>
-   * Unlike {@link JCustosServiceResolver#resetAll()}, this method does
-   * <strong>not</strong> reset the global {@link SubjectStores} — that
-   * coupling lives only on the static facade. The JVM-wide warn-once flags of
+   * Since 00.87.00 (ER36) this method resets the context's own subject store;
+   * on the default context that is the store {@link SubjectStores} hands out.
+   * Other contexts are not touched. The JVM-wide warn-once flags of
    * the Noop fallbacks (JS-SEC-080, JS-SEC-124) are not state of this context
    * and deliberately survive a reset, so a reset does not repeat the
    * warnings.
@@ -1919,6 +2001,8 @@ public final class JCustosContext {
     // ER29 (CWE-459): a validator installed by one bootstrap or test must not
     // keep validating tokens after the reset.
     jwtValidatorRef.set(null);
+    // ER36 (CWE-1041): the subject store is a slot of the context since 00.87.00.
+    subjectStoreRef.set(null);
   }
 
   static <S> S requireSingleService(Class<S> serviceType, Iterable<? extends S> services) {

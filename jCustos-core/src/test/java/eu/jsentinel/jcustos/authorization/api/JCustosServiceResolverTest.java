@@ -92,7 +92,7 @@ class JCustosServiceResolverTest {
   @DisplayName("multiple AuthenticationService implementations fail explicitly")
   void multipleAuthenticationServices_throwWithMessage() {
     var ex = assertThrows(IllegalStateException.class,
-        () -> JCustosServiceResolver.requireSingleService(
+        () -> JCustosContext.requireSingleService(
             AuthenticationService.class,
             java.util.List.of(new FirstAuthenticationService(), new SecondAuthenticationService())));
 
@@ -124,7 +124,7 @@ class JCustosServiceResolverTest {
   @DisplayName("multiple AuthorizationService implementations fail explicitly")
   void multipleAuthorizationServices_throwWithMessage() {
     var ex = assertThrows(IllegalStateException.class,
-        () -> JCustosServiceResolver.requireSingleService(
+        () -> JCustosContext.requireSingleService(
             AuthorizationService.class,
             java.util.List.of(new FirstAuthorizationService(), new SecondAuthorizationService())));
 
@@ -161,7 +161,7 @@ class JCustosServiceResolverTest {
   void findSingleService_singleEntry() {
     FirstAuthenticationService only = new FirstAuthenticationService();
 
-    var found = JCustosServiceResolver.findSingleService(
+    var found = JCustosContext.findSingleService(
         AuthenticationService.class,
         java.util.List.of(only));
 
@@ -172,7 +172,7 @@ class JCustosServiceResolverTest {
   @Test
   @DisplayName("findSingleService returns empty for an empty service iterable")
   void findSingleService_empty() {
-    var found = JCustosServiceResolver.findSingleService(
+    var found = JCustosContext.findSingleService(
         AuthenticationService.class, java.util.List.of());
 
     assertTrue(found.isEmpty());
@@ -183,7 +183,7 @@ class JCustosServiceResolverTest {
   void requireSingleService_singleEntry() {
     FirstAuthenticationService only = new FirstAuthenticationService();
 
-    AuthenticationService<?, ?> resolved = JCustosServiceResolver.requireSingleService(
+    AuthenticationService<?, ?> resolved = JCustosContext.requireSingleService(
         AuthenticationService.class,
         java.util.List.of(only));
 

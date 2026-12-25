@@ -18,72 +18,62 @@ package eu.jsentinel.jcustos.authorization.api;
 
 import java.util.Optional;
 import java.util.ServiceLoader;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Resolver for the active {@link SubjectStore}.
  * <p>
  * The concrete store is provided through Java {@link ServiceLoader}. Vaadin
  * applications get their implementation from the adapter module.
+ * <p>
+ * Since 00.87.00 (ER36, CWE-1041) this class holds no state of its own: it is a
+ * facade over the subject-store slot of the default context
+ * ({@link JCustosServiceResolver#current()}), like every other SPI service. An
+ * isolated context ({@link JCustosContext#createIsolated()}) owns its own store
+ * and is not affected by the methods of this class.
  */
 public final class SubjectStores {
-
-  private static final AtomicReference<SubjectStore> SUBJECT_STORE_REF =
-      new AtomicReference<>();
 
   private SubjectStores() {
   }
 
   /**
-   * Returns the registered {@link SubjectStore}.
+   * Returns the registered {@link SubjectStore} of the default context.
    *
    * @return the resolved subject store
+   * @throws IllegalStateException if no implementation, or more than one, is registered
+   * @see JCustosContext#subjectStore()
    */
   public static SubjectStore subjectStore() {
-    SubjectStore cached = SUBJECT_STORE_REF.get();
-    if (cached != null) {
-      return cached;
-    }
-
-    SubjectStore loaded = JCustosServiceResolver.requireSingleService(
-        SubjectStore.class,
-        ServiceLoader.load(SubjectStore.class));
-
-    SUBJECT_STORE_REF.compareAndSet(null, loaded);
-    return SUBJECT_STORE_REF.get();
+    return JCustosServiceResolver.current().subjectStore();
   }
 
   /**
-   * Returns the registered {@link SubjectStore}, or empty if none is registered.
+   * Returns the registered {@link SubjectStore} of the default context, or
+   * empty if none is registered.
    *
    * @return the subject store, or empty
+   * @see JCustosContext#findSubjectStore()
    */
   public static Optional<SubjectStore> findSubjectStore() {
-    SubjectStore cached = SUBJECT_STORE_REF.get();
-    if (cached != null) {
-      return Optional.of(cached);
-    }
-
-    Optional<SubjectStore> loaded = JCustosServiceResolver.findSingleService(
-        SubjectStore.class,
-        ServiceLoader.load(SubjectStore.class));
-    loaded.ifPresent(store -> SUBJECT_STORE_REF.compareAndSet(null, store));
-    return Optional.ofNullable(SUBJECT_STORE_REF.get());
+    return JCustosServiceResolver.current().findSubjectStore();
   }
 
   /**
-   * Replaces the active store. Intended for tests.
+   * Replaces the active store of the default context. Intended for tests and
+   * for the bootstraps.
    *
-   * @param store the subject store
+   * @param store the subject store, or {@code null} to clear it
+   * @see JCustosContext#setSubjectStore(SubjectStore)
    */
   public static void setSubjectStore(SubjectStore store) {
-    SUBJECT_STORE_REF.set(store);
+    JCustosServiceResolver.current().setSubjectStore(store);
   }
 
   /**
-   * Clears the cached store.
+   * Clears the store of the default context. The other slots of the context
+   * are not touched; {@link JCustosServiceResolver#resetAll()} clears them all.
    */
   public static void reset() {
-    SUBJECT_STORE_REF.set(null);
+    JCustosServiceResolver.current().resetSubjectStore();
   }
 }
