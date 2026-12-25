@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.abuse;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.time.Duration;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -50,7 +52,8 @@ import java.util.Objects;
  *   <li><em>Volume counters</em> — {@code CLIENT_ADDRESS}, {@code TENANT}
  *       and {@code GLOBAL} for every attempt type, and {@code USERNAME} for
  *       {@code RESET_REQUEST}, {@code VERIFICATION_REQUEST} and, since 00.86.00,
- *       {@code WEBAUTHN_CEREMONY_START} and {@code WEBAUTHN_REGISTRATION}: the thresholds
+ *       {@code WEBAUTHN_CEREMONY_START} and {@code WEBAUTHN_REGISTRATION}, and since 00.87.00
+ *       {@code WEBAUTHN_PASSWORDLESS_START}: the thresholds
  *       count every attempt in the
  *       window regardless of its outcome, and a success resets nothing. A
  *       reset request that was accepted is a success, so only a volume
@@ -124,6 +127,32 @@ public final class AbuseLimitsPolicy {
   }
 
   /**
+   * Default global block of {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} per
+   * {@link #CEREMONY_START_GLOBAL_WINDOW}: sized to the budget of the ceremonies of a known
+   * account (WA-CAP-D1).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int CEREMONY_START_GLOBAL_BLOCK = 3_000;
+  /**
+   * Default global block of {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START} per
+   * {@link #CEREMONY_START_GLOBAL_WINDOW}: sized to the budget of the passwordless ceremonies
+   * (WA-CAP).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int PASSWORDLESS_START_GLOBAL_BLOCK = 2_000;
+  /**
+   * The window of the default global limits of both WebAuthn start types.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final Duration CEREMONY_START_GLOBAL_WINDOW = Duration.ofMinutes(1);
+
+  /**
    * Sensible default policy: 5/10/15 failures per username per
    * 15 minutes for LOGIN; 30 / 60 / 120 per client address per hour
    * (volume counter); for RESET_REQUEST thresholds of 3 (delay) and 6
@@ -135,12 +164,21 @@ public final class AbuseLimitsPolicy {
    *
    * <p>Since 00.86.00 (Architecture 6.6, TOTP concept A.5), each counted apart from LOGIN and
    * from the others: WEBAUTHN_CEREMONY_START 30 (delay) / 120 (block) starts per client
-   * address per hour and 3 000 / 12 000 starts globally per minute, both volume counters;
-   * WEBAUTHN_ASSERTION, RECOVERY_CODE and TOTP_VERIFICATION 5 / 10 / 15 failures per
-   * username per 15 minutes, like LOGIN, and 30 / 120 attempts per client address per hour;
-   * WEBAUTHN_REGISTRATION 10 / 20 registrations per username per hour and 30 / 120 per client
-   * address per hour, volume counters. The defaults of the older attempt types are
-   * unchanged.</p>
+   * address per hour and, since 00.87.00, 750 / 3 000 starts globally per minute (until then
+   * 3 000 / 12 000), both volume counters; WEBAUTHN_ASSERTION, RECOVERY_CODE and
+   * TOTP_VERIFICATION 5 / 10 / 15 failures per username per 15 minutes, like LOGIN, and 30 /
+   * 120 attempts per client address per hour; WEBAUTHN_REGISTRATION 10 / 20 registrations per
+   * username per hour and 30 / 120 per client address per hour, volume counters. The defaults
+   * of the older attempt types are unchanged.</p>
+   *
+   * <p>Since 00.87.00 (WA-CAP, decisions S4b-D3, WA-CAP-D1 and WA-CAP-D2):
+   * WEBAUTHN_PASSWORDLESS_START 30 / 120 starts per client address per hour and 500 / 2 000
+   * starts globally per minute, volume counters. The global blocks are sized to the capacity
+   * budgets of the default WebAuthn configuration (10 000 pending ceremonies, of which 4 000
+   * passwordless, two minutes each): the block per window times the windows a ceremony lives
+   * stays within its budget ({@value #PASSWORDLESS_START_GLOBAL_BLOCK} &times; 2 = 4 000,
+   * {@value #CEREMONY_START_GLOBAL_BLOCK} &times; 2 = 6 000), so the throttle refuses before a
+   * budget is full.</p>
    */
   public static AbuseLimitsPolicy defaults() {
     Duration loginWindow = Duration.ofMinutes(15);
@@ -172,9 +210,12 @@ public final class AbuseLimitsPolicy {
             Duration.ofSeconds(1), Duration.ofMinutes(15)))
         .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.CLIENT_ADDRESS,
             secondFactorAddress(clientWindow))
-        .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.GLOBAL, new Limit(
-            Duration.ofMinutes(1), 3_000, 0, 12_000,
-            Duration.ofSeconds(1), Duration.ofMinutes(1)))
+        .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.GLOBAL,
+            startGlobal(CEREMONY_START_GLOBAL_BLOCK))
+        .with(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.CLIENT_ADDRESS,
+            secondFactorAddress(clientWindow))
+        .with(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.GLOBAL,
+            startGlobal(PASSWORDLESS_START_GLOBAL_BLOCK))
         .with(AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.USERNAME,
             secondFactor(loginWindow))
         .with(AbuseAttemptType.WEBAUTHN_ASSERTION, AbuseDimension.CLIENT_ADDRESS,
@@ -192,6 +233,15 @@ public final class AbuseLimitsPolicy {
         .with(AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.CLIENT_ADDRESS,
             secondFactorAddress(clientWindow))
         .build();
+  }
+
+  /**
+   * Global volume counter of a WebAuthn start type: delayed from a quarter of the block, blocked
+   * for one window (00.87.00).
+   */
+  private static Limit startGlobal(int blockAt) {
+    return new Limit(CEREMONY_START_GLOBAL_WINDOW, blockAt / 4, 0, blockAt,
+        Duration.ofSeconds(1), CEREMONY_START_GLOBAL_WINDOW);
   }
 
   /** Failure counter of a second factor per username: the LOGIN thresholds (00.86.00). */

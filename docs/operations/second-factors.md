@@ -341,8 +341,9 @@ proof" - but it makes users prove a factor again. Applications that need seamles
 shared implementations of `SingleUseTokenStore<CeremonyRecord>` and `AuthenticationAssuranceStore`
 and test them with the contracts of `jCustos-persistence-testkit`.
 
-The protection against ceremony floods (`WEBAUTHN_CEREMONY_START` in the abuse detection) and the
-ceremony store's capacity are per node as well; see "Known limits".
+The protection against ceremony floods (`WEBAUTHN_CEREMONY_START` and, since 00.87.00,
+`WEBAUTHN_PASSWORDLESS_START` in the abuse detection) and the ceremony store's capacity budgets are
+per node as well; see "Known limits".
 
 ## Storage, backup and the points of no return
 
@@ -400,17 +401,26 @@ selectors stay in the audit trail and are not forwarded.
 
 ## Known limits
 
-- **Capacity of the ceremony store (S4b, decision item S4b-D3, open).** A node holds at most
-  10 000 pending ceremonies (`WebAuthnConfiguration.DEFAULT_MAX_PENDING_CEREMONIES`) and 8 per
-  session or transaction; a full store refuses new ceremonies and displaces none. The volume
-  throttle admits up to 120 starts per client address and hour and blocks only above 12 000 starts
-  per minute on the node, more than the store holds in its 2-minute lifetime. Requests from about
-  a hundred addresses can therefore fill the store, and every new ceremony on that node - sign-in
-  with a key, registration, step-up - is refused until the challenges expire. Nothing is granted;
-  it is a denial of service. Mitigate by limiting the unauthenticated passwordless start
+- **Capacity of the ceremony store (S4b, closed by WA-CAP in 00.87.00; decisions S4b-D3,
+  WA-CAP-D1 and WA-CAP-D2).** A node holds at most 10 000 pending ceremonies
+  (`WebAuthnConfiguration.DEFAULT_MAX_PENDING_CEREMONIES`) in two budgets: 4 000 for the
+  unauthenticated passwordless sign-in (`maxPendingPasswordlessCeremonies`) and 6 000 for the
+  ceremonies of a known account - registration, second factor, step-up, enrolment
+  (`maxPendingAccountCeremonies`) -, each with at most 8 per session or transaction. A full budget
+  refuses new ceremonies of its kind and displaces none; a full passwordless budget no longer
+  refuses the second factor or the step-up of a signed-in person. The passwordless start is
+  throttled as `WEBAUTHN_PASSWORDLESS_START` (120 per client address and hour, block above 2 000
+  per minute on the node), the starts of a known account as `WEBAUTHN_CEREMONY_START` (120 per
+  client address and hour, block above 3 000 per minute); two minutes of either global limit fit
+  into its budget, so the throttle refuses before the budget is full. Anonymous load can still
+  make the passwordless sign-in unavailable on a node for a few minutes - a denial of service of
+  that one path, nothing is granted. Mitigate by limiting the unauthenticated passwordless start
   (`/auth/webauthn/authentication/options` without an interim token, the passwordless button) at
-  the reverse proxy, by a lower global limit for `WEBAUTHN_CEREMONY_START` in the
-  `AbuseLimitsPolicy`, or by a larger `WebAuthnConfiguration.Builder.capacity(total, perBinding)`.
+  the reverse proxy. A node with more legitimate load raises
+  `WebAuthnConfiguration.Builder.capacity(total, perBinding)` and `passwordlessCapacity(...)`
+  together with the global limits of its `AbuseLimitsPolicy`. An own `AbuseLimitsPolicy` without
+  limits for `WEBAUTHN_PASSWORDLESS_START` per client address and globally keeps counting the
+  passwordless start as `WEBAUTHN_CEREMONY_START`, as before 00.87.00.
 - **The password sign-in cannot be switched off yet.** The account state carries
   `passwordSignInDisabled`, but the password path does not honour it in 00.86.00
   (`disablePasswordSignIn` of the architecture is not implemented). An account with a passkey keeps

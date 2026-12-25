@@ -51,9 +51,31 @@ public enum AbuseAttemptType {
    * name included: challenges cost memory whether or not the ceremony succeeds. The defaults
    * limit it per client address and globally.
    *
+   * <p>Since 00.87.00 the unauthenticated passwordless start is counted apart, as
+   * {@link #WEBAUTHN_PASSWORDLESS_START}, whenever the throttle names a limit for that type per
+   * client address and globally; this type then counts the starts of a known account only
+   * (WA-CAP).</p>
+   *
    * @since 00.86.00
    */
   WEBAUTHN_CEREMONY_START,
+  /**
+   * The start of an unauthenticated passwordless WebAuthn sign-in, which stores a challenge
+   * before anybody is known (WA-CAP, decision S4b-D3). Counted apart from
+   * {@link #WEBAUTHN_CEREMONY_START}, so that anonymous starts cannot trip the global limit of
+   * the starts of signed-in accounts - second factor, step-up, registration. A volume counter on
+   * every dimension. The defaults limit it per client address and globally, the global limit
+   * sized to the capacity budget of the passwordless ceremonies.
+   *
+   * <p>A throttle that names no limit for this type per client address and globally
+   * ({@link AbuseDetectionService#limitWindow}) - an {@link AbuseLimitsPolicy} built before
+   * 00.87.00, for instance - is asked with {@link #WEBAUTHN_CEREMONY_START} instead, as until
+   * 00.87.00, so that such a configuration does not throttle the passwordless start less than
+   * before.</p>
+   *
+   * @since 00.87.00
+   */
+  WEBAUTHN_PASSWORDLESS_START,
   /**
    * The check of a WebAuthn assertion - a sign-in or step-up with a security key or passkey.
    * Its per-username counter counts failures: every assertion whose key names an account is

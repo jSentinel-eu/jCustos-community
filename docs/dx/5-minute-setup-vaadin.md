@@ -667,8 +667,10 @@ unless the application's `SubjectLookup` of `SecurityKeyLoginSupport` refuses it
 gate over the credential store as above, or your own `SubjectSignInGate`.
 
 Every ceremony start - also the passwordless one, which nobody has signed in for yet - passes a
-volume throttle per client address and globally (`AbuseAttemptType.WEBAUTHN_CEREMONY_START`), and
-the refusals of a passwordless sign-in before the signature check count on the client address
+volume throttle per client address and globally (`AbuseAttemptType.WEBAUTHN_CEREMONY_START`; the
+passwordless start, since 00.87.00, as `WEBAUTHN_PASSWORDLESS_START` with a capacity budget of its
+own in the ceremony store, so that anonymous starts cannot refuse the second factor or the
+step-up of a signed-in person), and the refusals of a passwordless sign-in before the signature check count on the client address
 (`WEBAUTHN_ASSERTION`). Failed signature checks count on the account (`WEBAUTHN_ASSERTION` per
 user name), and every finished registration counts per account and client address
 (`WEBAUTHN_REGISTRATION`). A refusal is `CeremonyError.Throttled`: a block carries its block

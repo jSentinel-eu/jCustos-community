@@ -20,6 +20,8 @@ import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
 
+import java.util.Optional;
+
 /**
  * Runs {@link WebAuthnCeremonyStoreContract} over {@link InMemorySingleUseTokenStore}, the store
  * {@code WebAuthnCeremonyStore.inMemory} uses (S2b).
@@ -29,5 +31,11 @@ class InMemoryWebAuthnCeremonyStoreContractTest implements WebAuthnCeremonyStore
   @Override
   public SingleUseTokenStore<CeremonyRecord> newTokenStore(int maxPendingPerBinding) {
     return new InMemorySingleUseTokenStore<>(10_000, maxPendingPerBinding);
+  }
+
+  @Override
+  public Optional<SingleUseTokenStore<CeremonyRecord>> newBoundedTokenStore(
+      int maxPendingPerBinding, int maxRecords) {
+    return Optional.of(new InMemorySingleUseTokenStore<>(maxRecords, maxPendingPerBinding));
   }
 }

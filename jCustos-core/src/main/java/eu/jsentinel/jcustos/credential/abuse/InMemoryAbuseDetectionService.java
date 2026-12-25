@@ -286,7 +286,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
    * <p>SB17: the same holds for {@link AbuseAttemptType#VERIFICATION_REQUEST}
    * since 00.84.30, and since 00.86.00 for
    * {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} and
-   * {@link AbuseAttemptType#WEBAUTHN_REGISTRATION}: every ceremony start stores a
+   * {@link AbuseAttemptType#WEBAUTHN_REGISTRATION}, since 00.87.00 for
+   * {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START}: every ceremony start stores a
    * challenge and every registration a key, accepted ones included.</p>
    *
    * @return {@code true} when every attempt is counted and a success does not
@@ -297,6 +298,7 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
         || attemptType == AbuseAttemptType.RESET_REQUEST
         || attemptType == AbuseAttemptType.VERIFICATION_REQUEST
         || attemptType == AbuseAttemptType.WEBAUTHN_CEREMONY_START
+        || attemptType == AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START
         || attemptType == AbuseAttemptType.WEBAUTHN_REGISTRATION;
   }
 

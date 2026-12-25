@@ -60,7 +60,7 @@ class SingleUseValueTypesTest {
     List<TokenPurpose> known = List.of(TokenPurpose.PASSWORD_RESET,
         TokenPurpose.PASSWORD_RESET_SUBJECT, TokenPurpose.EMAIL_VERIFICATION,
         TokenPurpose.WEBAUTHN_CEREMONY, TokenPurpose.ENROLMENT_LINK, TokenPurpose.RECOVERY_CODE,
-        TokenPurpose.TOTP_ENROLMENT);
+        TokenPurpose.TOTP_ENROLMENT, TokenPurpose.WEBAUTHN_PASSWORDLESS_CEREMONY);
     assertEquals(known.size(), known.stream().distinct().count(), "the names are distinct");
   }
 

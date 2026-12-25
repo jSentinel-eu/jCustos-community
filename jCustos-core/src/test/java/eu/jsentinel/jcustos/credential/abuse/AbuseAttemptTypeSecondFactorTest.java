@@ -67,6 +67,9 @@ class AbuseAttemptTypeSecondFactorTest {
         AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.USERNAME));
     assertTrue(InMemoryAbuseDetectionService.countsEveryAttempt(
         AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.USERNAME));
+    assertTrue(InMemoryAbuseDetectionService.countsEveryAttempt(
+        AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.USERNAME),
+        "WA-CAP: the passwordless start is a volume counter on every dimension");
     for (AbuseAttemptType failureCounted : List.of(AbuseAttemptType.WEBAUTHN_ASSERTION,
         AbuseAttemptType.RECOVERY_CODE, AbuseAttemptType.TOTP_VERIFICATION,
         AbuseAttemptType.LOGIN)) {
@@ -105,7 +108,7 @@ class AbuseAttemptTypeSecondFactorTest {
 
   @ParameterizedTest(name = "{0}")
   @EnumSource(value = AbuseAttemptType.class, names = {"WEBAUTHN_CEREMONY_START",
-      "WEBAUTHN_ASSERTION", "WEBAUTHN_REGISTRATION", "RECOVERY_CODE", "TOTP_VERIFICATION"})
+      "WEBAUTHN_PASSWORDLESS_START", "WEBAUTHN_ASSERTION", "WEBAUTHN_REGISTRATION", "RECOVERY_CODE", "TOTP_VERIFICATION"})
   @DisplayName("every new attempt type has a default limit per client address")
   void defaultsLimitEveryNewTypePerAddress(AbuseAttemptType type) {
     AbuseLimitsPolicy.Limit address = AbuseLimitsPolicy.defaults()
@@ -128,8 +131,17 @@ class AbuseAttemptTypeSecondFactorTest {
     AbuseLimitsPolicy.Limit global = defaults.limit(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
         AbuseDimension.GLOBAL).orElseThrow();
     assertEquals(Duration.ofMinutes(1), global.window());
-    assertEquals(3_000, global.delayAt());
-    assertEquals(12_000, global.blockAt());
+    assertEquals(750, global.delayAt(), "WA-CAP-D1: sized to the budget of known accounts");
+    assertEquals(3_000, global.blockAt());
+    assertEquals(Duration.ofMinutes(1), global.blockLen());
+    AbuseLimitsPolicy.Limit passwordless = defaults.limit(
+        AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.GLOBAL).orElseThrow();
+    assertEquals(Duration.ofMinutes(1), passwordless.window());
+    assertEquals(500, passwordless.delayAt(), "WA-CAP: sized to the passwordless budget");
+    assertEquals(2_000, passwordless.blockAt());
+    assertEquals(Duration.ofMinutes(1), passwordless.blockLen());
+    assertTrue(defaults.limit(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START,
+        AbuseDimension.USERNAME).isEmpty(), "a passwordless start names no account");
     AbuseLimitsPolicy.Limit registration = defaults.limit(
         AbuseAttemptType.WEBAUTHN_REGISTRATION, AbuseDimension.USERNAME).orElseThrow();
     assertEquals(10, registration.delayAt());
@@ -168,6 +180,34 @@ class AbuseAttemptTypeSecondFactorTest {
     AbuseAttemptContext key = attempt(AbuseAttemptType.WEBAUTHN_ASSERTION, "victim", null);
     assertSame(AbuseDecision.Allow.INSTANCE, service.admit(key));
     service.complete(key, AttemptOutcome.SUCCESS);
+  }
+
+  @Test
+  @DisplayName("WA-CAP: passwordless starts that reach the global block leave the starts of known accounts open")
+  void passwordlessStartsAreCountedApart() {
+    InMemoryAbuseDetectionService service = service();
+    int admitted = 0;
+    for (int i = 0; i < AbuseLimitsPolicy.PASSWORDLESS_START_GLOBAL_BLOCK + 10; i++) {
+      // a fresh address per start, so only the global counter can block
+      AbuseAttemptContext anonymous = attempt(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, null,
+          "198.18." + (i / 200) + "." + (i % 200));
+      AbuseDecision decision = service.admit(anonymous);
+      if (decision instanceof AbuseDecision.Block) {
+        continue;
+      }
+      service.complete(anonymous, AttemptOutcome.SUCCESS);
+      admitted++;
+    }
+    assertEquals(AbuseLimitsPolicy.PASSWORDLESS_START_GLOBAL_BLOCK, admitted,
+        "the global block of the passwordless start");
+    assertInstanceOf(AbuseDecision.Block.class, service.admit(
+        attempt(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, null, "198.19.0.1")));
+
+    AbuseAttemptContext secondFactor =
+        attempt(AbuseAttemptType.WEBAUTHN_CEREMONY_START, "alice", "198.19.0.1");
+    assertSame(AbuseDecision.Allow.INSTANCE, service.admit(secondFactor),
+        "the starts of a known account have a global counter of their own");
+    service.complete(secondFactor, AttemptOutcome.SUCCESS);
   }
 
   @Test

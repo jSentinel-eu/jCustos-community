@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.webauthn;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AcceptedKeyClass;
+import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCeremonyStore;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 
 import java.net.URI;
@@ -53,8 +54,17 @@ import java.util.regex.Pattern;
  *                                {@code -Djcustos.dev=true}, the rule of
  *                                {@code EndpointSecurity}); stored in canonical form
  * @param challengeTtl            lifetime of a pending ceremony; also the WebAuthn {@code timeout}
- * @param maxPendingCeremonies    upper bound of pending ceremonies in total
- * @param maxPendingPerBinding    upper bound of pending ceremonies per session or transaction
+ * @param maxPendingCeremonies    upper bound of pending ceremonies in total, both capacity
+ *                                budgets together
+ * @param maxPendingPerBinding    upper bound of pending ceremonies per session or transaction,
+ *                                in each budget
+ * @param maxPendingPasswordlessCeremonies the capacity budget of the unauthenticated
+ *                                passwordless ceremonies within {@code maxPendingCeremonies}
+ *                                (since 00.87.00, WA-CAP, decision S4b-D3); the ceremonies of a
+ *                                known account - registration, second factor, step-up,
+ *                                enrolment - have the rest
+ *                                ({@link #maxPendingAccountCeremonies()}), so anonymous starts
+ *                                cannot fill the room of a signed-in person
  * @param attestationTrustAnchors root or intermediate certificates of the authenticator vendors
  *                                whose attestation is accepted for
  *                                {@link AcceptedKeyClass.AttestedHardware}
@@ -67,6 +77,7 @@ public record WebAuthnConfiguration(String rpId,
                                     Duration challengeTtl,
                                     int maxPendingCeremonies,
                                     int maxPendingPerBinding,
+                                    int maxPendingPasswordlessCeremonies,
                                     List<X509Certificate> attestationTrustAnchors) {
 
   /** Decided default (open point 6): two minutes. */
@@ -77,6 +88,18 @@ public record WebAuthnConfiguration(String rpId,
 
   /** Default upper bound of pending ceremonies per session or transaction. */
   public static final int DEFAULT_MAX_PENDING_PER_BINDING = 8;
+
+  /**
+   * Default capacity budget of the passwordless ceremonies within
+   * {@link #DEFAULT_MAX_PENDING_CEREMONIES}: 4 000, so 6 000 are left for the ceremonies of a
+   * known account. Without an explicit budget the builder derives it from the total with
+   * {@code WebAuthnCeremonyStore.defaultPasswordlessBudget(int)}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int DEFAULT_MAX_PENDING_PASSWORDLESS_CEREMONIES =
+      WebAuthnCeremonyStore.defaultPasswordlessBudget(DEFAULT_MAX_PENDING_CEREMONIES);
 
   private static final Duration MAX_CHALLENGE_TTL = Duration.ofMinutes(10);
   private static final Pattern DOMAIN = Pattern.compile(
@@ -115,7 +138,25 @@ public record WebAuthnConfiguration(String rpId,
     if (maxPendingCeremonies < 1 || maxPendingPerBinding < 1 || maxPendingPerBinding > maxPendingCeremonies) {
       throw new IllegalArgumentException("webauthn/invalid-capacity: 1 <= per binding <= total");
     }
+    if (maxPendingPasswordlessCeremonies < 1
+        || maxPendingPasswordlessCeremonies >= maxPendingCeremonies) {
+      throw new IllegalArgumentException("webauthn/invalid-capacity: 1 <= passwordless < total, "
+          + "so that both budgets can hold a ceremony");
+    }
     attestationTrustAnchors = List.copyOf(attestationTrustAnchors);
+  }
+
+  /**
+   * The capacity budget of the ceremonies of a known account - registration, second factor,
+   * step-up and enrolment: {@link #maxPendingCeremonies()} less
+   * {@link #maxPendingPasswordlessCeremonies()}.
+   *
+   * @return at least 1
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int maxPendingAccountCeremonies() {
+    return maxPendingCeremonies - maxPendingPasswordlessCeremonies;
   }
 
   /**
@@ -229,6 +270,8 @@ public record WebAuthnConfiguration(String rpId,
   @Override
   public String toString() {
     return "WebAuthnConfiguration[rpId=" + rpId + ", origins=" + origins + ", challengeTtl=" + challengeTtl
+        + ", maxPendingCeremonies=" + maxPendingCeremonies
+        + ", maxPendingPasswordlessCeremonies=" + maxPendingPasswordlessCeremonies
         + ", trustAnchors=" + attestationTrustAnchors.size() + "]";
   }
 
@@ -247,6 +290,7 @@ public record WebAuthnConfiguration(String rpId,
     private Duration challengeTtl = DEFAULT_CHALLENGE_TTL;
     private int maxPendingCeremonies = DEFAULT_MAX_PENDING_CEREMONIES;
     private int maxPendingPerBinding = DEFAULT_MAX_PENDING_PER_BINDING;
+    private Integer maxPendingPasswordlessCeremonies;
 
     private Builder(String rpId, String rpName) {
       this.rpId = rpId;
@@ -276,15 +320,31 @@ public record WebAuthnConfiguration(String rpId,
     }
 
     /**
-     * Sets the capacity limits for pending ceremonies.
+     * Sets the capacity limits for pending ceremonies. Unless
+     * {@link #passwordlessCapacity(int)} names it, the passwordless budget is derived from
+     * {@code total} ({@code WebAuthnCeremonyStore.defaultPasswordlessBudget(int)}, 40 percent).
      *
-     * @param total      in total
-     * @param perBinding per session or transaction
+     * @param total      in total, both budgets together; at least 2
+     * @param perBinding per session or transaction, in each budget
      * @return this builder
      */
     public Builder capacity(int total, int perBinding) {
       this.maxPendingCeremonies = total;
       this.maxPendingPerBinding = perBinding;
+      return this;
+    }
+
+    /**
+     * Sets the capacity budget of the unauthenticated passwordless ceremonies within the total
+     * of {@link #capacity(int, int)} (WA-CAP).
+     *
+     * @param passwordless at least 1 and less than the total
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder passwordlessCapacity(int passwordless) {
+      this.maxPendingPasswordlessCeremonies = passwordless;
       return this;
     }
 
@@ -306,8 +366,16 @@ public record WebAuthnConfiguration(String rpId,
      * @throws IllegalArgumentException with a {@code webauthn/...} code when it is invalid
      */
     public WebAuthnConfiguration build() {
+      int passwordless;
+      if (maxPendingPasswordlessCeremonies != null) {
+        passwordless = maxPendingPasswordlessCeremonies;
+      } else if (maxPendingCeremonies >= 2) {
+        passwordless = WebAuthnCeremonyStore.defaultPasswordlessBudget(maxPendingCeremonies);
+      } else {
+        passwordless = maxPendingCeremonies; // refused by the constructor with its code
+      }
       return new WebAuthnConfiguration(rpId, rpName, origins, challengeTtl, maxPendingCeremonies,
-          maxPendingPerBinding, trustAnchors);
+          maxPendingPerBinding, passwordless, trustAnchors);
     }
   }
 }

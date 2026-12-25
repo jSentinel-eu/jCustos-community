@@ -142,11 +142,16 @@ class DefaultWebAuthnCeremonyServiceTest {
   }
 
   private DefaultWebAuthnCeremonyService.Builder builder(WebAuthnCredentialStore keyStore) {
+    return builder(keyStore, WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN)
+        .attestationTrustAnchor(TestAttestationUtil.load3tierTestRootCACertificate()).build());
+  }
+
+  private DefaultWebAuthnCeremonyService.Builder builder(WebAuthnCredentialStore keyStore,
+                                                         WebAuthnConfiguration configuration) {
     SecurityKeyPolicyEvaluator evaluator = SecurityKeyPolicyEvaluator.of(
         SecurityKeyPolicy.of(List.of(RoleSecurityKeyRule.required(ADMIN, Set.of(MODEL)))));
     return DefaultWebAuthnCeremonyService.builder(
-            WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN)
-                .attestationTrustAnchor(TestAttestationUtil.load3tierTestRootCACertificate()).build(),
+            configuration,
             keyStore, accounts,
             SecurityKeyRules.of(evaluator, roles, () -> NoopRoleHierarchy.INSTANCE))
         .signInPaths(paths)
@@ -656,7 +661,85 @@ class DefaultWebAuthnCeremonyServiceTest {
 
       assertInstanceOf(CeremonyError.Throttled.class, refusal, "opened " + opened);
       assertTrue(opened >= 100 && opened <= 120, "opened " + opened);
-      assertTrue(opened < service.configuration().maxPendingCeremonies());
+      assertTrue(opened < service.configuration().maxPendingPasswordlessCeremonies());
+    }
+
+    @Test
+    @DisplayName("WA-CAP: the default throttle counts the passwordless start apart")
+    void defaultCountsPasswordlessApart() {
+      assertEquals(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, service.passwordlessStartType());
+      assertEquals(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
+          throttledBy(limit(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
+              AbuseDimension.CLIENT_ADDRESS, 3)).passwordlessStartType(),
+          "a policy without limits for the new type counts it as before");
+    }
+
+    @Test
+    @DisplayName("WA-CAP: anonymous starts at the global block leave second factor and step-up open")
+    void anonymousStartsDoNotTripTheGlobalLimitOfAccounts() {
+      register(ALICE, packedKey());
+      AbuseLimitsPolicy.Limit roomy = new AbuseLimitsPolicy.Limit(Duration.ofHours(1), 0, 0, 100,
+          Duration.ofSeconds(1), Duration.ofMinutes(10));
+      AbuseLimitsPolicy.Limit tight = new AbuseLimitsPolicy.Limit(Duration.ofHours(1), 0, 0, 3,
+          Duration.ofSeconds(1), Duration.ofMinutes(10));
+      service = throttledBy(AbuseLimitsPolicy.builder()
+          .with(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.CLIENT_ADDRESS, roomy)
+          .with(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.GLOBAL, tight)
+          .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.CLIENT_ADDRESS, roomy)
+          .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.GLOBAL, tight)
+          .build());
+      for (int i = 0; i < 3; i++) {
+        success(passwordlessIn(service, THROW_AWAY + i, "198.51.100." + (10 + i)));
+      }
+      assertInstanceOf(CeremonyError.Throttled.class,
+          failure(passwordlessIn(service, THROW_AWAY + "next", "198.51.100.20")),
+          "the global block of the passwordless start");
+
+      success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION)));
+      success(service.startAuthentication(new AuthenticationRequest.StepUp(
+          TenantId.DEFAULT, ALICE, SESSION, UserVerification.REQUIRED)));
+    }
+
+    @Test
+    @DisplayName("WA-CAP: a policy that limits the passwordless start only globally keeps the shared address limit")
+    void incompleteLimitsFallBack() {
+      AbuseLimitsPolicy.Limit roomy = new AbuseLimitsPolicy.Limit(Duration.ofHours(1), 0, 0, 100,
+          Duration.ofSeconds(1), Duration.ofMinutes(10));
+      service = throttledBy(AbuseLimitsPolicy.builder()
+          .with(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.GLOBAL, roomy)
+          .with(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.CLIENT_ADDRESS,
+              new AbuseLimitsPolicy.Limit(Duration.ofHours(1), 0, 0, 2, Duration.ofSeconds(1),
+                  Duration.ofMinutes(10)))
+          .build());
+      assertEquals(AbuseAttemptType.WEBAUTHN_CEREMONY_START, service.passwordlessStartType());
+      success(passwordlessIn(service, THROW_AWAY + 1, "203.0.113.50"));
+      success(passwordlessIn(service, THROW_AWAY + 2, "203.0.113.50"));
+      assertInstanceOf(CeremonyError.Throttled.class,
+          failure(passwordlessIn(service, THROW_AWAY + 3, "203.0.113.50")),
+          "never less throttled than before 00.87.00");
+    }
+
+    @Test
+    @DisplayName("WA-CAP: a throttle that cannot name its limits counts the passwordless start as before")
+    void failingLimitLookupFallsBack() {
+      AbuseDetectionService defaults = new InMemoryAbuseDetectionService(
+          AbuseLimitsPolicy.defaults(), audit);
+      AbuseDetectionService failing = (AbuseDetectionService) Proxy.newProxyInstance(
+          AbuseDetectionService.class.getClassLoader(), new Class<?>[] {AbuseDetectionService.class},
+          (proxy, method, args) -> {
+            if ("limitWindow".equals(method.getName())) {
+              throw new IllegalStateException("throttle down");
+            }
+            try {
+              return method.invoke(defaults, args);
+            } catch (InvocationTargetException e) {
+              throw e.getCause();
+            }
+          });
+      service = builder().abuseDetection(failing).build();
+      assertEquals(AbuseAttemptType.WEBAUTHN_CEREMONY_START, service.passwordlessStartType());
+      success(passwordlessIn(service, THROW_AWAY + 1, "203.0.113.51"));
     }
 
     @Test
@@ -688,6 +771,73 @@ class DefaultWebAuthnCeremonyServiceTest {
       CeremonyOptions elsewhere = success(service.startAuthentication(
           new AuthenticationRequest.Passwordless(TenantId.DEFAULT, otherAddress)));
       success(service.finishAuthentication(elsewhere.id(), alice.get(elsewhere), otherAddress));
+    }
+  }
+
+  @Nested
+  @DisplayName("WA-CAP - capacity budgets of the ceremony store (decision S4b-D3)")
+  class CapacityBudgets {
+
+    @Test
+    @DisplayName("anonymous starts that fill the passwordless budget leave second factor and step-up open")
+    void passwordlessBudgetIsApart() {
+      WebAuthnConfiguration small = WebAuthnConfiguration.builder(RP_ID, "Example").origin(ORIGIN)
+          .attestationTrustAnchor(TestAttestationUtil.load3tierTestRootCACertificate())
+          .capacity(16, 8).passwordlessCapacity(4).build();
+      service = builder(credentials, small).build();
+      register(ALICE, packedKey());
+
+      int opened = 0;
+      CeremonyError refusal = null;
+      while (refusal == null && opened < 64) {
+        Result<CeremonyOptions, CeremonyError> started = service.startAuthentication(
+            new AuthenticationRequest.Passwordless(TenantId.DEFAULT, new CeremonyBinding(
+                "anonymous-" + opened, ORIGIN, Optional.of("198.51.100." + (opened + 1)))));
+        if (started instanceof Result.Failure<CeremonyOptions, CeremonyError> no) {
+          refusal = no.error();
+        } else {
+          opened++;
+        }
+      }
+      assertEquals(4, opened, "the passwordless budget");
+      assertEquals(new CeremonyError.Throttled(small.challengeTtl()), refusal);
+
+      success(service.startAuthentication(
+          new AuthenticationRequest.SecondFactor(TenantId.DEFAULT, ALICE, SESSION)));
+      success(service.startAuthentication(new AuthenticationRequest.StepUp(
+          TenantId.DEFAULT, ALICE, SESSION, UserVerification.REQUIRED)));
+    }
+
+    @Test
+    @DisplayName("a passwordless ceremony in its own budget still finishes once")
+    void passwordlessCeremonyFinishesOnce() {
+      EmulatedBrowser browser = packedKey();
+      register(ALICE, browser);
+      CeremonyOptions passwordless = startPasswordless();
+      success(service.finishAuthentication(passwordless.id(), browser.get(passwordless), SESSION));
+      assertInstanceOf(CeremonyError.ChallengeUnknownOrUsed.class, failure(
+          service.finishAuthentication(passwordless.id(), browser.get(passwordless), SESSION)));
+    }
+
+    @Test
+    @DisplayName("the default throttle refuses before either default budget is full")
+    void defaultGlobalLimitsFitTheBudgets() {
+      WebAuthnConfiguration defaults = service.configuration();
+      AbuseLimitsPolicy policy = AbuseLimitsPolicy.defaults();
+      assertEquals(4_000, defaults.maxPendingPasswordlessCeremonies());
+      assertEquals(6_000, defaults.maxPendingAccountCeremonies());
+      assertFits(policy.limit(AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.GLOBAL)
+          .orElseThrow(), defaults.challengeTtl(), defaults.maxPendingPasswordlessCeremonies());
+      assertFits(policy.limit(AbuseAttemptType.WEBAUTHN_CEREMONY_START, AbuseDimension.GLOBAL)
+          .orElseThrow(), defaults.challengeTtl(), defaults.maxPendingAccountCeremonies());
+    }
+
+    private static void assertFits(AbuseLimitsPolicy.Limit limit, Duration ttl, int budget) {
+      long windowsPerLifetime = (ttl.toMillis() + limit.window().toMillis() - 1)
+          / limit.window().toMillis();
+      assertTrue((long) limit.blockAt() * windowsPerLifetime <= budget,
+          () -> limit.blockAt() + " starts per " + limit.window() + " over " + ttl
+              + " exceed the budget of " + budget);
     }
   }
 

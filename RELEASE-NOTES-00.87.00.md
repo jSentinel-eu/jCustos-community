@@ -155,6 +155,17 @@ deploy.
 | Coverage | Run against `jCustos-vaadin` with the detachment of the pre-login UIs disabled, the attacker's navigation over the WebSocket reaches the protected view; with the retired-id check disabled, the queued init is served with a CSRF token and the queued handshake is not refused. Both runs fail; the released code passes. |
 | Build and release | The module contains test sources only, is neither installed nor deployed and is left out of PIT. `scripts/lib/reactor.py` treats every module whose directory ends in `-it` as a test-only module: it is not publishable, needs no BOM entry and is excluded from the release builds like the demos (SB65-U-D1, option a). No API or runtime change. |
 
+### Passwordless ceremonies have a capacity budget of their own (WA-CAP, decisions S4b-D3, WA-CAP-D1 and WA-CAP-D2)
+
+| Area | Change |
+|---|---|
+| Ceremony store (CWE-770) | `WebAuthnCeremonyStore` keeps the unauthenticated passwordless sign-in under the new purpose `TokenPurpose.WEBAUTHN_PASSWORDLESS_CEREMONY` (`webauthn-passwordless-ceremony`) and every ceremony of a known account - registration, second factor, step-up, enrolment - under `WEBAUTHN_CEREMONY` (`purposeOf(CeremonyKind)`, experimental). The new constructor `WebAuthnCeremonyStore(accountStore, passwordlessStore, ttl, clock, random)` (experimental) gives each budget a store of its own; `inMemory(Clock)` and the default store of `DefaultWebAuthnCeremonyService` use it. Until now one store held both, so about a hundred addresses opening passwordless ceremonies could fill it, and every second factor and step-up on that node was refused until the challenges expired (S4b-D3, option c). A passwordless ceremony is now unknown when it is presented as another kind, and the reverse. The bound per binding applies within each budget (WA-CAP-D2, option a). |
+| `WebAuthnConfiguration` | New record component `maxPendingPasswordlessCeremonies`, the passwordless budget within `maxPendingCeremonies` (default 4 000 of 10 000, `DEFAULT_MAX_PENDING_PASSWORDLESS_CEREMONIES`); `maxPendingAccountCeremonies()` names the rest (default 6 000). `Builder.passwordlessCapacity(int)` sets it; without it the builder derives 40 percent of the total (`WebAuthnCeremonyStore.defaultPasswordlessBudget(int)`). A configuration needs `1 <= passwordless < total`, so a total of 1 is refused with `webauthn/invalid-capacity`. All new members are experimental. |
+| Throttle (CWE-770) | New attempt type `AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START`, a volume counter on every dimension. `DefaultWebAuthnCeremonyService` admits the passwordless start with it when the throttle names a limit for it per client address and globally (`AbuseDetectionService.limitWindow`); otherwise - an own `AbuseLimitsPolicy` written before 00.87.00, a throttle without `limitWindow` - it stays `WEBAUTHN_CEREMONY_START`, so no existing configuration throttles less than before. Anonymous starts can no longer trip the global block of the starts of signed-in accounts, also not per client address (WA-CAP-D2, option a). |
+| `AbuseLimitsPolicy.defaults()` | `WEBAUTHN_PASSWORDLESS_START`: 30 / 120 per client address and hour, 500 / 2 000 globally per minute. `WEBAUTHN_CEREMONY_START` globally: 750 / 3 000 per minute instead of 3 000 / 12 000 (WA-CAP-D1, option b). Two minutes of either global block fit into its budget (2 000 x 2 = 4 000, 3 000 x 2 = 6 000), so the throttle refuses before the budget is full. The new constants `CEREMONY_START_GLOBAL_BLOCK`, `PASSWORDLESS_START_GLOBAL_BLOCK` and `CEREMONY_START_GLOBAL_WINDOW` are experimental. |
+| Eclipse Store | `EclipseStoreJCustosStorage.webAuthnCeremonyStore(Clock)` keeps the two purposes in tables of their own, each bounded by the entry bound of the storage. The stored shape is unchanged (a new purpose is a new key of the single-use table). |
+| Tests | `WebAuthnCeremonyStoreBudgetTest` (core) covers the purposes, the derived budget, both directions of a full budget, the kind separation, a passwordless record stored before 00.87.00 and the clean-up of both budgets. `WebAuthnCeremonyStoreContract` (testkit) gained `passwordlessHasAPurposeOfItsOwn` and `budgetsAreApart` (with the new optional `newBoundedTokenStore(int, int)`), run against the in-memory store and the Eclipse Store. `DefaultWebAuthnCeremonyServiceTest` shows that anonymous starts that fill the passwordless budget or reach its global block leave the second factor and the step-up of a real account open, that an incomplete or failing throttle keeps the shared counting, and that the default global limits fit the default budgets. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -181,6 +192,9 @@ maintainer's confirmation:
 | ER50-D1 (`dd55be2f`) | With which severity does the DX bootstrap report several registered `TokenCredentialStore` implementations? | (a) WARNING, ERROR in `STRICT`, like `propagation/missing-credential-store`; the calls that need the store fail closed |
 | ER54-D1 (`510a4605`) | How is `TokenResponse.refreshToken()` typed, although `TokenResponse` is stable API since 00.83.00? | (a) `Optional<SecretValue>` as the record component, a breaking change with a migration note |
 | SB65-U-D1 (`7deecab2`) | Where does the end-to-end test of the login rotation on embedded Jetty live? | (a) A test-only module `jCustos-vaadin-it`; `reactor.py` treats `-it` modules as not publishable |
+| S4b-D3 (`119b5a38`, from 00.86.00) | How is the global limit of the WebAuthn ceremony starts matched to the capacity of the ceremony store? | (c) A capacity budget of its own for the passwordless ceremonies |
+| WA-CAP-D1 (`28d74ff9`) | Is the global limit of the starts of a known account matched to the remaining budget as well? | (b) Yes, 750 / 3 000 per minute for a budget of 6 000 |
+| WA-CAP-D2 (`80b1ed8c`) | Do the limits per client address and per binding count passwordless starts and those of a known account together? | (a) Apart, per budget; an own policy without limits for the new type keeps the shared counting |
 
 ## Upgrading
 
@@ -364,3 +378,20 @@ deploying, check:
   `ClientCredentialsStrategy.forClient(endpoint, new ClientAuthentication.ClientSecretPost(id, SecretValue.ofChars(secret)))`.
   The convenience constructors of the two strategies now give up connecting to the token endpoint
   after 10 seconds; the time bound of the whole exchange is unchanged.
+- **Passwordless capacity budget (WA-CAP), behaviour and API change.** With the defaults a node
+  holds 4 000 pending passwordless ceremonies and 6 000 of known accounts instead of 10 000 for
+  all; the global block of `WEBAUTHN_CEREMONY_START` falls from 12 000 to 3 000 starts per minute,
+  and the passwordless start is blocked above 2 000 per minute. A node with more legitimate load
+  raises `WebAuthnConfiguration.Builder.capacity(...)` and `passwordlessCapacity(...)` together
+  with the global limits of its own `AbuseLimitsPolicy`. Per client address the passwordless start
+  and the starts of a known account now count apart (each 120 per hour). An own `AbuseLimitsPolicy`
+  that names no limit for `WEBAUTHN_PASSWORDLESS_START` per client address and globally keeps
+  counting the passwordless start as `WEBAUTHN_CEREMONY_START`; add limits for the new type to
+  separate them. An exhaustive `switch` over `AbuseAttemptType` needs a branch for
+  `WEBAUTHN_PASSWORDLESS_START`. Code that calls the canonical constructor of
+  `WebAuthnConfiguration` passes the new component `maxPendingPasswordlessCeremonies` after
+  `maxPendingPerBinding`; use the builder instead. `capacity(1, 1)` is refused. A
+  `WebAuthnCeremonyStore` built with the single-store constructor keeps both purposes in that
+  store: an `InMemorySingleUseTokenStore` then still shares its total bound - pass two stores to
+  separate the budgets. A passwordless ceremony opened before the upgrade is not found by its
+  finish afterwards; it expires within two minutes and the user starts again.

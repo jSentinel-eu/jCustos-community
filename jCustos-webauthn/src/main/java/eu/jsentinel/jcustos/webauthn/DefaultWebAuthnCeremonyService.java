@@ -101,7 +101,11 @@ import java.util.stream.Collectors;
  *
  * <ul>
  *   <li><strong>Challenges</strong> live in the {@link WebAuthnCeremonyStore} (single use,
- *       bound to tenant, binding and kind; Architecture 6.5). The binding's origin must name
+ *       bound to tenant, binding and kind; Architecture 6.5). The default store keeps two
+ *       capacity budgets (since 00.87.00, WA-CAP): the passwordless ceremonies
+ *       ({@link WebAuthnConfiguration#maxPendingPasswordlessCeremonies()}) apart from those of a
+ *       known account ({@link WebAuthnConfiguration#maxPendingAccountCeremonies()}), so that
+ *       anonymous starts cannot use up the room of the second factor and the step-up. The binding's origin must name
  *       one of the configured origins ({@link WebAuthnConfiguration#allowsOrigin(String)}).</li>
  *   <li><strong>Keys</strong> live in the {@link WebAuthnCredentialStore}; the new signature
  *       counter is stored by compare-and-set (Architecture 6.3). A counter that went back
@@ -120,12 +124,17 @@ import java.util.stream.Collectors;
  *       account id and the client address of the binding. A suspicious counter suspends the
  *       key by compare-and-set, re-read and retried when a parallel sign-in moved the key on;
  *       a suspension that still fails is logged as an error.</li>
- *   <li><strong>Volume.</strong> Every ceremony start - registration, second factor, step-up
- *       and the unauthenticated passwordless start - is admitted by the
- *       {@link AbuseDetectionService} as {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} per
- *       client address and globally before a challenge is stored, and reported back once
- *       (Architecture 6.6): challenges cost memory, and the ceremony store refuses rather than
- *       displaces when it is full. A passwordless finish names no account until its key is
+ *   <li><strong>Volume.</strong> Every ceremony start of a known account - registration,
+ *       second factor, step-up - is admitted by the {@link AbuseDetectionService} as
+ *       {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} per client address and globally
+ *       before a challenge is stored, and reported back once (Architecture 6.6): challenges
+ *       cost memory, and the ceremony store refuses rather than displaces when it is full. The
+ *       unauthenticated passwordless start is admitted the same way as
+ *       {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START} (since 00.87.00, WA-CAP), so that
+ *       anonymous load cannot trip the global limit of the starts of signed-in accounts; a
+ *       throttle that names no limit for that type per client address and globally counts it
+ *       as {@code WEBAUTHN_CEREMONY_START}, as before. The default global limits are sized to
+ *       the two budgets ({@link AbuseLimitsPolicy#defaults()}). A passwordless finish names no account until its key is
  *       found, so it is admitted as {@link AbuseAttemptType#WEBAUTHN_ASSERTION} on the client
  *       address as well; a refusal before the signature check (unreadable response, unknown or
  *       unusable key, key class, rule) counts there as a failure, and an assertion that
@@ -224,7 +233,9 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     this.ceremonyStore = builder.ceremonyStore != null
         ? builder.ceremonyStore
         : new WebAuthnCeremonyStore(
-            new InMemorySingleUseTokenStore<>(configuration.maxPendingCeremonies(),
+            new InMemorySingleUseTokenStore<>(configuration.maxPendingAccountCeremonies(),
+                configuration.maxPendingPerBinding()),
+            new InMemorySingleUseTokenStore<>(configuration.maxPendingPasswordlessCeremonies(),
                 configuration.maxPendingPerBinding()),
             configuration.challengeTtl(), clock, random);
     this.credentials = builder.credentials;
@@ -394,7 +405,8 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     if (refused.isPresent()) {
       return Result.failure(refused.get());
     }
-    return throttledStart(request.binding(), request.subject(), () -> registrationStart(request));
+    return throttledStart(AbuseAttemptType.WEBAUTHN_CEREMONY_START, request.binding(),
+        request.subject(), () -> registrationStart(request));
   }
 
   private Result<CeremonyOptions, CeremonyError> registrationStart(RegistrationRequest request) {
@@ -573,13 +585,14 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     };
     if (subject == null) {
       // Architecture 5.3 step 1, 6.6: nobody is signed in yet - the volume throttle per client
-      // address and globally is the only bound besides the capacity of the ceremony store
-      return throttledStart(request.binding(), null,
+      // address and globally is the only bound besides the passwordless budget of the ceremony
+      // store; both are kept apart from the starts of a known account (WA-CAP)
+      return throttledStart(passwordlessStartType(), request.binding(), null,
           () -> open(CeremonySpec.passwordless(configuration.rpId()), request.binding(),
               record -> ceremonies.requestOptionsJson(record.challenge(), List.of(),
                   UserVerification.REQUIRED)));
     }
-    return throttledStart(request.binding(), subject,
+    return throttledStart(AbuseAttemptType.WEBAUTHN_CEREMONY_START, request.binding(), subject,
         () -> namedAuthenticationStart(request, subject));
   }
 
@@ -1105,16 +1118,14 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
   // volume throttle (Architecture 6.6)
 
   /**
-   * Runs a ceremony start behind the volume throttle: admitted as
-   * {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START} before anything is read or stored, and
-   * reported back exactly once - completed when it produced an outcome, given back when the
-   * throttle asked for a check this service cannot perform.
+   * Runs a ceremony start behind the volume throttle: admitted as {@code type} before anything
+   * is read or stored, and reported back exactly once - completed when it produced an outcome,
+   * given back when the throttle asked for a check this service cannot perform.
    */
   private Result<CeremonyOptions, CeremonyError> throttledStart(
-      CeremonyBinding binding, SubjectId subject,
+      AbuseAttemptType type, CeremonyBinding binding, SubjectId subject,
       Supplier<Result<CeremonyOptions, CeremonyError>> start) {
-    AbuseAttemptContext attempt = abuseAttempt(AbuseAttemptType.WEBAUTHN_CEREMONY_START,
-        subject, binding);
+    AbuseAttemptContext attempt = abuseAttempt(type, subject, binding);
     Optional<CeremonyError> throttled = admitAbuse(attempt);
     if (throttled.isPresent()) {
       logger().debug("webauthn: a ceremony start was throttled");
@@ -1130,6 +1141,31 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
     } finally {
       completeAbuse(attempt, outcome);
     }
+  }
+
+  /**
+   * The attempt type of an unauthenticated passwordless start (WA-CAP, decision WA-CAP-D2):
+   * {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START} when the throttle names a limit for it
+   * per client address and globally, so that anonymous starts are counted apart from the starts
+   * of a known account; otherwise {@link AbuseAttemptType#WEBAUTHN_CEREMONY_START}, as until
+   * 00.87.00, so that a throttle configured before the new type existed does not limit the
+   * passwordless start less than before. A throttle that fails to answer is treated as naming
+   * no limit.
+   */
+  AbuseAttemptType passwordlessStartType() {
+    try {
+      Optional<Duration> perAddress = abuse.limitWindow(
+          AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.CLIENT_ADDRESS);
+      Optional<Duration> global = abuse.limitWindow(
+          AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START, AbuseDimension.GLOBAL);
+      if (perAddress != null && perAddress.isPresent() && global != null && global.isPresent()) {
+        return AbuseAttemptType.WEBAUTHN_PASSWORDLESS_START;
+      }
+    } catch (RuntimeException throttleFailure) {
+      logger().warn("webauthn/throttle-failed: the limits of the passwordless start could not be "
+          + "read; it is counted with the other starts: {}", throttleFailure.getClass().getName());
+    }
+    return AbuseAttemptType.WEBAUTHN_CEREMONY_START;
   }
 
   private AbuseAttemptContext abuseAttempt(AbuseAttemptType type, SubjectId subject,
@@ -1305,8 +1341,11 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
 
     /**
      * @param store the challenge store - in a cluster one over a shared
-     *              {@code SingleUseTokenStore}; default an in-memory store with the capacity
-     *              and lifetime of the configuration
+     *              {@code SingleUseTokenStore}; default an in-memory store with the two
+     *              capacity budgets and the lifetime of the configuration. A store of the
+     *              application keeps the budgets apart when it is built with two stores
+     *              ({@code WebAuthnCeremonyStore(accountStore, passwordlessStore, ...)}) or
+     *              on a storage that bounds each purpose on its own
      * @return this builder
      */
     public Builder ceremonyStore(WebAuthnCeremonyStore store) {
@@ -1377,7 +1416,9 @@ public final class DefaultWebAuthnCeremonyService implements WebAuthnCeremonySer
 
     /**
      * The volume throttle of the ceremony starts ({@link AbuseAttemptType#WEBAUTHN_CEREMONY_START}
-     * per client address and globally), of the passwordless finishes
+     * per client address and globally; the passwordless start as
+     * {@link AbuseAttemptType#WEBAUTHN_PASSWORDLESS_START} when the throttle names limits for
+     * it per client address and globally), of the passwordless finishes
      * ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per client address), the failure counter of
      * the assertions of an account ({@link AbuseAttemptType#WEBAUTHN_ASSERTION} per user name)
      * and the registration volume ({@link AbuseAttemptType#WEBAUTHN_REGISTRATION} per user name

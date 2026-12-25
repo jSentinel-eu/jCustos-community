@@ -20,10 +20,13 @@ import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
 import eu.jsentinel.jcustos.credential.webauthn.store.CeremonyRecord;
 import eu.jsentinel.jcustos.persistence.testkit.WebAuthnCeremonyStoreContract;
 
+import java.util.Optional;
+
 /**
  * Runs {@link WebAuthnCeremonyStoreContract} over the Eclipse-Store single-use table that
  * {@code EclipseStoreJCustosStorage.webAuthnCeremonyStore(Clock)} uses (S7): single consumption,
- * binding and tenant checks, the bound per binding under 32 real threads.
+ * binding and tenant checks, the bound per binding under 32 real threads, and since 00.87.00 the
+ * two capacity budgets of WA-CAP.
  */
 class EclipseStoreWebAuthnCeremonyStoreContractTest extends EclipseStoreContractTestBase
     implements WebAuthnCeremonyStoreContract {
@@ -31,5 +34,16 @@ class EclipseStoreWebAuthnCeremonyStoreContractTest extends EclipseStoreContract
   @Override
   public SingleUseTokenStore<CeremonyRecord> newTokenStore(int maxPendingPerBinding) {
     return storage.singleUseTokenStore(CeremonyRecord.class, maxPendingPerBinding);
+  }
+
+  /**
+   * A view with a bound of its own on the records of a purpose (WA-CAP). Two views share the
+   * storage; the budgets stay apart because each purpose is a table of its own.
+   */
+  @Override
+  public Optional<SingleUseTokenStore<CeremonyRecord>> newBoundedTokenStore(
+      int maxPendingPerBinding, int maxRecords) {
+    return Optional.of(new EclipseStoreSingleUseTokenStore<>(storage, CeremonyRecord.class,
+        maxPendingPerBinding, maxRecords));
   }
 }

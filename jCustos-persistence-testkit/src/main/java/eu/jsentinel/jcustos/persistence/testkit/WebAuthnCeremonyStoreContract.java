@@ -4,6 +4,7 @@ import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.token.single.SingleUseTokenStore;
+import eu.jsentinel.jcustos.credential.token.single.TokenPurpose;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyBinding;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyError;
 import eu.jsentinel.jcustos.credential.webauthn.CeremonyId;
@@ -17,6 +18,7 @@ import eu.jsentinel.jcustos.credential.webauthn.store.CeremonySpec;
 import eu.jsentinel.jcustos.credential.webauthn.store.OpenedCeremony;
 import eu.jsentinel.jcustos.credential.webauthn.store.WebAuthnCeremonyStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -49,10 +51,15 @@ import static org.junit.jupiter.api.Assertions.fail;
  * binding or kind leaves it usable; ceremonies of one binding do not touch each other; the
  * pending ceremonies of a binding are bounded, also under concurrent starts, and the overflow
  * is refused, not displaced;
- * challenges and ids are fresh; a failing store fails closed.
+ * challenges and ids are fresh; a failing store fails closed. Since 00.87.00 (WA-CAP) also: a
+ * passwordless ceremony and one of a known account are kept under purposes of their own and
+ * never accepted for each other, and with two bounded stores a full passwordless budget does not
+ * refuse the ceremonies of a known account.
  *
  * <p>A binding implements {@link #newTokenStore(int)}: a fresh, empty store that lets one owner
- * (one binding) hold at most the given number of open ceremonies.</p>
+ * (one binding) hold at most the given number of open ceremonies. A binding that can also bound
+ * the records of a purpose overrides {@link #newBoundedTokenStore(int, int)}; the budget tests
+ * are skipped otherwise.</p>
  *
  * @since 00.86.00
  */
@@ -86,6 +93,22 @@ public interface WebAuthnCeremonyStoreContract {
    * @return the store
    */
   SingleUseTokenStore<CeremonyRecord> newTokenStore(int maxPendingPerBinding);
+
+  /**
+   * A fresh, empty store of ceremony records that lets one owner hold at most
+   * {@code maxPendingPerBinding} open records of a purpose and holds at most
+   * {@code maxRecords} records of a purpose. Two calls may return views on the same storage.
+   *
+   * @param maxPendingPerBinding the owner bound; at least 1
+   * @param maxRecords           the bound on the records of a purpose; at least 1
+   * @return the store, or empty when the binding cannot bound the records of a purpose; the
+   *         default
+   * @since 00.87.00
+   */
+  default Optional<SingleUseTokenStore<CeremonyRecord>> newBoundedTokenStore(
+      int maxPendingPerBinding, int maxRecords) {
+    return Optional.empty();
+  }
 
   // ---------------------------------------------------------------- helpers
 
@@ -328,6 +351,66 @@ public interface WebAuthnCeremonyStoreContract {
     }
     assertEquals(64, ids.size());
     assertEquals(64, challenges.size());
+  }
+
+  /**
+   * WA-CAP: the passwordless sign-in is kept under a purpose of its own, also in one store, and a
+   * ceremony of one budget is never accepted as a kind of the other.
+   */
+  @Test
+  @DisplayName("WA-CAP: passwordless and account ceremonies have purposes of their own and do not mix")
+  default void passwordlessHasAPurposeOfItsOwn() {
+    WebAuthnCeremonyStore store = ceremonies(Clock.fixed(T0, ZoneOffset.UTC), 8);
+    OpenedCeremony passwordless = opened(store, SESSION, CeremonySpec.passwordless(RP_ID));
+    OpenedCeremony secondFactor = opened(store, SESSION, secondFactor());
+    assertEquals(TokenPurpose.WEBAUTHN_PASSWORDLESS_CEREMONY, passwordless.record().purpose());
+    assertEquals(TokenPurpose.WEBAUTHN_CEREMONY, secondFactor.record().purpose());
+    assertEquals(2, store.pending(TenantId.DEFAULT, SESSION));
+    error(store.consume(TenantId.DEFAULT, passwordless.id(), SESSION, CeremonyKind.SECOND_FACTOR),
+        CeremonyError.ChallengeUnknownOrUsed.class);
+    error(store.consume(TenantId.DEFAULT, passwordless.id(), SESSION, CeremonyKind.STEP_UP),
+        CeremonyError.ChallengeUnknownOrUsed.class);
+    error(store.consume(TenantId.DEFAULT, secondFactor.id(), SESSION, CeremonyKind.PASSWORDLESS),
+        CeremonyError.ChallengeUnknownOrUsed.class);
+    assertTrue(store.consume(TenantId.DEFAULT, passwordless.id(), SESSION,
+        CeremonyKind.PASSWORDLESS).isSuccess(), "the presentation as another kind used nothing");
+    assertTrue(store.consume(TenantId.DEFAULT, secondFactor.id(), SESSION,
+        CeremonyKind.SECOND_FACTOR).isSuccess());
+  }
+
+  /**
+   * WA-CAP (decision S4b-D3): with a bounded store per budget, anonymous passwordless starts that
+   * fill their budget leave the second factor and the step-up of a signed-in person open, and
+   * the reverse.
+   */
+  @Test
+  @DisplayName("WA-CAP: a full passwordless budget does not refuse the ceremonies of a known account")
+  default void budgetsAreApart() {
+    Optional<SingleUseTokenStore<CeremonyRecord>> accounts = newBoundedTokenStore(8, 2);
+    Optional<SingleUseTokenStore<CeremonyRecord>> anonymous = newBoundedTokenStore(8, 2);
+    Assumptions.assumeTrue(accounts.isPresent() && anonymous.isPresent(),
+        "the binding cannot bound the records of a purpose");
+    WebAuthnCeremonyStore store = new WebAuthnCeremonyStore(accounts.get(), anonymous.get(), TTL,
+        Clock.fixed(T0, ZoneOffset.UTC), new SecureRandom());
+    for (int i = 0; i < 2; i++) {
+      opened(store, CeremonyBinding.of("contract-visitor-" + i, "https://" + RP_ID),
+          CeremonySpec.passwordless(RP_ID));
+    }
+    CeremonyError.Throttled full = error(store.open(TenantId.DEFAULT,
+        CeremonyBinding.of("contract-visitor-2", "https://" + RP_ID),
+        CeremonySpec.passwordless(RP_ID)), CeremonyError.Throttled.class);
+    assertEquals(TTL, full.retryAfter(), "a full budget is retried after one lifetime");
+
+    OpenedCeremony secondFactor = opened(store, SESSION, secondFactor());
+    OpenedCeremony stepUp = opened(store, OTHER_SESSION, CeremonySpec.signIn(
+        CeremonyKind.STEP_UP, RP_ID, ALICE, handle(), UserVerification.REQUIRED,
+        Set.of(new CredentialId(new byte[] {1, 2, 3}))));
+    error(store.open(TenantId.DEFAULT, CeremonyBinding.of("contract-session-3",
+        "https://" + RP_ID), secondFactor()), CeremonyError.Throttled.class);
+    assertTrue(store.consume(TenantId.DEFAULT, secondFactor.id(), SESSION,
+        CeremonyKind.SECOND_FACTOR).isSuccess());
+    assertTrue(store.consume(TenantId.DEFAULT, stepUp.id(), OTHER_SESSION,
+        CeremonyKind.STEP_UP).isSuccess());
   }
 
   /** A store that throws fails the ceremony closed. */

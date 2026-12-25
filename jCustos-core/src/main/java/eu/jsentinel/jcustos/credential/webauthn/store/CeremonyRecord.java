@@ -41,7 +41,12 @@ import java.util.Set;
  * A pending WebAuthn ceremony as a single-use token (Architecture 3.5, 6.5 of 00.86.00; ER07-B
  * concept 3.1): the challenge and everything it is bound to. Kept in a
  * {@code SingleUseTokenStore<CeremonyRecord>} under the purpose
- * {@link TokenPurpose#WEBAUTHN_CEREMONY}; {@link WebAuthnCeremonyStore} issues and consumes it.
+ * {@link TokenPurpose#WEBAUTHN_CEREMONY}, or since 00.87.00
+ * {@link TokenPurpose#WEBAUTHN_PASSWORDLESS_CEREMONY} for a passwordless sign-in
+ * ({@link WebAuthnCeremonyStore#purposeOf}); {@link WebAuthnCeremonyStore} issues and consumes
+ * it. The record does not tie the purpose to the kind, so that a passwordless ceremony stored
+ * under {@code WEBAUTHN_CEREMONY} before 00.87.00 can still be read; the store never accepts it
+ * for another kind.
  *
  * <ul>
  *   <li>The {@linkplain #owner() owner} is the tenant and the hex SHA-256 of the binding
@@ -58,7 +63,8 @@ import java.util.Set;
  * {@linkplain CeremonyKind#isRegistration() registration}, and for a passwordless sign-in
  * required user verification and no key list.</p>
  *
- * @param purpose          what the token is for, normally {@link TokenPurpose#WEBAUTHN_CEREMONY}
+ * @param purpose          what the token is for, normally
+ *                         {@link WebAuthnCeremonyStore#purposeOf} of {@code kind}
  * @param owner            tenant and binding digest
  * @param lookupKey        hex SHA-256 of the ceremony id
  * @param issuedAt         when the ceremony started

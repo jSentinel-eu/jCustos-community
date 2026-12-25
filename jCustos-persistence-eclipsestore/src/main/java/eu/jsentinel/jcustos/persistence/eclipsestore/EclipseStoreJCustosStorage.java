@@ -1421,6 +1421,15 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * {@value WebAuthnCeremonyStore#DEFAULT_MAX_PENDING_PER_BINDING} pending ceremonies per
    * binding, {@link WebAuthnCeremonyStore#DEFAULT_TTL} and a {@link SecureRandom}.
    *
+   * <p><strong>Two capacity budgets</strong> (since 00.87.00, WA-CAP): the passwordless
+   * ceremonies are kept under {@link TokenPurpose#WEBAUTHN_PASSWORDLESS_CEREMONY}, those of a
+   * known account under {@link TokenPurpose#WEBAUTHN_CEREMONY}. Each purpose is a table of its
+   * own bounded by the entry bound of this storage, so anonymous passwordless starts that fill their
+   * table cannot refuse the second factor or the step-up of a signed-in person. The bound per
+   * binding applies within each budget. A passwordless ceremony opened before 00.87.00 under
+   * {@code WEBAUTHN_CEREMONY} is no longer found by its finish; it lives two minutes at most and
+   * expires there.</p>
+   *
    * <p>Challenges live two minutes; the default of jCustos keeps them in memory
    * ({@link WebAuthnCeremonyStore#inMemory(Clock)}). Use this store only where a ceremony has to
    * survive a restart; every ceremony writes when it opens and when it is consumed. Like every

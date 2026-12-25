@@ -49,8 +49,21 @@ public record TokenPurpose(String name) {
       new TokenPurpose("password-reset-subject");
   /** Family B2: e-mail verification, keyed by subject id. */
   public static final TokenPurpose EMAIL_VERIFICATION = new TokenPurpose("email-verification");
-  /** WebAuthn ceremony challenges, keyed by the digest of the ceremony's binding. */
+  /**
+   * WebAuthn ceremony challenges of a known account - registration, second factor, step-up and
+   * enrolment - keyed by the digest of the ceremony's binding.
+   */
   public static final TokenPurpose WEBAUTHN_CEREMONY = new TokenPurpose("webauthn-ceremony");
+  /**
+   * WebAuthn challenges of the unauthenticated passwordless sign-in, keyed by the digest of the
+   * ceremony's binding. Kept apart from {@link #WEBAUTHN_CEREMONY} so that anonymous starts have
+   * a capacity budget of their own and cannot use up the room of the ceremonies of signed-in
+   * accounts (WA-CAP, decision S4b-D3).
+   *
+   * @since 00.87.00
+   */
+  public static final TokenPurpose WEBAUTHN_PASSWORDLESS_CEREMONY =
+      new TokenPurpose("webauthn-passwordless-ceremony");
   /** Enrolment links for a security key after an administrative reset or in an emergency. */
   public static final TokenPurpose ENROLMENT_LINK = new TokenPurpose("enrolment-link");
   /** Recovery codes; one generation holds several open codes. */

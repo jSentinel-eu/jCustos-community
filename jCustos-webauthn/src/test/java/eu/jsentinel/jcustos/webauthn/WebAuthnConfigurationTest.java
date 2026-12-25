@@ -47,7 +47,40 @@ class WebAuthnConfigurationTest {
     assertEquals(Duration.ofMinutes(2), configuration.challengeTtl());
     assertEquals(10_000, configuration.maxPendingCeremonies());
     assertEquals(8, configuration.maxPendingPerBinding());
+    assertEquals(4_000, configuration.maxPendingPasswordlessCeremonies());
+    assertEquals(WebAuthnConfiguration.DEFAULT_MAX_PENDING_PASSWORDLESS_CEREMONIES,
+        configuration.maxPendingPasswordlessCeremonies());
+    assertEquals(6_000, configuration.maxPendingAccountCeremonies());
     assertTrue(configuration.attestationTrustAnchors().isEmpty());
+  }
+
+  @Test
+  @DisplayName("WA-CAP: the passwordless budget is derived from the total or set, and leaves room for both")
+  void passwordlessBudget() {
+    WebAuthnConfiguration.Builder builder =
+        WebAuthnConfiguration.builder("example.com", "x").origin("https://example.com");
+    WebAuthnConfiguration derived = builder.capacity(16, 8).build();
+    assertEquals(6, derived.maxPendingPasswordlessCeremonies(), "40 percent of the total");
+    assertEquals(10, derived.maxPendingAccountCeremonies());
+    WebAuthnConfiguration small = builder.capacity(3, 2).build();
+    assertEquals(1, small.maxPendingPasswordlessCeremonies());
+    assertEquals(2, small.maxPendingAccountCeremonies());
+    WebAuthnConfiguration set = builder.capacity(16, 8).passwordlessCapacity(4).build();
+    assertEquals(4, set.maxPendingPasswordlessCeremonies());
+    assertEquals(12, set.maxPendingAccountCeremonies());
+    assertTrue(set.toString().contains("maxPendingPasswordlessCeremonies=4"));
+
+    for (int invalid : new int[] {0, -1, 16, 17}) {
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> WebAuthnConfiguration.builder("example.com", "x").origin("https://example.com")
+              .capacity(16, 8).passwordlessCapacity(invalid).build(), String.valueOf(invalid));
+      assertTrue(refused.getMessage().startsWith("webauthn/invalid-capacity"),
+          refused.getMessage());
+    }
+    IllegalArgumentException single = assertThrows(IllegalArgumentException.class,
+        () -> WebAuthnConfiguration.builder("example.com", "x").origin("https://example.com")
+            .capacity(1, 1).build(), "two budgets need a total of at least 2");
+    assertTrue(single.getMessage().startsWith("webauthn/invalid-capacity"), single.getMessage());
   }
 
   @Test

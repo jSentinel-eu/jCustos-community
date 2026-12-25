@@ -59,6 +59,14 @@ import java.util.Optional;
  *       binding or the store is full - nothing is displaced. Ceremonies of one binding do not
  *       touch each other ({@link SiblingRule#NONE}); the bound per binding is the owner bound
  *       of the underlying store.</li>
+ *   <li><strong>Two capacity budgets</strong> (since 00.87.00, WA-CAP, decision S4b-D3): the
+ *       unauthenticated {@link CeremonyKind#PASSWORDLESS passwordless} sign-in is stored under
+ *       {@link TokenPurpose#WEBAUTHN_PASSWORDLESS_CEREMONY}, every ceremony of a known account -
+ *       registration, second factor, step-up, enrolment - under
+ *       {@link TokenPurpose#WEBAUTHN_CEREMONY} ({@link #purposeOf(CeremonyKind)}). With the
+ *       constructor that takes two stores, each budget has a store of its own, so anonymous
+ *       starts that fill their store cannot refuse the second factor or the step-up of a
+ *       signed-in person. The bound per binding applies within each budget.</li>
  *   <li>{@link #consume} accepts a ceremony exactly once: in the tenant, binding and kind it
  *       was opened for, before its expiry. A presentation in another tenant, binding or kind is
  *       refused <em>without</em> consuming the ceremony, so a party that learned the id cannot
@@ -78,6 +86,13 @@ public final class WebAuthnCeremonyStore implements HasLogger {
   public static final Duration DEFAULT_TTL = Duration.ofMinutes(2);
   /** Default bound on the pending ceremonies of one binding in {@link #inMemory(Clock)}. */
   public static final int DEFAULT_MAX_PENDING_PER_BINDING = 8;
+  /**
+   * The share of a total capacity, in percent, that {@link #defaultPasswordlessBudget(int)}
+   * gives to the passwordless ceremonies.
+   *
+   * @since 00.87.00
+   */
+  public static final int DEFAULT_PASSWORDLESS_SHARE_PERCENT = 40;
   /** Length of a challenge in bytes. */
   public static final int CHALLENGE_LENGTH = 32;
 
@@ -86,12 +101,20 @@ public final class WebAuthnCeremonyStore implements HasLogger {
       "jcustos/webauthn-ceremony/v1\u0000".getBytes(StandardCharsets.UTF_8);
   private static final Duration MIN_RETRY_AFTER = Duration.ofSeconds(1);
 
-  private final SingleUseTokenStore<CeremonyRecord> store;
+  private final SingleUseTokenStore<CeremonyRecord> accountStore;
+  private final SingleUseTokenStore<CeremonyRecord> passwordlessStore;
   private final Duration ttl;
   private final Clock clock;
   private final SecureRandom random;
 
   /**
+   * A store on one storage for both capacity budgets. The passwordless ceremonies and those of
+   * a known account are kept under different purposes ({@link #purposeOf(CeremonyKind)}); whether
+   * they share the total bound depends on the storage: {@code InMemorySingleUseTokenStore}
+   * bounds all its records together, the Eclipse Store bounds each purpose on its own. Use
+   * {@link #WebAuthnCeremonyStore(SingleUseTokenStore, SingleUseTokenStore, Duration, Clock,
+   * SecureRandom)} with two stores for a budget of its own on every storage.
+   *
    * @param store  the storage; it bounds the pending ceremonies per owner (binding) and in
    *               total, see {@code WebAuthnCeremonyStoreContract}; non-null
    * @param ttl    the lifetime of a ceremony; strictly positive
@@ -100,7 +123,31 @@ public final class WebAuthnCeremonyStore implements HasLogger {
    */
   public WebAuthnCeremonyStore(SingleUseTokenStore<CeremonyRecord> store, Duration ttl,
                                Clock clock, SecureRandom random) {
-    this.store = Objects.requireNonNull(store, "store must not be null");
+    this(store, store, ttl, clock, random);
+  }
+
+  /**
+   * A store with a capacity budget of its own for the passwordless ceremonies (WA-CAP, decision
+   * S4b-D3): the unauthenticated {@link CeremonyKind#PASSWORDLESS} sign-in opens its ceremonies
+   * in {@code passwordlessStore}, every other kind in {@code accountStore}. A passwordless
+   * ceremony presented as another kind, or the reverse, is unknown in the store that is asked.
+   *
+   * @param accountStore      the storage of the ceremonies of a known account - registration,
+   *                          second factor, step-up and enrolment; it bounds them per owner
+   *                          (binding) and in total; non-null
+   * @param passwordlessStore the storage of the passwordless ceremonies, bounded the same way;
+   *                          may be the same instance as {@code accountStore}; non-null
+   * @param ttl               the lifetime of a ceremony; strictly positive
+   * @param clock             the time source; non-null
+   * @param random            the source of challenges and ids; non-null
+   * @since 00.87.00
+   */
+  public WebAuthnCeremonyStore(SingleUseTokenStore<CeremonyRecord> accountStore,
+                               SingleUseTokenStore<CeremonyRecord> passwordlessStore,
+                               Duration ttl, Clock clock, SecureRandom random) {
+    this.accountStore = Objects.requireNonNull(accountStore, "accountStore must not be null");
+    this.passwordlessStore = Objects.requireNonNull(passwordlessStore,
+        "passwordlessStore must not be null");
     this.ttl = Objects.requireNonNull(ttl, "ttl must not be null");
     if (ttl.isZero() || ttl.isNegative()) {
       throw new IllegalArgumentException("ttl must be strictly positive");
@@ -110,17 +157,56 @@ public final class WebAuthnCeremonyStore implements HasLogger {
   }
 
   /**
-   * A store in memory: {@link CapacityBound#DEFAULT_MAX_ENTRIES} ceremonies,
-   * {@value #DEFAULT_MAX_PENDING_PER_BINDING} per binding, {@link #DEFAULT_TTL}.
+   * A store in memory: {@link CapacityBound#DEFAULT_MAX_ENTRIES} ceremonies in two budgets -
+   * {@link #defaultPasswordlessBudget(int)} of them for the passwordless sign-in, the rest for
+   * the ceremonies of a known account -, {@value #DEFAULT_MAX_PENDING_PER_BINDING} per binding
+   * in each budget, {@link #DEFAULT_TTL}.
    *
    * @param clock the time source; non-null
    * @return the store
    */
   public static WebAuthnCeremonyStore inMemory(Clock clock) {
+    int passwordless = defaultPasswordlessBudget(CapacityBound.DEFAULT_MAX_ENTRIES);
     return new WebAuthnCeremonyStore(
-        new InMemorySingleUseTokenStore<>(CapacityBound.DEFAULT_MAX_ENTRIES,
+        new InMemorySingleUseTokenStore<>(CapacityBound.DEFAULT_MAX_ENTRIES - passwordless,
             DEFAULT_MAX_PENDING_PER_BINDING),
+        new InMemorySingleUseTokenStore<>(passwordless, DEFAULT_MAX_PENDING_PER_BINDING),
         DEFAULT_TTL, clock, new SecureRandom());
+  }
+
+  /**
+   * The default capacity budget of the passwordless ceremonies within a total capacity:
+   * {@value #DEFAULT_PASSWORDLESS_SHARE_PERCENT} percent of it, at least one ceremony and at
+   * least one less than the total, so that both budgets can hold a ceremony.
+   *
+   * @param total the capacity of both budgets together; at least 2
+   * @return the passwordless budget; the ceremonies of a known account get the rest
+   * @throws IllegalArgumentException when {@code total} is below 2
+   * @since 00.87.00
+   */
+  public static int defaultPasswordlessBudget(int total) {
+    if (total < 2) {
+      throw new IllegalArgumentException("two capacity budgets need a total of at least 2, was "
+          + total);
+    }
+    long share = (long) total * DEFAULT_PASSWORDLESS_SHARE_PERCENT / 100;
+    return (int) Math.max(1, Math.min(share, total - 1L));
+  }
+
+  /**
+   * The purpose a ceremony of a kind is stored under: {@link TokenPurpose#WEBAUTHN_PASSWORDLESS_CEREMONY}
+   * for the passwordless sign-in, {@link TokenPurpose#WEBAUTHN_CEREMONY} for every kind that
+   * names an account ({@link CeremonyKind#namesAccount()}).
+   *
+   * @param kind the kind; non-null
+   * @return the purpose
+   * @since 00.87.00
+   */
+  public static TokenPurpose purposeOf(CeremonyKind kind) {
+    Objects.requireNonNull(kind, "kind must not be null");
+    return kind.namesAccount()
+        ? TokenPurpose.WEBAUTHN_CEREMONY
+        : TokenPurpose.WEBAUTHN_PASSWORDLESS_CEREMONY;
   }
 
   /** @return the lifetime of a ceremony */
@@ -135,7 +221,7 @@ public final class WebAuthnCeremonyStore implements HasLogger {
    * @param binding the session or transaction; non-null
    * @param spec    kind, RP ID, account, UV requirement, key class and key list; non-null
    * @return the id and the stored record; {@link CeremonyError.Throttled} when the binding or the
-   *         store is full; {@link CeremonyError.Unavailable} when the store fails
+   *         budget of the kind is full; {@link CeremonyError.Unavailable} when the store fails
    * @throws IllegalArgumentException when {@code spec} describes a combination a ceremony cannot
    *                                  have (see {@link CeremonyRecord})
    */
@@ -149,7 +235,9 @@ public final class WebAuthnCeremonyStore implements HasLogger {
     CeremonyId id = CeremonyId.random(random);
     byte[] challenge = new byte[CHALLENGE_LENGTH];
     random.nextBytes(challenge);
-    CeremonyRecord record = new CeremonyRecord(TokenPurpose.WEBAUTHN_CEREMONY, owner,
+    TokenPurpose purpose = purposeOf(spec.kind());
+    SingleUseTokenStore<CeremonyRecord> store = storeFor(spec.kind());
+    CeremonyRecord record = new CeremonyRecord(purpose, owner,
         lookupKey(id), now, now.plus(ttl), SingleUseState.OPEN, 0L, spec.kind(), spec.rpId(),
         challenge, spec.subject(), spec.userHandle(), spec.userVerification(),
         spec.acceptedKeys(), spec.credentialIds());
@@ -162,7 +250,8 @@ public final class WebAuthnCeremonyStore implements HasLogger {
       return Result.failure(new CeremonyError.Unavailable());
     }
     if (stored instanceof Result.Failure<Integer, TokenCapacityExceeded> refused) {
-      return Result.failure(new CeremonyError.Throttled(retryAfter(owner, refused.error(), now)));
+      return Result.failure(new CeremonyError.Throttled(
+          retryAfter(store, purpose, owner, refused.error(), now)));
     }
     return Result.success(new OpenedCeremony(id, record));
   }
@@ -189,7 +278,9 @@ public final class WebAuthnCeremonyStore implements HasLogger {
     Objects.requireNonNull(expected, "expected must not be null");
     String key = lookupKey(id);
     try {
-      Optional<CeremonyRecord> found = store.find(TokenPurpose.WEBAUTHN_CEREMONY, key);
+      // Looked up in the budget of the expected kind: a ceremony of the other budget is unknown
+      SingleUseTokenStore<CeremonyRecord> store = storeFor(expected);
+      Optional<CeremonyRecord> found = store.find(purposeOf(expected), key);
       if (found.isEmpty() || !found.get().owner().tenant().equals(tenant)) {
         return Result.failure(new CeremonyError.ChallengeUnknownOrUsed());
       }
@@ -224,15 +315,18 @@ public final class WebAuthnCeremonyStore implements HasLogger {
   }
 
   /**
-   * The number of open, unexpired ceremonies of a binding.
+   * The number of open, unexpired ceremonies of a binding, in both budgets.
    *
    * @param tenant  the tenant; non-null
    * @param binding the binding; non-null
    * @return the number of pending ceremonies
    */
   public int pending(TenantId tenant, CeremonyBinding binding) {
-    return store.openFor(ownerOf(tenant, binding), TokenPurpose.WEBAUTHN_CEREMONY,
-        clock.instant()).size();
+    TokenOwner owner = ownerOf(tenant, binding);
+    Instant now = clock.instant();
+    return accountStore.openFor(owner, TokenPurpose.WEBAUTHN_CEREMONY, now).size()
+        + passwordlessStore.openFor(owner, TokenPurpose.WEBAUTHN_PASSWORDLESS_CEREMONY, now)
+        .size();
   }
 
   /**
@@ -241,7 +335,17 @@ public final class WebAuthnCeremonyStore implements HasLogger {
    * @return the number of records removed
    */
   public int purgeExpired() {
-    return store.purgeExpired(clock.instant());
+    Instant now = clock.instant();
+    int removed = accountStore.purgeExpired(now);
+    if (passwordlessStore != accountStore) {
+      removed += passwordlessStore.purgeExpired(now);
+    }
+    return removed;
+  }
+
+  /** The storage of the budget a kind belongs to. */
+  private SingleUseTokenStore<CeremonyRecord> storeFor(CeremonyKind kind) {
+    return kind.namesAccount() ? accountStore : passwordlessStore;
   }
 
   /**
@@ -276,13 +380,14 @@ public final class WebAuthnCeremonyStore implements HasLogger {
 
   /**
    * When a refused open may be retried: when the binding's oldest pending ceremony expires, or
-   * after one lifetime when the store as a whole is full.
+   * after one lifetime when the budget as a whole is full.
    */
-  private Duration retryAfter(TokenOwner owner, TokenCapacityExceeded refusal, Instant now) {
+  private Duration retryAfter(SingleUseTokenStore<CeremonyRecord> store, TokenPurpose purpose,
+                              TokenOwner owner, TokenCapacityExceeded refusal, Instant now) {
     Duration retry = ttl;
     if (refusal.scope() == TokenCapacityExceeded.Scope.OWNER) {
       try {
-        retry = store.openFor(owner, TokenPurpose.WEBAUTHN_CEREMONY, now).stream()
+        retry = store.openFor(owner, purpose, now).stream()
             .map(CeremonyRecord::expiresAt)
             .min(Instant::compareTo)
             .map(earliest -> Duration.between(now, earliest))
