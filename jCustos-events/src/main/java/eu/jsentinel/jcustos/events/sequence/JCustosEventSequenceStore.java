@@ -30,13 +30,21 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.events.api.EventProducerId;
 import eu.jsentinel.jcustos.events.api.EventSequence;
 
-import java.util.Objects;
 import java.util.Optional;
 
 /**
  * Sequence store (Konzept §652): tracks the last accepted monotone sequence per
  * {@code tenantId + producerId}, so a consumer can detect gaps, repeats and
  * roll-backs.
+ *
+ * <p>The three mutating operations {@link #reserveNext}, {@link #compareAndAdvance}
+ * and {@link #releaseReservation} must each be atomic per scope and have no
+ * {@code default}: every implementation states how it makes them indivisible.
+ * Every implementation must also pass {@code SequenceStoreContract} from
+ * {@code jCustos-events-testkit} — implement that interface in a test class
+ * whose {@code newSequenceStore()} returns a fresh store. The shipped
+ * {@link InMemorySequenceStore} and the Eclipse-Store store of the enterprise
+ * edition do both.</p>
  *
  * @since 00.75.00
  */
@@ -63,28 +71,27 @@ public interface JCustosEventSequenceStore {
    * Atomically reserves and returns the next sequence for the scope: reads the
    * current last sequence, advances it ({@link EventSequence#next()}, or
    * {@link EventSequence#FIRST} for a fresh scope), persists it and returns the
-   * reserved value — as one indivisible step.
+   * reserved value.
    *
-   * <p>The {@code default} implementation is <strong>not</strong> atomic: it
-   * composes {@link #lastSequence} and {@link #updateSequence}, so two threads
-   * publishing for the same {@code (tenant, producer)} can read the same last
-   * value and reserve the same next one. Concurrent implementations
-   * <strong>must</strong> override this method so a reserved sequence is always
-   * scope-unique (R011). The shipped in-memory and Eclipse-Store stores
-   * override it atomically.</p>
+   * <p>Implementations <strong>must</strong> perform the read, the advance and
+   * the write as one indivisible step, so a reserved sequence is always
+   * scope-unique even when several threads publish for the same
+   * {@code (tenant, producer)} (R011). Composing {@link #lastSequence} and
+   * {@link #updateSequence} does <strong>not</strong> meet this contract: two
+   * threads can read the same last value and reserve the same next one.
+   * {@code SequenceStoreContract} in {@code jCustos-events-testkit} checks the
+   * contract under contention.</p>
+   *
+   * <p>Abstract since 00.87.00 (ER60): the former non-atomic {@code default}
+   * let a store that implemented only {@link #lastSequence} and
+   * {@link #updateSequence} compile and silently reopen the lost-update race.</p>
    *
    * @param tenantId the tenant scope
    * @param producerId the producer scope
    * @return the freshly reserved, scope-unique next sequence
    * @since 00.75.20
    */
-  default EventSequence reserveNext(TenantId tenantId, EventProducerId producerId) {
-    EventSequence next = lastSequence(tenantId, producerId)
-        .map(EventSequence::next)
-        .orElse(EventSequence.FIRST);
-    updateSequence(tenantId, producerId, next);
-    return next;
-  }
+  EventSequence reserveNext(TenantId tenantId, EventProducerId producerId);
 
   /**
    * Atomically advances the last accepted sequence from {@code expectedLast} to
@@ -102,28 +109,21 @@ public interface JCustosEventSequenceStore {
    * monotonicity guarantee holds even when distinct envelopes claim the same
    * sequence concurrently.</p>
    *
-   * <p>The {@code default} implementation is <strong>not</strong> atomic (it
-   * composes {@link #lastSequence} + {@link #updateSequence}); concurrent
-   * implementations <strong>must</strong> override it. The shipped in-memory and
-   * Eclipse-Store stores override it atomically.</p>
+   * <p>Implementations <strong>must</strong> perform the compare and the write
+   * as one indivisible step; a separate {@link #lastSequence} read followed by
+   * {@link #updateSequence} does not meet this contract. Abstract since
+   * 00.87.00 (ER60), like {@link #reserveNext}.</p>
    *
    * @param tenantId the tenant scope
    * @param producerId the producer scope
    * @param expectedLast the last sequence the caller observed ({@code empty} for a fresh scope)
    * @param newSequence the sequence to advance to
    * @return {@code true} iff the advance was applied atomically
+   * @throws NullPointerException if {@code expectedLast} or {@code newSequence} is {@code null}
    * @since 00.76.10
    */
-  default boolean compareAndAdvance(TenantId tenantId, EventProducerId producerId,
-      Optional<EventSequence> expectedLast, EventSequence newSequence) {
-    Objects.requireNonNull(expectedLast, "expectedLast");
-    Objects.requireNonNull(newSequence, "newSequence");
-    if (!lastSequence(tenantId, producerId).equals(expectedLast)) {
-      return false;
-    }
-    updateSequence(tenantId, producerId, newSequence);
-    return true;
-  }
+  boolean compareAndAdvance(TenantId tenantId, EventProducerId producerId,
+      Optional<EventSequence> expectedLast, EventSequence newSequence);
 
   /**
    * Hands a reserved sequence back — the <em>publish-side</em> undo of
@@ -135,30 +135,24 @@ public interface JCustosEventSequenceStore {
    * <p>The reservation is only handed back while {@code reserved} is still the
    * last sequence of the scope. If another publish reserved a later sequence in
    * the meantime nothing is changed and {@code false} is returned — the hole
-   * stays, because that later sequence may already be on its way.
+   * stays, because that later sequence may already be on its way. Handing back
+   * {@link EventSequence#FIRST} leaves the scope fresh, so the next
+   * {@link #reserveNext} returns {@code FIRST} again.
    *
-   * <p>The {@code default} implementation is <strong>not</strong> atomic (it
-   * composes {@link #lastSequence} + {@link #updateSequence}) and writes the
-   * predecessor value, which for {@link EventSequence#FIRST} is {@code 0} —
-   * equivalent to a fresh scope for the next {@link #reserveNext}. Concurrent
-   * implementations should override it; the shipped in-memory store does.
+   * <p>Implementations <strong>must</strong> perform the compare and the
+   * hand-back as one indivisible step: between a separate read and write
+   * another publisher could reserve the next number, which the hand-back would
+   * then reissue. Abstract since 00.87.00 (ER60), like {@link #reserveNext}.
    *
    * @param tenantId the tenant scope
    * @param producerId the producer scope
    * @param reserved the sequence {@link #reserveNext} returned
    * @return {@code true} iff the reservation was handed back
+   * @throws NullPointerException if {@code reserved} is {@code null}
    * @since 00.84.00
    */
-  default boolean releaseReservation(TenantId tenantId, EventProducerId producerId,
-      EventSequence reserved) {
-    Objects.requireNonNull(reserved, "reserved");
-    if (reserved.value() == 0
-        || !lastSequence(tenantId, producerId).equals(Optional.of(reserved))) {
-      return false;
-    }
-    updateSequence(tenantId, producerId, EventSequence.of(reserved.value() - 1));
-    return true;
-  }
+  boolean releaseReservation(TenantId tenantId, EventProducerId producerId,
+      EventSequence reserved);
 
   /**
    * Administrative reset of a scope (JS-SEC-105, JS-SEC-108): afterwards the

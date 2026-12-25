@@ -34,6 +34,15 @@
  * {@code DUPLICATE} / {@code ROLLBACK}) and maps it to a {@link
  * eu.jsentinel.jcustos.events.sequence.SequenceDecision}.
  *
+ * <p><strong>Implementing the store.</strong> {@code reserveNext},
+ * {@code compareAndAdvance} and {@code releaseReservation} are abstract and must
+ * each run as one indivisible step per scope (R011, R016, JS-SEC-108); since
+ * 00.87.00 there is no non-atomic {@code default} to inherit (ER60). Every
+ * implementation must run the {@code SequenceStoreContract} of
+ * {@code jCustos-events-testkit} in its own tests: implement the contract
+ * interface in a test class whose {@code newSequenceStore()} returns a fresh
+ * store. The contract checks the atomicity of the reservation under contention.</p>
+ *
  * @since 00.75.00
  */
 package eu.jsentinel.jcustos.events.sequence;

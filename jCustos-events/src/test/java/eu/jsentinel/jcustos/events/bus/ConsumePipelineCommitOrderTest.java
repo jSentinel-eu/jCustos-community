@@ -154,5 +154,11 @@ class ConsumePipelineCommitOrderTest {
         Optional<EventSequence> expectedLast, EventSequence newSequence) {
       return delegate.compareAndAdvance(tenantId, producerId, expectedLast, newSequence);
     }
+
+    @Override
+    public boolean releaseReservation(TenantId tenantId, EventProducerId producerId,
+        EventSequence reserved) {
+      return delegate.releaseReservation(tenantId, producerId, reserved);
+    }
   }
 }

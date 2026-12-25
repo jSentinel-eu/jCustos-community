@@ -287,6 +287,15 @@ deploy.
 | Still not serialisable (ER42-D2) | ER42 covers the listeners a UI holds. The values jCustos keeps in the `VaadinSession` are not covered: the security-version snapshot that a login records (`VaadinJCustosVersionContext.Snapshot`) is not serialisable, so a session after such a login still cannot be persisted or replicated; the other session attributes (subject, token credential, second-factor, federated-login and assurance state) are not reviewed for it. Whether and how they become serialisable - and whether credentials may be written to a session store at all - is decision ER42-D2 and a separate item. Until then, keep session persistence and session replication switched off, or use sticky sessions without replication. |
 | Tests | `ListenerSerializationTest` serialises a real UI of a real `VaadinServletService` with the authorisation, lifetime and login listeners, the version check and the change bridge (with an observable store, as the starter wires it) registered, round-trips each listener and runs the deserialised ones against real events: the authorisation and login listeners deny a restricted route without a subject as the originals do and let a bound subject through, the tracker of a deserialised UI finds the registered bridge and tracks the UI again at its next navigation, the lifetime listener stamps the activity with its restored fixed clock and falls back to the system clock for an unserialisable one, and the version check of a deserialised UI refuses a drifted session with `SessionStale`. Without the fix the round trips fail with `NotSerializableException` (`VaadinAccessContextFactory`, `VaadinNavigationAccessDecisionMapper`, `VaadinJCustosVersionChangeBridge`) and the lifetime check with `NullPointerException`. |
 
+### The atomic operations of the sequence store have no default (ER60)
+
+| Area | Change |
+|---|---|
+| `JCustosEventSequenceStore` (`jCustos-events`, CWE-362, breaking for implementors) | `reserveNext`, `compareAndAdvance` and `releaseReservation` are abstract. Until now they were `default` methods that composed `lastSequence` and `updateSequence` - a separate read and write. A third-party store that implemented only those two primitives compiled, and two publishers for the same tenant and producer could then reserve the same sequence (R011), a consumer could lose an advance to a concurrent one (R016), and a hand-back could reissue a number another publisher had just reserved (JS-SEC-108). Each implementation now states how it makes the three operations indivisible. A store compiled against 00.86.00 or earlier still loads, but fails with `AbstractMethodError` at its first reservation, consume-side advance or hand-back, so it fails closed instead of reserving or advancing non-atomically. `resetSequence` keeps its default, a single `updateSequence` write. |
+| `SequenceStoreContract` (`jCustos-events-testkit`) | Unchanged in content; its Javadoc and the package documentation of `eu.jsentinel.jcustos.events.sequence` now state that every `JCustosEventSequenceStore` implementation must run the contract in its own tests. Only the contract shows whether a store's own implementation is atomic under contention. |
+| Shipped stores and callers | Unchanged: `InMemorySequenceStore` and the Eclipse-Store store of the enterprise edition already implemented the three operations atomically and pass the contract. `PublishPipeline`, `ConsumePipeline` and `WebhookEventPublisher` call the store as before. The `RacingSequenceStore` test double of `ConsumePipelineCommitOrderTest`, which relied on the default `releaseReservation`, now delegates it to the real store. |
+| Tests | `SequenceStoreAtomicOperationsTest` (`jCustos-events`) asserts that the three operations are abstract and `resetSequence` is not, and drives a store generated with the class-file API as the bytecode of a 00.86.00 store (`lastSequence` and `updateSequence` only): each of the three operations ends in `AbstractMethodError`. Without the fix the reflection checks fail and the generated store reserves, advances and hands back through the non-atomic defaults. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -601,3 +610,14 @@ deploying, check:
   or transient. For the version check and the change bridge to work after a session has moved,
   every node registers both with `register(...)`; a node without the listener logs a WARN line
   and does not check the security version on navigation. The public signatures are unchanged.
+- **Sequence store operations are abstract (ER60), breaking API change for implementors.** A
+  custom `JCustosEventSequenceStore` that does not implement `reserveNext`, `compareAndAdvance`
+  and `releaseReservation` no longer compiles. Implement each of them as one indivisible step
+  per tenant and producer - for example with `ConcurrentHashMap.compute`, `replace(key, old,
+  new)` and `remove(key, value)` as `InMemorySequenceStore` does, or under one write lock or
+  transaction for a persistent store; do not implement them as a `lastSequence` read followed
+  by `updateSequence`, which would bring back the race this change removes. Then run
+  `SequenceStoreContract` from `jCustos-events-testkit` against the store. A store compiled
+  against 00.86.00 or earlier and not recompiled fails with `AbstractMethodError` at the first
+  publish or consumed envelope: recompile it against 00.87.00. Applications that only use the
+  shipped stores, and code that only calls the store, see no change.

@@ -45,6 +45,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Reusable contract for {@link JCustosEventSequenceStore} implementations.
  *
+ * <p><strong>Mandatory for every implementation.</strong> A store must pass this
+ * contract before it is used with {@code PublishPipeline} or
+ * {@code ConsumePipeline}: implement this interface in a test class and return a
+ * fresh, empty store from {@link #newSequenceStore()}, for example
+ *
+ * <pre>{@code
+ * class MySequenceStoreContractTest implements SequenceStoreContract {
+ *   public JCustosEventSequenceStore newSequenceStore() { return new MySequenceStore(); }
+ * }
+ * }</pre>
+ *
+ * <p>Since 00.87.00 the atomic operations {@code reserveNext},
+ * {@code compareAndAdvance} and {@code releaseReservation} are abstract (ER60), so
+ * a store can no longer inherit a non-atomic read-then-write. Whether the store's
+ * own implementation is really atomic only this contract shows: it reserves and
+ * advances under contention and fails on a lost update.</p>
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
