@@ -42,6 +42,17 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!--
+      SC012-D3: SecuredProxyStackedPropagatingProxyTest stacks the real
+      PropagatingProxy and SecuredProxy in both orders. Test scope only;
+      the propagation module does not depend on this one.
+    -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-propagation</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>

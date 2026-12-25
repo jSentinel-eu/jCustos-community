@@ -948,6 +948,25 @@ interface. Every call scans the method (then the declaring class) for a
 evaluator, and either delegates to the real implementation or throws
 `AccessDeniedException`. `Object` methods bypass enforcement.
 
+A default method of the interface that the implementation does not
+override is checked and then runs on the proxy, so the methods it calls
+through `this` are checked with their own restrictions (since 00.87.00,
+SC012; before, a `@RequiresRole("ADMIN")` method called from a `USER`
+default method ran unchecked). Calls an implementation class makes to its
+own methods through `this` never reach the proxy and are not checked.
+
+Put `SecuredProxy` directly around the implementation when the interface
+has default methods. If the delegate is itself a JDK dynamic proxy - a
+`PropagatingProxy`, a metrics or logging proxy - a default method is
+refused with `IllegalStateException` after its own check (since 00.87.00,
+SC012-D3): the inner proxy would run its body with itself as `this`, and
+the calls it makes would not be checked. `PropagatingProxy.wrap(I.class,
+SecuredProxy.wrap(I.class, impl))` keeps every check; its default methods
+then run without a propagated header. A hand-written decorator or a
+class-based proxy that overrides a default method and forwards it to
+another proxy cannot be detected; do not place such a layer between
+`SecuredProxy` and the implementation.
+
 For callbacks / lambdas where wrapping an interface is awkward, call
 the single-shot helper:
 

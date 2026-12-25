@@ -20,11 +20,14 @@ import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosEnforcer;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
@@ -48,6 +51,42 @@ import java.util.stream.Collectors;
  * and assembles a {@link eu.jsentinel.jcustos.authorization.api.JCustosSubject}
  * on the fly via the configured
  * {@link eu.jsentinel.jcustos.authorization.api.AuthorizationService}.
+ *
+ * <p><strong>Default methods</strong> (SC012, since 00.87.00). A default method of the
+ * interface that the delegate does not override is checked like any other method and then runs
+ * on the proxy ({@link InvocationHandler#invokeDefault(Object, Method, Object...)}), not on the
+ * delegate: inside its body {@code this} is the proxy, so every call it makes to another method
+ * of the interface is checked again with that method's own restriction. Up to 00.86.00 the body
+ * ran on the delegate, and a method restricted to {@code ADMIN} that an unrestricted (or
+ * {@code USER}) default method called through {@code this} ran without a check. A default
+ * method the delegate overrides runs on the delegate, as every other method.
+ *
+ * <p>One form of default method cannot run on the proxy: the delegate implements a
+ * sub-interface of the wrapped interface that overrides the default method with a default
+ * method of its own. The proxy only implements the wrapped interface, so it cannot run that
+ * body, and its calls through {@code this} could not be checked; such a call is refused with
+ * {@link IllegalStateException} once its own check has passed. Wrap the delegate with the
+ * sub-interface, or override the method in the implementation class. The interface itself has
+ * to be accessible to the proxy (public, or package-private in this package), as for every other
+ * method: otherwise each call fails before a body runs, with an
+ * {@link java.lang.reflect.UndeclaredThrowableException} caused by {@link IllegalAccessException}.
+ *
+ * <p>The same holds when the delegate is itself a JDK dynamic proxy - a
+ * {@code PropagatingProxy}, a second {@code SecuredProxy}, a metrics or logging proxy (SC012-D3,
+ * since 00.87.00). Such a delegate runs a default method with its own proxy as {@code this}, so
+ * the calls of the body would not be checked here; and running the body on this proxy instead
+ * would skip whatever the inner proxy does for the default method itself. A default method is
+ * therefore refused with {@link IllegalStateException} once its own check has passed; the other
+ * methods are checked and delegated as usual. Put this proxy directly around the implementation
+ * (an outer {@code PropagatingProxy} then sends no header for default methods, but every check
+ * runs). A hand-written decorator or a class-based proxy that overrides the default method and
+ * forwards it to another proxy cannot be told apart from an ordinary override: its forwarded call
+ * runs outside this proxy, and the calls the body makes through {@code this} are not checked
+ * here. Do not place such a forwarding layer between this proxy and the implementation.
+ *
+ * <p>Calls a delegate class makes to its own methods through {@code this} - without a default
+ * method in between - never reach a JDK dynamic proxy and are not checked. Call the other method
+ * through the proxy, or use the {@code @Secured} wrapper for concrete classes.
  *
  * <p>Usage:
  * <pre>
@@ -79,26 +118,102 @@ public final class SecuredProxy {
     return (T) Proxy.newProxyInstance(
         interfaceType.getClassLoader(),
         new Class<?>[]{interfaceType},
-        (proxy, method, args) -> {
-          // R007: handle Object methods on the proxy's own identity rather
-          // than delegating them to the wrapped impl. Delegating breaks the
-          // equals/hashCode contract (proxy.equals(proxy) could be false,
-          // proxy.equals(delegate) true) and leaks the impl's toString —
-          // both make the proxy unusable as a HashMap/HashSet key.
-          if (method.getDeclaringClass() == Object.class) {
-            return switch (method.getName()) {
-              case "equals" -> proxy == (args == null ? null : args[0]);
-              case "hashCode" -> System.identityHashCode(proxy);
-              case "toString" -> "SecuredProxy<" + interfaceType.getName()
-                  + ">@" + Integer.toHexString(System.identityHashCode(proxy));
-              // getClass/notify/wait are final and never reach an
-              // InvocationHandler; any other Object method delegates safely.
-              default -> invokeDelegate(method, delegate, args);
-            };
-          }
-          JCustosEnforcer.enforce(method, interfaceType);
-          return invokeDelegate(method, delegate, args);
-        });
+        new Handler(interfaceType, delegate));
+  }
+
+  /**
+   * How a method reaches its body: on the delegate, as a default method on the proxy, or not at
+   * all - a default method the proxy cannot run, because the delegate overrides it in a
+   * sub-interface or is itself a JDK dynamic proxy, is refused (SC012).
+   */
+  private enum Dispatch {
+    DELEGATE,
+    DEFAULT_ON_PROXY,
+    /** SC012-D1: the delegate overrides the default in a sub-interface the proxy lacks. */
+    DEFAULT_NOT_INTERCEPTED,
+    /** SC012-D3: the delegate is a JDK dynamic proxy and would run the body on itself. */
+    DEFAULT_ON_PROXY_DELEGATE
+  }
+
+  /** Checks every call with {@link JCustosEnforcer#enforce} and then runs its body. */
+  private static final class Handler implements InvocationHandler {
+
+    private final Class<?> interfaceType;
+    private final Object delegate;
+    private final Map<Method, Dispatch> dispatch = new ConcurrentHashMap<>();
+
+    Handler(Class<?> interfaceType, Object delegate) {
+      this.interfaceType = interfaceType;
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+      // R007: handle Object methods on the proxy's own identity rather
+      // than delegating them to the wrapped impl. Delegating breaks the
+      // equals/hashCode contract (proxy.equals(proxy) could be false,
+      // proxy.equals(delegate) true) and leaks the impl's toString —
+      // both make the proxy unusable as a HashMap/HashSet key.
+      if (method.getDeclaringClass() == Object.class) {
+        return switch (method.getName()) {
+          case "equals" -> proxy == (args == null ? null : args[0]);
+          case "hashCode" -> System.identityHashCode(proxy);
+          case "toString" -> "SecuredProxy<" + interfaceType.getName()
+              + ">@" + Integer.toHexString(System.identityHashCode(proxy));
+          // getClass/notify/wait are final and never reach an
+          // InvocationHandler; any other Object method delegates safely.
+          default -> invokeDelegate(method, delegate, args);
+        };
+      }
+      JCustosEnforcer.enforce(method, interfaceType);
+      return switch (dispatch.computeIfAbsent(method, this::dispatchOf)) {
+        // SC012: the body runs with this = proxy, so its inner calls are checked as well
+        case DEFAULT_ON_PROXY -> InvocationHandler.invokeDefault(proxy, method, args);
+        // SC012: fail closed - the body's calls through this could not be checked
+        case DEFAULT_NOT_INTERCEPTED -> throw new IllegalStateException("SecuredProxy cannot run "
+            + "the default method " + interfaceType.getName() + "#" + method.getName()
+            + ": the delegate overrides it in an interface the proxy does not implement, so its "
+            + "calls through this would not be checked; wrap the delegate with that interface or "
+            + "override the method in the implementation class");
+        // SC012-D3: fail closed - the inner proxy would run the body with itself as this
+        case DEFAULT_ON_PROXY_DELEGATE -> throw new IllegalStateException("SecuredProxy cannot run "
+            + "the default method " + interfaceType.getName() + "#" + method.getName()
+            + ": the delegate is itself a JDK dynamic proxy, which would run its body outside "
+            + "this proxy, so its calls through this would not be checked; wrap the "
+            + "implementation directly with SecuredProxy");
+        case DELEGATE -> invokeDelegate(method, delegate, args);
+      };
+    }
+
+    /**
+     * SC012: a default method the delegate does not override runs on the proxy. The answer per
+     * method never changes and is cached.
+     */
+    private Dispatch dispatchOf(Method method) {
+      if (!method.isDefault()) {
+        return Dispatch.DELEGATE;
+      }
+      if (Proxy.isProxyClass(delegate.getClass())) {
+        // SC012-D3: a JDK proxy class implements every method as final and non-default, and runs
+        // a default body with its own proxy as this; running it here instead would skip what the
+        // inner proxy does for the default method itself
+        return Dispatch.DEFAULT_ON_PROXY_DELEGATE;
+      }
+      Method implementation;
+      try {
+        implementation = delegate.getClass().getMethod(method.getName(), method.getParameterTypes());
+      } catch (NoSuchMethodException e) {
+        return Dispatch.DEFAULT_NOT_INTERCEPTED;
+      }
+      if (!implementation.isDefault()) {
+        return Dispatch.DELEGATE;
+      }
+      // the delegate runs the default of an interface the proxy does not implement (one that
+      // extends the contract and overrides the method): the proxy cannot run that body
+      return implementation.getDeclaringClass() == method.getDeclaringClass()
+          ? Dispatch.DEFAULT_ON_PROXY
+          : Dispatch.DEFAULT_NOT_INTERCEPTED;
+    }
   }
 
   /**
