@@ -89,6 +89,15 @@ Implementierungen. Bei einem mehrdeutigen Audit-Dienst, einer mehrdeutigen
 Start schon vorher in jedem Modus, allerdings mit der rohen
 `IllegalStateException` des Resolvers; die übrigen Registrierungen ließen die
 Anwendung mit einem Dienst starten, der bei jeder Verwendung warf.
+Ebenfalls seit **V00.87.00** (ER50, ER50-D1) meldet der Bootstrap mehrere
+registrierte `TokenCredentialStore`-Implementierungen (jCustos-vaadin,
+jCustos-rest und jCustos-standalone liefern je eine), wenn kein Store über
+`.propagation(p -> p.credentialStore(...))` gesetzt ist, als
+`propagation/credential-store-ambiguous` mit den Klassennamen — WARNING, in
+STRICT ERROR; der Store bleibt ungesetzt. Bisher wurde die Mehrdeutigkeit ohne
+Befund verschluckt, und auch STRICT startete mit stumm inaktiver Propagation.
+Der `PropagationDiagnosticContributor` meldet denselben Code statt
+`propagation/rule-failed`.
 
 Seit **V00.85.00** (SA12-2-D1) gibt es mit `JCustosBootstrapExtension`
 (`jCustos-dx`, Paket `eu.jsentinel.jcustos.dx.bootstrap`, ⚠️) einen

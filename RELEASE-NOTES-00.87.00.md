@@ -120,6 +120,14 @@ deploy.
 | Documentation | The class Javadoc, `docs/dx/5-minute-setup-oidc.md`, the skill `jcustos-vaadin-oidc` and the Javadoc of `VendorProfileOidcExample` describe the namespaces. |
 | Tests | `EntraProfileTest` maps real ID-token claim sets and evaluates `@RequiresRole("admin")` with `RequiresRoleEvaluator`: a group or a directory role named `admin` is `Forbidden`, the app role `admin` is `Granted`; missing, wrong-typed and blank claims give no roles. |
 
+### Several registered token credential stores are reported (ER50, decision ER50-D1)
+
+| Area | Change |
+|---|---|
+| DX bootstraps (`RestSecurity`, `VaadinSecurity`, `StandaloneSecurity`; CWE-392, OWASP A05) | When no store is passed through `.propagation(p -> p.credentialStore(...))` and more than one `TokenCredentialStore` is registered through `META-INF/services` - `jCustos-vaadin`, `jCustos-rest` and `jCustos-standalone` each register one, so two adapter modules on one classpath are enough - the bootstrap reports `propagation/credential-store-ambiguous`, naming the registered implementations: WARNING, ERROR in `STRICT` (ER50-D1, option a, the severity of `propagation/missing-credential-store`). No store is set, as before. Until now the resolver's `IllegalStateException` was swallowed without a finding, so even `STRICT` started with token propagation silently inactive; every `@PropagateToken` call then failed with that exception. An explicit `.propagation(p -> p.credentialStore(...))` or a store set through `JCustosServiceResolver` still wins and is not reported. |
+| `PropagationDiagnosticContributor` (`jCustos-propagation`) | Reports the same ambiguity as `propagation/credential-store-ambiguous`, naming the implementations, instead of the generic `propagation/rule-failed`. |
+| Tests | `PropagationAmbiguousStoreTest` (`jCustos-dx`) registers two real stores through a `META-INF/services` directory on a context class loader and runs the shared configuration pass: `STRICT` refuses the start with the ERROR as its only error, the other modes start with the WARNING and set no store, an explicit store is not reported in any mode, and a single registration stays the `spi-default`. `RestPropagationAmbiguousStoreTest` (`jCustos-dx-rest`) adds one store next to the REST adapter's own registration and drives `RestSecurity.bootstrap()`. `PropagationDiagnosticContributorTest` covers the contributor with two registrations. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -143,6 +151,7 @@ maintainer's confirmation:
 | ER32-D1 (`99dece82`) | With which severity does the DX bootstrap report an ambiguous registration of an optional service? | (c) Refuse the start in every mode with `JCustosBootstrapException`; option (a) would have let `PRODUCTION` start where the raw exception refused it before (corrected after review) |
 | ER48-D1 (`75f78af8`) | May the default of `RestResponse.header` be dropped in the minor 00.87.00 as a breaking change? | (a) Yes, `header` is abstract; checked when the adapter is compiled, an older binary fails with `AbstractMethodError` |
 | ER53-D1 (`bdb31682`) | Does `EntraProfile.RolesMapper` offer an opt-in for the former flat merging of `roles`, `wids` and `groups`? | (a) No; app roles stay unqualified, directory roles and groups are namespaced `wid:` and `group:` |
+| ER50-D1 (`dd55be2f`) | With which severity does the DX bootstrap report several registered `TokenCredentialStore` implementations? | (a) WARNING, ERROR in `STRICT`, like `propagation/missing-credential-store`; the calls that need the store fail closed |
 
 ## Upgrading
 
@@ -297,3 +306,15 @@ deploying, check:
   offered (ER53-D1); an application that really needs it has to supply its own
   `ClaimsToRolesMapper` - not recommended, as it reopens CWE-269. The public signatures are
   unchanged.
+- **Several registered token credential stores (ER50), behaviour change.** A `STRICT` bootstrap
+  with two adapter modules on the classpath (for example `jCustos-vaadin` and `jCustos-rest`),
+  and therefore two registered `TokenCredentialStore` implementations, and without
+  `.propagation(p -> p.credentialStore(...))` now refuses to start with
+  `JCustosBootstrapException` and the ERROR `propagation/credential-store-ambiguous`; it used to
+  start with token propagation silently inactive. `DEVELOPMENT`, `PRODUCTION` and
+  `COMMUNITY_DEFAULTS` start as before and report the WARNING. Pass the store the application
+  propagates from explicitly, for example
+  `.propagation(p -> p.credentialStore(new VaadinSessionTokenCredentialStore()))` as
+  `demo-jcustos-vaadin-rest-client` does, or keep only one adapter's registration. Code that
+  matched `propagation/rule-failed` in the diagnostic report for this case must match
+  `propagation/credential-store-ambiguous`. The public signatures are unchanged.

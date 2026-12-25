@@ -510,6 +510,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * registration in {@code services} so {@link JCustosRuntime} lists
    * them.
    *
+   * <p>ER50 (CWE-392): when no store is passed explicitly and several
+   * {@code TokenCredentialStore} implementations are registered through
+   * {@code META-INF/services}, no store is set and the finding
+   * {@code propagation/credential-store-ambiguous} names them - WARNING,
+   * ERROR in STRICT (ER50-D1, option a). Until 00.87.00 the ambiguity was
+   * swallowed without a finding, and a STRICT bootstrap started with
+   * propagation silently inactive.
+   *
    * <p>Called by each adapter's {@code install()}.
    */
   protected final void applyPropagationConfiguration(
@@ -526,11 +534,10 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           "bootstrap-explicit",
           false));
     } else {
-      // SPI default — best-effort. Demos that bring two adapter
-      // modules (e.g. Vaadin starter + in-process REST backend) will
-      // see multiple SPI providers; rather than abort the bootstrap
-      // we silently skip the auto-default and let the consumer choose
-      // explicitly via .propagation(p -> p.credentialStore(...)).
+      // SPI default. Applications that bring two adapter modules (e.g. Vaadin starter +
+      // in-process REST backend) see several SPI providers; the resolver refuses to pick one.
+      // ER50 (CWE-392): the store stays unset, and the ambiguity is reported - WARNING, ERROR in
+      // STRICT (ER50-D1, option a) - instead of leaving propagation silently inactive.
       try {
         JCustosServiceResolver.findTokenCredentialStore().ifPresent(spi ->
             services.add(new RegisteredJCustosService(
@@ -539,7 +546,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
                 "spi-default",
                 true)));
       } catch (IllegalStateException multipleSpi) {
-        // Multiple SPI providers — leave the store unset.
+        warnings.add(new JCustosBootstrapWarning(
+            SecurityKeyChecks.Gravity.UNSAFE.severityIn(state.mode()),
+            PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS,
+            "Several TokenCredentialStore implementations are registered and none was passed "
+                + "explicitly; no store is set, so token propagation fails on every outbound "
+                + "call: " + multipleSpi.getMessage(),
+            "Call .propagation(p -> p.credentialStore(...)) or register exactly one "
+                + "TokenCredentialStore via META-INF/services."));
       }
     }
 
@@ -567,6 +581,14 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
           false));
     });
   }
+
+  /**
+   * ER50: code of the finding for several registered {@code TokenCredentialStore}
+   * implementations while none was passed through
+   * {@code .propagation(p -> p.credentialStore(...))}.
+   */
+  private static final String PROPAGATION_CREDENTIAL_STORE_AMBIGUOUS =
+      "propagation/credential-store-ambiguous";
 
   /**
    * Code of the finding for a JWKS URI the JWKS client refuses, or accepts only for local

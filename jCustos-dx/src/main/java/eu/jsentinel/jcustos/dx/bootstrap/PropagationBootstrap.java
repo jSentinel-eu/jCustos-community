@@ -22,7 +22,11 @@ import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
  * <p>Composition rules (Konzept §10):
  * <ul>
  *   <li>{@link #credentialStore(TokenCredentialStore)} overrides the
- *       SPI-discovered adapter default.</li>
+ *       SPI-discovered adapter default. Without it, several registered
+ *       stores (for example the Vaadin and the REST adapter on one
+ *       classpath) leave the store unset and are reported as
+ *       {@code propagation/credential-store-ambiguous} - WARNING, ERROR
+ *       in STRICT (ER50, since 00.87.00).</li>
  *   <li>{@link #defaultStrategy(OutboundTokenStrategy)} registers the
  *       strategy under the conventional {@code default} alias. May not
  *       be combined with {@link #passThrough()} on the same builder.</li>
