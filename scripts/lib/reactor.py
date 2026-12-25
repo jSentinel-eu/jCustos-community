@@ -19,13 +19,18 @@ soon as the file is rearranged, so every script asks this helper instead.
 Usage (from any directory):
   reactor.py version        project version of the root POM
   reactor.py libraries      publishable modules, one per line (root POM order)
-  reactor.py demos          demo modules, one per line
+  reactor.py demos          modules that are not published - demos and test-only
+                            modules - one per line
   reactor.py timestamp      project.build.outputTimestamp of the root POM
   reactor.py check-bom      compare jCustos-bom/pom.xml with the reactor
 
-A module is publishable when its directory name does not start with "demo".
-The root project (jCustos-community-parent) is published as well, but it is
-not a module and therefore not in the list.
+A module is publishable when its directory name neither starts with "demo"
+nor ends in "-it". A directory ending in "-it" holds a test-only module (for
+example jCustos-vaadin-it, the end-to-end tests on embedded Jetty): it is
+neither installed nor deployed, needs no BOM entry, and the release builds
+leave it out like the demos (decision SB65-U-D1). The root project
+(jCustos-community-parent) is published as well, but it is not a module and
+therefore not in the list.
 
 Exit codes: 0 success, 1 check-bom found a difference, 2 usage or parse error.
 Python 3 standard library only.
@@ -39,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BOM_MODULE = "jCustos-bom"
 GROUP_ID = "eu.jsentinel"
 DEMO_PREFIX = "demo"
+TEST_MODULE_SUFFIX = "-it"
 
 
 def _die(message):
@@ -73,12 +79,17 @@ def modules(pom):
     return [m.text.strip() for m in pom.findall("m:modules/m:module", NS)]
 
 
+def unpublished(module):
+    return module.startswith(DEMO_PREFIX) or module.endswith(TEST_MODULE_SUFFIX)
+
+
 def libraries(pom):
-    return [m for m in modules(pom) if not m.startswith(DEMO_PREFIX)]
+    return [m for m in modules(pom) if not unpublished(m)]
 
 
 def demos(pom):
-    return [m for m in modules(pom) if m.startswith(DEMO_PREFIX)]
+    """Every module that is not published: the demos and the test-only modules."""
+    return [m for m in modules(pom) if unpublished(m)]
 
 
 def timestamp(pom):

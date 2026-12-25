@@ -146,6 +146,15 @@ deploy.
 | Compatibility | The log codes and the wording are unchanged; only line-unsafe characters in the exception text are replaced. No API or wire change. |
 | Tests | `FailureLogLineTest` (`jCustos-events`) runs a real bus with a throwing listener, a throwing observability listener and a throwing envelope tap; `DeadLetterRecorderTest`, `JCustosAlertPublisherTest` and `AuditEventBusListenerTenantTest` cover the other three lines. Each failure carries `a\r\nFORGED`; the tests read the real log output and assert one line with `?` in place of CR and LF. |
 
+### The login rotation is tested end to end over a real WebSocket (SB65 carry-over, decision SB65-U-D1)
+
+| Area | Change |
+|---|---|
+| `jCustos-vaadin-it` (new, test-only) | Closes the gap that the 00.84.30 notes listed as carried over for SB65 (CWE-384, CWE-613): `PreLoginUiRotationEndToEndTest` runs the session-id rotation of a login on embedded Jetty 12.1.15 (ee11) with JSR-356 WebSocket on the loopback interface, Vaadin in production mode with Atmosphere's `JSR356Endpoint`, and jCustos wired through `VaadinSecurity.bootstrap()`. The clients are `java.net.http.HttpClient` and `java.net.http.WebSocket`; they send what the Vaadin client engine sends (`v-r=init`, UIDL, Atmosphere's WebSocket transport). No frontend bundle is built: the tests never load the client engine. |
+| Scenarios | An attacker opens a UI and a push WebSocket under a planted cookie, the victim logs in with the same cookie: the victim receives a rotated cookie and reaches the protected view, while the attacker's UI leaves the session, its socket is closed, its navigation over that socket and over XHR never creates the protected view, and the audit shows exactly one `PreLoginUisDetached` event for the planted id. With the rotated cookie the victim's push reconnects and receives pushes. A `v-r=init` and a push handshake that resolved the session under the planted id while the login held the session lock are refused by `RetiredSessionIdGuard` (`403`, and session expired over the socket); no UI is created and no transport is attached to the logged-in UI. |
+| Coverage | Run against `jCustos-vaadin` with the detachment of the pre-login UIs disabled, the attacker's navigation over the WebSocket reaches the protected view; with the retired-id check disabled, the queued init is served with a CSRF token and the queued handshake is not refused. Both runs fail; the released code passes. |
+| Build and release | The module contains test sources only, is neither installed nor deployed and is left out of PIT. `scripts/lib/reactor.py` treats every module whose directory ends in `-it` as a test-only module: it is not publishable, needs no BOM entry and is excluded from the release builds like the demos (SB65-U-D1, option a). No API or runtime change. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -171,6 +180,7 @@ maintainer's confirmation:
 | ER53-D1 (`bdb31682`) | Does `EntraProfile.RolesMapper` offer an opt-in for the former flat merging of `roles`, `wids` and `groups`? | (a) No; app roles stay unqualified, directory roles and groups are namespaced `wid:` and `group:` |
 | ER50-D1 (`dd55be2f`) | With which severity does the DX bootstrap report several registered `TokenCredentialStore` implementations? | (a) WARNING, ERROR in `STRICT`, like `propagation/missing-credential-store`; the calls that need the store fail closed |
 | ER54-D1 (`510a4605`) | How is `TokenResponse.refreshToken()` typed, although `TokenResponse` is stable API since 00.83.00? | (a) `Optional<SecretValue>` as the record component, a breaking change with a migration note |
+| SB65-U-D1 (`7deecab2`) | Where does the end-to-end test of the login rotation on embedded Jetty live? | (a) A test-only module `jCustos-vaadin-it`; `reactor.py` treats `-it` modules as not publishable |
 
 ## Upgrading
 

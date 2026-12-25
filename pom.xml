@@ -114,6 +114,8 @@
         <module>jCustos-webauthn-vaadin</module>
         <module>jCustos-webauthn-rest</module>
         <module>jCustos-admin-cli</module>
+        <!-- test-only: not installed, not published (scripts/lib/reactor.py, decision SB65-U-D1) -->
+        <module>jCustos-vaadin-it</module>
         <module>demo-rest-shared</module>
         <module>demo-vaadin</module>
         <module>demo-rest</module>

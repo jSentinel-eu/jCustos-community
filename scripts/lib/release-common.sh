@@ -70,7 +70,8 @@ jc_require_tools() {
   done
 }
 
-# Maven -pl argument that removes the demo modules from the reactor. Selecting
+# Maven -pl argument that removes the demo modules from the reactor, and with
+# them the test-only modules (directory ending in -it, see reactor.py). Selecting
 # the libraries by name does not work for the root project: Maven 4 expands an
 # aggregator to all of its modules, demos included.
 jc_demo_exclusions() {
