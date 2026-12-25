@@ -47,6 +47,33 @@ public final class AccountSecurityKeyRules {
   }
 
   /**
+   * The assigned roles together with every role they imply under the hierarchy - the role set
+   * the admission checks ({@code RoleMatcher}, {@code @RequiresRole}) grant rights for, and the
+   * set {@link #effectiveRule} merges the rule from (SC024, since 00.87.00). A rule that asks
+   * whether a person holds a role, such as a consent step-up of the authorisation server, asks
+   * this set rather than the assigned roles alone: a person who reaches the role only through
+   * the hierarchy holds its rights as well.
+   *
+   * @param assigned  the account's assigned roles; non-null
+   * @param hierarchy the role hierarchy the admission checks use; non-null
+   * @return the assigned roles and every role they imply, or why the hierarchy could not be
+   *     read (it failed, answered {@code null} or a {@code null} role - fail closed, the caller
+   *     refuses)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Result<Set<RoleName>, String> impliedRoles(Set<RoleName> assigned,
+                                                           Supplier<RoleHierarchy> hierarchy) {
+    Objects.requireNonNull(assigned, "assigned must not be null");
+    Objects.requireNonNull(hierarchy, "hierarchy must not be null");
+    Result<RoleClosure, String> closure = RoleClosure.of(assigned, hierarchy);
+    if (closure instanceof Result.Failure<RoleClosure, String> failed) {
+      return Result.failure(failed.error());
+    }
+    return Result.success(closure.getOrThrow().all());
+  }
+
+  /**
    * Merges the rule of {@code assigned} and the roles they imply.
    *
    * @param evaluator the evaluator of the policy; non-null

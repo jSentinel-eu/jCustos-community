@@ -32,6 +32,11 @@ One or more of:
   (`TokenService`, e.g. via `.refreshTokens(...)` in the DX
   bootstrap), API keys (`ApiKeyAuthenticationService` over an
   `ApiKeyStore`), password-reset links (`PasswordResetService`).
+- If it embeds the enterprise OAuth 2.1 authorisation server
+  (`jCustos-oauth2-server`): its grants and refresh tokens, which MCP
+  clients such as Claude and ChatGPT renew for up to 30 days. The
+  community listener does not reach them; since 00.87.00 (SC023, SC025)
+  the server brings its own adapter, see the table below.
 
 ## What a status change does — and what it does not do
 
@@ -52,6 +57,8 @@ of the change when they are wired for it:
 | `withCredentialChangeListener(RevokingCredentialChangeListener)` | security version of the subject raised (every session that captured the older version is refused by the version check), `StoreBackedRememberMeService.revokeAll`, `TokenService.revokeAll`; since 00.87.00 (SC007) with `Builder.apiKeys(apiKeyStore)` every active API key of the subject revoked (by default only after `DISABLED`, `LOCKED`, `COMPROMISED`; `apiKeys(store, causes)` adds password changes and resets) |
 | `withResetTokenStore(resetTokenStore)` | open reset links retired after `DISABLED` and `COMPROMISED`, so that a link requested before the lock-out cannot be redeemed after the account is re-enabled; `LOCKED` keeps them. A link that a reset request stores while the status is being changed is retired by `PasswordResetService.issue` itself, which reads the status again after the save and refuses the request (RF05) |
 | `TokenService` / `StoreBackedRememberMeService` `.withSignInGate(CredentialStatusSignInGate)` | renewal of a refresh or remember-me token refused for an account whose status blocks sign-in (SB08); while the credential store cannot be read the renewal is refused too, but nothing is revoked or audited as an inactive account (RF04) |
+| Enterprise authorisation server: `CredentialChangeListener.composite(revokingListener, server.credentialChangeListener(personOf))` | since 00.87.00 (SC023): every grant of the person ends on every cause - also a password reset, a TOTP or security-key reset after which the account returns to `ACTIVE`, and the status changes above - with `GrantRevocationReason.CREDENTIAL_CHANGED`; a code or sign-in begun before the change creates no grant. A failure of the revocation fails the composite, and with it the fail-closed flows |
+| Enterprise authorisation server: `Builder.personGate(PersonGate.fromSignInGate(new CredentialStatusSignInGate(store), tenant, subject))` | since 00.87.00 (SC025): a refresh or code exchange for an account whose status blocks sign-in revokes the grant (`PERSON_INACTIVE`, `invalid_grant`); an unreadable credential store answers `503` and revokes nothing (RF04) |
 | `ApiKeyAuthenticationService.withSignInGate(CredentialStatusSignInGate)` | since 00.87.00 (SC007): a key of an account whose status blocks sign-in is denied (`ApiKeyDenied` reason `AccountInactive`), without revoking it - also while the account is `MUST_CHANGE` or `RESET_PENDING`, until it is active again; an unreadable credential store refuses the key without the audit (RF04). The DX bootstrap warns about `.apiKeys(service)` without a gate (`dx/api-keys-without-account-check`) |
 
 `MUST_CHANGE` and `RESET_PENDING` revoke nothing: the first still lets
@@ -86,6 +93,12 @@ With the listener wired:
   `ApiKeyStore.listBySubject(tenant, subject)` is revoked.
 - Open reset links of the account have the status `EXPIRED` (with a
   reset store wired, after `DISABLED` and `COMPROMISED`).
+- With the enterprise authorisation server: the product heard
+  `grantRevoked(grant, CREDENTIAL_CHANGED)` for every grant of the
+  person and the audit shows `GrantRevoked`; a refresh with a refresh
+  token issued before the change is `invalid_grant`. The log line
+  `oauth2-server/credential-change-without-person` means the mapping
+  from user name to person id found no person.
 - `Report.revocationFailures()` is `0`. A non-zero count names how
   many accounts still need step 3; the log carries
   `credential/mass-change-revocation-failed`,
@@ -121,6 +134,8 @@ step 2 reported a failure, revokes explicitly through its admin path:
   is not revoked: `ApiKeyStore.revoke(record.keyHash(), now)`
 - `ResetTokenStore.retireOpenTokens(username)` (the stored spelling of
   the user name)
+- with the enterprise authorisation server:
+  `OAuth2AuthorizationServer.revokeGrantsOf(personId)`
 
 Revoking twice is harmless; the security version then rises by two.
 
@@ -158,6 +173,11 @@ Revoking twice is harmless; the security version then rises by two.
   application's incident or administration code does.
 - It does **not** revoke anything on a status change unless the
   services are wired as described above.
+- It does **not** end the grants of the enterprise authorisation server
+  through `RevokingCredentialChangeListener` alone: the server's adapter
+  has to be composed with it (see the table above). Access tokens the
+  server's clients already hold end only when the product's
+  `AccessTokenIssuer` drops them in `grantRevoked`.
 - It does **not** end sessions that are not version-checked; an
   adapter without the version check keeps such a session until it
   expires or is invalidated through the session store.

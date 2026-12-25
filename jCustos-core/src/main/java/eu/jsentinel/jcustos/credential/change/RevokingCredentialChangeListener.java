@@ -79,6 +79,14 @@ import java.util.function.IntSupplier;
  *       change cannot be finished after it.</li>
  * </ul>
  *
+ * <p><strong>Grants of an embedded authorisation server</strong> (SC023, since
+ * 00.87.00): this listener does not reach the grants and refresh tokens of the
+ * enterprise OAuth 2.1 authorisation server ({@code jCustos-oauth2-server}). A
+ * product that runs it composes this listener with the server's adapter,
+ * {@code OAuth2AuthorizationServer#credentialChangeListener}, through
+ * {@link CredentialChangeListener#composite}; a failure of the adapter then
+ * fails the fail-closed flows like a failed step of this listener.</p>
+ *
  * <p>Every part is optional; a listener built with none of them does nothing.
  * The steps are independent: a failure of one is logged and the others
  * still run, because a half-revoked subject is better than an untouched one.

@@ -21,6 +21,7 @@ import com.svenruppert.functional.result.Result;
 import com.vaadin.flow.component.Component;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.webauthn.policy.AccountKeyStatus;
@@ -31,6 +32,7 @@ import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorInventory;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecondFactorKind;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyPolicyEvaluator;
 import eu.jsentinel.jcustos.credential.webauthn.policy.SecurityKeyRequirement;
+import eu.jsentinel.jcustos.credential.webauthn.requirement.AccountSecurityKeyRules;
 import eu.jsentinel.jcustos.credential.webauthn.requirement.SecondFactorInventorySource;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountState;
 import eu.jsentinel.jcustos.credential.webauthn.store.SecurityKeyAccountStateStore;
@@ -289,11 +291,15 @@ public sealed interface LoginContinuation {
 
   /**
    * {@link #forAccount(EffectiveSecurityKeyRule, SecondFactorInventory, HeldSecondFactors, Class)}
-   * with the rule merged from the account's roles, the inventory read from {@code inventory}
+   * with the rule merged from the account's roles and every role they imply under the hierarchy
+   * registered in {@link JCustosServiceResolver#roleHierarchy()} (SC024, since 00.87.00: before,
+   * the assigned roles alone, so a requirement on a role reached only through the hierarchy was
+   * missed), the inventory read from {@code inventory}
    * with {@link SecondFactorInventorySource#inventoryOf} and every held factor read with
    * {@link SecondFactorInventorySource#heldFactors}. Fails closed: roles whose rules cannot be
    * merged answer {@link Refused} with the conflict's code ({@code webauthn/policy-conflict} or
-   * {@code totp/policy-conflict}); an evaluator or an inventory source that throws or answers
+   * {@code totp/policy-conflict}); a hierarchy that fails, or an evaluator or an inventory
+   * source that throws or answers
    * {@code null} answers {@link Refused} with {@value #SECOND_FACTOR_UNDECIDABLE} - an account
    * that may have enrolled a factor must not sign in without it because its store failed. An
    * account that holds a second factor the merged rule does not accept answers {@link Refused}
@@ -323,7 +329,14 @@ public sealed interface LoginContinuation {
     Objects.requireNonNull(roles, "roles must not be null");
     Objects.requireNonNull(view, "view must not be null");
     try {
-      Result<EffectiveSecurityKeyRule, PolicyConflict> rule = evaluator.effectiveRule(roles);
+      Result<Set<RoleName>, String> closure = withImpliedRoles(roles);
+      if (closure.isFailure()) {
+        HasLogger.staticLogger().warn("The roles of a login could not be expanded under the role "
+            + "hierarchy; the login is refused");
+        return refused(SECOND_FACTOR_UNDECIDABLE);
+      }
+      Result<EffectiveSecurityKeyRule, PolicyConflict> rule =
+          evaluator.effectiveRule(closure.getOrThrow());
       if (rule.isFailure()) {
         return refused(rule.fold(ignored -> SECOND_FACTOR_UNDECIDABLE, PolicyConflict::code));
       }
@@ -396,7 +409,8 @@ public sealed interface LoginContinuation {
       return answer;
     }
     try {
-      EffectiveSecurityKeyRule effective = evaluator.effectiveRule(roles).getOrThrow();
+      EffectiveSecurityKeyRule effective =
+          evaluator.effectiveRule(withImpliedRoles(roles).getOrThrow()).getOrThrow();
       if (!effective.isRequired()) {
         return answer;
       }
@@ -415,6 +429,17 @@ public sealed interface LoginContinuation {
           + "the login is refused", undecidable.getClass().getName());
       return refused(SECOND_FACTOR_UNDECIDABLE);
     }
+  }
+
+  /**
+   * The assigned roles and every role they imply under the hierarchy registered in
+   * {@link JCustosServiceResolver#roleHierarchy()} (SC024, since 00.87.00): the roles the
+   * admission checks grant rights for, so that a requirement on a role reached only through the
+   * hierarchy is not missed. The hierarchy is read for every login, so one registered later is
+   * used.
+   */
+  private static Result<Set<RoleName>, String> withImpliedRoles(Set<RoleName> roles) {
+    return AccountSecurityKeyRules.impliedRoles(roles, JCustosServiceResolver::roleHierarchy);
   }
 
   /**
