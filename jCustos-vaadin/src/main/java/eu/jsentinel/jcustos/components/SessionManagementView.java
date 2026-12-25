@@ -33,10 +33,14 @@ import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.html.H1;
 import com.vaadin.flow.component.html.Paragraph;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import com.vaadin.flow.i18n.LocaleChangeEvent;
+import com.vaadin.flow.i18n.LocaleChangeObserver;
+import eu.jsentinel.jcustos.i18n.vaadin.VaadinTranslations;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -93,6 +97,17 @@ import static java.util.Objects.requireNonNull;
  * {@code AccessDenied}. The two-argument constructor keeps the
  * requirement empty — use it only from a route that carries its own
  * security annotation, as in the example above.
+ *
+ * <p><strong>Texts (since 00.87.00).</strong> Every text of the view - the
+ * heading, the explanation, the column headers, the caption of the Revoke
+ * button and the status names - comes from the application's
+ * {@code I18NProvider}, for example
+ * {@code vaadin-i18n/translations_de.properties}, under the {@code KEY_*}
+ * constants of this class; a key without a translation shows the English
+ * text named in the constant's documentation, which is the text the view
+ * showed before 00.87.00. The texts follow {@code UI.setLocale}. Cell
+ * values other than the status - tenant, subject, session reference,
+ * timestamps, version - are data and are not translated.
  */
 @ExperimentalJCustosApi
 public class SessionManagementView extends Composite<VerticalLayout> implements HasLogger {
@@ -104,10 +119,127 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
   /** Audit reason when the revoke guard refuses. */
   static final String REASON_REQUIREMENT_NOT_MET = "session-management:requirement-not-met";
 
+  /**
+   * Translation key of the heading; fallback "Active Sessions".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_TITLE = "jcustos.sessions.title";
+  /**
+   * Translation key of the explanation below the heading; fallback the English paragraph that
+   * begins "Inventory of every persisted session.".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_DESCRIPTION = "jcustos.sessions.description";
+  /**
+   * Translation key of the tenant column header; fallback "Tenant".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_TENANT = "jcustos.sessions.column.tenant";
+  /**
+   * Translation key of the subject column header; fallback "Subject".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_SUBJECT = "jcustos.sessions.column.subject";
+  /**
+   * Translation key of the session-reference column header; fallback "Session id". The column
+   * shows the {@link SessionRef reference}, never the session id itself, whatever the header says.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_SESSION_ID = "jcustos.sessions.column.session-id";
+  /**
+   * Translation key of the status column header; fallback "Status".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_STATUS = "jcustos.sessions.column.status";
+  /**
+   * Translation key of the created-at column header; fallback "Created at".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_CREATED_AT = "jcustos.sessions.column.created-at";
+  /**
+   * Translation key of the last-activity column header; fallback "Last activity".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_LAST_ACTIVITY = "jcustos.sessions.column.last-activity";
+  /**
+   * Translation key of the security-version column header; fallback "Version".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_VERSION = "jcustos.sessions.column.version";
+  /**
+   * Translation key of the action column header; fallback "Action".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_COLUMN_ACTION = "jcustos.sessions.column.action";
+  /**
+   * Translation key of the caption of the Revoke button; fallback "Revoke".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_REVOKE = "jcustos.sessions.revoke";
+  /**
+   * Prefix of the translation keys of the status names in the status column, followed by the
+   * lower-case name of the {@link SessionStatus}: {@code jcustos.sessions.status.active},
+   * {@code .expired}, {@code .revoked}; fallbacks the constant names "ACTIVE", "EXPIRED" and
+   * "REVOKED".
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String KEY_STATUS_PREFIX = "jcustos.sessions.status.";
+
+  private static final String FALLBACK_TITLE = "Active Sessions";
+  // JS-SEC-131 (CWE-613): the text promises only what the view itself guarantees - it hands
+  // the session to the revoke handler; the handler ends it.
+  private static final String FALLBACK_DESCRIPTION =
+      "Inventory of every persisted session. Revoke hands the selected session to the "
+          + "configured revoke handler. The handler of the session-management route ends "
+          + "the session at once on this server and on its next request on any other.";
+  private static final String FALLBACK_COLUMN_TENANT = "Tenant";
+  private static final String FALLBACK_COLUMN_SUBJECT = "Subject";
+  private static final String FALLBACK_COLUMN_SESSION_ID = "Session id";
+  private static final String FALLBACK_COLUMN_STATUS = "Status";
+  private static final String FALLBACK_COLUMN_CREATED_AT = "Created at";
+  private static final String FALLBACK_COLUMN_LAST_ACTIVITY = "Last activity";
+  private static final String FALLBACK_COLUMN_VERSION = "Version";
+  private static final String FALLBACK_COLUMN_ACTION = "Action";
+  private static final String FALLBACK_REVOKE = "Revoke";
+
   private final SessionStore sessionStore;
   private final Consumer<SessionRecord> revoke;
   private final Requirement requirement;
   private final Grid<SessionRecord> grid;
+  private final Title title = new Title();
+  private final Paragraph description = new Paragraph();
+  private Grid.Column<SessionRecord> tenantColumn;
+  private Grid.Column<SessionRecord> subjectColumn;
+  private Grid.Column<SessionRecord> sessionIdColumn;
+  private Grid.Column<SessionRecord> statusColumn;
+  private Grid.Column<SessionRecord> createdAtColumn;
+  private Grid.Column<SessionRecord> lastActivityColumn;
+  private Grid.Column<SessionRecord> versionColumn;
+  private Grid.Column<SessionRecord> actionColumn;
 
   /**
    * Creates a view without a view-level revoke guard. Protect the
@@ -149,36 +281,75 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
     VerticalLayout root = getContent();
     root.addClassName("session-management-view");
     root.setSizeFull();
-    root.add(new H1("Active Sessions"));
-    // JS-SEC-131 (CWE-613): the text promises only what the view itself guarantees - it hands
-    // the session to the revoke handler; the handler ends it.
-    root.add(new Paragraph(
-        "Inventory of every persisted session. Revoke hands the selected session to the "
-            + "configured revoke handler. The handler of the session-management route ends "
-            + "the session at once on this server and on its next request on any other."));
+    root.add(title, description);
     root.add(grid);
+    applyTexts();
 
     refresh();
+  }
+
+  /**
+   * Sets the heading, the explanation and the column headers from the application's
+   * translations, with the English fallback where there is none. Runs at construction and
+   * whenever the heading learns of a locale - on attach and on {@code UI.setLocale}.
+   */
+  private void applyTexts() {
+    title.setText(tr(KEY_TITLE, FALLBACK_TITLE));
+    description.setText(tr(KEY_DESCRIPTION, FALLBACK_DESCRIPTION));
+    tenantColumn.setHeader(tr(KEY_COLUMN_TENANT, FALLBACK_COLUMN_TENANT));
+    subjectColumn.setHeader(tr(KEY_COLUMN_SUBJECT, FALLBACK_COLUMN_SUBJECT));
+    sessionIdColumn.setHeader(tr(KEY_COLUMN_SESSION_ID, FALLBACK_COLUMN_SESSION_ID));
+    statusColumn.setHeader(tr(KEY_COLUMN_STATUS, FALLBACK_COLUMN_STATUS));
+    createdAtColumn.setHeader(tr(KEY_COLUMN_CREATED_AT, FALLBACK_COLUMN_CREATED_AT));
+    lastActivityColumn.setHeader(tr(KEY_COLUMN_LAST_ACTIVITY, FALLBACK_COLUMN_LAST_ACTIVITY));
+    versionColumn.setHeader(tr(KEY_COLUMN_VERSION, FALLBACK_COLUMN_VERSION));
+    actionColumn.setHeader(tr(KEY_COLUMN_ACTION, FALLBACK_COLUMN_ACTION));
+  }
+
+  private String tr(String key, String fallback) {
+    return VaadinTranslations.tr(this, key, fallback);
+  }
+
+  /**
+   * The heading. It carries the locale hook, so that the public view type does not gain
+   * {@link LocaleChangeObserver} - a subclass that implements it keeps its own. Besides the
+   * headers it re-sends the rows, so the status names and the Revoke captions follow the
+   * locale too.
+   */
+  private final class Title extends H1 implements LocaleChangeObserver {
+    @Override
+    public void localeChange(LocaleChangeEvent event) {
+      applyTexts();
+      grid.getDataCommunicator().reset();
+    }
+  }
+
+  /**
+   * @param status a session status
+   * @return its name in the UI's language; the constant name where there is no translation
+   */
+  final String statusName(SessionStatus status) {
+    requireNonNull(status, "status must not be null");
+    return tr(KEY_STATUS_PREFIX + status.name().toLowerCase(Locale.ROOT), status.name());
   }
 
   private Grid<SessionRecord> buildGrid() {
     Grid<SessionRecord> g = new Grid<>(SessionRecord.class, false);
     g.setSizeFull();
-    g.addColumn(r -> r.tenant().value()).setHeader("Tenant").setWidth("8em").setFlexGrow(0);
-    g.addColumn(r -> r.subjectId().value()).setHeader("Subject").setAutoWidth(true);
+    tenantColumn = g.addColumn(r -> r.tenant().value()).setWidth("8em").setFlexGrow(0);
+    subjectColumn = g.addColumn(r -> r.subjectId().value()).setAutoWidth(true);
     // JS-SEC-117 (CWE-522): the reference, never the session cookie - also for a store that
     // holds raw ids. SessionRef.of returns a reference unchanged.
-    g.addColumn(r -> SessionRef.of(r.sessionId().value()))
-        .setHeader("Session id").setAutoWidth(true);
-    g.addColumn(r -> r.status().name()).setHeader("Status").setWidth("8em").setFlexGrow(0);
-    g.addColumn(r -> TIMESTAMP_FORMAT.format(r.createdAt()))
-        .setHeader("Created at").setAutoWidth(true);
-    g.addColumn(r -> TIMESTAMP_FORMAT.format(r.lastActivityAt()))
-        .setHeader("Last activity").setAutoWidth(true);
-    g.addColumn(r -> Long.toString(r.securityVersionAtLogin().value()))
-        .setHeader("Version").setWidth("6em").setFlexGrow(0);
-    g.addComponentColumn(record -> {
-      Button revokeBtn = new Button("Revoke", e -> {
+    sessionIdColumn = g.addColumn(r -> SessionRef.of(r.sessionId().value())).setAutoWidth(true);
+    statusColumn = g.addColumn(r -> statusName(r.status())).setWidth("8em").setFlexGrow(0);
+    createdAtColumn = g.addColumn(r -> TIMESTAMP_FORMAT.format(r.createdAt()))
+        .setAutoWidth(true);
+    lastActivityColumn = g.addColumn(r -> TIMESTAMP_FORMAT.format(r.lastActivityAt()))
+        .setAutoWidth(true);
+    versionColumn = g.addColumn(r -> Long.toString(r.securityVersionAtLogin().value()))
+        .setWidth("6em").setFlexGrow(0);
+    actionColumn = g.addComponentColumn(record -> {
+      Button revokeBtn = new Button(tr(KEY_REVOKE, FALLBACK_REVOKE), e -> {
         revokeIfAllowed(record);
         refresh();
       });
@@ -192,7 +363,7 @@ public class SessionManagementView extends Composite<VerticalLayout> implements 
         revokeBtn.setEnabled(false);
       }
       return revokeBtn;
-    }).setKey("action").setHeader("Action").setWidth("9em").setFlexGrow(0);
+    }).setKey("action").setWidth("9em").setFlexGrow(0);
     return g;
   }
 

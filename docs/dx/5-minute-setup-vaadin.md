@@ -357,6 +357,32 @@ Keep an English bundle, even an empty one (`translations_en.properties`), when t
 locale of the server is not English: without it `ResourceBundle` falls back to the bundle of the
 JVM's default locale, and an English visitor on a German server would see German texts.
 
+### Translating the session inventory (00.87.00)
+
+`SessionManagementView` - and with it the `/session-management` route of `jCustos-dx-vaadin` -
+looks its texts up in the same `I18NProvider`. A key without a translation keeps the English
+text the view showed before 00.87.00, so an application without translations sees no change.
+
+| Key | English fallback | Where |
+|---|---|---|
+| `jcustos.sessions.title` | Active Sessions | heading of the view |
+| `jcustos.sessions.description` | Inventory of every persisted session. Revoke hands ... | explanation below the heading |
+| `jcustos.sessions.column.tenant` | Tenant | column header |
+| `jcustos.sessions.column.subject` | Subject | column header |
+| `jcustos.sessions.column.session-id` | Session id | column header; the column shows the `SessionRef` reference, never the session id |
+| `jcustos.sessions.column.status` | Status | column header |
+| `jcustos.sessions.column.created-at` | Created at | column header |
+| `jcustos.sessions.column.last-activity` | Last activity | column header |
+| `jcustos.sessions.column.version` | Version | column header |
+| `jcustos.sessions.column.action` | Action | column header |
+| `jcustos.sessions.revoke` | Revoke | caption of the Revoke button of each row |
+| `jcustos.sessions.status.active` / `.expired` / `.revoked` | ACTIVE / EXPIRED / REVOKED | status names in the status column |
+
+None takes a parameter. The keys are the constants `SessionManagementView.KEY_*`
+(`KEY_STATUS_PREFIX` for the status names). The view follows `UI.setLocale(...)`: headers, status
+names and the Revoke captions are translated again. Tenant, subject, session reference,
+timestamps and version are data and stay untranslated.
+
 ### A second factor after the password (00.86.00, experimental)
 
 `LoginView` asks `afterCredentialsVerified()` once the password was verified and the attempt

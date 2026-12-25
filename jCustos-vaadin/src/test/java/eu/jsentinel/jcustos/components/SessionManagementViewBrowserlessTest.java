@@ -39,6 +39,7 @@ import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SweepingSessionStore;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -49,6 +50,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -61,14 +63,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * What an administrator sees in the session inventory: the layout of the view, the text of every
  * cell and the Revoke button of each row, driven through the rendered grid. No mocks: a real
  * {@link InMemorySessionStore}; the revoke callback is a plain lambda that records and edits the
- * store, as an application callback would.
+ * store, as an application callback would. The translated texts come from Vaadin's own
+ * {@code DefaultI18NProvider} over the test bundles under {@code vaadin-i18n/}.
  */
-@DisplayName("SessionManagementView - rendered cells, headers and the Revoke button")
+@DisplayName("SessionManagementView - rendered cells, headers, the Revoke button and translated texts")
 class SessionManagementViewBrowserlessTest extends BrowserlessTest {
 
   private static final Instant CREATED = Instant.parse("2026-01-01T08:00:00Z");
   private static final Instant LAST_ACTIVE = Instant.parse("2026-01-01T09:30:15Z");
   private static final JCustosVersion VERSION = new JCustosVersion(7);
+
+  /**
+   * An English UI by default, so the English assertions do not depend on the JVM's default
+   * locale; the translation tests set their own locale before they build the view.
+   */
+  @BeforeEach
+  void englishUi() {
+    UI.getCurrent().setLocale(Locale.ENGLISH);
+  }
 
   private static SessionRecord record(String sid, String subject, SessionStatus status) {
     return new SessionRecord(new SessionId(sid), new SubjectId(subject), TenantId.DEFAULT,
@@ -82,6 +94,19 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
 
   private static VerticalLayout root(SessionManagementView view) {
     return assertInstanceOf(VerticalLayout.class, view.getChildren().findFirst().orElseThrow());
+  }
+
+  private static List<String> headers(
+      com.vaadin.flow.component.grid.GridTester<Grid<SessionRecord>, SessionRecord> grid) {
+    return IntStream.range(0, 8).mapToObj(grid::getHeaderCell).toList();
+  }
+
+  private static String title(SessionManagementView view) {
+    return assertInstanceOf(H1.class, root(view).getChildren().toList().get(0)).getText();
+  }
+
+  private static String description(SessionManagementView view) {
+    return assertInstanceOf(Paragraph.class, root(view).getChildren().toList().get(1)).getText();
   }
 
   private static int rowOf(com.vaadin.flow.component.grid.GridTester<Grid<SessionRecord>, SessionRecord> grid,
@@ -205,6 +230,92 @@ class SessionManagementViewBrowserlessTest extends BrowserlessTest {
         inner.findById(new SessionId("sid-alice")).orElseThrow().status());
     assertTrue(ring.query(AuditQuery.ofType(SessionExpired.class)).isEmpty(),
         "no false SessionExpired(IdleTimeout) in the audit trail");
+  }
+
+  @Test
+  @DisplayName("ER45: German UI - heading, explanation, column headers, status names and the Revoke caption come from the translations")
+  void textsInGerman() {
+    UI.getCurrent().setLocale(Locale.GERMAN);
+    InMemorySessionStore store = new InMemorySessionStore();
+    store.save(record("sid-active", "alice", SessionStatus.ACTIVE));
+    store.save(record("sid-expired", "bob", SessionStatus.EXPIRED));
+    store.save(record("sid-revoked", "carol", SessionStatus.REVOKED));
+    SessionManagementView view = attached(new SessionManagementView(store, r -> { }));
+    var grid = test(view.grid());
+
+    assertEquals("Aktive Sitzungen", title(view));
+    assertEquals("Alle gespeicherten Sitzungen.", description(view));
+    assertEquals(List.of("Mandant", "Subjekt", "Sitzungsreferenz", "Status", "Erstellt am",
+        "Letzte Aktivität", "Version", "Aktion"), headers(grid));
+    assertEquals("Aktiv", grid.getCellText(rowOf(grid, "sid-active"), 3));
+    assertEquals("Abgelaufen", grid.getCellText(rowOf(grid, "sid-expired"), 3));
+    assertEquals("Widerrufen", grid.getCellText(rowOf(grid, "sid-revoked"), 3));
+    Button revoke = (Button) grid.getCellComponent(rowOf(grid, "sid-active"), "action");
+    assertEquals("Widerrufen", revoke.getText());
+    assertEquals(SessionRef.of("sid-active"), grid.getCellText(rowOf(grid, "sid-active"), 2),
+        "the translation changes the header, never the reference shown in place of the id");
+  }
+
+  @Test
+  @DisplayName("ER45: a key without a translation keeps its English text while the translated keys are shown")
+  void missingKeysFallBackToEnglish() {
+    UI.getCurrent().setLocale(Locale.FRENCH);
+    InMemorySessionStore store = new InMemorySessionStore();
+    store.save(record("sid-active", "alice", SessionStatus.ACTIVE));
+    SessionManagementView view = attached(new SessionManagementView(store, r -> { }));
+    var grid = test(view.grid());
+
+    assertEquals("Sessions actives", title(view));
+    assertEquals("Révoquer",
+        ((Button) grid.getCellComponent(rowOf(grid, "sid-active"), "action")).getText());
+    assertTrue(description(view).startsWith("Inventory of every persisted session."));
+    assertEquals(List.of("Tenant", "Subject", "Session id", "Status", "Created at",
+        "Last activity", "Version", "Action"), headers(grid));
+    assertEquals("ACTIVE", grid.getCellText(0, 3));
+  }
+
+  @Test
+  @DisplayName("ER45: the texts follow UI.setLocale after the view is shown")
+  void textsFollowALocaleChange() {
+    InMemorySessionStore store = new InMemorySessionStore();
+    store.save(record("sid-active", "alice", SessionStatus.ACTIVE));
+    SessionManagementView view = attached(new SessionManagementView(store, r -> { }));
+    var grid = test(view.grid());
+    assertEquals("Active Sessions", title(view));
+    assertEquals("ACTIVE", grid.getCellText(0, 3));
+
+    UI.getCurrent().setLocale(Locale.GERMAN);
+
+    assertEquals("Aktive Sitzungen", title(view));
+    assertEquals("Alle gespeicherten Sitzungen.", description(view));
+    assertEquals("Mandant", grid.getHeaderCell(0));
+    assertEquals("Aktion", grid.getHeaderCell(7));
+    assertEquals("Aktiv", grid.getCellText(0, 3));
+    assertEquals("Widerrufen", ((Button) grid.getCellComponent(0, "action")).getText());
+
+    UI.getCurrent().setLocale(Locale.ENGLISH);
+
+    assertEquals("Active Sessions", title(view));
+    assertEquals("Tenant", grid.getHeaderCell(0));
+    assertEquals("Revoke", ((Button) grid.getCellComponent(0, "action")).getText());
+  }
+
+  @Test
+  @DisplayName("ER45: the translation keys are the documented jcustos.sessions.* names")
+  void documentedKeys() {
+    assertEquals("jcustos.sessions.title", SessionManagementView.KEY_TITLE);
+    assertEquals("jcustos.sessions.description", SessionManagementView.KEY_DESCRIPTION);
+    assertEquals("jcustos.sessions.column.tenant", SessionManagementView.KEY_COLUMN_TENANT);
+    assertEquals("jcustos.sessions.column.subject", SessionManagementView.KEY_COLUMN_SUBJECT);
+    assertEquals("jcustos.sessions.column.session-id", SessionManagementView.KEY_COLUMN_SESSION_ID);
+    assertEquals("jcustos.sessions.column.status", SessionManagementView.KEY_COLUMN_STATUS);
+    assertEquals("jcustos.sessions.column.created-at", SessionManagementView.KEY_COLUMN_CREATED_AT);
+    assertEquals("jcustos.sessions.column.last-activity",
+        SessionManagementView.KEY_COLUMN_LAST_ACTIVITY);
+    assertEquals("jcustos.sessions.column.version", SessionManagementView.KEY_COLUMN_VERSION);
+    assertEquals("jcustos.sessions.column.action", SessionManagementView.KEY_COLUMN_ACTION);
+    assertEquals("jcustos.sessions.revoke", SessionManagementView.KEY_REVOKE);
+    assertEquals("jcustos.sessions.status.", SessionManagementView.KEY_STATUS_PREFIX);
   }
 
   private static final class MutableClock extends Clock {

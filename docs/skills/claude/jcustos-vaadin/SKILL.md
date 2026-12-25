@@ -880,6 +880,25 @@ project is the security-for-flow reactor itself, swap to
   The view translates itself again on `UI.setLocale(...)`. Texts the
   generated `MyLoginView` adds itself (notifications, custom elements)
   stay the application's to translate.
+
+  Since 00.87.00 the `SessionManagementView` behind the generated
+  sessions view does the same (constants `SessionManagementView.KEY_*`,
+  no parameters, English fallback where a key has no translation):
+
+  | Key | English fallback |
+  |---|---|
+  | `jcustos.sessions.title` | Active Sessions |
+  | `jcustos.sessions.description` | Inventory of every persisted session. ... |
+  | `jcustos.sessions.column.tenant` | Tenant |
+  | `jcustos.sessions.column.subject` | Subject |
+  | `jcustos.sessions.column.session-id` | Session id |
+  | `jcustos.sessions.column.status` | Status |
+  | `jcustos.sessions.column.created-at` | Created at |
+  | `jcustos.sessions.column.last-activity` | Last activity |
+  | `jcustos.sessions.column.version` | Version |
+  | `jcustos.sessions.column.action` | Action |
+  | `jcustos.sessions.revoke` | Revoke |
+  | `jcustos.sessions.status.active` / `.expired` / `.revoked` | ACTIVE / EXPIRED / REVOKED |
 - **Second factors** (security keys, passkeys, TOTP, recovery codes,
   step-up, emergency access, 00.86.00). No template renders them; see
   "Second factors are opt-in (00.86.00)" above and
