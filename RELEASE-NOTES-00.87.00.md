@@ -256,6 +256,16 @@ deploy.
 | Second factor | A login that waits for its second factor carries the wish in the `SecondFactorLogin` state, next to the subject and outside the `PendingSecondFactor` record. `SecondFactorView.onRememberMe(SubjectId)` (new, experimental) is called once the second factor has completed the login, before its `navigateToApp()` - never after the password step alone, nor for a failed, expired or replaced login. `SecondFactorLogin.begin(username, factors, timeout, rememberMe)` (new, experimental) carries the wish for a form that does not extend `LoginView`; the three-argument `begin` carries none. A pending login serialised before 00.87.00 reads as not remembered. |
 | Tests | `LoginViewRememberMeBrowserlessTest` covers the hidden and the offered checkbox, a throwing `offerRememberMe`, the hook once with the resolver id after the rotation and before `navigateToApp`, no hook without the tick, on wrong credentials, a lockout before and after the check, a refused continuation and a failed rotation, a throwing hook that leaves the login completed, and on the second-factor path no hook after the password step, the second-factor view's hook once after the factor, no hook for a failed factor or without the tick, and a wish that stays with its own pending login. `LoginViewTest.rememberMeConfigured` asserts the hidden default; `LoginViewTranslationBrowserlessTest` offers the checkbox to check its label. |
 
+### The shipped test fixtures are thread-safe (ER49, with SBK218)
+
+| Area | Change |
+|---|---|
+| `FakeAuthorizationService` (`jCustos-test`, CWE-362) | Roles and permissions of all subjects are held in one `ConcurrentHashMap`, one immutable entry per subject. `put` replaces roles and permissions in a single atomic step; `putRoles` and `putPermissions` update their half atomically and never lose a concurrent update of the other half. Until now two `HashMap`s backed the fake, and consumers configuring it from parallel tests could lose entries or corrupt the maps (R040 had only converted `FakeAuthenticationService`). `rolesFor(null)` and `permissionsFor(null)` still answer empty. `clear()` is not atomic with respect to concurrent writers. |
+| `InMemorySubjectStore` (`jCustos-test`, CWE-362) | Backed by a `ConcurrentHashMap` instead of a `HashMap`; the Javadoc no longer calls it thread-unsafe on purpose. It still holds one slot per subject type shared by every thread - it is not thread-local. `setCurrentSubject` now refuses a `null` subject or subject type with `NullPointerException` ("subject must not be null"), as the `SubjectStore` contract and `VaadinSessionSubjectStore` already do; `deleteCurrentSubject(null)` is refused as well. |
+| `RecordingAuditSink` (`jCustos-test`, CWE-362, SBK218) | Records into a `CopyOnWriteArrayList`. `events()` and `query(...)` remain a read-only live view; iterating or streaming it works on a snapshot, so a test that reads while other threads publish no longer meets a `ConcurrentModificationException`, and no event is lost. `single(...)` checks and reports one consistent snapshot. Every publication copies the list, which suits the event counts of a test. |
+| `MockClock` (`jCustos-test-oidc`, CWE-362) | `advance` is atomic (`AtomicReference.updateAndGet`): concurrent advances add up, and each call returns the instant its own advance produced. Until now two threads could read the same instant and one advance was lost. `get` and `set` are unchanged for callers. |
+| Tests | `FakeAuthorizationServiceTest` (8 threads x 1 000 subjects with `putRoles`, `putPermissions` and interleaved `rolesFor`, and one shared subject updated from both halves), `InMemorySubjectStoreTest` (parallel set, get and delete over 240 subject types in 25 rounds, the `null` refusals), `RecordingAuditSinkTest` (8 threads x 5 000 publishes while a reader iterates `events()`, `all(...)` and `query(...)`: 40 000 events in per-thread publication order, no exception) and the new `MockClockTest` (8 threads x 5 000 advances of one second end at start + 40 000 s with 40 000 distinct return values). Each concurrent test starts its threads behind a `CountDownLatch` and fails against the previous implementations. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -546,3 +556,10 @@ deploying, check:
   `CB_REMEMBER_ME_ID` as a visible component must offer it first. The public signatures are
   unchanged; `rememberMe()`, `offerRememberMe()`, the two `onRememberMe` hooks and the
   four-argument `SecondFactorLogin.begin` are additions.
+- **`InMemorySubjectStore` refuses `null` (ER49), behaviour change in a test fixture.**
+  `setCurrentSubject(null, type)` used to store an empty slot, so `currentSubject(type)` answered
+  empty afterwards; it now throws `NullPointerException`, as the `SubjectStore` contract requires.
+  Tests that clear a subject that way call `deleteCurrentSubject(type)` instead.
+  `deleteCurrentSubject(null)` now throws as well. The other fixture changes of ER49 are
+  internal; the public signatures of `FakeAuthorizationService`, `InMemorySubjectStore`,
+  `RecordingAuditSink` and `MockClock` are unchanged.

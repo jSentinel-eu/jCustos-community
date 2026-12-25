@@ -21,7 +21,15 @@ import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.IntConsumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -102,5 +110,105 @@ class FakeAuthorizationServiceTest {
 
     assertTrue(auth.rolesFor("alice").roleNames().isEmpty());
     assertTrue(auth.permissionsFor("alice").permissionNames().isEmpty());
+  }
+
+  @Test
+  @DisplayName("rolesFor/permissionsFor(null) stay a graceful deny")
+  void nullSubjectIsGracefulDeny() {
+    FakeAuthorizationService<String> auth = new FakeAuthorizationService<>();
+    auth.put("alice",
+        Set.of(new RoleName("ROLE_ADMIN")),
+        Set.of(new PermissionName("doc:write")));
+    assertTrue(auth.rolesFor(null).roleNames().isEmpty());
+    assertTrue(auth.permissionsFor(null).permissionNames().isEmpty());
+  }
+
+  @Test
+  @DisplayName("ER49: parallel putRoles/putPermissions/rolesFor on distinct subjects lose no entry")
+  void concurrentDistinctSubjectsAreThreadSafe() throws InterruptedException {
+    FakeAuthorizationService<String> auth = new FakeAuthorizationService<>();
+    int threads = 8;
+    int perThread = 1_000;
+
+    Queue<Throwable> failures = runConcurrently(threads, thread -> {
+      for (int i = 0; i < perThread; i++) {
+        String subject = "s-" + thread + "-" + i;
+        auth.putRoles(subject, Set.of(new RoleName("ROLE_" + i)));
+        auth.putPermissions(subject, Set.of(new PermissionName("perm:" + i)));
+        // Reads interleave with the writes of the other threads.
+        auth.rolesFor("s-" + ((thread + 1) % threads) + "-" + i).roleNames();
+      }
+    });
+
+    assertTrue(failures.isEmpty(), "no thread may fail: " + failures);
+    for (int thread = 0; thread < threads; thread++) {
+      for (int i = 0; i < perThread; i++) {
+        String subject = "s-" + thread + "-" + i;
+        assertEquals(List.of(new RoleName("ROLE_" + i)), auth.rolesFor(subject).roleNames(),
+            "roles lost for " + subject);
+        assertEquals(List.of(new PermissionName("perm:" + i)),
+            auth.permissionsFor(subject).permissionNames(),
+            "permissions lost for " + subject);
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("ER49: parallel putRoles and putPermissions on one shared subject keep both halves")
+  void concurrentSharedSubjectKeepsBothHalves() throws InterruptedException {
+    FakeAuthorizationService<String> auth = new FakeAuthorizationService<>();
+    RoleName role = new RoleName("ROLE_SHARED");
+    PermissionName permission = new PermissionName("shared:read");
+    int threads = 8;
+    int perThread = 1_000;
+
+    Queue<Throwable> failures = runConcurrently(threads, thread -> {
+      for (int i = 0; i < perThread; i++) {
+        if (thread % 2 == 0) {
+          auth.putRoles("shared", Set.of(role));
+        } else {
+          auth.putPermissions("shared", Set.of(permission));
+        }
+        auth.rolesFor("shared").roleNames();
+        auth.permissionsFor("shared").permissionNames();
+      }
+    });
+
+    assertTrue(failures.isEmpty(), "no thread may fail: " + failures);
+    assertEquals(List.of(role), auth.rolesFor("shared").roleNames());
+    assertEquals(List.of(permission), auth.permissionsFor("shared").permissionNames());
+  }
+
+  /**
+   * Runs {@code task} on {@code threads} pool threads released together by a
+   * start gate, waits for all of them and returns every throwable they raised.
+   */
+  private static Queue<Throwable> runConcurrently(int threads, IntConsumer task)
+      throws InterruptedException {
+    Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      for (int t = 0; t < threads; t++) {
+        int thread = t;
+        pool.execute(() -> {
+          try {
+            start.await();
+            task.accept(thread);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            failures.add(e);
+          } catch (Throwable e) {
+            failures.add(e);
+          }
+        });
+      }
+      start.countDown();
+      pool.shutdown();
+      assertTrue(pool.awaitTermination(30, TimeUnit.SECONDS), "worker threads must finish");
+    } finally {
+      pool.shutdownNow();
+    }
+    return failures;
   }
 }

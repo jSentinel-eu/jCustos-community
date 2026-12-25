@@ -20,19 +20,30 @@ import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Captures every published {@link AuditEvent} into a list for later
  * inspection. Use the typed accessors {@link #single(Class)} /
  * {@link #all(Class)} to assert on specific event types without
  * casting.
+ * <p>
+ * Thread-safe (ER49): events may be published from several threads while
+ * a test reads them. The events are held in a
+ * {@link CopyOnWriteArrayList}; {@link #events()} and
+ * {@link #query(AuditQuery)} return a read-only live view of it whose
+ * iterators and streams work on the state at the moment they were
+ * created, so reading never throws a
+ * {@link java.util.ConcurrentModificationException}. Events published by
+ * one thread appear in the order of publication. Every publication copies
+ * the list, which is cheap for the event counts of a test but makes the
+ * sink unsuitable as a production audit service.
  */
 public final class RecordingAuditSink implements JCustosAuditService {
 
-  private final List<AuditEvent> events = new ArrayList<>();
+  private final List<AuditEvent> events = new CopyOnWriteArrayList<>();
 
   /** Creates an empty recording sink. */
   public RecordingAuditSink() {
@@ -51,7 +62,8 @@ public final class RecordingAuditSink implements JCustosAuditService {
   /**
    * Returns every recorded event in publication order.
    *
-   * @return read-only view of all events
+   * @return read-only live view of all events; iterating it works on a
+   *     snapshot
    */
   public List<AuditEvent> events() {
     return Collections.unmodifiableList(events);
@@ -82,11 +94,15 @@ public final class RecordingAuditSink implements JCustosAuditService {
    * @return the matching event
    */
   public <T extends AuditEvent> T single(Class<T> type) {
-    List<T> matching = all(type);
+    List<AuditEvent> recorded = List.copyOf(events);
+    List<T> matching = recorded.stream()
+        .filter(type::isInstance)
+        .map(type::cast)
+        .toList();
     if (matching.size() != 1) {
       throw new AssertionError(
           "expected exactly one " + type.getSimpleName()
-              + " event, got " + matching.size() + "; recorded: " + events);
+              + " event, got " + matching.size() + "; recorded: " + recorded);
     }
     return matching.getFirst();
   }

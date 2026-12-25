@@ -22,10 +22,10 @@ import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Objects.requireNonNull;
 
@@ -37,13 +37,39 @@ import static java.util.Objects.requireNonNull;
  * {@link #putPermissions(Object, Set)}. Unknown subjects yield empty
  * roles and permissions — never throws, so policies see a graceful
  * deny instead of an exception.
+ * <p>
+ * Thread-safe (ER49): the grants of all subjects live in one
+ * {@link ConcurrentHashMap}, one immutable entry per subject holding its
+ * roles and permissions together. {@link #put(Object, Set, Set)} replaces
+ * both in a single atomic step, and {@link #putRoles(Object, Set)} /
+ * {@link #putPermissions(Object, Set)} update their half atomically
+ * without losing a concurrent update of the other half. Consumers may
+ * therefore configure and query the fake from parallel tests.
+ * {@link #clear()} is not atomic with respect to concurrent writers: an
+ * entry written while it runs may survive.
  *
  * @param <U> subject type
  */
 public final class FakeAuthorizationService<U> implements AuthorizationService<U> {
 
-  private final Map<U, Set<RoleName>> roles = new HashMap<>();
-  private final Map<U, Set<PermissionName>> permissions = new HashMap<>();
+  // ER49: one entry per subject so put() replaces roles and permissions in a
+  // single map operation. Nulls are rejected by requireNonNull before they
+  // reach the map, so ConcurrentHashMap's null rule is never hit.
+  private final Map<U, Grants> grants = new ConcurrentHashMap<>();
+
+  /** Immutable roles and permissions of one subject. */
+  private record Grants(Set<RoleName> roles, Set<PermissionName> permissions) {
+
+    private static final Grants NONE = new Grants(Set.of(), Set.of());
+
+    private Grants withRoles(Set<RoleName> newRoles) {
+      return new Grants(newRoles, permissions);
+    }
+
+    private Grants withPermissions(Set<PermissionName> newPermissions) {
+      return new Grants(roles, newPermissions);
+    }
+  }
 
   /**
    * Replaces any existing roles and permissions for {@code subject}.
@@ -56,8 +82,9 @@ public final class FakeAuthorizationService<U> implements AuthorizationService<U
   public FakeAuthorizationService<U> put(
       U subject, Set<RoleName> subjectRoles, Set<PermissionName> subjectPerms) {
     requireNonNull(subject, "subject must not be null");
-    roles.put(subject, Set.copyOf(requireNonNull(subjectRoles, "subjectRoles must not be null")));
-    permissions.put(subject, Set.copyOf(requireNonNull(subjectPerms, "subjectPerms must not be null")));
+    grants.put(subject, new Grants(
+        Set.copyOf(requireNonNull(subjectRoles, "subjectRoles must not be null")),
+        Set.copyOf(requireNonNull(subjectPerms, "subjectPerms must not be null"))));
     return this;
   }
 
@@ -71,7 +98,8 @@ public final class FakeAuthorizationService<U> implements AuthorizationService<U
    */
   public FakeAuthorizationService<U> putRoles(U subject, Set<RoleName> subjectRoles) {
     requireNonNull(subject, "subject must not be null");
-    roles.put(subject, Set.copyOf(requireNonNull(subjectRoles, "subjectRoles must not be null")));
+    Set<RoleName> copy = Set.copyOf(requireNonNull(subjectRoles, "subjectRoles must not be null"));
+    grants.merge(subject, Grants.NONE.withRoles(copy), (current, ignored) -> current.withRoles(copy));
     return this;
   }
 
@@ -85,25 +113,33 @@ public final class FakeAuthorizationService<U> implements AuthorizationService<U
    */
   public FakeAuthorizationService<U> putPermissions(U subject, Set<PermissionName> subjectPerms) {
     requireNonNull(subject, "subject must not be null");
-    permissions.put(subject, Set.copyOf(requireNonNull(subjectPerms, "subjectPerms must not be null")));
+    Set<PermissionName> copy =
+        Set.copyOf(requireNonNull(subjectPerms, "subjectPerms must not be null"));
+    grants.merge(subject, Grants.NONE.withPermissions(copy),
+        (current, ignored) -> current.withPermissions(copy));
     return this;
   }
 
   /** Clears all role and permission entries. */
   public void clear() {
-    roles.clear();
-    permissions.clear();
+    grants.clear();
   }
 
   @Override
   public HasRoles rolesFor(U subject) {
-    Set<RoleName> assigned = roles.getOrDefault(subject, Set.of());
+    Set<RoleName> assigned = lookup(subject).roles();
     return () -> List.copyOf(assigned);
   }
 
   @Override
   public HasPermissions permissionsFor(U subject) {
-    Set<PermissionName> assigned = permissions.getOrDefault(subject, Set.of());
+    Set<PermissionName> assigned = lookup(subject).permissions();
     return () -> List.copyOf(assigned);
+  }
+
+  // ConcurrentHashMap.get(null) throws; an unknown or null subject is a
+  // graceful deny, exactly as with the former HashMap.
+  private Grants lookup(U subject) {
+    return subject == null ? Grants.NONE : grants.getOrDefault(subject, Grants.NONE);
   }
 }

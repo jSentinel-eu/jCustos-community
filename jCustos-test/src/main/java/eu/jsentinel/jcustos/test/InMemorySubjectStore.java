@@ -18,20 +18,28 @@ package eu.jsentinel.jcustos.test;
 
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+
+import static java.util.Objects.requireNonNull;
 
 /**
- * Simple {@link SubjectStore} backed by a per-instance {@link HashMap}.
+ * Simple {@link SubjectStore} backed by a per-instance
+ * {@link ConcurrentHashMap}, one slot per subject type.
  * <p>
- * Thread-<em>unsafe</em> on purpose: tests run one assertion thread,
- * and the simpler implementation makes mutations easy to reason about
- * in stack traces.
+ * Thread-safe (ER49): consumers may set, read and delete subjects from
+ * parallel tests without corrupting the store. There is still only one
+ * slot per subject type and instance, shared by every thread - the store
+ * is not thread-local, so parallel tests that need different current
+ * subjects must use their own instance.
+ * <p>
+ * As the {@link SubjectStore} contract requires, the subject must not be
+ * {@code null}; use {@link #deleteCurrentSubject(Class)} to remove it.
  */
 public final class InMemorySubjectStore implements SubjectStore {
 
-  private final Map<Class<?>, Object> store = new HashMap<>();
+  private final Map<Class<?>, Object> store = new ConcurrentHashMap<>();
 
   /** Creates an empty store. */
   public InMemorySubjectStore() {
@@ -39,16 +47,26 @@ public final class InMemorySubjectStore implements SubjectStore {
 
   @Override
   public <T> Optional<T> currentSubject(Class<T> subjectType) {
+    requireNonNull(subjectType, "subjectType must not be null");
     return Optional.ofNullable(subjectType.cast(store.get(subjectType)));
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @throws NullPointerException if {@code subject} or {@code subjectType}
+   *                              is {@code null}
+   */
   @Override
   public <T> void setCurrentSubject(T subject, Class<T> subjectType) {
+    requireNonNull(subject, "subject must not be null");
+    requireNonNull(subjectType, "subjectType must not be null");
     store.put(subjectType, subject);
   }
 
   @Override
   public <T> void deleteCurrentSubject(Class<T> subjectType) {
+    requireNonNull(subjectType, "subjectType must not be null");
     store.remove(subjectType);
   }
 }

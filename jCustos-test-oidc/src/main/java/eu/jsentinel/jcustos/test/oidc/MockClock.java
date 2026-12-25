@@ -18,20 +18,27 @@ package eu.jsentinel.jcustos.test.oidc;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+
+import static java.util.Objects.requireNonNull;
 
 /**
  * A controllable clock for deterministic OIDC tests (V00.79) — a
  * {@code Supplier<Instant>} whose value only changes when the test advances it.
  * The jCustos time-dependent components (validators, pollers, caches) all take a
  * {@code Supplier<Instant>}, so {@code MockClock} drops in directly.
+ * <p>
+ * Thread-safe (ER49): {@link #advance(Duration)} is atomic, so concurrent
+ * advances from several threads add up and none is lost, and it returns
+ * the instant its own advance produced.
  */
 public final class MockClock implements Supplier<Instant> {
 
-  private volatile Instant now;
+  private final AtomicReference<Instant> now;
 
   public MockClock(Instant start) {
-    this.now = java.util.Objects.requireNonNull(start, "start");
+    this.now = new AtomicReference<>(requireNonNull(start, "start"));
   }
 
   /** A clock fixed at {@code 2026-06-27T12:00:00Z}. */
@@ -41,17 +48,21 @@ public final class MockClock implements Supplier<Instant> {
 
   @Override
   public Instant get() {
-    return now;
+    return now.get();
   }
 
-  /** Advances the clock by {@code duration} and returns the new instant. */
+  /**
+   * Advances the clock by {@code duration} and returns the new instant.
+   * The advance is atomic: concurrent calls never lose an advance, and each
+   * call returns the instant its own advance produced.
+   */
   public Instant advance(Duration duration) {
-    this.now = now.plus(java.util.Objects.requireNonNull(duration, "duration"));
-    return now;
+    requireNonNull(duration, "duration");
+    return now.updateAndGet(current -> current.plus(duration));
   }
 
   /** Sets the clock to an absolute instant. */
   public void set(Instant instant) {
-    this.now = java.util.Objects.requireNonNull(instant, "instant");
+    now.set(requireNonNull(instant, "instant"));
   }
 }
