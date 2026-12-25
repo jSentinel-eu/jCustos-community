@@ -30,17 +30,23 @@ import eu.jsentinel.jcustos.session.JCustosVersionEnforcer.EnforcementOutcome;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.ObservableJCustosVersionStore;
 import com.vaadin.flow.component.Component;
+import com.vaadin.flow.component.ComponentEventListener;
+import com.vaadin.flow.component.DetachEvent;
 import com.vaadin.flow.component.HasElement;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.UIDetachedException;
 import com.vaadin.flow.internal.CurrentInstance;
+import com.vaadin.flow.router.AfterNavigationEvent;
+import com.vaadin.flow.router.AfterNavigationListener;
 import com.vaadin.flow.router.RouteConfiguration;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.UIInitListener;
+import com.vaadin.flow.server.VaadinService;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.VaadinSessionState;
 import com.vaadin.flow.shared.Registration;
 
+import java.io.Serial;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -94,6 +100,17 @@ import static java.util.Objects.requireNonNull;
  * store of this JVM. Sessions on other nodes are refused by the per-request check on their next
  * request; see {@link ObservableJCustosVersionStore}.
  * <p>
+ * <strong>Serialisation (ER42, CWE-579).</strong> The bridge itself is not serialisable - it
+ * holds the enforcer and the tracked UIs. {@link #track(UI)} therefore attaches a small,
+ * serialisable tracker to the UI that holds the bridge only transiently, so the UI can travel
+ * with its session when the container persists or replicates it. After deserialisation the
+ * tracker finds the bridges registered through
+ * {@link #register(ServiceInitEvent, ObservableJCustosVersionStore)} on the service of the
+ * node the UI moved to, and the UI is tracked there again from its next navigation on; until
+ * then the per-request check of {@link JCustosVersionEnforcerListener} covers its session. A
+ * bridge that is not registered through {@code register(...)} does not pick up deserialised
+ * UIs.
+ * <p>
  * <strong>Registration.</strong> {@link #register(ServiceInitEvent, ObservableJCustosVersionStore)}
  * from a {@code VaadinServiceInitListener}, next to {@link JCustosVersionEnforcerListener} with
  * the same enforcer and reroute target; the starter's {@code VaadinJCustosStarter.serviceInit(...)}
@@ -142,11 +159,18 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
     requireNonNull(event, "event must not be null");
     requireNonNull(store, "store must not be null");
     store.addListener(this);
-    VersionEnforcement.markChangeBridgeRegistered(event.getSource());
-    Registration uiInit = event.getSource().addUIInitListener((UIInitListener) init -> track(init.getUI()));
-    Registration destroy = event.getSource().addServiceDestroyListener(destroyed -> store.removeListener(this));
+    VaadinService service = event.getSource();
+    VersionEnforcement.markChangeBridgeRegistered(service);
+    // ER42: deserialised UIs find the bridge of their new node here
+    VersionEnforcement.addChangeBridge(service, this);
+    Registration uiInit = service.addUIInitListener((UIInitListener) init -> track(init.getUI()));
+    Registration destroy = service.addServiceDestroyListener(destroyed -> {
+      store.removeListener(this);
+      VersionEnforcement.removeChangeBridge(service, this);
+    });
     return () -> {
       store.removeListener(this);
+      VersionEnforcement.removeChangeBridge(service, this);
       uiInit.remove();
       destroy.remove();
       keys.clear();
@@ -163,11 +187,71 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
   public void track(UI ui) {
     requireNonNull(ui, "ui must not be null");
     remember(ui);
-    Registration navigation = ui.addAfterNavigationListener(after -> remember(ui));
-    ui.addDetachListener(detach -> {
-      navigation.remove();
-      keys.remove(ui);
-    });
+    // ER42 (CWE-579): a serialisable tracker, not a lambda that captures this bridge - the UI
+    // travels with the session, the bridge cannot
+    Tracker tracker = new Tracker(this, ui);
+    tracker.navigation = ui.addAfterNavigationListener(tracker);
+    ui.addDetachListener(tracker);
+  }
+
+  /**
+   * ER42 (CWE-579): what {@link #track(UI)} attaches to the UI. The UI is serialised with the
+   * Vaadin session when the container persists or replicates it; the bridge cannot be, because
+   * it holds the enforcer and the tracked UIs. The tracker holds the bridge only transiently.
+   * After deserialisation it finds the bridges registered on the current {@code VaadinService}
+   * through {@link VersionEnforcement} and remembers the UI with each of them at its next
+   * navigation, so a version change on the new node reaches the moved UI again. Without a
+   * registered bridge it does nothing; the per-request check still covers the session.
+   */
+  static final class Tracker implements AfterNavigationListener, ComponentEventListener<DetachEvent> {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    private final UI ui;
+    private transient VaadinJCustosVersionChangeBridge bridge;
+    private Registration navigation;
+
+    Tracker(VaadinJCustosVersionChangeBridge bridge, UI ui) {
+      this.bridge = requireNonNull(bridge, "bridge must not be null");
+      this.ui = requireNonNull(ui, "ui must not be null");
+    }
+
+    @Override
+    public void afterNavigation(AfterNavigationEvent event) {
+      for (VaadinJCustosVersionChangeBridge each : bridges()) {
+        each.remember(ui);
+      }
+    }
+
+    @Override
+    public void onComponentEvent(DetachEvent event) {
+      if (navigation != null) {
+        navigation.remove();
+      }
+      for (VaadinJCustosVersionChangeBridge each : bridges()) {
+        each.keys.remove(ui);
+      }
+    }
+
+    /** The bridge of the node the UI was created on, or the registered ones after deserialisation. */
+    private List<VaadinJCustosVersionChangeBridge> bridges() {
+      VaadinJCustosVersionChangeBridge attached = bridge;
+      if (attached != null) {
+        return List.of(attached);
+      }
+      VaadinService service = VaadinService.getCurrent();
+      return service == null ? List.of() : VersionEnforcement.changeBridges(service);
+    }
+  }
+
+  /**
+   * @param ui the UI; non-null
+   * @return the subject key this bridge tracks {@code ui} with, or empty when it tracks no key
+   *     for it
+   */
+  Optional<JCustosVersionKey> trackedKey(UI ui) {
+    return Optional.ofNullable(keys.get(ui));
   }
 
   @Override

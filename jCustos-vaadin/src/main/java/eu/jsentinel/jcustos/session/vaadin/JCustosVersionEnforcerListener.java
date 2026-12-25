@@ -32,11 +32,15 @@ import com.vaadin.flow.server.UIInitListener;
 import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinRequestInterceptor;
 import com.vaadin.flow.server.VaadinResponse;
+import com.vaadin.flow.server.VaadinService;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.shared.Registration;
 
 import java.io.IOException;
+import java.io.Serial;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -92,6 +96,13 @@ import static java.util.Objects.requireNonNull;
  * {@link VersionEnforcement#markRegistered(com.vaadin.flow.server.VaadinService)}:
  * {@link #register(ServiceInitEvent)} sets that mark, and without it the login and the
  * diagnostics report the version store as not enforced (SB91).
+ *
+ * <p><strong>Serialisation (ER42, CWE-579).</strong> The listener itself is not serialisable -
+ * its enforcer is not. {@link #register(ServiceInitEvent)} therefore attaches a small,
+ * serialisable navigation check to every UI instead of the listener, and a UI serialised with
+ * its session finds the listener of the node it is deserialised on again. An application that
+ * attaches the listener itself to a UI cannot serialise that UI; it registers through
+ * {@link #register(ServiceInitEvent)} instead.
  *
  * <p><strong>Enforcer resolved per request.</strong> {@link #resolvingPerRequest} builds a
  * listener that asks a supplier for the enforcer whenever a session with a recorded snapshot
@@ -213,12 +224,67 @@ public final class JCustosVersionEnforcerListener
     requireNonNull(event, "event must not be null");
     event.addRequestHandler(this);
     event.addVaadinRequestInterceptor(this);
+    // ER42 (CWE-579): the UI holds a serialisable check, not this instance - its enforcer
+    // supplier cannot be serialised, and the UI travels with the session
+    VersionEnforcement.addListener(event.getSource(), this);
     event.getSource().addUIInitListener((UIInitListener) uiInit -> {
       UI ui = uiInit.getUI();
-      Registration registration = ui.addBeforeEnterListener(this);
+      Registration registration = ui.addBeforeEnterListener(new NavigationCheck(this));
       ui.addDetachListener(detach -> registration.remove());
     });
     VersionEnforcement.markRegistered(event.getSource());
+  }
+
+  /**
+   * ER42 (CWE-579): the navigation check that {@link #register(ServiceInitEvent)} attaches to
+   * every UI. The UI is serialised with the Vaadin session when the container persists or
+   * replicates it; the listener cannot be, because its enforcer and the supplier of the
+   * enforcer are not serialisable. The check holds the listener only transiently. After
+   * deserialisation it finds the listeners registered on the current {@code VaadinService}
+   * through {@link VersionEnforcement} and runs each of them, so the drift check on navigation
+   * stays in force on the node the session moved to. A node on which no listener is registered
+   * checks nothing - as its request handlers and interceptors do - and says so once in the log;
+   * the diagnostics report such a node as {@code vaadin/version-enforcer-missing}.
+   * <p>
+   * Carries the priority of the listener, so it still runs ahead of the
+   * {@code AuthorizationListener}.
+   */
+  @ListenerPriority(Integer.MAX_VALUE)
+  static final class NavigationCheck implements BeforeEnterListener {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    private static final AtomicBoolean NO_LISTENER_WARNED = new AtomicBoolean(false);
+
+    private transient JCustosVersionEnforcerListener listener;
+
+    NavigationCheck(JCustosVersionEnforcerListener listener) {
+      this.listener = requireNonNull(listener, "listener must not be null");
+    }
+
+    @Override
+    public void beforeEnter(BeforeEnterEvent event) {
+      JCustosVersionEnforcerListener attached = listener;
+      if (attached != null) {
+        attached.beforeEnter(event);
+        return;
+      }
+      VaadinService service = VaadinService.getCurrent();
+      List<JCustosVersionEnforcerListener> registered =
+          service == null ? List.of() : VersionEnforcement.listeners(service);
+      if (registered.isEmpty()) {
+        if (NO_LISTENER_WARNED.compareAndSet(false, true)) {
+          HasLogger.staticLogger().warn("A deserialised UI found no JCustosVersionEnforcerListener "
+              + "registered on this VaadinService - the security version is not checked on "
+              + "navigation. Register the listener with register(event) on every node.");
+        }
+        return;
+      }
+      for (JCustosVersionEnforcerListener each : registered) {
+        each.beforeEnter(event);
+      }
+    }
   }
 
   /**

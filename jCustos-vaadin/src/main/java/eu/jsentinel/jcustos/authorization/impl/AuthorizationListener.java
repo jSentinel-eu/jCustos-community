@@ -45,6 +45,8 @@ import com.vaadin.flow.router.RouterLayout;
 import com.vaadin.flow.server.*;
 import com.vaadin.flow.shared.Registration;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 import java.io.Serializable;
 import java.lang.annotation.Annotation;
@@ -101,6 +103,11 @@ import static java.util.Objects.requireNonNull;
  * working: an anonymous visitor is forwarded to the login view of the registered
  * {@link LoginListener} when the login route name does not resolve.
  * <p>
+ * <strong>Serialisation (ER42, CWE-579):</strong> the listener travels with the Vaadin session
+ * (it is registered on every UI) and survives Java serialisation: its collaborators are
+ * transient and rebuilt on deserialisation, so the listener does not keep a UI from being
+ * serialised. Session attributes are a separate matter (ER42-D2).
+ * <p>
  * Registered as a {@link VaadinServiceInitListener} via
  * {@code META-INF/services}.
  */
@@ -111,20 +118,50 @@ public class AuthorizationListener
   @Serial
   private static final long serialVersionUID = 974589421761348380L;
 
-  /** Cached scanner for restriction annotations. */
-  private final JCustosAnnotationScanner scanner = new JCustosAnnotationScanner();
+  /**
+   * Cached scanner for restriction annotations. Transient: its cache is keyed by
+   * {@link java.lang.reflect.Method}, which cannot be serialised (ER42); rebuilt on
+   * deserialisation.
+   */
+  private transient JCustosAnnotationScanner scanner;
 
   /** JS-SEC-154: resolves the restrictions of the navigation target and its layout chain. */
-  private final RouteRestrictionResolver restrictionResolver = new RouteRestrictionResolver(scanner);
+  private transient RouteRestrictionResolver restrictionResolver;
 
   /** Creates core contexts from Vaadin events. */
-  private final VaadinAccessContextFactory contextFactory = new VaadinAccessContextFactory();
+  private transient VaadinAccessContextFactory contextFactory;
 
   /** Maps core decisions back to Vaadin navigation calls. */
-  private final VaadinAccessDecisionMapper decisionMapper = new VaadinAccessDecisionMapper();
+  private transient VaadinAccessDecisionMapper decisionMapper;
 
   /** Creates a new instance. */
   public AuthorizationListener() {
+    initCollaborators();
+  }
+
+  /**
+   * ER42 (CWE-579): the listener is registered on every UI ({@code ui.addBeforeEnterListener(this)})
+   * and is therefore serialised with the Vaadin session when the container persists or
+   * replicates it. Its collaborators are stateless apart from the scanner's cache and are not
+   * serialisable; they are transient and rebuilt here, so a deserialised listener decides
+   * exactly as the original did. Until 00.87.00 serialising a UI failed with
+   * {@link java.io.NotSerializableException}.
+   *
+   * @param in the stream the listener is read from
+   * @throws IOException            if the stream cannot be read
+   * @throws ClassNotFoundException if a class of the serialised form cannot be found
+   */
+  @Serial
+  private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+    in.defaultReadObject();
+    initCollaborators();
+  }
+
+  private void initCollaborators() {
+    scanner = new JCustosAnnotationScanner();
+    restrictionResolver = new RouteRestrictionResolver(scanner);
+    contextFactory = new VaadinAccessContextFactory();
+    decisionMapper = new VaadinAccessDecisionMapper();
   }
 
   @Override

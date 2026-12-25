@@ -28,6 +28,9 @@ import com.vaadin.flow.router.BeforeEnterEvent;
 import com.vaadin.flow.router.BeforeEnterListener;
 import com.vaadin.flow.router.RouterLayout;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.Serial;
 import java.util.List;
 
 
@@ -38,6 +41,12 @@ import java.util.List;
  * Delegates authentication-phase navigation decisions to
  * {@link NavigationAccessDecisionService}, keeping this class as a thin
  * Vaadin adapter.
+ * <p>
+ * <strong>Serialisation (ER42, CWE-579):</strong> the listener is registered on every UI by
+ * {@code ApplicationServiceInitListener} and travels with the Vaadin session when the container
+ * persists or replicates it. Its collaborators are transient and rebuilt on deserialisation, so
+ * a deserialised listener decides as the original. Fields a subclass adds must be serialisable
+ * or transient as well.
  *
  * @param <U> the type that is used for the subject in the current project. It is the same as
  *            the result type of the method - public Class U  subjectType();
@@ -45,8 +54,14 @@ import java.util.List;
 public abstract class LoginListener<U>
     implements BeforeEnterListener, HasLogger {
 
-  /** Decision service for authentication-phase navigation checks. */
-  private final NavigationAccessDecisionService decisionService = new NavigationAccessDecisionService();
+  @Serial
+  private static final long serialVersionUID = 1L;
+
+  /**
+   * Decision service for authentication-phase navigation checks. Transient, as are the other
+   * collaborators: none of them is serialisable (ER42); rebuilt on deserialisation.
+   */
+  private transient NavigationAccessDecisionService decisionService;
 
   /**
    * Resolves the restrictions of a navigation - the same class the
@@ -54,14 +69,36 @@ public abstract class LoginListener<U>
    * what "restricted" means: a restriction on the target, inherited, composed, or declared
    * on a layout of the chain.
    */
-  private final RouteRestrictionResolver restrictions = new RouteRestrictionResolver();
+  private transient RouteRestrictionResolver restrictions;
 
   /** Maps authentication-phase decisions to Vaadin navigation operations. */
-  private final VaadinNavigationAccessDecisionMapper decisionMapper =
-      new VaadinNavigationAccessDecisionMapper();
+  private transient VaadinNavigationAccessDecisionMapper decisionMapper;
 
   /** Creates a new login listener. */
   protected LoginListener() {
+    initCollaborators();
+  }
+
+  /**
+   * ER42 (CWE-579): rebuilds the transient collaborators, so a listener serialised with its UI
+   * decides on the node it is deserialised on exactly as the original did. Until 00.87.00
+   * serialising a UI with the login listener failed with
+   * {@link java.io.NotSerializableException}.
+   *
+   * @param in the stream the listener is read from
+   * @throws IOException            if the stream cannot be read
+   * @throws ClassNotFoundException if a class of the serialised form cannot be found
+   */
+  @Serial
+  private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+    in.defaultReadObject();
+    initCollaborators();
+  }
+
+  private void initCollaborators() {
+    decisionService = new NavigationAccessDecisionService();
+    restrictions = new RouteRestrictionResolver();
+    decisionMapper = new VaadinNavigationAccessDecisionMapper();
   }
 
   @Override

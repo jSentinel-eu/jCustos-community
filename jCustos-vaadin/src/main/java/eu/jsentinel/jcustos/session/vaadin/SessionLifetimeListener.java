@@ -52,6 +52,9 @@ import com.vaadin.flow.shared.Registration;
 import com.vaadin.flow.shared.ui.Transport;
 
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.OptionalDataException;
 import java.io.Serial;
 import java.io.Serializable;
 import java.time.Clock;
@@ -128,6 +131,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * exception: the revocation check is skipped with a warning and the lifetime check still
  * runs (JS-SEC-131).
  *
+ * <p><strong>Serialisation (ER42, CWE-579).</strong> The listener is registered on every UI
+ * and travels with the Vaadin session when the container persists or replicates it. It
+ * survives Java serialisation with its clock: a {@code java.time} clock, fixed or system, is
+ * restored as it was; a clock that is not serialisable is replaced by
+ * {@link Clock#systemUTC()}.
+ *
  * <p>The listener is loaded via
  * {@code META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener}.
  * Demos can register it by adding the FQN to that file.
@@ -164,7 +173,11 @@ public class SessionLifetimeListener
   /** JS-SEC-155 (CWE-384): warn once when the push transport cannot rotate a session id. */
   private static final AtomicBoolean WEBSOCKET_TRANSPORT_WARNED = new AtomicBoolean(false);
 
-  private final transient Clock clock;
+  /**
+   * Transient because {@link Clock} itself is not serialisable; {@code writeObject} stores it
+   * when the concrete clock is, and {@code readObject} restores it (ER42).
+   */
+  private transient Clock clock;
 
   /** Default — uses {@link Clock#systemUTC()}. */
   public SessionLifetimeListener() {
@@ -174,6 +187,45 @@ public class SessionLifetimeListener
   /** Test seam: inject a fixed clock. */
   public SessionLifetimeListener(Clock clock) {
     this.clock = clock;
+  }
+
+  /**
+   * ER42 (CWE-579): writes the clock after the default fields when the concrete clock is
+   * serialisable - every clock of {@code java.time} is - and {@code null} otherwise.
+   *
+   * @param out the stream the listener is written to
+   * @throws IOException if the stream cannot be written
+   */
+  @Serial
+  private void writeObject(ObjectOutputStream out) throws IOException {
+    out.defaultWriteObject();
+    out.writeObject(clock instanceof Serializable ? clock : null);
+  }
+
+  /**
+   * ER42 (CWE-579): restores the clock written by {@code writeObject}. A clock that could not
+   * be written, or a stream without one, is replaced by {@link Clock#systemUTC()}. Until
+   * 00.87.00 the clock was {@code null} after deserialisation and every check failed with a
+   * {@link NullPointerException}.
+   *
+   * @param in the stream the listener is read from
+   * @throws IOException            if the stream cannot be read
+   * @throws ClassNotFoundException if the class of the stored clock cannot be found
+   */
+  @Serial
+  private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+    in.defaultReadObject();
+    Object stored = readOptionalObject(in);
+    this.clock = stored instanceof Clock restored ? restored : Clock.systemUTC();
+  }
+
+  private static Object readOptionalObject(ObjectInputStream in)
+      throws IOException, ClassNotFoundException {
+    try {
+      return in.readObject();
+    } catch (OptionalDataException endOfCustomData) {
+      return null;
+    }
   }
 
   @Override

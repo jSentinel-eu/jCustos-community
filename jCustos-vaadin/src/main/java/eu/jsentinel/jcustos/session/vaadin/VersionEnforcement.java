@@ -19,6 +19,8 @@ package eu.jsentinel.jcustos.session.vaadin;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import com.vaadin.flow.server.VaadinService;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static java.util.Objects.requireNonNull;
@@ -51,6 +53,10 @@ public final class VersionEnforcement {
 
   private final AtomicBoolean enforcerRegistered = new AtomicBoolean(false);
   private final AtomicBoolean changeBridgeRegistered = new AtomicBoolean(false);
+  private final CopyOnWriteArrayList<JCustosVersionEnforcerListener> listeners =
+      new CopyOnWriteArrayList<>();
+  private final CopyOnWriteArrayList<VaadinJCustosVersionChangeBridge> changeBridges =
+      new CopyOnWriteArrayList<>();
 
   private VersionEnforcement() {
     // one instance per service context, created by of(...)
@@ -90,6 +96,63 @@ public final class VersionEnforcement {
    */
   public static boolean isChangeBridgeRegistered(VaadinService service) {
     return of(service).changeBridgeRegistered.get();
+  }
+
+  /**
+   * ER42 (CWE-579): remembers a listener registered through
+   * {@link JCustosVersionEnforcerListener#register(com.vaadin.flow.server.ServiceInitEvent)}, so
+   * the navigation check of a deserialised UI finds it again.
+   *
+   * @param service  the service the listener was registered on; non-null
+   * @param listener the registered listener; non-null
+   */
+  static void addListener(VaadinService service, JCustosVersionEnforcerListener listener) {
+    requireNonNull(listener, "listener must not be null");
+    of(service).listeners.addIfAbsent(listener);
+  }
+
+  /**
+   * @param service the service to look at; non-null
+   * @return the listeners registered on {@code service} through
+   *     {@link JCustosVersionEnforcerListener#register(com.vaadin.flow.server.ServiceInitEvent)},
+   *     in registration order; empty when none was
+   */
+  static List<JCustosVersionEnforcerListener> listeners(VaadinService service) {
+    return List.copyOf(of(service).listeners);
+  }
+
+  /**
+   * ER42 (CWE-579): remembers a bridge registered through
+   * {@link VaadinJCustosVersionChangeBridge#register}, so the UI tracking of a deserialised UI
+   * finds it again.
+   *
+   * @param service the service the bridge was registered on; non-null
+   * @param bridge  the registered bridge; non-null
+   */
+  static void addChangeBridge(VaadinService service, VaadinJCustosVersionChangeBridge bridge) {
+    requireNonNull(bridge, "bridge must not be null");
+    of(service).changeBridges.addIfAbsent(bridge);
+  }
+
+  /**
+   * ER42: forgets a bridge whose registration was removed or whose service was destroyed.
+   *
+   * @param service the service the bridge was registered on; non-null
+   * @param bridge  the bridge; non-null
+   */
+  static void removeChangeBridge(VaadinService service, VaadinJCustosVersionChangeBridge bridge) {
+    requireNonNull(bridge, "bridge must not be null");
+    of(service).changeBridges.remove(bridge);
+  }
+
+  /**
+   * @param service the service to look at; non-null
+   * @return the bridges registered on {@code service} through
+   *     {@link VaadinJCustosVersionChangeBridge#register} and not removed since, in registration
+   *     order; empty when there is none
+   */
+  static List<VaadinJCustosVersionChangeBridge> changeBridges(VaadinService service) {
+    return List.copyOf(of(service).changeBridges);
   }
 
   private static VersionEnforcement of(VaadinService service) {

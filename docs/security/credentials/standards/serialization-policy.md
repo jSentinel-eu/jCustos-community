@@ -77,16 +77,26 @@ grep -rn 'implements Serializable | extends Serializable
         | serialVersionUID' --include='*.java'
 ```
 
-### Library modules — six ceremonial occurrences
+### Library modules — ceremonial occurrences
 
 Re-checked for 00.84.00 over every library module (`jCustos-*/src/main`):
 the four occurrences of V00.74.10 below, under their jCustos names, and two
-added in 00.84.00, both in `jCustos-identity-oidc-vaadin`.
+added in 00.84.00, both in `jCustos-identity-oidc-vaadin`. 00.86.00 added the
+step-up guards; 00.87.00 (ER42) added the serialisation hooks of
+`LoginListener` and two small per-UI helpers, the navigation check of
+`JCustosVersionEnforcerListener` and the UI tracker of
+`VaadinJCustosVersionChangeBridge`. The table also lists the UI listeners that
+are `Serializable` only by inheriting from Vaadin's listener interfaces.
 
 | File | Marker | Reason |
 |---|---|---|
-| `jSentinel-vaadin/.../AuthorizationListener.java` | `implements …, Serializable; private static final long serialVersionUID` | Listener is attached to the Vaadin session lifecycle. Vaadin's `VaadinServiceInitListener` chain demands `Serializable` because container session replication would otherwise crash. No `writeObject` / `readObject` override. |
-| `jSentinel-vaadin/.../SessionLifetimeListener.java` | `implements …, Serializable; private static final long serialVersionUID` | Same Vaadin reason. Holds only an `Instant`-based timeout snapshot — no credentials, no tokens. |
+| `jCustos-vaadin/.../AuthorizationListener.java` | `implements …, Serializable; private static final long serialVersionUID; readObject` | Listener is registered on every UI and therefore serialised with the Vaadin session when the container persists or replicates it. Since 00.87.00 (ER42) its collaborators (annotation scanner, restriction resolver, context factory, decision mapper) are `transient` and rebuilt in `readObject`; until then serialising a UI failed with `NotSerializableException`. |
+| `jCustos-vaadin/.../SessionLifetimeListener.java` | `implements …, Serializable; private static final long serialVersionUID; writeObject / readObject` | Same Vaadin reason. Holds only its `Clock` — no credentials, no tokens. Since 00.87.00 (ER42) `writeObject` stores the clock when the concrete clock is serialisable (every `java.time` clock) and `readObject` restores it, falling back to `Clock.systemUTC()`; until then the clock was `null` after deserialisation. |
+| `jCustos-vaadin/.../LoginListener.java` (abstract; the application's subclass) | `Serializable` via Vaadin's `BeforeEnterListener`; `private static final long serialVersionUID; readObject` (00.87.00) | Registered on every UI by `ApplicationServiceInitListener`. Since 00.87.00 (ER42) its collaborators (decision service, restriction resolver, decision mapper) are `transient` and rebuilt in `readObject`; until then serialising a UI with a login listener failed with `NotSerializableException` (`VaadinNavigationAccessDecisionMapper`). Fields a subclass adds must be serialisable or `transient` themselves. |
+| `jCustos-vaadin/.../JCustosVersionEnforcerListener.java`, nested `NavigationCheck` (00.87.00) | `private static final long serialVersionUID` (via Vaadin's `BeforeEnterListener`) | The per-UI navigation check that `register(ServiceInitEvent)` attaches instead of the listener, whose enforcer is not serialisable (ER42). Holds the listener only `transient`; after deserialisation it finds the listeners registered on the current `VaadinService` again. No `writeObject` / `readObject` override. |
+| `jCustos-vaadin/.../VaadinJCustosVersionChangeBridge.java`, nested `Tracker` (00.87.00) | `private static final long serialVersionUID` (via Vaadin's `AfterNavigationListener` and `ComponentEventListener`) | The per-UI tracker that `track(UI)` attaches instead of a lambda that captured the bridge, which holds the enforcer and the tracked UIs (ER42). Holds the bridge only `transient`; after deserialisation it finds the bridges registered on the current `VaadinService` and the UI is tracked again from its next navigation. No `writeObject` / `readObject` override. |
+| `jCustos-vaadin-starter/.../StepUpGuard.java` (00.86.00) | `implements …, Serializable; private static final long serialVersionUID` | Installed on a UI as before-leave, before-enter and after-navigation listener. Challenger, registrations, resolver, context factory and pending step-up are `transient`; after deserialisation the challenger registered with `installForEveryUi` on the service is used, otherwise the guard opens nothing and the `AuthorizationListener` reroutes. |
+| `jCustos-identity-oidc-vaadin/.../FederatedStepUpGuard.java` (00.86.00) | `implements …, Serializable; private static final long serialVersionUID; readObject` | Same shape as `StepUpGuard` for the federated step-up; its configuration is `transient` and taken from the service after deserialisation. |
 | `jSentinel-dx/.../JSentinelBootstrapException.java` | `private static final long serialVersionUID` | Inherits from `RuntimeException → Exception → Throwable`. `Throwable` is mandatorily `Serializable` per JLS. The `serialVersionUID` is the canonical declaration that suppresses the compiler warning. No custom serialization behaviour. |
 | `jSentinel-propagation-oidc/.../JSentinelPropagationException.java` | `private static final long serialVersionUID` | Same `Throwable` inheritance. Same canonical declaration. |
 | `jCustos-identity-oidc-vaadin/.../VaadinSessionRegistryCleanup.java` (00.84.00) | `private static final long serialVersionUID` (via Vaadin's `SessionDestroyListener`) | Vaadin lifecycle listener, Shape 1. Its only field, the `SessionRegistry`, is `transient`. No `writeObject` / `readObject` override. |
@@ -150,19 +160,41 @@ The framework's deliberately-non-`Serializable` types include:
 ### Shape 1 — Vaadin lifecycle listeners
 
 Vaadin's session model requires `Serializable` on listeners attached
-to the session lifecycle. Two framework listeners qualify:
-`AuthorizationListener` and `SessionLifetimeListener`. Both are:
+to the session lifecycle, and every listener held by a UI is serialised
+with the session when the container persists or replicates it. The jCustos
+listeners that a UI holds are `AuthorizationListener`,
+`SessionLifetimeListener`, the application's `LoginListener`, the
+`NavigationCheck` of `JCustosVersionEnforcerListener`, the `Tracker` of
+`VaadinJCustosVersionChangeBridge` and, where installed, `StepUpGuard` and
+`FederatedStepUpGuard`. All of them are:
 
-- **Effectively immutable** after construction: their fields are
-  `final`, populated from `JSentinelServiceResolver` at construction
-  time.
+- **Effectively immutable** after construction: nothing changes their
+  fields once they are built.
 - **State-free at the listener level**: they delegate to resolver
   lookups for every request, so a replicated session never carries
-  meaningful state in the listener itself.
-- **`writeObject` / `readObject`-free**: no custom serialization
-  hooks, no `serialPersistentFields`, no `readResolve` /
-  `writeReplace`. If Vaadin's container does serialize them, the
-  resulting bytes are just the field references.
+  meaningful state in the listener itself. Collaborators that cannot
+  be serialised are `transient` and rebuilt or looked up again after
+  deserialisation (ER42, 00.87.00).
+- **Minimal serialization hooks**: `AuthorizationListener` and
+  `LoginListener` only rebuild their transient collaborators in
+  `readObject`; `SessionLifetimeListener` writes and restores its clock in
+  `writeObject` / `readObject`. No `serialPersistentFields`, no
+  `readResolve` / `writeReplace`. `ListenerSerializationTest` holds a
+  real UI with the authorisation, lifetime and login listeners, the
+  version check and the bridge's tracker registered to a round trip.
+
+**What still prevents serialisation (00.87.00).** ER42 covers the
+listeners a UI holds. An application that attaches a
+`JCustosVersionEnforcerListener` itself to a UI (`ui.addBeforeEnterListener`)
+instead of registering it through `register(...)` still cannot serialise
+that UI. The values jCustos keeps as attributes of the `VaadinSession` are
+not covered: the security-version snapshot (`VaadinJCustosVersionContext.Snapshot`)
+is not `Serializable`, so a session in which a login recorded it cannot be
+persisted or replicated yet; the other session attributes (subject, token
+credential, second-factor, federated-login and assurance state) are not
+reviewed for it. Whether and how they become serialisable — including
+whether credentials may be written to a session store at all — is
+decision ER42-D2 and a separate item.
 
 A `serialVersionUID` is declared explicitly to fix the binary class
 identity. The literal value is meaningful only when the same JVM
