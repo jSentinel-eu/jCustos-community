@@ -30,6 +30,9 @@ import java.util.Objects;
  * {@code AccessDenied.reason} string, so audit consumers (Grafana,
  * SIEM) can pivot on the mechanism without regex.
  *
+ * <p>SL007 (CWE-770, CWE-779, since 00.87.00): {@code subjectId}, {@code route}
+ * and {@code reason} are bounded by {@link AuditFieldLimits#bound(String)}.
+ *
  * @param timestamp UTC creation time, never {@code null}
  * @param subjectId subject identifier, or {@code null} for anonymous
  * @param route     navigation route or REST path that triggered the
@@ -52,6 +55,8 @@ public record StepUpChallenged(
     if (method == null || method.isBlank()) {
       throw new IllegalArgumentException("method must not be blank");
     }
-    reason = reason == null ? "" : reason;
+    subjectId = AuditFieldLimits.bound(subjectId);
+    route = AuditFieldLimits.bound(route);
+    reason = reason == null ? "" : AuditFieldLimits.bound(reason);
   }
 }

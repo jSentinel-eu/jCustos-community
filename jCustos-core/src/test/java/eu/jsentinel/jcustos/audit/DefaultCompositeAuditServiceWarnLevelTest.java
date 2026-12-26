@@ -59,6 +59,19 @@ class DefaultCompositeAuditServiceWarnLevelTest {
     assertFalse(out.contains("audit/logging-sink-disabled"), out);
   }
 
+  @Test
+  @DisplayName("SL006: slf4j-simple in its default configuration writes no time, the line carries ts= itself")
+  void defaultBackendLineCarriesTheEventTime() throws Exception {
+    String out = runForked();
+
+    String auditLine = out.lines().filter(line -> line.contains("AUDIT type=RoleAssigned"))
+        .findFirst().orElseThrow(() -> new AssertionError(out));
+    assertTrue(auditLine.endsWith(" ts=" + DefaultCompositeAuditServiceWarnLevelMain.EVENT_TIME),
+        auditLine);
+    // the backend itself adds no date: the line starts with the thread name
+    assertTrue(auditLine.startsWith("[main] INFO"), auditLine);
+  }
+
   private static String runForked(String... jvmArgs) throws Exception {
     Path java = Path.of(System.getProperty("java.home"), "bin", "java");
     List<String> command = new ArrayList<>();

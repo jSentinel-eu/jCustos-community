@@ -185,7 +185,7 @@ class RememberMeReplayAuditTest {
 
     RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
     new LoggingAuditSink(logger).accept(event);
-    assertEquals("AUDIT type=SessionInvalidated subject=alice reason=RememberMeTokenReplay",
-        logger.firstMessage());
+    assertEquals("AUDIT type=SessionInvalidated subject=alice reason=RememberMeTokenReplay ts="
+        + event.timestamp(), logger.firstMessage());
   }
 }

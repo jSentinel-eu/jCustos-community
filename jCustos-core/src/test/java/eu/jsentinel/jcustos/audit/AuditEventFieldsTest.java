@@ -217,7 +217,9 @@ class AuditEventFieldsTest {
       String expected = "AUDIT type=" + event.getClass().getSimpleName()
           + AuditEventFields.of(event).fields().entrySet().stream()
           .map(field -> " " + field.getKey() + "=" + LogFieldScrubber.scrub(field.getValue()))
-          .collect(Collectors.joining());
+          .collect(Collectors.joining())
+          // SL006: the sink appends the event time after the projection
+          + " ts=" + event.timestamp();
       assertEquals(expected, log(event));
     }
   }
@@ -225,21 +227,23 @@ class AuditEventFieldsTest {
   @Test
   @DisplayName("records that used user= or username= now write subject=, other fields unchanged")
   void formerUserKeysBecomeSubject() {
+    // SL006: every line ends with the event time
+    String ts = " ts=" + T0;
     assertEquals("AUDIT type=LoginSucceeded subject=alice client=127.0.0.1 sessionRef="
-        + SessionRef.of("sid-1"), log(new LoginSucceeded(T0, ALICE, "127.0.0.1", "sid-1")));
-    assertEquals("AUDIT type=UserCreated subject=alice role=USER by=root",
+        + SessionRef.of("sid-1") + ts, log(new LoginSucceeded(T0, ALICE, "127.0.0.1", "sid-1")));
+    assertEquals("AUDIT type=UserCreated subject=alice role=USER by=root" + ts,
         log(new UserCreated(T0, ALICE, "USER", "root")));
     assertEquals("AUDIT type=BruteForceLimitReached subject=alice client=127.0.0.1 "
-            + "failedAttempts=5 lockoutSeconds=900",
+            + "failedAttempts=5 lockoutSeconds=900" + ts,
         log(new BruteForceLimitReached(T0, ALICE, "127.0.0.1", 5, Duration.ofMinutes(15))));
     assertEquals("AUDIT type=CredentialStatusChanged subject=alice from=ACTIVE to=MUST_CHANGE "
-            + "reason=INC-1",
+            + "reason=INC-1" + ts,
         log(new CredentialStatusChanged(T0, ALICE, CredentialStatus.ACTIVE,
             CredentialStatus.MUST_CHANGE, "INC-1")));
     assertEquals("AUDIT type=RateLimitExceeded subject=alice scope=subject:alice limit=5 "
-            + "windowSeconds=60 eventsInWindow=5",
+            + "windowSeconds=60 eventsInWindow=5" + ts,
         log(new RateLimitExceeded(T0, "subject:alice", ALICE, 5, Duration.ofMinutes(1), 5)));
-    assertEquals("AUDIT type=BootstrapTokenRejected reason=Expired client=127.0.0.1",
+    assertEquals("AUDIT type=BootstrapTokenRejected reason=Expired client=127.0.0.1" + ts,
         log(new BootstrapTokenRejected(T0, "Expired", "127.0.0.1")));
   }
 
@@ -251,7 +255,8 @@ class AuditEventFieldsTest {
     assertEquals(Optional.empty(), projection.principal());
     assertEquals(List.of("route", "reason"), List.copyOf(projection.fields().keySet()));
     assertFalse(AuditQuery.forSubject(ALICE).matches(anonymous));
-    assertEquals("AUDIT type=AccessDenied route=/admin reason=anonymous", log(anonymous));
+    assertEquals("AUDIT type=AccessDenied route=/admin reason=anonymous ts=" + T0,
+        log(anonymous));
     assertFalse(AuditEventFields.of(new PasswordChangeRejected(T0, ALICE,
         PasswordChangeRejected.Reason.CURRENT_PASSWORD_REJECTED)).fields().containsKey("violation"));
   }

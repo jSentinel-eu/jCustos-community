@@ -36,17 +36,23 @@ import java.util.Objects;
  * useless for taking the session over.
  *
  * <p><strong>Why the marker.</strong> The {@code sessionId} component of the audit events
- * is a plain {@code String}, and it is filled by two kinds of producers: those that pass
- * the raw identifier and leave the reduction to the sink, and those that reduce at the
- * source because the raw value must not reach any sink. Only the logging sink reduces;
- * the ring buffer, store-backed audit and the integrity chain keep what they are given,
- * so producers are expected to reduce - the REST filters, the session policy, the
- * sweeping session store, the logout service and the security-version enforcer of the
- * library do (JS-SEC-117). A sink still has to tell the two kinds apart. Without the marker it could not,
- * and {@code LoggingAuditSink} hashed a reference a second time: the log line then showed
- * a different value from the event it described. {@link #of(String)} is idempotent — a
- * value that already is a reference is returned as it is — so producer and sink can both
- * call it and every output shows the same reference for the same session.
+ * is a plain {@code String}, and a producer may hand over either the raw identifier or its
+ * reference. The producers of the library reduce at the source - the REST filters, the
+ * session policy, the sweeping session store, the logout service and the security-version
+ * enforcer (JS-SEC-117). Since 00.87.00 (SL009) every audit record with a session
+ * component reduces it in its constructor as well - {@link LoginSucceeded},
+ * {@link SessionCreated}, {@link LogoutPerformed}, {@link LogoutIncomplete},
+ * {@link SessionExpired}, {@link SessionInvalidated}, {@link SessionStale} and the
+ * {@link MultiFactorAuditEvent} records - so the ring buffer, store-backed audit and every
+ * other sink hold the reference even when an application's own producer passes the raw
+ * value; the logging sink and, since JS-SEC-160, the integrity chain of the enterprise
+ * edition reduce once more. Only a record read back from an existing store bypasses the
+ * constructor and keeps what was stored before. Every stage has to tell the two kinds apart.
+ * Without the marker it could not, and {@code LoggingAuditSink} hashed a reference a second
+ * time: the log line then showed a different value from the event it described.
+ * {@link #of(String)} is idempotent — a value that already is a reference is returned as it
+ * is — so producer, record and sink can all call it and every output shows the same
+ * reference for the same session.
  *
  * <p>Recognition is by shape. An identifier that happens to consist of the marker and
  * {@value #HEX_LENGTH} lower-case hex characters is taken for a reference and passed

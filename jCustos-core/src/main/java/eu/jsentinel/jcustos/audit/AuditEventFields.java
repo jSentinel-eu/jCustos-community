@@ -36,7 +36,9 @@ import java.util.SequencedMap;
  * <ul>
  *   <li>the principal comes first, under {@value #SUBJECT}; the other fields follow in the order
  *       the line has always used;</li>
- *   <li>the timestamp is left out, and so is every absent ({@code null}) value;</li>
+ *   <li>the timestamp is left out, and so is every absent ({@code null}) value;
+ *       {@link LoggingAuditSink} writes the timestamp itself as {@code ts=} after these fields
+ *       (SL006);</li>
  *   <li>enumerations appear by name, numbers and booleans as their decimal or literal text;</li>
  *   <li>a session id appears only as its {@link SessionRef} under {@value #SESSION_REF}
  *       (JS-SEC-079, CWE-532): the id in these events may be the live servlet session cookie,

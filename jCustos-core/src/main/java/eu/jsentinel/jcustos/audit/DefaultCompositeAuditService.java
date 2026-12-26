@@ -29,7 +29,8 @@ import java.util.List;
  * <p>
  * That logger is the only durable channel of this service: the ring buffer
  * lives in memory, keeps the latest {@value RingBufferAuditSink#DEFAULT_CAPACITY}
- * events and is gone after a restart. {@code INFO} must therefore be enabled
+ * ordinary and {@value RingBufferAuditSink#DEFAULT_PRIVILEGED_CAPACITY} privileged
+ * events (SL008) and is gone after a restart. {@code INFO} must therefore be enabled
  * for {@code eu.jsentinel.jcustos.audit} - ideally on a dedicated appender with
  * {@code additivity="false"}. With a {@code WARN} threshold the logging sink
  * reports {@code audit/logging-sink-disabled} instead of writing lines (SB67);
@@ -62,7 +63,13 @@ public final class DefaultCompositeAuditService implements JCustosAuditService {
     return delegate.query(query);
   }
 
-  /** Exposed so a Vaadin {@code /audit}-route can read the ring buffer directly. */
+  /**
+   * Exposed so a Vaadin {@code /audit}-route can read the ring buffer directly, including
+   * how many events it evicted ({@link RingBufferAuditSink#evictedCount()},
+   * {@link RingBufferAuditSink#evictedUpTo()}, SL008).
+   *
+   * @return the query-backing ring buffer
+   */
   public RingBufferAuditSink ringBuffer() {
     return delegate.ringBuffer();
   }

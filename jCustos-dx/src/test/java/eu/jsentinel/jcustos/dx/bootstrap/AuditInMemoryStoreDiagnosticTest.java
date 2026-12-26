@@ -124,11 +124,12 @@ class AuditInMemoryStoreDiagnosticTest {
   }
 
   @Test
-  @DisplayName("no finding: .ringBuffer(256) in STRICT")
+  @DisplayName("no finding: .ringBuffer(256).logging() in STRICT")
   void ringBufferIsNotReported() {
+    // SL008: a ring buffer alone is reported as audit/volatile-only, so it comes with logging
     JCustosRuntime runtime = new AuditOnlyBootstrap()
         .mode(JCustosBootstrapMode.STRICT)
-        .audit(a -> a.ringBuffer(256))
+        .audit(a -> a.ringBuffer(256).logging())
         .install();
     assertTrue(findings(runtime.warnings()).isEmpty(), runtime.warnings().toString());
   }

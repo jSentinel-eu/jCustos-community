@@ -39,6 +39,15 @@ import java.util.function.LongSupplier;
  * Queries always read from the ring buffer. Applications that need a
  * different query backend can wrap this class.
  * <p>
+ * SL008 (CWE-778, since 00.87.00): the ring buffer is no audit trail - it is
+ * in memory, and any client can fill it without signing in. Compose it with at
+ * least one durable extra sink (a {@link LoggingAuditSink} with {@code INFO}
+ * enabled, a SIEM forwarder) or use a store-backed audit service; the DX
+ * bootstrap reports a composition without one as {@code audit/volatile-only}.
+ * The buffer keeps privileged events apart from request-driven noise and counts
+ * what it evicts: {@link #ringBuffer()}{@code .evictedCount()} and
+ * {@code .evictedUpTo()} tell a view how much of the history is missing.
+ * <p>
  * SL003 (CWE-779, CWE-117, since 00.87.00): a failing sink is reported as
  * {@value SafeAuditPublisher#SINK_FAILURE_CODE} at most once per
  * {@link SafeAuditPublisher#WARNING_INTERVAL} and sink, with the number of
@@ -127,7 +136,13 @@ public final class CompositeAuditService implements JCustosAuditService, HasLogg
     return ringBuffer.query(query);
   }
 
-  /** Visible for application setup code that wants to consult the buffer directly. */
+  /**
+   * Visible for application setup code that wants to consult the buffer directly - for
+   * example its {@link RingBufferAuditSink#evictedCount()} and
+   * {@link RingBufferAuditSink#evictedUpTo()} (SL008).
+   *
+   * @return the query-backing ring buffer
+   */
   public RingBufferAuditSink ringBuffer() {
     return ringBuffer;
   }

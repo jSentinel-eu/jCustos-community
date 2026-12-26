@@ -30,7 +30,8 @@ import java.util.Objects;
  *                  tracked (e.g. {@link LogoutScope#CurrentSession} without
  *                  a known session id). JS-SEC-117 (CWE-532): producers
  *                  record the {@link SessionRef} of the identifier, never the
- *                  identifier itself
+ *                  identifier itself; since 00.87.00 the constructor reduces a
+ *                  raw value itself (SL009)
  * @param scope     scope of the logout, never {@code null}
  */
 public record LogoutPerformed(
@@ -44,5 +45,7 @@ public record LogoutPerformed(
     Objects.requireNonNull(timestamp, "timestamp");
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(scope, "scope");
+    // SL009 (JS-SEC-117): the reference only, whoever produced the event; idempotent
+    sessionId = SessionRef.ofNullable(sessionId);
   }
 }

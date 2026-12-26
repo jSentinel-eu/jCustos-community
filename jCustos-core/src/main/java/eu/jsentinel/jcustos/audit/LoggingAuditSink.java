@@ -32,7 +32,23 @@ import java.util.concurrent.atomic.AtomicLong;
  * event at {@code INFO} level. Never throws.
  * <p>
  * The line format is intentionally compact and stable so it can be
- * grepped from a deployment log: {@code AUDIT type=… field=value …}.
+ * grepped from a deployment log:
+ * {@code AUDIT type=… field=value … ts=<ISO-8601 instant> [corr=…]}.
+ * <p>
+ * SL006 (CWE-778, CWE-223, since 00.87.00): the line carries the moment the event
+ * was created, {@link AuditEvent#timestamp()} as ISO-8601 in UTC
+ * ({@link java.time.Instant#toString()}, for example {@code ts=2026-01-02T03:04:05Z}),
+ * after the fields of the record and before {@code corr=}. Until then the line
+ * relied on the logging backend for its time, and slf4j-simple in its default
+ * configuration - the backend of the demos - writes none, so the durable audit
+ * channel recorded no time at all. The fields before {@code ts=} keep their
+ * positions, and {@code corr=} stays the last field.
+ * <p>
+ * SL007 (CWE-770, CWE-779, since 00.87.00): every field is bounded to
+ * {@link AuditFieldLimits#MAX_FIELD_LENGTH} code units after scrubbing; a longer
+ * value is cut and ends with {@code ~(len=<original length>)}, so the cut is
+ * visible and the fields after it - {@code ts=} and {@code corr=} included -
+ * survive a collector that drops over-long lines.
  * <p>
  * ER34 (CWE-1041): the fields come from one projection shared with
  * {@link AuditQuery}. The account an event is about is always the first field and
@@ -95,6 +111,15 @@ public final class LoggingAuditSink implements AuditSink {
    * sink records nothing and reports {@code audit/logging-sink-disabled} instead.
    */
   public static final String AUDIT_LOGGER_NAME = "eu.jsentinel.jcustos.audit";
+
+  /**
+   * Key of the event time on every audit line (SL006): {@value}, followed by
+   * {@link AuditEvent#timestamp()} as ISO-8601 in UTC.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String TIMESTAMP_FIELD = "ts";
 
   /** Shortest interval between two {@code audit/logging-sink-disabled} warnings (SB67). */
   static final Duration DISABLED_WARNING_INTERVAL = Duration.ofMinutes(1);
@@ -238,6 +263,9 @@ public final class LoggingAuditSink implements AuditSink {
     // ER34: one projection for every record - the principal first as subject=, a session
     // only as sessionRef= (JS-SEC-079, JS-SEC-117); scrubbed here, field by field
     AuditEventFields.of(event).fields().forEach((key, value) -> appendField(sb, key, value));
+    // SL006 (CWE-778): the event's own time, so the line does not depend on the backend's
+    // pattern; after the record's fields so their positions stay as they were
+    appendField(sb, TIMESTAMP_FIELD, event.timestamp().toString());
     // R5 (JS-SEC-066): last, so the fields before it keep their positions
     appendField(sb, "corr", AuditCorrelation.current().orElse(null));
     return sb.toString();
@@ -260,7 +288,8 @@ public final class LoggingAuditSink implements AuditSink {
 
   private static void appendField(StringBuilder sb, String key, String value) {
     if (value == null) return;
-    sb.append(' ').append(key).append('=').append(scrub(value));
+    // SL007 (CWE-770, CWE-779): bounded after scrubbing, so no field can inflate the line
+    sb.append(' ').append(key).append('=').append(AuditFieldLimits.bound(scrub(value)));
   }
 
   /**

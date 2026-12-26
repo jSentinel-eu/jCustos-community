@@ -40,7 +40,8 @@ import java.util.Objects;
  * @param sessionId       the {@link SessionRef} of the session the listeners failed for, or
  *                        {@code null} when the logout carried no session id
  *                        ({@link LogoutScope#CurrentSession} without a known session id). Never
- *                        the identifier itself (JS-SEC-117, CWE-532)
+ *                        the identifier itself (JS-SEC-117, CWE-532); the
+ *                        constructor reduces a raw value itself (SL009)
  * @param scope           scope of the logout, never {@code null}
  * @param failedListeners number of listeners that threw for this session; positive
  * @since 00.87.00
@@ -62,5 +63,7 @@ public record LogoutIncomplete(
     if (failedListeners < 1) {
       throw new IllegalArgumentException("failedListeners must be positive");
     }
+    // SL009 (JS-SEC-117): the reference only, whoever produced the event; idempotent
+    sessionId = SessionRef.ofNullable(sessionId);
   }
 }

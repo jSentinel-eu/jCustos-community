@@ -74,6 +74,8 @@ public sealed interface MultiFactorAuditEvent extends AuditEvent
    * The fields of the event in a fixed order, as {@link LoggingAuditSink} writes them after
    * {@code type=}: the subject first (key {@code subject}), the timestamp left out, absent values
    * left out, enumerations by name. Keys are stable; values are not yet scrubbed for a log line.
+   * The sink writes the timestamp itself, as {@code ts=} after these fields (SL006, since
+   * 00.87.00).
    *
    * @return an unmodifiable, ordered view of the fields; never {@code null}
    */

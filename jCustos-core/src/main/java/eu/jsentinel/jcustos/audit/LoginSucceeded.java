@@ -22,11 +22,21 @@ import java.util.Objects;
 /**
  * Credentials were accepted and the subject is now authenticated.
  *
+ * <p>SL009 (JS-SEC-117, CWE-532, since 00.87.00): the constructor reduces the
+ * {@code sessionId} to its {@link SessionRef} itself, so the ring buffer, the audit
+ * store and every other sink only ever hold the reference - even when a producer
+ * passes the raw servlet session id or the bearer token. Until then the record kept
+ * what it was given. SL007 (CWE-770, since 00.87.00): {@code username} and
+ * {@code clientAddress} are bounded by {@link AuditFieldLimits#bound(String)}.
+ *
  * @param timestamp     UTC creation time, never {@code null}
  * @param username      authenticated username, never {@code null}
  * @param clientAddress remote client address, or {@code null} if unknown
- * @param sessionId     session identifier opened for the subject, or
- *                      {@code null} if no session abstraction applies
+ * @param sessionId     session opened for the subject, or {@code null} if no
+ *                      session abstraction applies. JS-SEC-117 (CWE-532):
+ *                      producers record the {@link SessionRef} of the
+ *                      identifier, never the identifier itself; a raw value is
+ *                      reduced by the constructor
  */
 public record LoginSucceeded(
     Instant timestamp,
@@ -38,5 +48,9 @@ public record LoginSucceeded(
   public LoginSucceeded {
     Objects.requireNonNull(timestamp, "timestamp");
     Objects.requireNonNull(username, "username");
+    username = AuditFieldLimits.bound(username);
+    clientAddress = AuditFieldLimits.bound(clientAddress);
+    // SL009 (JS-SEC-117): the reference only, whoever produced the event; idempotent
+    sessionId = SessionRef.ofNullable(sessionId);
   }
 }

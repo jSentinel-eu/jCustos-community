@@ -26,11 +26,15 @@ import java.time.Instant;
  */
 public final class DefaultCompositeAuditServiceWarnLevelMain {
 
+  /** Time of the published event (SL006). */
+  static final Instant EVENT_TIME = Instant.parse("2026-01-02T03:04:05Z");
+
   private DefaultCompositeAuditServiceWarnLevelMain() { }
 
   public static void main(String[] args) {
     DefaultCompositeAuditService audit = new DefaultCompositeAuditService();
-    audit.publish(new RoleAssigned(Instant.now(), "mallory", "ROLE_ADMIN", "mallory"));
+    // SL006: a fixed instant, so the parent can find it on the line
+    audit.publish(new RoleAssigned(EVENT_TIME, "mallory", "ROLE_ADMIN", "mallory"));
     System.err.flush();
     System.out.println("RESULT loggingEffective=" + audit.isLoggingEffective()
         + " ringBuffer=" + audit.ringBuffer().query(AuditQuery.all()).size()

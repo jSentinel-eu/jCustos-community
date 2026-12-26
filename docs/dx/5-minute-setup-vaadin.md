@@ -1206,7 +1206,9 @@ service), `logout/missing-service` and `vaadin/login-route-unresolved`, since
 `audit/in-memory-store-unbounded` (`.storeBacked(new InMemoryAuditEventStore())`
 without a capacity; a WARNING in PRODUCTION) and `audit/logging-sink-disabled`
 (`.audit(a -> a.logging())` while INFO is off for `eu.jsentinel.jcustos.audit` and no
-`.storeBacked(...)`; a WARNING in the other modes) —
+`.storeBacked(...)`; a WARNING in the other modes), and since 00.87.00 on
+`audit/volatile-only` (`.audit(a -> a.ringBuffer(n))` without `.logging()` or
+`.storeBacked(...)`; a WARNING in PRODUCTION) —
 clean those up before flipping the mode.
 
 Since 00.84.00 the session-management route also needs an access

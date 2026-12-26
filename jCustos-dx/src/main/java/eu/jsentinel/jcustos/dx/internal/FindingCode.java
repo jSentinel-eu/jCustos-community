@@ -178,6 +178,11 @@ public enum FindingCode {
    */
   AUDIT_LOGGING_SINK_DISABLED("audit/logging-sink-disabled", GateClass.UNSAFE,
       GateClass.ADVISORY),
+  /**
+   * SL008: a composed audit service with neither a logging sink nor a store - the in-memory
+   * ring buffer, which any client can flush, is its only record.
+   */
+  AUDIT_VOLATILE_ONLY("audit/volatile-only", GateClass.PRODUCTION_RISK),
 
   // ---- sessions ------------------------------------------------------------------------------
 

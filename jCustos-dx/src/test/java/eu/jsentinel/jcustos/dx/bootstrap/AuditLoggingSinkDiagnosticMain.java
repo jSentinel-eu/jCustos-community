@@ -56,8 +56,10 @@ public final class AuditLoggingSinkDiagnosticMain {
     lines.add(run("strict-logging-store", () -> new AuditOnlyBootstrap()
         .mode(JCustosBootstrapMode.STRICT)
         .audit(a -> a.logging().storeBacked(new InMemoryAuditEventStore(1000)))));
-    lines.add(run("strict-ringbuffer-only", () -> new AuditOnlyBootstrap()
-        .mode(JCustosBootstrapMode.STRICT)
+    // SL008: a ring buffer alone is audit/volatile-only, an ERROR in STRICT; PRODUCTION starts
+    // and shows that without a logging sink there is no audit/logging-sink-disabled finding
+    lines.add(run("production-ringbuffer-only", () -> new AuditOnlyBootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
         .audit(a -> a.ringBuffer(32))));
     lines.add(run("strict-direct-default-composite", () -> new AuditOnlyBootstrap()
         .mode(JCustosBootstrapMode.STRICT)

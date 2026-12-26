@@ -200,9 +200,10 @@ class LoggingAuditSinkTest {
     }
     sink.accept(new LoginFailed(T0, "alice", "127.0.0.1", "bad-credentials"));
 
+    // SL006: ts= sits right before corr=, which stays the last field
     assertEquals("AUDIT type=LoginFailed subject=alice client=127.0.0.1 reason=bad-credentials "
-        + "corr=req-9.a_b:c", logger.messages.get(0));
-    assertEquals("AUDIT type=LoginFailed subject=alice client=127.0.0.1 reason=bad-credentials",
-        logger.messages.get(1));
+        + "ts=" + T0 + " corr=req-9.a_b:c", logger.messages.get(0));
+    assertEquals("AUDIT type=LoginFailed subject=alice client=127.0.0.1 reason=bad-credentials "
+        + "ts=" + T0, logger.messages.get(1));
   }
 }

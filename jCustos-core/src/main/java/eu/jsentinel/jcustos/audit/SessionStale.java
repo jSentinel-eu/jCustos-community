@@ -38,9 +38,11 @@ import java.util.Objects;
  *                        JS-SEC-117 (CWE-532): producers pass a non-secret
  *                        reference; the REST filter records the
  *                        {@link SessionRef} of the token-derived
- *                        identifier, never the token
+ *                        identifier, never the token; since 00.87.00
+ *                        the constructor reduces a raw value itself (SL009)
  * @param route           navigation route / REST path that triggered
- *                        the check, or {@code null}
+ *                        the check, or {@code null}; bounded by
+ *                        {@link AuditFieldLimits#bound(String)} (SL007)
  * @param snapshotVersion value captured when the session was opened
  * @param currentVersion  subject's current security version at check
  *                        time; must differ from {@code snapshotVersion}
@@ -70,5 +72,8 @@ public record SessionStale(
       throw new IllegalArgumentException(
           "SessionStale requires snapshotVersion != currentVersion");
     }
+    // SL009 (JS-SEC-117): the reference only, whoever produced the event; idempotent
+    sessionId = SessionRef.ofNullable(sessionId);
+    route = AuditFieldLimits.bound(route);
   }
 }

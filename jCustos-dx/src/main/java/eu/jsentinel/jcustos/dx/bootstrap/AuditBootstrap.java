@@ -75,7 +75,17 @@ public interface AuditBootstrap {
    */
   AuditBootstrap logging();
 
-  /** Adds a {@code RingBufferAuditSink} with the given capacity. */
+  /**
+   * Adds a {@code RingBufferAuditSink} with the given capacity, the backend of
+   * audit queries.
+   *
+   * <p>The ring buffer is no audit trail: it is in memory, and any client can
+   * fill it without signing in. Combine it with {@link #logging()} or
+   * {@link #storeBacked(AuditEventStore)}. A ring buffer alone is reported as
+   * {@code audit/volatile-only}: a WARNING in {@code PRODUCTION}, an ERROR in
+   * {@code STRICT} (which refuses the start), nothing in the other modes (SL008,
+   * since 00.87.00).</p>
+   */
   AuditBootstrap ringBuffer(int capacity);
 
   /**

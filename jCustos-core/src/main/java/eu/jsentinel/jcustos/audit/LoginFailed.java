@@ -23,6 +23,11 @@ import java.util.Objects;
  * A login attempt was rejected — credentials wrong, account unknown, or
  * blocked by an upstream policy.
  *
+ * <p>SL007 (CWE-770, CWE-779, since 00.87.00): every text component is chosen by
+ * the client and bounded by {@link AuditFieldLimits#bound(String)}; the shipped
+ * login throttles record the user name through
+ * {@code SubjectKeyCanonicalizer.boundedForAudit} already.
+ *
  * @param timestamp     UTC creation time, never {@code null}
  * @param username      username supplied by the attempt, never {@code null}
  * @param clientAddress remote client address, or {@code null} if unknown
@@ -39,5 +44,8 @@ public record LoginFailed(
   public LoginFailed {
     Objects.requireNonNull(timestamp, "timestamp");
     Objects.requireNonNull(username, "username");
+    username = AuditFieldLimits.bound(username);
+    clientAddress = AuditFieldLimits.bound(clientAddress);
+    reason = AuditFieldLimits.bound(reason);
   }
 }

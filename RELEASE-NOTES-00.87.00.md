@@ -1099,6 +1099,41 @@ deploy.
 | Demos and skills | `demo-rest`, `demo-vaadin`, the six skill demos and the three `BootstrapWiring` templates build the service from the configuration. `FEATURES.md` gave the default lifetime as 60 minutes; it is 24 hours (`PT24H`). |
 | Tests | `BootstrapTokenLifetimeTest`: `PT15M` rejects a token one hour old as `Expired`, `PT48H` keeps and accepts one 30 hours old, start and service agree one second below and above `PT1M`, `PT15M`, `PT24H` and `PT48H`, and no main source or skill template of the repository calls the five-argument constructor. |
 
+### Every audit line carries the time of its event (SL006)
+
+| Area | Change |
+|---|---|
+| `LoggingAuditSink` (CWE-778, CWE-223), format extension | Every line carries `ts=<instant>` - `AuditEvent.timestamp()` as ISO-8601 in UTC, for example `ts=2026-01-02T03:04:05Z` - after the fields of the record and before `corr=`; the key is `LoggingAuditSink.TIMESTAMP_FIELD` (new, experimental). Until now the line relied on the logging backend for its time, and slf4j-simple in its default configuration - the backend of every demo - writes none, so the durable audit channel recorded no time at all. The fields before `ts=` keep their positions and `corr=` stays the last field, so evaluations that split the line into `key=value` pairs or read `corr=` at the end keep working. `MultiFactorAuditEvent.auditFields()` still leaves the timestamp out; the sink writes it. |
+| Documentation | The Javadoc of the sink and of the projection, `FEATURES.md` and the README name the field; the README recommends `org.slf4j.simpleLogger.showDateTime=true` or a Logback pattern with `%d` for the time of logging as well. |
+| Tests | `LoggingAuditSinkTimestampTest`: every permitted record - the classic ones and the `MultiFactorAuditEvent` group - writes `ts=` exactly once with its own timestamp, immediately before `corr=`, and the rest of the line is the former one; fractional seconds are kept. `DefaultCompositeAuditServiceWarnLevelTest` forks a JVM with slf4j-simple in its default configuration: the backend writes no date, and the `RoleAssigned` line ends with the fixed instant of the event. The exact-line expectations of `AuditEventFieldsTest`, `LoggingAuditSinkTest` and `RememberMeReplayAuditTest` now include the field. |
+
+### Audit fields a client chooses are bounded (SL007, decision SL007-D1)
+
+| Area | Change |
+|---|---|
+| `AuditFieldLimits` (new, experimental, CWE-770, CWE-779) | `MAX_FIELD_LENGTH` (1024 code units) and `bound(String)`: a longer value becomes its start followed by `~(len=<original length>)`, 1024 code units in all, without splitting a surrogate pair; a value within the bound is returned as it is. Bounding is idempotent. |
+| Records a client fills without signing in, behaviour change | The compact constructors of `LoginSucceeded`, `LoginFailed`, `BruteForceLimitReached`, `AccessGranted`, `AccessDenied`, `StepUpChallenged` and `SessionStale` bound their text components (user name, client address, subject, route, reason). The ring buffer, the audit store, the integrity chain and every other sink therefore hold the bounded value, whoever produced the event (SL007-D1, option a). Until now only the login throttles (SL015) and the password paths (SB23) bounded at the source; the route of `AccessGranted`/`AccessDenied` - the request path a client chose - and records an application produces itself were kept at any length. 1024 lies above the 256 characters the login throttles accept, so no user name they count is changed. |
+| `LoggingAuditSink`, fallback | Every field is bounded the same way after scrubbing, so no record can inflate the line and the fields behind an over-long one - `ts=` and `corr=` included - survive a collector that drops long lines. |
+| Tests | `AuditFieldLimitsTest`: the rules of `bound`, every bounded record component, the counter-check that a short value is the same instance, a 2 MB user name through a real `CompositeAuditService` with ring buffer and logging sink (a line under 4 KB that ends with `client=`, `reason=`, `ts=` and `corr=`; the held `LoginFailed` bounded), a 100 KB route in the `InMemoryAuditEventStore` behind `StoreBackedJCustosAuditService`, and the sink fallback for a record without a bound of its own. `RestAuditRouteBoundTest` (`jCustos-rest`): an anonymous request with a 100 KB path through the real `RestAuthenticationFilter` - the `AccessDenied` in the ring buffer and in the store carries the bounded route; an ordinary path is kept. |
+
+### The ring buffer keeps administrative events and counts what it evicts (SL008, decision SL008-D1)
+
+| Area | Change |
+|---|---|
+| `RingBufferAuditSink` (CWE-778, CWE-770), behaviour change | Administrative changes - `RoleAssigned`, `RoleRevoked`, `UserCreated`, `UserDeleted`, `BootstrapAdminCreated`, `BootstrapStateReset` and `CredentialStatusChanged` (`isPrivileged(...)`, new) - are kept in a buffer of their own, `DEFAULT_PRIVILEGED_CAPACITY` (256) slots by default, `RingBufferAuditSink(capacity, privilegedCapacity)` (new); request-driven events can no longer push them out. `query()` merges both buffers in the order the events arrived, oldest first, as before; `size()` counts both. `SessionInvalidated` stays in the general buffer, because every sign-in rotates the session (SL008-D1, option a). Until now 256 refused logins removed an earlier `RoleAssigned` from the audit view without a trace. |
+| Eviction counters (new, experimental) | `evictedCount()` and `evictedUpTo()` (the latest event time among the evicted events) tell a view how much of the history is missing; `clear()` resets them. The first eviction, and from then on at most one a minute, is logged at WARN as `audit/ring-buffer-evicting` (`EVICTING_CODE`), with counts only and no field value. `CompositeAuditService.ringBuffer()` and `DefaultCompositeAuditService.ringBuffer()` give access to them. |
+| DX bootstrap: `audit/volatile-only` (new finding) | A composed audit service with neither `.logging()` nor `.storeBacked(...)` - `.audit(a -> a.ringBuffer(n))` alone - is reported: a WARNING in `PRODUCTION`, an ERROR in `STRICT`, nothing in the development modes. The remedies of `audit/noop-fallback` and `audit/missing-service` no longer offer `.ringBuffer(n)` on its own. |
+| Not part of this change | The DX option `.ringBuffer(n, adminCapacity)` proposed by the finding; the constructor covers the need, and the DX option can follow. |
+| Tests | `RingBufferAuditSinkEvictionTest`: one `RoleAssigned` and then 10 000 `LoginFailed` - the `RoleAssigned` is still found by `query`, `evictedCount()` and `evictedUpTo()` are exact; arrival order across both buffers, independent eviction, the classification, `clear()`, one throttled WARN line without user name or address and a second after the interval, and the counter through `DefaultCompositeAuditService`. `AuditVolatileOnlyDiagnosticTest` (`jCustos-dx`): WARNING in PRODUCTION, ERROR and refused start in STRICT, no finding with `.logging()` or a bounded store or in DEVELOPMENT, and the two remedy texts. `AuditInMemoryStoreDiagnosticTest` composes its ring buffer with `.logging()`. |
+
+### Session audit records reduce a raw session id themselves (SL009)
+
+| Area | Change |
+|---|---|
+| `LoginSucceeded`, `SessionCreated`, `LogoutPerformed`, `LogoutIncomplete`, `SessionExpired`, `SessionInvalidated`, `SessionStale` (JS-SEC-117, CWE-532, CWE-522), behaviour change | The compact constructor stores `SessionRef.ofNullable(sessionId)`: `sessionId()` is always a reference, also when an application's own producer - typically its `AuthenticationService` - passes the servlet session id or a bearer token. Until now the records kept what they were given; only the logging sink and the integrity chain reduced, and the ring buffer, the audit store and every other sink held the raw credential. `SessionRef.of` is idempotent, so producers that already reduce are unaffected; the producers shipped with the library, the demos and the skill templates all did. |
+| Javadoc | `LoginSucceeded` no longer asks for "the session identifier opened for the subject" but, like the other records, for its `SessionRef`, and says that the constructor reduces a raw value. The class Javadoc of `SessionRef` states that the records reduce and that the integrity chain has done so since JS-SEC-160. |
+| Tests | `SessionIdReductionTest`: each of the seven records maps a raw synthetic id to `SessionRef.of(raw)` and keeps a reference and `null` unchanged; an architecture check rebuilds every permitted `AuditEvent` record with a `sessionId` or `sessionRef` component through its canonical constructor with a raw value and fails for any record that keeps it; end to end, a `LoginSucceeded` with a raw id shows the same reference in the ring buffer, the `InMemoryAuditEventStore` and the audit line, and the raw value nowhere. `EclipseStoreAuditSessionRefTest` (`jCustos-persistence-eclipsestore`): the same record through the real store-backed service into the Eclipse-Store audit store carries the reference after a restart. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1217,6 +1252,8 @@ maintainer's confirmation:
 | SL058-D1 (`aa2b6140`) | How are durations beyond the time line, such as `ChronoUnit.FOREVER`, handled? | (a) Core compares without overflow, such a value never ends; the DX bootstrap refuses it as `sessions/invalid-timeout` |
 | SL001-D1 (`85ba2d8c`) | Which audit event records a set-up rejected after a valid token? | (a) The new event `BootstrapSetupRejected` (`reason`, `clientAddress`) |
 | SL002-D1 (`daf3bbf8`) | How is the removal of a stale bootstrap token at the start audited? | (a) The new event `BootstrapTokenDiscarded` (`reason` `StaleAfterSetup`) plus the WARN `bootstrap/stale-token-removed` |
+| SL007-D1 (`cc2b4a71`) | Where and how far are over-long audit fields bounded? | (a) In the constructors of the records a client fills and, as a fallback, in `LoggingAuditSink`; one bound of 1024 characters with a length marker |
+| SL008-D1 (`9d86e7a5`) | How does the ring buffer protect administrative events, and how strict is `audit/volatile-only`? | (a) A separate buffer for administrative changes without `SessionInvalidated`, 256 slots by default, merged in arrival order; `audit/volatile-only` WARNING in PRODUCTION, ERROR in STRICT |
 
 ## Upgrading
 
@@ -2156,3 +2193,29 @@ deploying, check:
   removal; use `new InitialAdminBootstrapService(state, tokens, admins, hashing, policy, config)`
   (optionally with a `Clock`, which then also goes to
   `BootstrapStartup.initializeIfRequired(..., config, clock)`).
+- **Audit lines carry `ts=` (SL006), format extension.** Every `LoggingAuditSink` line has the
+  field `ts=<ISO-8601 instant>` right before `corr=` (or at the end outside a request). Parsers
+  that split the line into `key=value` pairs need no change; a parser that expected the record's
+  last field at the end of a line without `corr=` now finds `ts=` there.
+- **Audit fields are bounded (SL007, decision SL007-D1), behaviour change.** A text component of
+  `LoginSucceeded`, `LoginFailed`, `BruteForceLimitReached`, `AccessGranted`, `AccessDenied`,
+  `StepUpChallenged` or `SessionStale` longer than 1024 characters is stored cut, ending with
+  `~(len=<original length>)`, and every field of an audit line is cut the same way. Evaluations
+  that rely on complete values beyond 1024 characters - request paths in particular - must
+  allow for the marker. Records read back from an existing store keep what was stored.
+- **The ring buffer keeps administrative events apart (SL008, decision SL008-D1), behaviour
+  change.** `query()` on a `RingBufferAuditSink`, a `CompositeAuditService` or a
+  `DefaultCompositeAuditService` can now return up to `capacity() + privilegedCapacity()` events;
+  code that assumed at most `capacity()` uses `size()`. Expect the WARN line
+  `audit/ring-buffer-evicting` once the buffer is full.
+- **`.audit(a -> a.ringBuffer(n))` alone is reported (SL008), STRICT refuses the start.** Add a
+  durable sink: `.audit(a -> a.ringBuffer(n).logging())` (with INFO enabled for
+  `eu.jsentinel.jcustos.audit`) or `.storeBacked(...)`. PRODUCTION reports a WARNING
+  `audit/volatile-only`.
+- **`sessionId()` of the session audit records is always a reference (SL009), behaviour change.**
+  `LoginSucceeded`, `SessionCreated`, `LogoutPerformed`, `LogoutIncomplete`, `SessionExpired`,
+  `SessionInvalidated` and `SessionStale` reduce a raw id in their constructor. Code that compares
+  the component with a raw session id compares with `SessionRef.of(id)` instead. Records read back
+  from an existing audit store (Eclipse-Store bypasses the constructor) keep their former content:
+  entries written before 00.87.00 by a producer that passed raw ids may still hold them; purge
+  them with `purgeOlderThan` once their retention has passed, or export and re-import the store.

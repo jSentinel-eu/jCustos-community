@@ -28,7 +28,8 @@ import java.util.Objects;
  * @param sessionId session identifier, or {@code null} if not tracked.
  *                  JS-SEC-117 (CWE-532): producers record the
  *                  {@link SessionRef} of the identifier, never the identifier
- *                  itself
+ *                  itself; since 00.87.00 the constructor reduces a raw
+ *                  value itself (SL009)
  * @param reason    short reason key (e.g. {@code "RotationAfterLogin"},
  *                  {@code "RoleChange"}), never {@code null}
  */
@@ -43,5 +44,7 @@ public record SessionInvalidated(
     Objects.requireNonNull(timestamp, "timestamp");
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(reason, "reason");
+    // SL009 (JS-SEC-117): the reference only, whoever produced the event; idempotent
+    sessionId = SessionRef.ofNullable(sessionId);
   }
 }

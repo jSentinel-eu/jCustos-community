@@ -50,7 +50,7 @@ class AuditLoggingSinkDiagnosticTest {
     assertCase(out, "strict-logging", false, "audit/logging-sink-disabled:ERROR");
     assertCase(out, "production-logging", true, "audit/logging-sink-disabled:WARNING");
     assertCase(out, "strict-logging-store", true, "audit/logging-sink-disabled:WARNING");
-    assertCase(out, "strict-ringbuffer-only", true, "");
+    assertCase(out, "production-ringbuffer-only", true, "");
     assertCase(out, "strict-direct-default-composite", false, "audit/logging-sink-disabled:ERROR");
     assertCase(out, "strict-registered-default-composite", false,
         "audit/logging-sink-disabled:ERROR");
@@ -71,7 +71,7 @@ class AuditLoggingSinkDiagnosticTest {
     assertCase(out, "strict-logging", true, "");
     assertCase(out, "production-logging", true, "");
     assertCase(out, "strict-logging-store", true, "");
-    assertCase(out, "strict-ringbuffer-only", true, "");
+    assertCase(out, "production-ringbuffer-only", true, "");
     assertCase(out, "strict-direct-default-composite", true, "");
     assertCase(out, "strict-registered-default-composite", true, "");
     assertCase(out, "strict-registered-default-composite-credential-events", true, "");

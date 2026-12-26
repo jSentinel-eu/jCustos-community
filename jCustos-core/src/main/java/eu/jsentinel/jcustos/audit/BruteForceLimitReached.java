@@ -25,6 +25,9 @@ import java.util.Objects;
  * failure threshold. Subsequent attempts will be rejected until the
  * lockout elapses.
  *
+ * <p>SL007 (CWE-770, CWE-779, since 00.87.00): {@code username} and
+ * {@code clientAddress} are bounded by {@link AuditFieldLimits#bound(String)}.
+ *
  * @param timestamp        UTC creation time, never {@code null}
  * @param username         username under lockout, never {@code null}
  * @param clientAddress    remote client address, or {@code null}
@@ -43,5 +46,7 @@ public record BruteForceLimitReached(
     Objects.requireNonNull(timestamp, "timestamp");
     Objects.requireNonNull(username, "username");
     Objects.requireNonNull(lockoutDuration, "lockoutDuration");
+    username = AuditFieldLimits.bound(username);
+    clientAddress = AuditFieldLimits.bound(clientAddress);
   }
 }

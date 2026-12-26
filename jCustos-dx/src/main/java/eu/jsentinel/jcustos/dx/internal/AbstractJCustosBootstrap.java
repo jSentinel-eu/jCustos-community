@@ -1208,8 +1208,9 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       if (registered.isEmpty()) {
         report(warnings, FindingCode.AUDIT_NOOP_FALLBACK,
             "No JCustosAuditService is configured; security events are discarded.",
-            "Call .audit(a -> a.logging()) (or .ringBuffer(n), .storeBacked(...)) or register a "
-                + "JCustosAuditService via META-INF/services.");
+            "Call .audit(a -> a.logging()) (or .storeBacked(...); .ringBuffer(n) only together "
+                + "with .logging() or .storeBacked(...)) or register a JCustosAuditService via "
+                + "META-INF/services.");
       }
       // SB67 (CWE-778): a DefaultCompositeAuditService from META-INF/services whose
       // logging sink writes nothing keeps events in the ring buffer only.
@@ -1255,7 +1256,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (!audit.hasAnySelection()) {
       report(warnings, FindingCode.AUDIT_MISSING_SERVICE,
           ".audit(...) was called without a selection method.",
-          "Choose one of .securityAuditService(...), .storeBacked(...), .logging(), .ringBuffer(n).");
+          "Choose one of .securityAuditService(...), .storeBacked(...), .logging(); add "
+              + ".ringBuffer(n) only together with .logging() or .storeBacked(...).");
       return;
     }
 
@@ -1299,6 +1301,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       finalService = buildComposedAuditService(audit, loggingSink);
       source = ServiceSource.COMPOSED.value();
       reportIneffectiveLoggingSink(loggingSink, audit.storeBackedRequested(), warnings);
+      reportVolatileOnlyAudit(loggingSink, audit.storeBackedRequested(), warnings);
     }
 
     JCustosServiceResolver.setJCustosAuditService(finalService);
@@ -1330,6 +1333,33 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
             + "an unauthenticated client can exhaust memory.",
         "Use a persistent AuditEventStore with a scheduled purgeOlderThan, or construct "
             + "InMemoryAuditEventStore with an explicit capacity.");
+  }
+
+  /**
+   * SL008 (CWE-778, CWE-770, since 00.87.00): a composed audit service with neither a
+   * logging sink nor a store - {@code .audit(a -> a.ringBuffer(n))} alone - keeps events in
+   * the in-memory ring buffer only. Any client can flush it without signing in, and nothing
+   * survives a restart. Reported as {@code audit/volatile-only} - a WARNING in
+   * {@code PRODUCTION}, an ERROR in {@code STRICT}, nothing in the other modes. The finding
+   * does not stop the registration; {@code STRICT} fails at the error gate. Until 00.87.00
+   * no finding named this composition, and the remedy of {@code audit/noop-fallback}
+   * recommended {@code .ringBuffer(n)} as an alternative to {@code .logging()}.
+   *
+   * @param loggingSink the logging sink in effect, or {@code null} for none
+   * @param storeBacked whether a store-backed audit service records the events
+   * @param warnings    the running finding list to append to
+   */
+  private void reportVolatileOnlyAudit(LoggingAuditSink loggingSink, boolean storeBacked,
+                                       List<JCustosBootstrapWarning> warnings) {
+    if (loggingSink != null || storeBacked) {
+      return;
+    }
+    // PRODUCTION_RISK: nothing in the development modes
+    report(warnings, FindingCode.AUDIT_VOLATILE_ONLY,
+        "The audit service keeps events in the in-memory ring buffer only; any client can "
+            + "flush it without signing in, and nothing survives a restart.",
+        "Add .logging() (with INFO enabled for " + LoggingAuditSink.AUDIT_LOGGER_NAME
+            + ") or .storeBacked(...): .audit(a -> a.ringBuffer(n).logging()).");
   }
 
   /**
