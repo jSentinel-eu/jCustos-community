@@ -2112,13 +2112,15 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     if (cred.passwordChangeService() != null) {
       reportRecordedNotWired(FindingCode.CREDENTIAL_CHANGE_RECORDED_NOT_WIRED,
           ".passwordChange(...)", cred.passwordChangeService().getClass(),
-          "Expose the service through your application's wiring; drop the call if nothing reads it.",
+          "Expose the service through your application's wiring and throttle it with "
+              + "withAbuseDetection(...) (SL046); drop the call if nothing reads it.",
           warnings);
     }
     if (cred.passwordResetService() != null) {
       reportRecordedNotWired(FindingCode.CREDENTIAL_RESET_RECORDED_NOT_WIRED,
           ".passwordReset(...)", cred.passwordResetService().getClass(),
-          "Expose the service through your application's wiring; drop the call if nothing reads it.",
+          "Expose the service through your application's wiring and throttle it with "
+              + "withAbuseDetection(...) (SL046); drop the call if nothing reads it.",
           warnings);
     }
 

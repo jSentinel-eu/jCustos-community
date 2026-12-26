@@ -227,7 +227,7 @@ class CredentialRotationProofTest {
             SecretValue.ofString(LEAKED), SecretValue.ofString(FRESH))));
     assertTrue(kit.passwordIs("alice", LEAKED));
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString(FRESH)), "the link still works");
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }
@@ -244,7 +244,7 @@ class CredentialRotationProofTest {
     assertEquals(CredentialStatus.MUST_CHANGE, kit.status("alice"), "the request moves nothing");
     kit.clock.advance(Duration.ofSeconds(5));
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString(FRESH)));
 
     CredentialRecord after = alice(kit);
@@ -277,7 +277,7 @@ class CredentialRotationProofTest {
         reset.issue("alice", TTL)).token().encode();
     kit.clock.advance(Duration.ofSeconds(5));
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString(FRESH)));
 
     CredentialRecord after = alice(kit);
@@ -297,7 +297,7 @@ class CredentialRotationProofTest {
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"));
     assertTrue(alice(kit).secretRotationRequired());
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString(FRESH)));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }
@@ -464,7 +464,7 @@ class CredentialRotationProofTest {
     PasswordResetService reset = resetService(kit, store);
     String link = assertInstanceOf(ResetTokenCreationResult.Created.class,
         reset.issue("alice", TTL)).token().encode();
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString(FRESH)));
     assertEquals(CredentialStatus.ACTIVE, store.findByUsername("alice").orElseThrow().status());
   }
@@ -501,7 +501,7 @@ class CredentialRotationProofTest {
     String link = assertInstanceOf(ResetTokenCreationResult.Created.class,
         reset.issue("alice", TTL)).token().encode();
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString(FRESH)), "no exception reaches the user");
 
     assertTrue(kit.passwordIs("alice", FRESH));

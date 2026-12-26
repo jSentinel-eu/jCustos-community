@@ -260,7 +260,7 @@ class PasswordResetServiceTest {
     assertEquals(CredentialStatus.MUST_CHANGE,
         f.credentials.findByUsername("alice").orElseThrow().status());
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         f.service.consume(wire, SecretValue.ofString("new-password-22")));
 
     assertEquals(CredentialStatus.ACTIVE,
@@ -278,7 +278,7 @@ class PasswordResetServiceTest {
     String wire = created.token().encode();
     PasswordResetConsumeResult result = f.service.consume(
         wire, SecretValue.ofString("new-password-22"));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE, result);
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class, result);
 
     CredentialRecord stored = f.credentials.findByUsername("alice").orElseThrow();
     assertNotEquals(oldEncoded, stored.encodedHash());
@@ -294,7 +294,7 @@ class PasswordResetServiceTest {
         f.service.issue("alice", TTL);
     String wire = created.token().encode();
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         f.service.consume(wire, SecretValue.ofString("new-password-22")));
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
         f.service.consume(wire, SecretValue.ofString("another-password-22")));
@@ -414,7 +414,7 @@ class PasswordResetServiceTest {
     assertEquals(before.encodedHash(), after.encodedHash(), "nothing may be written");
     assertEquals(before.version(), after.version());
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         f.service.consume(wire, SecretValue.ofString("Rotated-Password-2")));
     CredentialRecord rotated = f.credentials.findByUsername("carol").orElseThrow();
     assertEquals(CredentialStatus.ACTIVE, rotated.status());
@@ -470,7 +470,7 @@ class PasswordResetServiceTest {
     assertEquals(CredentialStatus.MUST_CHANGE, after.status());
     assertEquals(initial, after.encodedHash());
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         f.service.consume(wire, SecretValue.ofString("Chosen-Password-2")));
     assertEquals(CredentialStatus.ACTIVE,
         f.credentials.findByUsername("bob").orElseThrow().status());

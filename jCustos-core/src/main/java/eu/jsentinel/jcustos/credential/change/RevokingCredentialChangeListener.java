@@ -412,7 +412,7 @@ public final class RevokingCredentialChangeListener
       // JS-SEC-128, SB08: the change is already stored. Report the artefact class
       // that survived instead of hiding it behind the first failure.
       logger().warn("credential/change-revocation-failed: step {} failed for user '{}': {}",
-          step, LogFieldScrubber.scrub(username), failure.toString());
+          step, LogFieldScrubber.scrub(username), LogFieldScrubber.scrubCause(failure));
       return false;
     }
   }

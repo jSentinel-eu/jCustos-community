@@ -107,6 +107,21 @@ public final class LogFieldScrubber {
   }
 
   /**
+   * {@link #scrubMessage(String)} of {@link Throwable#toString()} - the exception class and its
+   * message - for the cause of a failure that a log line reports (SL052, CWE-117). The message of
+   * an exception thrown by a listener, a store or an audit sink is foreign text and may carry
+   * input of an attacker, such as a user name with a line break.
+   *
+   * @param failure the caught exception (may be {@code null})
+   * @return the exception as a single line; {@code null} for {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static String scrubCause(Throwable failure) {
+    return failure == null ? null : scrubMessage(failure.toString());
+  }
+
+  /**
    * Tells whether a code point must never reach a line-oriented log or export record unescaped,
    * independently of the field delimiter in use: ISO control characters, every Unicode white-space
    * or space character other than the plain {@code 0x20} space, line and paragraph separators,

@@ -131,7 +131,7 @@ class PasswordChangeVerificationUnavailableTest {
           changeService().change(command("correct horse battery", "alices second password")));
     }
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString("password from the link")));
   }
 

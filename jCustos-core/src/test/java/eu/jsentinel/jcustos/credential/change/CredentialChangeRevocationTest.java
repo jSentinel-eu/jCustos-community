@@ -135,7 +135,7 @@ class CredentialChangeRevocationTest {
     assertSame(PasswordChangeResult.CurrentPasswordRejected.INSTANCE,
         change.change(change("bob", "not bobs password", "bobs second password")));
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString("bobs reset password")),
         "someone guessing the current password must not be able to kill the owner's link");
   }
@@ -150,7 +150,7 @@ class CredentialChangeRevocationTest {
 
     changeService(kit).change(change("bob", "bobs first password", "bobs second password"));
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString("bobs reset password")),
         "the optional collaborator is additive; nobody is rewired silently");
   }
@@ -197,7 +197,7 @@ class CredentialChangeRevocationTest {
         "requesting a link revokes nothing — the request is unauthenticated");
     assertTrue(artefacts.rememberMe.validate(cookie).isPresent());
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString("bobs reset password")));
 
     assertEquals(new JCustosVersion(1), artefacts.version(BOB));

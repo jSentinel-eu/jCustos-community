@@ -26,7 +26,7 @@ Status legend identical to `asvs-v2-mapping.md`.
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
 | PWH-B1 | `PasswordInputPolicy` (length + violations)       | ✅ | `credential.input.PasswordInputPolicy/Validator`          | `PasswordInputValidatorTest`                         | ASVS 2.1.1 / 2.1.2    | CWE-521   |
-| PWH-B2 | Context-aware password policy                     | ✅ | `credential.input.ContextAwarePasswordValidator`          | `ContextAwarePasswordValidatorTest`                  | ASVS 2.1.x            | CWE-521   |
+| PWH-B2 | Context-aware password policy                     | ✅ | `credential.input.ContextAwarePasswordValidator`; wired into change and reset via `withContextAwareValidation` (SL043, 00.87.00) | `ContextAwarePasswordValidatorTest`, `PasswordChangeHistoryTest`, `PasswordResetHistoryTest` | ASVS 2.1.x            | CWE-521   |
 
 ## C — Lifecycle and recovery
 
@@ -71,7 +71,7 @@ Status legend identical to `asvs-v2-mapping.md`.
 
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
-| PWH-G1 | `PasswordHistoryService` + store SPI              | ✅ | `credential.history.*`                                     | `PasswordHistoryServiceTest`                         | ASVS 2.2.3            | CWE-262   |
+| PWH-G1 | `PasswordHistoryService` + store SPI              | ✅ | `credential.history.*`; wired into change and reset via `withPasswordHistory`, checked after the current password is proven (SL043, 00.87.00) | `PasswordHistoryServiceTest`, `PasswordChangeHistoryTest`, `PasswordResetHistoryTest` | ASVS 2.2.3            | CWE-262   |
 
 ## J — Trust / supply chain (docs only)
 

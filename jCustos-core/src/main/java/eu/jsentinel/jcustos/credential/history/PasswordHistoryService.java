@@ -34,9 +34,22 @@ import java.util.Objects;
 /**
  * Coordinates the optional password-history check.
  *
- * <p>Adapters call {@link #check(String, SecretValue, PasswordHistoryPolicy)}
- * (or the older {@link #evaluate(String, SecretValue, PasswordHistoryPolicy)})
- * with the candidate password <em>before</em> persisting the new hash.
+ * <p><strong>Wiring (SL043, since 00.87.00).</strong> The supported route is
+ * {@code PasswordChangeService.withPasswordHistory(...)} and
+ * {@code PasswordResetService.withPasswordHistory(...)}: both services check
+ * the candidate at the right point and record the new envelope after the
+ * write. Calling {@link #check(String, SecretValue, PasswordHistoryPolicy)}
+ * by hand in front of {@code PasswordChangeService#change} is unsafe: the
+ * check would answer "reused" before the current password is proven and so
+ * let anyone holding a session test which passwords the account used before
+ * (CWE-203), and every retained entry would cost a KDF run on an unproven
+ * request. Adapters that wire the check themselves call it only after the
+ * user has proven the current password (or holds a valid reset link) and
+ * before persisting the new hash.</p>
+ *
+ * <p>{@link #check(String, SecretValue, PasswordHistoryPolicy)} (or the older
+ * {@link #evaluate(String, SecretValue, PasswordHistoryPolicy)}) takes the
+ * candidate password.
  * If the policy is disabled the service reports "not reused" without
  * touching the store. If enabled it verifies the candidate against each
  * retained verifier through the same {@link PasswordHashingService} used for
@@ -60,7 +73,8 @@ import java.util.Objects;
  * place; history entries are never rehashed, so this can recur for the same
  * entry.</p>
  *
- * <p>After a successful change adapters call
+ * <p>After a successful change the wired services - or adapters that wire
+ * the check themselves - call
  * {@link #recordNew(String, String, Instant, PasswordHistoryPolicy)}
  * with the freshly produced envelope and the active retention
  * setting. The store enforces the cap via

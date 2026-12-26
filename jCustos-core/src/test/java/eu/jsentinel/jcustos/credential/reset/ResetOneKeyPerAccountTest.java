@@ -91,7 +91,7 @@ class ResetOneKeyPerAccountTest {
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
         reset.consume(older, secret("password from the older link")),
         "the older link must be dead although it was requested under another spelling");
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(newer, secret("password from the newer link")));
     assertTrue(kit.passwordIs("alice", "password from the newer link"));
   }

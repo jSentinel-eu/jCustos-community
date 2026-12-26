@@ -265,7 +265,7 @@ class CredentialLifecycleServiceRevocationTest {
 
       lifecycle.transition(ALICE, CredentialStatus.ACTIVE, CredentialStatus.LOCKED, "throttle");
 
-      assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+      assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
           reset.consume(link, SecretValue.ofString("a fresh password for alice")));
     }
 
@@ -288,7 +288,7 @@ class CredentialLifecycleServiceRevocationTest {
       // request; here the operator does it, and the link still resets the password
       lifecycle.transition(ALICE, CredentialStatus.COMPROMISED, CredentialStatus.RESET_PENDING,
           "operator");
-      assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+      assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
           reset.consume(link, SecretValue.ofString("a fresh password for alice")));
     }
 
@@ -321,7 +321,7 @@ class CredentialLifecycleServiceRevocationTest {
 
       String fresh = link(reset, ALICE);
       assertEquals(CredentialStatus.RESET_PENDING, kit.status(ALICE));
-      assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+      assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
           reset.consume(fresh, SecretValue.ofString("a fresh password for alice")));
       assertTrue(kit.passwordIs(ALICE, "a fresh password for alice"));
     }
@@ -338,7 +338,7 @@ class CredentialLifecycleServiceRevocationTest {
       lifecycle.transition(ALICE, CredentialStatus.DISABLED, CredentialStatus.ACTIVE, "x");
 
       assertFalse(linkStatuses(kit).contains(ResetTokenStatus.EXPIRED));
-      assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+      assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
           reset.consume(link, SecretValue.ofString("a fresh password for alice")));
     }
   }

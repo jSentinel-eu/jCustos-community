@@ -146,7 +146,7 @@ class ResetIssueRacesStatusChangeTest {
     // the owner asks again and gets a working link
     String fresh = assertInstanceOf(ResetTokenCreationResult.Created.class,
         reset.issue("alice", TTL)).token().encode();
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(fresh, SecretValue.ofString("a brand new password")));
   }
 
@@ -174,7 +174,7 @@ class ResetIssueRacesStatusChangeTest {
     String fresh = assertInstanceOf(ResetTokenCreationResult.Created.class,
         reset.issue("alice", TTL)).token().encode();
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(fresh, SecretValue.ofString("a brand new password")));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }
@@ -210,7 +210,7 @@ class ResetIssueRacesStatusChangeTest {
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"),
         "the link issued during the release must find the credential in RESET_PENDING");
     kit.clock.advance(Duration.ofSeconds(1));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(fresh, SecretValue.ofString("a brand new password")));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }

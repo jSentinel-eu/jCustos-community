@@ -271,7 +271,7 @@ public final class MassCredentialStatusChange implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/change-listener-failed: listener failed during emergency "
           + "status change of {} ({}): {}", LogFieldScrubber.scrub(username), cause,
-          failure.toString());
+          LogFieldScrubber.scrubCause(failure));
       return false;
     }
   }
@@ -290,7 +290,7 @@ public final class MassCredentialStatusChange implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/status-change-reset-links-not-retired: open reset links of user"
           + " '{}' could not be retired during the emergency move to {}: {}",
-          LogFieldScrubber.scrub(username), target, failure.toString());
+          LogFieldScrubber.scrub(username), target, LogFieldScrubber.scrubCause(failure));
       return false;
     }
   }
@@ -307,8 +307,11 @@ public final class MassCredentialStatusChange implements HasLogger {
       audit.publish(event);
       return true;
     } catch (RuntimeException auditFailure) {
+      // SL052 (CWE-117): the name and the text of the failure are scrubbed like those of the
+      // neighbouring lines - neither the store nor the audit sink vouches for them.
       logger().warn("audit sink failed during emergency status change of {} ({} -> {}): {}",
-          event.username(), event.fromStatus(), event.toStatus(), auditFailure.toString());
+          LogFieldScrubber.scrub(event.username()), event.fromStatus(), event.toStatus(),
+          LogFieldScrubber.scrubCause(auditFailure));
       return false;
     }
   }

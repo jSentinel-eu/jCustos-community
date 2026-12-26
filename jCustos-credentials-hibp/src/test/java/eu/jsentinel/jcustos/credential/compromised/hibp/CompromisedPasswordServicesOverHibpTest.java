@@ -256,7 +256,7 @@ class CompromisedPasswordServicesOverHibpTest {
 
     // The range API is back: the same link sets the password.
     outage.set(false);
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         service.consume(token.encode(), SecretValue.ofString(FRESH)));
     assertTrue(passwordIs(FRESH));
   }
@@ -287,7 +287,7 @@ class CompromisedPasswordServicesOverHibpTest {
 
     PasswordResetService service = reset(CheckFailurePolicy.ALLOW,
         CompromisedPasswordPolicy.defaults());
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         service.consume(issue(service).encode(), SecretValue.ofString("Harbour-Quartz-Meadow-19")));
     assertTrue(passwordIs("Harbour-Quartz-Meadow-19"));
     assertEquals(2, rangeRequests.get());

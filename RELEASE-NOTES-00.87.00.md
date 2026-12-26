@@ -671,6 +671,38 @@ deploy.
 | Docs | Javadoc of `AbusePatternMonitor`, `AbusePattern.RESET_ABUSE` and `AbusePatternSignal.distinctTargets`; `docs/security/credentials/playbooks/reset-abuse.md` ("Trigger": what `distinctTargets` 1 and above 1 mean). |
 | Tests | `AbusePatternMonitorResetByClientTest` (9, new): ten requests from `127.0.0.1` for `u0` to `u9` raise exactly one signal with `distinctTargets` 10; from ten loopback addresses none; ten sources of one /64 count as one client; five requests for `alice` still give `distinctTargets` 1; threshold 0 disables the detector, and nine requests without a user name plus one with it reach the threshold; the window expires; with `maxTrackedKeys` 2 three clients leave two; the six-argument `Config` takes the defaults; over a JDK `HttpServer` on loopback with the real `InMemoryAbuseDetectionService` and `AbuseLimitsPolicy.defaults()`, the tenth reset request for ten names from one client raises the signal while every decision of the address throttle is still `Allow`. Two of them, run against the monitor before the fix, fail. |
 
+### Password history and context-aware rules in change and reset (SL043, decision SL043-D1)
+
+| Area | Change |
+|---|---|
+| `PasswordChangeService.withPasswordHistory(history, policy)` (new, experimental, CWE-521, CWE-203) | The change checks the new password against the `PasswordHistoryService` - only after the current password has verified, so the history is no oracle for the passwords an account used before and costs no KDF run on an unproven request. An earlier password is refused with `NewPasswordRejected(REUSED)` and audited as `NEW_PASSWORD_REJECTED` with violation `REUSED`; a history that cannot be verified (KDF shed, retired provider) is answered `VerificationUnavailable` and nothing is written. After the write the new envelope is recorded under the name of the stored record, whatever spelling the command used; a failure to record it is logged as `credential/change-history-not-recorded` and the change stays successful. Until now the history had to be wired by hand in front of `change`, where it answered before the current password was proven. |
+| `PasswordChangeService.withContextAwareValidation(validator, contextOf)` (new, experimental, CWE-521) | Applies the `ContextAwarePasswordValidator` with the `PasswordContext` that `contextOf` builds from the stored record, together with the structural check and before any KDF run. A context that cannot be built (`contextOf` throws or answers `null`) fails closed with `VerificationUnavailable`. |
+| `PasswordResetService.withPasswordHistory(...)`, `withContextAwareValidation(...)` (new, experimental) | The same two checks for the reset, on the open link before it is claimed, so a refused password leaves the link usable. A reused password is refused and audited as `PasswordResetRejected` with the new reason `REUSED_PASSWORD`; such refusals share the bound of `MAX_SAME_SECRET_REFUSALS` (5) with the same-secret refusals of SB22, after which the link is retired. A context-rule refusal is audited as `NEW_PASSWORD_REJECTED`. Until now a reset bypassed both checks entirely. |
+| `PasswordResetConsumeResult.Succeeded` (breaking, SL043-D1, option a) | Now a record `Succeeded(String username)` naming the account whose password was set, so the caller can record it or start a session; the singleton `Succeeded.INSTANCE` is gone. |
+| `PasswordInputViolation.REUSED`, `PasswordResetRejected.Reason.REUSED_PASSWORD` (new constants) | See "Upgrading" for exhaustive switches. |
+| `PasswordHistoryService`, `PasswordChangeCommand` | The Javadoc names `withPasswordHistory` as the supported route and warns against calling `check` before the verification; `PasswordChangeCommand.username` must come from the authenticated session. |
+| Docs | `docs/security/credentials/standards/traceability-matrix.md` (PWH-B2, PWH-G1). |
+| Tests | `PasswordChangeHistoryTest` (7, new): a wrong current password with an earlier password as the new one runs exactly one verification and is answered `CurrentPasswordRejected`; the right one gives `REUSED` with the hash unchanged; a new password is recorded under the record's name, also for the command spelling `ALICE`; an orphaned entry gives `VerificationUnavailable`; the context rules run without a KDF run; a context that cannot be built fails closed; without the seams nothing changes. `PasswordResetHistoryTest` (5, new): a reused password leaves the link `ISSUED` and audits `REUSED_PASSWORD`, another password then succeeds as `Succeeded("alice")` and joins the history; the record's name is used for a link requested as `ALICE`; the context rule; five reuse refusals retire the link; without the seams nothing changes. |
+
+### The password change is throttled; the reset consume per client (SL046, decisions SL046-D1 and SL046-D2)
+
+| Area | Change |
+|---|---|
+| `PasswordChangeService.withAbuseDetection(abuse)` (new, experimental, CWE-307, CWE-799) | Applies the shipped `PASSWORD_CHANGE` limit of `AbuseLimitsPolicy.defaults()` - per account, three failures delay and six block within 15 minutes; until now that limit was applied nowhere. The attempt is admitted before any KDF run, keyed by the name of the stored record (an unknown name by the command's name). A wrong current password and an unknown name count as failures; a verified current password counts as a success and clears the counter; a blocked or reset-requiring credential, a refused new password and a verification the KDF limiter shed are not counted. An exception between admission and outcome counts as a failure (XR09-6). A blocked attempt is answered `VerificationUnavailable` without a KDF run - decision SL046-D1, option a: no new result variant - and audited as `PasswordChangeRejected` with the new reason `THROTTLED`. |
+| `PasswordChangeService.change(command, clientAddress)` (new, experimental) | Passes the client address to the throttle; `change(command)` passes none. |
+| Uniform cost (CWE-208) | An unknown user name, a blocked credential and one that requires a reset now cost one dummy KDF run (`verifyAgainstNothing`), like a wrong password; until now they were answered without one, so the response time told an attacker whether the name existed. |
+| `PasswordResetService.consume(wireToken, newPassword, clientAddress)` (new, experimental, CWE-799) | With `withAbuseDetection`, the consume is admitted per client address against the `RESET_CONSUME` limit (decision SL046-D2, option a) - 30 within 15 minutes - before the token is parsed; a refused consume reads nothing, runs no KDF and is audited as `PasswordResetRejected` with reason `THROTTLED` and an empty subject. `consume(wireToken, newPassword)` passes no address and is not limited, as before. |
+| DX | The warnings `dx/credential-change-recorded-not-wired` and `dx/credential-reset-recorded-not-wired` recommend `withAbuseDetection(...)`. |
+| Tests | `PasswordChangeThrottleTest` (8, new): six wrong current passwords, then the seventh attempt - even with the right password - is `VerificationUnavailable` without a KDF run and audited `THROTTLED`; spellings of the account share a counter; after the window the right password succeeds and the success clears the counter; shed verifications are not counted; unknown names are counted; without the seam nothing is throttled; an unknown name, a `LOCKED` and a `MUST_CHANGE` credential each cost exactly one KDF run; over a JDK `HttpServer` on loopback, with the user name taken from a server-side session, the seventh wrong request and a right one after it are answered `429` and change nothing. `ResetConsumeThrottleTest` (2, new): thirty guessed links from one address, then a valid link from it is refused without a KDF run and audited `THROTTLED`, while another address redeems it; without an address nothing is counted. |
+
+### Credential WARN lines scrub the user name and the exception text (SL052)
+
+| Area | Change |
+|---|---|
+| `LogFieldScrubber.scrubCause(Throwable)` (new, experimental, CWE-117) | `scrubMessage(failure.toString())` in one call, for the text of a caught exception in a log line. |
+| `PasswordChangeService`, `PasswordResetService`, `MassCredentialStatusChange`, `SingleUseTokenService`, `CredentialLifecycleService`, `RevokingCredentialChangeListener` | Every WARN line that reports a failed listener, store, audit sink or throttle passes the exception text through `scrubCause` and the user name through `scrub`. Until now four of them - `credential/change-listener-failed`, `credential/change-reset-links-not-retired`, `credential/reset-listener-failed` and the audit-sink line of the emergency status change - wrote both raw, so a user name or an exception message with a line break forged a second log line; the same held for the exception text in the other lines listed. The event keys and the order of the fields are unchanged; a line break, `U+2028` or another control character now appears as `?`. |
+| Tests | `CredentialLogInjectionTest` (4, new): with the user name `x\r\nFORGED LINE` and the exception text `boom\nFORGED AGAIN`, each of the four lines appears exactly once, carries `x??FORGED?LINE` and `boom?FORGED?AGAIN`, no carriage return or line separator reaches the log, and the operation succeeds; all four fail with an unscrubbed `scrubCause`. `CredentialLogArgumentsGuardTest` (2, new): a source guard over `eu.jsentinel.jcustos.credential` refuses a `toString()`, `getMessage()` or `getLocalizedMessage()` of a catch parameter inside a log call; it found the three remaining lines in `CredentialLifecycleService` and `RevokingCredentialChangeListener`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -756,6 +788,9 @@ maintainer's confirmation:
 | SC028-D2 (`2c0f93dc`) | How does the undo return a fresh sequence scope to its fresh state? | (b) A new SPI method `compareAndClear` with a non-writing default `false`; the shipped stores implement it atomically |
 | SL033-D1 (`2e744a99`) | Where is the IPv6 prefix length of the `CLIENT_ADDRESS` dimension of `InMemoryAbuseDetectionService` configured? | (a) A fifth constructor parameter, default 64 for the existing constructors |
 | SL049-D1 (`e142364e`) | How does the per-client reset detector count IPv6 addresses and requests without a user name? | (a) Per address bucket (IPv6 per /64); every request without a user name is a target of its own |
+| SL043-D1 (`de319dac`) | How does a caller learn the account after a successful reset, now that the history is recorded under the record's name? | (a) `PasswordResetConsumeResult.Succeeded` becomes a record `Succeeded(String username)`; `Succeeded.INSTANCE` is removed |
+| SL046-D1 (`ca46d23d`) | How does `PasswordChangeService` answer a throttled change? | (a) `VerificationUnavailable` ("try again later"), audited as `PasswordChangeRejected` with reason `THROTTLED`; no new result variant |
+| SL046-D2 (`cee459da`) | Is the shipped `RESET_CONSUME` limit applied to the consume of reset links? | (a) Yes, per client address through the new `consume(wireToken, newPassword, clientAddress)` when the service has a throttle |
 
 ## Upgrading
 
@@ -779,6 +814,32 @@ deploying, check:
   `resetAbuseClientWindow`. Alerting on `RESET_ABUSE` now also receives signals with
   `distinctTargets` above 1 - one client across many accounts; pass `0` as threshold to keep the
   per-user-name detection only.
+
+- **`PasswordResetConsumeResult.Succeeded` names the account (SL043, decision SL043-D1), breaking
+  change.** `Succeeded` is a record `Succeeded(String username)`; `Succeeded.INSTANCE` is removed.
+  Replace `result == Succeeded.INSTANCE` and `assertSame(Succeeded.INSTANCE, result)` with
+  `result instanceof PasswordResetConsumeResult.Succeeded` (or `case Succeeded succeeded` in a
+  switch); `succeeded.username()` is the name of the stored record.
+- **New enum constants (SL043, SL046), source change for exhaustive switches.**
+  `PasswordInputViolation.REUSED`, `PasswordChangeRejected.Reason.THROTTLED` and
+  `PasswordResetRejected.Reason.REUSED_PASSWORD` are new; a `switch` over these enums without a
+  `default` branch must handle them. Audit evaluations may now see them.
+- **Password history and context rules (SL043), behaviour change on opt-in.** An application that
+  checked the history in front of `PasswordChangeService.change` should drop that call and wire
+  `withPasswordHistory(...)` instead: the manual check answered before the current password was
+  proven. Wire the same seams into `PasswordResetService`, which until now applied neither.
+- **Throttling the change and the reset consume (SL046), behaviour change on opt-in.** Wire
+  `withAbuseDetection(...)` into `PasswordChangeService` and pass the client address to the new
+  overloads `change(command, clientAddress)` and `consume(wireToken, newPassword, clientAddress)`.
+  A throttled change answers `VerificationUnavailable`; map it to `429` or `503` with a retry hint.
+  Take `PasswordChangeCommand.username` from the authenticated session.
+- **Uniform cost of the password change (SL046), behaviour change.** An unknown user name, a
+  blocked credential and one that requires a reset now cost one KDF run each, like a wrong
+  password. Under the KDF limiter an unknown name whose dummy run is shed is now answered
+  `VerificationUnavailable` instead of `NotFound`.
+- **Log lines (SL052).** Line breaks and control characters in the user names and exception texts
+  of the credential WARN lines are written as `?`; log parsers that matched the raw exception text
+  of these lines see the scrubbed form.
 
 - **Own replay and sequence stores (SC028), new SPI methods.** `JCustosEventReplayStore.forget`
   and `JCustosEventSequenceStore.compareAndClear` are default methods that change nothing; a

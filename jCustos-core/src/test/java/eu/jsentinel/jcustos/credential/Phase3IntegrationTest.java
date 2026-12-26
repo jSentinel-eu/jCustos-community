@@ -200,7 +200,7 @@ class Phase3IntegrationTest {
 
     PasswordResetConsumeResult consume = d.resetService.consume(
         created.token().encode(), SecretValue.ofString("hunter222-reset"));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE, consume);
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class, consume);
 
     assertEquals(false, d.login("alice", "hunter222"));
     assertTrue(d.login("alice", "hunter222-reset"));
@@ -310,7 +310,7 @@ class Phase3IntegrationTest {
     ResetTokenCreationResult.Created created = (ResetTokenCreationResult.Created)
         d.resetService.issue("alice", TTL);
     String wire = created.token().encode();
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         d.resetService.consume(wire, SecretValue.ofString("hunter222-once")));
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
         d.resetService.consume(wire, SecretValue.ofString("hunter222-twice")));

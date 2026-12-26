@@ -128,7 +128,7 @@ class PasswordResetCompromisedPasswordTest {
     assertEquals(ResetTokenStatus.ISSUED, status(token), "the token must not be claimed");
     assertTrue(notified.isEmpty());
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(token.encode(), SecretValue.ofString(FRESH)));
     assertTrue(kit.passwordIs("alice", FRESH));
     assertEquals(List.of("alice"), notified);
@@ -162,7 +162,7 @@ class PasswordResetCompromisedPasswordTest {
     kit.register("alice", "correct horse battery", CredentialStatus.ACTIVE);
     PasswordResetService reset = plainService();
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(issue(reset).encode(), SecretValue.ofString(LISTED)));
     assertTrue(kit.passwordIs("alice", LISTED));
   }
@@ -180,7 +180,7 @@ class PasswordResetCompromisedPasswordTest {
     assertEquals(ResetTokenStatus.ISSUED, status(token));
 
     // The check is back (here: a service with a list that answers): the same link works.
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         checkingService(blocklist, CompromisedPasswordPolicy.failClosed())
             .consume(token.encode(), SecretValue.ofString(FRESH)));
   }
@@ -190,12 +190,12 @@ class PasswordResetCompromisedPasswordTest {
   void failedCheckUnderAllowProceeds() {
     kit.register("alice", "correct horse battery", CredentialStatus.ACTIVE);
     PasswordResetService allowing = checkingService(failing(), CompromisedPasswordPolicy.defaults());
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         allowing.consume(issue(allowing).encode(), SecretValue.ofString(FRESH)));
 
     PasswordResetService warning = checkingService(failing(),
         new CompromisedPasswordPolicy(true, false, CheckFailurePolicy.WARN));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         warning.consume(issue(warning).encode(), SecretValue.ofString("Harbour-Quartz-Meadow-19")));
     assertTrue(kit.passwordIs("alice", "Harbour-Quartz-Meadow-19"));
   }
@@ -214,7 +214,7 @@ class PasswordResetCompromisedPasswordTest {
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
         checkFirst.consume(token.encode(), SecretValue.ofString(LISTED)),
         "the check set before the listener is kept");
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         checkFirst.consume(token.encode(), SecretValue.ofString(FRESH)));
     assertEquals(List.of("alice"), notified);
 
@@ -223,7 +223,7 @@ class PasswordResetCompromisedPasswordTest {
     SelectorVerifierToken second = issue(checkLast);
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
         checkLast.consume(second.encode(), SecretValue.ofString("password123")));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         checkLast.consume(second.encode(), SecretValue.ofString("Harbour-Quartz-Meadow-19")));
     assertEquals(List.of("alice", "alice"), notified, "the listener set before the check is kept");
   }

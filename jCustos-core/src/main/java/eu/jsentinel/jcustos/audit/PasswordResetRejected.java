@@ -61,8 +61,9 @@ import static java.util.Objects.requireNonNull;
  *                  {@link Reason#CAPACITY_EXCEEDED} request - the user name or subject id of the
  *                  request, scrubbed and cut to {@link LogFieldScrubber#MAX_BOUNDED_LENGTH}
  *                  characters. Empty when the request names no account (a malformed link, an
- *                  unknown selector or token) and for the aggregate of keys beyond the bound of
- *                  the throttle; {@code null} is stored as the empty string
+ *                  unknown selector or token, a consume the throttle refused before the link was
+ *                  read) and for the aggregate of keys beyond the bound of the throttle;
+ *                  {@code null} is stored as the empty string
  * @param selector  public selector of the link ({@code credential.reset}; scrubbed and bounded
  *                  when no record carries it), or the hash of the token as the store keeps it
  *                  ({@code accountlifecycle}, once a stored record was found); empty for a
@@ -89,7 +90,10 @@ public record PasswordResetRejected(
    */
   @ExperimentalJCustosApi
   public enum Reason {
-    /** The throttle refused the request. */
+    /**
+     * The throttle refused the request or, since 00.87.00, the consume of a link presented from
+     * a client address that exceeded its {@code RESET_CONSUME} budget (SL046).
+     */
     THROTTLED,
     /** No credential for the requested user name. */
     UNKNOWN_USER,
@@ -139,7 +143,16 @@ public record PasswordResetRejected(
      *
      * @since 00.86.00
      */
-    RETIRED
+    RETIRED,
+    /**
+     * The new password is one of the account's earlier passwords that the history configured
+     * with {@code PasswordResetService.withPasswordHistory} retains (SL043, CWE-521). Checked
+     * before the link is claimed, so the link stays usable for another password; the caller
+     * receives the same generic failure as for every other refusal (CWE-203).
+     *
+     * @since 00.87.00
+     */
+    REUSED_PASSWORD
   }
 
   /** Validates the record components. */

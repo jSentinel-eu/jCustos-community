@@ -33,7 +33,15 @@ import java.util.Objects;
  * <em>not</em> destroyed by the service. Wrap the call in a
  * try-with-resources block when possible.</p>
  *
- * @param username        the user whose credential is being changed
+ * <p><strong>Where the user name comes from (SL046).</strong> Take
+ * {@code username} from the authenticated server-side session, never from the
+ * request body. A change endpoint that accepts the name from the request lets
+ * every caller guess the current password of any account; the throttle of
+ * {@link PasswordChangeService#withAbuseDetection} then limits the guesses
+ * but cannot stop them.</p>
+ *
+ * @param username        the user whose credential is being changed; from the
+ *                        authenticated session
  * @param currentPassword the present-day password — required for the
  *                        explicit re-authentication step (CWE-620)
  * @param newPassword     the proposed new password

@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.reset;
 
+import java.util.Objects;
+
 /**
  * Outcome of {@link PasswordResetService#consume}.
  *
@@ -30,13 +32,40 @@ package eu.jsentinel.jcustos.credential.reset;
  * whether the selector was unknown, the verifier wrong, the token
  * expired, the new password rejected or a CAS race lost (CWE-203 /
  * CWE-209 / CWE-640).</p>
+ *
+ * <p>Since 00.87.00 (SL043) {@link Succeeded} names the account whose password was
+ * replaced; until 00.86.00 it carried nothing and was the constant
+ * {@code Succeeded.INSTANCE}, so an adapter that holds only the wire token could not
+ * address account-related follow-up steps after a reset.</p>
  */
 public sealed interface PasswordResetConsumeResult
     permits PasswordResetConsumeResult.Succeeded,
             PasswordResetConsumeResult.Failed {
 
-  record Succeeded() implements PasswordResetConsumeResult {
-    public static final Succeeded INSTANCE = new Succeeded();
+  /**
+   * The link was consumed and the password replaced.
+   *
+   * <p>The name is the one the credential store gives the account
+   * ({@link eu.jsentinel.jcustos.credential.store.CredentialRecord#username()}), not a
+   * spelling the caller chose (JS-SEC-123, CWE-178). The perimeter answers a success
+   * without naming the account to the holder of the link; the name is for the adapter's
+   * own follow-up steps.</p>
+   *
+   * <p>Since 00.87.00 the record has the component {@code username}, and the constant
+   * {@code Succeeded.INSTANCE} is gone: compare with {@code instanceof Succeeded} or a
+   * {@code case Succeeded succeeded} branch instead of {@code ==}.</p>
+   *
+   * @param username the account whose password the reset replaced; non-null, not blank
+   */
+  record Succeeded(String username) implements PasswordResetConsumeResult {
+
+    /** Validates the account name. */
+    public Succeeded {
+      Objects.requireNonNull(username, "username");
+      if (username.isBlank()) {
+        throw new IllegalArgumentException("username must not be blank");
+      }
+    }
   }
 
   record Failed() implements PasswordResetConsumeResult {

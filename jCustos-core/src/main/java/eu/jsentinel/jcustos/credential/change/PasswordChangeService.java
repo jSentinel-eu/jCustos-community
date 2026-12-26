@@ -23,6 +23,7 @@
 package eu.jsentinel.jcustos.credential.change;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
@@ -30,10 +31,22 @@ import eu.jsentinel.jcustos.audit.PasswordChangeRejected;
 import eu.jsentinel.jcustos.audit.PasswordChanged;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
+import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptType;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDecision;
+import eu.jsentinel.jcustos.credential.abuse.AbuseDetectionService;
+import eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy;
+import eu.jsentinel.jcustos.credential.abuse.AttemptOutcome;
 import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordPolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordScreen;
+import eu.jsentinel.jcustos.credential.history.PasswordHistoryCheck;
+import eu.jsentinel.jcustos.credential.history.PasswordHistoryPolicy;
+import eu.jsentinel.jcustos.credential.history.PasswordHistoryService;
+import eu.jsentinel.jcustos.credential.input.ContextAwarePasswordValidator;
+import eu.jsentinel.jcustos.credential.input.PasswordContext;
 import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidationResult;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
@@ -59,22 +72,33 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * Atomic, policy-driven password change.
  *
  * <h2>Flow</h2>
  * <ol>
- *   <li>Load the credential by username; missing → {@code NotFound}.</li>
+ *   <li>Load the credential by username. When abuse detection is configured
+ *       ({@link #withAbuseDetection}), admit the attempt as
+ *       {@link AbuseAttemptType#PASSWORD_CHANGE}; a refused attempt →
+ *       {@code VerificationUnavailable} without a KDF run (see "Throttle"
+ *       below).</li>
+ *   <li>Missing credential → {@code NotFound}, after a dummy verification
+ *       ({@link PasswordHashingService#verifyAgainstNothing(SecretValue)}).</li>
  *   <li>Consult the lifecycle service; status that forbids change
- *       (LOCKED / COMPROMISED / DISABLED) → {@code Blocked}.</li>
+ *       (LOCKED / COMPROMISED / DISABLED) → {@code Blocked}, after a dummy
+ *       verification.</li>
  *   <li>A credential that still holds a secret declared compromised
  *       ({@link CredentialRecord#secretRotationRequired()}, typically
- *       {@code COMPROMISED -> MUST_CHANGE}) → {@code ResetRequired}: the
- *       leaked password must not authorise its own replacement, the reset
- *       is the only way out (JS-SEC-161, CWE-620, CWE-640).</li>
- *   <li>Validate the proposed new password through the input policy.
- *       A rejection here surfaces the structural reason.</li>
+ *       {@code COMPROMISED -> MUST_CHANGE}) → {@code ResetRequired}, after a
+ *       dummy verification: the leaked password must not authorise its own
+ *       replacement, the reset is the only way out (JS-SEC-161, CWE-620,
+ *       CWE-640).</li>
+ *   <li>Validate the proposed new password through the input policy and,
+ *       when configured ({@link #withContextAwareValidation}), through the
+ *       context-aware rules - user name, e-mail parts, forbidden terms. A
+ *       rejection here surfaces the structural reason.</li>
  *   <li>When a compromised-password check is configured
  *       ({@link #withCompromisedPasswordCheck}), ask it: a listed password →
  *       {@code NewPasswordRejected(COMPROMISED)}; a check that could not be
@@ -92,6 +116,11 @@ import java.util.Optional;
  *       (SB22, CWE-620). Nothing is written. The comparison runs only after
  *       the verification, so the answer tells the caller nothing about the
  *       current password that the caller has not just proven (CWE-203).</li>
+ *   <li>When a password history is configured ({@link #withPasswordHistory}),
+ *       a new password that verifies against a retained earlier password →
+ *       {@code NewPasswordRejected(REUSED)}; a history that could not be
+ *       checked → {@code VerificationUnavailable}. Like the comparison above
+ *       it runs only after the verification (SL043, CWE-203).</li>
  *   <li>Hash the new password through {@link PasswordHashingService}. A hash the
  *       KDF limiter sheds ({@link DefaultPasswordHashingService.KdfLimitExceededException})
  *       → {@code VerificationUnavailable}, the answer of a shed verification,
@@ -102,6 +131,8 @@ import java.util.Optional;
  *       witness, through {@link CredentialStore#replaceSecretIfCurrent}: the
  *       change time is recorded and a compromise marker cleared in the same
  *       step (JS-SEC-161). Stale → {@code Conflict} (CWE-362).</li>
+ *   <li>Record the new envelope in the password history, when one is
+ *       configured. A failure there is logged and does not undo the change.</li>
  *   <li>If the credential was {@code MUST_CHANGE}, clear it to
  *       {@code ACTIVE} through the lifecycle service. Failure to clear
  *       does <em>not</em> roll back the hash update — the password is
@@ -122,15 +153,66 @@ import java.util.Optional;
  * oracle for the current password that changed nothing - and every such call
  * took a KDF permit (CWE-203, CWE-400). A listed new password would have opened
  * the same oracle. Now a refused new password is reported without a KDF run,
- * whatever the current password is.</p>
+ * whatever the current password is. The context-aware rules are free as well and
+ * run with the structural check. The password history is the exception: it costs
+ * a KDF run per retained entry and its answer tells which passwords the account
+ * used before, so it runs only after the verification.</p>
+ *
+ * <h2>Password history and context-aware rules</h2>
+ * <p>Since 00.87.00 (SL043, CWE-521, CWE-203)
+ * {@link #withPasswordHistory(PasswordHistoryService, PasswordHistoryPolicy)} and
+ * {@link #withContextAwareValidation(ContextAwarePasswordValidator, Function)} build
+ * the two optional rules into the change. Until 00.86.00 there was no hook for
+ * either: an adapter that followed the history contract had to call
+ * {@link PasswordHistoryService#check} before {@link #change}, that is before the
+ * current password was verified - an oracle for earlier passwords to whoever holds
+ * a foreign session, at up to {@code retainLast} KDF runs per guess.</p>
+ *
+ * <h2>Throttle</h2>
+ * <p>Since 00.87.00 (SL046, CWE-307, CWE-799)
+ * {@link #withAbuseDetection(AbuseDetectionService)} gives the service a throttle
+ * seam. Every call is admitted as {@link AbuseAttemptType#PASSWORD_CHANGE} with the
+ * user name - the record's own, or the command's for an unknown one - and the client
+ * address handed to {@link #change(PasswordChangeCommand, String)}, through
+ * {@link AbuseDetectionService#admit}, before any KDF run.
+ * {@link AbuseDecision.Block} and {@link AbuseDecision.RequireAdditionalCheck} refuse
+ * the attempt with {@link PasswordChangeResult.VerificationUnavailable} and the audit
+ * reason {@link PasswordChangeRejected.Reason#THROTTLED}: the current password is not
+ * verified, so a refused guess learns nothing and costs no KDF run (decision
+ * SL046-D1). {@link AbuseDecision.Delay} lets the attempt pass; the pause is the
+ * adapter's to apply. The service reports every admitted attempt back: a rejected
+ * current password and an unknown user name as {@link AttemptOutcome#FAILURE}, a
+ * verified current password as {@link AttemptOutcome#SUCCESS}, which clears the
+ * account's failure counter; an attempt that says nothing about the current password
+ * - a refused new password, a blocked credential, a shed verification (JS-SEC-126) -
+ * is given back ({@link AbuseDetectionService#abandon}). {@link AbuseLimitsPolicy#defaults()}
+ * delays from the third and blocks from the sixth failure within 15 minutes.</p>
+ *
+ * <p>Without the seam nothing is counted. Up to 00.86.00 the class said "refusals are
+ * not throttled: a change needs an authenticated session, and every guess of the
+ * current password costs a KDF run". Neither limits guessing: the service does not
+ * check a session, and the KDF limiter sheds load globally, not per account. Whoever
+ * took over a session could guess the current password without bound and, on a hit,
+ * turn the session into a lasting account. An adapter that does not configure the
+ * seam must throttle per account itself.</p>
  *
  * <h2>One key per account</h2>
  * <p>The {@link CredentialStore} decides which spellings of a user name are
- * the same account (JS-SEC-123, CWE-178). The reset links and the
- * {@link CredentialChangeListener} are therefore addressed with
+ * the same account (JS-SEC-123, CWE-178). The reset links, the password history and
+ * the {@link CredentialChangeListener} are therefore addressed with
  * {@link CredentialRecord#username()} of the record the store returned, not
  * with the spelling of the command: a change requested as {@code ALICE}
  * retires the links and revokes the tokens of the account {@code alice}.</p>
+ *
+ * <h2>Uniform cost</h2>
+ * <p>Since 00.87.00 (SL046, CWE-208) an unknown user name, a blocked credential and
+ * a credential that requires a reset run a dummy verification
+ * ({@link PasswordHashingService#verifyAgainstNothing(SecretValue)}), so they cost a
+ * KDF run like a wrong current password with an acceptable new password. A dummy
+ * verification the KDF limiter shed answers an unknown user name with
+ * {@code VerificationUnavailable}, as a shed real verification is answered. The user
+ * name of the command must come from the authenticated session, never from a form
+ * field; see {@link PasswordChangeCommand}.</p>
  *
  * <h2>Audit</h2>
  * <p>Since 00.84.30 (SB23, CWE-778, CWE-223) every call publishes exactly one
@@ -145,22 +227,27 @@ import java.util.Optional;
  * events go to the audit service set with
  * {@link #withAuditService(JCustosAuditService)}, otherwise to
  * {@link JCustosServiceResolver#securityAuditService()}, resolved per event. An
- * audit service that throws is logged at WARN and never changes the result.
- * Refusals are not throttled: a change needs an authenticated session, and
- * every guess of the current password costs a KDF run.</p>
+ * audit service that throws is logged at WARN and never changes the result.</p>
  *
  * <h2>Optional collaborators</h2>
  * <p>{@link #withResetTokenStore(ResetTokenStore)},
  * {@link #withCredentialChangeListener(CredentialChangeListener)},
- * {@link #withCompromisedPasswordCheck(CompromisedPasswordChecker, CompromisedPasswordPolicy)}
- * and {@link #withAuditService(JCustosAuditService)}
+ * {@link #withCompromisedPasswordCheck(CompromisedPasswordChecker, CompromisedPasswordPolicy)},
+ * {@link #withAuditService(JCustosAuditService)},
+ * {@link #withAbuseDetection(AbuseDetectionService)},
+ * {@link #withPasswordHistory(PasswordHistoryService, PasswordHistoryPolicy)} and
+ * {@link #withContextAwareValidation(ContextAwarePasswordValidator, Function)}
  * return a copy of the service with the collaborator set. Without them the
  * service behaves as before 00.84.00: a reset link issued earlier stays valid
  * after the change, no session or token is revoked — the returned
  * {@link SessionHandlingDecision} is then only a recommendation to the
- * adapter — and no new password is checked against a list.</p>
+ * adapter — no new password is checked against a list, the history or the
+ * context-aware rules, and nothing is throttled.</p>
  */
 public final class PasswordChangeService implements HasLogger {
+
+  /** Failure of {@link #checkContext}: the password context of the account could not be built. */
+  private static final String CONTEXT_UNAVAILABLE = "password context unavailable";
 
   private final CredentialStore store;
   private final PasswordHashingService hashingService;
@@ -168,17 +255,8 @@ public final class PasswordChangeService implements HasLogger {
   private final PasswordInputPolicy inputPolicy;
   private final CredentialLifecycleService lifecycleService;
   private final Clock clock;
-  /** Optional (JS-SEC-128): open reset links are retired after a change when present. */
-  private final ResetTokenStore resetTokenStore;
-  /** Optional (JS-SEC-128): notified after a change; never {@code null}. */
-  private final CredentialChangeListener changeListener;
-  /** Optional: the compromised-password step for the new password; never {@code null}. */
-  private final CompromisedPasswordScreen compromisedScreen;
-  /**
-   * Optional (SB23): the audit service; {@code null} resolves
-   * {@link JCustosServiceResolver#securityAuditService()} per event.
-   */
-  private final JCustosAuditService auditService;
+  /** The optional collaborators; never {@code null}. */
+  private final Seams seams;
 
   public PasswordChangeService(
       CredentialStore store,
@@ -188,7 +266,7 @@ public final class PasswordChangeService implements HasLogger {
       CredentialLifecycleService lifecycleService,
       Clock clock) {
     this(store, hashingService, inputValidator, inputPolicy, lifecycleService, clock,
-        null, CredentialChangeListener.noop(), CompromisedPasswordScreen.none(), null);
+        Seams.NONE);
   }
 
   private PasswordChangeService(
@@ -198,20 +276,20 @@ public final class PasswordChangeService implements HasLogger {
       PasswordInputPolicy inputPolicy,
       CredentialLifecycleService lifecycleService,
       Clock clock,
-      ResetTokenStore resetTokenStore,
-      CredentialChangeListener changeListener,
-      CompromisedPasswordScreen compromisedScreen,
-      JCustosAuditService auditService) {
+      Seams seams) {
     this.store = Objects.requireNonNull(store, "store");
     this.hashingService = Objects.requireNonNull(hashingService, "hashingService");
     this.inputValidator = Objects.requireNonNull(inputValidator, "inputValidator");
     this.inputPolicy = Objects.requireNonNull(inputPolicy, "inputPolicy");
     this.lifecycleService = Objects.requireNonNull(lifecycleService, "lifecycleService");
     this.clock = Objects.requireNonNull(clock, "clock");
-    this.resetTokenStore = resetTokenStore;
-    this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
-    this.compromisedScreen = Objects.requireNonNull(compromisedScreen, "compromisedScreen");
-    this.auditService = auditService;
+    this.seams = Objects.requireNonNull(seams, "seams");
+  }
+
+  /** A copy of this service with {@code changed} as its collaborators. */
+  private PasswordChangeService with(Seams changed) {
+    return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
+        lifecycleService, clock, changed);
   }
 
   /**
@@ -226,10 +304,8 @@ public final class PasswordChangeService implements HasLogger {
    */
   @ExperimentalJCustosApi
   public PasswordChangeService withResetTokenStore(ResetTokenStore resetTokenStore) {
-    return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
-        lifecycleService, clock,
-        Objects.requireNonNull(resetTokenStore, "resetTokenStore"), changeListener,
-        compromisedScreen, auditService);
+    Objects.requireNonNull(resetTokenStore, "resetTokenStore");
+    return with(seams.withResetTokenStore(resetTokenStore));
   }
 
   /**
@@ -244,9 +320,8 @@ public final class PasswordChangeService implements HasLogger {
    */
   @ExperimentalJCustosApi
   public PasswordChangeService withCredentialChangeListener(CredentialChangeListener listener) {
-    return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
-        lifecycleService, clock, resetTokenStore,
-        Objects.requireNonNull(listener, "listener"), compromisedScreen, auditService);
+    Objects.requireNonNull(listener, "listener");
+    return with(seams.withChangeListener(listener));
   }
 
   /**
@@ -276,9 +351,7 @@ public final class PasswordChangeService implements HasLogger {
   @ExperimentalJCustosApi
   public PasswordChangeService withCompromisedPasswordCheck(
       CompromisedPasswordChecker checker, CompromisedPasswordPolicy policy) {
-    return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
-        lifecycleService, clock, resetTokenStore, changeListener,
-        new CompromisedPasswordScreen(checker, policy), auditService);
+    return with(seams.withCompromisedScreen(new CompromisedPasswordScreen(checker, policy)));
   }
 
   /**
@@ -294,9 +367,95 @@ public final class PasswordChangeService implements HasLogger {
    */
   @ExperimentalJCustosApi
   public PasswordChangeService withAuditService(JCustosAuditService auditService) {
-    return new PasswordChangeService(store, hashingService, inputValidator, inputPolicy,
-        lifecycleService, clock, resetTokenStore, changeListener, compromisedScreen,
-        Objects.requireNonNull(auditService, "auditService"));
+    Objects.requireNonNull(auditService, "auditService");
+    return with(seams.withAuditService(auditService));
+  }
+
+  /**
+   * Returns a copy of this service that admits every change through
+   * {@code abuseDetection} before the current password is verified (SL046,
+   * CWE-307, CWE-799); see "Throttle" in the class description.
+   *
+   * <p>The attempt is admitted as {@link AbuseAttemptType#PASSWORD_CHANGE} with
+   * the user name, the client address handed to
+   * {@link #change(PasswordChangeCommand, String)} and {@link TenantId#DEFAULT}.
+   * The service reports every admitted attempt back exactly once, so the adapter
+   * must not record {@code PASSWORD_CHANGE} a second time. A refused attempt is
+   * answered with {@link PasswordChangeResult.VerificationUnavailable} - "try
+   * again later", which adapters must not count as a failed attempt either.</p>
+   *
+   * @param abuseDetection the throttle, for instance an
+   *                       {@link eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService}
+   *                       over {@link AbuseLimitsPolicy#defaults()}; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordChangeService withAbuseDetection(AbuseDetectionService abuseDetection) {
+    Objects.requireNonNull(abuseDetection, "abuseDetection");
+    return with(seams.withAbuseDetection(abuseDetection));
+  }
+
+  /**
+   * Returns a copy of this service that refuses a new password the account used
+   * before and records every new password in the history (SL043, CWE-521).
+   *
+   * <p>The check runs after the current password has been verified and after the
+   * comparison with it (SB22), before the new password is hashed: a retained
+   * entry that verifies → {@link PasswordChangeResult.NewPasswordRejected} with
+   * {@link PasswordInputViolation#REUSED}; a history that could not be checked
+   * ({@link PasswordHistoryCheck.Indeterminate}) →
+   * {@link PasswordChangeResult.VerificationUnavailable}, nothing written. Run
+   * before the verification, the answer would tell whoever holds a foreign
+   * session which candidates were earlier passwords, and every guess would take
+   * up to {@code retainLast} KDF runs (CWE-203, CWE-400). After the stored hash
+   * was replaced, the new envelope is recorded with
+   * {@link PasswordHistoryService#recordNew} under the record's user name; a
+   * failure there is logged and does not undo the change. With a disabled policy
+   * nothing is checked or recorded.</p>
+   *
+   * @param history the history service; non-null
+   * @param policy  the active history policy; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordChangeService withPasswordHistory(
+      PasswordHistoryService history, PasswordHistoryPolicy policy) {
+    Objects.requireNonNull(history, "history");
+    Objects.requireNonNull(policy, "policy");
+    return with(seams.withHistory(history, policy));
+  }
+
+  /**
+   * Returns a copy of this service that checks every new password against the
+   * context-aware rules of {@code validator} - the user name, the parts of the
+   * e-mail address and the operator's forbidden terms (SL043, CWE-521).
+   *
+   * <p>The check is free and runs with the structural check, before the current
+   * password is verified; a violation →
+   * {@link PasswordChangeResult.NewPasswordRejected} with its
+   * {@link PasswordInputViolation}. {@code contextOf} builds the context from
+   * the stored record, so the user name is the account's own. A
+   * {@code contextOf} that throws or returns {@code null} refuses the change
+   * with {@link PasswordChangeResult.VerificationUnavailable}: a rule that could
+   * not be applied is not passed.</p>
+   *
+   * @param validator the context-aware validator; non-null
+   * @param contextOf the context of an account, for instance
+   *                  {@code record -> PasswordContext.fromEmail(record.username(),
+   *                  directory.email(record.username()), TenantId.DEFAULT, terms)};
+   *                  non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordChangeService withContextAwareValidation(
+      ContextAwarePasswordValidator validator,
+      Function<CredentialRecord, PasswordContext> contextOf) {
+    Objects.requireNonNull(validator, "validator");
+    Objects.requireNonNull(contextOf, "contextOf");
+    return with(seams.withContextRules(validator, contextOf));
   }
 
   /**
@@ -304,17 +463,89 @@ public final class PasswordChangeService implements HasLogger {
    * description for the steps. Every call publishes exactly one audit event,
    * {@link PasswordChanged} or {@link PasswordChangeRejected} (SB23).
    *
+   * <p>Equivalent to {@link #change(PasswordChangeCommand, String)} without a
+   * client address.</p>
+   *
    * @param command the change; non-null
    * @return the outcome; adapters surface one generic response for every failure
    */
   public PasswordChangeResult change(PasswordChangeCommand command) {
+    return change(command, null);
+  }
+
+  /**
+   * Changes the password of {@code command.username()} for a request that came
+   * from {@code clientAddress}; see the class description for the steps. The
+   * address is handed only to the throttle ({@link #withAbuseDetection}).
+   *
+   * @param command       the change; non-null
+   * @param clientAddress resolved client address for the per-address limits of the
+   *                      throttle, or {@code null} when unknown
+   * @return the outcome; adapters surface one generic response for every failure
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordChangeResult change(PasswordChangeCommand command, String clientAddress) {
     Objects.requireNonNull(command, "command");
 
     Optional<CredentialRecord> existing = store.findByUsername(command.username());
+    AbuseDetectionService abuseDetection = seams.abuseDetection();
+    if (abuseDetection == null) {
+      return changeAdmitted(command, existing).result();
+    }
+    // SL046 (CWE-307, CWE-799): admitted before any KDF run. The record's own name
+    // keys the account, so that every spelling of it shares one counter (JS-SEC-123).
+    AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.PASSWORD_CHANGE,
+        Optional.of(existing.map(CredentialRecord::username).orElse(command.username())),
+        Optional.ofNullable(clientAddress), TenantId.DEFAULT, Instant.now(clock));
+    AbuseDecision decision = abuseDetection.admit(attempt);
+    if (decision instanceof AbuseDecision.Block
+        || decision instanceof AbuseDecision.RequireAdditionalCheck) {
+      if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
+        // The service cannot run a step-up: refused, and the admission given back.
+        abandonAttempt(abuseDetection, attempt);
+      }
+      // Decision SL046-D1: "try again later" - no verification, no KDF run.
+      return rejected(subjectOf(existing, command),
+          PasswordChangeRejected.Reason.THROTTLED,
+          PasswordChangeResult.VerificationUnavailable.INSTANCE);
+    }
+    // XR09-6 (CWE-755): an exception between admission and outcome counts as a
+    // failure - given back instead, input that makes the change throw would buy
+    // free guesses.
+    Verdict verdict = null;
+    try {
+      verdict = changeAdmitted(command, existing);
+      return verdict.result();
+    } finally {
+      if (verdict == null) {
+        completeAttempt(abuseDetection, attempt, AttemptOutcome.FAILURE);
+      } else if (verdict.counted() == null) {
+        abandonAttempt(abuseDetection, attempt);
+      } else {
+        completeAttempt(abuseDetection, attempt, verdict.counted());
+      }
+    }
+  }
+
+  /**
+   * Everything of {@link #change(PasswordChangeCommand, String)} after the admission:
+   * the result, and how the attempt counts for the throttle.
+   */
+  private Verdict changeAdmitted(PasswordChangeCommand command,
+                                 Optional<CredentialRecord> existing) {
     if (existing.isEmpty()) {
+      // SL046 (CWE-208): an unknown name costs the KDF run of a wrong password, and a
+      // shed dummy run answers as a shed verification does.
+      CredentialVerificationResult dummy =
+          hashingService.verifyAgainstNothing(command.currentPassword());
+      String subject = subjectOf(existing, command);
+      if (dummy.temporarilyUnavailable()) {
+        return Verdict.notCounted(unavailable(subject));
+      }
       // SB23 (CWE-117): the name of the command names no account - scrubbed and bounded.
-      return rejected(LogFieldScrubber.scrubAndBound(command.username()),
-          PasswordChangeRejected.Reason.NOT_FOUND, PasswordChangeResult.NotFound.INSTANCE);
+      return Verdict.failure(rejected(subject,
+          PasswordChangeRejected.Reason.NOT_FOUND, PasswordChangeResult.NotFound.INSTANCE));
     }
     CredentialRecord record = existing.get();
     // JS-SEC-123 (CWE-178): every event names the account as its record does.
@@ -323,17 +554,19 @@ public final class PasswordChangeService implements HasLogger {
     CredentialLifecycleDecision lifecycle = lifecycleService.decide(record.status());
     if (lifecycle instanceof CredentialLifecycleDecision.BlockedTemporary
         || lifecycle instanceof CredentialLifecycleDecision.BlockedPermanent) {
-      return rejected(account, PasswordChangeRejected.Reason.BLOCKED,
-          new PasswordChangeResult.Blocked(lifecycle));
+      hashingService.verifyAgainstNothing(command.currentPassword());
+      return Verdict.notCounted(rejected(account, PasswordChangeRejected.Reason.BLOCKED,
+          new PasswordChangeResult.Blocked(lifecycle)));
     }
     // JS-SEC-161 (CWE-620, CWE-640): COMPROMISED -> MUST_CHANGE keeps the
     // compromised secret. Verified here, it would let whoever holds the leak set
     // a password of their own and take the account over - with the change then
     // counted as the rotation. Checked before the verification, so the answer
-    // says nothing about the password.
+    // says nothing about the password; the dummy run only evens out the cost.
     if (record.secretRotationRequired()) {
-      return rejected(account, PasswordChangeRejected.Reason.RESET_REQUIRED,
-          PasswordChangeResult.ResetRequired.INSTANCE);
+      hashingService.verifyAgainstNothing(command.currentPassword());
+      return Verdict.notCounted(rejected(account, PasswordChangeRejected.Reason.RESET_REQUIRED,
+          PasswordChangeResult.ResetRequired.INSTANCE));
     }
 
     // The free checks of the new password run before the KDF (CWE-203, CWE-400):
@@ -345,16 +578,26 @@ public final class PasswordChangeService implements HasLogger {
     PasswordInputValidationResult inputCheck =
         inputValidator.validate(command.newPassword(), inputPolicy);
     if (inputCheck instanceof PasswordInputValidationResult.Rejected rejected) {
-      return newPasswordRejected(account, rejected.violation());
+      return Verdict.notCounted(newPasswordRejected(account, rejected.violation()));
+    }
+    // SL043 (CWE-521): the context-aware rules are free as well.
+    Result<PasswordInputValidationResult, String> contextCheck =
+        checkContext(record, command.newPassword());
+    if (contextCheck.isFailure()) {
+      return Verdict.notCounted(unavailable(account));
+    }
+    if (contextCheck.getOrThrow() instanceof PasswordInputValidationResult.Rejected rejected) {
+      return Verdict.notCounted(newPasswordRejected(account, rejected.violation()));
     }
     // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed password is refused before it
     // is hashed. "Could not check" under BLOCK is "try again later", not "listed".
-    CompromisedPasswordScreen.Outcome screened = compromisedScreen.screen(command.newPassword());
+    CompromisedPasswordScreen.Outcome screened =
+        seams.compromisedScreen().screen(command.newPassword());
     if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
-      return newPasswordRejected(account, PasswordInputViolation.COMPROMISED);
+      return Verdict.notCounted(newPasswordRejected(account, PasswordInputViolation.COMPROMISED));
     }
     if (screened == CompromisedPasswordScreen.Outcome.UNAVAILABLE) {
-      return unavailable(account);
+      return Verdict.notCounted(unavailable(account));
     }
 
     CredentialVerificationResult verifyResult = hashingService.verify(
@@ -364,12 +607,21 @@ public final class PasswordChangeService implements HasLogger {
     // a failed attempt and audit a rejected password for a user who typed the
     // right one - under load, that locks correct users out of the change.
     if (verifyResult.temporarilyUnavailable()) {
-      return unavailable(account);
+      return Verdict.notCounted(unavailable(account));
     }
     if (!(verifyResult instanceof CredentialVerificationResult.Verified)) {
-      return rejected(account, PasswordChangeRejected.Reason.CURRENT_PASSWORD_REJECTED,
-          PasswordChangeResult.CurrentPasswordRejected.INSTANCE);
+      return Verdict.failure(rejected(account,
+          PasswordChangeRejected.Reason.CURRENT_PASSWORD_REJECTED,
+          PasswordChangeResult.CurrentPasswordRejected.INSTANCE));
     }
+    // From here on the current password is proven: every outcome counts as a success
+    // for the throttle (SL046) - it is what the failure counter is about.
+    return Verdict.success(changeVerified(command, record, account));
+  }
+
+  /** The steps of a change after the current password verified. */
+  private PasswordChangeResult changeVerified(PasswordChangeCommand command,
+                                              CredentialRecord record, String account) {
     // SB22 (CWE-620): the store records every write through replaceSecretIfCurrent
     // as a new secret - it cannot tell, since a fresh salt changes every hash.
     // Writing the verified current password again would clear MUST_CHANGE with
@@ -379,6 +631,21 @@ public final class PasswordChangeService implements HasLogger {
     // input, so the plain UTF-8 bytes are the comparison form.
     if (sameSecret(command.currentPassword(), command.newPassword())) {
       return newPasswordRejected(account, PasswordInputViolation.SAME_AS_CURRENT);
+    }
+    // SL043 (CWE-521, CWE-203): the history only after the verification - before it,
+    // "reused" would tell a caller with a foreign session which candidates were
+    // earlier passwords, at up to retainLast KDF runs per guess.
+    PasswordHistoryService history = seams.history();
+    if (history != null) {
+      PasswordHistoryCheck reuse =
+          history.check(account, command.newPassword(), seams.historyPolicy());
+      if (reuse instanceof PasswordHistoryCheck.Reused) {
+        return newPasswordRejected(account, PasswordInputViolation.REUSED);
+      }
+      if (reuse instanceof PasswordHistoryCheck.Indeterminate) {
+        // JS-SEC-126 (CWE-636): "could not tell" is no "not reused".
+        return unavailable(account);
+      }
     }
 
     PasswordHashResult newHash;
@@ -410,6 +677,17 @@ public final class PasswordChangeService implements HasLogger {
     // whose failures are logged but do not undo the change.
     publish(new PasswordChanged(now, account));
 
+    // SL043: the new envelope joins the history under the record's own name.
+    if (history != null) {
+      try {
+        history.recordNew(account, newHash.encodedHash(), now, seams.historyPolicy());
+      } catch (RuntimeException failure) {
+        logger().warn("credential/change-history-not-recorded: the new password of user '{}'"
+                + " could not be recorded in the password history: {}",
+            LogFieldScrubber.scrub(account), LogFieldScrubber.scrubCause(failure));
+      }
+    }
+
     // Clear MUST_CHANGE if applicable. Failure here is non-fatal:
     // the password update has already succeeded, and the next
     // verification will re-evaluate the lifecycle.
@@ -424,8 +702,8 @@ public final class PasswordChangeService implements HasLogger {
         // The password is new; the credential stays MUST_CHANGE.
         logger().warn("credential/rotation-not-recorded: the password of user '{}' was"
             + " changed, but the credential store did not record the new secret, so the"
-            + " credential stays {}: {}", LogFieldScrubber.scrub(record.username()),
-            CredentialStatus.MUST_CHANGE, refused.getMessage());
+            + " credential stays {}: {}", LogFieldScrubber.scrub(account),
+            CredentialStatus.MUST_CHANGE, LogFieldScrubber.scrubCause(refused));
       }
     }
 
@@ -437,25 +715,89 @@ public final class PasswordChangeService implements HasLogger {
     // JS-SEC-123 (CWE-178): both are addressed with the record's own name. The
     // reset service keys its links on it, and with the spelling of the command
     // a change requested as "ALICE" would leave the links of "alice" open.
+    // SL052 (CWE-117): the name and the text of the failure are scrubbed - neither
+    // the store nor a foreign listener vouches for what they contain.
+    ResetTokenStore resetTokenStore = seams.resetTokenStore();
     if (resetTokenStore != null) {
       try {
         resetTokenStore.retireOpenTokens(account);
       } catch (RuntimeException failure) {
         logger().warn("credential/change-reset-links-not-retired: open reset links of "
             + "user '{}' could not be retired after the password change: {}",
-            account, failure.toString());
+            LogFieldScrubber.scrub(account), LogFieldScrubber.scrubCause(failure));
       }
     }
     try {
-      changeListener.credentialChanged(account,
+      seams.changeListener().credentialChanged(account,
           CredentialChangeListener.Cause.PASSWORD_CHANGED, now);
     } catch (RuntimeException failure) {
       logger().warn("credential/change-listener-failed: listener failed after the "
-          + "password change of user '{}': {}", account, failure.toString());
+              + "password change of user '{}': {}", LogFieldScrubber.scrub(account),
+          LogFieldScrubber.scrubCause(failure));
     }
 
     return new PasswordChangeResult.Succeeded(
         SessionHandlingDecision.INVALIDATE_OTHER_SESSIONS);
+  }
+
+  /**
+   * The context-aware check of {@code newPassword} for {@code record} (SL043, CWE-521):
+   * {@code Accepted} without configured rules; a failure when the context could not be
+   * built - a rule that could not be applied is not passed.
+   */
+  private Result<PasswordInputValidationResult, String> checkContext(
+      CredentialRecord record, SecretValue newPassword) {
+    if (seams.contextValidator() == null) {
+      return Result.success(PasswordInputValidationResult.Accepted.INSTANCE);
+    }
+    PasswordContext context;
+    try {
+      context = seams.contextOf().apply(record);
+    } catch (RuntimeException failure) {
+      logger().warn("credential/change-context-unavailable: the password context of user '{}'"
+              + " could not be built: {}", LogFieldScrubber.scrub(record.username()),
+          LogFieldScrubber.scrubCause(failure));
+      return Result.failure(CONTEXT_UNAVAILABLE);
+    }
+    if (context == null) {
+      logger().warn("credential/change-context-unavailable: no password context for user '{}'",
+          LogFieldScrubber.scrub(record.username()));
+      return Result.failure(CONTEXT_UNAVAILABLE);
+    }
+    return Result.success(seams.contextValidator().validate(newPassword, inputPolicy, context));
+  }
+
+  /**
+   * The subject of an audit event: the record's own name, or the command's name scrubbed
+   * and bounded when no record exists (SB23, CWE-117).
+   */
+  private static String subjectOf(Optional<CredentialRecord> existing,
+                                  PasswordChangeCommand command) {
+    return existing.map(CredentialRecord::username)
+        .orElseGet(() -> LogFieldScrubber.scrubAndBound(command.username()));
+  }
+
+  /** Reports the outcome of an admitted attempt to the throttle (SL046). */
+  private void completeAttempt(AbuseDetectionService abuseDetection,
+                               AbuseAttemptContext attempt, AttemptOutcome outcome) {
+    try {
+      abuseDetection.complete(attempt, outcome);
+    } catch (RuntimeException failure) {
+      // The change itself is decided; a counter that could not be updated must not
+      // turn its result into an error.
+      logger().warn("credential/change-throttle-record-failed: {}",
+          LogFieldScrubber.scrubCause(failure));
+    }
+  }
+
+  /** Gives an admitted attempt without a verdict on the password back to the throttle (SL046). */
+  private void abandonAttempt(AbuseDetectionService abuseDetection, AbuseAttemptContext attempt) {
+    try {
+      abuseDetection.abandon(attempt);
+    } catch (RuntimeException failure) {
+      logger().warn("credential/change-throttle-abandon-failed: {}",
+          LogFieldScrubber.scrubCause(failure));
+    }
   }
 
   /** Publishes the refusal of a new password and returns its result (SB23). */
@@ -487,8 +829,8 @@ public final class PasswordChangeService implements HasLogger {
    */
   private void publish(AuditEvent event) {
     try {
-      JCustosAuditService sink = auditService != null
-          ? auditService
+      JCustosAuditService sink = seams.auditService() != null
+          ? seams.auditService()
           : JCustosServiceResolver.securityAuditService();
       sink.publish(event);
     } catch (RuntimeException auditFailure) {
@@ -511,6 +853,99 @@ public final class PasswordChangeService implements HasLogger {
     } finally {
       Arrays.fill(currentBytes, (byte) 0);
       Arrays.fill(proposedBytes, (byte) 0);
+    }
+  }
+
+  /**
+   * The result of a change and how it counts for the throttle: {@code counted}
+   * {@code null} gives the admission back (SL046).
+   */
+  private record Verdict(PasswordChangeResult result, AttemptOutcome counted) {
+
+    static Verdict failure(PasswordChangeResult result) {
+      return new Verdict(result, AttemptOutcome.FAILURE);
+    }
+
+    static Verdict success(PasswordChangeResult result) {
+      return new Verdict(result, AttemptOutcome.SUCCESS);
+    }
+
+    static Verdict notCounted(PasswordChangeResult result) {
+      return new Verdict(result, null);
+    }
+  }
+
+  /**
+   * The optional collaborators of a service; each {@code with...} method of the
+   * service returns a copy with one of them set.
+   *
+   * @param resetTokenStore   JS-SEC-128: open reset links are retired after a change when
+   *                          present; may be {@code null}
+   * @param changeListener    JS-SEC-128: notified after a change; never {@code null}
+   * @param compromisedScreen the compromised-password step for the new password; never
+   *                          {@code null}
+   * @param auditService      SB23: the audit service; {@code null} resolves
+   *                          {@link JCustosServiceResolver#securityAuditService()} per event
+   * @param abuseDetection    SL046: the throttle; may be {@code null}
+   * @param history           SL043: the password history; may be {@code null}
+   * @param historyPolicy     SL043: the policy of {@code history}; {@code null} without it
+   * @param contextValidator  SL043: the context-aware rules; may be {@code null}
+   * @param contextOf         SL043: the context of an account; {@code null} without
+   *                          {@code contextValidator}
+   */
+  private record Seams(
+      ResetTokenStore resetTokenStore,
+      CredentialChangeListener changeListener,
+      CompromisedPasswordScreen compromisedScreen,
+      JCustosAuditService auditService,
+      AbuseDetectionService abuseDetection,
+      PasswordHistoryService history,
+      PasswordHistoryPolicy historyPolicy,
+      ContextAwarePasswordValidator contextValidator,
+      Function<CredentialRecord, PasswordContext> contextOf) {
+
+    static final Seams NONE = new Seams(null, CredentialChangeListener.noop(),
+        CompromisedPasswordScreen.none(), null, null, null, null, null, null);
+
+    Seams {
+      Objects.requireNonNull(changeListener, "changeListener");
+      Objects.requireNonNull(compromisedScreen, "compromisedScreen");
+    }
+
+    Seams withResetTokenStore(ResetTokenStore store) {
+      return new Seams(store, changeListener, compromisedScreen, auditService, abuseDetection,
+          history, historyPolicy, contextValidator, contextOf);
+    }
+
+    Seams withChangeListener(CredentialChangeListener listener) {
+      return new Seams(resetTokenStore, listener, compromisedScreen, auditService,
+          abuseDetection, history, historyPolicy, contextValidator, contextOf);
+    }
+
+    Seams withCompromisedScreen(CompromisedPasswordScreen screen) {
+      return new Seams(resetTokenStore, changeListener, screen, auditService, abuseDetection,
+          history, historyPolicy, contextValidator, contextOf);
+    }
+
+    Seams withAuditService(JCustosAuditService audit) {
+      return new Seams(resetTokenStore, changeListener, compromisedScreen, audit,
+          abuseDetection, history, historyPolicy, contextValidator, contextOf);
+    }
+
+    Seams withAbuseDetection(AbuseDetectionService throttle) {
+      return new Seams(resetTokenStore, changeListener, compromisedScreen, auditService,
+          throttle, history, historyPolicy, contextValidator, contextOf);
+    }
+
+    Seams withHistory(PasswordHistoryService service, PasswordHistoryPolicy policy) {
+      return new Seams(resetTokenStore, changeListener, compromisedScreen, auditService,
+          abuseDetection, service, policy, contextValidator, contextOf);
+    }
+
+    Seams withContextRules(ContextAwarePasswordValidator validator,
+                           Function<CredentialRecord, PasswordContext> context) {
+      return new Seams(resetTokenStore, changeListener, compromisedScreen, auditService,
+          abuseDetection, history, historyPolicy, validator, context);
     }
   }
 }

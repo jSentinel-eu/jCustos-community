@@ -300,7 +300,7 @@ class PepperCompromisePlaybookTest {
           kit.resetTokens.findBySelector(selectorOf(link)).orElseThrow().status(),
           "the link stays usable for another password");
 
-      assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+      assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
           reset.consume(link, SecretValue.ofString(NEXT_PASSWORD)));
       CredentialRecord after = kit.credentials.findByUsername(USER).orElseThrow();
       assertEquals(Optional.of(NEW_KEY), pepperKeyIdOf(after.encodedHash()));
@@ -354,7 +354,7 @@ class PepperCompromisePlaybookTest {
       PasswordResetService reset = resetService(removed);
       String link = issueLink(reset);
 
-      assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+      assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
           reset.consume(link, SecretValue.ofString(PASSWORD)),
           "without the old key the reuse check sees nothing - why branch (b) keeps the key");
       assertFalse(refusalReasons(reset).contains(PasswordResetRejected.Reason.SAME_AS_CURRENT));

@@ -76,7 +76,15 @@ public record PasswordChangeRejected(
     /** A check could not be carried out - KDF limiter or compromised-password check. */
     UNAVAILABLE,
     /** The compare-and-swap on the stored hash lost against a concurrent change. */
-    CONFLICT
+    CONFLICT,
+    /**
+     * The abuse detection configured with {@code PasswordChangeService.withAbuseDetection}
+     * refused the attempt before the current password was verified (SL046, CWE-307). The caller
+     * receives the answer of a check that could not be carried out.
+     *
+     * @since 00.87.00
+     */
+    THROTTLED
   }
 
   /** Validates the record components. */

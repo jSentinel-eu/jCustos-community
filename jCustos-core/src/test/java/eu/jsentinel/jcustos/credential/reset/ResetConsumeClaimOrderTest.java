@@ -124,7 +124,7 @@ class ResetConsumeClaimOrderTest {
     PasswordResetConsumeResult first =
         reset.consume(link, SecretValue.ofString("first callers password"));
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE, first);
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class, first);
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE, second.get());
     assertEquals(1, store.hashWrites.get(), "one link must write exactly one password");
     assertTrue(kit.passwordIs("carol", "first callers password"));
@@ -164,7 +164,7 @@ class ResetConsumeClaimOrderTest {
 
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
         reset.consume(link, SecretValue.ofString("short")));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString("a brand new password")),
         "validation runs before the claim; a typo must not cost the user the link");
   }
@@ -202,7 +202,7 @@ class ResetConsumeClaimOrderTest {
         });
     String link = issue(reset, "carol");
 
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, SecretValue.ofString("a brand new password")));
     assertTrue(kit.passwordIs("carol", "a brand new password"));
   }

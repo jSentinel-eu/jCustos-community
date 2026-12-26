@@ -44,6 +44,11 @@ import eu.jsentinel.jcustos.credential.change.CredentialChangeListener;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordPolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordScreen;
+import eu.jsentinel.jcustos.credential.history.PasswordHistoryCheck;
+import eu.jsentinel.jcustos.credential.history.PasswordHistoryPolicy;
+import eu.jsentinel.jcustos.credential.history.PasswordHistoryService;
+import eu.jsentinel.jcustos.credential.input.ContextAwarePasswordValidator;
+import eu.jsentinel.jcustos.credential.input.PasswordContext;
 import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidationResult;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
@@ -80,6 +85,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
@@ -164,6 +170,18 @@ import java.util.function.Predicate;
  * Without the seam every request is accepted and the adapter is expected to
  * throttle before it calls the service.</p>
  *
+ * <p>Since 00.87.00 (SL046, CWE-799, decision SL046-D2) the same seam limits the
+ * consumes of links per client: {@link #consume(String, SecretValue, String)} admits every
+ * presented link as {@link AbuseAttemptType#RESET_CONSUME} with the client address, before
+ * the token is parsed or anything is looked up. A consume the throttle refuses fails with
+ * {@link PasswordResetConsumeResult.Failed} and the audit reason
+ * {@link PasswordResetRejected.Reason#THROTTLED}, without a store access or a KDF run.
+ * {@link eu.jsentinel.jcustos.credential.abuse.AbuseLimitsPolicy#defaults()} delays from
+ * the tenth and blocks from the thirtieth consume of one address within 15 minutes. Without
+ * a client address - {@link #consume(String, SecretValue)} - the address dimension counts
+ * nothing; until 00.86.00 the consume was never throttled, and the shipped limit for
+ * {@code RESET_CONSUME} applied to nothing.</p>
+ *
  * <h2>Consume</h2>
  * <p>{@link #consume(String, SecretValue)} parses the wire token,
  * looks up the digest record by selector, checks expiry and status,
@@ -212,6 +230,22 @@ import java.util.function.Predicate;
  * instance, per link: they do not survive a restart and are not shared between
  * nodes.</p>
  *
+ * <h2>Password history and context-aware rules</h2>
+ * <p>Since 00.87.00 (SL043, CWE-521)
+ * {@link #withPasswordHistory(PasswordHistoryService, PasswordHistoryPolicy)} and
+ * {@link #withContextAwareValidation(ContextAwarePasswordValidator, Function)} apply the two
+ * optional rules to the new password of a reset. Until 00.86.00 a reset bypassed both: the
+ * account is resolved only inside {@link #consume}, so an adapter could neither check the
+ * history or the user name in the password before the write nor record the new envelope
+ * afterwards. The context-aware rules are free and run once the credential is resolved; the
+ * history check costs a KDF run per retained entry and runs after the comparison with the
+ * stored password, for a verified link only. A refused password fails the consume before the
+ * claim, so the link stays usable for another password. A refusal for reuse counts towards
+ * the same {@value #MAX_SAME_SECRET_REFUSALS} refusals per link as one for the stored
+ * password, so an open link is no unlimited oracle for the account's earlier passwords
+ * either. After the write the new envelope is recorded in the history under the record's
+ * user name.</p>
+ *
  * <p>An adapter that wants to say why it refused runs the same steps first -
  * {@link PasswordInputValidator} and {@link CompromisedPasswordScreen} - and
  * the consume answers only {@link PasswordResetConsumeResult.Failed}. The
@@ -254,6 +288,9 @@ import java.util.function.Predicate;
  * dropped silently).</p>
  */
 public final class PasswordResetService implements HasLogger {
+
+  /** Failure of {@link #checkContext}: the password context of the account could not be built. */
+  private static final String CONTEXT_UNAVAILABLE = "password context unavailable";
 
   /** Lifecycle reason key of the transition back out of {@code RESET_PENDING} (JS-SEC-121). */
   static final String REASON_RESET_LAPSED = "reset-lapsed";
@@ -314,6 +351,8 @@ public final class PasswordResetService implements HasLogger {
   private final CredentialChangeListener changeListener;
   /** Optional compromised-password step for the new password; never {@code null}. */
   private final CompromisedPasswordScreen compromisedScreen;
+  /** Optional password rules of SL043 - history and context; never {@code null}. */
+  private final PasswordRules rules;
 
   public PasswordResetService(
       CredentialStore credentialStore,
@@ -348,7 +387,8 @@ public final class PasswordResetService implements HasLogger {
       JCustosAuditService auditService) {
     this(credentialStore, resetStore, tokens, links(resetStore, tokens, clock), hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
-        null, CredentialChangeListener.noop(), CompromisedPasswordScreen.none());
+        null, CredentialChangeListener.noop(), CompromisedPasswordScreen.none(),
+        PasswordRules.NONE);
   }
 
   /**
@@ -378,7 +418,8 @@ public final class PasswordResetService implements HasLogger {
       JCustosAuditService auditService,
       AbuseDetectionService abuseDetection,
       CredentialChangeListener changeListener,
-      CompromisedPasswordScreen compromisedScreen) {
+      CompromisedPasswordScreen compromisedScreen,
+      PasswordRules rules) {
     this.auditService = auditService;
     this.credentialStore = Objects.requireNonNull(credentialStore, "credentialStore");
     this.resetStore = Objects.requireNonNull(resetStore, "resetStore");
@@ -392,6 +433,7 @@ public final class PasswordResetService implements HasLogger {
     this.abuseDetection = abuseDetection;
     this.changeListener = Objects.requireNonNull(changeListener, "changeListener");
     this.compromisedScreen = Objects.requireNonNull(compromisedScreen, "compromisedScreen");
+    this.rules = Objects.requireNonNull(rules, "rules");
   }
 
   /**
@@ -426,7 +468,7 @@ public final class PasswordResetService implements HasLogger {
     return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
         Objects.requireNonNull(abuseDetection, "abuseDetection"), changeListener,
-        compromisedScreen);
+        compromisedScreen, rules);
   }
 
   /**
@@ -444,7 +486,8 @@ public final class PasswordResetService implements HasLogger {
   public PasswordResetService withCredentialChangeListener(CredentialChangeListener listener) {
     return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
-        abuseDetection, Objects.requireNonNull(listener, "listener"), compromisedScreen);
+        abuseDetection, Objects.requireNonNull(listener, "listener"), compromisedScreen,
+        rules);
   }
 
   /**
@@ -472,7 +515,68 @@ public final class PasswordResetService implements HasLogger {
       CompromisedPasswordChecker checker, CompromisedPasswordPolicy policy) {
     return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
         inputValidator, inputPolicy, lifecycleService, clock, auditService,
-        abuseDetection, changeListener, new CompromisedPasswordScreen(checker, policy));
+        abuseDetection, changeListener, new CompromisedPasswordScreen(checker, policy), rules);
+  }
+
+  /**
+   * Returns a copy of this service that refuses a new password the account used before and
+   * records the new password of every consumed reset in the history (SL043, CWE-521).
+   *
+   * <p>The check runs on a link whose verifier matched, after the comparison with the stored
+   * password (SB22) and before the link is claimed: a retained entry that verifies fails the
+   * consume with {@link PasswordResetConsumeResult.Failed} and the audit reason
+   * {@link PasswordResetRejected.Reason#REUSED_PASSWORD}; a history that could not be checked
+   * ({@link PasswordHistoryCheck.Indeterminate}) fails it with
+   * {@link PasswordResetRejected.Reason#UNAVAILABLE}. In both cases the link stays usable for
+   * another password; refusals for reuse count towards the
+   * {@value #MAX_SAME_SECRET_REFUSALS} refusals after which a link is retired. Once the new
+   * password is written, its envelope is recorded with {@link PasswordHistoryService#recordNew}
+   * under the record's user name; a failure there is logged and does not undo the reset. With
+   * a disabled policy nothing is checked or recorded.</p>
+   *
+   * @param history the history service; non-null
+   * @param policy  the active history policy; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordResetService withPasswordHistory(
+      PasswordHistoryService history, PasswordHistoryPolicy policy) {
+    return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
+        inputValidator, inputPolicy, lifecycleService, clock, auditService,
+        abuseDetection, changeListener, compromisedScreen, rules.withHistory(
+            Objects.requireNonNull(history, "history"),
+            Objects.requireNonNull(policy, "policy")));
+  }
+
+  /**
+   * Returns a copy of this service that checks the new password of every consume against the
+   * context-aware rules of {@code validator} - the user name, the parts of the e-mail address
+   * and the operator's forbidden terms (SL043, CWE-521).
+   *
+   * <p>The check is free and runs on a link whose verifier matched, once the credential of the
+   * link is resolved and before the link is claimed; {@code contextOf} builds the context from
+   * the stored record. A violation fails the consume with
+   * {@link PasswordResetConsumeResult.Failed} and the audit reason
+   * {@link PasswordResetRejected.Reason#NEW_PASSWORD_REJECTED}; the link stays usable. A
+   * {@code contextOf} that throws or returns {@code null} fails it with
+   * {@link PasswordResetRejected.Reason#UNAVAILABLE}: a rule that could not be applied is not
+   * passed.</p>
+   *
+   * @param validator the context-aware validator; non-null
+   * @param contextOf the context of an account; non-null
+   * @return a new service; this instance is unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordResetService withContextAwareValidation(
+      ContextAwarePasswordValidator validator,
+      Function<CredentialRecord, PasswordContext> contextOf) {
+    return new PasswordResetService(credentialStore, resetStore, tokens, links, hashingService,
+        inputValidator, inputPolicy, lifecycleService, clock, auditService,
+        abuseDetection, changeListener, compromisedScreen, rules.withContextRules(
+            Objects.requireNonNull(validator, "validator"),
+            Objects.requireNonNull(contextOf, "contextOf")));
   }
 
   /**
@@ -762,13 +866,78 @@ public final class PasswordResetService implements HasLogger {
    * <p>Every failure publishes {@link PasswordResetRejected} with its reason,
    * throttled per reason, account and selector (SB23); see the class
    * description.</p>
+   *
+   * <p>Equivalent to {@link #consume(String, SecretValue, String)} without a client
+   * address.</p>
+   *
+   * @return {@link PasswordResetConsumeResult.Succeeded} with the account's name, which the
+   *     adapter does not show to the holder of the link, or
+   *     {@link PasswordResetConsumeResult.Failed}
    */
   public PasswordResetConsumeResult consume(
       String wireToken, SecretValue newPassword) {
+    return consume(wireToken, newPassword, null);
+  }
+
+  /**
+   * Consumes the supplied wire token for a request that came from {@code clientAddress}; see
+   * {@link #consume(String, SecretValue)}. With a throttle
+   * ({@link #withAbuseDetection(AbuseDetectionService)}) every call is admitted as
+   * {@link AbuseAttemptType#RESET_CONSUME} with the client address before the token is parsed;
+   * a refused call fails with {@link PasswordResetConsumeResult.Failed} and the audit reason
+   * {@link PasswordResetRejected.Reason#THROTTLED} (SL046, CWE-799). The service reports every
+   * admitted call back, so the adapter must not record {@code RESET_CONSUME} a second time.
+   *
+   * @param wireToken     the link as the holder presents it
+   * @param newPassword   the new password; non-null
+   * @param clientAddress resolved client address for the per-address limit of the throttle, or
+   *                      {@code null} when unknown
+   * @return {@link PasswordResetConsumeResult.Succeeded} with the account's name, or
+   *     {@link PasswordResetConsumeResult.Failed}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordResetConsumeResult consume(
+      String wireToken, SecretValue newPassword, String clientAddress) {
     Objects.requireNonNull(newPassword, "newPassword");
     Instant now = Instant.now(clock);
     sweepRefusalAuditIfDue(now);
+    if (abuseDetection == null) {
+      return consumeAdmitted(wireToken, newPassword, now);
+    }
+    // SL046 (CWE-799, decision SL046-D2): every presented link counts against the
+    // client's RESET_CONSUME budget before anything is parsed or looked up, so a flood of
+    // guessed links costs neither store accesses nor KDF runs once it is refused.
+    AbuseAttemptContext attempt = new AbuseAttemptContext(AbuseAttemptType.RESET_CONSUME,
+        Optional.empty(), Optional.ofNullable(clientAddress), TenantId.DEFAULT, now);
+    AbuseDecision decision = abuseDetection.admit(attempt);
+    if (decision instanceof AbuseDecision.Block
+        || decision instanceof AbuseDecision.RequireAdditionalCheck) {
+      if (decision instanceof AbuseDecision.RequireAdditionalCheck) {
+        // The service cannot run a step-up: refused, and the admission given back.
+        abandonAttempt(attempt);
+      }
+      return failed(now, null, null, PasswordResetRejected.Reason.THROTTLED);
+    }
+    // XR09-6 (CWE-755): an exception between admission and outcome counts as a failure.
+    AttemptOutcome outcome = AttemptOutcome.FAILURE;
+    try {
+      PasswordResetConsumeResult result = consumeAdmitted(wireToken, newPassword, now);
+      if (result instanceof PasswordResetConsumeResult.Succeeded) {
+        outcome = AttemptOutcome.SUCCESS;
+      }
+      return result;
+    } finally {
+      completeAttempt(attempt, outcome);
+    }
+  }
 
+  /**
+   * Consumes a link the throttle admitted (or for a service without a throttle): everything
+   * of {@link #consume(String, SecretValue, String)} after the admission.
+   */
+  private PasswordResetConsumeResult consumeAdmitted(
+      String wireToken, SecretValue newPassword, Instant now) {
     Optional<SelectorVerifierToken> parsed = tokens.parse(wireToken);
     if (parsed.isEmpty()) {
       // SB23: nothing of a token that does not parse is recorded - it may be anything.
@@ -825,6 +994,18 @@ public final class PasswordResetService implements HasLogger {
     // JS-SEC-074 (CWE-640): the claim above already retired the other open links.
     publish(new PasswordResetCompleted(now, account, selector));
 
+    // SL043: the new envelope joins the history under the record's own name.
+    PasswordHistoryService history = rules.history();
+    if (history != null) {
+      try {
+        history.recordNew(account, newHash.encodedHash(), now, rules.historyPolicy());
+      } catch (RuntimeException failure) {
+        logger().warn("credential/reset-history-not-recorded: the new password of user '{}'"
+                + " could not be recorded in the password history: {}",
+            LogFieldScrubber.scrub(account), LogFieldScrubber.scrubCause(failure));
+      }
+    }
+
     // Move the credential back to ACTIVE. JS-SEC-161 (CWE-620): MUST_CHANGE is
     // cleared too - the reset wrote a secret only the owner of the recovery
     // channel chose, which is what MUST_CHANGE asks for, and for a credential
@@ -846,7 +1027,7 @@ public final class PasswordResetService implements HasLogger {
         logger().warn("credential/rotation-not-recorded: the password of user '{}' was"
             + " reset, but the credential store did not record the new secret, so the"
             + " credential stays {}: {}", LogFieldScrubber.scrub(account),
-            statusBefore, refused.getMessage());
+            statusBefore, LogFieldScrubber.scrubCause(refused));
       }
     }
     // JS-SEC-121: the reset completed; there is no earlier status to return to.
@@ -855,14 +1036,17 @@ public final class PasswordResetService implements HasLogger {
     // JS-SEC-128 (CWE-613): whatever was obtained with the old password is
     // handed to the listener for revocation. The password is already replaced,
     // so a failing listener is logged and does not turn the reset into a failure.
+    // SL052 (CWE-117): the name and the text of the failure are scrubbed.
     try {
       changeListener.credentialChanged(account,
           CredentialChangeListener.Cause.PASSWORD_RESET, now);
     } catch (RuntimeException failure) {
       logger().warn("credential/reset-listener-failed: listener failed after the "
-          + "password reset of user '{}': {}", account, failure.toString());
+              + "password reset of user '{}': {}", LogFieldScrubber.scrub(account),
+          LogFieldScrubber.scrubCause(failure));
     }
-    return PasswordResetConsumeResult.Succeeded.INSTANCE;
+    // SL043: the adapter learns which account the link belonged to, for its own follow-up.
+    return new PasswordResetConsumeResult.Succeeded(account);
   }
 
   /**
@@ -873,18 +1057,44 @@ public final class PasswordResetService implements HasLogger {
    * out of {@code COMPROMISED} returns it there, as a lapsed link does.
    */
   private void refuseSameSecret(BasicSingleUseToken link, Instant now) {
-    String selector = link.lookupKey();
     String account = link.owner().key();
+    int count = countRefusal(link, now);
+    logger().warn("credential/reset-same-secret-refused: a password reset of user '{}' was"
+            + " refused because the new password is the stored one (refusal {} of {})",
+        LogFieldScrubber.scrub(account), count, MAX_SAME_SECRET_REFUSALS);
+    retireAfterRefusals(link, count, now);
+  }
+
+  /**
+   * SL043 (CWE-521, CWE-203): counts a refusal of an earlier password of the account for the
+   * link of {@code link} towards the same bound as a refusal of the stored password, so that an
+   * open link is no unlimited oracle for the account's history either.
+   */
+  private void refuseReused(BasicSingleUseToken link, Instant now) {
+    String account = link.owner().key();
+    int count = countRefusal(link, now);
+    logger().warn("credential/reset-reused-password-refused: a password reset of user '{}' was"
+            + " refused because the new password is a retained earlier one (refusal {} of {})",
+        LogFieldScrubber.scrub(account), count, MAX_SAME_SECRET_REFUSALS);
+    retireAfterRefusals(link, count, now);
+  }
+
+  /** Counts one refusal of an oracle answer for the link and returns the count (SB22, SL043). */
+  private int countRefusal(BasicSingleUseToken link, Instant now) {
     if (sameSecretRefusals.size() > SAME_SECRET_PRUNE_THRESHOLD) {
       sameSecretRefusals.values().removeIf(entry -> !entry.expiresAt().isAfter(now));
     }
-    SameSecretRefusals counted = sameSecretRefusals.merge(selector,
+    SameSecretRefusals counted = sameSecretRefusals.merge(link.lookupKey(),
         new SameSecretRefusals(1, link.expiresAt()),
         (earlier, one) -> new SameSecretRefusals(earlier.count() + 1, earlier.expiresAt()));
-    logger().warn("credential/reset-same-secret-refused: a password reset of user '{}' was"
-            + " refused because the new password is the stored one (refusal {} of {})",
-        LogFieldScrubber.scrub(account), counted.count(), MAX_SAME_SECRET_REFUSALS);
-    if (counted.count() < MAX_SAME_SECRET_REFUSALS) {
+    return counted.count();
+  }
+
+  /** Retires the link once {@code count} reached {@link #MAX_SAME_SECRET_REFUSALS} (SB22). */
+  private void retireAfterRefusals(BasicSingleUseToken link, int count, Instant now) {
+    String selector = link.lookupKey();
+    String account = link.owner().key();
+    if (count < MAX_SAME_SECRET_REFUSALS) {
       return;
     }
     sameSecretRefusals.remove(selector);
@@ -892,7 +1102,7 @@ public final class PasswordResetService implements HasLogger {
         resetStore.markExpiredIfCurrent(selector, ResetTokenStatus.ISSUED);
     if (retired instanceof ResetTokenUpdateResult.Updated) {
       logger().warn("credential/reset-link-retired-same-secret: the password reset link of"
-              + " user '{}' was retired after {} refusals of the stored password",
+              + " user '{}' was retired after {} refusals of the stored or an earlier password",
           LogFieldScrubber.scrub(account), MAX_SAME_SECRET_REFUSALS);
     }
     // JS-SEC-121: like a lapsed link - the last open link of a credential on the
@@ -986,7 +1196,8 @@ public final class PasswordResetService implements HasLogger {
     } catch (RuntimeException failure) {
       // The request itself is decided; a counter that could not be updated
       // must not turn an issued link into an error.
-      logger().warn("credential/reset-throttle-record-failed: {}", failure.toString());
+      logger().warn("credential/reset-throttle-record-failed: {}",
+          LogFieldScrubber.scrubCause(failure));
     }
   }
 
@@ -996,7 +1207,8 @@ public final class PasswordResetService implements HasLogger {
       abuseDetection.abandon(attempt);
     } catch (RuntimeException failure) {
       // The request is refused either way.
-      logger().warn("credential/reset-throttle-abandon-failed: {}", failure.toString());
+      logger().warn("credential/reset-throttle-abandon-failed: {}",
+          LogFieldScrubber.scrubCause(failure));
     }
   }
 
@@ -1045,9 +1257,64 @@ public final class PasswordResetService implements HasLogger {
   }
 
   /**
+   * The context-aware check of {@code newPassword} for {@code record} (SL043, CWE-521):
+   * {@code Accepted} without configured rules; a failure when the context could not be built -
+   * a rule that could not be applied is not passed.
+   */
+  private Result<PasswordInputValidationResult, String> checkContext(
+      CredentialRecord record, SecretValue newPassword) {
+    if (rules.contextValidator() == null) {
+      return Result.success(PasswordInputValidationResult.Accepted.INSTANCE);
+    }
+    PasswordContext context;
+    try {
+      context = rules.contextOf().apply(record);
+    } catch (RuntimeException failure) {
+      logger().warn("credential/reset-context-unavailable: the password context of user '{}'"
+              + " could not be built: {}", LogFieldScrubber.scrub(record.username()),
+          LogFieldScrubber.scrubCause(failure));
+      return Result.failure(CONTEXT_UNAVAILABLE);
+    }
+    if (context == null) {
+      logger().warn("credential/reset-context-unavailable: no password context for user '{}'",
+          LogFieldScrubber.scrub(record.username()));
+      return Result.failure(CONTEXT_UNAVAILABLE);
+    }
+    return Result.success(rules.contextValidator().validate(newPassword, inputPolicy, context));
+  }
+
+  /**
+   * The optional password rules of SL043.
+   *
+   * @param history          the password history; may be {@code null}
+   * @param historyPolicy    the policy of {@code history}; {@code null} without it
+   * @param contextValidator the context-aware rules; may be {@code null}
+   * @param contextOf        the context of an account; {@code null} without
+   *                         {@code contextValidator}
+   */
+  private record PasswordRules(
+      PasswordHistoryService history,
+      PasswordHistoryPolicy historyPolicy,
+      ContextAwarePasswordValidator contextValidator,
+      Function<CredentialRecord, PasswordContext> contextOf) {
+
+    static final PasswordRules NONE = new PasswordRules(null, null, null, null);
+
+    PasswordRules withHistory(PasswordHistoryService service, PasswordHistoryPolicy policy) {
+      return new PasswordRules(service, policy, contextValidator, contextOf);
+    }
+
+    PasswordRules withContextRules(ContextAwarePasswordValidator validator,
+                                   Function<CredentialRecord, PasswordContext> context) {
+      return new PasswordRules(history, historyPolicy, validator, context);
+    }
+  }
+
+  /**
    * The checks of a consume that run on the open link after its verifier matched and before it
    * is claimed (ER07-B): the new password against the input policy, the credential, the
-   * compromised-password check and the stored password (SB22). A failed check leaves the link
+   * context-aware rules (SL043), the compromised-password check, the stored password (SB22) and
+   * the password history (SL043). A failed check leaves the link
    * open, so the holder can choose another password with it; the reason is kept for the audit.
    */
   private final class ConsumeCheck implements Predicate<BasicSingleUseToken> {
@@ -1082,6 +1349,16 @@ public final class PasswordResetService implements HasLogger {
           || record.status() == CredentialStatus.COMPROMISED) {
         return refuse(PasswordResetRejected.Reason.CREDENTIAL_STATE);
       }
+      // SL043 (CWE-521): the context-aware rules need the account, which is known only now;
+      // they are free, so they run before the list and the KDF.
+      Result<PasswordInputValidationResult, String> contextCheck =
+          checkContext(record, newPassword);
+      if (contextCheck.isFailure()) {
+        return refuse(PasswordResetRejected.Reason.UNAVAILABLE);
+      }
+      if (contextCheck.getOrThrow() instanceof PasswordInputValidationResult.Rejected) {
+        return refuse(PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
+      }
       // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed new password is refused like
       // a structurally invalid one - before the claim, so the link stays usable,
       // and before the KDF. Asked only for a token that verified, so an
@@ -1108,6 +1385,22 @@ public final class PasswordResetService implements HasLogger {
       if (sameSecret instanceof CredentialVerificationResult.Verified) {
         refuseSameSecret(link, now);
         return refuse(PasswordResetRejected.Reason.SAME_AS_CURRENT);
+      }
+      // SL043 (CWE-521): an earlier password of the account is no new secret either.
+      // After the comparison with the stored one and only for a verified link, so the
+      // KDF runs of the history are never spent on an unauthenticated request.
+      PasswordHistoryService history = rules.history();
+      if (history != null) {
+        PasswordHistoryCheck reuse =
+            history.check(record.username(), newPassword, rules.historyPolicy());
+        if (reuse instanceof PasswordHistoryCheck.Reused) {
+          refuseReused(link, now);
+          return refuse(PasswordResetRejected.Reason.REUSED_PASSWORD);
+        }
+        if (reuse instanceof PasswordHistoryCheck.Indeterminate) {
+          // JS-SEC-126 (CWE-636): "could not tell" is no "not reused".
+          return refuse(PasswordResetRejected.Reason.UNAVAILABLE);
+        }
       }
       credential = record;
       passed = true;

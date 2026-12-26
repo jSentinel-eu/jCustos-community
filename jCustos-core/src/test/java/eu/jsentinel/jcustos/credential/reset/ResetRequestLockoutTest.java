@@ -137,7 +137,7 @@ class ResetRequestLockoutTest {
     String link = wire(reset.issue("alice", TTL));
 
     kit.clock.advance(Duration.ofSeconds(1));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, secret("a brand new password")));
 
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
@@ -161,7 +161,7 @@ class ResetRequestLockoutTest {
         "the compromised password must not open the login while the reset is pending");
 
     kit.clock.advance(Duration.ofSeconds(1));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, secret("a brand new password")));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
     assertTrue(kit.resetTokens.statusBeforeReset("alice").isEmpty(),
@@ -193,7 +193,7 @@ class ResetRequestLockoutTest {
     // The way out of COMPROMISED is still a reset.
     String second = wire(reset.issue("alice", TTL));
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(second, secret("a brand new password")));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }
@@ -254,7 +254,7 @@ class ResetRequestLockoutTest {
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"));
     assertEquals(ResetTokenStatus.ISSUED,
         kit.resetTokens.findBySelector(selector).orElseThrow().status());
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(created.token().encode(), secret("a brand new password")));
   }
 
@@ -270,7 +270,7 @@ class ResetRequestLockoutTest {
     // ... and it leaves the state through a consumed reset, as before.
     String link = wire(reset.issue("alice", TTL));
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(link, secret("a brand new password")));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }
@@ -337,7 +337,7 @@ class ResetRequestLockoutTest {
     assertEquals(CredentialStatus.RESET_PENDING, kit.status("alice"),
         "the link issued during the release must find the credential in RESET_PENDING");
     kit.clock.advance(Duration.ofSeconds(1));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(fresh.get(), secret("a brand new password")));
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));
   }
@@ -357,7 +357,7 @@ class ResetRequestLockoutTest {
     kit.clock.advance(Duration.ofSeconds(1));
     assertInstanceOf(PasswordResetConsumeResult.Failed.class,
         reset.consume(first, secret("a brand new password")));
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(second, secret("a brand new password")));
   }
 
@@ -385,7 +385,7 @@ class ResetRequestLockoutTest {
     }
 
     assertEquals(stored, kit.resetTokens.size(), "a refused request must not mint a token");
-    assertSame(PasswordResetConsumeResult.Succeeded.INSTANCE,
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
         reset.consume(newest, secret("a brand new password")),
         "the last delivered link must survive the flood");
     assertEquals(CredentialStatus.ACTIVE, kit.status("alice"));

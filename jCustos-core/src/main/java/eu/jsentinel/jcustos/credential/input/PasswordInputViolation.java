@@ -32,8 +32,8 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * supplied password material (CWE-209 / CWE-522).</p>
  *
  * <p>Since 00.84.00 the enum has the constant {@link #COMPROMISED}, since
- * 00.84.30 the constant {@link #SAME_AS_CURRENT}; an exhaustive
- * {@code switch} over it needs a branch for each.</p>
+ * 00.84.30 the constant {@link #SAME_AS_CURRENT}, since 00.87.00 the constant
+ * {@link #REUSED}; an exhaustive {@code switch} over it needs a branch for each.</p>
  */
 public enum PasswordInputViolation {
   TOO_SHORT,
@@ -71,5 +71,18 @@ public enum PasswordInputViolation {
    * @since 00.84.30
    */
   @ExperimentalJCustosApi
-  SAME_AS_CURRENT
+  SAME_AS_CURRENT,
+  /**
+   * The new password is one of the account's earlier passwords that the configured
+   * {@link eu.jsentinel.jcustos.credential.history.PasswordHistoryService} retains. Reported by
+   * {@code PasswordChangeService} with
+   * {@code withPasswordHistory(...)} once the current password has been verified, like
+   * {@link #SAME_AS_CURRENT}: the history is never consulted for an unverified current
+   * password, so the constant tells nobody which passwords an account used before who has not
+   * just proven the current one (SL043, CWE-203, CWE-521).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  REUSED
 }

@@ -20,6 +20,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.credential.abuse.AbuseAttemptContext;
@@ -630,7 +631,7 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
       event.get().ifPresent(auditService::publish);
     } catch (RuntimeException failure) {
       logger().warn("credential/single-use-token-audit-failed: {} {} {}", purpose.name(), what,
-          failure.toString());
+          LogFieldScrubber.scrubCause(failure));
     }
   }
 
@@ -640,7 +641,7 @@ public final class SingleUseTokenService<R extends SingleUseTokenRecord<R>> impl
       report.run();
     } catch (RuntimeException failure) {
       logger().warn("credential/single-use-token-throttle-{}-failed: {} {}", what,
-          purpose.name(), failure.toString());
+          purpose.name(), LogFieldScrubber.scrubCause(failure));
     }
   }
 
