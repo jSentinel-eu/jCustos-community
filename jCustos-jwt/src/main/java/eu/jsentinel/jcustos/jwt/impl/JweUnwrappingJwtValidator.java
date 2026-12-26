@@ -85,13 +85,25 @@ public final class JweUnwrappingJwtValidator implements JwtValidator {
     if (compactJwt.length() > JoseLimits.MAX_COMPACT_BYTES) {
       return Result.failure(new JwtValidationError.MalformedJwt("compact JWT exceeds the size cap"));
     }
-    if (JoseLimits.countSegments(compactJwt) != 5) {
+    if (JoseLimits.countSegments(compactJwt) != JoseLimits.JWE_SEGMENTS) {
       return delegate.validate(compactJwt);
     }
-    Result<String, JweDecodingError> decrypted = jweDecoder.decode(compactJwt, decryptionKey);
-    return decrypted.fold(
-        inner -> delegate.validate(inner),
-        error -> Result.failure(toJwtError(error)));
+    // SL189 (CWE-347, CWE-20): one encrypted token, one spelling — whichever JweDecoder is plugged in.
+    if (!JoseLimits.isCanonicalCompact(compactJwt, JoseLimits.JWE_SEGMENTS)) {
+      return Result.failure(new JwtValidationError.MalformedJwt(
+          "compact JWE is not in canonical base64url form"));
+    }
+    // SL188 (CWE-248, CWE-755): the decorator keeps the Result contract of JwtValidator even for a
+    // JweDecoder that throws, as the late steps of NimbusJwtValidator do (JS-SEC-149) — an escaping
+    // RuntimeException turned a back-channel logout into an HTTP 500.
+    try {
+      Result<String, JweDecodingError> decrypted = jweDecoder.decode(compactJwt, decryptionKey);
+      return decrypted.fold(
+          inner -> delegate.validate(inner),
+          error -> Result.failure(toJwtError(error)));
+    } catch (RuntimeException e) {
+      return Result.failure(new JwtValidationError.MalformedJwt("encrypted JWT could not be decoded"));
+    }
   }
 
   private static JwtValidationError toJwtError(JweDecodingError error) {

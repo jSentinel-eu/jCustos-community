@@ -79,6 +79,27 @@ public final class JoseLimits {
    */
   public static final Duration MAX_DPOP_FUTURE_SKEW = Duration.ofSeconds(60);
 
+  /**
+   * Number of segments of a compact JWS (RFC 7515 §7.1): header, payload, signature. The
+   * {@code expectedSegments} argument of {@link #isCanonicalCompact(String, int)} for a signed
+   * token or a DPoP proof.
+   *
+   * @since 00.87.00
+   */
+  public static final int JWS_SEGMENTS = 3;
+
+  /**
+   * Number of segments of a compact JWE (RFC 7516 §7.1): header, encrypted key, initialisation
+   * vector, ciphertext, authentication tag. The {@code expectedSegments} argument of
+   * {@link #isCanonicalCompact(String, int)} for an encrypted token.
+   *
+   * @since 00.87.00
+   */
+  public static final int JWE_SEGMENTS = 5;
+
+  /** Index of the JWE encrypted-key segment, the only one RFC 7516 allows to be empty. */
+  private static final int JWE_ENCRYPTED_KEY_SEGMENT = 1;
+
   private JoseLimits() {
   }
 
@@ -103,5 +124,71 @@ public final class JoseLimits {
       }
     }
     return dots + 1;
+  }
+
+  /**
+   * Whether {@code compact} is a JOSE compact serialisation in its single canonical spelling
+   * (SL189, CWE-347, CWE-20): exactly {@code expectedSegments} dot-separated segments, every
+   * character from the base64url alphabet {@code [A-Za-z0-9_-]} (RFC 7515 §2: no padding, no
+   * line breaks, no whitespace, no other characters), and no empty segment where the
+   * specification requires content.
+   *
+   * <p>The JOSE library skips characters outside the alphabet while decoding and trims
+   * surrounding whitespace, so without this check one signed token is accepted in any number of
+   * spellings — and anything keyed on the raw value (a token-exchange cache, a revocation list,
+   * a per-token throttle) no longer keys on the token. The parsers call it after the
+   * {@link #MAX_COMPACT_BYTES} check and before the value reaches the library.
+   *
+   * <p>Empty segments: a JWS ({@code expectedSegments == 3}) has none — jCustos accepts neither
+   * the unsecured {@code alg:none} form with its empty signature nor a detached payload. A JWE
+   * ({@code expectedSegments == 5}) may leave only its second segment, the encrypted key, empty,
+   * as RFC 7516 §7.1 prescribes for direct key agreement and direct encryption ({@code dir},
+   * {@code ECDH-ES}).
+   *
+   * @param compact          the compact serialisation; {@code null} is not canonical
+   * @param expectedSegments the required number of segments: {@link #JWS_SEGMENTS} for a JWS,
+   *                         {@link #JWE_SEGMENTS} for a JWE
+   * @return {@code true} if the value is canonical
+   * @throws IllegalArgumentException if {@code expectedSegments} is neither
+   *                                  {@link #JWS_SEGMENTS} nor {@link #JWE_SEGMENTS}
+   * @since 00.87.00
+   */
+  public static boolean isCanonicalCompact(String compact, int expectedSegments) {
+    if (expectedSegments != JWS_SEGMENTS && expectedSegments != JWE_SEGMENTS) {
+      throw new IllegalArgumentException("expectedSegments must be 3 or 5, was " + expectedSegments);
+    }
+    if (compact == null || compact.isEmpty()) {
+      return false;
+    }
+    int segment = 0;
+    int segmentLength = 0;
+    for (int i = 0; i < compact.length(); i++) {
+      char c = compact.charAt(i);
+      if (c == '.') {
+        if (segmentLength == 0 && !mayBeEmpty(segment, expectedSegments)) {
+          return false;
+        }
+        segment++;
+        if (segment >= expectedSegments) {
+          return false;
+        }
+        segmentLength = 0;
+      } else if (isBase64UrlCharacter(c)) {
+        segmentLength++;
+      } else {
+        return false;
+      }
+    }
+    return segment == expectedSegments - 1
+        && (segmentLength > 0 || mayBeEmpty(segment, expectedSegments));
+  }
+
+  private static boolean mayBeEmpty(int segment, int expectedSegments) {
+    return expectedSegments == JWE_SEGMENTS && segment == JWE_ENCRYPTED_KEY_SEGMENT;
+  }
+
+  private static boolean isBase64UrlCharacter(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        || c == '-' || c == '_';
   }
 }

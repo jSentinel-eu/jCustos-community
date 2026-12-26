@@ -11,7 +11,13 @@ import java.util.Optional;
  * claim set and the instant validation completed. The compact form is retained
  * but masked in {@link #toString()} so the raw token never leaks via logs.
  *
- * @param compact     the raw compact JWT (masked in {@code toString()})
+ * <p>Since 00.87.00 (SL189) the jCustos validators accept a compact JWT only in its canonical
+ * spelling ({@link JoseLimits#isCanonicalCompact(String, int)}): base64url characters and dots,
+ * no padding, no whitespace. A {@code compact} value produced by them is therefore a function of
+ * the token and is safe to use as a key (cache, revocation list, throttle).
+ *
+ * @param compact     the raw compact JWT (masked in {@code toString()}); canonical when it comes
+ *                    from a jCustos validator
  * @param header      the verified JOSE header
  * @param claims      the immutable claim map
  * @param validatedAt when validation completed

@@ -105,11 +105,11 @@ public final class NimbusJwtValidator implements JwtValidator {
     }
     // 1. Format check — three segments for JWS, five for JWE.
     int segments = JoseLimits.countSegments(compactJwt);
-    if (segments == 5) {
+    if (segments == JoseLimits.JWE_SEGMENTS) {
       return Result.failure(new JwtValidationError.JweNotSupported(
           "encrypted JWT (JWE) is not supported in V00.76"));
     }
-    if (segments != 3) {
+    if (segments != JoseLimits.JWS_SEGMENTS) {
       return Result.failure(new JwtValidationError.MalformedJwt(
           "compact JWT does not have three segments"));
     }
@@ -136,6 +136,16 @@ public final class NimbusJwtValidator implements JwtValidator {
     if ("none".equalsIgnoreCase(headerAlg)) {
       return Result.failure(new JwtValidationError.UnsupportedAlgorithm(
           "jwt/algorithm-none-attempted", "alg:none is never accepted"));
+    }
+    // SL189 (CWE-347, CWE-20): one signed token, one spelling. The library skips characters
+    // outside the base64url alphabet and trims whitespace, so `token + "!"` used to validate with
+    // the same claims under a different raw value — and everything keyed on that value
+    // (ValidatedJwt.compact(), the token-exchange cache) stopped being a function of the token.
+    // Checked after the alg:none classification above (an unsecured token has an empty signature
+    // segment and keeps its own error code) and before the key lookup and SignedJWT.parse.
+    if (!JoseLimits.isCanonicalCompact(compactJwt, JoseLimits.JWS_SEGMENTS)) {
+      return Result.failure(new JwtValidationError.MalformedJwt(
+          "compact JWT is not in canonical base64url form"));
     }
     Optional<JwsAlgorithm> algorithm = JwsAlgorithm.fromHeader(headerAlg);
     if (algorithm.isEmpty() || !allowList.allows(algorithm.get())) {

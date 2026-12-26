@@ -24,12 +24,11 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 
 import java.net.URI;
 import java.net.http.HttpClient;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -45,6 +44,15 @@ import java.util.Optional;
  *
  * <p>Hard-fails on 4xx / 5xx via {@link JCustosPropagationException}
  * — there is no silent fallback to the no-header path.
+ *
+ * <p>Since 00.87.00 (SL193, CWE-613) the expiry of the subject token is honoured: an inbound
+ * credential whose {@link TokenCredential#expiresAt()} is known and has passed is not exchanged
+ * and not served from the cache — {@code resolve} throws {@link JCustosPropagationException}
+ * with the message {@value #SUBJECT_TOKEN_EXPIRED}, and the token endpoint is not called. A cache
+ * entry never outlives the subject token it was minted for. A credential without a known expiry
+ * (such as {@code new BearerToken(value)}) is not checked; bind credentials with their expiry,
+ * for instance through {@code OidcAccessToken.fromValidated(...)}. The cache key covers the token
+ * endpoint and the client (SL192), so one {@link TokenExchangeCache} may be shared safely.
  *
  * <p>Since 00.87.00 the client authentication is passed as a {@link ClientAuthentication}, so
  * the secret is a {@link SecretValue} from the start (ER54, CWE-316); the constructors that
@@ -62,10 +70,19 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
 
   private static final String CODE = "propagation/endpoint-not-https";
 
+  /**
+   * Message of the {@link JCustosPropagationException} for an expired subject token (SL193); the
+   * exception carries the status {@code 0}, since no request was sent.
+   *
+   * @since 00.87.00
+   */
+  public static final String SUBJECT_TOKEN_EXPIRED = "subject token expired";
+
   private final URI tokenEndpoint;
   private final Optional<ClientAuthentication> clientAuth;
   private final HttpClient http;
   private final TokenExchangeCache cache;
+  private final Clock clock;
 
   /**
    * Convenience: the default HTTP client (connect timeout, no redirects) and an
@@ -96,7 +113,25 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
    */
   public TokenExchangeStrategy(URI tokenEndpoint, ClientAuthentication clientAuthentication,
                                HttpClient http, TokenExchangeCache cache) {
-    this(tokenEndpoint, BoundedTokenHttp.required(clientAuthentication), http, cache);
+    this(tokenEndpoint, clientAuthentication, http, cache, Clock.systemUTC());
+  }
+
+  /**
+   * A strategy with its own HTTP client, cache and clock (SL193). The clock decides whether the
+   * subject token has expired and stamps the expiry of a cache entry; pass the clock of the
+   * {@link InMemoryTokenExchangeCache} so that both read one time base.
+   *
+   * @param tokenEndpoint        the token endpoint; https, or loopback http with
+   *                             {@code -Djcustos.dev=true}
+   * @param clientAuthentication how the client authenticates to the token endpoint
+   * @param http                 the HTTP client
+   * @param cache                the token cache
+   * @param clock                the clock, non-null
+   * @since 00.87.00, experimental ({@code @ExperimentalJCustosApi} does not apply to constructors)
+   */
+  public TokenExchangeStrategy(URI tokenEndpoint, ClientAuthentication clientAuthentication,
+                               HttpClient http, TokenExchangeCache cache, Clock clock) {
+    this(tokenEndpoint, BoundedTokenHttp.required(clientAuthentication), http, cache, clock);
   }
 
   /**
@@ -113,7 +148,7 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
   @Deprecated(since = "00.87.00")
   public TokenExchangeStrategy(URI tokenEndpoint, String clientId, String clientSecret) {
     this(tokenEndpoint, BoundedTokenHttp.clientAuthentication(clientId, clientSecret),
-        BoundedTokenHttp.defaultClient(), new InMemoryTokenExchangeCache());
+        BoundedTokenHttp.defaultClient(), new InMemoryTokenExchangeCache(), Clock.systemUTC());
   }
 
   /**
@@ -131,17 +166,19 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
   @Deprecated(since = "00.87.00")
   public TokenExchangeStrategy(URI tokenEndpoint, String clientId, String clientSecret,
                                HttpClient http, TokenExchangeCache cache) {
-    this(tokenEndpoint, BoundedTokenHttp.clientAuthentication(clientId, clientSecret), http, cache);
+    this(tokenEndpoint, BoundedTokenHttp.clientAuthentication(clientId, clientSecret), http, cache,
+        Clock.systemUTC());
   }
 
   private TokenExchangeStrategy(URI tokenEndpoint, Optional<ClientAuthentication> clientAuth,
-                                HttpClient http, TokenExchangeCache cache) {
+                                HttpClient http, TokenExchangeCache cache, Clock clock) {
     if (tokenEndpoint == null) throw new IllegalArgumentException("tokenEndpoint");
     // JS-SEC-098: the one https rule of jCustos (loopback http only with -Djcustos.dev=true).
     this.tokenEndpoint = EndpointSecurity.requireHttps(tokenEndpoint, CODE);
     this.clientAuth = clientAuth;
     this.http = http;
     this.cache = cache;
+    this.clock = Objects.requireNonNull(clock, "clock");
   }
 
   @Override
@@ -157,8 +194,19 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
     if (inbound.isEmpty() || !inbound.get().isForwardableAsSubjectToken()) {
       return Optional.empty();
     }
+    // SL193 (CWE-613): a subject token whose expiry is known and has passed is neither exchanged
+    // nor answered from the cache. Without the cache the token endpoint would refuse the exchange;
+    // with it, the delegation used to live as long as the exchanged token.
+    Instant now = clock.instant();
+    Optional<Instant> subjectExpiry = inbound.get().expiresAt();
+    if (subjectExpiry.isPresent() && !now.isBefore(subjectExpiry.get())) {
+      throw new JCustosPropagationException(0, SUBJECT_TOKEN_EXPIRED);
+    }
     String subject = inbound.get().value();
-    String key = cacheKey(subject, call.declaredAudience());
+    // SL192 (CWE-488): the key covers the token endpoint and the client as well, so strategies
+    // sharing one cache never read each other's exchanged tokens.
+    String key = CacheKeys.tokenExchange(tokenEndpoint,
+        clientAuth.map(ClientAuthentication::clientId).orElse(null), subject, call.declaredAudience());
     Optional<TokenExchangeCache.CachedEntry> cached = cache.get(key);
     if (cached.isPresent()) {
       return Optional.of(new HeaderValue(AUTHORIZATION, "Bearer " + cached.get().accessToken()));
@@ -177,35 +225,13 @@ public final class TokenExchangeStrategy implements OutboundTokenStrategy, HasLo
           "Token endpoint returned HTTP " + response.status());
     }
     BoundedTokenHttp.MintedToken minted = BoundedTokenHttp.mintedToken(response);
-    cache.put(key, new TokenExchangeCache.CachedEntry(
-        minted.accessToken(), Instant.now().plusSeconds(minted.expiresInSeconds())));
-    return Optional.of(new HeaderValue(AUTHORIZATION, "Bearer " + minted.accessToken()));
-  }
-
-  /**
-   * R023: the cache must never be keyed on the raw inbound bearer token — that
-   * places a live credential verbatim in the cache map (heap dumps / diagnostics
-   * leak it). Key on a SHA-256 digest of the token instead: a stable,
-   * non-reversible identifier. The raw token is still used for the actual
-   * exchange request body, never as a stored key.
-   */
-  private static String cacheKey(String subjectToken, String audience) {
-    return sha256Hex(subjectToken) + "|" + audience;
-  }
-
-  private static String sha256Hex(String value) {
-    try {
-      byte[] digest = MessageDigest.getInstance("SHA-256")
-          .digest(value.getBytes(StandardCharsets.UTF_8));
-      StringBuilder sb = new StringBuilder(digest.length * 2);
-      for (byte b : digest) {
-        sb.append(Character.forDigit((b >> 4) & 0xF, 16))
-            .append(Character.forDigit(b & 0xF, 16));
-      }
-      return sb.toString();
-    } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException("SHA-256 is required but unavailable", e);
+    // SL193: the entry never outlives the subject token; the strategy's clock is the time base.
+    Instant entryExpiry = clock.instant().plusSeconds(minted.expiresInSeconds());
+    if (subjectExpiry.isPresent() && subjectExpiry.get().isBefore(entryExpiry)) {
+      entryExpiry = subjectExpiry.get();
     }
+    cache.put(key, new TokenExchangeCache.CachedEntry(minted.accessToken(), entryExpiry));
+    return Optional.of(new HeaderValue(AUTHORIZATION, "Bearer " + minted.accessToken()));
   }
 
   /** Caps a diagnostic body so a large/hostile error response can't flood the log. */

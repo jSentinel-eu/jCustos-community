@@ -15,9 +15,17 @@ import java.time.Instant;
 import java.util.Optional;
 
 /**
- * V00.74 cache for exchanged / minted tokens. Keyed by the inbound
- * subject token + downstream audience (token exchange) or by client id
- * + audience (client credentials).
+ * V00.74 cache for exchanged / minted tokens.
+ *
+ * <p>Keys are opaque strings. Since 00.87.00 (SL192, CWE-488) the strategies derive them from
+ * every input that determines the minted token — the kind of strategy, the token endpoint, the
+ * client id, the audience, the scope, the strategy name for client credentials and the SHA-256
+ * digest of the subject token for a token exchange — in an unambiguous encoding, and no key
+ * contains a token in clear text. One instance may therefore be shared by several strategies,
+ * including strategies for different issuers or tenant realms with the same client id. An
+ * implementation must treat a key as an exact-match identifier and must not derive anything from
+ * its content. Entries written by a version before 00.87.00 under the old keys are not found
+ * again; the strategies fetch new tokens once.
  *
  * <p>{@link #NONE} disables caching — every {@code resolve(...)} call
  * goes to the IDP. Useful for development; surfaces as

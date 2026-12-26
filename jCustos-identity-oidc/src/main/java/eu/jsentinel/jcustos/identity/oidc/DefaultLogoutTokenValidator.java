@@ -214,7 +214,14 @@ public final class DefaultLogoutTokenValidator implements LogoutTokenValidator, 
   public Result<BackChannelLogoutToken, LogoutTokenValidationError> validate(String compactLogoutToken) {
     Objects.requireNonNull(compactLogoutToken, "compactLogoutToken");
 
-    Result<ValidatedJwt, JwtValidationError> jwtResult = jwtValidator.validate(compactLogoutToken);
+    // SL188 (CWE-248, CWE-755): the composed JwtValidator is any implementation; one that throws
+    // must not turn the back-channel-logout endpoint into an HTTP 500 for an anonymous sender.
+    Result<ValidatedJwt, JwtValidationError> jwtResult;
+    try {
+      jwtResult = jwtValidator.validate(compactLogoutToken);
+    } catch (RuntimeException e) {
+      return invalid(new JwtValidationError.MalformedJwt("logout token could not be validated"));
+    }
     Optional<ValidatedJwt> ok = jwtResult.toOptional();
     if (ok.isEmpty()) {
       return Result.failure(new LogoutTokenValidationError.JwtInvalid(jwtResult.fold(v -> null, e -> e)));

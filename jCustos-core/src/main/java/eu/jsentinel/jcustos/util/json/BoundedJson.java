@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.util.json;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -72,6 +73,22 @@ public final class BoundedJson {
 
   /** Deepest accepted nesting of objects and arrays below the top-level value. */
   public static final int MAX_DEPTH = 64;
+
+  /**
+   * Largest epoch second {@link #epochSecond(Map, String)} accepts: {@code 9999-12-31T23:59:59Z}
+   * (SL191). Every instant up to it converts to epoch milliseconds without overflow.
+   *
+   * @since 00.87.00
+   */
+  public static final long MAX_EPOCH_SECOND = 253_402_300_799L;
+
+  /**
+   * Largest lifetime, in seconds, accepted from a server for a token or a grant: ten years of
+   * 365.25 days (SL191). A larger {@code expires_in} is not a lifetime but a malformed response.
+   *
+   * @since 00.87.00
+   */
+  public static final long MAX_LIFETIME_SECONDS = 315_576_000L;
 
   /** Unwinds a refused parse; never leaves this class. */
   private static final class Refusal extends RuntimeException {
@@ -138,6 +155,65 @@ public final class BoundedJson {
    */
   public static Optional<Long> integer(Map<String, ?> object, String key) {
     return object.get(key) instanceof Long value ? Optional.of(value) : Optional.empty();
+  }
+
+  /**
+   * The integer member {@code key} of {@code object} as a count of seconds, bounded to
+   * {@code [min, max]} (SL191, CWE-190, CWE-248). Meant for durations a server sends back, such
+   * as {@code expires_in}: a value outside the bounds is reported instead of being handed to
+   * {@code java.time} arithmetic, which throws for values near {@link Long#MAX_VALUE}.
+   *
+   * @param object a parsed object, non-null
+   * @param key    the member name
+   * @param min    the smallest accepted value
+   * @param max    the largest accepted value, at least {@code min}
+   * @return success with the value, success with empty when the member is absent or not an
+   *     integer (as {@link #integer(Map, String)}), or a failure naming the member when the
+   *     integer lies outside the bounds; the reason never carries the value
+   * @throws IllegalArgumentException if {@code max < min}
+   * @since 00.87.00
+   */
+  public static Result<Optional<Long>, String> boundedSeconds(Map<String, ?> object, String key,
+                                                              long min, long max) {
+    if (max < min) {
+      throw new IllegalArgumentException("max must not be below min");
+    }
+    Optional<Long> value = integer(object, key);
+    if (value.isPresent() && (value.get() < min || value.get() > max)) {
+      return Result.failure(key + " is out of range");
+    }
+    return Result.success(value);
+  }
+
+  /**
+   * The integer member {@code key} of {@code object} as an instant in epoch seconds, bounded to
+   * {@code [0, MAX_EPOCH_SECOND]}, that is from {@code 1970-01-01T00:00:00Z} to
+   * {@code 9999-12-31T23:59:59Z} (SL191, CWE-190, CWE-248). Meant for {@code exp}, {@code iat}
+   * and similar members of a server response: every accepted value converts to an
+   * {@link Instant} and on to epoch milliseconds without an exception.
+   *
+   * @param object a parsed object, non-null
+   * @param key    the member name
+   * @return success with the instant, success with empty when the member is absent or not an
+   *     integer, or a failure naming the member when the integer lies outside the bounds
+   * @since 00.87.00
+   */
+  public static Result<Optional<Instant>, String> epochSecond(Map<String, ?> object, String key) {
+    return boundedSeconds(object, key, 0L, MAX_EPOCH_SECOND)
+        .map(seconds -> seconds.map(Instant::ofEpochSecond));
+  }
+
+  /**
+   * Whether {@code epochSecond} lies in {@code [0, MAX_EPOCH_SECOND]}, the range
+   * {@link #epochSecond(Map, String)} accepts. For claim maps that do not come from this reader,
+   * such as the claims of a validated JWT.
+   *
+   * @param epochSecond seconds since the epoch
+   * @return {@code true} if the value is in range
+   * @since 00.87.00
+   */
+  public static boolean isEpochSecondInRange(long epochSecond) {
+    return epochSecond >= 0L && epochSecond <= MAX_EPOCH_SECOND;
   }
 
   /**

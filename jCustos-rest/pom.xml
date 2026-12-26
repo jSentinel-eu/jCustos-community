@@ -42,6 +42,23 @@
       <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
+    <!--
+      00.87.00 (SL189): the filter is tested end to end with the real NimbusJwtValidator and the
+      real TokenExchangeStrategy against a loopback token endpoint. Test scope only; neither
+      module depends on jCustos-rest.
+    -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-jwt</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-propagation-oidc</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>

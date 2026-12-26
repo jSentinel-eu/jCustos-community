@@ -162,9 +162,11 @@ public final class ClientCredentialsStrategy implements OutboundTokenStrategy, H
   @Override
   public Optional<HeaderValue> resolve(OutboundCall call, Optional<TokenCredential> inbound) {
     // JS-SEC-014 (CWE-269): include the requested scope in the cache key so a
-    // narrower-scope call never receives a broader-scope token minted earlier.
-    String key = clientId + "|" + call.declaredAudience()
-        + "|" + call.hints().getOrDefault("scope", "");
+    // narrower-scope call never receives a broader-scope token minted earlier. SL192 (CWE-488):
+    // and the token endpoint and the strategy name, in an unambiguous encoding, so strategies that
+    // share one cache for two issuers or tenant realms never read each other's tokens.
+    String key = CacheKeys.clientCredentials(tokenEndpoint, name, clientId,
+        call.declaredAudience(), call.hints().getOrDefault("scope", ""));
     Optional<TokenExchangeCache.CachedEntry> cached = cache.get(key);
     if (cached.isPresent()) {
       return Optional.of(new HeaderValue(AUTHORIZATION, "Bearer " + cached.get().accessToken()));

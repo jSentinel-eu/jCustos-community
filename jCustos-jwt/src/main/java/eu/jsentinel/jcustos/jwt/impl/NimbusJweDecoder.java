@@ -84,18 +84,38 @@ public final class NimbusJweDecoder implements JweDecoder {
     if (jweCompact.length() > JoseLimits.MAX_COMPACT_BYTES) {
       return Result.failure(new JweDecodingError.Malformed("compact JWE exceeds the size cap"));
     }
-    if (JoseLimits.countSegments(jweCompact) != 5) {
+    if (JoseLimits.countSegments(jweCompact) != JoseLimits.JWE_SEGMENTS) {
       return Result.failure(new JweDecodingError.NotJwe("compact form is not a five-segment JWE"));
     }
 
-    JWEObject jwe;
-    try {
-      jwe = JWEObject.parse(jweCompact);
-    } catch (ParseException e) {
-      return Result.failure(new JweDecodingError.Malformed("JWE could not be parsed"));
+    // SL189 (CWE-347, CWE-20): only the canonical spelling reaches the library, which would
+    // otherwise skip non-alphabet characters and accept one JWE in many spellings.
+    if (!JoseLimits.isCanonicalCompact(jweCompact, JoseLimits.JWE_SEGMENTS)) {
+      return Result.failure(new JweDecodingError.Malformed("compact JWE is not in canonical base64url form"));
     }
 
-    JWEHeader header = jwe.getHeader();
+    // SL188 (CWE-248, CWE-755): Nimbus builds the JWEHeader while parsing and throws unchecked
+    // exceptions for hand-written headers — a NullPointerException for a missing enc, an
+    // IllegalArgumentException for alg none, a negative p2c or a private epk. The contract of
+    // JweDecoder is "returned, never thrown", so every library step up to the decryption is
+    // guarded; the message never echoes the input.
+    JWEObject jwe;
+    JWEHeader header;
+    try {
+      jwe = JWEObject.parse(jweCompact);
+      header = jwe.getHeader();
+    } catch (ParseException | RuntimeException e) {
+      return Result.failure(new JweDecodingError.Malformed("JWE could not be parsed"));
+    }
+    try {
+      return checkAndDecrypt(jwe, header, decryptionKey);
+    } catch (RuntimeException e) {
+      return Result.failure(new JweDecodingError.Malformed("JWE header could not be processed"));
+    }
+  }
+
+  private Result<String, JweDecodingError> checkAndDecrypt(JWEObject jwe, JWEHeader header,
+                                                           PrivateKey decryptionKey) {
     // Reject any compression: Nimbus honours a header zip=DEF on decrypt and inflates the
     // plaintext, so an attacker holding the recipient's public key could mint a valid
     // RSA-OAEP-256 + GCM JWE whose deflated payload inflates to a memory bomb.

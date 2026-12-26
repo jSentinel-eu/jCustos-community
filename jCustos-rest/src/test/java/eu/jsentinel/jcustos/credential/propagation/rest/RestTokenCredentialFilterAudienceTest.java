@@ -265,9 +265,10 @@ class RestTokenCredentialFilterAudienceTest {
       return Result.success(new ValidatedJwt(
           compactJwt,
           new JoseHeader("RS256", Optional.empty(), Optional.empty()),
+          // SL193: an hour from now - PassThroughStrategy no longer forwards an expired token
           Map.of("iss", "https://op.example.com", "sub", "alice", "aud", audience,
-              "exp", Instant.parse("2026-11-11T12:00:00Z").getEpochSecond()),
-          Instant.parse("2026-11-11T11:00:00Z")));
+              "exp", Instant.now().plusSeconds(3600).getEpochSecond()),
+          Instant.now()));
     }
   }
 }

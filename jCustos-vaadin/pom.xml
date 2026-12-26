@@ -108,6 +108,15 @@
       <version>2.22</version>
       <scope>test</scope>
     </dependency>
+    <!-- 00.87.00 (SL193): the expiry of a credential kept in a real Vaadin session is tested end
+         to end with the real exchange strategy against a loopback token endpoint. Test scope
+         only; jCustos-propagation-oidc does not depend on this module. -->
+    <dependency>
+      <groupId>eu.jsentinel</groupId>
+      <artifactId>jCustos-propagation-oidc</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
     <!-- Vaadin browserless testing (previously "UI Unit Testing").
          Free since Vaadin 25.1; we already run on 25.1.1. -->
     <dependency>

@@ -120,6 +120,11 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
     if (request.proofCompact().length() > JoseLimits.MAX_COMPACT_BYTES) {
       return fail(new DpopValidationError.ProofMalformed("proof exceeds the size cap"));
     }
+    // SL189 (CWE-347, CWE-20): only the canonical spelling of a compact JWS reaches the library,
+    // which would otherwise skip non-alphabet characters and trim whitespace — one proof, one value.
+    if (!JoseLimits.isCanonicalCompact(request.proofCompact(), JoseLimits.JWS_SEGMENTS)) {
+      return fail(new DpopValidationError.ProofMalformed("proof is not a canonical compact JWS"));
+    }
     // JS-SEC-148 (CWE-345): an access token without the thumbprint it is bound to cannot be
     // checked for its key binding. Fail closed rather than validate half a binding — this is what
     // the deprecated four-argument boundTo(...) produces.

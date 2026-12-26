@@ -147,7 +147,8 @@ final class BoundedTokenHttp {
    *
    * @param outcome a 2xx exchange
    * @return the token and its lifetime in seconds; {@value #DEFAULT_EXPIRES_IN_SECONDS} when
-   *     {@code expires_in} is absent, no integer or negative
+   *     {@code expires_in} is absent, no integer, negative or above
+   *     {@link BoundedJson#MAX_LIFETIME_SECONDS}
    * @throws JCustosPropagationException when the body is no JSON object with a top-level string
    *                                     {@code access_token}, or that token is no valid bearer
    *                                     credential ({@link #isBearerCredential(String)})
@@ -163,8 +164,10 @@ final class BoundedTokenHttp {
           "Token endpoint response carries an access_token that cannot be sent as a bearer "
               + "credential (empty, or a character outside RFC 6749 VSCHAR without space)");
     }
+    // SL191/SL193: an expires_in beyond BoundedJson.MAX_LIFETIME_SECONDS would overflow the
+    // Instant arithmetic of the strategies; it falls back to the short default like a negative one.
     long expiresIn = BoundedJson.integer(json, "expires_in")
-        .filter(seconds -> seconds >= 0)
+        .filter(seconds -> seconds >= 0 && seconds <= BoundedJson.MAX_LIFETIME_SECONDS)
         .orElse(DEFAULT_EXPIRES_IN_SECONDS);
     return new MintedToken(accessToken, expiresIn);
   }

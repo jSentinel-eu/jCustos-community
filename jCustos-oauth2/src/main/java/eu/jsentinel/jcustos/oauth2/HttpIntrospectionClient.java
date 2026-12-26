@@ -56,11 +56,13 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -125,27 +127,47 @@ public final class HttpIntrospectionClient implements IntrospectionClient {
     Map<String, String> form = new LinkedHashMap<>();
     form.put("token", token);
     form.put("token_type_hint", hint.wire());
-    Result<IntrospectionResult, OAuth2Error> result =
-        OAuth2FormPost.post(http, endpoint, form, clientAuthentication).flatMap(outcome -> {
-          if (outcome.status() < HttpStatus.OK.code()
-              || outcome.status() >= HttpStatus.MULTIPLE_CHOICES.code()) {
-            return Result.failure(new OAuth2Error.EndpointError(outcome.status()));
-          }
-          return Result.success(parse(outcome.body()));
-        });
+    Result<IntrospectionResult, OAuth2Error> result;
+    try {
+      result = OAuth2FormPost.post(http, endpoint, form, clientAuthentication).flatMap(outcome -> {
+        if (outcome.status() < HttpStatus.OK.code()
+            || outcome.status() >= HttpStatus.MULTIPLE_CHOICES.code()) {
+          return Result.failure(new OAuth2Error.EndpointError(outcome.status()));
+        }
+        return Result.success(parse(outcome.body()));
+      });
+    } catch (ArithmeticException | DateTimeException e) {
+      // SL191 (CWE-248): back-stop for the Result contract — parse() bounds every time value it
+      // reads, so a future field that slips past that rule still ends in the error channel.
+      return Result.failure(new OAuth2Error.MalformedResponse("introspection response has an unusable time value"));
+    }
     result.toOptional().ifPresent(parsed -> {
       // JS-SEC-006 (CWE-613): cap the positive cache entry at the token's own
       // exp, so an opaque token is never reported active past its real expiry
-      // — the RS has no other way to check exp for opaque tokens.
+      // — the RS has no other way to check exp for opaque tokens. SL191: saturating, so a far
+      // exp or a large TTL never overflows the millisecond arithmetic.
+      long ttlDeadline = saturatingAdd(now, ttlMillis);
       long expiry = parsed.expiresAt()
-          .map(Instant::toEpochMilli)
-          .map(exp -> Math.min(now + ttlMillis, exp))
-          .orElse(now + ttlMillis);
+          .map(exp -> Math.min(ttlDeadline, toEpochMilliSaturating(exp)))
+          .orElse(ttlDeadline);
       synchronized (cache) {
         cache.put(key, new CacheEntry(parsed, expiry));
       }
     });
     return result;
+  }
+
+  /** {@code nowMillis + ttlMillis}, saturated at {@link Long#MAX_VALUE}; both are not negative. */
+  private static long saturatingAdd(long nowMillis, long ttlMillis) {
+    return ttlMillis > Long.MAX_VALUE - nowMillis ? Long.MAX_VALUE : nowMillis + ttlMillis;
+  }
+
+  private static long toEpochMilliSaturating(Instant instant) {
+    try {
+      return instant.toEpochMilli();
+    } catch (ArithmeticException e) {
+      return instant.isBefore(Instant.EPOCH) ? Long.MIN_VALUE : Long.MAX_VALUE;
+    }
   }
 
   private static IntrospectionResult parse(String body) {
@@ -155,14 +177,24 @@ public final class HttpIntrospectionClient implements IntrospectionClient {
     if (!active) {
       return IntrospectionResult.inactive();
     }
+    // SL191 (CWE-190, CWE-248): exp and iat outside 1970..9999 used to throw out of introspect()
+    // (Instant.ofEpochSecond, later toEpochMilli) — and, because nothing was cached, on every
+    // call. Such a response is not usable and fails closed as inactive, like a body that is not
+    // well-formed JSON (JS-SEC-098). An authorisation server that marks a token as never
+    // expiring with exp = Long.MAX_VALUE is therefore refused; it omits exp instead.
+    Result<Optional<Instant>, String> exp = OAuth2Json.epochSecond(json, "exp");
+    Result<Optional<Instant>, String> iat = OAuth2Json.epochSecond(json, "iat");
+    if (exp.isFailure() || iat.isFailure()) {
+      return IntrospectionResult.inactive();
+    }
     Set<String> scopes = OAuth2Json.string(json, "scope")
         .map(OAuth2Json::parseScopes)
         .orElse(Set.of());
     return new IntrospectionResult(true, scopes,
         OAuth2Json.string(json, "client_id"),
         OAuth2Json.string(json, "username"),
-        OAuth2Json.longValue(json, "exp").map(Instant::ofEpochSecond),
-        OAuth2Json.longValue(json, "iat").map(Instant::ofEpochSecond),
+        exp.toOptional().flatMap(v -> v),
+        iat.toOptional().flatMap(v -> v),
         OAuth2Json.string(json, "token_type"),
         OAuth2Json.stringOrArray(json, "aud"),
         OAuth2Json.string(json, "iss"),

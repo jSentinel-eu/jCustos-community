@@ -75,12 +75,24 @@ import java.util.function.Supplier;
  * {@link #requestDeviceCode(Set)} return {@link OAuth2Error.MalformedResponse} naming the
  * member; until 00.86.00 the former escaped as an {@link IllegalArgumentException} and the
  * latter was handed to the user. The failure message names the member only, never its value.
+ *
+ * <p>SL191 (CWE-190, CWE-248, since 00.87.00): {@code expires_in} and {@code interval} must lie
+ * in {@code [0, BoundedJson.MAX_LIFETIME_SECONDS]} (ten years); a value outside that range is an
+ * {@link OAuth2Error.MalformedResponse} naming the member, never its value. Up to 00.86.00 an
+ * {@code expires_in} near {@link Long#MAX_VALUE} escaped as an {@link ArithmeticException} or
+ * {@link java.time.DateTimeException}, a negative one gave a device code that had already expired,
+ * and a negative {@code interval} escaped as an {@link IllegalArgumentException}.
  */
 public final class HttpDeviceAuthorizationClient implements DeviceAuthorizationClient {
 
   private static final String CODE = "oauth2/device-authorization-endpoint";
   private static final String VERIFICATION_URI = "verification_uri";
   private static final String VERIFICATION_URI_COMPLETE = "verification_uri_complete";
+  private static final String EXPIRES_IN = "expires_in";
+  private static final String INTERVAL = "interval";
+  private static final String OUT_OF_RANGE_SUFFIX = " out of range in device-authorization response";
+  /** Lifetime of the device code when the server omits {@code expires_in}. */
+  private static final long DEFAULT_EXPIRES_IN_SECONDS = 600L;
 
   private final HttpClient http;
   private final URI endpoint;
@@ -142,10 +154,24 @@ public final class HttpDeviceAuthorizationClient implements DeviceAuthorizationC
       }
       complete = Optional.of(checked.getOrThrow());
     }
-    long interval = OAuth2Json.longValue(json, "interval")
+    // SL191 (CWE-190, CWE-248): both lifetimes are bounded before they reach the clock arithmetic
+    // and the record. Up to 00.86.00 an expires_in near Long.MAX_VALUE threw an
+    // ArithmeticException or DateTimeException out of requestDeviceCode, a negative one gave an
+    // expiry in the past, and a negative interval threw an IllegalArgumentException.
+    Result<Optional<Long>, String> lifetime = OAuth2Json.lifetimeSeconds(json, EXPIRES_IN);
+    if (lifetime.isFailure()) {
+      return Result.failure(new OAuth2Error.MalformedResponse(
+          EXPIRES_IN + OUT_OF_RANGE_SUFFIX));
+    }
+    Result<Optional<Long>, String> pollInterval = OAuth2Json.lifetimeSeconds(json, INTERVAL);
+    if (pollInterval.isFailure()) {
+      return Result.failure(new OAuth2Error.MalformedResponse(
+          INTERVAL + OUT_OF_RANGE_SUFFIX));
+    }
+    long interval = pollInterval.getOrThrow()
         .orElse(DeviceAuthorizationResponse.DEFAULT_INTERVAL_SECONDS);
     Instant expiresAt = clock.get().plusSeconds(
-        OAuth2Json.longValue(json, "expires_in").orElse(600L));
+        lifetime.getOrThrow().orElse(DEFAULT_EXPIRES_IN_SECONDS));
     return Result.success(new DeviceAuthorizationResponse(
         deviceCode, userCode, verification.getOrThrow(), complete,
         expiresAt, interval));

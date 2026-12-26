@@ -41,8 +41,10 @@ package eu.jsentinel.jcustos.oauth2.internal;
  * #L%
  */
 
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.util.json.BoundedJson;
 
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -111,6 +113,32 @@ public final class OAuth2Json {
    */
   public static Optional<Long> longValue(Map<String, ?> json, String key) {
     return BoundedJson.integer(json, key);
+  }
+
+  /**
+   * SL191 (CWE-190, CWE-248): a lifetime in seconds such as {@code expires_in}, bounded to
+   * {@code [0, BoundedJson.MAX_LIFETIME_SECONDS]}.
+   *
+   * @param json a parsed response
+   * @param key  the top-level key
+   * @return success with the value or empty (absent / not an integer), failure when out of range
+   * @since 00.87.00
+   */
+  public static Result<Optional<Long>, String> lifetimeSeconds(Map<String, ?> json, String key) {
+    return BoundedJson.boundedSeconds(json, key, 0L, BoundedJson.MAX_LIFETIME_SECONDS);
+  }
+
+  /**
+   * SL191 (CWE-190, CWE-248): an instant in epoch seconds such as {@code exp} or {@code iat},
+   * bounded as {@link BoundedJson#epochSecond(Map, String)}.
+   *
+   * @param json a parsed response
+   * @param key  the top-level key
+   * @return success with the instant or empty (absent / not an integer), failure when out of range
+   * @since 00.87.00
+   */
+  public static Result<Optional<Instant>, String> epochSecond(Map<String, ?> json, String key) {
+    return BoundedJson.epochSecond(json, key);
   }
 
   /** @return the top-level boolean field {@code key}, or empty. */

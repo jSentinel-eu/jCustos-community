@@ -47,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * ER54 (CWE-316): the two propagation strategies take the client authentication as a
@@ -189,7 +190,11 @@ class StrategyClientAuthenticationTest {
     new ClientCredentialsStrategy(tokenEndpoint, secretPost(), BoundedTokenHttp.defaultClient(),
         cache, ClientCredentialsStrategy.NAME).resolve(call(), Optional.empty()).orElseThrow();
 
-    assertEquals("minted-54", cache.get(CLIENT_ID + "|api|").orElseThrow().accessToken());
+    // SL192: the key is opaque and also covers the token endpoint and the strategy name
+    assertEquals("minted-54", cache.get(CacheKeys.clientCredentials(tokenEndpoint,
+        ClientCredentialsStrategy.NAME, CLIENT_ID, "api", "")).orElseThrow().accessToken());
+    assertTrue(cache.get(CacheKeys.clientCredentials(tokenEndpoint,
+        ClientCredentialsStrategy.NAME, "another-client", "api", "")).isEmpty());
   }
 
   @Test

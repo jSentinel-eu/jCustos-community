@@ -56,6 +56,7 @@ import eu.jsentinel.jcustos.oauth2.internal.OAuth2Json;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -149,6 +150,16 @@ public final class HttpTokenEndpointClient implements TokenEndpointClient {
   }
 
   private Result<TokenResponse, OAuth2Error> post(Map<String, String> form) {
+    try {
+      return exchange(form);
+    } catch (ArithmeticException | DateTimeException e) {
+      // SL191 (CWE-248): back-stop for the Result contract — parseTokenResponse bounds every time
+      // value it reads, so a future field that slips past that rule still ends in the error channel.
+      return Result.failure(new OAuth2Error.MalformedResponse("token response has an unusable time value"));
+    }
+  }
+
+  private Result<TokenResponse, OAuth2Error> exchange(Map<String, String> form) {
     return OAuth2FormPost.post(http, tokenEndpoint, form, clientAuth, clock).flatMap(outcome -> {
       // JS-SEC-098: read the body once; a body that is no well-formed JSON object lacks every field.
       Map<String, Object> json = OAuth2Json.object(outcome.body()).orElse(Map.of());
@@ -170,7 +181,14 @@ public final class HttpTokenEndpointClient implements TokenEndpointClient {
       return Result.failure(new OAuth2Error.MalformedResponse("no access_token"));
     }
     String tokenType = OAuth2Json.string(json, "token_type").orElse("Bearer");
-    Optional<Instant> expiresAt = OAuth2Json.longValue(json, "expires_in")
+    // SL191 (CWE-190, CWE-248): expires_in is bounded before the clock arithmetic — a value near
+    // Long.MAX_VALUE used to throw an ArithmeticException out of the login callback. A negative
+    // or implausibly large lifetime is a malformed response.
+    Result<Optional<Long>, String> lifetime = OAuth2Json.lifetimeSeconds(json, "expires_in");
+    if (lifetime.isFailure()) {
+      return Result.failure(new OAuth2Error.MalformedResponse("expires_in out of range"));
+    }
+    Optional<Instant> expiresAt = lifetime.toOptional().flatMap(seconds -> seconds)
         .map(seconds -> clock.get().plusSeconds(seconds));
     // ER54 (CWE-316): the refresh token leaves this client as a SecretValue the caller can zero.
     Optional<SecretValue> refreshToken = OAuth2Json.string(json, "refresh_token")

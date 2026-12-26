@@ -18,6 +18,7 @@ import eu.jsentinel.jcustos.credential.propagation.BearerToken;
 import eu.jsentinel.jcustos.credential.propagation.OidcAccessToken;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredentialStore;
+import eu.jsentinel.jcustos.jwt.api.JoseLimits;
 import eu.jsentinel.jcustos.jwt.api.JwtValidationError;
 import eu.jsentinel.jcustos.jwt.api.JwtValidator;
 import eu.jsentinel.jcustos.jwt.api.ValidatedJwt;
@@ -86,10 +87,26 @@ import java.util.Optional;
  * does not authenticate: whether the request is served at all remains the
  * decision of the authentication and authorisation filters.
  *
+ * <p><strong>Only one spelling of a signed or encrypted token is bound
+ * (SL189, CWE-347, CWE-20, decision SL189-D1, since 00.87.00).</strong> A
+ * value with the segment count of a compact JWS or JWE (three or five
+ * dot-separated parts) that is not canonical in the sense of
+ * {@link JoseLimits#isCanonicalCompact(String, int)} - padding, a character
+ * outside base64url, an empty segment - is not bound at all: the handler runs
+ * with an empty slot, as for a request without a bearer token, with or
+ * without a validator. Up to 00.86.00 such a value, which the validators
+ * refuse, was bound as a {@link BearerToken}; {@code token + "!"},
+ * {@code token + "!!"} and so on each reached a token-exchange strategy under
+ * a raw value of their own and cost one exchange request per variant. Opaque
+ * tokens of another shape are bound as before.
+ *
  * @since 00.74.00
  */
 @ExperimentalJCustosApi
 public final class RestTokenCredentialFilter implements HasLogger {
+
+  /** Log code: a non-canonical spelling of a compact JWS or JWE is not bound (SL189). */
+  static final String INBOUND_TOKEN_NOT_CANONICAL = "propagation/inbound-token-not-canonical";
 
   private final BearerTokenExtractor extractor = new BearerTokenExtractor();
   private final TokenCredentialStore store;
@@ -151,6 +168,15 @@ public final class RestTokenCredentialFilter implements HasLogger {
   }
 
   private void bind(String value) {
+    // SL189 (CWE-347, CWE-20, decision SL189-D1): a value shaped like a compact JWS or JWE but not
+    // in its canonical spelling is a variant of a token, not a token - the validators refuse it,
+    // and bound as a BearerToken it would reach the exchange strategies under a raw value of its
+    // own (one exchange request per variant). Nothing is bound; the handler sees an empty slot.
+    if (isNonCanonicalJose(value)) {
+      logger().debug("{}: the bearer token is not bound", INBOUND_TOKEN_NOT_CANONICAL);
+      store.clear();
+      return;
+    }
     // JS-SEC-151: a credential already bound for this very token knows at least as much as
     // anything derived here - keep it instead of downgrading it to an unknown audience.
     Optional<TokenCredential> bound = store.current();
@@ -162,6 +188,16 @@ public final class RestTokenCredentialFilter implements HasLogger {
     store.bind(validated(value)
         .<TokenCredential>map(jwt -> OidcAccessToken.fromValidated(value, jwt))
         .orElseGet(() -> new BearerToken(value)));
+  }
+
+  /**
+   * @return {@code true} if {@code value} has the segment count of a compact JWS or JWE and is
+   *         not in its canonical spelling (SL189)
+   */
+  static boolean isNonCanonicalJose(String value) {
+    int segments = JoseLimits.countSegments(value);
+    return (segments == JoseLimits.JWS_SEGMENTS || segments == JoseLimits.JWE_SEGMENTS)
+        && !JoseLimits.isCanonicalCompact(value, segments);
   }
 
   /**

@@ -12,6 +12,7 @@ package eu.jsentinel.jcustos.credential.propagation;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -40,6 +41,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>A call <em>without</em> a declared audience is forwarded as before (the compatible
  *       behaviour), and reported once per call site as
  *       {@code propagation/pass-through-without-audience}.</li>
+ *   <li><strong>SL193 (CWE-613), since 00.87.00:</strong> a token whose
+ *       {@link TokenCredential#expiresAt() expiry} is known and has passed is not forwarded: the
+ *       strategy returns empty and logs {@code propagation/inbound-token-expired} once per call
+ *       site. The downstream service would refuse it anyway; a token without a known expiry is
+ *       forwarded as before.</li>
  * </ul>
  *
  * <p>Singleton — share {@link #INSTANCE} across threads. The only state is the bounded set of
@@ -60,6 +66,15 @@ public final class PassThroughStrategy implements OutboundTokenStrategy, HasLogg
 
   /** Log code: a token is forwarded unchanged because the call declares no audience (JS-SEC-151). */
   static final String PASS_THROUGH_WITHOUT_AUDIENCE = "propagation/pass-through-without-audience";
+
+  /** Log code: the inbound token's known expiry has passed, nothing is forwarded (SL193). */
+  static final String INBOUND_TOKEN_EXPIRED = "propagation/inbound-token-expired";
+
+  /** Name of the header the forwarded token travels in (RFC 6750 §2.1). */
+  static final String AUTHORIZATION_HEADER = "Authorization";
+
+  /** Scheme prefix of the forwarded header value (RFC 6750 §2.1). */
+  static final String BEARER_PREFIX = "Bearer ";
 
   /** Upper bound on remembered call sites; they come from code, the bound is a back-stop. */
   private static final int MAX_REPORTED_CALL_SITES = 1024;
@@ -83,6 +98,16 @@ public final class PassThroughStrategy implements OutboundTokenStrategy, HasLogg
     if (inbound.isEmpty() || !inbound.get().isForwardableAsSubjectToken()) {
       return Optional.empty();
     }
+    // SL193 (CWE-613): an inbound token known to be expired is not forwarded — hygiene, the
+    // downstream service would refuse it; the exchange strategy enforces the same rule.
+    Optional<Instant> expiresAt = inbound.get().expiresAt();
+    if (expiresAt.isPresent() && !Instant.now().isBefore(expiresAt.get())) {
+      if (firstReport(INBOUND_TOKEN_EXPIRED, call, call.declaredAudience())) {
+        logger().warn("{}: service={} method={} the inbound token has expired; no token is forwarded",
+            INBOUND_TOKEN_EXPIRED, call.targetServiceName(), call.methodName());
+      }
+      return Optional.empty();
+    }
     // JS-SEC-151 (CWE-441): a declared audience is a promise about where the token may go. Forward
     // only when the token is known to be issued for it; an unknown audience fails closed.
     String declared = call.declaredAudience();
@@ -103,7 +128,7 @@ public final class PassThroughStrategy implements OutboundTokenStrategy, HasLogg
       }
       return Optional.empty();
     }
-    return Optional.of(new HeaderValue("Authorization", "Bearer " + inbound.get().value()));
+    return Optional.of(new HeaderValue(AUTHORIZATION_HEADER, BEARER_PREFIX + inbound.get().value()));
   }
 
   /**

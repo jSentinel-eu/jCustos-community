@@ -33,6 +33,13 @@ import java.util.Optional;
  * {@code jCustos-autoservice-processor}, so registration is
  * hand-written next to the existing {@code SubjectStore} entry.
  *
+ * <p>The credential lives as long as the session and {@link #current()} does not check its
+ * expiry. Bind it with its expiry ({@link TokenCredential#expiresAt()}, for instance through
+ * {@code OidcAccessToken.fromValidated(...)}): since 00.87.00 (SL193) the {@code exchange}
+ * strategy of {@code jCustos-propagation-oidc} refuses to exchange — or to answer from its cache
+ * for — a credential whose known expiry has passed. A credential bound without an expiry, such
+ * as {@code new BearerToken(value)}, is not checked by anyone.
+ *
  * <p>Single-thread per UI; not marked
  * {@code ThreadSafeTokenCredentialStore} — background-thread access is
  * an application bug, not a framework concern.

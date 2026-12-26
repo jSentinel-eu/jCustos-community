@@ -49,10 +49,12 @@ import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
+import eu.jsentinel.jcustos.util.json.BoundedJson;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -93,9 +95,28 @@ public final class DefaultIdTokenValidator implements IdTokenValidator {
       String compactIdToken, IdTokenExpectations expectations) {
     Objects.requireNonNull(compactIdToken, "compactIdToken");
     Objects.requireNonNull(expectations, "expectations");
+    try {
+      return validateChecked(compactIdToken, expectations);
+    } catch (ArithmeticException | DateTimeException e) {
+      // SL191 (CWE-248): back-stop for the Result contract — every time value read below is
+      // range-checked, so a future claim that slips past that rule still ends in the error channel.
+      return Result.failure(new IdTokenValidationError.JwtInvalid(new JwtValidationError.ClaimInvalid(
+          "claims/time-out-of-range", "a time claim is not usable")));
+    }
+  }
 
-    // 1. JWT-standard validation (signature, exp, iss, aud) via the composed SPI.
-    Result<ValidatedJwt, JwtValidationError> jwtResult = jwtValidator.validate(compactIdToken);
+  private Result<ValidatedIdToken, IdTokenValidationError> validateChecked(
+      String compactIdToken, IdTokenExpectations expectations) {
+
+    // 1. JWT-standard validation (signature, exp, iss, aud) via the composed SPI. SL188
+    // (CWE-248, CWE-755): a composed validator that throws ends in the error channel.
+    Result<ValidatedJwt, JwtValidationError> jwtResult;
+    try {
+      jwtResult = jwtValidator.validate(compactIdToken);
+    } catch (RuntimeException e) {
+      return Result.failure(new IdTokenValidationError.JwtInvalid(
+          new JwtValidationError.MalformedJwt("id token could not be validated")));
+    }
     Optional<ValidatedJwt> ok = jwtResult.toOptional();
     if (ok.isEmpty()) {
       return Result.failure(new IdTokenValidationError.JwtInvalid(
@@ -156,8 +177,15 @@ public final class DefaultIdTokenValidator implements IdTokenValidator {
     // 6. auth_time vs max_age — re-authentication freshness. RF15: the deadline saturates at
     // Instant.MIN for a max_age that reaches back further than an Instant can (such as the
     // Long.MAX_VALUE seconds of an unlimited @OidcAuthenticated maxAge) instead of throwing a
-    // DateTimeException out of the callback; a missing auth_time is still refused.
-    Optional<Instant> authTime = epochSecondClaim(jwt, "auth_time");
+    // DateTimeException out of the callback; a missing auth_time is still refused. SL191
+    // (CWE-190, CWE-248): RF15 covered the deadline only — the auth_time claim itself is read with
+    // a range check too, so a signed auth_time outside 1970..9999 is a claim failure, with or
+    // without a max_age expectation (the value is handed out in ValidatedIdToken either way).
+    Result<Optional<Instant>, IdTokenValidationError> authTimeClaim = epochSecondClaim(jwt, "auth_time");
+    if (authTimeClaim.isFailure()) {
+      return Result.failure(authTimeClaim.fold(v -> null, e -> e));
+    }
+    Optional<Instant> authTime = authTimeClaim.toOptional().flatMap(v -> v);
     if (expectations.maxAge().isPresent()) {
       Duration maxAge = expectations.maxAge().get();
       Instant deadline = saturatingMinus(
@@ -222,12 +250,24 @@ public final class DefaultIdTokenValidator implements IdTokenValidator {
     }
   }
 
-  private static Optional<Instant> epochSecondClaim(ValidatedJwt jwt, String name) {
+  /**
+   * SL191: a numeric epoch-second claim, range-checked before {@link Instant#ofEpochSecond(long)}
+   * (which throws beyond {@link Instant#MAX}). Absent or non-numeric is empty, as before; a
+   * fraction is truncated, as before (RFC 7519 §2 permits a non-integer NumericDate); a value
+   * outside {@code 1970..9999} is a {@code claims/<name>-out-of-range} claim failure.
+   */
+  private static Result<Optional<Instant>, IdTokenValidationError> epochSecondClaim(
+      ValidatedJwt jwt, String name) {
     Object value = jwt.claims().get(name);
-    if (value instanceof Number n) {
-      return Optional.of(Instant.ofEpochSecond(n.longValue()));
+    if (!(value instanceof Number n)) {
+      return Result.success(Optional.empty());
     }
-    return Optional.empty();
+    long seconds = n.longValue();
+    if (!BoundedJson.isEpochSecondInRange(seconds)) {
+      return Result.failure(new IdTokenValidationError.JwtInvalid(new JwtValidationError.ClaimInvalid(
+          "claims/" + name.replace('_', '-') + "-out-of-range", name + " is not a usable epoch second")));
+    }
+    return Result.success(Optional.of(Instant.ofEpochSecond(seconds)));
   }
 
   private static List<String> amr(ValidatedJwt jwt) {

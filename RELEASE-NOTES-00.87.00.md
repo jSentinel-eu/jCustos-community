@@ -1218,6 +1218,55 @@ deploy.
 | Documentation | `MutualTls` and `MutualTlsClientConfig` Javadoc, `mtls-setup.md` (constraint and checklist), `fips-profile.md` (a non-exportable HSM key uses the alias-pinned key manager). |
 | Tests | `MutualTlsTest` (8; generated PKCS#12 store with two client entries, TLS handshake on loopback): the configured alias is presented even when the server trusts both, there is no fallback to the other entry when the server trusts only that one, and the caller's key store keeps both entries. The first two fail against the 00.86.00 code. |
 
+### JWE decoding ends in a `Result`, also for hand-written headers (SL188)
+
+| Area | Change |
+|---|---|
+| `NimbusJweDecoder` (`jCustos-jwt`, experimental, CWE-248, CWE-755), security fix | Nimbus builds the `JWEHeader` while parsing and throws unchecked exceptions for hand-written headers: a `NullPointerException` for a missing `enc`, an `IllegalArgumentException` for `alg: none`, a negative `p2c` or an `epk` that is a symmetric or private key. The decoder now guards the parse and every header access up to the decryption and returns `JweDecodingError.Malformed` without echoing the input, as the `JweDecoder` contract has always promised ("returned, never thrown"). |
+| `JweUnwrappingJwtValidator` (`jCustos-jwt`, experimental) | Wraps the call of the composed `JweDecoder` and of the inner validator: a `RuntimeException` becomes `JwtValidationError.MalformedJwt`, also for a foreign decoder - the sibling of the JS-SEC-149 block in `NimbusJwtValidator`. Up to 00.86.00 a 34-character anonymous `logout_token` (`eyJhbGciOiJSU0EtT0FFUC0yNTYifQ....`) turned the documented back-channel-logout endpoint into an HTTP 500 with a stack trace per request. |
+| `DefaultLogoutTokenValidator`, `DefaultIdTokenValidator` (`jCustos-identity-oidc`) | A `RuntimeException` of the composed `JwtValidator` is a `JwtInvalid` (`MalformedJwt`), as `RestTokenCredentialFilter` already treated it. |
+| Tests | `JoseCompactRobustnessTest` (`jCustos-jwt`, real RSA keys, real Nimbus encryption and signing): the four headers of the finding with filled and with empty segments give an error `Result` from the decoder and `MalformedJwt` or `UnsupportedAlgorithm` from the decorator over a real `NimbusJwtValidator`; `.AAAA.AAAA.AAAA.AAAA` and `....` likewise; a decoder that throws is contained; a fixed-seed sweep of 3000 headers built from the registered JWE header names with wrong types and values never throws; a valid JWE(JWS) still validates. `OidcResultContractRegressionTest` (`jCustos-identity-oidc`): `BackChannelLogoutReceiver` over `DefaultLogoutTokenValidator`, the JWE decorator and a real `InMemorySessionRegistry` answers `Rejected`; end to end, a back-channel-logout endpoint on a loopback JDK `HttpServer` answers the anonymous token with 400, not 500; a throwing `JwtValidator` is a `JwtInvalid` in both OIDC validators. |
+
+### A signed or encrypted token is accepted in one spelling only (SL189, decision SL189-D1)
+
+| Area | Change |
+|---|---|
+| `JoseLimits.isCanonicalCompact(String, int)` (core, new, experimental, CWE-347, CWE-20) | A compact JWS or JWE is canonical when it has the expected number of segments, consists of base64url characters and dots only (no padding, no white space, no other character, RFC 7515 §2) and has no empty segment - except the encrypted key of a JWE (`dir`, `ECDH-ES`, RFC 7516 §7.1). The segment counts are the new public constants `JoseLimits.JWS_SEGMENTS` (3) and `JoseLimits.JWE_SEGMENTS` (5), which the parsers pass instead of bare numbers. |
+| `NimbusJwtValidator`, `JweUnwrappingJwtValidator`, `NimbusJweDecoder` (`jCustos-jwt`), `NimbusDpopProofValidator` (`jCustos-dpop`), behaviour change | A value that is not canonical is `MalformedJwt` / `Malformed` / `ProofMalformed` before the key lookup and before the JOSE library parses it. The library skips characters outside the alphabet and trims white space, so up to 00.86.00 `token + "!"`, `token + "="`, `" " + token` and a `*` inside the signature validated with the same claims under a different raw value; everything keyed on that value - `ValidatedJwt.compact()`, the cache of `TokenExchangeStrategy` - was no function of the token. `NimbusJwtValidator` reads the header first, so an unsecured token (`alg: none`, empty signature) keeps its code `jwt/algorithm-none-attempted`. |
+| `RestTokenCredentialFilter` (`jCustos-rest`), behaviour change | A bearer value with the segment count of a compact JWS or JWE (three or five parts) that is not canonical is not bound at all: the handler runs with an empty slot, as for a request without a bearer token, with or without a validator (SL189-D1, option a; DEBUG `propagation/inbound-token-not-canonical`). Up to 00.86.00 a value the validator refused was bound as a `BearerToken` - forwardable, without an expiry - so `token + "!"`, `token + "!!"` and so on each reached `TokenExchangeStrategy` under a raw value of its own and cost one exchange request; the holder of one valid token forced a token exchange per request. Opaque tokens of another shape are bound as before. |
+| `ValidatedJwt` (core, Javadoc) | `compact()` is the canonical spelling when it comes from a jCustos validator and is safe to use as a key. |
+| Tests | `JoseLimitsCanonicalCompactTest` (core, 22 cases): empty segments, two consecutive dots, `+` and `/`, padding, white space, wrong segment counts, the empty JWE encrypted key. `JoseCompactRobustnessTest` (`jCustos-jwt`): the issued JWS is accepted and its `compact()` unchanged; `token + "="`, `"!"`, `"~~~"`, `"ä"`, a leading blank, a trailing tab and a `*` inside the signature are `MalformedJwt`; the same for a real JWE through the decorator and the decoder; a `dir` JWE with an empty encrypted key passes the check and is refused by the allow-list. `DpopCanonicalProofTest` (`jCustos-dpop`, fresh EC key): the same spellings of a valid proof are `ProofMalformed`. `RestTokenCredentialFilterExchangeVariantsTest` (`jCustos-rest`, 7; the real filter, the real `NimbusJwtValidator` with a generated RSA key, the real `TokenExchangeStrategy` and `InMemoryTokenExchangeCache`, a counting token endpoint on a loopback JDK `HttpServer`): the issued token is bound as `OidcAccessToken` and exchanged once; `token!`, `token!!`, `token=`, `token==`, `token~~~`, `token~~~~~~` and a `*` inside the signature are not bound, the handler runs with an empty slot and the token endpoint stays at one request; the issued spelling is still answered from the cache; without a validator a variant is not bound either and a canonical value is bound as a `BearerToken`; an opaque token with `~`, `+`, `/` and `=` is bound and exchanged as before. The variants fail against the code without the filter change. |
+
+### Time values from server responses stay in the `Result` channel (SL191)
+
+| Area | Change |
+|---|---|
+| `BoundedJson` (core, internal, experimental, CWE-190, CWE-248) | New bounded readers `boundedSeconds(object, key, min, max)` and `epochSecond(object, key)` with `MAX_LIFETIME_SECONDS` (ten years) and `MAX_EPOCH_SECOND` (`9999-12-31T23:59:59Z`), plus `isEpochSecondInRange(long)`; an integer outside the range is a failure naming the member, never the value. `OAuth2Json.lifetimeSeconds` and `OAuth2Json.epochSecond` pass them through. |
+| `HttpTokenEndpointClient` (`jCustos-oauth2`), behaviour change | An `expires_in` below zero or above ten years is `OAuth2Error.MalformedResponse("expires_in out of range")`. Up to 00.86.00 a value near `Long.MAX_VALUE` threw an `ArithmeticException` out of `Instant.plusSeconds`, through `AuthorizationCodeFlow.handleCallback`, and ended the login callback with a server error after the single-use `state` was consumed; the callback now answers the documented 400. An `ArithmeticException` or `DateTimeException` of any later field is a `MalformedResponse` as well (back-stop). |
+| `HttpDeviceAuthorizationClient` (`jCustos-oauth2`), behaviour change | `expires_in` and `interval` of the device-authorization response must lie between zero and ten years; outside that range `requestDeviceCode` returns `OAuth2Error.MalformedResponse` naming the member, never the value. Up to 00.86.00 an `expires_in` near `Long.MAX_VALUE` threw an `ArithmeticException` or `DateTimeException` out of `requestDeviceCode`, a negative one gave a device code that had already expired, and a negative `interval` threw an `IllegalArgumentException` from `DeviceAuthorizationResponse` (the ER32 site the SL191 remedy named). Without the members the defaults apply as before (600 s, 5 s). |
+| `HttpIntrospectionClient` (`jCustos-oauth2`), behaviour change, fail closed | An `exp` or `iat` outside 1970..9999 makes the response inactive, like a body that is no well-formed JSON (JS-SEC-098); the inactive decision is cached as usual. The cache deadline is computed with saturating arithmetic. Up to 00.86.00 `"exp": 9223372036854775807` threw a `DateTimeException` and `"exp": 31556889864403199` an `ArithmeticException` out of `introspect(...)` - on every call, because nothing was cached. |
+| `DefaultIdTokenValidator` (`jCustos-identity-oidc`), behaviour change | A signed `auth_time` outside 1970..9999 is `JwtInvalid(ClaimInvalid("claims/auth-time-out-of-range"))`, with or without a `max_age` expectation, because `ValidatedIdToken.authTime()` hands it out either way; RF15 had made only the `max_age` deadline saturating, and its comment now says so. An `ArithmeticException` or `DateTimeException` of any later time check is a claim failure (back-stop). A fractional `auth_time` is truncated as before (RFC 7519 permits a non-integer NumericDate). |
+| `BoundedTokenHttp` (`jCustos-propagation-oidc`) | A minted token's `expires_in` above `MAX_LIFETIME_SECONDS` falls back to the short default, like a negative one, so the strategies' expiry arithmetic cannot overflow. |
+| Tests | `BoundedJsonTimeValueTest` (core): lower bound, upper bound, bound + 1, `Long.MIN_VALUE`, `Long.MAX_VALUE`, absent members, no value in the reason. `ServerTimeValueBoundsTest` (`jCustos-oauth2`, loopback JDK `HttpServer`): `expires_in` of `Long.MAX_VALUE`, -1 and ten years plus one second are `MalformedResponse`, 3600 gives `now + 3600 s`; the device-authorization client answers the same three `expires_in` values and an `interval` of `Long.MAX_VALUE` or -1 with `MalformedResponse` (the reason does not contain the value), takes `expires_in` 900 and `interval` 7 over and keeps the defaults without them; introspection with the three values of the finding and `exp: -1` is inactive on the first and the second call without an exception, `exp` = `9999-12-31T23:59:59Z` stays active. `OAuth2CallbackTimeValueTest` (`jCustos-oauth2-rest`, real `HttpAuthorizationCodeFlow` and `JdkInMemoryStateStore`): the callback answers 400 with the generic body and the sink sees nothing. `OidcResultContractRegressionTest` (`jCustos-identity-oidc`): `auth_time` of `Long.MAX_VALUE` without `max_age`, and of `Long.MAX_VALUE`, -1 and `Long.MIN_VALUE` with it, is the claim failure; a valid `auth_time` within `max_age` is accepted. |
+
+### Shared token caches keep strategies apart (SL192)
+
+| Area | Change |
+|---|---|
+| `ClientCredentialsStrategy`, `TokenExchangeStrategy` (`jCustos-propagation-oidc`, CWE-488, CWE-269), behaviour change | The cache keys are derived from every input that determines the minted token - kind of strategy, token endpoint, client id, audience, scope, for client credentials the strategy name, for a token exchange the SHA-256 digest of the subject token - in a length-prefixed encoding, hashed with SHA-256 (`cc:<hex>` / `tx:<hex>`, new package-private `CacheKeys`). Up to 00.86.00 the keys were `clientId|audience|scope` and `sha256(subject)|audience`: two strategies sharing one `TokenExchangeCache` for two issuers or tenant realms with the same client id sent tenant A's token to tenant B's service without asking B's token endpoint, and audience `a|b` collided with audience `a` plus scope `b|`. No key holds a token or a client id in clear text (R023 kept). |
+| `TokenExchangeCache` (Javadoc) | Keys are opaque; one instance may be shared by several strategies; entries written under the former keys are not found again. |
+| Tests | `StrategyCacheIsolationAndExpiryTest` (`jCustos-propagation-oidc`, two counting token endpoints on a loopback JDK `HttpServer`, a real shared `InMemoryTokenExchangeCache`): two `ClientCredentialsStrategy` instances with client id `backend` send `TOKEN-A` and `TOKEN-B` and hit their own entry on the second call (one request per endpoint); the same for two `TokenExchangeStrategy` instances with different clients and endpoints and the same subject token; `a|b` and `a` + `b|` are two requests; every recorded key matches `(cc|tx):[0-9a-f]{64}` and holds neither subject token nor client id. |
+
+### An expired subject token is no longer exchanged or served from the cache (SL193)
+
+| Area | Change |
+|---|---|
+| `TokenExchangeStrategy` (`jCustos-propagation-oidc`, CWE-613, CWE-672), behaviour change | When the inbound credential's `expiresAt()` is known and has passed, `resolve` throws `JCustosPropagationException` (status 0, `subject token expired`) before the cache and the token endpoint are consulted. A cache entry expires at the earlier of `now + expires_in` and the subject token's expiry. Up to 00.86.00 a credential kept in a `VaadinSessionTokenCredentialStore` was exchanged once and the exchanged token was forwarded from the cache for its whole lifetime - an hour after a five-minute access token had expired, and after the account had been blocked at the identity provider. A credential without a known expiry (`new BearerToken(value)`) behaves as before. |
+| `TokenExchangeStrategy(URI, ClientAuthentication, HttpClient, TokenExchangeCache, Clock)` (new) | The clock decides the expiry and stamps the cache entry; pass the clock of the `InMemoryTokenExchangeCache` so both read one time base (up to 00.86.00 the strategy wrote with the system clock while the cache read with its own). The other constructors use `Clock.systemUTC()`. The message of the exception is the new public constant `TokenExchangeStrategy.SUBJECT_TOKEN_EXPIRED`. |
+| `PassThroughStrategy` (core), behaviour change | A token whose known expiry has passed is not forwarded: `resolve` returns empty and logs `propagation/inbound-token-expired` (WARN, once per call site). The downstream service refused such a token anyway; a token without a known expiry is forwarded as before. |
+| `VaadinSessionTokenCredentialStore` (`jCustos-vaadin`, Javadoc) | The store does not check the expiry; bind credentials with it, for instance through `OidcAccessToken.fromValidated(...)`. |
+| Tests | `StrategyCacheIsolationAndExpiryTest`: a subject token valid for 300 s is exchanged once; 301 s later `resolve` throws `subject token expired` and the token endpoint is not asked again; the entry written with `expires_in` 3600 expires with the subject token after 300 s; a `BearerToken` without expiry is still exchanged and served from the cache 30 minutes later. `PassThroughExpiryTest` (core): a token that expired a minute ago yields no header, one valid for another hour and one without expiry are forwarded. `VaadinSessionCredentialExpiryBrowserlessTest` (`jCustos-vaadin`, 2, Browserless with a real `VaadinSession`, the real `VaadinSessionTokenCredentialStore`, `TokenExchangeStrategy` and `InMemoryTokenExchangeCache` on one test clock, a counting token endpoint on a loopback JDK `HttpServer`): a credential valid for five minutes is bound into the session; a button of a view propagates the call, the first click exchanges it, the second is answered from the cache; 301 s after binding the click fails with `JCustosPropagationException` (`subject token expired`, status 0) although the credential is still in the session, and the token endpoint stays at one request; a renewed credential bound into the same session is exchanged again. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1342,6 +1391,7 @@ maintainer's confirmation:
 | SL183-D1 (`e11fe347`) | Where does the REST callback take the account and session of `LoginSucceeded` from? | (a) The `FederatedSession` first, else new `default` methods `subjectId`/`sessionId` of the sinks; without an account no event, a rate-limited WARN `oauth2/login-unaudited` |
 | SL183-D2 (`02c46908`) | Which events record refused callbacks and back-channel logouts, and how is a flood bounded? | (a) Existing audit events (`LoginFailed`, `RateLimitExceeded`, `AccessDenied`, `SessionInvalidated`), throttled per reason and client address with `RefusalAuditThrottle` (1 s, 10 000 keys) |
 | SL183-D3 (`eb3fd278`) | What happens to the three event types no component publishes? | (a) Deprecated for removal, Javadoc names the audit events that replace them; the Enterprise metrics Javadoc corrected |
+| SL189-D1 (`4cfe737b`) | Does `RestTokenCredentialFilter` still bind a non-canonical spelling of a JWS or JWE as a `BearerToken`? | (a) No, never, with or without a validator; the handler runs with an empty slot. Opaque tokens of another shape are bound as before |
 
 ## Upgrading
 
@@ -2355,3 +2405,39 @@ deploying, check:
   `MutualTlsClientConfig` and never another one; a configuration that relied on the JDK picking
   a different entry now fails the handshake - name the right alias. A store whose key is neither
   exportable nor usable through the key manager raises `oauth2/mtls-alias-ambiguous`.
+- **Hand-written JWE headers are refused, not thrown (SL188).** No action: `NimbusJweDecoder`,
+  `JweUnwrappingJwtValidator` and the OIDC validators return the documented error instead of an
+  exception; a back-channel-logout endpoint answers such a token with 400.
+- **Compact JOSE values must be canonical (SL189), behaviour change, fail closed.**
+  `NimbusJwtValidator`, `JweUnwrappingJwtValidator`, `NimbusJweDecoder` and
+  `NimbusDpopProofValidator` refuse a token or proof with surrounding white space, `=` padding or
+  any character outside base64url and the dots. A correctly issued token is not affected; a caller
+  that passes a value with surrounding white space trims it first (on the REST path
+  `BearerTokenExtractor` already does). `ValidatedJwt.compact()` is now safe as a key.
+  `RestTokenCredentialFilter` no longer binds such a value: a handler behind it sees an empty
+  credential slot and propagates nothing (SL189-D1). An opaque access token that happens to have
+  exactly two or four dots and contains a character outside base64url (`~`, `+`, `/`, `=`) is
+  treated the same way; an authorisation server issuing such tokens is not known to us - report
+  one if you have it.
+- **Out-of-range time values from servers are errors (SL191), behaviour change.** A token response
+  with `expires_in` below zero or above ten years is `MalformedResponse`, and so is a
+  device-authorization response with such an `expires_in` or `interval`; an introspection response
+  with `exp` or `iat` outside 1970..9999 is inactive - an authorisation server that marks a token
+  as never expiring with `exp = Long.MAX_VALUE` is refused at the resource server and must omit
+  `exp` instead; an ID token with such an `auth_time` is refused with
+  `claims/auth-time-out-of-range`. Code that caught a `RuntimeException` around these calls
+  receives the error value instead.
+- **Token-cache keys changed (SL192).** No action. A custom `TokenExchangeCache` sees opaque keys
+  (`cc:<hex>`, `tx:<hex>`) and may be shared by several strategies; entries a persistent or
+  distributed cache holds from an earlier version are not found again, and the strategies fetch
+  new tokens once.
+- **Expired subject tokens are not exchanged (SL193), behaviour change.** An application that
+  keeps a credential with a known expiry in a session store (`VaadinSessionTokenCredentialStore`)
+  and propagates it with `@PropagateToken(strategy = "exchange")` receives a
+  `JCustosPropagationException` (`subject token expired`) once the credential has expired, instead
+  of a cached exchanged token - renew the credential (refresh or sign in again) and bind it anew.
+  `PassThroughStrategy` sends no `Authorization` header for such a credential (WARN
+  `propagation/inbound-token-expired`) instead of one the downstream service refuses; test
+  fixtures that bind synthetic tokens with a fixed `exp` in the past must date it into the future.
+  Credentials bound without an expiry behave as before. Tests with a manipulated clock pass the
+  same `Clock` to the new five-argument constructor and to `InMemoryTokenExchangeCache`.
