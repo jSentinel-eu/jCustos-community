@@ -50,15 +50,59 @@
       <artifactId>jCustos-core</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!--
+      SC032: proxybuilder and proxybuilder-annotations inherit from
+      com.svenruppert:dependencies:06.02.01, which declares slf4j-simple,
+      slf4j-api 2.1.0-alpha1 and spotbugs-annotations (with jsr305) in compile
+      scope. The processor belongs on the annotation processor path, but a
+      consumer that declares it as an ordinary dependency would otherwise
+      receive an SLF4J provider that can take over the audit logger.
+    -->
     <dependency>
       <groupId>com.svenruppert</groupId>
       <artifactId>proxybuilder</artifactId>
       <version>${proxybuilder.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-simple</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-api</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.github.spotbugs</groupId>
+          <artifactId>spotbugs-annotations</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.google.code.findbugs</groupId>
+          <artifactId>jsr305</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
     <dependency>
       <groupId>com.svenruppert</groupId>
       <artifactId>proxybuilder-annotations</artifactId>
       <version>${proxybuilder.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-simple</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-api</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.github.spotbugs</groupId>
+          <artifactId>spotbugs-annotations</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.google.code.findbugs</groupId>
+          <artifactId>jsr305</artifactId>
+        </exclusion>
+      </exclusions>
     </dependency>
 
     <dependency>

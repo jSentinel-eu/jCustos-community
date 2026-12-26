@@ -59,7 +59,11 @@
       proxybuilder parent (Dropwizard Metrics 4.1.0, JavaPoet) although
       its classes reference none of them. Only the processor needs them,
       and it gets them on the annotation processor path, so they are
-      kept off the application class path here.
+      kept off the application class path here. The same parent chain
+      ends in com.svenruppert:dependencies:06.02.01, which declares
+      slf4j-simple, slf4j-api 2.1.0-alpha1 and spotbugs-annotations in
+      compile scope; they are excluded as well (SC032), so that the demo
+      copied into an application brings no logging provider of its own.
     -->
     <dependency>
       <groupId>com.svenruppert</groupId>
@@ -73,6 +77,22 @@
         <exclusion>
           <groupId>com.squareup</groupId>
           <artifactId>javapoet</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-simple</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-api</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.github.spotbugs</groupId>
+          <artifactId>spotbugs-annotations</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>com.google.code.findbugs</groupId>
+          <artifactId>jsr305</artifactId>
         </exclusion>
       </exclusions>
     </dependency>

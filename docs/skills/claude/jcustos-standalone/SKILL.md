@@ -122,7 +122,7 @@ method that Lombok adds after the wrapper was generated fails the build with
 
 | Template | Target |
 |---|---|
-| `pom-snippet.xml.tmpl` | merge |
+| `pom-snippet.xml.tmpl` | merge; take `com.svenruppert:core` through `jCustos-core` (no version of your own) and declare the application's SLF4J backend yourself - jCustos ships no provider (SC032) |
 | `Subject.java.tmpl` | `security/model/{{SUBJECT_TYPE}}.java` |
 | `Credentials.java.tmpl` | `security/model/Credentials.java` |
 | `UserDirectory.java.tmpl` | `security/model/UserDirectory.java` |

@@ -161,8 +161,10 @@ stops the cookie, the guard stops the request.
 
 ## Vaadin needs nothing
 
-Vaadin Flow protects its own requests with a CSRF token. Verified against Vaadin 25.3.3
-(`flow-server` 25.3.4), the platform version of this release:
+Vaadin Flow protects its own requests with a CSRF token. Verified against Vaadin 25.3.11
+(`flow-server` 25.3.12), the platform version of this release (checked again for 00.87.00,
+when the platform was raised from 25.3.3 because of GHSA-g2p2-75pc-2pm6 and three further
+advisories):
 
 - Every server round trip (UIDL request) carries `csrfToken`; `ServerRpcHandler.handleRpc(UI,
   String, VaadinRequest)` checks it with `VaadinService.isCsrfTokenValid(ui, token)` against

@@ -45,6 +45,23 @@
         </exclusion>
       </exclusions>
     </dependency>
+    <!--
+      00.87.00 (SC033, decision SC033-D1): Jackson 3 arrives through Flow, which asks for
+      3.1.x. The community parent pins jackson3.version, but Maven 3 applies that management
+      only inside this reactor, so a consumer built with Maven 3.9 received Flow's version
+      while Maven 4 gave it the pinned one. Declared here, nearer to the consumer than the
+      Flow path, both Maven generations hand consumers the version this module is tested
+      with. This module does not call Jackson itself; ban-vulnerable-jackson and
+      scripts/consumer-probe.py hold the floor.
+    -->
+    <dependency>
+      <groupId>tools.jackson.core</groupId>
+      <artifactId>jackson-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>tools.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+    </dependency>
     <dependency>
       <groupId>com.svenruppert</groupId>
       <artifactId>core</artifactId>

@@ -5,6 +5,15 @@
   Required <properties>:
     <jcustos.version>00.87.00</jcustos.version>
 
+  Logging (SC032, 00.87.00): the templates log through HasLogger and use
+  HttpStatus / MediaType from com.svenruppert:core. That artefact arrives
+  through jCustos-core; do not declare it with a version of your own, or
+  the exclusions jCustos manages for it (slf4j-simple, spotbugs-annotations,
+  jsr305) no longer apply. jCustos ships no SLF4J provider: declare the
+  logging backend of the application yourself (for example
+  org.apache.logging.log4j:log4j-slf4j2-impl or ch.qos.logback:logback-classic),
+  or the audit logger eu.jsentinel.jcustos.audit writes nowhere.
+
   Required <dependencies>:
 -->
 <dependency>

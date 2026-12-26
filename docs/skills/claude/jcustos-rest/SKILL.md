@@ -86,7 +86,7 @@ Do this before anything else, and stop when it fails:
 
 | Template | Target |
 |---|---|
-| `pom-snippet.xml.tmpl` | merge into `pom.xml` |
+| `pom-snippet.xml.tmpl` | merge into `pom.xml`; take `com.svenruppert:core` through `jCustos-core` (no version of your own) and declare the application's SLF4J backend yourself - jCustos ships no provider (SC032) |
 | `Subject.java.tmpl` | `{{BASE_PATH}}/security/model/{{SUBJECT_TYPE}}.java` |
 | `Credentials.java.tmpl` | `{{BASE_PATH}}/security/model/Credentials.java` |
 | `UserDirectory.java.tmpl` | `{{BASE_PATH}}/security/model/UserDirectory.java` |

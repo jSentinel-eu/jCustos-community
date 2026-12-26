@@ -62,23 +62,32 @@
 #                    and manages exactly the publishable modules (the BOM has no
 #                    parent, so Maven itself does not tie it to the reactor)
 #   build            clean reactor build with all tests (mvnw clean verify)
-#   enforcer         the rules against vulnerable Jackson versions, foreign
-#                    repositories, unversioned plugins, mocking frameworks,
-#                    SNAPSHOT dependencies of a release and diverging
-#                    dependency versions ran in every module that inherits them
+#   enforcer         the rules against vulnerable Jackson and Vaadin
+#                    versions, foreign repositories, unversioned plugins,
+#                    mocking frameworks, SNAPSHOT dependencies of a release and
+#                    diverging dependency versions ran in every module that
+#                    inherits them
 #   sast             SpotBugs with FindSecBugs (-Pstatic-analysis) over the
 #                    library modules: every one of them ran the spotbugs-gate
 #                    check and none reported a finding that
 #                    config/spotbugs/spotbugs-exclude.xml does not name (SA44)
 #   consumer         a throw-away project that imports jCustos-bom and depends
-#                    on jCustos-core resolves against the artefacts installed
-#                    from this commit, with the Maven wrapper and with Maven
-#                    3.9; the BOM manages jCustos artefacts only, the published
-#                    parent names only the allowed repositories, and no Jackson
-#                    version below the enforcer floors arrives
-#                    (scripts/consumer-probe.py, SA44). WARN when a pre-release
-#                    arrives, when the two Maven versions resolve differently,
-#                    or when no Maven 3.9 is available
+#                    on jCustos-core, jCustos-rest, jCustos-vaadin and the two
+#                    processors resolves against the artefacts installed from
+#                    this commit, with the Maven wrapper and with Maven 3.9;
+#                    the BOM manages jCustos artefacts only, the published
+#                    parent names only the allowed repositories, and neither a
+#                    Jackson version below the enforcer floors, nor an SLF4J
+#                    provider, spotbugs-annotations or jsr305, nor a
+#                    pre-release arrives; the parent manages
+#                    com.svenruppert:core and functional-reactive with the
+#                    SC032 exclusions; and a second consumer, with Log4j 2
+#                    declared after the jCustos modules, writes an audit line
+#                    through LoggingAuditSink that a real Log4j 2 configuration
+#                    puts into a file, with SLF4J bound to Log4j and no second
+#                    provider reported (scripts/consumer-probe.py, SA44,
+#                    SC032). WARN when the two Maven versions resolve
+#                    differently, or when no Maven 3.9 is available
 #   sources          the build, the sast stage and the consumer install left
 #                    every tracked file as it was (nine modules still run
 #                    license:update-file-header, which rewrites sources instead
@@ -347,7 +356,7 @@ begin enforcer
 expected=$(($(printf '%s\n%s\n' "$LIBRARIES" "$(jc_reactor demos)" | grep -c .)))
 problems=0
 DETAIL=""
-for rule in ban-vulnerable-jackson enforce-repository-hygiene ban-mocking-frameworks \
+for rule in ban-vulnerable-jackson ban-vulnerable-vaadin enforce-repository-hygiene ban-mocking-frameworks \
   enforce-release-dependencies enforce-dependency-convergence; do
   ran=$(grep -c -E "^\[INFO\] --- enforcer:[^ ]+:enforce \($rule\) @ " "$GATE_DIR/build.log")
   DETAIL="$DETAIL$rule $ran, "
@@ -395,10 +404,13 @@ PROBE="$GATE_DIR/consumer-probe"
 rm -rf "$PROBE"
 mkdir -p "$PROBE"
 PROBE_TAIL="${JCUSTOS_PROBE_TAIL:-$HOME/.m2/repository}"
+# SC032: the core, the two adapters most applications start from, and the processors, which a
+# consumer may declare as an ordinary dependency instead of on the annotation processor path.
+PROBE_MODULES=(jCustos-core jCustos-rest jCustos-vaadin jCustos-processor jCustos-propagation-processor)
 PROBE_INSTALL=(./mvnw -B -q)
 [ "$OFFLINE" = true ] && PROBE_INSTALL+=(-o)
 PROBE_INSTALL+=("-Dmaven.repo.local=$PROBE/repo" "-Dmaven.repo.local.tail=$PROBE_TAIL"
-  -DskipTests -pl "$JC_BOM_ARTIFACT,jCustos-core" -am install)
+  -DskipTests -pl "$JC_BOM_ARTIFACT,$(IFS=,; printf '%s' "${PROBE_MODULES[*]}")" -am install)
 PROBE_MAVENS=(--maven "$JC_REPO_ROOT/mvnw")
 MAVEN3="${JCUSTOS_MAVEN3:-}"
 if [ -z "$MAVEN3" ] && command -v mvn >/dev/null 2>&1 && mvn -v 2>/dev/null | grep -q '^Apache Maven 3\.9\.'; then
@@ -406,10 +418,11 @@ if [ -z "$MAVEN3" ] && command -v mvn >/dev/null 2>&1 && mvn -v 2>/dev/null | gr
 fi
 [ -n "$MAVEN3" ] && PROBE_MAVENS+=(--maven "$MAVEN3")
 PROBE_ARGS=(--version "$VERSION" --repo "$PROBE/repo" --tail "$PROBE_TAIL" --work "$PROBE/work")
+for module in "${PROBE_MODULES[@]}"; do PROBE_ARGS+=(--artifact "$module"); done
 [ "$OFFLINE" = true ] && PROBE_ARGS+=(--offline)
 if ! "${PROBE_INSTALL[@]}" >"$PROBE/install.log" 2>&1; then
   tail -20 "$PROBE/install.log"
-  record consumer FAIL "installing jCustos-bom and jCustos-core into $PROBE/repo failed"
+  record consumer FAIL "installing jCustos-bom and ${PROBE_MODULES[*]} into $PROBE/repo failed"
 else
   python3 -I scripts/consumer-probe.py "${PROBE_ARGS[@]}" "${PROBE_MAVENS[@]}" | tee "$GATE_DIR/consumer.log"
   probe_status=${PIPESTATUS[0]}

@@ -21,7 +21,7 @@ Schlüsseldateien; Passwort-Blocklisten; ein Sliding-Window mit
 korrektem `Retry-After` und optionaler Eskalation (`Blocked`); einen
 Origin-Guard gegen CSRF für REST; das sofortige Ende einer Vaadin-Session
 bei Versionswechsel; einen Fehlerbehandler, der nur eine Referenz zeigt;
-einen Betriebsleitfaden für mehrere Knoten; Vaadin 25.3.3.
+einen Betriebsleitfaden für mehrere Knoten; Vaadin 25.3.11.
 
 Geordnet nach Reaktor-Modul und Funktionsbereich. Jeder Eintrag nennt
 das Modul, den vollqualifizierten Java-Namen und — wo sinnvoll — die
@@ -1581,7 +1581,7 @@ Alle Module grün.
 ## 17. Versions- & Plattform-Eckdaten
 
 - **Java 26** (Sealed Types, Records, Pattern Matching durchgängig)
-- **Vaadin 25.3.3** (vaadin-core, kein Hilla)
+- **Vaadin 25.3.11** (vaadin-core, kein Hilla; mindestens 25.3.10 wegen GHSA-g2p2-75pc-2pm6, Enforcer-Regel `ban-vulnerable-vaadin`)
 - **Jetty 12.1.15 EE11** (`jetty-ee11-maven-plugin`) als Dev-Server für die Vaadin-Demos
 - **Maven 4** (pinned via `./mvnw`; Minimum `4.0.0-rc-5`)
 - **Eclipse Store 4.1.0** (`org.eclipse.store:storage-embedded`) für

@@ -354,7 +354,7 @@ by both REST-side modules).
 
 The Vaadin modules (`jCustos-vaadin`, the starter, the Vaadin DX and
 identity modules) and the Vaadin demos are built and tested against
-**Vaadin 25.3.3** (`vaadin-core`, Flow only, no Hilla); the demos run on
+**Vaadin 25.3.11** (`vaadin-core`, Flow only, no Hilla); the demos run on
 the Jetty 12.1.15 Maven plugin (EE11).
 
 ### Pick the right demo
@@ -602,8 +602,17 @@ For a plain-Java / desktop / CLI application:
 `jCustos-core` is pulled in transitively by any of the three adapters.
 Since 00.84.00 `jCustos-bom` manages the jCustos modules and nothing
 else, so a Vaadin application declares its Vaadin version itself — for
-example by importing `com.vaadin:vaadin-bom` at 25.3.3, the version
-jCustos is tested against.
+example by importing `com.vaadin:vaadin-bom` at 25.3.11, the version
+jCustos is tested against. Do not go below 25.3.10 (Flow 25.3.11):
+earlier 25.3 releases carry GHSA-g2p2-75pc-2pm6 (upload limits are not
+enforced for requests without a multipart body), GHSA-q4r3-45q2-2846,
+GHSA-hcrc-q55c-m29x and GHSA-4j9p-q6f9-vmwg.
+
+jCustos ships no SLF4J provider: the modules depend on `slf4j-api`
+only, and the logging backend (Log4j 2, Logback, …) is the
+application's to declare. Since 00.87.00 that also holds for what
+arrives through `com.svenruppert:core`, which no longer brings
+`slf4j-simple`, `spotbugs-annotations` or `jsr305` along.
 
 ## Vaadin Integration
 

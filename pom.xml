@@ -165,13 +165,23 @@
 
         <!--        Vaadin Flow Properties-->
         <failOnMissingWebXml>false</failOnMissingWebXml>
-        <vaadin.version>25.3.3</vaadin.version>
+        <!-- 00.87.00 (SC033): 25.3.3 brought flow-server and flow-client 25.3.4,
+             against which OSV lists GHSA-g2p2-75pc-2pm6 (high: upload limits not
+             enforced for requests without a multipart body), GHSA-q4r3-45q2-2846,
+             GHSA-hcrc-q55c-m29x and GHSA-4j9p-q6f9-vmwg. The floor is vaadin-core
+             25.3.10 with Flow 25.3.11; the enforcer execution ban-vulnerable-vaadin
+             and VaadinPlatformAdvisoryFloorTest in jCustos-vaadin hold it. Raise
+             the rule together with this property. -->
+        <vaadin.version>25.3.11</vaadin.version>
         <drivers.downloader.phase>pre-integration-test</drivers.downloader.phase>
         <!-- 12.1.15: the Jetty Maven plugin runs the demos only. 12.1.8 pulled
              a jetty-server with GHSA-7p3p-8qv8-m2vh and GHSA-f4v5-65jj-pcr2
              (fixed in 12.1.9 and 12.1.10) into the build. -->
         <jetty.version>12.1.15</jetty.version>
         <slf4j-api.version>2.0.17</slf4j-api.version>
+        <!-- com.svenruppert:core and functional-reactive, managed with exclusions
+             in <dependencyManagement> (SC032); the same release as the parent. -->
+        <svenruppert-core.version>06.02.07</svenruppert-core.version>
         <junit-jupiter.version>6.1.0</junit-jupiter.version>
         <!-- The parent 06.02.07 manages pre-releases (SLF4J 2.1.0-alpha1, JUnit 6.2.0-M1,
              Log4j 3.0.0-beta3). Published jCustos POMs inherit that management, so pin the
@@ -307,15 +317,72 @@
     <dependencyManagement>
         <dependencies>
             <!--
-              V00.75.10: pin com.svenruppert:core to 06.02.02, overriding the
-              06.02.01 managed by the dependencies BOM. 06.02.02 is the first
-              core release that ships the MediaType enum (skill /mediatype)
-              alongside HttpStatus and HasLogger; 06.02.01 had only HttpStatus.
+              00.87.00 (SC032): com.svenruppert:core and functional-reactive are
+              children of com.svenruppert:dependencies, which declares
+              slf4j-api, spotbugs-annotations (with jsr305) and, up to 06.02.02,
+              slf4j-simple for every child in compile scope. A consumer of any
+              jCustos module therefore received an SLF4J provider that could
+              win the provider selection and send the audit stream
+              eu.jsentinel.jcustos.audit past the application's logging
+              backend, and SLF4J in the pre-release 2.1.0-alpha1. The reactor
+              did not see it, because com.svenruppert:dependencies 06.02.07
+              declares slf4j-simple in test scope and this parent declares
+              spotbugs-annotations as provided, and the nearest declaration
+              wins. Managed exclusions become part of the effective
+              model of every module that declares these artefacts, and so of
+              the published POMs consumers read. slf4j-api reaches every module
+              through the parent's own declaration at slf4j.version.
+              The former V00.75.10 pin of core to 06.02.02 is gone: the parent
+              manages 06.02.07, which ships the same MediaType, HttpStatus and
+              HasLogger. Keep these exclusions in step with
+              jCustos-enterprise/pom.xml; scripts/consumer-probe.py fails the
+              gate when one of the artefacts reaches a consumer again.
             -->
             <dependency>
                 <groupId>com.svenruppert</groupId>
                 <artifactId>core</artifactId>
-                <version>06.02.02</version>
+                <version>${svenruppert-core.version}</version>
+                <exclusions>
+                    <exclusion>
+                        <groupId>org.slf4j</groupId>
+                        <artifactId>slf4j-simple</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.slf4j</groupId>
+                        <artifactId>slf4j-api</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.github.spotbugs</groupId>
+                        <artifactId>spotbugs-annotations</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.google.code.findbugs</groupId>
+                        <artifactId>jsr305</artifactId>
+                    </exclusion>
+                </exclusions>
+            </dependency>
+            <dependency>
+                <groupId>com.svenruppert</groupId>
+                <artifactId>functional-reactive</artifactId>
+                <version>${svenruppert-core.version}</version>
+                <exclusions>
+                    <exclusion>
+                        <groupId>org.slf4j</groupId>
+                        <artifactId>slf4j-simple</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.slf4j</groupId>
+                        <artifactId>slf4j-api</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.github.spotbugs</groupId>
+                        <artifactId>spotbugs-annotations</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.google.code.findbugs</groupId>
+                        <artifactId>jsr305</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
             <!--
               Jackson: com.svenruppert:dependencies:06.02.04 manages
@@ -560,6 +627,37 @@
                                         <exclude>com.fasterxml.jackson.core:jackson-databind:(,2.22.3)</exclude>
                                     </excludes>
                                     <message>A Jackson version with published advisories is on the class path. Keep jackson3.version / jackson2.version in the community parent at or above the fixed versions.</message>
+                                </bannedDependencies>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                    <!--
+                      00.87.00 (SC033): the Vaadin counterpart of the rule above.
+                      Fails the build as soon as a Vaadin or Flow version with a
+                      published advisory is resolved in any scope: GHSA-g2p2-75pc-2pm6
+                      and GHSA-q4r3-45q2-2846 are fixed in Flow 25.3.11 and
+                      vaadin-core 25.3.10, GHSA-hcrc-q55c-m29x in Flow 25.3.6,
+                      GHSA-4j9p-q6f9-vmwg in vaadin-icons-flow 25.3.6. The pin is
+                      vaadin.version above. The rule guards the reactor only; a
+                      consumer that imports its own vaadin-bom is not covered
+                      (see the release notes of 00.87.00).
+                    -->
+                    <execution>
+                        <id>ban-vulnerable-vaadin</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>com.vaadin:flow-server:(,25.3.11)</exclude>
+                                        <exclude>com.vaadin:flow-client:(,25.3.11)</exclude>
+                                        <exclude>com.vaadin:vaadin-core:(,25.3.10)</exclude>
+                                        <exclude>com.vaadin:vaadin-icons-flow:(,25.3.6)</exclude>
+                                    </excludes>
+                                    <message>A Vaadin or Flow version with published advisories is on the class path. Keep vaadin.version in the community parent at or above 25.3.10 (Flow 25.3.11).</message>
                                 </bannedDependencies>
                             </rules>
                             <fail>true</fail>

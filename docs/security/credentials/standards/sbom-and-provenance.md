@@ -78,6 +78,29 @@ resolved from Maven Central; `repo.jsentinel.eu` carries only the project's own
 artefacts. The test-only `webauthn4j-test` (authenticator emulators) brings
 `bcpkix-jdk18on`, held on the managed 1.86, and does not appear in the SBOM.
 
+### What the SBOM of the reactor does not show (SC032)
+
+The module SBOMs are generated inside the reactor, where the parent's own
+declarations take precedence: `com.svenruppert:dependencies` declares
+`slf4j-simple` in test scope and the community parent declares
+`spotbugs-annotations` as `provided`. Up to 00.86.00 a consumer nevertheless
+received `org.slf4j:slf4j-simple` (with Maven 3 as `2.1.0-alpha1`),
+`com.github.spotbugs:spotbugs-annotations` and `com.google.code.findbugs:jsr305`
+through `com.svenruppert:core` and `functional-reactive`, although no SBOM
+listed them. Since 00.87.00 both parents manage `core` and
+`functional-reactive` with exclusions for these artefacts and for their
+transitive `slf4j-api`, and the gate's `consumer` stage
+(`scripts/consumer-probe.py`) resolves a throw-away consumer of
+`jCustos-core`, `jCustos-rest`, `jCustos-vaadin` and the two processors with
+Maven 4 and Maven 3.9 and fails when an SLF4J provider, one of the two
+annotation libraries or a pre-release arrives.
+
+**jCustos ships no SLF4J provider.** The library modules depend on
+`slf4j-api` only; which backend writes the audit stream
+`eu.jsentinel.jcustos.audit` is the application's decision and its own
+dependency. An application that relied on the `slf4j-simple` that arrived
+through jCustos declares a backend itself.
+
 The SBOM does **not** describe the cryptographic content of the JDK
 itself — the JDK is not a Maven coordinate. JDK trust is documented
 separately in `jdk-distribution-trust.md`.

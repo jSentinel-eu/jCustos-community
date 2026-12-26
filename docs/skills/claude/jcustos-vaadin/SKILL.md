@@ -289,7 +289,7 @@ Template-to-target file mapping (apply after substitution):
 
 | Template | Target |
 |---|---|
-| `pom-snippet.xml.tmpl` | merge into existing `pom.xml` |
+| `pom-snippet.xml.tmpl` | merge into existing `pom.xml`; take `com.svenruppert:core` through `jCustos-core` (no version of your own) and declare the application's SLF4J backend yourself - jCustos ships no provider (SC032) |
 | `Application.java.tmpl` | `src/main/java/{{BASE_PATH}}/Application.java` |
 | `Subject.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/{{SUBJECT_TYPE}}.java` |
 | `Credentials.java.tmpl` | `src/main/java/{{BASE_PATH}}/security/model/Credentials.java` |
