@@ -817,10 +817,10 @@ nicht als Einschränkung.
 | `BootstrapTokenStore` (SPI) | In-Memory oder File-backed (`./data/bootstrap.token`, POSIX 0600); eine untergeschobene oder zu weit berechtigte Token-Datei wird seit **V00.84** nicht übernommen, ein Erstellungszeitpunkt mehr als fünf Minuten in der Zukunft gilt als abgelaufen (JS-SEC-130) |
 | `BootstrapTokenGenerator` | 25-stelliger XXXX-XXXX-…-XXXX-Token, kryptographisch sicher |
 | `BootstrapTokenOutput` (SPI) | Console (TRANSIENT) oder File (PERSISTENT) |
-| `BootstrapStartup.initializeIfRequired` | Wird beim Service-Init aufgerufen; throw bei `DISABLED && !hasAdmin` |
-| `InitialAdminBootstrapService.createInitialAdmin(...)` | Validiert Token, Username (`[A-Za-z0-9._-]{1,64}`), Passwort-Policy; auditiert `BootstrapAdminCreated` / `BootstrapTokenRejected`; seit **V00.87.00** (ER38) vermerkt der Dienst den Abschluss über `BootstrapStateTracker.recordCompletion()` vor dem Invalidieren des Tokens und beantwortet nach `Created` jeden weiteren Aufruf derselben Instanz mit `AlreadyInitialized` |
+| `BootstrapStartup.initializeIfRequired` | Wird beim Service-Init aufgerufen; throw bei `DISABLED && !hasAdmin`; seit **V00.87.00** (SL002) entfernt der Start ein verbliebenes Token, wenn keine Einrichtung offen ist (`bootstrap/stale-token-removed`, Audit `BootstrapTokenDiscarded`), und bricht im Modus `PERSISTENT_FILE` ab, wenn das Löschen scheitert; Überladung mit `Clock` (SL005) |
+| `InitialAdminBootstrapService.createInitialAdmin(...)` | Validiert Token, Username (`[A-Za-z0-9._-]{1,64}`), Passwort-Policy; auditiert `BootstrapAdminCreated` / `BootstrapTokenRejected`, seit **V00.87.00** (SL001) mit der Client-Adresse aus `CreateInitialAdminCommand.clientAddress()` und zusätzlich `BootstrapSetupRejected` für Abweisungen nach gültigem Token (`InvalidUsername`, `PasswordPolicyViolation`, `InternalError`); seit **V00.87.00** (ER38) vermerkt der Dienst den Abschluss über `BootstrapStateTracker.recordCompletion()` vor dem Invalidieren des Tokens und beantwortet nach `Created` jeden weiteren Aufruf derselben Instanz mit `AlreadyInitialized` |
 | `AdministratorAccountStore` (SPI) | Persistierung des Admins; im demo-vaadin ein `VaadinAdministratorAccountStore` |
-| Konfigurierbare TTL für Token (Default 60 min) | |
+| Konfigurierbare TTL für Token (Default 24 h, `PT24H`; `security.bootstrap.token.ttl` / `SECURITY_BOOTSTRAP_TOKEN_TTL`) | seit **V00.87.00** (SL005): Dienst aus derselben `BootstrapConfiguration` bauen wie den Start (`new InitialAdminBootstrapService(..., config[, clock])`); der Fünf-Argument-Konstruktor setzt fest 24 h und ist `@Deprecated(forRemoval = true)` |
 | Single-use: Token wird auf `Created` invalidiert | |
 
 ---

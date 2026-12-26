@@ -23,6 +23,7 @@ import org.slf4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -60,6 +61,17 @@ import static java.util.Objects.requireNonNull;
  * apart. The {@code (Logger)} constructor is a test / injection seam
  * mirroring {@link LoggingAuditSink}.
  *
+ * <p>SL003 (CWE-779, CWE-117, since 00.87.00): a failing store is reported at
+ * most once per {@link SafeAuditPublisher#WARNING_INTERVAL}, with the number of
+ * events lost so far, the store class, the event type and the exception class -
+ * never the exception message and never the stack trace, because a store may
+ * echo the event, and with it a user name an attacker typed, in its message
+ * (decision ER33-D1). {@link #failureCount()} reports the events that were not
+ * persisted. Until then every lost event wrote its own WARN line with the raw
+ * exception text and a stack trace, so anonymous requests could flood the log
+ * while the store was down. Log evaluations that counted one line per lost
+ * event read the number in the line or {@link #failureCount()} instead.
+ *
  * <p>R5 (JS-SEC-066, CWE-778): every event is appended with the correlation id
  * of the request it was recorded in ({@link AuditCorrelation#current()}), or
  * without one outside a request.
@@ -94,6 +106,8 @@ public final class StoreBackedJCustosAuditService implements JCustosAuditService
   private final AuditEventStore store;
   private final TenantId tenant;
   private final Logger logger;
+  /** SL003: counts append failures and throttles their WARN line. */
+  private final RateLimitedWarning appendFailures;
 
   /**
    * Builds a service that operates against {@link TenantId#DEFAULT}.
@@ -127,9 +141,29 @@ public final class StoreBackedJCustosAuditService implements JCustosAuditService
    * @param logger receiver of the store-failure WARN; must not be {@code null}
    */
   public StoreBackedJCustosAuditService(AuditEventStore store, TenantId tenant, Logger logger) {
+    this(store, tenant, logger, System::nanoTime);
+  }
+
+  /** Test seam (SL003): as the {@code (Logger)} constructor, on the given monotonic clock. */
+  StoreBackedJCustosAuditService(AuditEventStore store, TenantId tenant, Logger logger,
+                                 LongSupplier nanoTime) {
     this.store = requireNonNull(store, "store must not be null");
     this.tenant = tenant == null ? TenantId.DEFAULT : tenant;
     this.logger = requireNonNull(logger, "logger must not be null");
+    this.appendFailures = new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL, nanoTime);
+  }
+
+  /**
+   * Number of events this service could not persist because the store threw,
+   * counted since construction (SL003). A value that grows means the
+   * persistent audit trail has a gap; monitoring can alert on it.
+   *
+   * @return the number of failed appends, {@code 0} if none
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public long failureCount() {
+    return appendFailures.occurrences();
   }
 
   @Override
@@ -142,12 +176,15 @@ public final class StoreBackedJCustosAuditService implements JCustosAuditService
     } catch (RuntimeException ex) {
       // R036: never propagate — audit failure must not interrupt the security
       // flow — but a failing store is a persistent-audit-trail gap, so log it
-      // at WARN. No secrets: only the store class, the event type and the
-      // exception summary — never event field values.
-      logger.warn(
-          "{}: store {} threw on a {} event; the event was not persisted ({})",
-          STORE_APPEND_FAILURE_CODE, store.getClass().getName(), event.getClass().getSimpleName(),
-          ex.toString(), ex);
+      // at WARN. SL003 (CWE-779, CWE-117): counted and throttled, and only the
+      // store class, the event type and the exception class - no message and no
+      // stack trace, which may echo event field values (ER33-D1).
+      String eventType = event.getClass().getSimpleName();
+      String failure = ex.getClass().getName();
+      appendFailures.occurred(lost -> logger.warn(
+          "{}: store {} threw on a {} event; the event was not persisted ({} event(s) not"
+              + " persisted so far; {})",
+          STORE_APPEND_FAILURE_CODE, store.getClass().getName(), eventType, lost, failure));
     }
   }
 

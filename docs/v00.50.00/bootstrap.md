@@ -219,6 +219,20 @@ This wiring is documented in detail in
   - **rejected** by `InitialAdminBootstrapService` (returned as
     `InvalidBootstrapToken`, with no leak about whether the rejection was
     "wrong value" or "expired").
+- Since 00.87.00 (SL005) build `InitialAdminBootstrapService` from the same
+  `BootstrapConfiguration` that goes to `BootstrapStartup.initializeIfRequired`
+  (`new InitialAdminBootstrapService(state, tokens, admins, hashing, policy, config)`,
+  optionally with a `Clock`, which then goes to the start-up as well). The
+  five-argument constructor fixes the lifetime at 24 h whatever
+  `security.bootstrap.token.ttl` says and is deprecated for removal.
+- Since 00.87.00 (SL004) the **token directory must be private**: on POSIX it
+  must belong to the process user (or `root`) and grant no write permission to
+  group or others. A token file in any other directory is ignored
+  (`bootstrap/token-dir-untrusted`) and no token is written there - the start
+  fails with an `IllegalStateException`. A missing directory is created with
+  `rwx------`. Only the directory of the file is checked; keep the directories
+  above it private as well. Somebody who may rename entries in the directory
+  could otherwise swap a file of his own in between the check and the read.
 - Passwords are passed as `char[]` and cleared after hashing.
 - Passwords are stored as PBKDF2-HMAC-SHA256 hashes, never plaintext.
 - The `check-admin-exists / create / invalidate-token` sequence runs under
@@ -226,8 +240,22 @@ This wiring is documented in detail in
   administrator. There is a dedicated parallelism test for this.
 - After successful setup the token is invalidated. Persistent mode also
   deletes the token file. If deletion fails, the setup still succeeds and
-  a `WARNING` is emitted via `java.util.logging` (without the token
-  value) so operators can manually clean the stale token store.
+  a `WARNING` is logged (without the token value) so operators can
+  manually clean the stale token store.
+- Since 00.87.00 (SL002) every start that finds no open set-up (an
+  administrator exists, the completion is recorded, or the mode is
+  `DISABLED`) removes a token that is still stored, logs
+  `bootstrap/stale-token-removed` and audits `BootstrapTokenDiscarded`. If the
+  token file cannot be deleted in `PERSISTENT_FILE` mode, the start fails with
+  an `IllegalStateException`; remove the file by hand. A stale token can thus
+  no longer become valid again once the last administrator is gone.
+- Every set-up attempt that reaches the token check is audited with the
+  client address (since 00.87.00, SL001): `BootstrapTokenRejected`
+  (`Unknown`, `Mismatch`, `Expired`), `BootstrapSetupRejected`
+  (`InvalidUsername`, `PasswordPolicyViolation`, `InternalError` - the token
+  was valid) and `BootstrapAdminCreated`. Adapters pass the address in the
+  sixth component of `CreateInitialAdminCommand`
+  (`RestClientAddress.resolve(request)`, `VaadinClientAddress.current()`).
 
 ---
 

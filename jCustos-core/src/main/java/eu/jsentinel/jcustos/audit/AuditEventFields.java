@@ -66,7 +66,8 @@ final class AuditEventFields {
    * The principal and the ordered fields of one event.
    *
    * @param principal the account the event is about; empty when the record has none
-   *                  ({@link BootstrapTokenRejected}, {@link BootstrapStateReset}) or the producer
+   *                  ({@link BootstrapTokenRejected}, {@link BootstrapStateReset},
+   *                  {@link BootstrapSetupRejected}, {@link BootstrapTokenDiscarded}) or the producer
    *                  could not determine it
    * @param fields    the fields in line order, the principal first under {@value #SUBJECT};
    *                  unmodifiable, never {@code null}
@@ -148,6 +149,9 @@ final class AuditEventFields {
           .put("client", e.clientAddress());
       case BootstrapStateReset e -> f.put("tenant", e.tenant())
           .put("recordRemoved", e.recordRemoved());
+      case BootstrapSetupRejected e -> f.put("reason", e.reason())
+          .put("client", e.clientAddress());
+      case BootstrapTokenDiscarded e -> f.put("reason", e.reason());
       case PolicyEvaluated e -> f.put(SUBJECT, e.subjectId())
           .put("policy", e.policyName())
           .put("decision", e.decision())

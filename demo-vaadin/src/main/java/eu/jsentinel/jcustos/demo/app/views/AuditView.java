@@ -24,6 +24,8 @@ import eu.jsentinel.jcustos.audit.ApiKeyUsed;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.BootstrapAdminCreated;
+import eu.jsentinel.jcustos.audit.BootstrapSetupRejected;
+import eu.jsentinel.jcustos.audit.BootstrapTokenDiscarded;
 import eu.jsentinel.jcustos.audit.BootstrapTokenRejected;
 import eu.jsentinel.jcustos.audit.BruteForceLimitReached;
 import eu.jsentinel.jcustos.audit.EmailVerificationRequested;
@@ -94,7 +96,8 @@ public class AuditView extends Composite<VerticalLayout> {
       SessionCreated.class, SessionExpired.class, SessionInvalidated.class,
       RoleAssigned.class, RoleRevoked.class,
       UserCreated.class, UserDeleted.class,
-      BootstrapAdminCreated.class, BootstrapTokenRejected.class);
+      BootstrapAdminCreated.class, BootstrapTokenRejected.class,
+      BootstrapSetupRejected.class, BootstrapTokenDiscarded.class);
 
   private final Grid<AuditEvent> grid = new Grid<>(AuditEvent.class, false);
   private final ComboBox<Class<? extends AuditEvent>> typeFilter = new ComboBox<>("Type");
@@ -194,6 +197,8 @@ public class AuditView extends Composite<VerticalLayout> {
       case BootstrapAdminCreated e -> e.username();
       case BootstrapTokenRejected ignored -> "—";
       case eu.jsentinel.jcustos.audit.BootstrapStateReset e -> e.tenant();
+      case BootstrapSetupRejected ignored -> "—";
+      case BootstrapTokenDiscarded ignored -> "—";
       case UserCreated e -> e.username();
       case UserDeleted e -> e.username();
       case PolicyEvaluated e -> nullToDash(e.subjectId());
@@ -249,6 +254,9 @@ public class AuditView extends Composite<VerticalLayout> {
       case BootstrapTokenRejected e -> "reason=" + e.reason()
           + " client=" + nullToDash(e.clientAddress());
       case eu.jsentinel.jcustos.audit.BootstrapStateReset e -> "recordRemoved=" + e.recordRemoved();
+      case BootstrapSetupRejected e -> "reason=" + e.reason()
+          + " client=" + nullToDash(e.clientAddress());
+      case BootstrapTokenDiscarded e -> "reason=" + e.reason();
       case UserCreated e -> "role=" + nullToDash(e.role())
           + " by=" + nullToDash(e.createdBy());
       case UserDeleted e -> "by=" + nullToDash(e.deletedBy());

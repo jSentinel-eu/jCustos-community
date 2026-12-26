@@ -6,6 +6,7 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.bootstrap.CreateInitialAdminCommand;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminCreationResult;
+import eu.jsentinel.jcustos.rest.RestClientAddress;
 import com.sun.net.httpserver.HttpExchange;
 import {{BASE_PACKAGE}}.Json;
 import {{BASE_PACKAGE}}.Router;
@@ -56,10 +57,13 @@ public final class BootstrapHandler {
           "error", "invalid username, name or email")));
       return;
     }
+    // SL001 (CWE-778): the address from the registered ClientAddressResolver reaches the
+    // bootstrap audit events (BootstrapTokenRejected, BootstrapSetupRejected, BootstrapAdminCreated)
+    String clientAddress = RestClientAddress.resolve(Router.restRequest(exchange)).orElse(null);
     InitialAdminCreationResult result = BootstrapWiring.instance().bootstrapService()
         .createInitialAdmin(new CreateInitialAdminCommand(
             token, username, password.toCharArray(),
-            body.get("name"), body.get("email")));
+            body.get("name"), body.get("email"), clientAddress));
     switch (result) {
       case InitialAdminCreationResult.Created created ->
           Router.respondJson(exchange, HttpStatus.CREATED.code(), Json.encode(Map.of(

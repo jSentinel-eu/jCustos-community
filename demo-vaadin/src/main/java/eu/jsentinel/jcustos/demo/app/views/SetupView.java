@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.demo.app.views;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.bootstrap.CreateInitialAdminCommand;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminCreationResult;
+import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 import eu.jsentinel.jcustos.credential.compromised.LocalBlocklistCompromisedPasswordChecker;
@@ -163,7 +164,9 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
         .createInitialAdmin(new CreateInitialAdminCommand(
             token, username, pwd,
             blankToNull(displayNameField.getValue()),
-            blankToNull(emailField.getValue())));
+            blankToNull(emailField.getValue()),
+            // SL001 (CWE-778): the request address reaches the bootstrap audit events
+            VaadinClientAddress.current().orElse(null)));
     // Drop the token reference from the form before any further UI update
     tokenField.clear();
     passwordField.clear();

@@ -33,8 +33,10 @@ import java.util.Set;
  *                  account the event is about, as the {@code subject=} field of
  *                  {@link LoggingAuditSink} names it: {@code subjectId}, or
  *                  {@code username} for the login, credential and user-management
- *                  records. {@link BootstrapTokenRejected} and
- *                  {@link BootstrapStateReset} carry none and never match.
+ *                  records. {@link BootstrapTokenRejected},
+ *                  {@link BootstrapStateReset}, {@link BootstrapSetupRejected}
+ *                  and {@link BootstrapTokenDiscarded} carry none and never
+ *                  match.
  * @param from      restrict to events with {@code timestamp} ≥ {@code from},
  *                  or {@code null} for no lower bound
  * @param to        restrict to events with {@code timestamp} ≤ {@code to},

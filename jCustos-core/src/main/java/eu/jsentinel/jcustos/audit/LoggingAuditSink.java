@@ -24,6 +24,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -77,6 +78,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * root logger does not reach the audit stream, for example in Logback
  * {@code <logger name="eu.jsentinel.jcustos.audit" level="INFO" additivity="false">
  * <appender-ref ref="AUDIT"/></logger>}.
+ * <p>
+ * SL003 (CWE-779, since 00.87.00): when the audit logger itself throws, the
+ * dropped line is reported as {@value SafeAuditPublisher#SINK_FAILURE_CODE}
+ * through the framework logger at most once per
+ * {@link SafeAuditPublisher#WARNING_INTERVAL}, with the number of lines dropped
+ * so far and the exception class - no message and no stack trace.
+ * {@link #failureCount()} reports the dropped lines. Until then every dropped
+ * line wrote its own WARN line with a stack trace.
  */
 public final class LoggingAuditSink implements AuditSink {
 
@@ -102,6 +111,8 @@ public final class LoggingAuditSink implements AuditSink {
   private final AtomicLong suppressedSinceLastLine = new AtomicLong();
   /** SB67: clock millis of the last {@code audit/logging-sink-disabled} warning. */
   private final AtomicLong lastDisabledWarning = new AtomicLong(NO_WARNING_YET);
+  /** SL003: lines dropped because the audit logger threw, and the throttle of their WARN. */
+  private final RateLimitedWarning loggerFailures;
 
   public LoggingAuditSink() {
     this(DEFAULT_LOGGER);
@@ -118,6 +129,8 @@ public final class LoggingAuditSink implements AuditSink {
   LoggingAuditSink(Logger logger, Clock clock) {
     this.logger = Objects.requireNonNull(logger, "logger");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.loggerFailures = new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL,
+        () -> TimeUnit.MILLISECONDS.toNanos(this.clock.millis()));
     if (!logger.isInfoEnabled()) {
       lastDisabledWarning.set(clock.millis());
       warnDisabled(0L);
@@ -150,6 +163,19 @@ public final class LoggingAuditSink implements AuditSink {
     return suppressedEvents.get();
   }
 
+  /**
+   * Number of audit lines this sink dropped because its logger threw (SL003),
+   * counted since construction. Lines suppressed because {@code INFO} was off
+   * are counted by {@link #suppressedEvents()} instead.
+   *
+   * @return the number of dropped lines, {@code 0} if none
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public long failureCount() {
+    return loggerFailures.occurrences();
+  }
+
   @Override
   public void accept(AuditEvent event) {
     if (event == null) return;
@@ -170,11 +196,13 @@ public final class LoggingAuditSink implements AuditSink {
     } catch (RuntimeException ex) {
       // R036: sinks must never throw, but a failing audit sink is a
       // security-relevant blind spot — log the swallowed failure at WARN via a
-      // separate framework logger (the event's audit logger just failed). No
-      // secrets in the message: only the event type.
-      HasLogger.staticLogger().warn(
-          "audit/sink-failure: dropped a {} audit line because the audit logger threw",
-          event.getClass().getSimpleName(), ex);
+      // separate framework logger (the event's audit logger just failed). SL003:
+      // counted and throttled; only the event type and the exception class.
+      String eventType = event.getClass().getSimpleName();
+      String failure = ex.getClass().getName();
+      loggerFailures.occurred(dropped -> HasLogger.staticLogger().warn(
+          "{}: dropped a {} audit line because the audit logger threw ({} line(s) dropped so far;"
+              + " {})", SafeAuditPublisher.SINK_FAILURE_CODE, eventType, dropped, failure));
     }
   }
 

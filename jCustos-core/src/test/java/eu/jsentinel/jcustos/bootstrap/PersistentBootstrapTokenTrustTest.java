@@ -241,7 +241,9 @@ class PersistentBootstrapTokenTrustTest {
     String original = System.getProperty("user.name");
     System.setProperty("user.name", "no-such-user-jcustos-" + System.nanoTime());
     try {
-      assertTrue(store.load().isPresent(),
+      // a fresh store: SL004 caches the principal once resolved, so the store that saved the
+      // file would not need the probe any more
+      assertTrue(new FileBootstrapTokenStore(file).load().isPresent(),
           "a container uid without a passwd entry must not lose its own token file");
     } finally {
       System.setProperty("user.name", original);

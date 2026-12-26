@@ -56,7 +56,8 @@ final class TestDirectories {
 
   /**
    * Once per JVM: storage in a temporary directory, an in-memory user directory, and a
-   * bootstrap token file holding {@link #KNOWN_TOKEN} (owner-only, as the store requires).
+   * bootstrap token file holding {@link #KNOWN_TOKEN} (owner-only, in a private directory, as
+   * the store requires).
    */
   static synchronized void isolateStorage() {
     if (tokenFile != null) {
@@ -66,7 +67,9 @@ final class TestDirectories {
       Path storage = Files.createTempDirectory("jcustos-demo-storage");
       installStorage(storage);
       UserDirectoryProvider.setDirectory(fresh());
-      tokenFile = Files.createTempFile("jcustos-demo-bootstrap", ".token");
+      // SL004: the token store reads only from a directory private to the process user;
+      // createTempDirectory creates it rwx------ on POSIX, unlike a shared /tmp
+      tokenFile = Files.createTempDirectory("jcustos-demo-bootstrap").resolve("bootstrap.token");
       writeKnownToken();
       System.setProperty(BootstrapConfigurationLoader.TOKEN_FILE_PROPERTY, tokenFile.toString());
     } catch (IOException e) {

@@ -128,8 +128,9 @@ public final class DemoBootstrapHandlers {
       return;
     }
     char[] pwd = password.toCharArray();
+    // SL001 (CWE-778): the resolved address reaches the bootstrap audit events
     InitialAdminCreationResult result = bootstrapService.createInitialAdmin(
-        new CreateInitialAdminCommand(token, username, pwd, displayName, email));
+        new CreateInitialAdminCommand(token, username, pwd, displayName, email, clientAddress));
 
     if (result instanceof InitialAdminCreationResult.Created) {
       bootstrapAttemptPolicy.recordSuccess(attempt);

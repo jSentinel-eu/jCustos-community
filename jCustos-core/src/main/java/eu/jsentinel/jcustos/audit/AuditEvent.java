@@ -34,7 +34,8 @@ import java.time.Instant;
  * recovery codes, enrolment links, emergency access, step-up, OIDC bridge).
  * One case for the group or one case per record keeps the {@code switch}
  * exhaustive. 00.87.00 adds {@link BootstrapStateReset} (ER38) and
- * {@link CompromisedPasswordCheckFailed} (SL034) and {@link LogoutIncomplete} (SL057), which
+ * {@link CompromisedPasswordCheckFailed} (SL034), {@link LogoutIncomplete} (SL057),
+ * {@link BootstrapSetupRejected} (SL001) and {@link BootstrapTokenDiscarded} (SL002), which
  * need a case of their own.
  *
  * @see AuditSink
@@ -47,7 +48,7 @@ public sealed interface AuditEvent
             RoleAssigned, RoleRevoked,
             UserCreated, UserDeleted,
             BootstrapAdminCreated, BootstrapTokenRejected,
-            BootstrapStateReset,
+            BootstrapStateReset, BootstrapSetupRejected, BootstrapTokenDiscarded,
             PolicyEvaluated, StepUpChallenged,
             PasswordResetRequested, PasswordResetCompleted,
             PasswordResetRejected,

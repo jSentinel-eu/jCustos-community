@@ -85,7 +85,10 @@ class StoreBackedJCustosAuditServiceTest {
     assertTrue(line.contains("audit/store-append-failure"), line);
     assertTrue(line.contains(ThrowingAuditEventStore.class.getName()), line);
     assertTrue(line.contains("LoginSucceeded"), line);
-    assertTrue(line.contains("IllegalStateException: simulated store failure"), line);
+    // SL003 / ER33-D1: the exception class, never its message, and no stack trace
+    assertTrue(line.contains(IllegalStateException.class.getName()), line);
+    assertFalse(line.contains("simulated store failure"), line);
+    assertNull(logger.throwables.getFirst(), "no throwable, so no stack trace");
     // no secrets / PII: event field values must never reach the log line
     assertFalse(line.contains("alice"), line);
     assertFalse(line.contains("127.0.0.1"), line);

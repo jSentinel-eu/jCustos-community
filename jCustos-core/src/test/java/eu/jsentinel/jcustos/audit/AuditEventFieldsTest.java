@@ -63,7 +63,8 @@ class AuditEventFieldsTest {
 
   /** Records without a principal. */
   private static final Set<Class<?>> WITHOUT_PRINCIPAL =
-      Set.of(BootstrapTokenRejected.class, BootstrapStateReset.class);
+      Set.of(BootstrapTokenRejected.class, BootstrapStateReset.class,
+          BootstrapSetupRejected.class, BootstrapTokenDiscarded.class);
 
   static List<AuditEvent> classicEvents() {
     return List.of(
@@ -86,6 +87,9 @@ class AuditEventFieldsTest {
         new BootstrapAdminCreated(T0, ALICE, "127.0.0.1"),
         new BootstrapTokenRejected(T0, "Expired", "127.0.0.1"),
         new BootstrapStateReset(T0, "acme", true),
+        new BootstrapSetupRejected(T0, BootstrapSetupRejected.REASON_PASSWORD_POLICY_VIOLATION,
+            "203.0.113.9"),
+        new BootstrapTokenDiscarded(T0, BootstrapTokenDiscarded.REASON_STALE_AFTER_SETUP),
         new PolicyEvaluated(T0, ALICE, "doc.owner", "GRANTED", "is-owner"),
         new StepUpChallenged(T0, ALICE, "/admin", "MFA", "sensitive"),
         new PasswordResetRequested(T0, ALICE, "h:abc"),

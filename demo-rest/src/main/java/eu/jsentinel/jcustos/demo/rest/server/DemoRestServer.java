@@ -596,7 +596,8 @@ public final class DemoRestServer {
     BootstrapTokenOutput tokenOutput = bootstrapTokenOutput(bootstrapConfig, port);
     InitialAdminBootstrapService bootstrapService = new InitialAdminBootstrapService(
         stateService, tokenStore, adminStore, hashingService, new MinimumLengthPasswordPolicy(8),
-        bootstrapConfig.tokenValidity(), java.time.Clock.systemUTC());
+        // SL005: the lifetime comes from the same configuration as the start-up's
+        bootstrapConfig, java.time.Clock.systemUTC());
     DemoBootstrapHandlers bootstrapHandlers = new DemoBootstrapHandlers(
         stateService, bootstrapService, bootstrapAttemptPolicy);
 

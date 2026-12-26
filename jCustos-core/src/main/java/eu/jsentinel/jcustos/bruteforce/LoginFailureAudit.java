@@ -23,13 +23,13 @@ import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -58,11 +58,13 @@ final class LoginFailureAudit {
   /** At most one {@code bruteforce/audit-sink-failed} line per this interval. */
   static final Duration SINK_FAILURE_WARNING_INTERVAL = Duration.ofMinutes(1);
 
-  private static final long WARNING_INTERVAL_NANOS = SINK_FAILURE_WARNING_INTERVAL.toNanos();
-  private static final AtomicLong SINK_FAILURES = new AtomicLong();
-  /** {@link System#nanoTime()} from which the next warning may be logged; 0 before the first. */
-  private static final AtomicLong NEXT_WARNING_AT = new AtomicLong();
-  private static final AtomicLong WARNINGS_LOGGED = new AtomicLong();
+  /**
+   * SL003: the counter and throttle shared with the audit package
+   * ({@link RateLimitedWarning}), so there is one implementation of "count, and
+   * warn at most once per interval".
+   */
+  private static final RateLimitedWarning SINK_FAILURES =
+      new RateLimitedWarning(SINK_FAILURE_WARNING_INTERVAL);
 
   private LoginFailureAudit() {
   }
@@ -168,12 +170,12 @@ final class LoginFailureAudit {
 
   /** @return audit-sink failures seen since the class was loaded - for tests */
   static long sinkFailures() {
-    return SINK_FAILURES.get();
+    return SINK_FAILURES.occurrences();
   }
 
   /** @return {@code bruteforce/audit-sink-failed} lines logged since the class was loaded - for tests */
   static long warningsLogged() {
-    return WARNINGS_LOGGED.get();
+    return SINK_FAILURES.warningsLogged();
   }
 
   private static void publishGuarded(JCustosAuditService auditService,
@@ -198,16 +200,10 @@ final class LoginFailureAudit {
    * client typed.
    */
   private static void sinkFailed(String eventType, RuntimeException failure) {
-    long failures = SINK_FAILURES.incrementAndGet();
-    long now = System.nanoTime();
-    long due = NEXT_WARNING_AT.get();
-    boolean first = due == 0L;
-    if ((first || now - due >= 0L) && NEXT_WARNING_AT.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
-      WARNINGS_LOGGED.incrementAndGet();
-      HasLogger.staticLogger().warn("bruteforce/audit-sink-failed: the audit sink refused a {} event"
-          + " ({} failed publication(s) so far); login decisions are unaffected, the audit trail"
-          + " is not: {}: {}", eventType, failures, failure.getClass().getName(),
-          LogFieldScrubber.scrubMessage(String.valueOf(failure.getMessage())));
-    }
+    SINK_FAILURES.occurred(failures -> HasLogger.staticLogger().warn(
+        "bruteforce/audit-sink-failed: the audit sink refused a {} event"
+            + " ({} failed publication(s) so far); login decisions are unaffected, the audit trail"
+            + " is not: {}: {}", eventType, failures, failure.getClass().getName(),
+        LogFieldScrubber.scrubMessage(String.valueOf(failure.getMessage()))));
   }
 }

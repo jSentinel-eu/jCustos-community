@@ -59,13 +59,34 @@ import java.util.Set;
  * replaces the file. On a non-POSIX filesystem owner and permissions cannot
  * be checked; the behaviour there is unchanged (JS-SEC-016).
  * <p>
- * The file that was checked is the file that is read: it is opened without
- * following a symbolic link at the configured path, its identity is compared
- * with the one the check saw, and at most {@value #MAX_TOKEN_FILE_BYTES} bytes
- * are read from it (JS-SEC-130, CWE-367, CWE-59). Until 00.84.00 the check
- * looked at the entry itself but the read followed a link that could have
- * been put in its place in between, and the whole file was read whatever its
- * size.
+ * The file is opened without following a symbolic link at the configured
+ * path, and at most {@value #MAX_TOKEN_FILE_BYTES} bytes are read from it
+ * (JS-SEC-130, CWE-367, CWE-59). Until 00.84.00 the check looked at the entry
+ * itself but the read followed a link that could have been put in its place in
+ * between, and the whole file was read whatever its size.
+ * <p>
+ * <strong>The directory is the anchor of trust (SL004, CWE-367, CWE-732,
+ * since 00.87.00).</strong> Plain NIO cannot ask an open channel which file it
+ * belongs to, so the store cannot prove that the file it opened is the file it
+ * checked: somebody who may rename entries in the token directory can swap a
+ * file of his own in between and swap the real one back before the identity is
+ * compared again. The store therefore guarantees a weaker but sufficient
+ * property: on POSIX it only reads from, and only writes to, a directory that
+ * belongs to the user the process runs as (or to {@code root}) and that grants
+ * no write permission to group or others. In such a directory nobody else can
+ * swap the file. {@link #load()} treats a token in any other directory as
+ * absent and logs {@value #TOKEN_DIR_UNTRUSTED_CODE}; {@link #save(BootstrapToken)}
+ * refuses with an {@link IllegalStateException}, and a missing directory is
+ * created with {@code rwx------}. Where the configured directory is a
+ * symbolic link, the link must belong to the process user or {@code root} and
+ * the directory it leads to must pass the same test. After the open, owner,
+ * permissions and identity of the entry are checked once more, so a file
+ * replaced in between - also one that reuses the inode number - is not read.
+ * Until 00.87.00 the directory was never looked at and the second look
+ * compared the identity only.
+ * <p>
+ * The directory test covers the directory of the file only, not the
+ * directories above it; keep the whole path private to the process user.
  * <p>
  * Format (intentionally simple, no JSON dependency):
  * <pre>
@@ -94,9 +115,30 @@ public final class FileBootstrapTokenStore implements BootstrapTokenStore, HasLo
   @ExperimentalJCustosApi
   public static final int MAX_TOKEN_FILE_BYTES = 4_096;
 
+  /**
+   * Key of the WARN line logged when the token directory may be written by
+   * somebody other than the process user (SL004).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String TOKEN_DIR_UNTRUSTED_CODE = "bootstrap/token-dir-untrusted";
+
+  private static final String ROOT_USER = "root";
+
+  private static final Set<PosixFilePermission> GROUP_OR_OTHERS_WRITE = Set.of(
+      PosixFilePermission.GROUP_WRITE, PosixFilePermission.OTHERS_WRITE);
+
+  private static final Set<PosixFilePermission> OWNER_ONLY_DIRECTORY =
+      Set.copyOf(PosixFilePermissions.fromString("rwx------"));
+
   private final Path path;
   /** Test seam: runs between the trust check and the read. */
   Runnable afterTrustCheck = () -> { };
+  /** Test seam: runs between opening the file and checking it once more (SL004). */
+  Runnable afterOpen = () -> { };
+  /** SL004: the principal of the process, resolved once. */
+  private volatile UserPrincipal processUser;
 
   public FileBootstrapTokenStore(Path path) {
     this.path = path;
@@ -106,6 +148,14 @@ public final class FileBootstrapTokenStore implements BootstrapTokenStore, HasLo
   public Optional<BootstrapToken> load() {
     if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return Optional.empty();
     try {
+      // SL004 (CWE-367): only a private directory keeps others from swapping the file
+      Optional<String> untrustedDirectory = untrustedDirectory();
+      if (untrustedDirectory.isPresent()) {
+        logger().warn("{}: the directory of {} {}; the token file is ignored and a fresh token is"
+            + " required, which cannot be written there either - restrict the directory to the"
+            + " user this process runs as", TOKEN_DIR_UNTRUSTED_CODE, path, untrustedDirectory.get());
+        return Optional.empty();
+      }
       // JS-SEC-130 (CWE-345, CWE-732): the file content becomes the credential
       // for creating the first administrator. Adopt it only when nobody but
       // this process's user can have written or read it.
@@ -151,10 +201,13 @@ public final class FileBootstrapTokenStore implements BootstrapTokenStore, HasLo
 
   /**
    * JS-SEC-130 (CWE-367, CWE-59): reads the file the trust check judged. The
-   * channel is opened without following a symbolic link, and the identity of
-   * the entry is compared before and after the open, so a file swapped in after
-   * the check is not read; a file larger than {@link #MAX_TOKEN_FILE_BYTES} is
-   * not read either.
+   * channel is opened without following a symbolic link; afterwards the entry
+   * is judged once more - on POSIX owner and permissions as well as its
+   * identity (SL004) - so a file swapped in after the check is not read, also
+   * one that reuses the inode number of the checked file. A file larger than
+   * {@link #MAX_TOKEN_FILE_BYTES} is not read either. That the channel belongs
+   * to the entry judged is guaranteed by the private directory, see the class
+   * comment.
    *
    * @return the content, or empty when the file is not the one that was checked
    */
@@ -162,8 +215,11 @@ public final class FileBootstrapTokenStore implements BootstrapTokenStore, HasLo
     ByteBuffer buffer = ByteBuffer.allocate(MAX_TOKEN_FILE_BYTES + 1);
     try (SeekableByteChannel channel = Files.newByteChannel(path,
         Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
-      BasicFileAttributes opened =
-          Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      afterOpen.run();
+      BasicFileAttributes opened = trustedOnPosix();
+      if (opened == null) {
+        return Optional.empty();
+      }
       if (!opened.isRegularFile()
           || (checked.fileKey() != null && !checked.fileKey().equals(opened.fileKey()))) {
         logger().warn("bootstrap/token-file-rejected: {} was replaced while it was being checked;"
@@ -234,11 +290,28 @@ public final class FileBootstrapTokenStore implements BootstrapTokenStore, HasLo
    * {@code user.name}; where that name has no entry in the user database (a
    * container running under an arbitrary uid), the owner of a probe file
    * created next to the token file is used instead.
+   * <p>
+   * Since SL004 the first principal resolved is kept for the lifetime of the
+   * store, so a wrong result of the probe would stick until the store is
+   * rebuilt. The probe only runs where {@code user.name} cannot be looked up,
+   * and the directory test rejects a group- or world-writable directory before
+   * the owner is compared, so nobody else can influence the probe file.
    *
    * @return the principal, or empty when it cannot be determined — the caller
    *     then rejects the token file
    */
   private Optional<UserPrincipal> processUser() {
+    UserPrincipal cached = processUser;
+    if (cached != null) {
+      return Optional.of(cached);
+    }
+    Optional<UserPrincipal> resolved = resolveProcessUser();
+    // SL004: resolved once per store, not on every load() (and without a probe file each time)
+    resolved.ifPresent(principal -> processUser = principal);
+    return resolved;
+  }
+
+  private Optional<UserPrincipal> resolveProcessUser() {
     try {
       return Optional.of(path.getFileSystem().getUserPrincipalLookupService()
           .lookupPrincipalByName(System.getProperty("user.name")));
@@ -267,15 +340,85 @@ public final class FileBootstrapTokenStore implements BootstrapTokenStore, HasLo
     }
   }
 
+  /**
+   * SL004: judges the directory that holds the token file.
+   *
+   * @return why the directory is not private to the process user, or empty when
+   *     it is - or when the filesystem has no POSIX attributes or the path has no
+   *     parent
+   */
+  private Optional<String> untrustedDirectory() throws IOException {
+    if (!path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      return Optional.empty();
+    }
+    Path parent = path.toAbsolutePath().getParent();
+    if (parent == null) {
+      return Optional.empty();
+    }
+    PosixFileAttributes entry =
+        Files.readAttributes(parent, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (entry.isSymbolicLink() && !ownedByProcessUserOrRoot(entry.owner())) {
+      return Optional.of("is a symbolic link that belongs to '" + entry.owner().getName() + "'");
+    }
+    PosixFileAttributes directory = entry.isSymbolicLink()
+        ? Files.readAttributes(parent, PosixFileAttributes.class)
+        : entry;
+    if (!directory.isDirectory()) {
+      return Optional.of("is not a directory");
+    }
+    EnumSet<PosixFilePermission> writableByOthers = EnumSet.copyOf(GROUP_OR_OTHERS_WRITE);
+    writableByOthers.retainAll(directory.permissions());
+    if (!writableByOthers.isEmpty()) {
+      return Optional.of("may be written by group or others (permissions "
+          + PosixFilePermissions.toString(directory.permissions()) + ")");
+    }
+    if (!ownedByProcessUserOrRoot(directory.owner())) {
+      return Optional.of("belongs to '" + directory.owner().getName()
+          + "', not to the user this process runs as");
+    }
+    return Optional.empty();
+  }
+
+  private boolean ownedByProcessUserOrRoot(UserPrincipal owner) {
+    if (ROOT_USER.equals(owner.getName())) {
+      return true;
+    }
+    Optional<UserPrincipal> self = processUser();
+    return self.isPresent() && self.get().equals(owner);
+  }
+
+  /**
+   * Writes the token. On POSIX the directory is created with {@code rwx------}
+   * when it is missing; an existing directory that is not private to the
+   * process user is refused (SL004).
+   *
+   * @param token the token to store
+   * @throws IllegalStateException when the file cannot be written, or the
+   *                               directory may be written by somebody other
+   *                               than the process user
+   */
   @Override
   public void save(BootstrapToken token) {
     try {
       Path parent = path.toAbsolutePath().getParent();
-      if (parent != null) Files.createDirectories(parent);
+      boolean posix = path.getFileSystem().supportedFileAttributeViews().contains("posix");
+      if (parent != null && !Files.exists(parent)) {
+        // SL004: a directory created here is private from the start
+        if (posix) {
+          Files.createDirectories(parent, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY));
+        } else {
+          Files.createDirectories(parent);
+        }
+      }
+      Optional<String> untrustedDirectory = untrustedDirectory();
+      if (untrustedDirectory.isPresent()) {
+        throw new IllegalStateException("Refusing to write the bootstrap token: the directory of "
+            + path + " " + untrustedDirectory.get() + " (" + TOKEN_DIR_UNTRUSTED_CODE
+            + "); restrict it to the user this process runs as or move the token file");
+      }
       // Create the file atomically with restrictive permissions so it never
       // exists with default umask permissions, even briefly.
       Files.deleteIfExists(path);
-      boolean posix = path.getFileSystem().supportedFileAttributeViews().contains("posix");
       FileAttribute<?>[] attrs = posix
           ? new FileAttribute<?>[]{PosixFilePermissions.asFileAttribute(OWNER_RW)}
           : new FileAttribute<?>[0];

@@ -20,13 +20,20 @@ import java.time.Instant;
 import java.util.Objects;
 
 /**
- * A bootstrap-token submission was rejected. Causes include unknown
- * tokens, expired tokens, already-used tokens, and malformed tokens.
+ * A bootstrap-token submission was rejected because of the token itself.
+ * {@code InitialAdminBootstrapService} reports three reasons: no token is
+ * stored ({@code "Unknown"}), the submitted value differs from the stored
+ * token ({@code "Mismatch"}), or the stored token is older than its validity
+ * ({@code "Expired"}). Until 00.87.00 this comment named {@code "AlreadyUsed"}
+ * and {@code "Malformed"}, which were never reported (SL001).
+ * <p>
+ * A set-up that presented a valid token and failed afterwards is reported as
+ * {@link BootstrapSetupRejected}.
  *
  * @param timestamp     UTC creation time, never {@code null}
- * @param reason        short reason key (e.g. {@code "Unknown"},
- *                      {@code "Expired"}, {@code "AlreadyUsed"},
- *                      {@code "Malformed"}), never {@code null}
+ * @param reason        short reason key: {@code "Unknown"},
+ *                      {@code "Mismatch"} or {@code "Expired"}, never
+ *                      {@code null}
  * @param clientAddress remote client address that submitted the token,
  *                      or {@code null}
  */

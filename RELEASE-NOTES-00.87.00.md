@@ -1052,6 +1052,53 @@ deploy.
 | Diagnosis | `TrustedProxyClientAddressResolver.toString()` lists the ranges in force (`[172.16.0.0/12]`) instead of the configured texts; the REST demos and the `jcustos-rest` and `jcustos-rest-persistence` skill templates log the resolver at start-up instead of the property values. `docs/security/deployment/reverse-proxy.md` documents the notation. |
 | Tests | `AddressRangeStrictTest` (short forms, leading zeros, host bits, `/0`, ports and signs refused, messages with the canonical form, `toString` of the range in force, the strict literals, the resolver over `172.16.0.0/12`, a short-form header entry, an end-to-end run over a JDK `HttpServer` on loopback whose forwarded address keys the bucket, and `127/8` refused); `AddressRangeTest` now expects `/0` to be refused. |
 
+### The first-administrator set-up is audited with the client address (SL001, decision SL001-D1)
+
+| Area | Change |
+|---|---|
+| `CreateInitialAdminCommand` (CWE-778, CWE-223), source change | A sixth component `clientAddress` (may be `null`). The five-argument constructor stays and passes `null`, so existing callers compile unchanged; a record pattern with five components needs the sixth. `toString()` shows the address and still masks the token and the password (JS-SEC-127). |
+| `InitialAdminBootstrapService` | The address of the command reaches `BootstrapTokenRejected` and `BootstrapAdminCreated`; until now both always carried `null`. A set-up that presented a valid token and then failed at the user name, the password policy or an internal error (hashing, persisting) now leaves an event as well; until now it left none, so somebody holding the token could probe the endpoint without a trace. |
+| `BootstrapSetupRejected` (new audit event, experimental) | `reason` (`InvalidUsername`, `PasswordPolicyViolation`, `InternalError`) and `clientAddress`; never the user name or the password (SL001-D1, option a: a rejected token and a rejected set-up with a valid token are told apart). `AuditEventFields` projects `reason` and `client`; `AuditQuery` finds no subject in it. |
+| `BootstrapTokenRejected` | The Javadoc names the reasons that are reported - `Unknown`, `Mismatch`, `Expired` - instead of `AlreadyUsed` and `Malformed`, which never were. |
+| Demos and skills | `demo-rest`, `demo-jcustos-rest-persistence`, `demo-jcustos-rest-hardening` and the `BootstrapHandler` template pass `RestClientAddress.resolve(request)`; `demo-vaadin`, `demo-jcustos-vaadin-persistence`, `demo-jcustos-vaadin-hardening` and the `SetupView` template pass `VaadinClientAddress.current()`. The standalone demos read the token from the console and keep `null`. The demo audit views and the demo-rest audit endpoint show the new events. |
+| Tests | `InitialAdminBootstrapClientAddressTest`: a wrong token gives one `BootstrapTokenRejected(Mismatch)` with `203.0.113.9`, success `BootstrapAdminCreated` with it, a password below the policy, an invalid user name and a throwing administrator store each exactly one `BootstrapSetupRejected` with the address and without the user name; the five-argument command yields events without an address; `toString` shows the address only. `BootstrapSetupAuditHttpTest` (`demo-jcustos-rest-persistence`): the demo's `RestServer` on loopback behind the trusted proxy `127.0.0.1`, three requests with `X-Forwarded-For: 203.0.113.9` - a wrong token (`401`, `BootstrapTokenRejected`), a password below the policy (`422`, one `BootstrapSetupRejected` without the user name) and the set-up (`201`, `BootstrapAdminCreated`) - each carry the address. `SetupClientAddressBrowserlessTest` (`demo-jcustos-vaadin-persistence`): the real `SetupView` in Browserless, the harness request from `127.0.0.1` trusted as a proxy with `X-Forwarded-For` set - `BootstrapTokenRejected`, `BootstrapSetupRejected` and `BootstrapAdminCreated` carry the forwarded address; with the five-argument command in the view the test fails. `SetupViewBrowserlessTest` (`demo-vaadin`) checks the same for a wrong token and the set-up. |
+
+### A bootstrap token that outlived the set-up is removed at the start (SL002, decision SL002-D1)
+
+| Area | Change |
+|---|---|
+| `BootstrapStartup.initializeIfRequired` (CWE-613, CWE-459), behaviour change | When no set-up is open - an administrator exists, the completion is recorded, or the mode is `DISABLED` - a token that is still stored is removed, logged at WARN as `bootstrap/stale-token-removed` (`STALE_TOKEN_REMOVED_CODE`, without the value) and audited as the new event `BootstrapTokenDiscarded` (`reason` `StaleAfterSetup`, SL002-D1, option a). A token file the store does not trust counts as well. If the removal fails in `PERSISTENT_FILE`, the start aborts with an `IllegalStateException`; in the other modes it is logged. Until now the start returned before it looked at the token store, and a token left behind by a failed `invalidate()`, a crash or an administrator created by another route became valid again once no administrator was left. |
+| Already in 00.87.00 (ER38) | Steps 2 and 3 of the finding - the instance stays closed after `Created`, and the completion is recorded durably - were delivered by ER38. |
+| Tests | `BootstrapStaleTokenStartupTest`: a start after an administrator appeared deletes the token file and audits the removal, and the old token is `InvalidBootstrapToken` after the last administrator is gone; the in-memory store; nothing to remove; a read-only token directory aborts a `PERSISTENT_FILE` start; another mode only logs. `BootstrapTokenFileHttpTest` (`demo-jcustos-rest-persistence`), end to end: the demo's `BootstrapWiring` with the real `FileBootstrapTokenStore` behind its `RestServer` on loopback; an administrator created by another route, a restart that removes the token file and audits `BootstrapTokenDiscarded`, then the user data lost and the completion record removed - the next start issues a new token, and `POST /api/setup` with the old one is `401` and creates no administrator. |
+
+### Audit store and sink failures are counted and throttled (SL003)
+
+| Area | Change |
+|---|---|
+| `StoreBackedJCustosAuditService.publish` (CWE-779, CWE-117), behaviour change | `audit/store-append-failure` is logged at most once a minute (`SafeAuditPublisher.WARNING_INTERVAL`) with the number of events not persisted so far, the store class, the event type and the exception class - no exception message and no stack trace, which may echo the event (decision ER33-D1). Until now every lost event wrote its own WARN line with `ex.toString()` and a stack trace: 1000 anonymous failed logins during a store outage gave about 850 KB of log, and a store that echoed the event let a user name with a line break forge an `AUDIT` line. `failureCount()` (new, experimental) reports the lost events. |
+| `CompositeAuditService`, `LoggingAuditSink` | The same for a throwing extra sink (`audit/sink-failure`, counted per sink, `failureCount()` over all sinks; the ring buffer still receives every event) and for an audit logger that throws (`failureCount()`; lines suppressed by a disabled INFO level stay in `suppressedEvents()`). |
+| `LoginFailureAudit` | Delegates its counting and throttling to `RateLimitedWarning`, the helper `SafeAuditPublisher` uses, so there is one implementation; the `bruteforce/audit-sink-failed` line is unchanged. |
+| Count in the line, deliberate difference from the finding | The line carries the running total of lost events, not the number since the previous line that the finding proposed. It is the count `audit/sink-failure` has carried since ER33 and the value of `failureCount()`; the difference between two lines gives the number in between. |
+| Tests | `AuditFailureThrottlingTest`: 1000 `LoginFailed` events, one of them with a forged `AUDIT` line in the user name, against a store and a sink that echo the event in their exception: one WARN line, a count of 1000, no line break, no user name, no message, no throwable; one more line with the total after a minute; a throwing audit logger (JDK proxy). `StoreBackedJCustosAuditServiceTest` now expects the exception class instead of its message. |
+
+### The bootstrap token is read from and written to a private directory only (SL004)
+
+| Area | Change |
+|---|---|
+| `FileBootstrapTokenStore` (CWE-367, CWE-732), behaviour change | On POSIX the directory of the token file must belong to the process user or `root` and must not be writable by group or others; a symbolic link in its place must belong to one of them. `load()` treats a token in any other directory as absent and logs `bootstrap/token-dir-untrusted` (`TOKEN_DIR_UNTRUSTED_CODE`); `save()` refuses with `IllegalStateException`, so `BootstrapStartup` fails. A missing directory is created with `rwx------`. Until now the directory was never examined, and somebody allowed to rename entries in it could swap a planted file in between the trust check and the read and swap the real one back before the identity was compared again (incomplete fix of JS-SEC-130). |
+| Check after the open | Owner and permissions are judged again together with the identity, so a file replaced in between is not read, also one that reuses the inode number. The process principal is resolved once per store instead of at every `load()`. The class Javadoc states the property the store now guarantees; `docs/v00.50.00/bootstrap.md` states that the token directory must be private. |
+| Tests | `BootstrapTokenDirectoryTrustTest`: a world- and a group-writable directory (token ignored, no token value in the WARN line, `save()` and the start refused), a private directory (token adopted), a missing directory (created `rwx------`), permissions opened up after the open on the same inode (not adopted), and two threads swapping a planted file in and out for 0.5 s (the planted token is never returned). `BootstrapTokenFileHttpTest` (`demo-jcustos-rest-persistence`), end to end: after the start the token directory is opened up to `rwxrwxrwx` and the token file replaced with a planted one; `POST /api/setup` with the planted token is `401` (`BootstrapTokenRejected`, `Unknown`) and creates no administrator; with the directory private again the same file is adopted, so the refusal comes from the directory test. The test fixtures of `demo-vaadin`, `demo-jcustos-vaadin-persistence` and `demo-jcustos-vaadin-hardening` keep their token file in a private temporary directory instead of the shared temporary directory, which is refused on systems where it is world-writable. |
+
+### The bootstrap service takes its token lifetime from the configuration (SL005)
+
+| Area | Change |
+|---|---|
+| `InitialAdminBootstrapService(..., BootstrapConfiguration)` and `(..., BootstrapConfiguration, Clock)` (new, experimental, CWE-613) | Take the lifetime from `BootstrapConfiguration.tokenValidity()`, that is from `security.bootstrap.token.ttl`, the value `BootstrapStartup` uses. |
+| Five-argument constructor, deprecation | `@Deprecated(since = "00.87.00", forRemoval = true)`: it fixes the lifetime at 24 hours whatever is configured. With `PT15M` the service still accepted a token for 24 hours; with `PT48H` it rejected a token the start kept handing out. The constructor with a `Duration` documents that the value must be the configuration's. |
+| `BootstrapStartup.initializeIfRequired(..., Clock)` (new, experimental) | Judges the age of a stored token on the given clock instead of `Instant.now()`, so the start and the service decide alike. |
+| Demos and skills | `demo-rest`, `demo-vaadin`, the six skill demos and the three `BootstrapWiring` templates build the service from the configuration. `FEATURES.md` gave the default lifetime as 60 minutes; it is 24 hours (`PT24H`). |
+| Tests | `BootstrapTokenLifetimeTest`: `PT15M` rejects a token one hour old as `Expired`, `PT48H` keeps and accepts one 30 hours old, start and service agree one second below and above `PT1M`, `PT15M`, `PT24H` and `PT48H`, and no main source or skill template of the repository calls the five-argument constructor. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1168,6 +1215,8 @@ maintainer's confirmation:
 | SL172-D1 (`bf37f6ad`) | How does the standalone bootstrap report the subject store without `.subjectStore(...)`? | (a) The store in force as `pre-set` or `spi-registered`; `missing-subject-store` and `ambiguous-subject-store` as ERROR in every mode |
 | SL057-D1 (`a59df511`) | How is a logout whose listener failed audited, and how can it be repeated? | (a) The new event `LogoutIncomplete` and a bounded memory in the service; the registry is still cleared first |
 | SL058-D1 (`aa2b6140`) | How are durations beyond the time line, such as `ChronoUnit.FOREVER`, handled? | (a) Core compares without overflow, such a value never ends; the DX bootstrap refuses it as `sessions/invalid-timeout` |
+| SL001-D1 (`85ba2d8c`) | Which audit event records a set-up rejected after a valid token? | (a) The new event `BootstrapSetupRejected` (`reason`, `clientAddress`) |
+| SL002-D1 (`daf3bbf8`) | How is the removal of a stale bootstrap token at the start audited? | (a) The new event `BootstrapTokenDiscarded` (`reason` `StaleAfterSetup`) plus the WARN `bootstrap/stale-token-removed` |
 
 ## Upgrading
 
@@ -2078,3 +2127,32 @@ deploying, check:
   single address. These entries never meant what they said: the short forms were read as
   public ranges. Peer addresses and `X-Forwarded-For` entries in short form are no longer IP
   literals; a trusted proxy that writes such entries yields its own address as the client.
+- **Set-up audit with the client address (SL001, decision SL001-D1), new `AuditEvent` variant
+  and record component.** `CreateInitialAdminCommand` has a sixth component `clientAddress`; the
+  five-argument constructor remains, but a record pattern needs six components. Pass the address
+  your adapter resolved (`RestClientAddress.resolve(request)`, `VaadinClientAddress.current()`).
+  A set-up rejected after a valid token is audited as the new `BootstrapSetupRejected`: alert on
+  it, the caller holds the token. An exhaustive `switch` over `AuditEvent` needs a case for it.
+- **Stale bootstrap tokens are removed at the start (SL002, decision SL002-D1), behaviour change,
+  fail closed.** A start that finds an administrator or a recorded completion deletes a token
+  file that is still present and audits `BootstrapTokenDiscarded` (a further case for an
+  exhaustive `switch`). If the file cannot be deleted in `PERSISTENT_FILE` mode, the start
+  aborts: with a read-only token path, remove the file before the update.
+- **Audit failure lines are throttled (SL003), behaviour change for log evaluations.**
+  `audit/store-append-failure` and `audit/sink-failure` appear at most once a minute per store
+  or sink, with the number of lost events in the line and without exception message and stack
+  trace. Evaluations that counted one line per lost event read the number in the line or
+  `failureCount()` on `StoreBackedJCustosAuditService`, `CompositeAuditService` and
+  `LoggingAuditSink` instead.
+- **The bootstrap token directory must be private (SL004), behaviour change, fail closed.** On
+  POSIX, a `PERSISTENT_FILE` token in a directory that is group- or world-writable, or that
+  belongs to another user than the process user or `root`, is no longer adopted, and no token is
+  written there: the start fails with `IllegalStateException` (`bootstrap/token-dir-untrusted`).
+  Restrict the directory to the process user (`chmod 700`) or move
+  `security.bootstrap.token.file` into a private directory; a shared directory such as `/tmp` is
+  refused.
+- **Build `InitialAdminBootstrapService` from the `BootstrapConfiguration` (SL005), deprecation.**
+  The five-argument constructor ignores `security.bootstrap.token.ttl` and is deprecated for
+  removal; use `new InitialAdminBootstrapService(state, tokens, admins, hashing, policy, config)`
+  (optionally with a `Clock`, which then also goes to
+  `BootstrapStartup.initializeIfRequired(..., config, clock)`).

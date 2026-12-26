@@ -29,12 +29,24 @@ import eu.jsentinel.jcustos.demo.app.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.demo.app.views.MyLoginView;
 import eu.jsentinel.jcustos.demo.app.views.SetupView;
 import com.vaadin.browserless.BrowserlessTest;
+import com.vaadin.browserless.mocks.MockRequest;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.component.notification.NotificationTester;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
+import com.vaadin.flow.server.VaadinRequest;
+import com.vaadin.flow.server.VaadinServletRequest;
+import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.AuditQuery;
+import eu.jsentinel.jcustos.audit.BootstrapAdminCreated;
+import eu.jsentinel.jcustos.audit.BootstrapTokenRejected;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.net.ClientAddressResolver;
+import eu.jsentinel.jcustos.net.TrustedProxyClientAddressResolver;
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletRequestWrapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -45,6 +57,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -70,11 +83,17 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
   // not adopted by the store.
   private static final String KNOWN_TOKEN = "TEST-TKNS-2222-3333-AAAA";
 
+  private static final String CLIENT = "203.0.113.9";
+
+  private Path tokenDirectory;
   private Path tokenFile;
 
   @BeforeEach
   void setUp() throws Exception {
-    tokenFile = Files.createTempFile("test-bootstrap-token", ".txt");
+    // SL004: the token store reads only from a directory private to the process user;
+    // createTempDirectory creates it rwx------ on POSIX, unlike a shared /tmp
+    tokenDirectory = Files.createTempDirectory("test-bootstrap");
+    tokenFile = Files.createTempFile(tokenDirectory, "test-bootstrap-token", ".txt");
     Files.writeString(tokenFile,
         "token=" + KNOWN_TOKEN + System.lineSeparator()
             + "createdAt=" + Instant.now() + System.lineSeparator());
@@ -90,6 +109,12 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
   @AfterEach
   void tearDown() throws Exception {
     Files.deleteIfExists(tokenFile);
+    try (var leftovers = Files.list(tokenDirectory)) {
+      for (Path leftover : leftovers.toList()) {
+        Files.deleteIfExists(leftover);
+      }
+    }
+    Files.deleteIfExists(tokenDirectory);
     System.clearProperty("security.bootstrap.token.file");
     System.clearProperty("security.bootstrap.mode");
     resetBootstrapWiringSingleton();
@@ -303,6 +328,53 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
     assertTrue(admin.roles().contains(AuthorizationRole.ADMIN), "roles: " + admin.roles());
     assertTrue(directory.findByCredentials(new Credentials("user", "user")).isEmpty());
     assertTrue(directory.findByCredentials(new Credentials("demo", "demo")).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SL001: a wrong token and the successful set-up carry the forwarded client address")
+  void setupAuditCarriesTheClientAddress() {
+    List<AuditEvent> events = new CopyOnWriteArrayList<>();
+    JCustosServiceResolver.setJCustosAuditService(new JCustosAuditService() {
+      @Override
+      public void publish(AuditEvent event) {
+        events.add(event);
+      }
+
+      @Override
+      public List<AuditEvent> query(AuditQuery query) {
+        return List.copyOf(events);
+      }
+    });
+    // the browserless request comes from 127.0.0.1: trust it as a proxy, forward a client
+    JCustosServiceResolver.setClientAddressResolver(ClientAddressResolver.trustedProxies("127.0.0.1"));
+    mockRequest().getHeaders().put(TrustedProxyClientAddressResolver.X_FORWARDED_FOR, List.of(CLIENT));
+
+    navigate(SetupView.class);
+    setValue(PasswordField.class, "Bootstrap token", "WRNG-TKNS-2222-3333-BBBB");
+    setValue(PasswordField.class, "New password", "p4ssw0rd!-setup");
+    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!-setup");
+    submit();
+    assertTrue(events.stream().anyMatch(e -> e instanceof BootstrapTokenRejected r
+            && CLIENT.equals(r.clientAddress())),
+        "the rejected token must name the client: " + events);
+
+    setValue(PasswordField.class, "Bootstrap token", KNOWN_TOKEN);
+    setValue(PasswordField.class, "New password", "p4ssw0rd!-setup");
+    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!-setup");
+    submit();
+    assertNotification("Administrator 'admin' created. You can now log in.");
+    assertTrue(events.stream().anyMatch(e -> e instanceof BootstrapAdminCreated c
+            && CLIENT.equals(c.clientAddress())),
+        "the created administrator must name the client: " + events);
+  }
+
+  /** The harness's servlet request behind the current {@link VaadinRequest}. */
+  private static MockRequest mockRequest() {
+    ServletRequest request = (VaadinServletRequest) VaadinRequest.getCurrent();
+    while (request instanceof ServletRequestWrapper wrapper) {
+      request = wrapper.getRequest();
+    }
+    return (MockRequest) request;
   }
 
   @SuppressWarnings("unchecked")

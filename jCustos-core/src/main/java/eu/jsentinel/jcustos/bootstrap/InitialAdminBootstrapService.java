@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.bootstrap;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.BootstrapAdminCreated;
+import eu.jsentinel.jcustos.audit.BootstrapSetupRejected;
 import eu.jsentinel.jcustos.audit.BootstrapTokenRejected;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
@@ -52,6 +53,28 @@ import java.util.regex.Pattern;
  * <p>
  * Since 00.87.00 the constructors take any {@link BootstrapStateTracker};
  * passing a {@link BootstrapStateService} compiles as before.
+ * <p>
+ * <strong>Token lifetime (SL005, CWE-613).</strong> The service judges the
+ * age of the stored token against its own {@code tokenValidity}, while
+ * {@link BootstrapStartup#initializeIfRequired} judges it against
+ * {@link BootstrapConfiguration#tokenValidity()} when it decides whether to
+ * reuse or replace the token. Both must be the same value. Build the service
+ * from the same {@link BootstrapConfiguration} that goes to the start-up,
+ * {@link #InitialAdminBootstrapService(BootstrapStateTracker, BootstrapTokenStore,
+ * AdministratorAccountStore, PasswordHashingService, PasswordPolicy,
+ * BootstrapConfiguration, Clock)}, normally loaded by
+ * {@link BootstrapConfigurationLoader} from {@code security.bootstrap.token.ttl}.
+ * The five-argument constructor fixes the lifetime at 24 hours whatever is
+ * configured and is deprecated for removal.
+ * <p>
+ * <strong>Audit (SL001, CWE-778, CWE-223).</strong> Every attempt that
+ * reaches the token check leaves one event carrying the
+ * {@link CreateInitialAdminCommand#clientAddress() client address} of the
+ * command: {@link BootstrapTokenRejected} for a rejected token,
+ * {@link BootstrapSetupRejected} for a valid token followed by an invalid
+ * user name, a password policy violation or an internal error, and
+ * {@link BootstrapAdminCreated} on success. Until 00.87.00 the address was
+ * always {@code null} and the attempts with a valid token left no event.
  */
 public final class InitialAdminBootstrapService implements HasLogger {
 
@@ -70,6 +93,26 @@ public final class InitialAdminBootstrapService implements HasLogger {
   /** Set under {@link #lock} once this instance has created the administrator. */
   private boolean completed;
 
+  /**
+   * Builds a service that accepts a token for 24 hours
+   * ({@link BootstrapConfiguration#DEFAULT_VALIDITY}) on the system clock.
+   *
+   * @param stateService           bootstrap state; non-null
+   * @param tokenStore             token store; non-null
+   * @param administratorStore     administrator accounts; non-null
+   * @param passwordHashingService hashes the administrator password; non-null
+   * @param passwordPolicy         password policy; non-null
+   * @deprecated since 00.87.00, for removal (SL005, CWE-613, CWE-1188): this
+   *     constructor ignores {@code security.bootstrap.token.ttl}. With a
+   *     shorter configured lifetime the service still accepts a token for 24
+   *     hours; with a longer one it rejects a token the start-up keeps
+   *     handing out. Use
+   *     {@link #InitialAdminBootstrapService(BootstrapStateTracker, BootstrapTokenStore,
+   *     AdministratorAccountStore, PasswordHashingService, PasswordPolicy,
+   *     BootstrapConfiguration)} with the configuration that goes to
+   *     {@link BootstrapStartup#initializeIfRequired}.
+   */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public InitialAdminBootstrapService(
       BootstrapStateTracker stateService,
       BootstrapTokenStore tokenStore,
@@ -80,6 +123,88 @@ public final class InitialAdminBootstrapService implements HasLogger {
         BootstrapConfiguration.DEFAULT_VALIDITY, Clock.systemUTC());
   }
 
+  /**
+   * Builds a service whose token lifetime is the one of the given
+   * configuration, on the system clock (SL005). Pass the same configuration
+   * to {@link BootstrapStartup#initializeIfRequired}, so that the start-up and
+   * the service agree on when a token has expired; load it with
+   * {@link BootstrapConfigurationLoader#load()}.
+   * <p>
+   * Experimental: {@code ExperimentalJCustosApi} cannot be placed on a
+   * constructor, so this note is the marker.
+   *
+   * @param stateService           bootstrap state; non-null
+   * @param tokenStore             token store; non-null
+   * @param administratorStore     administrator accounts; non-null
+   * @param passwordHashingService hashes the administrator password; non-null
+   * @param passwordPolicy         password policy; non-null
+   * @param configuration          bootstrap configuration; its
+   *                               {@link BootstrapConfiguration#tokenValidity()}
+   *                               is used; non-null
+   * @since 00.87.00
+   */
+  public InitialAdminBootstrapService(
+      BootstrapStateTracker stateService,
+      BootstrapTokenStore tokenStore,
+      AdministratorAccountStore administratorStore,
+      PasswordHashingService passwordHashingService,
+      PasswordPolicy passwordPolicy,
+      BootstrapConfiguration configuration) {
+    this(stateService, tokenStore, administratorStore, passwordHashingService, passwordPolicy,
+        configuration, Clock.systemUTC());
+  }
+
+  /**
+   * As {@link #InitialAdminBootstrapService(BootstrapStateTracker, BootstrapTokenStore,
+   * AdministratorAccountStore, PasswordHashingService, PasswordPolicy,
+   * BootstrapConfiguration)}, on the given clock. Pass the same clock to
+   * {@link BootstrapStartup#initializeIfRequired(BootstrapStateTracker,
+   * BootstrapTokenStore, BootstrapTokenGenerator, BootstrapTokenOutput,
+   * BootstrapConfiguration, Clock)}.
+   * <p>
+   * Experimental: {@code ExperimentalJCustosApi} cannot be placed on a
+   * constructor, so this note is the marker.
+   *
+   * @param stateService           bootstrap state; non-null
+   * @param tokenStore             token store; non-null
+   * @param administratorStore     administrator accounts; non-null
+   * @param passwordHashingService hashes the administrator password; non-null
+   * @param passwordPolicy         password policy; non-null
+   * @param configuration          bootstrap configuration; non-null
+   * @param clock                  time source for the token age and the
+   *                               audit timestamps; non-null
+   * @since 00.87.00
+   */
+  public InitialAdminBootstrapService(
+      BootstrapStateTracker stateService,
+      BootstrapTokenStore tokenStore,
+      AdministratorAccountStore administratorStore,
+      PasswordHashingService passwordHashingService,
+      PasswordPolicy passwordPolicy,
+      BootstrapConfiguration configuration,
+      Clock clock) {
+    this(stateService, tokenStore, administratorStore, passwordHashingService, passwordPolicy,
+        Objects.requireNonNull(configuration, "configuration").tokenValidity(), clock);
+  }
+
+  /**
+   * Builds a service with an explicit token lifetime.
+   * <p>
+   * {@code tokenValidity} must be the
+   * {@link BootstrapConfiguration#tokenValidity()} of the configuration that
+   * goes to {@link BootstrapStartup#initializeIfRequired}; otherwise the
+   * start-up and the service disagree on when a token has expired (SL005).
+   * Prefer the constructors that take the {@link BootstrapConfiguration}.
+   *
+   * @param stateService           bootstrap state; non-null
+   * @param tokenStore             token store; non-null
+   * @param administratorStore     administrator accounts; non-null
+   * @param passwordHashingService hashes the administrator password; non-null
+   * @param passwordPolicy         password policy; non-null
+   * @param tokenValidity          how long a token is accepted after its
+   *                               creation; non-null
+   * @param clock                  time source; non-null
+   */
   public InitialAdminBootstrapService(
       BootstrapStateTracker stateService,
       BootstrapTokenStore tokenStore,
@@ -110,27 +235,30 @@ public final class InitialAdminBootstrapService implements HasLogger {
         }
         Optional<BootstrapToken> stored = tokenStore.load();
         if (stored.isEmpty()) {
-          auditTokenRejected("Unknown");
+          auditTokenRejected("Unknown", command.clientAddress());
           return new InitialAdminCreationResult.InvalidBootstrapToken();
         }
         if (!stored.get().matches(command.bootstrapToken())) {
-          auditTokenRejected("Mismatch");
+          auditTokenRejected("Mismatch", command.clientAddress());
           return new InitialAdminCreationResult.InvalidBootstrapToken();
         }
         if (stored.get().isExpired(clock.instant(), tokenValidity)) {
           // Expired tokens are treated like invalid ones — same outcome,
           // generic message. Persistent mode regenerates on next startup.
-          auditTokenRejected("Expired");
+          auditTokenRejected("Expired", command.clientAddress());
           return new InitialAdminCreationResult.InvalidBootstrapToken();
         }
         if (command.username() == null
             || !USERNAME.matcher(command.username()).matches()) {
+          auditSetupRejected(BootstrapSetupRejected.REASON_INVALID_USERNAME, command.clientAddress());
           return new InitialAdminCreationResult.InvalidUsername(
               "username must be 1-64 chars of [A-Za-z0-9._-]");
         }
         var policyResult = Objects.requireNonNull(
             passwordPolicy.validate(command.password()), "password policy returned no result");
         if (policyResult instanceof PasswordPolicy.PasswordPolicyResult.Violation(String reason)) {
+          auditSetupRejected(BootstrapSetupRejected.REASON_PASSWORD_POLICY_VIOLATION,
+              command.clientAddress());
           return new InitialAdminCreationResult.PasswordPolicyViolation(reason);
         }
         String passwordHash;
@@ -140,6 +268,7 @@ public final class InitialAdminBootstrapService implements HasLogger {
         } catch (RuntimeException e) {
           logger().warn("Initial-admin creation failed while hashing password for user '{}'",
               command.username(), e);
+          auditSetupRejected(BootstrapSetupRejected.REASON_INTERNAL_ERROR, command.clientAddress());
           return new InitialAdminCreationResult.InternalError("could not hash password", e);
         }
         try {
@@ -151,6 +280,7 @@ public final class InitialAdminBootstrapService implements HasLogger {
         } catch (RuntimeException e) {
           logger().warn("Initial-admin creation failed while persisting administrator '{}'",
               command.username(), e);
+          auditSetupRejected(BootstrapSetupRejected.REASON_INTERNAL_ERROR, command.clientAddress());
           return new InitialAdminCreationResult.InternalError("could not persist administrator", e);
         }
         completed = true;
@@ -166,10 +296,10 @@ public final class InitialAdminBootstrapService implements HasLogger {
                   + "Manual cleanup of the token store is required. "
                   + "(The token value is never logged.)",
               command.username(), e);
-          auditAdminCreated(command.username());
+          auditAdminCreated(command.username(), command.clientAddress());
           return new InitialAdminCreationResult.Created(command.username());
         }
-        auditAdminCreated(command.username());
+        auditAdminCreated(command.username(), command.clientAddress());
         return new InitialAdminCreationResult.Created(command.username());
       } finally {
         lock.unlock();
@@ -194,13 +324,18 @@ public final class InitialAdminBootstrapService implements HasLogger {
     }
   }
 
-  private void auditAdminCreated(String username) {
+  private void auditAdminCreated(String username, String clientAddress) {
     // never block bootstrap because the audit sink failed - but report it (ER33); null resolves
     // JCustosServiceResolver.securityAuditService() on every call
-    audit.publish(null, () -> new BootstrapAdminCreated(Instant.now(clock), username, null));
+    audit.publish(null, () -> new BootstrapAdminCreated(Instant.now(clock), username, clientAddress));
   }
 
-  private void auditTokenRejected(String reason) {
-    audit.publish(null, () -> new BootstrapTokenRejected(Instant.now(clock), reason, null));
+  private void auditTokenRejected(String reason, String clientAddress) {
+    audit.publish(null, () -> new BootstrapTokenRejected(Instant.now(clock), reason, clientAddress));
+  }
+
+  /** SL001: a valid token was presented, the set-up failed afterwards. No user name, no password. */
+  private void auditSetupRejected(String reason, String clientAddress) {
+    audit.publish(null, () -> new BootstrapSetupRejected(Instant.now(clock), reason, clientAddress));
   }
 }

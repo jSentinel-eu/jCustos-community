@@ -121,7 +121,8 @@ public final class BootstrapWiring {
         state, tokenStore, adminStore,
         ConfiguredHashingService.INSTANCE,
         passwordPolicy(),
-        config.tokenValidity(), Clock.systemUTC());
+        // SL005: the lifetime comes from the same configuration as the start-up's
+        config, Clock.systemUTC());
     return new BootstrapWiring(state, service);
   }
 

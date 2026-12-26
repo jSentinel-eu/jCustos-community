@@ -2,6 +2,7 @@ package {{BASE_PACKAGE}}.views;
 
 import eu.jsentinel.jcustos.bootstrap.CreateInitialAdminCommand;
 import eu.jsentinel.jcustos.bootstrap.InitialAdminCreationResult;
+import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
 import com.vaadin.flow.component.Composite;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
@@ -105,7 +106,9 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
         .createInitialAdmin(new CreateInitialAdminCommand(
             token, username, password.toCharArray(),
             blankToNull(displayNameField.getValue()),
-            blankToNull(emailField.getValue())));
+            blankToNull(emailField.getValue()),
+            // SL001 (CWE-778): the request address reaches the bootstrap audit events
+            VaadinClientAddress.current().orElse(null)));
     tokenField.clear();
     passwordField.clear();
     confirmField.clear();

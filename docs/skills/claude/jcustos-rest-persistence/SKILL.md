@@ -93,8 +93,13 @@ endpoint is registered first; do not reorder.
 ### Token file permissions
 
 `{{BOOTSTRAP_TOKEN_FILE}}` is a plaintext file containing a
-one-time admin grant. Restrict its permissions to the server user
-(`chmod 600` on Unix). The skill does NOT chmod for you.
+one-time admin grant. `FileBootstrapTokenStore` writes it with `rw-------`
+and, since jCustos 00.87.00 (SL004), only reads it from and writes it to a
+directory that belongs to the server user (or `root`) and is not writable by
+group or others; a missing directory is created `rwx------`. A token in a
+shared directory is ignored and the start fails with
+`bootstrap/token-dir-untrusted` - `chmod 700` the directory. A start that
+finds an administrator deletes a token file that is still there (SL002).
 
 ### Eager Eclipse-Store init at classload time
 
