@@ -28,6 +28,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -135,16 +136,59 @@ class OpenApiJCustosMetadataGeneratorTest {
   }
 
   @Test
-  @DisplayName("class-level and method-level annotations are both surfaced; AND-composition is left to the consumer")
-  void classAndMethodComposed() {
+  @DisplayName("SL205: two restrictions on one element are an INVALID operation, never an AND list")
+  void twoRestrictionsOnOneElement_areInvalid() {
     HandlerJCustosMetadata md = gen.generate(CompositeHandler.class);
 
-    // Two class-level requirements: one role + one permission
+    // the written annotations stay listed, for information only
     assertEquals(2, md.classLevel().size());
+    assertEquals(2, md.methods().get("touch").size());
+    // the runtime refuses both the method and the class: the operation is not servable
+    assertEquals(OperationSecurity.Access.INVALID, md.operations().get("touch()").access());
+    assertNull(md.operations().get("touch()").requirement());
+    assertFalse(md.operations().containsKey("privateHelper()"), "a private method is no operation");
+  }
 
-    // The touch() method adds two more
-    List<JCustosRequirement> touch = md.methods().get("touch");
-    assertEquals(2, touch.size());
+  @Test
+  @DisplayName("SL205: a method restriction replaces the class restriction; an unannotated method has the class's")
+  void methodRestrictionReplacesTheClassRestriction() {
+    HandlerJCustosMetadata md = gen.generate(ClassLevelHandler.class);
+
+    OperationSecurity read = md.operations().get("read()");
+    assertEquals(OperationSecurity.Access.RESTRICTED, read.access());
+    assertEquals(JCustosRequirement.Scheme.PERMISSION, read.requirement().scheme());
+    assertEquals(RequiresPermission.class.getName(), read.restriction());
+    OperationSecurity onlyClass = md.operations().get("onlyClass()");
+    assertEquals(JCustosRequirement.Scheme.ROLE, onlyClass.requirement().scheme());
+    assertEquals(List.of("ADMIN"), onlyClass.requirement().values());
+  }
+
+  @Test
+  @DisplayName("SL205: an unannotated handler has UNRESTRICTED operations and no Object methods")
+  void unannotatedHandler_isUnrestricted() throws NoSuchMethodException {
+    HandlerJCustosMetadata md = gen.generate(UnannotatedHandler.class);
+
+    assertEquals(java.util.Set.of("list()"), md.operations().keySet());
+    assertEquals(OperationSecurity.Access.UNRESTRICTED,
+        md.operation(UnannotatedHandler.class.getMethod("list")).orElseThrow().access());
+  }
+
+  @Test
+  @DisplayName("SL205: OperationSecurity invariants and the signature key")
+  void operationInvariants() throws NoSuchMethodException {
+    JCustosRequirement role = new JCustosRequirement(JCustosRequirement.Scheme.ROLE,
+        JCustosRequirement.Operator.ALL, List.of("ADMIN"));
+    assertThrows(IllegalArgumentException.class, () -> new OperationSecurity(
+        "x()", "x", OperationSecurity.Access.PUBLIC, role, null));
+    assertThrows(IllegalArgumentException.class, () -> new OperationSecurity(
+        "x()", "x", OperationSecurity.Access.RESTRICTED, null, RequiresRole.class.getName()));
+    assertThrows(IllegalArgumentException.class, () -> new OperationSecurity(
+        "x()", "x", OperationSecurity.Access.RESTRICTED_NOT_EXPORTABLE, null, null));
+    assertEquals("equals(java.lang.Object)",
+        OperationSecurity.signatureOf(Object.class.getMethod("equals", Object.class)));
+    assertThrows(IllegalArgumentException.class, () -> new HandlerJCustosMetadata("X", List.of(),
+        java.util.Map.of(), java.util.Map.of("y()", new OperationSecurity(
+            "x()", "x", OperationSecurity.Access.PUBLIC, null, null))));
   }
 
   @Test

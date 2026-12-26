@@ -1267,6 +1267,43 @@ deploy.
 | `VaadinSessionTokenCredentialStore` (`jCustos-vaadin`, Javadoc) | The store does not check the expiry; bind credentials with it, for instance through `OidcAccessToken.fromValidated(...)`. |
 | Tests | `StrategyCacheIsolationAndExpiryTest`: a subject token valid for 300 s is exchanged once; 301 s later `resolve` throws `subject token expired` and the token endpoint is not asked again; the entry written with `expires_in` 3600 expires with the subject token after 300 s; a `BearerToken` without expiry is still exchanged and served from the cache 30 minutes later. `PassThroughExpiryTest` (core): a token that expired a minute ago yields no header, one valid for another hour and one without expiry are forwarded. `VaadinSessionCredentialExpiryBrowserlessTest` (`jCustos-vaadin`, 2, Browserless with a real `VaadinSession`, the real `VaadinSessionTokenCredentialStore`, `TokenExchangeStrategy` and `InMemoryTokenExchangeCache` on one test clock, a counting token endpoint on a loopback JDK `HttpServer`): a credential valid for five minutes is bound into the session; a button of a view propagates the call, the first click exchanges it, the second is answered from the cache; 301 s after binding the click fails with `JCustosPropagationException` (`subject token expired`, status 0) although the credential is still in the session, and the token endpoint stays at one request; a renewed credential bound into the same session is exchanged again. |
 
+### REST refusals without credentials are audited in bundles (SL206, decisions SL206-D1, SL206-D2)
+
+| Area | Change |
+|---|---|
+| `AccessDenied`, `SessionInvalidated`, `SessionExpired` (core, CWE-779, CWE-400), source-compatible | A fifth component `Integer refusals` and the new experimental `refusalCount()`, as `ApiKeyDenied` received with SL011 (SL206-D1, option a): `null` stands for one refusal and the constructor stores `1` as `null`; a value below 1 is refused. The four-argument constructors remain. A single refusal keeps the shape of 00.86.00 - the sink line names no `refusals` field and payload 2 of the enterprise audit chain keeps its bytes; a bundle names `refusals=<n>`. |
+| `RestRefusalAudit` (`jCustos-rest`, new, experimental) | Bundles the refusals a client can cause at its own pace: per event type, reason, client address (`RestClientAddress`), session reference or subject, and sink, the first refusal of an interval (`RefusalAuditThrottle.INTERVAL`, one second) is published at once with its route, the rest of the interval is counted and published as one event without route (SL206-D2, option a). At most 1 024 keys are tracked; beyond that, and beyond 64 reasons per event type, refusals go into one aggregate event per type. Due counts are published by the next refusal of the key, by a sweep at most once per interval (at most 256 events), or by `RestRefusalAudit.publishDue()` and `flushAll()` - call `flushAll()` on shutdown, the counts live in memory. |
+| `RestAuthenticationFilter`, `RestOriginGuard`, `RestAuthorizationFilter`, `RestSessionRevocation` (`jCustos-rest`), behaviour change | The anonymous `AccessDenied` of the authentication filter, the origin guard and the authorization filter (`Unauthenticated:*` without a subject), the `SessionInvalidated` of a revoked session and the `SessionExpired` of the filters go through `RestRefusalAudit`. Up to 00.86.00 each refusal was one event: 1 000 requests without credentials wrote 1 000 events, displaced the evidence of the ring buffer and could saturate a slow sink. Refusals of a known subject (`Forbidden`, `SessionStale`, a granted request) stay one event per request. |
+| Tests | `RestRefusalAuditHttpTest` (`jCustos-rest`, 7, loopback JDK `HttpServer`, the real filters, a real `RingBufferAuditSink`, a movable clock): 1 000 anonymous requests on the authentication and on the authorization filter give one event at once with the route and, after the interval, a second without route, summing to 1 000; the same for 1 000 cross-origin requests with the guard installed and for 1 000 requests with a revoked session; three `Forbidden` refusals of a subject stay three events; the evidence event written before the flood is still in the ring and nothing was evicted; 100 client addresses with a bound of eight keys give at most nine events, keep eight keys and lose no refusal after `flushAll()`. `BundledRefusalRecordsTest` (core): 1 is stored as `null`, values below 1 are refused, `refusals` appears in the fields of a bundle only. `RefusalBundleCanonicalisationTest` (`jCustos-audit-integrity`, enterprise): payload 2 of a single refusal equals the bytes and fields of the record declared in 00.86.00; a bundle names `fields.refusals`. The six existing REST tests that counted events per request now flush and sum `refusalCount()`. |
+
+### Every REST producer records the request path scrubbed and bounded (SL207, decision SL207-D1)
+
+| Area | Change |
+|---|---|
+| `RestAuthenticationFilter`, `RestOriginGuard` (`jCustos-rest`, CWE-117, CWE-116), behaviour change | The route of their `AccessDenied` is the request path passed through `LogFieldScrubber.scrub` and bounded to 1 024 characters (`AuditFieldLimits.bound`), in the spelling the authorization filter has used since JS-SEC-031 (new package-private `RestAuditRoutes`). Up to 00.86.00 the two recorded the decoded path as the client sent it: CR, LF, spaces and U+2028 reached a sink without its own masking and could forge an audit line. |
+| `JCustosVersionEnforcer` (core), behaviour change | `SessionStale.route` is recorded scrubbed (SL207-D1, option a: at the producer), so the route of `RestJCustosVersionFilter` and of every other caller of `enforce` is clean before the record is built. |
+| `AccessDenied`, `SessionStale` (core, Javadoc) | The library producers deliver the route scrubbed; a producer of the application scrubs it itself. |
+| Tests | `RestAuditRouteScrubHttpTest` (`jCustos-rest`, 5, loopback JDK `HttpServer`, the real authorization filter, authentication filter, origin guard and version filter with a real `JCustosVersionEnforcer` over an `InMemoryJCustosVersionStore` with a drifted version): paths with `%0d%0a`, `%20`, `%E2%80%A8`/`%E2%80%A9` and 5 000 characters reach all four events without CR, LF, space or a Unicode separator, at most 1 024 characters long and in one spelling; `/api/orders/42` stays unchanged. Without the fix four of the five cases fail. `JCustosVersionEnforcerTest` (core): a route with CR, LF, spaces and U+2028 is recorded with `?` in their place. |
+
+### The OpenAPI metadata describes the rule the runtime applies (SL205, decision SL205-D1)
+
+| Area | Change |
+|---|---|
+| `OperationSecurity` (`jCustos-rest`, new, experimental, CWE-1068, CWE-684) | One entry per operation: signature (`find(java.lang.String)`), method name, `Access` (`RESTRICTED`, `RESTRICTED_NOT_EXPORTABLE`, `PUBLIC`, `UNRESTRICTED`, `INVALID`), the one `JCustosRequirement` of a restricted operation and the type of the restriction annotation in force. |
+| `HandlerJCustosMetadata` (`jCustos-rest`), source-compatible | A fourth component `operations`, keyed by `OperationSecurity.signatureOf(Method)`, and `operation(Method)` (SL205-D1, option a). The three-argument constructor remains. `classLevel()` and `methods()` keep listing the annotations as written, for information only. The Javadoc no longer says that class and method annotations combine with AND - the runtime never did that. |
+| `OpenApiJCustosMetadataGenerator` (`jCustos-rest`), behaviour change | Builds `operations` from `getMethods()` (inherited methods included, as the DX handler discovery sees them) with the lookups of `RestAuthorizationFilter`: `JCustosAnnotationScanner.scan(method, handlerClass)` and the new `RestAuthorizationFilter.isDeclaredPublic(Method, Class)` (public, experimental). A method restriction therefore replaces the class restriction, `@PublicRoute` opens a method of a restricted class, an inherited method carries the class restriction, an override carries the restriction of the declaration it implements, overloads have keys of their own, and two restrictions on one element are `INVALID`. `@ProtectedBy` and custom restriction annotations are `RESTRICTED_NOT_EXPORTABLE`, never open. Up to 00.86.00 a security section built from the metadata showed `report()` as "ADMIN and report:read" (the runtime admits `report:read` alone), a `@PublicRoute` method of a restricted class as protected, and inherited or overriding restricted methods as open. |
+| `JCustosRequirement` (Javadoc) | Requirements do not compose; one restriction applies per operation. |
+| Tests | `OpenApiMetadataRuntimeConsistencyHttpTest` (`jCustos-rest`, 13, loopback JDK `HttpServer`, the real filter and scanner): for every operation of five fixture handlers an anonymous caller and the subjects "ADMIN only", "`report:read` only" and "both" are sent, and the status and the handler counter must match the exported rule; the four cases of the finding, overloads, an inherited and an overriding method, `@ProtectedBy`, two restrictions on one element (`INVALID`, the filter throws) and deny-by-default (`UNRESTRICTED` refused, `PUBLIC` served). `OpenApiJCustosMetadataGeneratorTest`: the former test that documented AND composition now asserts `INVALID`; replacement, unannotated handlers and the invariants of `OperationSecurity`. |
+
+### Module descriptions of the vendor and adapter modules promise only what the code does (SL195)
+
+| Area | Change |
+|---|---|
+| `jCustos-identity-vendor-google`, `-entra`, `-github`, `-keycloak`, `-okta`, `-auth0` (`pom.xml`, CWE-1059, CWE-684) | The `<description>` shown by Maven Central, `repo.jsentinel.eu` and the IDEs names what the profile maps and, where the former text claimed more, what it does **not** do. **The vendor profiles do not check `email_verified`, do not restrict the Google hosted domain `hd`, do not enforce PKCE and have no multi-tenant issuer handling for Entra `common`/`organizations`; Keycloak reads no group claim and grants no `account` audience tolerance; Okta filters no `okta:*` claims.** The GitHub profile keys the subject on the immutable numeric account id; `login` and `name` are display names only (JS-SEC-039) - the former text named them as subject sources. Applications that link federated logins to local accounts by e-mail address check `email_verified` themselves. |
+| `jCustos-identity-oidc-rest`, `jCustos-identity-oidc-vaadin` (`pom.xml`, `package-info.java`) | The texts name the content of the modules (logout handler; logout route, session registry clean-up, `FederatedStepUpGuard`) and `JCustosEnforcer` in core as the place where `@OidcAuthenticated` is evaluated; the former texts named an evaluator and a login-listener integration the modules do not contain. |
+| `jCustos-oauth2` (`pom.xml`) | The comments no longer name registrations and an SPI implementation the module does not contain. `GoogleProfile` (Javadoc) says what the profile does not check. |
+| Tests | `ModuleDescriptionClaimsTest` (`jCustos-identity-vendor-github`, 10): parses the real POMs of the nine modules with the JDK XML parser and reads their sources under `src/main/java`; a claim term (`email_verified`, PKCE, multi-tenant issuer, `okta:*`, audience tolerance, group membership, subject source, `OidcAuthenticated` evaluator, login-listener) passes only negated or when a main source carries the evidence; type names in descriptions and POM comments must exist. A counter-check rejects each of the seven descriptions of 00.86.00. `GitHubProfileTest`: a UserInfo with `login`, `name` and `email` but without a numeric id is refused, as the description now states. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1392,6 +1429,10 @@ maintainer's confirmation:
 | SL183-D2 (`02c46908`) | Which events record refused callbacks and back-channel logouts, and how is a flood bounded? | (a) Existing audit events (`LoginFailed`, `RateLimitExceeded`, `AccessDenied`, `SessionInvalidated`), throttled per reason and client address with `RefusalAuditThrottle` (1 s, 10 000 keys) |
 | SL183-D3 (`eb3fd278`) | What happens to the three event types no component publishes? | (a) Deprecated for removal, Javadoc names the audit events that replace them; the Enterprise metrics Javadoc corrected |
 | SL189-D1 (`4cfe737b`) | Does `RestTokenCredentialFilter` still bind a non-canonical spelling of a JWS or JWE as a `BearerToken`? | (a) No, never, with or without a validator; the handler runs with an empty slot. Opaque tokens of another shape are bound as before |
+| SL206-D1 (`455f2985`) | Which record carries the count of a bundle of REST refusals? | (a) An optional component `refusals` in `AccessDenied`, `SessionInvalidated` and `SessionExpired`, as in `ApiKeyDenied`; `null` for one refusal |
+| SL206-D2 (`4a590c21`) | Under which key are REST refusals bundled, and which route does a bundle carry? | (a) Event type, reason, client address or session reference, and sink; the first event of an interval keeps its route, the later ones carry none |
+| SL205-D1 (`94aa782b`) | How does the OpenAPI metadata describe the effective rule per operation? | (a) A new component `operations` keyed by signature with `OperationSecurity`; `classLevel()` and `methods()` stay as information, the three-argument constructor remains |
+| SL207-D1 (`412a1ade`) | Where is the route of `SessionStale` scrubbed? | (a) At the producer, `JCustosVersionEnforcer` |
 
 ## Upgrading
 
@@ -2441,3 +2482,29 @@ deploying, check:
   fixtures that bind synthetic tokens with a fixed `exp` in the past must date it into the future.
   Credentials bound without an expiry behave as before. Tests with a manipulated clock pass the
   same `Clock` to the new five-argument constructor and to `InMemoryTokenExchangeCache`.
+
+- **REST refusals without credentials are audited in bundles (SL206), behaviour change.**
+  Dashboards, alerts and tests that count `AccessDenied`, `SessionInvalidated` or
+  `SessionExpired` events from `jCustos-rest` sum `refusalCount()` (or the sink field
+  `refusals`, absent for one refusal) instead of counting events. Only the first refusal of a
+  client in a second carries its route; the bundle that follows carries none. Call
+  `RestRefusalAudit.flushAll()` on shutdown, and schedule `RestRefusalAudit.publishDue()` (for
+  instance once a minute) when a quiet system must report the last counts of a burst without a
+  further request. Code that deconstructs the three records in a record pattern adds the fifth
+  component `refusals`; the four-argument constructors remain.
+- **The audit route of the REST filters is scrubbed (SL207), behaviour change.** The route of
+  `AccessDenied` from `RestAuthenticationFilter` and `RestOriginGuard` and of `SessionStale` is
+  the request path with control characters, white space and Unicode separators replaced by `?`,
+  bounded to 1 024 characters - as the authorization filter has written it since JS-SEC-031.
+  Searches for a route with a space or an encoded line break match the `?` spelling.
+- **OpenAPI security sections are built from `operations` (SL205), behaviour change.** Code that
+  builds the `security` section of an OpenAPI document from `HandlerJCustosMetadata.classLevel()`
+  and `methods()` switches to `operations()` and regenerates the documents: the former lists are
+  the annotations as written, not the rule in force. Operations marked `INVALID` are not served by
+  the filter; `RESTRICTED_NOT_EXPORTABLE` names a restriction the generator cannot translate.
+  Code that deconstructs `HandlerJCustosMetadata` in a record pattern adds the fourth component.
+- **Vendor profiles check no `email_verified` (SL195), documentation.** The module descriptions
+  of 00.86.00 and earlier claimed strict `email_verified`, a PKCE requirement, multi-tenant issuer
+  handling, an `okta:*` filter and GitHub `login` as subject source. No vendor profile ever did
+  any of it (PKCE is a switch of the OAuth2 flow, `pkceRequired`, not of a profile). Review account-linking code that relied on those texts: check `email_verified`
+  and the hosted domain in your own mapping, and key GitHub accounts on the numeric id.

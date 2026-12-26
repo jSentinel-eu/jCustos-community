@@ -23,7 +23,7 @@
 
   <artifactId>jCustos-identity-vendor-entra</artifactId>
   <name>jCustos OIDC Vendor — Entra</name>
-  <description>V00.79 opt-in module: Entra ID (Azure AD) vendor profile — wids / roles / groups mapping, multi-tenant issuer pattern, tid tenant claim.</description>
+  <description>V00.79 opt-in module: Entra ID (Azure AD) vendor profile — maps the roles, wids and groups claims to roles (one namespace each) and the tid claim to the tenant; upstream assurance table per exact issuer. It has no multi-tenant issuer handling (common / organizations) and checks no tenant allow-list.</description>
 
   <dependencies>
     <dependency>

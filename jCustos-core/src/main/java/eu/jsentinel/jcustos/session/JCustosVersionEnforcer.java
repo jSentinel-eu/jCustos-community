@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.session;
 
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SessionStale;
@@ -111,7 +112,8 @@ public final class JCustosVersionEnforcer {
    *                  the event records its {@link SessionRef}, never the
    *                  value itself (JS-SEC-117); may be {@code null}
    * @param route     navigation route / REST path for the audit event;
-   *                  may be {@code null}
+   *                  may be {@code null}; recorded scrubbed with
+   *                  {@link LogFieldScrubber#scrub(String)} (SL207)
    * @return enforcement outcome
    */
   public EnforcementOutcome enforce(SubjectId subjectId,
@@ -140,11 +142,14 @@ public final class JCustosVersionEnforcer {
     // JS-SEC-117 (CWE-532): the producer reduces, whatever the caller passed. The REST filter
     // hands in a reference already (idempotent); the Vaadin listener the servlet session id.
     // Sinks must never block enforcement; SafeAuditPublisher reports a failure (ER33).
+    // SL207 (CWE-117, decision SL207-D1): the route is the request path a client chose; it is
+    // scrubbed here, at the producer, so the REST filter, the Vaadin listener and a caller of
+    // its own record one spelling and no separator. The record bounds its length (SL007).
     audit.publish(auditService, () -> new SessionStale(
         clock.instant(),
         subjectId.value(),
         SessionRef.ofNullable(sessionId),
-        route,
+        LogFieldScrubber.scrub(route),
         drifted.snapshot().value(),
         drifted.current().value()));
   }

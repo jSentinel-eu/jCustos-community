@@ -60,6 +60,12 @@ final class AuditEventFields {
   /** Key of the session reference; never the raw session id. */
   static final String SESSION_REF = "sessionRef";
 
+  /**
+   * Key of the bundle count of a record whose producer bundles refusals (SL011, SL206); present
+   * for a bundle of two or more only.
+   */
+  static final String REFUSALS = "refusals";
+
   private AuditEventFields() {
     throw new AssertionError("no instances");
   }
@@ -114,7 +120,9 @@ final class AuditEventFields {
           .put("route", e.route());
       case AccessDenied e -> f.put(SUBJECT, e.subjectId())
           .put("route", e.route())
-          .put("reason", e.reason());
+          .put("reason", e.reason())
+          // SL206: present for a bundle only - a single refusal keeps the line of 00.86.00
+          .put(REFUSALS, e.refusals());
       case ActionDenied e -> f.put(SUBJECT, e.subjectId())
           .put("action", e.action());
       case BruteForceLimitReached e -> f.put(SUBJECT, e.username())
@@ -125,10 +133,12 @@ final class AuditEventFields {
           .put(SESSION_REF, sessionRef(e.sessionId()));
       case SessionExpired e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("reason", e.reason());
+          .put("reason", e.reason())
+          .put(REFUSALS, e.refusals());
       case SessionInvalidated e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
-          .put("reason", e.reason());
+          .put("reason", e.reason())
+          .put(REFUSALS, e.refusals());
       case SessionStale e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
           .put("route", e.route())
@@ -170,7 +180,7 @@ final class AuditEventFields {
           .put("selector", e.selector())
           .put("reason", e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
-          .put("refusals", e.refusals());
+          .put(REFUSALS, e.refusals());
       case PasswordChanged e -> f.put(SUBJECT, e.subjectId());
       case PasswordChangeRejected e -> f.put(SUBJECT, e.subjectId())
           .put("reason", e.reason())
@@ -190,7 +200,7 @@ final class AuditEventFields {
           .put("tokenHash", e.tokenHash())
           .put("reason", e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
-          .put("refusals", e.refusals());
+          .put(REFUSALS, e.refusals());
       case ApiKeyUsed e -> f.put(SUBJECT, e.subjectId())
           .put("keyName", e.keyName())
           .put("keyHash", e.keyHash());
@@ -198,7 +208,7 @@ final class AuditEventFields {
           .put("keyHash", e.keyHash())
           .put("reason", e.reason())
           // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
-          .put("refusals", e.refusals());
+          .put(REFUSALS, e.refusals());
       case TokenRotated e -> f.put(SUBJECT, e.subjectId())
           .put("oldHash", e.oldHash())
           .put("newHash", e.newHash());

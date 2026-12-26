@@ -15,10 +15,13 @@
  * limitations under the Licence.
  */
 /**
- * V00.78 Vaadin-side OIDC glue: the RP-initiated logout route and the OIDC
- * login-listener integration over the V00.77 Vaadin callback machinery. Since 00.86.00 also
+ * V00.78 Vaadin-side OIDC glue over the V00.77 Vaadin callback machinery: the
+ * RP-initiated logout route ({@code AbstractOidcLogoutView}) and the session registry
+ * clean-up ({@code VaadinSessionRegistryCleanup}). Since 00.86.00 also
  * {@code FederatedStepUpGuard}, which sends a federated session that misses an
- * {@code @OidcAuthenticated} requirement back to its identity provider.
+ * {@code @OidcAuthenticated} requirement back to its identity provider; the requirement
+ * itself is evaluated by {@code JCustosEnforcer} in {@code jCustos-core}. (SL195: until
+ * 00.86.00 this text named a login-listener integration the module does not contain.)
  *
  * @since 00.78.00
  */

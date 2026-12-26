@@ -34,6 +34,13 @@ import java.util.Optional;
  * mandatory PKCE for confidential clients, a missing {@code at_hash} on some v1
  * endpoints, strict {@code email_verified} — are configuration concerns documented
  * for the consumer, not claim mappings.)
+ *
+ * <p>SL195: what this profile does <em>not</em> do. It does not check
+ * {@code email_verified} - an application that links a federated login to a local account
+ * by e-mail address checks the claim itself -, it does not restrict {@code hd} to a domain
+ * (a token without {@code hd} or with another domain is mapped all the same), and it does
+ * not enforce PKCE. Until 00.86.00 the published module description claimed the first and
+ * the last.</p>
  */
 public final class GoogleProfile implements VendorProfile {
 

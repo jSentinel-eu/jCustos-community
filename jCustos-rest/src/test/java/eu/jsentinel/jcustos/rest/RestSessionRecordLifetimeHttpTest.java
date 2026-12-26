@@ -111,8 +111,11 @@ class RestSessionRecordLifetimeHttpTest {
     assertEquals(HttpStatus.UNAUTHORIZED.code(), authenticated.statusCode());
     assertEquals(HttpStatus.UNAUTHORIZED.code(), authorized.statusCode());
     assertEquals(0, handled.get(), "an expired session reaches no handler");
-    assertEquals(2, audit.all(SessionExpired.class).size(),
-        "exactly one SessionExpired per refused request: " + audit.events());
+    // SL206: bundled per subject; after the flush the counts add up to the refused requests
+    RestRefusalAudit.flushAll();
+    assertEquals(2, audit.all(SessionExpired.class).stream()
+            .mapToInt(SessionExpired::refusalCount).sum(),
+        "every refused request is counted in a SessionExpired: " + audit.events());
     for (SessionExpired expired : audit.all(SessionExpired.class)) {
       assertEquals("alice", expired.subjectId(), "the subject of the record");
       assertEquals(SessionExpired.REASON_ABSOLUTE_LIFETIME, expired.reason());

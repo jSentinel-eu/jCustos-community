@@ -24,8 +24,9 @@
   <artifactId>jCustos-identity-oidc-rest</artifactId>
   <name>jCustos OIDC — REST adapter</name>
   <description>
-    V00.78 opt-in module: REST-side OIDC glue — the RP-initiated logout handler and
-    the OidcAuthenticated evaluator over the V00.77 REST callback machinery.
+    V00.78 opt-in module: REST-side OIDC glue — the RP-initiated logout handler
+    (OidcLogoutHandler) over the V00.77 REST callback machinery. @OidcAuthenticated
+    is evaluated by JCustosEnforcer in jCustos-core, not by this module.
   </description>
 
   <dependencies>

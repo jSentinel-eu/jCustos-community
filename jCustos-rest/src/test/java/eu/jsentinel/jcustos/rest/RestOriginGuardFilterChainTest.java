@@ -111,7 +111,11 @@ class RestOriginGuardFilterChainTest {
     assertEquals(2, mapped.get(), "the filter's explicit mapper renders the guard's refusal");
     assertEquals(0, handled.get());
     assertEquals(0, resolved.get());
-    assertEquals(2, envelopes().size(), "one AccessDenied per refused request, no AccessGranted");
+    // SL206: anonymous refusals of one client are bundled; the flush publishes the held-back one
+    RestRefusalAudit.flushAll();
+    assertEquals(2, envelopes().stream()
+            .mapToInt(envelope -> ((AccessDenied) envelope.event()).refusalCount()).sum(),
+        "every refused request is counted in an AccessDenied, no AccessGranted: " + envelopes());
   }
 
   @Test

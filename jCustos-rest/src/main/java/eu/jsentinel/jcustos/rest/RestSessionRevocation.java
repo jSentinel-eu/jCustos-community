@@ -22,7 +22,6 @@ import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionMetadata;
@@ -30,7 +29,6 @@ import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
 
-import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -89,10 +87,13 @@ import static java.util.Objects.requireNonNull;
  * <p><strong>What a refusal looks like.</strong> The request is answered as any other
  * unauthenticated request - through the decision mapper a bootstrap published to
  * {@link RestDecisionContext}, so {@code 401}, the {@code WWW-Authenticate} challenge and
- * the configured error-body strategy apply - and one {@link SessionInvalidated} event with
+ * the configured error-body strategy apply - and a {@link SessionInvalidated} event with
  * the reason {@value #REASON_REVOKED} is published, the event the Vaadin adapter publishes
  * for a revoked session. The event carries the {@link SessionRef} of the session id, never
- * the id. The handler does not run, whatever the mapper returns.
+ * the id. Since 00.87.00 (SL206, CWE-779) the events are bundled per session reference by
+ * {@link RestRefusalAudit}: the first refused request is published at once, the requests of
+ * the following second are counted and published in {@code refusalCount()} of the next event.
+ * The handler does not run, whatever the mapper returns.
  *
  * <p><strong>The session's assurance (RF02).</strong> A refused session's proofs are removed
  * from the assurance store of the {@link RestAuthenticationAssurance} registered with
@@ -383,21 +384,12 @@ public final class RestSessionRevocation {
   }
 
   private static void audit(JCustosAuditService auditService, String subjectId, SessionId sessionId) {
-    try {
-      JCustosAuditService sink = auditService != null
-          ? auditService
-          : JCustosServiceResolver.securityAuditService();
-      // JS-SEC-117: in a REST integration the session id tends to be derived from the bearer
-      // token. The event carries the reference, never the id.
-      sink.publish(new SessionInvalidated(
-          Instant.now(Clock.systemUTC()),
-          subjectId == null ? "" : subjectId,
-          SessionRef.of(sessionId.value()),
-          REASON_REVOKED));
-    } catch (RuntimeException auditFailure) {
-      // never serve a revoked session because the audit sink failed - but say so
-      auditFailed(SessionInvalidated.class, auditFailure);
-    }
+    // JS-SEC-117: in a REST integration the session id tends to be derived from the bearer
+    // token. The event carries the reference, never the id. SL206 (CWE-779): every request of
+    // the revoked session is refused; the events are bundled per session reference. A failing
+    // sink never lets the revoked session through (RestRefusalAudit reports it).
+    RestRefusalAudit.current().sessionInvalidated(auditService,
+        subjectId == null ? "" : subjectId, SessionRef.of(sessionId.value()), REASON_REVOKED);
   }
 
   /**

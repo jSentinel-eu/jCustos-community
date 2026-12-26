@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.audit.StepUpChallenged;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.StepUpChallengeHints;
@@ -114,6 +115,14 @@ import java.util.function.BooleanSupplier;
  * needs such a role is then refused like any other request without it ({@code 403}). Until
  * 00.86.00 the filter decided on the resolver's roles unchanged, and a resolver that read them
  * from a token claim granted a key-requiring role without a key.
+ *
+ * <p>SL206 (CWE-779, since 00.87.00): an {@code Unauthenticated} decision for a request without
+ * a subject - an annotated route or deny-by-default - and a refused expired session are audited
+ * through {@link RestRefusalAudit}: bundled per reason and client address, or per subject and
+ * reason, with the number of refusals in {@code refusalCount()}. {@code Forbidden},
+ * {@code StepUpRequired} and {@code AccessGranted} of a resolved subject stay one event per
+ * request. SL207 (CWE-117): the route of every event is the request path scrubbed by
+ * {@link RestAccessContextFactory} and bounded, the spelling of every REST producer.
  */
 public final class RestAuthorizationFilter {
 
@@ -362,6 +371,28 @@ public final class RestAuthorizationFilter {
         && !isPublicRoute(handlerMethod, handlerClass);
   }
 
+  /**
+   * Tells whether {@code handlerMethod} on {@code handlerClass} is declared public with
+   * {@link PublicRoute} - on the method that runs, on the class that declares it or on the handler
+   * class - exactly as the filter decides it. The mark only matters when no restriction applies
+   * ({@link JCustosAnnotationScanner#scan(Method, Class)} finds none): a restriction always wins.
+   *
+   * <p>SL205 (CWE-1068, CWE-684): the OpenAPI metadata generator asks this method, so that the
+   * security section it describes is the decision a request meets.
+   *
+   * @param handlerMethod the handler method, declared by {@code handlerClass} or by one of its
+   *                      supertypes; non-null
+   * @param handlerClass  the class whose instance serves the request; non-null
+   * @return {@code true} when the operation opts out with {@link PublicRoute}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean isDeclaredPublic(Method handlerMethod, Class<?> handlerClass) {
+    java.util.Objects.requireNonNull(handlerMethod, "handlerMethod");
+    java.util.Objects.requireNonNull(handlerClass, "handlerClass");
+    return isPublicRoute(handlerMethod, handlerClass);
+  }
+
   private void authorize(
       RestRequest request,
       RestResponse response,
@@ -431,7 +462,7 @@ public final class RestAuthorizationFilter {
         AuthorizationDecision denied = denySubject.isPresent()
             ? AuthorizationDecision.forbidden("deny-by-default:no-security-annotation")
             : AuthorizationDecision.unauthenticated("deny-by-default:no-security-annotation");
-        audit(denied, denyContext, denySubject);
+        audit(denied, denyContext, denySubject, request);
         decisionMapper().apply(denied, response);
         return false;
       }
@@ -487,7 +518,7 @@ public final class RestAuthorizationFilter {
     // decideInScope runs in
     Evaluated evaluated = evaluate(pair.get().evaluatorClass(), context, pair.get().annotation());
     AuthorizationDecision decision = evaluated.decision();
-    audit(decision, context, subject);
+    audit(decision, context, subject, request);
     // The mapper renders the refusal, it does not decide it (SB86): only a Granted decision
     // can reach the handler, and the mapper may still veto it with false. B4 (00.86.00): a
     // step-up carries the hints its evaluator named (StepUpChallengeHints), e.g. acr_values.
@@ -526,30 +557,30 @@ public final class RestAuthorizationFilter {
       case SessionPolicyDecision.IdleTimeout ignored -> SessionExpired.REASON_IDLE_TIMEOUT;
       case SessionPolicyDecision.AbsoluteLifetimeExceeded ignored -> SessionExpired.REASON_ABSOLUTE_LIFETIME;
     };
-    JCustosAuditService sink = auditService != null
-        ? auditService
-        : JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new SessionExpired(
-          Instant.now(Clock.systemUTC()),
-          metadata.subjectId() == null ? "" : metadata.subjectId(),
-          null,
-          reason));
-    } catch (RuntimeException auditFailure) {
-      // never block the filter because the audit sink failed - but say so
-      RestSessionRevocation.auditFailed(SessionExpired.class, auditFailure);
-    }
+    // SL206 (CWE-779): every request of an expired session is refused; bundled per subject and
+    // reason. A failing sink never blocks the filter (RestRefusalAudit reports it).
+    RestRefusalAudit.current().sessionExpired(auditService,
+        metadata.subjectId() == null ? "" : metadata.subjectId(), reason);
   }
 
   private void audit(AuthorizationDecision decision,
                      AccessContext context,
-                     Optional<JCustosSubject> subject) {
+                     Optional<JCustosSubject> subject,
+                     RestRequest request) {
+    String subjectId = subject.map(JCustosSubject::subjectId).orElse(null);
+    // SL207: the scrubbed path of RestAccessContextFactory, bounded as every REST producer does
+    String route = RestAuditRoutes.of(context.resourceName());
+    if (subject.isEmpty() && decision instanceof AuthorizationDecision.Unauthenticated unauth) {
+      // SL206 (CWE-779): a request without a subject needs no credentials - its refusal is
+      // bundled per reason and client address instead of one event per request. Events of a
+      // resolved subject stay one per request, so their attribution is not lost.
+      RestRefusalAudit.current().accessDenied(auditService, request, route,
+          "Unauthenticated:" + (unauth.reason() == null ? "" : unauth.reason()));
+      return;
+    }
     JCustosAuditService sink = auditService != null
         ? auditService
         : JCustosServiceResolver.securityAuditService();
-
-    String subjectId = subject.map(JCustosSubject::subjectId).orElse(null);
-    String route = context.resourceName();
     Instant now = Instant.now(Clock.systemUTC());
 
     AuditEvent event = switch (decision) {

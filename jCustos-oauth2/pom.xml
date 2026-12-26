@@ -51,7 +51,9 @@
       <artifactId>jCustos-propagation</artifactId>
       <version>${project.version}</version>
     </dependency>
-    <!-- V00.77: DiagnosticContributor SPI (same module->dx pattern as jCustos-jwt). -->
+    <!-- V00.77: jCustos-dx, home of the DiagnosticContributor SPI (same module->dx pattern
+         as jCustos-jwt). No class of this module implements the SPI at present (SL195); the
+         dependency stays so that consumers keep the jCustos-dx types on the classpath. -->
     <dependency>
       <groupId>eu.jsentinel</groupId>
       <artifactId>jCustos-dx</artifactId>
@@ -79,8 +81,9 @@
 
   <build>
     <plugins>
-      <!-- V00.77: @JCustosAutoService -> META-INF/services for the
-           OAuth2TokenClientFactory + OAuth2DiagnosticContributor registrations. -->
+      <!-- @JCustosAutoService -> META-INF/services. No class of this module carries the
+           annotation at present, so no registration is generated; the processor stays
+           configured for future ones (SL195). -->
       <plugin>
         <artifactId>maven-compiler-plugin</artifactId>
         <configuration>

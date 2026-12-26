@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.identity.vendor.github;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.jwt.api.JoseHeader;
@@ -94,6 +95,20 @@ class GitHubProfileTest {
     // not even a numeric id_token sub rescues a UserInfo that names no account id
     assertThrows(IllegalArgumentException.class, () -> GitHubProfile.INSTANCE.subjectMapper().orElseThrow()
         .map(placeholderIdToken(), Optional.of(userInfo)));
+  }
+
+  @Test
+  @DisplayName("SL195: login, name and email are no subject source - without a numeric id the mapping fails, as the module description says")
+  void loginNameAndEmail_areNoSubjectSource() throws Exception {
+    UserInfoResponse userInfo = new UserInfoResponse("octocat", Map.of(
+        "sub", "octocat", "login", "octocat", "name", "The Octocat",
+        "email", "octocat@example.org"));
+    assertThrows(IllegalArgumentException.class, () -> GitHubProfile.INSTANCE.subjectMapper()
+        .orElseThrow().map(placeholderIdToken(), Optional.of(userInfo)));
+
+    String description = java.nio.file.Files.readString(java.nio.file.Path.of("pom.xml"));
+    assertTrue(description.contains("immutable numeric account id"), "the description names the key");
+    assertTrue(description.contains("never subject sources"), "and rules out login and name");
   }
 
   @Test

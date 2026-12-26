@@ -24,10 +24,15 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Adapter-neutral description of a single security requirement
- * extracted from a {@code @Requires…} / {@code @ProtectedBy}
- * annotation on a REST handler. Multiple requirements compose
- * with AND semantics (the operation needs every requirement to
- * pass — same model as the runtime evaluator).
+ * extracted from one of the five {@code @Requires…} annotations on a
+ * REST handler.
+ *
+ * <p>SL205 (since 00.87.00): requirements do <em>not</em> compose. The
+ * runtime applies exactly one restriction per operation - the method's,
+ * otherwise the class's, otherwise that of an overridden declaration - and
+ * refuses an element that carries more than one;
+ * {@link OperationSecurity#requirement()} is that one requirement. Until
+ * 00.86.00 this class described AND semantics the runtime never had.
  *
  * <p>The {@code values} list is interpreted relative to
  * {@code scheme} and {@code operator}:

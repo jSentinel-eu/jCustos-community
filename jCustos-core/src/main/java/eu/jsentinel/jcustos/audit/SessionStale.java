@@ -31,6 +31,12 @@ import java.util.Objects;
  * and by callers of
  * {@code eu.jsentinel.jcustos.session.JCustosVersionEnforcer}.
  *
+ * <p>SL207 (CWE-117, since 00.87.00): {@code JCustosVersionEnforcer} records the
+ * route scrubbed with {@link LogFieldScrubber#scrub(String)}, whichever adapter or
+ * caller passed it, so the route carries no control, separator, white-space or
+ * format character. A producer of an application's own should scrub as well; the
+ * record bounds the route but does not scrub it.
+ *
  * @param timestamp       UTC creation time, never {@code null}
  * @param subjectId       subject identifier, never blank
  * @param sessionId       session identifier, or {@code null} if

@@ -23,7 +23,7 @@
 
   <artifactId>jCustos-identity-vendor-auth0</artifactId>
   <name>jCustos OIDC Vendor — Auth0</name>
-  <description>V00.79 opt-in module: Auth0 vendor profile — custom-claims namespace mapper, RBAC permissions mapping.</description>
+  <description>V00.79 opt-in module: Auth0 vendor profile — maps the roles claim under a configurable namespace and the RBAC permissions claim; upstream assurance table per exact issuer.</description>
 
   <dependencies>
     <dependency>

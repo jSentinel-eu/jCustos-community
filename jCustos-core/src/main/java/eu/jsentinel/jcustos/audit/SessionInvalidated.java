@@ -16,12 +16,23 @@
  */
 package eu.jsentinel.jcustos.audit;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.time.Instant;
 import java.util.Objects;
 
 /**
  * A session was forcibly invalidated by application or framework code
  * (rotation after login, role change, password reset, admin action).
+ *
+ * <p><strong>Bundled on the REST path (SL206, since 00.87.00, CWE-779).</strong> The REST filters
+ * refuse every request of a revoked session, and before 00.87.00 each such request added one
+ * event. {@code RestRefusalAudit} in {@code jCustos-rest} now publishes the first refusal at once
+ * and at most one further event per session reference and reason and
+ * {@code RefusalAuditThrottle.INTERVAL}, carrying in {@link #refusalCount()} the refused requests
+ * it stands for. <strong>Sum {@code refusalCount()} instead of counting events.</strong> A single
+ * event keeps the shape of 00.86.00: {@link #refusals()} is {@code null} - the constructor stores
+ * {@code 1} as {@code null}.</p>
  *
  * @param timestamp UTC creation time, never {@code null}
  * @param subjectId subject identifier, never {@code null}
@@ -32,19 +43,49 @@ import java.util.Objects;
  *                  value itself (SL009)
  * @param reason    short reason key (e.g. {@code "RotationAfterLogin"},
  *                  {@code "RoleChange"}), never {@code null}
+ * @param refusals  refused requests the event stands for when there are two or
+ *                  more, {@code null} for a single event; {@code 1} is stored as
+ *                  {@code null}, below one is refused (since 00.87.00)
  */
 public record SessionInvalidated(
     Instant timestamp,
     String subjectId,
     String sessionId,
-    String reason
+    String reason,
+    Integer refusals
 ) implements AuditEvent {
 
+  /** Validates the components, reduces the session id and stores a single event's count as {@code null}. */
   public SessionInvalidated {
     Objects.requireNonNull(timestamp, "timestamp");
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(reason, "reason");
     // SL009 (JS-SEC-117): the reference only, whoever produced the event; idempotent
     sessionId = SessionRef.ofNullable(sessionId);
+    refusals = AuditRefusals.normalised(refusals);
+  }
+
+  /**
+   * A single event - the shape before 00.87.00.
+   *
+   * @param timestamp UTC creation time, never {@code null}
+   * @param subjectId subject identifier, never {@code null}
+   * @param sessionId session identifier or its reference, or {@code null}
+   * @param reason    short reason key, never {@code null}
+   */
+  public SessionInvalidated(Instant timestamp, String subjectId, String sessionId, String reason) {
+    this(timestamp, subjectId, sessionId, reason, null);
+  }
+
+  /**
+   * The number of refused requests the event stands for (SL206): {@link #refusals()}, or
+   * {@code 1} when it is {@code null} - a single event, and every event written before 00.87.00.
+   *
+   * @return at least one
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int refusalCount() {
+    return AuditRefusals.count(refusals);
   }
 }

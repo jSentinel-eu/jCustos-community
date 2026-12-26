@@ -15,8 +15,11 @@
  * limitations under the Licence.
  */
 /**
- * V00.78 REST-side OIDC glue: the RP-initiated logout handler and the
- * {@code OidcAuthenticated} evaluator over the V00.77 REST callback machinery.
+ * V00.78 REST-side OIDC glue: the RP-initiated logout handler
+ * ({@code OidcLogoutHandler}) over the V00.77 REST callback machinery.
+ * {@code @OidcAuthenticated} is evaluated by {@code JCustosEnforcer} in
+ * {@code jCustos-core}, not by this package (SL195: until 00.86.00 this text named an
+ * evaluator the module does not contain).
  *
  * @since 00.78.00
  */

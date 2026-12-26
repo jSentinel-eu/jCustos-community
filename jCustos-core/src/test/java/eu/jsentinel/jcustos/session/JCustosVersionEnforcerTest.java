@@ -110,6 +110,23 @@ class JCustosVersionEnforcerTest {
   }
 
   @Test
+  @DisplayName("SL207: the route of SessionStale is recorded scrubbed - no CR, LF, space or U+2028")
+  void driftRecordsTheRouteScrubbed() {
+    InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();
+    store.increment(ALICE_KEY);
+    CollectingAuditService audit = new CollectingAuditService();
+    JCustosVersionEnforcer enforcer = new JCustosVersionEnforcer(
+        new JCustosVersionCheck(store), audit, Clock.fixed(T0, ZoneOffset.UTC));
+
+    enforcer.enforce(ALICE, TenantId.DEFAULT, JCustosVersion.INITIAL, "sid-7",
+        "/x\r\n2026-12-02T10:00:00Z AccessGranted subject=admin\u2028route=/admin");
+
+    SessionStale event = (SessionStale) audit.published.get(0);
+    assertEquals("/x??2026-12-02T10:00:00Z?AccessGranted?subject=admin?route=/admin",
+        event.route());
+  }
+
+  @Test
   @DisplayName("audit-sink failure on drift is swallowed and SessionStale is still returned")
   void auditFailureSwallowed() {
     InMemoryJCustosVersionStore store = new InMemoryJCustosVersionStore();

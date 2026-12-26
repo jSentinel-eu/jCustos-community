@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.rest.RestAuthenticationFilter;
 import eu.jsentinel.jcustos.rest.RestAuthorizationFilter;
 import eu.jsentinel.jcustos.rest.RestDecisionContext;
 import eu.jsentinel.jcustos.rest.RestHeaders;
+import eu.jsentinel.jcustos.rest.RestRefusalAudit;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 import eu.jsentinel.jcustos.rest.RestSessionRevocation;
@@ -190,13 +191,16 @@ class RestSessionRevocationBootstrapTest {
       assertEquals(HttpStatusDecisionMapper.BEARER_CHALLENGE,
           outcome.response.headers.get(RestHeaders.WWW_AUTHENTICATE));
     }
-    assertEquals(2, recording.events().size(), "one event per refused request: " + recording.events());
+    // SL206: refusals of one session within a second are bundled; the first is published at once
+    assertEquals(1, recording.events().size(), "the first refusal at once: " + recording.events());
+    RestRefusalAudit.flushAll();
     for (SessionInvalidated event : recording.all(SessionInvalidated.class)) {
       assertEquals("alice", event.subjectId());
       assertEquals(RestSessionRevocation.REASON_REVOKED, event.reason());
       assertEquals(SessionRef.of(SESSION_KEY), event.sessionId());
     }
-    assertEquals(2, recording.all(SessionInvalidated.class).size());
+    assertEquals(2, recording.all(SessionInvalidated.class).stream()
+        .mapToInt(SessionInvalidated::refusalCount).sum(), "every refused request is counted");
   }
 
   private Outcome authenticated() {

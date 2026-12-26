@@ -35,6 +35,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.model.UserDirectoryProvider
 import eu.jsentinel.jcustos.demo.skill.rest.security.roles.AuthorizationRole;
 import eu.jsentinel.jcustos.persistence.eclipsestore.JCustosStorageFactory;
 import eu.jsentinel.jcustos.persistence.eclipsestore.JCustosStoragePair;
+import eu.jsentinel.jcustos.rest.RestRefusalAudit;
 import eu.jsentinel.jcustos.session.SessionId;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionRecord;
@@ -300,13 +301,22 @@ class RestSkillDemoSecurityTest {
     assertEquals(loginActivity, TokenStore.INSTANCE.resolve(token).orElseThrow().lastActivityAt(),
         "the refused request must not record activity");
     // two minutes on, the last accepted activity (the login) is 31 minutes old
-    long expiredBefore = auditEvents().stream().filter(e -> e instanceof SessionExpired).count();
+    // SL206: the REST filters bundle SessionExpired per subject and reason within a second, so
+    // the refusals are summed after the held-back counts are published, not counted as events
+    RestRefusalAudit.flushAll();
+    long expiredBefore = expiredRefusals();
     withPolicyClockAhead(Duration.ofMinutes(2), () ->
         assertEquals(UNAUTHORIZED.code(), http.get("/api/whoami", token).status(),
             "the 403 must not have kept the session alive"));
-    assertEquals(expiredBefore + 1,
-        auditEvents().stream().filter(e -> e instanceof SessionExpired).count(),
+    RestRefusalAudit.flushAll();
+    assertEquals(expiredBefore + 1, expiredRefusals(),
         "the 401 must be the session-expired refusal");
+  }
+
+  /** The session-expired refusals the audit holds (SL206: the sum of their bundle counts). */
+  private static long expiredRefusals() {
+    return auditEvents().stream().filter(SessionExpired.class::isInstance)
+        .map(SessionExpired.class::cast).mapToLong(SessionExpired::refusalCount).sum();
   }
 
   @Test

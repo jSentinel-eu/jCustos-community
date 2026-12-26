@@ -23,7 +23,7 @@
 
   <artifactId>jCustos-identity-vendor-google</artifactId>
   <name>jCustos OIDC Vendor — Google</name>
-  <description>V00.79 opt-in module: Google vendor profile — hd (hosted domain) claim, email_verified strictness, PKCE requirement.</description>
+  <description>V00.79 opt-in module: Google vendor profile — maps the hd (hosted domain) claim to the tenant and presets the upstream assurance table for accounts.google.com. It does not check email_verified, does not restrict hd to a domain and does not enforce PKCE; see the GoogleProfile Javadoc.</description>
 
   <dependencies>
     <dependency>

@@ -24,8 +24,11 @@
   <artifactId>jCustos-identity-oidc-vaadin</artifactId>
   <name>jCustos OIDC — Vaadin adapter</name>
   <description>
-    V00.78 opt-in module: Vaadin-side OIDC glue — the RP-initiated logout route and
-    the OIDC login-listener integration over the V00.77 Vaadin callback machinery.
+    V00.78 opt-in module: Vaadin-side OIDC glue — the RP-initiated logout route
+    (AbstractOidcLogoutView), the session registry clean-up
+    (VaadinSessionRegistryCleanup) and, since 00.86.00, FederatedStepUpGuard over the
+    V00.77 Vaadin callback machinery. @OidcAuthenticated is evaluated by
+    JCustosEnforcer in jCustos-core.
   </description>
 
   <dependencies>

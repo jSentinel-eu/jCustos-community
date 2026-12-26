@@ -1363,7 +1363,7 @@ method the index lists as guarded.
 | `BodyRestRequest` | `jCustos-rest` | Body-capable `RestRequest`. |
 | `BootstrapRestStatusMapper` | `jCustos-rest` | `InitialAdminCreationResult` → HTTP status code + stable error code. |
 | `RestJCustosVersionContext`, `RestJCustosVersionFilter` | `jCustos-rest` | Phase 4c. Drift filter that returns `401 + WWW-Authenticate: SessionStale` (RFC 7235) on a stale session. 00.84.00: runs the revocation check first (JS-SEC-131) and records `sessionReference(sessionId)`, never the bearer token, in `SessionStale` (JS-SEC-117). |
-| `OpenApiJCustosMetadataGenerator`, `JCustosRequirement`, `HandlerJCustosMetadata` | `jCustos-rest/openapi` | Phase 8d. Extracts the five framework `@Requires…`-annotations from a handler class as a JSON-free structured tree apps merge into their own OpenAPI builder. |
+| `OpenApiJCustosMetadataGenerator`, `JCustosRequirement`, `HandlerJCustosMetadata`, `OperationSecurity` | `jCustos-rest/openapi` | Phase 8d. Extracts the five framework `@Requires…`-annotations from a handler class as a JSON-free structured tree apps merge into their own OpenAPI builder. 00.87.00 (SL205, CWE-1068): build the `security` section from `operations()` - per operation the one rule `RestAuthorizationFilter` applies (a method restriction replaces the class restriction, `@PublicRoute` opens a method, inherited and overriding methods count, two restrictions are `INVALID`); `classLevel()` and `methods()` only list the annotations as written. |
 
 ### Bootstrap
 

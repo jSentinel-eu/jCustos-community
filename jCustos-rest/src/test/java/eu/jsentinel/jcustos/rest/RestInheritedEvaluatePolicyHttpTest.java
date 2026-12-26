@@ -136,8 +136,13 @@ class RestInheritedEvaluatePolicyHttpTest {
 
     assertFalse(log.contains("does not override evaluate"), log);
     assertEquals(0, handled.get(), "an expired session reaches no handler");
-    assertEquals(2, audit.all(SessionExpired.class).size(),
-        "exactly one SessionExpired per refused request, none from beforeNavigation: " + audit.events());
+    // SL206: the refusals of one expired session are bundled per subject; the flush publishes
+    // the held-back one, and the counts add up to the refused requests
+    RestRefusalAudit.flushAll();
+    assertEquals(2, audit.all(SessionExpired.class).stream()
+            .mapToInt(SessionExpired::refusalCount).sum(),
+        "every refused request is counted in a SessionExpired, none from beforeNavigation: "
+            + audit.events());
   }
 
   // ── the application side ──

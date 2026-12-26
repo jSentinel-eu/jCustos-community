@@ -23,7 +23,7 @@
 
   <artifactId>jCustos-identity-vendor-okta</artifactId>
   <name>jCustos OIDC Vendor — Okta</name>
-  <description>V00.79 opt-in module: Okta vendor profile — groups claim, okta:* claim filter, org authorization-server pattern.</description>
+  <description>V00.79 opt-in module: Okta vendor profile — maps the groups claim to roles; upstream assurance table per exact issuer. It filters no other claims and has no authorization-server handling of its own.</description>
 
   <dependencies>
     <dependency>

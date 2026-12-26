@@ -150,8 +150,12 @@ class RestSessionRevocationTest {
 
     assertFalse(throughAuthentication(TOKEN).handlerRan);
     assertFalse(throughAuthorization(TOKEN).handlerRan);
+    // SL206: the refusals of one revoked session are bundled per session reference; the flush
+    // publishes the held-back one
+    RestRefusalAudit.flushAll();
     List<SessionInvalidated> events = audit.all(SessionInvalidated.class);
-    assertEquals(2, events.size(), "one event per refused request: " + audit.events());
+    assertEquals(2, events.stream().mapToInt(SessionInvalidated::refusalCount).sum(),
+        "every refused request is counted: " + audit.events());
     assertEquals("alice", events.get(0).subjectId());
     assertEquals(SessionRef.of(TOKEN), events.get(0).sessionId());
   }
@@ -230,7 +234,14 @@ class RestSessionRevocationTest {
     assertEquals(HttpStatus.UNAUTHORIZED.code(), anonymous.response.status);
     long after = RestSessionRevocation.AUDIT_FAILURES.warnedCount()
         + RestSessionRevocation.AUDIT_FAILURES.suppressedCount();
-    assertEquals(3L, after - before, "each lost audit event is counted by the warning");
+    // SL206: the second refusal of the revoked session is bundled with the first, so two
+    // events are attempted at once - the SessionInvalidated and the anonymous AccessDenied - and
+    // the held-back one with the flush
+    assertEquals(2L, after - before, "each lost audit event is counted by the warning");
+    RestRefusalAudit.flushAll();
+    long flushed = RestSessionRevocation.AUDIT_FAILURES.warnedCount()
+        + RestSessionRevocation.AUDIT_FAILURES.suppressedCount();
+    assertEquals(3L, flushed - before, "the flushed event is lost and counted as well");
   }
 
   @Test

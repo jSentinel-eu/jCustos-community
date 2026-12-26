@@ -20,13 +20,10 @@ import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.time.Clock;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -84,7 +81,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * published to {@link RestDecisionContext} (falling back to {@link HttpStatusDecisionMapper}),
  * so a configured error-body strategy applies, and an {@link AccessDenied} audit event with the
  * reason {@value #REASON_ORIGIN_MISMATCH} and the request path, inside the request's
- * correlation scope ({@link RestAuditCorrelation}). The handler does not run.
+ * correlation scope ({@link RestAuditCorrelation}). The handler does not run. Since 00.87.00 the
+ * path is scrubbed and bounded like the route of {@link RestAuthorizationFilter} (SL207), and the
+ * events are bundled per client address by {@link RestRefusalAudit} (SL206): a forged request
+ * repeated within a second adds to the count of one event instead of an event of its own.
  *
  * <p><strong>How it runs.</strong> The guard is the outermost filter: the router runs
  * {@link #allow(RestRequest, RestResponse)} (or wraps the handler with
@@ -434,17 +434,11 @@ public final class RestOriginGuard {
   }
 
   private static void audit(RestRequest request, JCustosAuditService auditService) {
-    try {
-      JCustosAuditService sink = auditService != null
-          ? auditService
-          : JCustosServiceResolver.securityAuditService();
-      // No subject is resolved: the guard runs before any credential is looked at.
-      sink.publish(new AccessDenied(
-          Instant.now(Clock.systemUTC()), null, request.path(), REASON_ORIGIN_MISMATCH));
-    } catch (RuntimeException auditFailure) {
-      // never let a forged request through because the audit sink failed - but say so
-      RestSessionRevocation.auditFailed(AccessDenied.class, auditFailure);
-    }
+    // No subject is resolved: the guard runs before any credential is looked at. SL206
+    // (CWE-779): bundled per client address; SL207 (CWE-117): the scrubbed, bounded route every
+    // REST producer records. A failing sink never lets a forged request through.
+    RestRefusalAudit.current().accessDenied(
+        auditService, request, RestAuditRoutes.of(request), REASON_ORIGIN_MISMATCH);
   }
 
   // ── origin comparison ──────────────────────────────────────────

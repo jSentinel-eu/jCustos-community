@@ -18,16 +18,12 @@ package eu.jsentinel.jcustos.rest;
 
 import eu.jsentinel.jcustos.audit.AccessDenied;
 import eu.jsentinel.jcustos.audit.SessionExpired;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
-import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.session.SessionMetadata;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
-import java.time.Clock;
-import java.time.Instant;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +45,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@code Unauthenticated:no-subject}, an expired session a
  * {@link SessionExpired}. The handler never runs on a refusal, whatever the
  * mapper returns.
+ * <p>
+ * SL206 (CWE-779, since 00.87.00): both events are bundled by
+ * {@link RestRefusalAudit} - the anonymous {@code AccessDenied} per reason and
+ * client address, the {@code SessionExpired} per subject and reason - so a client
+ * that repeats the request no longer adds one event per request; the events
+ * carry the number of refusals they stand for in {@code refusalCount()}.
+ * SL207 (CWE-117): the route of the {@code AccessDenied} is the request path
+ * scrubbed and bounded like the route of {@link RestAuthorizationFilter}.
  * <p>
  * JS-SEC-131 (CWE-613): when a {@code SessionStore} is registered with
  * {@link RestSessionRevocation}, a request whose session record was revoked is
@@ -142,14 +146,10 @@ public final class RestAuthenticationFilter {
   }
 
   private static void auditDenied(RestRequest request, String reason) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new AccessDenied(
-          Instant.now(Clock.systemUTC()), null, request == null ? null : request.path(), reason));
-    } catch (RuntimeException auditFailure) {
-      // never block the filter because the audit sink failed - but say so
-      RestSessionRevocation.auditFailed(AccessDenied.class, auditFailure);
-    }
+    // SL207 (CWE-117): the scrubbed, bounded route every REST producer records; SL206
+    // (CWE-779): an anonymous refusal is bundled per reason and client address, never one event
+    // per request. A failing sink never blocks the filter (RestRefusalAudit reports it).
+    RestRefusalAudit.current().accessDenied(null, request, RestAuditRoutes.of(request), reason);
   }
 
   private static void auditExpired(SessionMetadata metadata,
@@ -160,16 +160,9 @@ public final class RestAuthenticationFilter {
       case SessionPolicyDecision.IdleTimeout ignored -> SessionExpired.REASON_IDLE_TIMEOUT;
       case SessionPolicyDecision.AbsoluteLifetimeExceeded ignored -> SessionExpired.REASON_ABSOLUTE_LIFETIME;
     };
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(new SessionExpired(
-          Instant.now(Clock.systemUTC()),
-          metadata.subjectId() == null ? "" : metadata.subjectId(),
-          null,
-          reason));
-    } catch (RuntimeException auditFailure) {
-      // never block the filter because the audit sink failed - but say so
-      RestSessionRevocation.auditFailed(SessionExpired.class, auditFailure);
-    }
+    // SL206 (CWE-779): every request of an expired session is refused; bundled per subject and
+    // reason. A failing sink never blocks the filter (RestRefusalAudit reports it).
+    RestRefusalAudit.current().sessionExpired(null,
+        metadata.subjectId() == null ? "" : metadata.subjectId(), reason);
   }
 }

@@ -23,7 +23,7 @@
 
   <artifactId>jCustos-identity-vendor-github</artifactId>
   <name>jCustos OIDC Vendor — Github</name>
-  <description>V00.79 opt-in module: GitHub vendor profile — UserInfo-only strategy (GitHub issues no ID token); login / name / email as subject sources.</description>
+  <description>V00.79 opt-in module: GitHub vendor profile — UserInfo-only strategy (GitHub issues no ID token); keys the subject on the immutable numeric account id and fails closed without one. login and name are display names only, never subject sources (JS-SEC-039).</description>
 
   <dependencies>
     <dependency>

@@ -121,7 +121,13 @@ class RestOriginGuardTest {
           "Sec-Fetch-Site", List.of("cross-site"))), response), lookalike);
       assertEquals(HttpStatus.FORBIDDEN.code(), response.status, lookalike);
     }
-    assertEquals(5, envelopes().size(), "every refusal is audited");
+    // SL206: the first refusal is published at once, the four that follow within the second are
+    // bundled; after the flush the counts of the stored events add up to every refusal
+    assertEquals(1, envelopes().size(), "only the first refusal is published at once");
+    RestRefusalAudit.flushAll();
+    assertEquals(5, envelopes().stream()
+            .mapToInt(envelope -> ((AccessDenied) envelope.event()).refusalCount()).sum(),
+        "every refusal is audited: " + envelopes());
   }
 
   @Test
