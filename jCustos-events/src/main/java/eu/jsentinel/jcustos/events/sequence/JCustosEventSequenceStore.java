@@ -155,6 +155,42 @@ public interface JCustosEventSequenceStore {
       EventSequence reserved);
 
   /**
+   * Atomically returns a scope to its fresh state — no last sequence at all —
+   * provided its last sequence is still {@code expectedLast} (SC028). If it is,
+   * the entry of the scope is removed and {@code true} is returned; otherwise
+   * nothing is changed and {@code false} is returned.
+   *
+   * <p>This is the consume-side undo of the first
+   * {@link #compareAndAdvance} of a fresh scope, which the
+   * {@code ConsumePipeline} takes back when the envelope it has just accepted
+   * could not be stored. Storing the value {@code 0} instead would not do: a
+   * {@link SequenceValidator} accepts a first envelope up to its
+   * {@code maxInitialSequence} only in a scope without a last sequence, and
+   * expects {@link EventSequence#FIRST} after a stored {@code 0} — the
+   * producer's retry, and everything after it, would be refused.
+   *
+   * <p>Implementations <strong>must</strong> perform the compare and the
+   * removal as one indivisible step. The {@code default} changes nothing and
+   * answers {@code false} — "not supported" — so a store written against an
+   * earlier release keeps compiling; with such a store the pipeline leaves the
+   * sequence where the commit moved it, and the envelope whose storing failed
+   * stays lost (it is logged and counted). There is deliberately no
+   * non-atomic {@code default} (ER60). The shipped stores override it, and
+   * {@code SequenceStoreContract} checks it.
+   *
+   * @param tenantId the tenant scope
+   * @param producerId the producer scope
+   * @param expectedLast the last sequence the scope must still hold
+   * @return {@code true} iff the scope was returned to its fresh state
+   * @throws NullPointerException if {@code expectedLast} is {@code null}
+   * @since 00.87.00
+   */
+  default boolean compareAndClear(TenantId tenantId, EventProducerId producerId,
+      EventSequence expectedLast) {
+    return false;
+  }
+
+  /**
    * Administrative reset of a scope (JS-SEC-105, JS-SEC-108): afterwards the
    * scope expects {@link EventSequence#FIRST} again. This is the operator's
    * way out of a scope whose stored sequence can no longer be met — a

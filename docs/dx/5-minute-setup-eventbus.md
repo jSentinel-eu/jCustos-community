@@ -329,11 +329,56 @@ is rejected as `AcceptanceWindowExceeded`. Producers with a longer time to
 live need the `ConsumePipeline` constructor that ends in
 `Duration maxAcceptanceWindow`.
 
+**Storing what was accepted (since 00.87.00, SC028).** `verify` commits the
+envelope: it advances the sequence and marks the id as seen before it returns
+`Valid`. If the component that keeps or forwards the envelope fails after
+that, a retry of the same envelope is refused as `ReplayDetected` and the
+event is lost. Hand the envelope on inside `verifyAndAccept` instead:
+
+```java
+Result<JCustosEventVerificationResult, ConsumeCommitFailure> outcome =
+    consume.verifyAndAccept(envelope, Instant.now(), valid -> {
+      try {
+        return Result.success(envelopeStore.append(valid.envelope()));
+      } catch (RuntimeException notStored) {
+        return Result.failure(notStored);                // failure = nothing was kept
+      }
+    });
+outcome.fold(
+    result -> /* a rejection, or Valid: the sink took the envelope over */,
+    failure -> failure.retryable()
+        ? /* ROLLED_BACK: the producer may send the same envelope again */
+        : /* REPLAY_MARK_KEPT or SEQUENCE_MOVED_ON: log, a retry is refused */);
+```
+
+When the sink reports a failure (or throws), the pipeline takes the commit
+back: it forgets the replay mark (`JCustosEventReplayStore.forget`) and sets
+the sequence back with a compare-and-set - to the previous value, or empty
+for a fresh scope (`JCustosEventSequenceStore.compareAndClear`). The shipped
+in-memory and Eclipse-Store stores implement both. **Own stores** keep the
+non-writing defaults (`false`); the undo then stops at the first step it
+cannot take and says so in `ConsumeCommitFailure.rollback()` - implement both
+methods atomically to make store failures retryable. The contracts in
+`jCustos-events-testkit` check them (`supportsForget()` /
+`supportsCompareAndClear()` switch the checks to the defaults). A sink must
+report a failure only if nothing was kept; broadcast or acknowledge after
+`verifyAndAccept` returned `Valid`, not inside the sink.
+
 ## 6. Opt-in: persistence + REST/SSE bridge
 
 * **Persistent, restart-safe stores** — add `jCustos-events-persistence-eclipsestore`
   and swap the in-memory stores for `EclipseStoreEventStorage.openAt(dir)`'s
   `replayStore()` / `sequenceStore()` / `envelopeStore()` / `deadLetterStore()`.
+  Since 00.87.00 (SC027) one operation writes what it changed - a segment of
+  a table, a slot or the last chunk of 256 envelopes - instead of the whole
+  store, and the replay store drops expired markers on its write path, a few
+  per write. Up to 00.86 every write stored the whole collection of its store
+  and expired markers stayed until the store reached its ceiling of 100 000;
+  on 00.86 and earlier call `replayStore().purgeExpired(Instant.now())`
+  periodically (for instance every few minutes) to keep the store and its
+  write cost small. The first open by 00.87.00 migrates the storage to the new
+  layout; 00.86 cannot open it afterwards - take a `backupTo` before the
+  upgrade (enterprise `docs/operations/backup-and-restore.md`).
 * **REST/SSE bridge** — add `jCustos-events-rest`, register
   `SseStreamHttpHandler` at `GET /api/events/stream` (replay-from-cursor + live
   tail) and `EventPublishHttpHandler` at `POST /api/events` (permission-gated,
@@ -350,6 +395,14 @@ live need the `ConsumePipeline` constructor that ends in
   encode is skipped by the live broadcast (`unencodableEnvelopeCount()`,
   `events-rest/sse-unencodable`) and by the replay
   (`events-rest/sse-replay-unencodable`) instead of ending the stream.
+  Since 00.87.00 (SC028) a submission the event store could not take is
+  answered `503 Service Unavailable` with `Retry-After` and can be sent again
+  unchanged; since 00.87.00 (SC029) both handlers bound every blocking step of
+  an exchange - the body read and the reply - by a request deadline (default
+  ten seconds, `requestDeadline(Duration)`), and the stream handler refuses a
+  `GET` with a body (`400`). The bridge guide in the enterprise repository
+  (`docs/dx/5-minute-setup-event-exporters.md`, section 6) describes the
+  server settings this assumes.
 
 ## 7. Feature flag
 

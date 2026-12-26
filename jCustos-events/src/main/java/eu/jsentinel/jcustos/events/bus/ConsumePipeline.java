@@ -26,6 +26,7 @@ package eu.jsentinel.jcustos.events.bus;
  */
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -79,6 +80,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * only after a successful CAS (V00.80.00, R04): a CAS-losing envelope is
  * rejected without a replay-store entry, so its later legitimate reprocessing
  * is not misclassified as {@code ReplayDetected}.
+ *
+ * <p>Commit and hand-on as one unit (SC028, since 00.87.00):
+ * {@link #verifyAndAccept(SignedJCustosEventEnvelope, Instant, AcceptedEnvelopeSink)}
+ * hands the accepted envelope to a sink — an envelope store, say — and takes
+ * the commit back when the sink does not take the envelope over, so the
+ * producer's retry is accepted rather than rejected as a replay. Up to 00.86 a
+ * caller that stored the envelope after {@link #verify} lost it for good when
+ * the store failed.
  *
  * <p>Two gates were added in 00.84.00. The <em>key-to-producer binding</em>
  * (JS-SEC-101) asks the key resolver whether the verifying key may vouch for
@@ -298,7 +307,22 @@ public final class ConsumePipeline implements HasLogger {
   }
 
   /**
-   * Verifies an incoming envelope.
+   * Verifies an incoming envelope and, when every gate passes, commits it:
+   * the per-producer sequence is advanced and the envelope id is marked seen.
+   * The method is <strong>not</strong> read-only — a {@code Valid} result means
+   * the envelope has been consumed, and the same envelope is rejected as a
+   * replay from then on.
+   *
+   * <p>A caller that hands the accepted envelope on afterwards — appends it to
+   * an envelope store, forwards it — and can fail doing so must use
+   * {@link #verifyAndAccept(SignedJCustosEventEnvelope, Instant, AcceptedEnvelopeSink)}
+   * instead: there the commit is taken back when the hand-on fails, so the
+   * producer's retry is accepted. After {@code verify} a failed hand-on loses
+   * the envelope for good, and its retry raises a false replay alarm (SC028).
+   *
+   * <p>SC028: should the replay store throw while it marks the envelope, the
+   * sequence advance is taken back before the exception propagates, so that a
+   * retry is not refused as a sequence violation.
    *
    * @param envelope the envelope to verify
    * @param now the current instant (for the expiry check and the
@@ -309,23 +333,232 @@ public final class ConsumePipeline implements HasLogger {
       Instant now) {
     Objects.requireNonNull(envelope, "envelope");
     Objects.requireNonNull(now, "now");
+    Gate gate = runGates(envelope, now);
+    if (gate.rejection() != null) {
+      return gate.rejection();
+    }
+    TenantId tenantId = envelope.tenantId();
+    EventProducerId producerId = envelope.producerId();
+    if (!sequenceStore.compareAndAdvance(tenantId, producerId, gate.last(), envelope.sequence())) {
+      return new JCustosEventVerificationResult.SequenceViolation(
+          tenantId, producerId, expectedAfter(gate.last()), envelope.sequence());
+    }
+    boolean marked;
+    try {
+      marked = replayStore.markSeen(envelope.envelopeId(), envelope.expiresAt());
+    } catch (RuntimeException | Error markFailure) {
+      // SC028: the sequence was advanced for an envelope that is not marked; left as it is,
+      // the retry of the envelope would be refused as a sequence violation.
+      rollBackSequence(envelope, gate.last());
+      throw markFailure;
+    }
+    if (!marked) {
+      return new JCustosEventVerificationResult.ReplayDetected(envelope.envelopeId());
+    }
+    reportIfAnomalous(envelope, gate);
+    return new JCustosEventVerificationResult.Valid(envelope, gate.payload());
+  }
 
+  /**
+   * Verifies an incoming envelope, commits it and hands it to {@code sink} —
+   * commit and hand-on as one unit (SC028). Use it wherever the accepted
+   * envelope is stored or forwarded after the verification, as the REST bridge
+   * of the enterprise edition stores it in its envelope store.
+   *
+   * <p>The gates and the commit are those of {@link #verify}. Then the sink
+   * receives the {@code Valid} result. If it answers with a failure or throws
+   * a {@link RuntimeException}, the commit is taken back in reverse order:
+   * first the replay mark ({@link JCustosEventReplayStore#forget}), and only
+   * when that succeeded the sequence — to the value observed before the
+   * commit, or to the fresh state of the scope
+   * ({@link JCustosEventSequenceStore#compareAndClear}). A sequence set back
+   * behind a mark that stays would make every later envelope of the producer
+   * a gap; so when the mark cannot be taken back, the sequence stays where it
+   * is. Should the replay store throw while it marks the envelope, only the
+   * sequence is taken back.
+   *
+   * <p>The undo is exactly as atomic as each single step of the stores. With
+   * the shipped stores it is exact as long as no later envelope of the same
+   * producer is committed in between; a caller that verifies envelopes of one
+   * producer concurrently serialises them per producer (the REST bridge does)
+   * or accepts {@link ConsumeCommitFailure.Rollback#SEQUENCE_MOVED_ON}. A store
+   * of another vendor that does not override {@code forget} or
+   * {@code compareAndClear} leaves the commit in place; the failure then says
+   * so, and the envelope is lost (ER60 explains why neither has a non-atomic
+   * {@code default}).
+   *
+   * <p>A rejection, and the success, are returned as a
+   * {@link JCustosEventVerificationResult} inside a successful {@link Result}:
+   * the result hierarchy has no variant for this case, so exhaustive
+   * {@code switch} expressions over it stay valid. An {@link Error} from the
+   * sink is not caught as a failure: the commit is taken back and the error
+   * propagates.
+   *
+   * @param envelope the envelope to verify
+   * @param now the current instant
+   * @param sink takes the accepted envelope over; called at most once, and
+   *     only for an envelope that passed every gate
+   * @return the verification result, or the failure of the commit or the
+   *     hand-on together with what became of the commit
+   * @since 00.87.00
+   */
+  public Result<JCustosEventVerificationResult, ConsumeCommitFailure> verifyAndAccept(
+      SignedJCustosEventEnvelope envelope, Instant now, AcceptedEnvelopeSink sink) {
+    Objects.requireNonNull(envelope, "envelope");
+    Objects.requireNonNull(now, "now");
+    Objects.requireNonNull(sink, "sink");
+    Gate gate = runGates(envelope, now);
+    if (gate.rejection() != null) {
+      return Result.success(gate.rejection());
+    }
+    TenantId tenantId = envelope.tenantId();
+    EventProducerId producerId = envelope.producerId();
+    if (!sequenceStore.compareAndAdvance(tenantId, producerId, gate.last(), envelope.sequence())) {
+      return Result.success(new JCustosEventVerificationResult.SequenceViolation(
+          tenantId, producerId, expectedAfter(gate.last()), envelope.sequence()));
+    }
+    boolean marked;
+    try {
+      marked = replayStore.markSeen(envelope.envelopeId(), envelope.expiresAt());
+    } catch (RuntimeException markFailure) {
+      ConsumeCommitFailure.Rollback rollback = rollBackSequence(envelope, gate.last())
+          ? ConsumeCommitFailure.Rollback.ROLLED_BACK
+          : ConsumeCommitFailure.Rollback.SEQUENCE_MOVED_ON;
+      return Result.failure(commitFailure(envelope, markFailure.getClass().getName(), rollback));
+    } catch (Error markFailure) {
+      rollBackSequence(envelope, gate.last());
+      throw markFailure;
+    }
+    if (!marked) {
+      return Result.success(
+          new JCustosEventVerificationResult.ReplayDetected(envelope.envelopeId()));
+    }
+    JCustosEventVerificationResult.Valid valid =
+        new JCustosEventVerificationResult.Valid(envelope, gate.payload());
+    String sinkFailure;
+    try {
+      sinkFailure = handOn(sink, valid);
+    } catch (Error sinkError) {
+      rollBack(envelope, gate.last());
+      throw sinkError;
+    }
+    if (sinkFailure != null) {
+      return Result.failure(commitFailure(envelope, sinkFailure, rollBack(envelope, gate.last())));
+    }
+    reportIfAnomalous(envelope, gate);
+    return Result.success(valid);
+  }
+
+  /** @return {@code null} when the sink took the envelope over, else the class name of the cause */
+  private static String handOn(AcceptedEnvelopeSink sink,
+      JCustosEventVerificationResult.Valid valid) {
+    Result<?, ? extends Exception> handed;
+    try {
+      handed = sink.accept(valid);
+    } catch (RuntimeException sinkFailure) {
+      return sinkFailure.getClass().getName();
+    }
+    if (handed == null) {
+      // a sink that answers nothing has not confirmed that it kept the envelope
+      return NullPointerException.class.getName();
+    }
+    if (handed.isSuccess()) {
+      return null;
+    }
+    return handed.fold(ignored -> null,
+        cause -> cause == null ? Exception.class.getName() : cause.getClass().getName());
+  }
+
+  /** Takes a commit back: the replay mark first, the sequence only after it. */
+  private ConsumeCommitFailure.Rollback rollBack(SignedJCustosEventEnvelope envelope,
+      Optional<EventSequence> last) {
+    boolean forgotten;
+    try {
+      forgotten = replayStore.forget(envelope.envelopeId());
+    } catch (RuntimeException forgetFailure) {
+      logRollbackFailure("replay mark", forgetFailure);
+      forgotten = false;
+    }
+    if (!forgotten) {
+      return ConsumeCommitFailure.Rollback.REPLAY_MARK_KEPT;
+    }
+    return rollBackSequence(envelope, last)
+        ? ConsumeCommitFailure.Rollback.ROLLED_BACK
+        : ConsumeCommitFailure.Rollback.SEQUENCE_MOVED_ON;
+  }
+
+  /**
+   * Sets the sequence of the envelope's scope back to {@code last} — a value
+   * the scope held, or its fresh state — provided the scope still holds the
+   * envelope's sequence.
+   *
+   * @return {@code true} when the sequence was set back
+   */
+  private boolean rollBackSequence(SignedJCustosEventEnvelope envelope,
+      Optional<EventSequence> last) {
+    TenantId tenantId = envelope.tenantId();
+    EventProducerId producerId = envelope.producerId();
+    try {
+      // SC028-D2: a fresh scope is emptied, never set to 0 - SequenceValidator expects FIRST
+      // after a stored 0, but accepts up to maxInitialSequence in a scope without a value.
+      return last.isPresent()
+          ? sequenceStore.compareAndAdvance(tenantId, producerId,
+              Optional.of(envelope.sequence()), last.get())
+          : sequenceStore.compareAndClear(tenantId, producerId, envelope.sequence());
+    } catch (RuntimeException sequenceFailure) {
+      logRollbackFailure("sequence", sequenceFailure);
+      return false;
+    }
+  }
+
+  // XR19-R10: the class name only - a store's message may quote the envelope.
+  private void logRollbackFailure(String what, RuntimeException failure) {
+    logger().warn("events/commit-rollback-failed: the {} of an envelope whose commit had to be"
+        + " taken back could not be restored: {}", what, failure.getClass().getName());
+  }
+
+  private static ConsumeCommitFailure commitFailure(SignedJCustosEventEnvelope envelope,
+      String causeClassName, ConsumeCommitFailure.Rollback rollback) {
+    return new ConsumeCommitFailure(envelope.envelopeId(), envelope.tenantId(),
+        envelope.producerId(), envelope.sequence(), causeClassName, rollback);
+  }
+
+  private void reportIfAnomalous(SignedJCustosEventEnvelope envelope, Gate gate) {
+    if (gate.decision().state() != SequenceState.IN_ORDER) {
+      reportAcceptedAnomaly(envelope, gate.decision(), expectedAfter(gate.last()));
+    }
+  }
+
+  /**
+   * What the read-only gates found: either a rejection, or the observed last
+   * sequence, the sequence decision and the checked payload for the commit.
+   */
+  private record Gate(JCustosEventVerificationResult rejection, Optional<EventSequence> last,
+      SequenceDecision decision, CanonicalJCustosEventPayload payload) {
+
+    static Gate rejected(JCustosEventVerificationResult rejection) {
+      return new Gate(rejection, Optional.empty(), null, null);
+    }
+  }
+
+  // The read-only gates, in order; nothing here writes to a store.
+  private Gate runGates(SignedJCustosEventEnvelope envelope, Instant now) {
     KeyId keyId = envelope.keyId();
     Optional<PublicKey> publicKey = keyResolver.resolveVerificationKey(keyId);
     if (publicKey.isEmpty()) {
-      return new JCustosEventVerificationResult.UnknownKey(keyId);
+      return Gate.rejected(new JCustosEventVerificationResult.UnknownKey(keyId));
     }
     KeyStatus keyStatus = keyResolver.keyStatus(keyId);
     if (keyStatus == KeyStatus.REVOKED) {
-      return new JCustosEventVerificationResult.KeyRevoked(keyId);
+      return Gate.rejected(new JCustosEventVerificationResult.KeyRevoked(keyId));
     }
     if (keyStatus == KeyStatus.EXPIRED) {
-      return new JCustosEventVerificationResult.KeyExpired(keyId);
+      return Gate.rejected(new JCustosEventVerificationResult.KeyExpired(keyId));
     }
     if (keyStatus != KeyStatus.ACTIVE && keyStatus != KeyStatus.ACCEPTED_FOR_VERIFICATION) {
       // Any other status (incl. UNKNOWN reported alongside a resolvable key) is
       // not usable for verification — fail closed rather than accept.
-      return new JCustosEventVerificationResult.UnknownKey(keyId);
+      return Gate.rejected(new JCustosEventVerificationResult.UnknownKey(keyId));
     }
 
     // JS-SEC-054 (CWE-755): payloadHashAlgorithm / signatureAlgorithm accept any non-blank string at
@@ -335,12 +568,14 @@ public final class ConsumePipeline implements HasLogger {
     var recomputedHash = PayloadDigest.tryHash(
         envelope.payloadHashAlgorithm(), envelope.canonicalPayload());
     if (recomputedHash.isEmpty() || !recomputedHash.get().equals(envelope.canonicalPayloadHash())) {
-      return new JCustosEventVerificationResult.PayloadHashMismatch(envelope.envelopeId());
+      return Gate.rejected(
+          new JCustosEventVerificationResult.PayloadHashMismatch(envelope.envelopeId()));
     }
 
     var maybeAlgorithm = signatureAlgorithms.find(envelope.signatureAlgorithm());
     if (maybeAlgorithm.isEmpty()) {
-      return new JCustosEventVerificationResult.InvalidSignature("unsupported signature algorithm");
+      return Gate.rejected(
+          new JCustosEventVerificationResult.InvalidSignature("unsupported signature algorithm"));
     }
     SignatureAlgorithm algorithm = maybeAlgorithm.get();
     byte[] signatureBase;
@@ -350,19 +585,20 @@ public final class ConsumePipeline implements HasLogger {
       // JS-SEC-111: a field that is not well-formed UTF-16 has no signature
       // base. The envelope constructor already refuses such a value; this
       // covers an envelope that reached the pipeline by another route.
-      return new JCustosEventVerificationResult.InvalidSignature(
-          "envelope metadata is not well-formed text");
+      return Gate.rejected(new JCustosEventVerificationResult.InvalidSignature(
+          "envelope metadata is not well-formed text"));
     }
     boolean verified;
     try {
       verified = algorithm.verify(signatureBase, envelope.signature(), publicKey.get());
     } catch (RuntimeException verifyFailure) {
       // e.g. a key/algorithm-type mismatch surfaced as a SignatureOperationException — fail closed.
-      return new JCustosEventVerificationResult.InvalidSignature("signature verification failed");
+      return Gate.rejected(
+          new JCustosEventVerificationResult.InvalidSignature("signature verification failed"));
     }
     if (!verified) {
-      return new JCustosEventVerificationResult.InvalidSignature(
-          "signature does not verify under key " + keyId.value());
+      return Gate.rejected(new JCustosEventVerificationResult.InvalidSignature(
+          "signature does not verify under key " + keyId.value()));
     }
 
     // JS-SEC-101 (CWE-290, CWE-863): the signature proves that SOME trusted key
@@ -373,12 +609,12 @@ public final class ConsumePipeline implements HasLogger {
     TenantId tenantId = envelope.tenantId();
     EventProducerId producerId = envelope.producerId();
     if (!keyResolver.mayVerify(keyId, producerId, tenantId)) {
-      return new JCustosEventVerificationResult.KeyNotAuthorizedForProducer(
-          keyId, producerId, tenantId);
+      return Gate.rejected(new JCustosEventVerificationResult.KeyNotAuthorizedForProducer(
+          keyId, producerId, tenantId));
     }
 
     if (envelope.isExpiredAt(now)) {
-      return new JCustosEventVerificationResult.Expired(envelope.expiresAt());
+      return Gate.rejected(new JCustosEventVerificationResult.Expired(envelope.expiresAt()));
     }
 
     // ER27 (CWE-770): the signer chooses expiresAt, and markSeen below keeps
@@ -388,15 +624,16 @@ public final class ConsumePipeline implements HasLogger {
     // store's capacity eviction would then drop legitimate ids instead.
     // Read-only like every gate before the commit.
     if (exceedsAcceptanceWindow(envelope, now)) {
-      return new JCustosEventVerificationResult.AcceptanceWindowExceeded(
+      return Gate.rejected(new JCustosEventVerificationResult.AcceptanceWindowExceeded(
           envelope.envelopeId(), envelope.issuedAt(), envelope.expiresAt(),
-          maxAcceptanceWindow);
+          maxAcceptanceWindow));
     }
 
     // Replay: read-only check first, so a genuine duplicate is reported as
     // ReplayDetected even when a stricter sequence policy would also reject it.
     if (replayStore.hasSeen(envelope.envelopeId())) {
-      return new JCustosEventVerificationResult.ReplayDetected(envelope.envelopeId());
+      return Gate.rejected(
+          new JCustosEventVerificationResult.ReplayDetected(envelope.envelopeId()));
     }
 
     // Sequence + producer policy are read-only gates here — decide, but record
@@ -406,13 +643,13 @@ public final class ConsumePipeline implements HasLogger {
     SequenceDecision decision = sequenceValidator.decide(last, envelope.sequence(),
         sequenceStrategy);
     if (!decision.accepted()) {
-      return new JCustosEventVerificationResult.SequenceViolation(
-          tenantId, producerId, expectedAfter(last), envelope.sequence());
+      return Gate.rejected(new JCustosEventVerificationResult.SequenceViolation(
+          tenantId, producerId, expectedAfter(last), envelope.sequence()));
     }
 
     if (!producerPolicy.mayPublish(producerId, envelope.eventType(), tenantId)) {
-      return new JCustosEventVerificationResult.ProducerNotAllowed(
-          producerId, envelope.eventType(), tenantId);
+      return Gate.rejected(new JCustosEventVerificationResult.ProducerNotAllowed(
+          producerId, envelope.eventType(), tenantId));
     }
 
     // JS-SEC-107 (CWE-345, CWE-863): the payload repeats event type, event id,
@@ -423,42 +660,31 @@ public final class ConsumePipeline implements HasLogger {
     // store untouched.
     PayloadCheck payloadCheck = checkPayload(envelope);
     if (payloadCheck.mismatch() != null) {
-      return new JCustosEventVerificationResult.PayloadMetadataMismatch(
-          envelope.envelopeId(), payloadCheck.mismatch());
+      return Gate.rejected(new JCustosEventVerificationResult.PayloadMetadataMismatch(
+          envelope.envelopeId(), payloadCheck.mismatch()));
     }
 
-    // Every gate passed — now commit the side effects: sequence CAS FIRST,
-    // markSeen only on CAS success (R04). The previous order (markSeen before
-    // the CAS) poisoned the replay store for a CAS-losing envelope — it was
-    // rejected as SequenceViolation with its id already marked seen, so its
+    // Every gate passed — the caller commits the side effects: sequence CAS
+    // FIRST, markSeen only on CAS success (R04). The previous order (markSeen
+    // before the CAS) poisoned the replay store for a CAS-losing envelope — it
+    // was rejected as SequenceViolation with its id already marked seen, so its
     // legitimate redelivery was forever misclassified as ReplayDetected.
     //
     // R016 (V00.76.10): the CAS advances the per-producer sequence atomically
-    // against the value we observed at line `last = ...`. If a concurrent
-    // envelope advanced the sequence between our read and this commit, the CAS
-    // fails and we reject this one as a SequenceViolation — closing the
-    // check-then-act race where two distinct envelopes both claiming the same
-    // next sequence could both pass and both commit (lost update /
-    // monotonicity break).
-    if (!sequenceStore.compareAndAdvance(tenantId, producerId, last, envelope.sequence())) {
-      return new JCustosEventVerificationResult.SequenceViolation(
-          tenantId, producerId, expectedAfter(last), envelope.sequence());
-    }
+    // against the value observed here. If a concurrent envelope advanced the
+    // sequence between this read and the commit, the CAS fails and the
+    // envelope is rejected as a SequenceViolation — closing the check-then-act
+    // race where two distinct envelopes both claiming the same next sequence
+    // could both pass and both commit (lost update / monotonicity break).
+    //
     // markSeen stays atomic to settle a concurrent duplicate that slipped past
-    // the read-only hasSeen check above. Residual crash-window semantics (R04):
-    // if the process dies between the successful CAS and this markSeen, the
-    // sequence is advanced but the id is not recorded — a redelivery of the
-    // same envelope is then rejected via SequenceViolation (its sequence is
-    // already consumed), which is still fail-closed and leaves the replay
-    // store unpoisoned.
-    if (!replayStore.markSeen(envelope.envelopeId(), envelope.expiresAt())) {
-      return new JCustosEventVerificationResult.ReplayDetected(envelope.envelopeId());
-    }
-
-    if (decision.state() != SequenceState.IN_ORDER) {
-      reportAcceptedAnomaly(envelope, decision, expectedAfter(last));
-    }
-    return new JCustosEventVerificationResult.Valid(envelope, payloadCheck.payload());
+    // the read-only hasSeen check above. Residual crash-window semantics (R04,
+    // narrowed by SC028): a store that throws in between is taken back; only if
+    // the process dies between the successful CAS and markSeen is the sequence
+    // advanced but the id not recorded — a redelivery of the same envelope is
+    // then rejected via SequenceViolation (its sequence is already consumed),
+    // which is still fail-closed and leaves the replay store unpoisoned.
+    return new Gate(null, last, decision, payloadCheck.payload());
   }
 
   // The declared window catches a producer that signs with too long a time to

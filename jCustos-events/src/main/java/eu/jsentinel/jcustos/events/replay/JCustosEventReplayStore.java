@@ -72,4 +72,32 @@ public interface JCustosEventReplayStore {
    * @param now the current instant
    */
   void purgeExpired(Instant now);
+
+  /**
+   * Takes a mark back that {@link #markSeen(EventEnvelopeId, Instant)} set
+   * (SC028). Afterwards {@link #hasSeen(EventEnvelopeId)} answers
+   * {@code false} for the id, and {@code markSeen} accepts it again.
+   *
+   * <p>This is the undo of a consume commit, and only that: the
+   * {@code ConsumePipeline} calls it when the envelope it has just accepted
+   * could not be handed on — the envelope store refused to append it — so
+   * that the producer's retry of the same envelope is accepted instead of
+   * being rejected as a replay. Never call it for any other reason: a mark
+   * that is taken back no longer protects its envelope against a replay.
+   *
+   * <p>Implementations <strong>must</strong> remove the mark atomically, as
+   * {@code markSeen} sets it. The {@code default} removes nothing and answers
+   * {@code false} — "not supported" — so a store written against an earlier
+   * release keeps compiling and never fails at run time; with such a store
+   * the pipeline keeps the mark, and the envelope whose hand-on failed stays
+   * lost (it is logged and counted). The shipped stores override it.
+   *
+   * @param envelopeId the envelope identity
+   * @return {@code true} if a mark was removed, {@code false} if there was
+   *     none or the store cannot take marks back
+   * @since 00.87.00
+   */
+  default boolean forget(EventEnvelopeId envelopeId) {
+    return false;
+  }
 }

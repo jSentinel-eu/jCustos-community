@@ -127,6 +127,29 @@ public final class InMemoryReplayStore implements JCustosEventReplayStore {
   }
 
   /**
+   * SC028: removes the mark and its entry in the expiry index in one
+   * synchronised step.
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public synchronized boolean forget(EventEnvelopeId envelopeId) {
+    Objects.requireNonNull(envelopeId, "envelopeId");
+    Instant expiresAt = seen.remove(envelopeId);
+    if (expiresAt == null) {
+      return false;
+    }
+    LinkedHashSet<EventEnvelopeId> ids = byExpiry.get(expiresAt);
+    if (ids != null) {
+      ids.remove(envelopeId);
+      if (ids.isEmpty()) {
+        byExpiry.remove(expiresAt);
+      }
+    }
+    return true;
+  }
+
+  /**
    * @return the current number of retained entries (test/diagnostic aid)
    */
   public synchronized int size() {

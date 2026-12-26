@@ -99,6 +99,15 @@ public final class InMemorySequenceStore implements JCustosEventSequenceStore {
     return sequences.replace(scope, reserved, EventSequence.of(reserved.value() - 1));
   }
 
+  // SC028: ConcurrentHashMap#remove(key, value) makes the compare and the removal one
+  // atomic step.
+  @Override
+  public boolean compareAndClear(TenantId tenantId, EventProducerId producerId,
+      EventSequence expectedLast) {
+    Objects.requireNonNull(expectedLast, "expectedLast");
+    return sequences.remove(key(tenantId, producerId), expectedLast);
+  }
+
   // JS-SEC-105: dropping the entry returns the scope to its fresh state.
   @Override
   public void resetSequence(TenantId tenantId, EventProducerId producerId) {

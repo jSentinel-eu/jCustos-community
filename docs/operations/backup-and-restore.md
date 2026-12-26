@@ -196,7 +196,10 @@ lock of its own directory. This is the way to check a backup without touching pr
 
 Use a backup with the release that wrote it or a later one. Opening a backup with a newer release
 may move it to that release's layout (for instance the storage layout of 00.84.00); releases
-before that cannot read it afterwards.
+before that cannot read it afterwards. The enterprise event storage changed its layout in 00.87.00
+(SC027): its first open by 00.87.00 moves the data into the new layout, and 00.86 and earlier
+cannot open it afterwards. Take a `backupTo` of every storage before such an upgrade - it is the
+only way back to the earlier release.
 
 ### What a restore takes back
 

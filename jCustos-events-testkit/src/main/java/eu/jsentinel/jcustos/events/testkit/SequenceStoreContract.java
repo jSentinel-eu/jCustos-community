@@ -70,6 +70,20 @@ public interface SequenceStoreContract {
 
   JCustosEventSequenceStore newSequenceStore();
 
+  /**
+   * Whether the store under test overrides
+   * {@link JCustosEventSequenceStore#compareAndClear} (SC028). The shipped
+   * stores do; a store that keeps the {@code default} overrides this with
+   * {@code false}, and the contract then checks that {@code compareAndClear}
+   * changes nothing.
+   *
+   * @return {@code true} when {@code compareAndClear} empties a scope
+   * @since 00.87.00
+   */
+  default boolean supportsCompareAndClear() {
+    return true;
+  }
+
   EventProducerId PRODUCER_A = EventProducerId.of("producer-a");
   EventProducerId PRODUCER_B = EventProducerId.of("producer-b");
 
@@ -272,5 +286,107 @@ public interface SequenceStoreContract {
         "after the reset the scope starts over");
     assertEquals(7, store.lastSequence(TenantId.DEFAULT, PRODUCER_B).orElseThrow().value(),
         "other scopes are untouched");
+  }
+
+  // ── SC028: the undo of a consume commit ───────────────────────
+
+  @Test
+  @DisplayName("SC028: compareAndClear returns a scope to its fresh state while it holds the expected value")
+  default void compareAndClearEmptiesTheScope() {
+    JCustosEventSequenceStore store = newSequenceStore();
+    assertTrue(store.compareAndAdvance(TenantId.DEFAULT, PRODUCER_A,
+        Optional.empty(), EventSequence.of(50)));
+    store.updateSequence(TenantId.DEFAULT, PRODUCER_B, EventSequence.of(7));
+    if (!supportsCompareAndClear()) {
+      assertFalse(store.compareAndClear(TenantId.DEFAULT, PRODUCER_A, EventSequence.of(50)),
+          "a store without compareAndClear must answer false");
+      assertEquals(50, store.lastSequence(TenantId.DEFAULT, PRODUCER_A).orElseThrow().value(),
+          "and change nothing");
+      return;
+    }
+
+    assertTrue(store.compareAndClear(TenantId.DEFAULT, PRODUCER_A, EventSequence.of(50)));
+
+    assertTrue(store.lastSequence(TenantId.DEFAULT, PRODUCER_A).isEmpty(),
+        "fresh, not 0: a validator treats a stored 0 differently from no value");
+    assertTrue(store.compareAndAdvance(TenantId.DEFAULT, PRODUCER_A,
+        Optional.empty(), EventSequence.of(50)), "the fresh-scope commit can be repeated");
+    assertEquals(7, store.lastSequence(TenantId.DEFAULT, PRODUCER_B).orElseThrow().value(),
+        "other scopes are untouched");
+  }
+
+  @Test
+  @DisplayName("SC028: compareAndClear changes nothing once the scope moved on, or when it is fresh")
+  default void compareAndClearRefusesAStaleExpectation() {
+    JCustosEventSequenceStore store = newSequenceStore();
+    assertFalse(store.compareAndClear(TenantId.DEFAULT, PRODUCER_A, EventSequence.FIRST),
+        "nothing to clear in a fresh scope");
+    store.updateSequence(TenantId.DEFAULT, PRODUCER_A, EventSequence.of(3));
+
+    assertFalse(store.compareAndClear(TenantId.DEFAULT, PRODUCER_A, EventSequence.of(2)));
+
+    assertEquals(3, store.lastSequence(TenantId.DEFAULT, PRODUCER_A).orElseThrow().value());
+  }
+
+  @Test
+  @DisplayName("SC028: compareAndAdvance back to the observed value undoes a commit on an established scope")
+  default void compareAndAdvanceBackUndoesACommit() {
+    JCustosEventSequenceStore store = newSequenceStore();
+    store.updateSequence(TenantId.DEFAULT, PRODUCER_A, EventSequence.of(5));
+    assertTrue(store.compareAndAdvance(TenantId.DEFAULT, PRODUCER_A,
+        Optional.of(EventSequence.of(5)), EventSequence.of(8)));
+
+    assertTrue(store.compareAndAdvance(TenantId.DEFAULT, PRODUCER_A,
+        Optional.of(EventSequence.of(8)), EventSequence.of(5)));
+
+    assertEquals(5, store.lastSequence(TenantId.DEFAULT, PRODUCER_A).orElseThrow().value());
+  }
+
+  @Test
+  @DisplayName("SC028: compareAndClear is atomic — of N concurrent clears and advances, the state stays consistent")
+  default void compareAndClearIsAtomicUnderContention() throws InterruptedException {
+    if (!supportsCompareAndClear()) {
+      return;
+    }
+    JCustosEventSequenceStore store = newSequenceStore();
+    int rounds = 200;
+    for (int round = 0; round < rounds; round++) {
+      store.resetSequence(TenantId.DEFAULT, PRODUCER_A);
+      assertTrue(store.compareAndAdvance(TenantId.DEFAULT, PRODUCER_A,
+          Optional.empty(), EventSequence.FIRST));
+      AtomicInteger cleared = new AtomicInteger();
+      AtomicInteger advanced = new AtomicInteger();
+      CountDownLatch start = new CountDownLatch(1);
+      Thread clear = new Thread(() -> {
+        awaitQuietly(start);
+        if (store.compareAndClear(TenantId.DEFAULT, PRODUCER_A, EventSequence.FIRST)) {
+          cleared.incrementAndGet();
+        }
+      });
+      Thread advance = new Thread(() -> {
+        awaitQuietly(start);
+        if (store.compareAndAdvance(TenantId.DEFAULT, PRODUCER_A,
+            Optional.of(EventSequence.FIRST), EventSequence.of(2))) {
+          advanced.incrementAndGet();
+        }
+      });
+      clear.start();
+      advance.start();
+      start.countDown();
+      clear.join();
+      advance.join();
+      Optional<EventSequence> last = store.lastSequence(TenantId.DEFAULT, PRODUCER_A);
+      assertEquals(1, cleared.get() + advanced.get(), "exactly one of the two may win");
+      assertEquals(cleared.get() == 1 ? Optional.empty() : Optional.of(EventSequence.of(2)), last,
+          "the state is the one the winner wrote");
+    }
+  }
+
+  private static void awaitQuietly(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 }
