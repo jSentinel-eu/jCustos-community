@@ -1014,6 +1014,44 @@ deploy.
 | `SubjectStores.configuredSubjectStore()`, `JCustosContext.configuredSubjectStore()` (new, experimental) | The store the context holds, without a `ServiceLoader` lookup and without caching. |
 | Tests | `StandaloneSubjectStoreReportTest` (pre-set, SB59 in DEVELOPMENT and STRICT, two registrations, the single registration, a login end to end, no registration in an isolated copy of jCustos) and `StandaloneJCustosBootstrapTest`. |
 
+### A logout whose listener failed is audited as incomplete and can be repeated (SL057, decision SL057-D1)
+
+| Area | Change |
+|---|---|
+| `LogoutIncomplete` (new audit event, experimental, CWE-778, CWE-390), behaviour change | `SubjectClearingLogoutService` audits a session for which at least one `LogoutListener` threw as `LogoutIncomplete` (`subjectId`, the session reference, `scope`, `failedListeners`) instead of `LogoutPerformed`. Until now every session was audited as logged out, whatever its listeners did - the revocation of a token the application issued itself, for example. A `CurrentSession` logout with a failing listener is audited the same way, with a `null` session. `AuditEventFields` projects the new field `failedListeners`. |
+| `SubjectClearingLogoutService` (CWE-390) | The registry is still cleared first, so a `StoreBackedSubjectSessionRegistry` revokes the framework session on every node without waiting for the listeners. A session a listener failed for is remembered by the service instance - at most `MAX_INCOMPLETE_SUBJECTS` (10,000) subjects, the oldest is forgotten with the rate-limited WARN `logout/incomplete-forgotten` (`INCOMPLETE_FORGOTTEN`) - and the next `AllSessionsOfSubject` logout of the subject notifies the listeners for it again; until now the registry had already forgotten it and the teardown could not be repeated through the service. The memory does not survive a restart and is not shared between nodes. A listener may therefore be called more than once for a session. |
+| `SubjectClearingLogoutService.logoutWithOutcome(SubjectId, LogoutScope)`, `LogoutOutcome` (new, experimental) | `logout(...)` runs through it. The outcome lists the session ids every listener handled, those that are incomplete, and the number of listener calls that threw. The ids are those the registry handed out; do not log them. |
+| Documentation | `LogoutListener` and `SubjectClearingLogoutService` describe the logging, the audit and the repeat; README and FEATURES list the new event. |
+| Tests | `SubjectClearingLogoutIncompleteTest`: two sessions, a listener standing for an unreachable token store that throws for one - `LogoutIncomplete` for it, `LogoutPerformed` for the other, one WARN without subject, session or exception message; a second logout reaches the listener again, a third no longer; the same over a `StoreBackedSubjectSessionRegistry`, whose record is `REVOKED` after the first call; the `CurrentSession` case and the session reference in the event. `SubjectClearingLogoutServiceTest` (ER33 case) now expects the sink failure for `LogoutIncomplete`. |
+
+### Session durations beyond the time line no longer overflow (SL058, decision SL058-D1)
+
+| Area | Change |
+|---|---|
+| `SweepingSessionStore` (CWE-190, CWE-636) | The retention of terminal records is compared without `Instant.plus`. A retention of `ChronoUnit.FOREVER.getDuration()` or `Duration.ofSeconds(Long.MAX_VALUE)` keeps `REVOKED` and `EXPIRED` records for good. Until now every read of such a record threw `ArithmeticException`; the REST and Vaadin adapters treat a throwing store as unreachable (JS-SEC-131) and skipped the revocation check for exactly the revoked sessions. Every value that worked before behaves as before. |
+| `TimeoutSessionPolicy` (CWE-190) | `evaluate` and `beforeNavigation` compare idle timeout and absolute lifetime the same way; a duration beyond the time line is a limit that is never reached. Until now every check with it threw, and the adapters refused every request. |
+| DX `.sessions(...)`, behaviour change | `.timeout(...)` and `.absoluteLifetime(...)` beyond the span from the epoch to `Instant.MAX` are refused as `sessions/invalid-timeout` (ERROR in every mode), as the message - "a positive, finite Duration" - always promised; until now only positivity was checked. |
+| Tests | `SessionDurationOverflowTest` (both sentinel values, with and without the idle opt-in, a clock ten thousand years ahead, the purge of a finite retention to the nanosecond, the comparison against the sum), `RestSweepingStoreRevocationHttpTest` (a revoked session in a store with retention `FOREVER` is answered with 401 on a fresh node over a JDK `HttpServer`, the active one is served), `SessionBootstrapTest` (both sentinel values refused, the longest finite lifetime boots). |
+
+### A revocation mark is kept for the retention counted from the revocation (SL059)
+
+| Area | Change |
+|---|---|
+| `SessionRecord.revokedAt(Instant)` (new, experimental, CWE-613) | The status `REVOKED` with `lastActivityAt` moved to the instant of the revocation when that lies later - the anchor from which `SweepingSessionStore` counts the retention. `StoreBackedSubjectSessionRegistry` and `VaadinSessionRevocation` use it in place of their own copies of that logic. |
+| `TotpRestHandler`, `WebAuthnRestHandler` (session end), incomplete fix of XR01 | Revoke through `revokedAt(now)`. Until now they saved `withStatus(REVOKED)`, which kept the instant of the login; with a retention shorter than the age of the session the first read deleted the mark, and a node that never saw the session served its token again until it expired. The demo `SessionsHandler` of `demo-jcustos-rest`, `-hardening` and `-persistence` and the `jcustos-rest` skill template do the same. |
+| `SweepingSessionStore.save`, behaviour change | A record that reaches the store as `REVOKED` or `EXPIRED` while the stored one does not have that status yet is anchored at the current instant of the store's clock, so application code that still writes `withStatus(REVOKED)` keeps its mark for the full retention. Saving a terminal record again with the status it has does not extend it. |
+| `SweepingSessionStore` constructors | A retention shorter than the absolute lifetime of a `TimeoutSessionPolicy` is logged once as WARN `sessions/terminal-retention-below-lifetime` (`RETENTION_BELOW_LIFETIME`). |
+| Tests | `RevocationRetentionAnchorTest` (retention 1 h, lifetime 8 h, revocation at T0 + 2 h through `withStatus`, `revokedAt` and the registry: the mark is read at T0 + 2 h 59 min and gone after T0 + 3 h; a second save does not extend it; the warning; a scan of every main source and skill template of the repository for `.withStatus(REVOKED)`), `RestSweepingStoreRevocationHttpTest` (the late revocation is refused with 401 on a fresh node). |
+
+### Trusted proxy ranges are accepted in canonical notation only (SL060)
+
+| Area | Change |
+|---|---|
+| `ClientAddressResolver.trustedProxies(...)`, `TrustedProxyClientAddressResolver` (CWE-348, CWE-1286), behaviour change | An entry must be canonical: IPv4 as four decimal parts without leading zeros, no port, a prefix length of 1 or more and no bit set beyond it; an IPv6 address may stand in brackets. Anything else throws `IllegalArgumentException` with the expected form (`use 172.16.0.0/12`). Until now `172.16/12` was read without an error as the public range `172.0.0.0/12` - the intended proxy was not trusted, a foreign range was - `10.0.0.7/8` silently trusted `10.0.0.0/8`, and `/0` trusted every peer to set `X-Forwarded-For`, which decides the client address for throttling, abuse detection and audit, and the adoption of `X-Request-ID`. |
+| Peer addresses and `X-Forwarded-For` entries | The parser is strict as its description always claimed: the `inet_aton` short forms (`10.1`, `127.1`, `010.0.0.1`) and a non-numeric port are no IP literal any more. A short-form `X-Forwarded-For` entry from a trusted proxy is malformed, and the peer address is used. `AddressBucket` keeps such a text as bounded text; `EndpointSecurity.isLoopbackHost("127.1")` is `false`. |
+| Diagnosis | `TrustedProxyClientAddressResolver.toString()` lists the ranges in force (`[172.16.0.0/12]`) instead of the configured texts; the REST demos and the `jcustos-rest` and `jcustos-rest-persistence` skill templates log the resolver at start-up instead of the property values. `docs/security/deployment/reverse-proxy.md` documents the notation. |
+| Tests | `AddressRangeStrictTest` (short forms, leading zeros, host bits, `/0`, ports and signs refused, messages with the canonical form, `toString` of the range in force, the strict literals, the resolver over `172.16.0.0/12`, a short-form header entry, an end-to-end run over a JDK `HttpServer` on loopback whose forwarded address keys the bucket, and `127/8` refused); `AddressRangeTest` now expects `/0` to be refused. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1128,6 +1166,8 @@ maintainer's confirmation:
 | SL024-D2 (`00d13b0f`) | Does a duplicate policy or resolver refuse the start in PRODUCTION too? | (a) Yes, in STRICT and PRODUCTION, before anything is registered; WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS |
 | SL025-D1 (`8f129a34`) | Do the `SubjectPredicates` match the hierarchy and wildcards, in `denyIf` too? | (a) Yes; `hasRoleExactly` and `hasPermissionExactly` keep the literal comparison |
 | SL172-D1 (`bf37f6ad`) | How does the standalone bootstrap report the subject store without `.subjectStore(...)`? | (a) The store in force as `pre-set` or `spi-registered`; `missing-subject-store` and `ambiguous-subject-store` as ERROR in every mode |
+| SL057-D1 (`a59df511`) | How is a logout whose listener failed audited, and how can it be repeated? | (a) The new event `LogoutIncomplete` and a bounded memory in the service; the registry is still cleared first |
+| SL058-D1 (`aa2b6140`) | How are durations beyond the time line, such as `ChronoUnit.FOREVER`, handled? | (a) Core compares without overflow, such a value never ends; the DX bootstrap refuses it as `sessions/invalid-timeout` |
 
 ## Upgrading
 
@@ -2014,3 +2054,27 @@ deploying, check:
   `SubjectStore` registrations (for example `jCustos-standalone` and `jCustos-vaadin`) is
   reported as `ambiguous-subject-store` and refuses a STRICT start: pass the store to
   `.subjectStore(...)` or remove one registration.
+- **A logout whose listener failed is audited as `LogoutIncomplete` (SL057), behaviour change
+  and new `AuditEvent` variant.** `SubjectClearingLogoutService` no longer audits such a session
+  as `LogoutPerformed`. Evaluations that count `LogoutPerformed` as a completed teardown now see
+  the failures separately; alert on `LogoutIncomplete`. An exhaustive `switch` over `AuditEvent`
+  needs a case for `LogoutIncomplete`. A listener can be called again for a session on the next
+  logout of all sessions of the subject: make it idempotent.
+- **`.sessions(...)` refuses durations beyond the time line (SL058), behaviour change.**
+  `.timeout(ChronoUnit.FOREVER.getDuration())` or `.absoluteLifetime(Duration.ofSeconds(Long.MAX_VALUE))`
+  is an ERROR (`sessions/invalid-timeout`) in every mode and refuses the start. Such a value made
+  every session check throw until now; choose a finite lifetime.
+- **Terminal session records are anchored at the revocation (SL059), behaviour change.**
+  `SweepingSessionStore.save` moves `lastActivityAt` of a record that turns `REVOKED` or
+  `EXPIRED` to the current instant, and the shipped revocations use `SessionRecord.revokedAt`;
+  such records are kept up to one retention longer than before. Code that revokes by status
+  should call `record.revokedAt(now)` instead of `record.withStatus(SessionStatus.REVOKED)`. Keep
+  the retention at least as long as the absolute session lifetime; a shorter one is logged as
+  `sessions/terminal-retention-below-lifetime`.
+- **Trusted proxies in canonical notation only (SL060), behaviour change, fail closed.** Entries
+  such as `172.16/12`, `192.168/16`, `10/8`, `010.0.0.0/8`, `10.0.0.7/8`, `10.0.0.1:80` or a
+  prefix of `/0` now throw `IllegalArgumentException` when the resolver is built, so the
+  application does not start. Write `172.16.0.0/12`, `192.168.0.0/16`, `10.0.0.0/8`, or the
+  single address. These entries never meant what they said: the short forms were read as
+  public ranges. Peer addresses and `X-Forwarded-For` entries in short form are no longer IP
+  literals; a trusted proxy that writes such entries yields its own address as the client.

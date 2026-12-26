@@ -33,6 +33,8 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -208,6 +210,52 @@ class SessionBootstrapTest {
         "the store is listed among the registered services, got: " + runtime.services());
     assertTrue(JCustosServiceResolver.findSessionPolicy().isPresent(),
         "REST still wires SessionPolicy/JCustosVersion/SubjectIdResolver");
+  }
+
+  @Test
+  @DisplayName("SL058: a lifetime or timeout beyond the time line is refused as sessions/invalid-timeout")
+  void durationBeyondTheTimeLineIsRefused() {
+    for (Duration endless : List.of(ChronoUnit.FOREVER.getDuration(),
+        Duration.ofSeconds(Long.MAX_VALUE))) {
+      JCustosBootstrapException lifetime = assertThrows(JCustosBootstrapException.class,
+          () -> new VaadinTestBootstrap()
+              .mode(JCustosBootstrapMode.STRICT)
+              .sessions(s -> s.storeBacked(new InMemorySessionStore()).absoluteLifetime(endless))
+              .install(), endless.toString());
+      assertTrue(lifetime.warnings().stream()
+          .anyMatch(w -> "sessions/invalid-timeout".equals(w.code())
+              && w.message().contains("finite")), lifetime.warnings().toString());
+      JCustosServiceResolver.resetAll();
+      JCustosBootstrapException idle = assertThrows(JCustosBootstrapException.class,
+          () -> new VaadinTestBootstrap()
+              .mode(JCustosBootstrapMode.STRICT)
+              .sessions(s -> s.storeBacked(new InMemorySessionStore()).timeout(endless))
+              .install(), endless.toString());
+      assertTrue(idle.warnings().stream()
+          .anyMatch(w -> "sessions/invalid-timeout".equals(w.code())), idle.warnings().toString());
+      JCustosServiceResolver.resetAll();
+      // gate EEEE: an ERROR in the default mode as well, and no policy is built from it
+      JCustosRuntime lenient = new VaadinTestBootstrap()
+          .sessions(s -> s.storeBacked(new InMemorySessionStore()).absoluteLifetime(endless))
+          .install();
+      assertTrue(lenient.warnings().stream()
+          .anyMatch(w -> "sessions/invalid-timeout".equals(w.code())
+              && w.severity() == Severity.ERROR), lenient.warnings().toString());
+      JCustosServiceResolver.resetAll();
+    }
+  }
+
+  @Test
+  @DisplayName("SL058: the longest finite lifetime boots and its policy decides without overflowing")
+  void longestFiniteLifetimeBoots() {
+    Duration longest = Duration.between(Instant.EPOCH, Instant.MAX);
+    new VaadinTestBootstrap()
+        .sessions(s -> s.storeBacked(new InMemorySessionStore()).absoluteLifetime(longest))
+        .install();
+    SessionPolicy<?> policy = JCustosServiceResolver.findSessionPolicy().orElseThrow();
+    Instant now = Instant.now();
+    assertInstanceOf(eu.jsentinel.jcustos.session.SessionPolicyDecision.Active.class,
+        policy.evaluate(new eu.jsentinel.jcustos.session.SessionMetadata("alice", now, now)));
   }
 
   // ── adapter test doubles ─────────────────────────────────────────

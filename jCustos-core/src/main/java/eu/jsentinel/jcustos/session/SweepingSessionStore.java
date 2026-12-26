@@ -58,7 +58,10 @@ import java.util.function.Supplier;
  *       {@link SessionRecord#lastActivityAt()} lies further back than the
  *       retention window is deleted and dropped from the result — the
  *       {@code lastActivityAt} of a terminal record no longer advances, so
- *       it anchors the retention clock.</li>
+ *       it anchors the retention clock. A revocation sets it to the instant of
+ *       the revocation ({@link SessionRecord#revokedAt(Instant)}), and
+ *       {@link #save(SessionRecord)} does the same for a record that turns
+ *       terminal now (SL059).</li>
  * </ul>
  *
  * <p><strong>The idle timeout is not swept by default (SB71, CWE-684).</strong>
@@ -101,6 +104,15 @@ public final class SweepingSessionStore implements SessionStore {
   /** Default retention for terminal records: 30 days. */
   public static final Duration DEFAULT_TERMINAL_RETENTION = Duration.ofDays(30);
 
+  /**
+   * Key of the warning logged when the store is built with a terminal retention shorter than
+   * the absolute lifetime of its {@link TimeoutSessionPolicy} (SL059, CWE-613).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String RETENTION_BELOW_LIFETIME = "sessions/terminal-retention-below-lifetime";
+
   private final SessionStore delegate;
   private final SessionPolicy<?> policy;
   private final Duration terminalRetention;
@@ -132,7 +144,13 @@ public final class SweepingSessionStore implements SessionStore {
    * @param policy            the lifetime policy consulted per record; must not be {@code null}
    * @param terminalRetention how long a terminal (EXPIRED/REVOKED) record is
    *                          kept for audit queries before the sweep deletes
-   *                          it; must be positive
+   *                          it; must be positive. A value beyond the time line,
+   *                          such as {@code ChronoUnit.FOREVER.getDuration()},
+   *                          keeps terminal records for good (SL058; until
+   *                          00.87.00 every read of such a record threw). A value
+   *                          shorter than the absolute lifetime of a
+   *                          {@link TimeoutSessionPolicy} is logged as the warning
+   *                          {@value #RETENTION_BELOW_LIFETIME} (SL059)
    * @param clock             time source — fixed clocks make testing deterministic
    * @param auditService      audit sink, or {@code null} to resolve from
    *                          {@link JCustosServiceResolver} on each event
@@ -159,6 +177,7 @@ public final class SweepingSessionStore implements SessionStore {
       throw new IllegalArgumentException("terminalRetention must be positive");
     }
     this.terminalRetention = terminalRetention;
+    warnIfRetentionBelowLifetime(policy, terminalRetention);
     this.clock = Objects.requireNonNull(clock, "clock");
     this.auditService = auditService;
     this.recordIdleExpiry = recordIdleExpiry;
@@ -199,9 +218,56 @@ public final class SweepingSessionStore implements SessionStore {
     return new SweepingSessionStore(delegate, policy, terminalRetention, clock, auditService, true);
   }
 
+  /**
+   * Saves the record; a terminal one is anchored first (SL059, CWE-613).
+   *
+   * <p>The retention of a terminal record runs from its {@link SessionRecord#lastActivityAt()}.
+   * When a record reaches the store as {@link SessionStatus#REVOKED} or
+   * {@link SessionStatus#EXPIRED} and the stored record does not have that status yet - a
+   * revocation, or an expiry, happening now - its {@code lastActivityAt} is moved to the
+   * current instant of the clock if that lies later, as {@link SessionRecord#revokedAt(Instant)}
+   * does. Until 00.87.00 the record was passed on unchanged: a revocation written with
+   * {@code withStatus(REVOKED)} kept the login instant, and a retention shorter than the age
+   * of the session deleted the {@code REVOKED} mark on the next read, so a node that never saw
+   * the session served it again. A terminal record saved again with the status it already has
+   * is passed on unchanged and does not extend its retention.
+   *
+   * @param session the record to save; must not be {@code null}
+   */
   @Override
   public void save(SessionRecord session) {
-    delegate.save(session);
+    delegate.save(anchored(Objects.requireNonNull(session, "session")));
+  }
+
+  private SessionRecord anchored(SessionRecord record) {
+    if (record.status() == SessionStatus.ACTIVE) {
+      return record;
+    }
+    Instant now = Instant.now(clock);
+    if (!now.isAfter(record.lastActivityAt())) {
+      return record;
+    }
+    boolean alreadyTerminal = delegate.findById(record.sessionId())
+        .map(stored -> stored.status() == record.status())
+        .orElse(false);
+    return alreadyTerminal ? record : record.withLastActivityAt(now);
+  }
+
+  /**
+   * SL059 (CWE-613): a revocation by status lasts only as long as the retention. A retention
+   * shorter than the absolute lifetime lets a revoked session outlive its mark, so a node that
+   * never saw it serves it again. Logged once, when the store is built.
+   */
+  private static void warnIfRetentionBelowLifetime(SessionPolicy<?> policy, Duration retention) {
+    if (policy instanceof TimeoutSessionPolicy<?> timeout
+        && retention.compareTo(timeout.config().absoluteLifetime()) < 0) {
+      HasLogger.staticLogger().warn("{}: SweepingSessionStore keeps REVOKED and EXPIRED records for"
+              + " {} only, but sessions live up to {}; a session revoked by status can outlive its"
+              + " mark, and a node that never saw it serves it again unless"
+              + " RestSessionRevocation.requireRecord(true) is set. Keep the retention at least as"
+              + " long as the absolute lifetime", RETENTION_BELOW_LIFETIME, retention,
+          timeout.config().absoluteLifetime());
+    }
   }
 
   @Override
@@ -269,7 +335,9 @@ public final class SweepingSessionStore implements SessionStore {
     }
     // terminal record — purge once the retention window has passed; the
     // lastActivityAt of a terminal record no longer advances.
-    if (now.isAfter(record.lastActivityAt().plus(terminalRetention))) {
+    // SL058 (CWE-190, CWE-636): no Instant.plus - a retention beyond the time line, such as
+    // ChronoUnit.FOREVER, keeps the record instead of failing every read of it.
+    if (SessionDurations.elapsedBeyond(record.lastActivityAt(), now, terminalRetention)) {
       delegate.delete(record.sessionId());
       return Optional.empty();
     }

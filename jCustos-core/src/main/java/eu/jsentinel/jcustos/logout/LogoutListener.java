@@ -25,6 +25,13 @@ package eu.jsentinel.jcustos.logout;
  * know about, such as revoking tokens an application issued itself. Listeners must not throw — the
  * {@link LogoutService} will swallow any exception so a misbehaving
  * listener cannot block the logout flow.
+ *
+ * <p>A listener that throws is not silent, though (ER33, SL057): {@link SubjectClearingLogoutService}
+ * logs the warning {@value SubjectClearingLogoutService#LISTENER_FAILED}, audits the session as
+ * {@link eu.jsentinel.jcustos.audit.LogoutIncomplete LogoutIncomplete} instead of
+ * {@link eu.jsentinel.jcustos.audit.LogoutPerformed LogoutPerformed}, and notifies the listeners
+ * for the session again on the next logout of all sessions of the subject. A listener may
+ * therefore be called more than once for a session and should be idempotent.
  */
 @FunctionalInterface
 public interface LogoutListener {

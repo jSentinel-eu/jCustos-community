@@ -66,6 +66,18 @@ JCustosServiceResolver.setClientAddressResolver(
     ClientAddressResolver.trustedProxies("10.0.0.0/8"));
 ```
 
+**Write every entry in canonical notation (since 00.87.00, SL060).** IPv4 is four
+decimal parts without leading zeros: `172.16.0.0/12`, `192.168.0.0/16`,
+`10.0.0.0/8` - not the short forms `172.16/12`, `192.168/16` or `10/8` that pf,
+`ip` or Apache accept. No port, a prefix length of at least 1 and no bit set
+beyond the prefix (`10.0.0.7/8` is refused; write `10.0.0.0/8` for the range or
+`10.0.0.7` for the host). Any other entry throws `IllegalArgumentException` when
+the resolver is built, so the application does not start. Until 00.87.00 a short
+form was read without an error as another, public range - `172.16/12` as
+`172.0.0.0/12` - host bits were dropped and `/0` trusted every peer. The
+resolver's `toString()` lists the ranges in force; log it at start-up rather
+than the configured texts.
+
 **Precondition: every trusted proxy must append the peer it saw to
 `X-Forwarded-For` or overwrite the header.** A header that a trusted proxy
 passes on unchanged is chosen by the client: the resolver reads the rightmost

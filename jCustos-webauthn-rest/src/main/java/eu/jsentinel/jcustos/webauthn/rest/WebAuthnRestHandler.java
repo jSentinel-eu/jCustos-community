@@ -75,7 +75,6 @@ import eu.jsentinel.jcustos.rest.RestSessionRevocation;
 import eu.jsentinel.jcustos.rest.RestSubjectResolver;
 import eu.jsentinel.jcustos.rest.RestThrottleResponses;
 import eu.jsentinel.jcustos.session.SessionId;
-import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.util.json.BoundedJson;
 import eu.jsentinel.jcustos.webauthn.FreshProofCheck;
@@ -1290,8 +1289,10 @@ public final class WebAuthnRestHandler implements RestHandler, HasLogger {
       return;
     }
     try {
+      // SL059 (CWE-613): revokedAt anchors the retention of the REVOKED mark at the revocation;
+      // withStatus kept the login instant, and a short retention purged the mark at once.
       store.get().findById(session).ifPresent(
-          record -> store.get().save(record.withStatus(SessionStatus.REVOKED)));
+          record -> store.get().save(record.revokedAt(Instant.now())));
     } catch (RuntimeException storeFailure) {
       logger().warn("webauthn/session-end: the session could not be revoked ({})",
           storeFailure.getClass().getName());

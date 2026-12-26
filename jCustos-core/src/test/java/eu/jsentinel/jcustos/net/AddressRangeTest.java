@@ -44,7 +44,8 @@ class AddressRangeTest {
     assertTrue(slash20.contains(ip("192.168.31.255")));
     assertFalse(slash20.contains(ip("192.168.32.0")));
 
-    assertTrue(AddressRange.parse("0.0.0.0/0").contains(ip("203.0.113.5")));
+    // SL060: /0 trusted every peer and is refused since 00.87.00 - see AddressRangeStrictTest
+    assertThrows(IllegalArgumentException.class, () -> AddressRange.parse("0.0.0.0/0"));
     assertTrue(AddressRange.parse("127.0.0.1").contains(ip("127.0.0.1")));
     assertFalse(AddressRange.parse("127.0.0.1").contains(ip("127.0.0.2")));
   }

@@ -112,7 +112,13 @@ public record SessionRecord(
   /**
    * Returns a copy with {@link #status()} updated to {@code newStatus}.
    * Use this to transition an {@link SessionStatus#ACTIVE} session to
-   * {@link SessionStatus#EXPIRED} or {@link SessionStatus#REVOKED}.
+   * {@link SessionStatus#EXPIRED}; {@link #lastActivityAt()} is kept as it is.
+   *
+   * <p><strong>To revoke a session use {@link #revokedAt(Instant)} (SL059, CWE-613).</strong>
+   * The retention of a terminal record is measured from its {@code lastActivityAt}, which no
+   * adapter advances while the session is in use; a record revoked with this method keeps the
+   * instant of the login, so a short retention removes the {@code REVOKED} mark at once and a
+   * node that never saw the session serves it again.
    *
    * @param newStatus new lifecycle state; non-null
    * @return new {@code SessionRecord}; receiver unchanged
@@ -122,6 +128,29 @@ public record SessionRecord(
         sessionId, subjectId, tenant,
         createdAt, lastActivityAt,
         securityVersionAtLogin, newStatus);
+  }
+
+  /**
+   * Returns a copy with the status {@link SessionStatus#REVOKED} whose
+   * {@link #lastActivityAt()} is moved to {@code at} when that lies later - the anchor of the
+   * retention of the terminal record (SL059, XR01, JS-SEC-131, CWE-613).
+   *
+   * <p>The retention sweep of {@link SweepingSessionStore} and the retirement of the Eclipse
+   * Store session store measure how long a terminal record is kept from its
+   * {@code lastActivityAt}. No adapter advances that instant while the session is in use, so
+   * without the move it still holds the login, and a retention shorter than the age of the
+   * session removed the {@code REVOKED} mark on the next read. Every revocation by status in
+   * jCustos goes through this method; use it instead of {@code withStatus(REVOKED)}.
+   *
+   * @param at the instant of the revocation; non-null
+   * @return new {@code SessionRecord}; receiver unchanged
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public SessionRecord revokedAt(Instant at) {
+    requireNonNull(at, "at must not be null");
+    SessionRecord revoked = withStatus(SessionStatus.REVOKED);
+    return at.isAfter(revoked.lastActivityAt()) ? revoked.withLastActivityAt(at) : revoked;
   }
 
   /**

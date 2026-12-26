@@ -70,6 +70,7 @@ class AuditEventFieldsTest {
         new LoginSucceeded(T0, ALICE, "127.0.0.1", "sid-1"),
         new LoginFailed(T0, ALICE, "127.0.0.1", "bad-credentials"),
         new LogoutPerformed(T0, ALICE, "sid-1", LogoutScope.CurrentSession),
+        new LogoutIncomplete(T0, ALICE, "sid-1", LogoutScope.AllSessionsOfSubject, 2),
         new AccessGranted(T0, ALICE, "/admin"),
         new AccessDenied(T0, ALICE, "/admin", "no-role"),
         new ActionDenied(T0, ALICE, "delete-account"),

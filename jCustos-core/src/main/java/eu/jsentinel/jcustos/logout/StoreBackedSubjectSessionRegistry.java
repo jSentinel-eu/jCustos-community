@@ -273,8 +273,7 @@ public final class StoreBackedSubjectSessionRegistry implements SubjectSessionRe
    * {@code now} when that lies later, the anchor of the retention of terminal records.
    */
   private static SessionRecord revoked(SessionRecord record, java.time.Instant now) {
-    SessionRecord terminal = record.withStatus(SessionStatus.REVOKED);
-    return now.isAfter(terminal.lastActivityAt()) ? terminal.withLastActivityAt(now) : terminal;
+    return record.revokedAt(now);
   }
 
   private static SessionId sessionIdFrom(String sessionId) {

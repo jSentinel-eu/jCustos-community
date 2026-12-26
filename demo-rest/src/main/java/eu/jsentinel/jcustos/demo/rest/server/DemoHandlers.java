@@ -1761,6 +1761,12 @@ public final class DemoHandlers {
         map.put("sessionId", e.sessionId());
         map.put("scope", e.scope().name());
       }
+      case eu.jsentinel.jcustos.audit.LogoutIncomplete e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("sessionId", e.sessionId());
+        map.put("scope", e.scope().name());
+        map.put("failedListeners", e.failedListeners());
+      }
       case eu.jsentinel.jcustos.audit.AccessGranted e -> {
         map.put("subjectId", e.subjectId());
         map.put("route", e.route());

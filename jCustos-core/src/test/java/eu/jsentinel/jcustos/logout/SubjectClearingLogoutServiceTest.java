@@ -247,7 +247,8 @@ class SubjectClearingLogoutServiceTest {
 
     assertEquals(1, after.invocations.size(), "the logout went on after both failures");
     String stderr = captured.stderr();
-    AuditSinkFailureProbe.assertOneSinkFailure(stderr, "LogoutPerformed",
+    // SL057: a session a listener failed for is audited as LogoutIncomplete
+    AuditSinkFailureProbe.assertOneSinkFailure(stderr, "LogoutIncomplete",
         "SubjectClearingLogoutService", "alice-er33", "sess-er33");
     List<String> listenerLines = AuditSinkFailureProbe.linesWith(
         stderr, SubjectClearingLogoutService.LISTENER_FAILED);

@@ -694,7 +694,7 @@ public final class DemoRestServer {
     JCustosServiceResolver.setClientAddressResolver(resolver);
     HasLogger.staticLogger().info("Trusting X-Forwarded-For from {} (-D{}); requests from "
         + "these peers are counted and audited under the address they forward",
-        peers, TRUSTED_PROXIES_PROPERTY);
+        resolver, TRUSTED_PROXIES_PROPERTY);
   }
 
   private static boolean clientAddressResolverRegistered() {

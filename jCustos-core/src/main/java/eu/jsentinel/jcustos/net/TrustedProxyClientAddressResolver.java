@@ -67,6 +67,8 @@ public final class TrustedProxyClientAddressResolver implements ClientAddressRes
   /**
    * @param trustedPeers proxy addresses or CIDR ranges; at least one
    * @throws IllegalArgumentException when empty or when an entry is not an IP literal or CIDR range
+   *                                  in canonical notation, has the prefix length 0 or host bits
+   *                                  beyond its prefix (SL060)
    */
   public TrustedProxyClientAddressResolver(Collection<String> trustedPeers) {
     Objects.requireNonNull(trustedPeers, "trustedPeers");

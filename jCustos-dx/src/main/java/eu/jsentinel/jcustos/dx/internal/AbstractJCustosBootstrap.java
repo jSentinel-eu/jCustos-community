@@ -91,6 +91,7 @@ import eu.jsentinel.jcustos.dx.runtime.Severity;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -1613,8 +1614,17 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
     return true;
   }
 
+  /**
+   * SL058 (CWE-190): the longest session duration {@code .sessions(...)} accepts - the span from
+   * the epoch to {@link Instant#MAX}. A longer one, such as
+   * {@code ChronoUnit.FOREVER.getDuration()}, is no finite limit: added to an instant it overflows.
+   */
+  private static final Duration MAX_SESSION_DURATION =
+      Duration.between(Instant.EPOCH, Instant.MAX);
+
+  /** Positive and finite (SL058): until 00.87.00 the promised finiteness was not checked. */
   private static boolean isValidDuration(Duration d) {
-    return d != null && !d.isNegative() && !d.isZero();
+    return d != null && !d.isNegative() && !d.isZero() && d.compareTo(MAX_SESSION_DURATION) <= 0;
   }
 
   private static SessionPolicy<?> buildTimeoutSessionPolicy(SessionState session) {

@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.logout;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.LogoutIncomplete;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.RateLimitedWarning;
@@ -30,8 +31,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -53,6 +59,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link SafeAuditPublisher} as {@code audit/sink-failure} (ER33, CWE-778).
  * A listener that throws may not have ended the session it was told about.
  *
+ * <p><strong>A failed listener is not audited as a logout (SL057, CWE-778, CWE-390).</strong>
+ * Since 00.87.00 a session for which at least one listener threw is audited as
+ * {@link LogoutIncomplete}, not as {@link LogoutPerformed}; until then every session was
+ * audited as logged out, whatever its listeners did. The registry is still cleared first, so a
+ * {@link StoreBackedSubjectSessionRegistry} revokes the framework session on every node without
+ * waiting for the listeners. The service remembers such a session (at most
+ * {@value #MAX_INCOMPLETE_SUBJECTS} subjects per service instance, the oldest is forgotten with
+ * the warning {@value #INCOMPLETE_FORGOTTEN}), and the next
+ * {@link LogoutScope#AllSessionsOfSubject} logout of the subject notifies the listeners for it
+ * again - until 00.87.00 the registry had already forgotten it and the teardown could not be
+ * repeated. The memory is local to the instance: it does not survive a restart and is not
+ * shared between nodes. {@link #logoutWithOutcome(SubjectId, LogoutScope)} tells the caller
+ * which sessions were ended and which are incomplete.
+ *
  * <p><strong>This class ends no session itself (SB26, CWE-613, CWE-778).</strong> For
  * {@link LogoutScope#AllSessionsOfSubject} it only clears the registry and notifies the
  * listeners; whether a session really ends depends on them, or on a registry whose
@@ -64,7 +84,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * notified once with {@code null}, and a warning with the key
  * {@value #ALL_SESSIONS_WITHOUT_REGISTRY} is logged once per service instance. A
  * {@link LogoutScope#CurrentSession} logout is unchanged: one notification and one
- * {@code LogoutPerformed} with {@code null}. In a Vaadin application use
+ * {@code LogoutPerformed} with {@code null} ({@code LogoutIncomplete} when a listener throws,
+ * SL057). In a Vaadin application use
  * {@code VaadinLogoutService}, which ends the sessions of the subject itself.
  *
  * @param <U> subject type (only used when scope is CurrentSession,
@@ -88,6 +109,24 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
   @ExperimentalJCustosApi
   public static final String LISTENER_FAILED = "logout/listener-failed";
 
+  /**
+   * Key of the warning logged when the memory of incomplete logouts is full and the oldest
+   * subject is forgotten (SL057).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String INCOMPLETE_FORGOTTEN = "logout/incomplete-forgotten";
+
+  /**
+   * Upper bound of subjects whose incomplete sessions one service instance remembers for a
+   * repeated logout (SL057, CWE-770).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_INCOMPLETE_SUBJECTS = 10_000;
+
   private final SubjectStore subjectStore;
   private final Class<U> subjectType;
   private final SubjectSessionRegistry registry;
@@ -101,6 +140,13 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
    * listener must not write one line per listener, session and logout.
    */
   private final RateLimitedWarning listenerWarnings =
+      new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
+  /**
+   * SL057: sessions a listener failed for, per subject, in insertion order; guarded by itself.
+   * The next logout of all sessions of the subject notifies the listeners for them again.
+   */
+  private final Map<SubjectId, Set<String>> incomplete = new LinkedHashMap<>();
+  private final RateLimitedWarning forgottenWarnings =
       new RateLimitedWarning(SafeAuditPublisher.WARNING_INTERVAL);
 
   /**
@@ -143,12 +189,35 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
 
   @Override
   public void logout(SubjectId subjectId, LogoutScope scope) {
+    logoutWithOutcome(subjectId, scope);
+  }
+
+  /**
+   * Performs the logout like {@link #logout(SubjectId, LogoutScope)} and reports which
+   * sessions every listener handled and which are incomplete (SL057).
+   *
+   * <p>For {@link LogoutScope#AllSessionsOfSubject} the targeted sessions are those
+   * {@link SubjectSessionRegistry#clearAll(SubjectId)} returns, followed by those an earlier
+   * logout of the subject through this instance left incomplete. A session is audited as
+   * {@link LogoutPerformed} when every listener returned normally for it, otherwise as
+   * {@link LogoutIncomplete}, and is then remembered for the next such logout. Listener
+   * exceptions never reach the caller.
+   *
+   * @param subjectId subject to log out; non-{@code null}
+   * @param scope     scope of the logout; non-{@code null}
+   * @return the outcome; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public LogoutOutcome logoutWithOutcome(SubjectId subjectId, LogoutScope scope) {
     Objects.requireNonNull(subjectId, "subjectId");
     Objects.requireNonNull(scope, "scope");
 
+    // SL057: the registry is cleared first, so a store-backed registry revokes the framework
+    // session at once; the sessions a listener failed for earlier are targeted again.
     Collection<String> targetedSessions = switch (scope) {
       case CurrentSession -> currentSession();
-      case AllSessionsOfSubject -> registry.clearAll(subjectId);
+      case AllSessionsOfSubject -> withIncomplete(subjectId, registry.clearAll(subjectId));
     };
 
     // Clear the subject from the local SubjectStore — only meaningful
@@ -159,18 +228,29 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
 
     // Fan-out and audit one event per session. For CurrentSession
     // without a known session id, fire once with null.
+    List<String> ended = new ArrayList<>();
+    List<String> failed = new ArrayList<>();
+    int listenerFailures = 0;
     if (targetedSessions.isEmpty() && scope == LogoutScope.AllSessionsOfSubject) {
       // SB26 (CWE-613, CWE-778): nothing was logged out, so nothing is audited. Until 00.84.30
       // a LogoutPerformed with a null session claimed that every session had ended.
-      notifyListeners(subjectId, null, scope);
+      listenerFailures = notifyListeners(subjectId, null, scope);
       reportEmptyLogout();
     } else if (targetedSessions.isEmpty()) {
-      fanOut(subjectId, null, scope);
+      listenerFailures = fanOut(subjectId, null, scope);
     } else {
       for (String sessionId : targetedSessions) {
-        fanOut(subjectId, sessionId, scope);
+        int failures = fanOut(subjectId, sessionId, scope);
+        listenerFailures += failures;
+        if (failures == 0) {
+          ended.add(sessionId);
+        } else {
+          failed.add(sessionId);
+          rememberIncomplete(subjectId, sessionId);
+        }
       }
     }
+    return new LogoutOutcome(ended, failed, listenerFailures);
   }
 
   private static Collection<String> currentSession() {
@@ -181,16 +261,55 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
     return new ArrayList<>();
   }
 
-  private void fanOut(SubjectId subjectId, String sessionId, LogoutScope scope) {
-    notifyListeners(subjectId, sessionId, scope);
-    audit(subjectId, sessionId, scope);
+  /** The cleared sessions, then those an earlier logout left incomplete, each once. */
+  private Collection<String> withIncomplete(SubjectId subjectId, Collection<String> cleared) {
+    Set<String> earlier;
+    synchronized (incomplete) {
+      earlier = incomplete.remove(subjectId);
+    }
+    if (earlier == null) {
+      return cleared;
+    }
+    Set<String> targeted = new LinkedHashSet<>(cleared);
+    targeted.addAll(earlier);
+    return targeted;
   }
 
-  private void notifyListeners(SubjectId subjectId, String sessionId, LogoutScope scope) {
+  /** SL057 (CWE-770): bounded by subjects; the oldest is forgotten, with a rate-limited WARN. */
+  private void rememberIncomplete(SubjectId subjectId, String sessionId) {
+    boolean forgotten = false;
+    synchronized (incomplete) {
+      if (!incomplete.containsKey(subjectId) && incomplete.size() >= MAX_INCOMPLETE_SUBJECTS) {
+        Iterator<SubjectId> oldest = incomplete.keySet().iterator();
+        oldest.next();
+        oldest.remove();
+        forgotten = true;
+      }
+      incomplete.computeIfAbsent(subjectId, key -> new LinkedHashSet<>()).add(sessionId);
+    }
+    if (forgotten) {
+      // no subject id and no session id - both are personal data, the latter a credential
+      forgottenWarnings.occurred(count -> HasLogger.staticLogger().warn("{}: {} subjects with an"
+              + " incomplete logout are remembered; the oldest was forgotten, a repeated logout"
+              + " of all its sessions no longer reaches its listeners ({} subject(s) forgotten so"
+              + " far)", INCOMPLETE_FORGOTTEN, MAX_INCOMPLETE_SUBJECTS, count));
+    }
+  }
+
+  /** Notifies the listeners and audits the result; returns the number of listeners that threw. */
+  private int fanOut(SubjectId subjectId, String sessionId, LogoutScope scope) {
+    int failures = notifyListeners(subjectId, sessionId, scope);
+    audit(subjectId, sessionId, scope, failures);
+    return failures;
+  }
+
+  private int notifyListeners(SubjectId subjectId, String sessionId, LogoutScope scope) {
+    int failures = 0;
     for (LogoutListener listener : listeners) {
       try {
         listener.onLogout(subjectId, sessionId, scope);
       } catch (RuntimeException listenerFailure) {
+        failures++;
         // never block the logout because a listener threw - but say so (ER33). SB26: no
         // subject id, and no exception message, which may carry it.
         listenerWarnings.occurred(failed -> HasLogger.staticLogger().warn("{}: LogoutListener {}"
@@ -199,6 +318,7 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
             listener.getClass().getName(), scope, failed, listenerFailure.getClass().getName()));
       }
     }
+    return failures;
   }
 
   /** SB26: once per instance, without the subject id - it is personal data. */
@@ -211,12 +331,20 @@ public final class SubjectClearingLogoutService<U> implements LogoutService {
     }
   }
 
-  private void audit(SubjectId subjectId, String sessionId, LogoutScope scope) {
+  private void audit(SubjectId subjectId, String sessionId, LogoutScope scope, int failures) {
     // JS-SEC-117 (CWE-532): listeners need the session id to end the session; the audit
     // event gets its reference only. Never block the logout because the audit sink failed;
     // SafeAuditPublisher reports it (ER33). A null audit service resolves the registered one.
-    audit.publish(auditService, () -> new LogoutPerformed(
-        Instant.now(Clock.systemUTC()), subjectId.value(), SessionRef.ofNullable(sessionId), scope));
+    // SL057 (CWE-778): a session a listener failed for is not audited as logged out.
+    Instant now = Instant.now(Clock.systemUTC());
+    String sessionRef = SessionRef.ofNullable(sessionId);
+    if (failures == 0) {
+      audit.publish(auditService,
+          () -> new LogoutPerformed(now, subjectId.value(), sessionRef, scope));
+    } else {
+      audit.publish(auditService,
+          () -> new LogoutIncomplete(now, subjectId.value(), sessionRef, scope, failures));
+    }
   }
 
   @Override

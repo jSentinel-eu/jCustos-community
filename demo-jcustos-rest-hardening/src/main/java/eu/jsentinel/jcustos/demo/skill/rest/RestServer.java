@@ -303,7 +303,8 @@ public final class RestServer implements HasLogger {
     }
     // fail closed: an invalid entry throws here, never a silent fallback to remoteAddress()
     ClientAddressResolver trusted = ClientAddressResolver.trustedProxies(peers);
-    HasLogger.staticLogger().info("Trusting X-Forwarded-For from {} (-D{})", peers,
+    // SL060: the resolver lists the ranges it really trusts, in canonical form
+    HasLogger.staticLogger().info("Trusting X-Forwarded-For from {} (-D{})", trusted,
         TRUSTED_PROXIES_PROPERTY);
     return trusted;
   }

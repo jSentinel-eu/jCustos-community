@@ -97,6 +97,11 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
    * @param loginRoute              route used for the {@code Invalidate}
    *                                decision in the {@code beforeNavigation}
    *                                context (ignored after login rotation)
+    *
+   * <p>Both durations must be positive. Since 00.87.00 (SL058, CWE-190) a duration beyond the
+   * time line, such as {@code ChronoUnit.FOREVER.getDuration()}, is a limit that is never
+   * reached; until then every check with it threw {@link ArithmeticException}. The DX bootstrap
+   * refuses such a duration in {@code .sessions(...)} as {@code sessions/invalid-timeout}.
    */
   public record Config(
       Duration idleTimeout,
@@ -173,6 +178,11 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
     this.auditService = auditService;
   }
 
+  /** The thresholds, for the retention check of {@link SweepingSessionStore} (SL059). */
+  Config config() {
+    return config;
+  }
+
   @Override
   public SessionDecision onLogin(SessionContext<U> context) {
     Instant at = Instant.now(clock);
@@ -190,12 +200,12 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
 
-    if (now.isAfter(context.createdAt().plus(config.absoluteLifetime()))) {
+    if (SessionDurations.elapsedBeyond(context.createdAt(), now, config.absoluteLifetime())) {
       publishExpired(context, SessionExpired.REASON_ABSOLUTE_LIFETIME);
       return new SessionDecision.Invalidate("Session lifetime exceeded", config.loginRoute());
     }
     Instant lastActivity = context.lastActivity() == null ? context.createdAt() : context.lastActivity();
-    if (now.isAfter(lastActivity.plus(config.idleTimeout()))) {
+    if (SessionDurations.elapsedBeyond(lastActivity, now, config.idleTimeout())) {
       publishExpired(context, SessionExpired.REASON_IDLE_TIMEOUT);
       return new SessionDecision.Invalidate("Session idle timeout", config.loginRoute());
     }
@@ -226,10 +236,10 @@ public final class TimeoutSessionPolicy<U> implements SessionPolicy<U> {
     Objects.requireNonNull(metadata, "metadata");
     Instant now = Instant.now(clock);
 
-    if (now.isAfter(metadata.createdAt().plus(config.absoluteLifetime()))) {
+    if (SessionDurations.elapsedBeyond(metadata.createdAt(), now, config.absoluteLifetime())) {
       return SessionPolicyDecision.absoluteLifetimeExceeded();
     }
-    if (now.isAfter(metadata.lastActivityAt().plus(config.idleTimeout()))) {
+    if (SessionDurations.elapsedBeyond(metadata.lastActivityAt(), now, config.idleTimeout())) {
       return SessionPolicyDecision.idleTimeout();
     }
     return SessionPolicyDecision.active();

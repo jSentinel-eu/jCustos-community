@@ -130,7 +130,7 @@ public final class AddressBucket {
   }
 
   /** RFC 5952, section 4: the canonical text of a 16-byte IPv6 address. */
-  private static String canonicalIpv6(byte[] bytes) {
+  static String canonicalIpv6(byte[] bytes) {
     int[] groups = new int[IPV6_GROUPS];
     for (int i = 0; i < IPV6_GROUPS; i++) {
       groups[i] = ((bytes[2 * i] & 0xFF) << 8) | (bytes[2 * i + 1] & 0xFF);

@@ -36,6 +36,7 @@ import eu.jsentinel.jcustos.audit.PolicyEvaluated;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.StepUpChallenged;
+import eu.jsentinel.jcustos.audit.LogoutIncomplete;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.audit.RoleAssigned;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
@@ -87,7 +88,7 @@ public class AuditView extends Composite<VerticalLayout> {
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
 
   private static final List<Class<? extends AuditEvent>> EVENT_TYPES = List.of(
-      LoginSucceeded.class, LoginFailed.class, LogoutPerformed.class,
+      LoginSucceeded.class, LoginFailed.class, LogoutPerformed.class, LogoutIncomplete.class,
       AccessGranted.class, AccessDenied.class, ActionDenied.class,
       BruteForceLimitReached.class,
       SessionCreated.class, SessionExpired.class, SessionInvalidated.class,
@@ -180,6 +181,7 @@ public class AuditView extends Composite<VerticalLayout> {
       case AccessDenied e -> nullToDash(e.subjectId());
       case ActionDenied e -> nullToDash(e.subjectId());
       case LogoutPerformed e -> e.subjectId();
+      case LogoutIncomplete e -> e.subjectId();
       case SessionCreated e -> e.subjectId();
       case SessionExpired e -> e.subjectId();
       case SessionInvalidated e -> e.subjectId();
@@ -226,6 +228,9 @@ public class AuditView extends Composite<VerticalLayout> {
       case ActionDenied e -> "action=" + e.action();
       case LogoutPerformed e -> "scope=" + e.scope().name()
           + " session=" + sessionRef(e.sessionId());
+      case LogoutIncomplete e -> "scope=" + e.scope().name()
+          + " session=" + sessionRef(e.sessionId())
+          + " failedListeners=" + e.failedListeners();
       case SessionCreated e -> "session=" + sessionRef(e.sessionId());
       case SessionExpired e -> "session=" + sessionRef(e.sessionId())
           + " reason=" + e.reason();

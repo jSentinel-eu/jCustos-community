@@ -90,11 +90,18 @@ public interface ClientAddressResolver {
    * passes the client's header on unchanged lets the client choose its address
    * (see {@code docs/security/deployment/reverse-proxy.md}).
    *
+   * <p>Only the canonical notation is accepted (SL060, CWE-348): IPv4 as four decimal parts
+   * without leading zeros ({@code 172.16.0.0/12}, never {@code 172.16/12}), no port, a prefix
+   * length of at least 1 and no bit set beyond it. Until 00.87.00 the short notation was read
+   * as another, public range, host bits were dropped and {@code /0} trusted every peer. The
+   * resolver's {@code toString()} lists the ranges in force.
+   *
    * @param trustedPeers proxy addresses or CIDR ranges, for example
    *                     {@code "127.0.0.1"}, {@code "::1"}, {@code "10.0.0.0/8"}
    * @return a resolver that trusts exactly those peers
-   * @throws IllegalArgumentException when a peer is not an IP literal or CIDR range,
-   *                                  or when the collection is empty
+   * @throws IllegalArgumentException when a peer is not an IP literal or CIDR range in canonical
+   *                                  notation, has the prefix length 0 or host bits beyond its
+   *                                  prefix, or when the collection is empty
    */
   static ClientAddressResolver trustedProxies(String... trustedPeers) {
     return trustedProxies(List.of(trustedPeers));
@@ -106,10 +113,13 @@ public interface ClientAddressResolver {
    * passes the client's header on unchanged lets the client choose its address
    * (see {@code docs/security/deployment/reverse-proxy.md}).
    *
+   * <p>The notation is that of {@link #trustedProxies(String...)}: canonical only (SL060).
+   *
    * @param trustedPeers proxy addresses or CIDR ranges
    * @return a resolver that trusts exactly those peers
-   * @throws IllegalArgumentException when a peer is not an IP literal or CIDR range,
-   *                                  or when the collection is empty
+   * @throws IllegalArgumentException when a peer is not an IP literal or CIDR range in canonical
+   *                                  notation, has the prefix length 0 or host bits beyond its
+   *                                  prefix, or when the collection is empty
    */
   static ClientAddressResolver trustedProxies(Collection<String> trustedPeers) {
     return new TrustedProxyClientAddressResolver(trustedPeers);

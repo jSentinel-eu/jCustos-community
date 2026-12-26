@@ -274,12 +274,8 @@ public final class VaadinSessionRevocation {
   /** JS-SEC-131 (CWE-613): the store side of a revocation - a REVOKED record, never a gap. */
   private static void markRevoked(SessionStore store, SessionRecord record) {
     SessionRecord current = store.findById(record.sessionId()).orElse(record);
-    Instant now = Instant.now();
-    SessionRecord revoked = current.withStatus(SessionStatus.REVOKED);
-    if (now.isAfter(revoked.lastActivityAt())) {
-      revoked = revoked.withLastActivityAt(now);
-    }
-    store.save(revoked);
+    // SL059: revokedAt anchors the retention of the terminal record at the revocation
+    store.save(current.revokedAt(Instant.now()));
   }
 
   /**

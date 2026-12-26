@@ -103,6 +103,10 @@ final class AuditEventFields {
       case LogoutPerformed e -> f.put(SUBJECT, e.subjectId())
           .put(SESSION_REF, sessionRef(e.sessionId()))
           .put("scope", e.scope());
+      case LogoutIncomplete e -> f.put(SUBJECT, e.subjectId())
+          .put(SESSION_REF, sessionRef(e.sessionId()))
+          .put("scope", e.scope())
+          .put("failedListeners", e.failedListeners());
       case AccessGranted e -> f.put(SUBJECT, e.subjectId())
           .put("route", e.route());
       case AccessDenied e -> f.put(SUBJECT, e.subjectId())

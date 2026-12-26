@@ -52,7 +52,6 @@ import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.session.SessionId;
-import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.util.json.BoundedJson;
 
@@ -757,8 +756,10 @@ public final class TotpRestHandler implements RestHandler, HasLogger {
       return;
     }
     try {
+      // SL059 (CWE-613): revokedAt anchors the retention of the REVOKED mark at the revocation;
+      // withStatus kept the login instant, and a short retention purged the mark at once.
       store.get().findById(session).ifPresent(
-          record -> store.get().save(record.withStatus(SessionStatus.REVOKED)));
+          record -> store.get().save(record.revokedAt(Instant.now())));
     } catch (RuntimeException storeFailure) {
       logger().warn("totp/session-end: the session could not be revoked ({})",
           storeFailure.getClass().getName());

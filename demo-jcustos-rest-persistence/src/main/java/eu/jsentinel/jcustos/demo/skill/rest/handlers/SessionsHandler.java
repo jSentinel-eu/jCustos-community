@@ -5,7 +5,6 @@ import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.annotations.RequiresPermission;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.session.SessionId;
-import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.SessionStore;
 import com.sun.net.httpserver.HttpExchange;
 import eu.jsentinel.jcustos.demo.skill.rest.Json;
@@ -14,6 +13,7 @@ import eu.jsentinel.jcustos.demo.skill.rest.security.SessionStoreProvider;
 import eu.jsentinel.jcustos.demo.skill.rest.security.TokenStore;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,7 +56,8 @@ public final class SessionsHandler {
     SessionId id = SessionId.of(reference);
     boolean recorded = store.findById(id)
         .map(record -> {
-          store.save(record.withStatus(SessionStatus.REVOKED));
+          // revokedAt keeps the REVOKED mark for the full retention, counted from now
+          store.save(record.revokedAt(Instant.now()));
           return true;
         })
         .orElse(false);
