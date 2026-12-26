@@ -152,26 +152,32 @@ class SecretRecordToStringTest {
   }
 
   @Test
-  @DisplayName("JCustosNotification masks every attribute whose key names a token, secret or password")
+  @DisplayName("SL040: JCustosNotification prints email and expiresAt only and masks every other attribute")
   void notificationMasksBySharedRule() {
     JCustosNotification notification = new JCustosNotification(
         JCustosNotification.Kind.PASSWORD_RESET_REQUESTED, ALICE, TenantId.DEFAULT,
         Instant.parse("2026-11-10T10:00:00Z"),
         Map.of("resetToken", "t-1", "clientSecret", "s-1", "newPassword", "p-1",
-            "TOKEN_PLAIN", "t-2", "locale", "en-GB"));
+            "TOKEN_PLAIN", "t-2", "locale", "en-GB", "email", "alice@example.org"));
 
     String text = notification.toString();
-    for (String secret : List.of("t-1", "s-1", "p-1", "t-2")) {
+    for (String secret : List.of("t-1", "s-1", "p-1", "t-2", "en-GB")) {
       assertFalse(text.contains(secret), text);
     }
-    assertTrue(text.contains("locale=en-GB"), text);
+    assertTrue(text.contains("locale=***"), "the key stays visible, the value is masked: " + text);
+    assertTrue(text.contains("email=alice@example.org"), text);
 
     assertTrue(JCustosNotification.isSensitiveAttribute("tokenPlain"));
     assertTrue(JCustosNotification.isSensitiveAttribute("API_SECRET"));
     assertTrue(JCustosNotification.isSensitiveAttribute("oldPassword"));
+    assertTrue(JCustosNotification.isSensitiveAttribute("link"), "SL040: unknown keys are sensitive");
+    assertTrue(JCustosNotification.isSensitiveAttribute("EMAIL"), "keys are compared exactly");
+    assertTrue(JCustosNotification.isSensitiveAttribute(null));
     assertFalse(JCustosNotification.isSensitiveAttribute("email"));
     assertFalse(JCustosNotification.isSensitiveAttribute("expiresAt"));
-    assertFalse(JCustosNotification.isSensitiveAttribute(null));
+    assertTrue(JCustosNotification.isDisplayableAttribute(JCustosNotification.ATTRIBUTE_EXPIRES_AT));
+    assertFalse(JCustosNotification.isDisplayableAttribute(JCustosNotification.ATTRIBUTE_TOKEN_PLAIN));
+    assertFalse(JCustosNotification.isDisplayableAttribute(null));
   }
 
   @Test

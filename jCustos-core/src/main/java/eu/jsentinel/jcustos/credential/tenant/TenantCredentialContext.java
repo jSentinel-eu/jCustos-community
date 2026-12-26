@@ -29,12 +29,16 @@ import java.util.Objects;
 /**
  * Tenant scope of an in-flight credential operation.
  *
- * <p>Single-tenant deployments never need to construct this
- * explicitly — the framework supplies
- * {@link #SINGLE_TENANT_DEFAULT} when no tenant is resolved.
- * Multi-tenant deployments resolve the {@link TenantId} from the
- * inbound request (subdomain, header, authenticated subject) and
- * pass it through.</p>
+ * <p>{@link #SINGLE_TENANT_DEFAULT} is the context of a deployment
+ * without tenants. A multi-tenant deployment would resolve the
+ * {@link TenantId} from the inbound request (subdomain, header,
+ * authenticated subject).</p>
+ *
+ * <p><strong>Not wired in this release</strong> (SL117, CWE-684): no
+ * credential operation of the framework takes this context - the hashing
+ * service, the credential store and the change and reset services have no
+ * tenant parameter, and nothing calls the two tenant-aware resolvers. See
+ * {@code docs/security/credentials/standards/gaps.md}.</p>
  *
  * <p>The context carries the {@code tenantId} only; it deliberately
  * does <em>not</em> embed the candidate username, the email

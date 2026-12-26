@@ -10,7 +10,11 @@ MFA work package of V00.86.00 (section MFA), is mapped to:
 - the standards rows it satisfies,
 - and the relevant CWEs.
 
-Status legend identical to `asvs-v2-mapping.md`.
+Status legend identical to `asvs-v2-mapping.md`, with one addition:
+🔌 marks an SPI whose types ship and are unit-tested, but which no code
+of the framework calls or registers in this release (since 00.87.00,
+SL117). Such a row is no implemented control; `gaps.md` names it under
+"Documented limitations".
 
 ## A — Core hashing pipeline
 
@@ -92,7 +96,7 @@ Status legend identical to `asvs-v2-mapping.md`.
 
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
-| PWH-M1 | `CredentialJSentinelMetrics` SPI                   | ✅ | `credential.metrics.*`                                     | `CredentialMetricEventTest`                          | —                    | CWE-778   |
+| PWH-M1 | `CredentialJCustosMetrics` SPI — SPI only, no consumer in this release: nothing publishes a `CredentialMetricEvent` (SL117) | 🔌 | `credential.metrics.*`                                     | `CredentialMetricEventTest`, `UnwiredCredentialSpiDocumentationTest` | —                    | CWE-778   |
 
 ## N — Audit
 
@@ -110,9 +114,9 @@ Status legend identical to `asvs-v2-mapping.md`.
 
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
-| PWH-R1 | `TenantCredentialContext`                         | ✅ | `credential.tenant.*`                                      | `TenantAwareResolverTest`                            | —                    | CWE-284   |
-| PWH-R2 | Tenant-aware `PasswordHashPolicy` resolver         | ✅ | ditto                                                     | ditto                                                | —                    | CWE-284   |
-| PWH-R3 | Tenant-aware pepper resolver                       | ✅ | ditto                                                     | ditto                                                | —                    | CWE-320   |
+| PWH-R1 | `TenantCredentialContext` — SPI only, no consumer in this release: no credential operation takes it (SL117) | 🔌 | `credential.tenant.*`                                      | `TenantAwareResolverTest`, `UnwiredCredentialSpiDocumentationTest` | —                    | CWE-284   |
+| PWH-R2 | Tenant-aware `PasswordHashPolicy` resolver — SPI only, no consumer in this release: one policy for every tenant (SL117) | 🔌 | ditto                                                     | ditto                                                | —                    | CWE-284   |
+| PWH-R3 | Tenant-aware pepper resolver — SPI only, no consumer in this release: one pepper for every tenant (SL117) | 🔌 | ditto                                                     | ditto                                                | —                    | CWE-320   |
 
 ## S — Compliance traceability (this document)
 

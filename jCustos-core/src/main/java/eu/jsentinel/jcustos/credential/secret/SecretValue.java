@@ -53,10 +53,23 @@ import java.util.Objects;
  * remain responsible for zeroing it after use. The package also exposes
  * {@link #asUtf8Bytes()} for providers that need a {@code byte[]}
  * (bcrypt, scrypt). Both methods refuse access after destruction.</p>
+ *
+ * <h2>Concurrency</h2>
+ * <p>Access and destruction are atomic with respect to each other
+ * (SL050, CWE-362/CWE-367): {@link #asChars()} and {@link #asUtf8Bytes()}
+ * either return the complete content or throw
+ * {@link IllegalStateException}; they never hand out a partly or wholly
+ * zeroed copy while another thread runs {@link #destroy()}. The accessors
+ * and {@code destroy()} share a private lock, so a thread that closes a
+ * secret lent to another thread waits until a copy in progress has been
+ * taken. {@link #isDestroyed()}, {@link #length()} and {@link #toString()}
+ * stay lock-free.</p>
  */
 public final class SecretValue implements AutoCloseable {
 
   private final char[] chars;
+  /** Guards {@link #chars} against a copy racing the zeroing in {@link #destroy()} (SL050). */
+  private final Object lock = new Object();
   private volatile boolean destroyed;
 
   private SecretValue(char[] chars) {
@@ -109,10 +122,12 @@ public final class SecretValue implements AutoCloseable {
    * @throws IllegalStateException if the secret was already destroyed
    */
   public char[] asChars() {
-    requireAlive();
-    char[] copy = new char[chars.length];
-    System.arraycopy(chars, 0, copy, 0, chars.length);
-    return copy;
+    synchronized (lock) {
+      requireAlive();
+      char[] copy = new char[chars.length];
+      System.arraycopy(chars, 0, copy, 0, chars.length);
+      return copy;
+    }
   }
 
   /**
@@ -123,28 +138,34 @@ public final class SecretValue implements AutoCloseable {
    * @throws IllegalStateException if the secret was already destroyed
    */
   public byte[] asUtf8Bytes() {
-    requireAlive();
-    CharBuffer charBuffer = CharBuffer.wrap(chars);
-    ByteBuffer byteBuffer = StandardCharsets.UTF_8.encode(charBuffer);
-    byte[] copy = new byte[byteBuffer.remaining()];
-    byteBuffer.get(copy);
-    if (byteBuffer.hasArray()) {
-      Arrays.fill(byteBuffer.array(),
-          byteBuffer.arrayOffset(),
-          byteBuffer.arrayOffset() + byteBuffer.capacity(), (byte) 0);
+    synchronized (lock) {
+      requireAlive();
+      CharBuffer charBuffer = CharBuffer.wrap(chars);
+      ByteBuffer byteBuffer = StandardCharsets.UTF_8.encode(charBuffer);
+      byte[] copy = new byte[byteBuffer.remaining()];
+      byteBuffer.get(copy);
+      if (byteBuffer.hasArray()) {
+        Arrays.fill(byteBuffer.array(),
+            byteBuffer.arrayOffset(),
+            byteBuffer.arrayOffset() + byteBuffer.capacity(), (byte) 0);
+      }
+      return copy;
     }
-    return copy;
   }
 
   /**
    * Zeros the internal storage. Subsequent accessor calls throw
    * {@link IllegalStateException}. Calling {@code destroy} on an
-   * already-destroyed secret is a no-op.
+   * already-destroyed secret is a no-op. Waits for an accessor that is
+   * copying the content on another thread (SL050); the flag is set before
+   * the storage is zeroed.
    */
   public void destroy() {
-    if (!destroyed) {
-      Arrays.fill(chars, '\0');
-      destroyed = true;
+    synchronized (lock) {
+      if (!destroyed) {
+        destroyed = true;
+        Arrays.fill(chars, '\0');
+      }
     }
   }
 

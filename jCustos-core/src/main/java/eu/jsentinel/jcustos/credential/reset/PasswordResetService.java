@@ -195,8 +195,12 @@ import java.util.function.Predicate;
  * CAS-marking it CONSUMED and only after a successful claim hashes the
  * password and performs a compare-and-swap on the credential's encoded
  * hash (JS-SEC-128, CWE-367: one token writes at most one password) through
- * {@link CredentialStore#replaceSecretIfCurrent}, which records the change and
- * clears a compromise marker in the same step (JS-SEC-161). Open
+ * {@link CredentialStore#replaceSecretIfUnchanged}, which records the change and
+ * clears a compromise marker in the same step (JS-SEC-161). Its witness is the
+ * whole credential record the claim checked, so a status set after the claim -
+ * {@code COMPROMISED}, then {@code DISABLED} - fails the reset with
+ * {@link PasswordResetRejected.Reason#UPDATE_CONFLICT} instead of being
+ * overwritten (SL044, since 00.87.00); the link stays spent. Open
  * siblings are retired and {@link PasswordResetCompleted} is emitted
  * (JS-SEC-074). A credential that was {@code RESET_PENDING} or
  * {@link CredentialStatus#MUST_CHANGE} returns to {@code ACTIVE}; since
@@ -228,7 +232,7 @@ import java.util.function.Predicate;
  * stored hash fails the consume as well, before the token is claimed and
  * before anything is written; the link stays usable for another password. The
  * store records every write through
- * {@link CredentialStore#replaceSecretIfCurrent} as a new secret and cannot
+ * {@link CredentialStore#replaceSecretIfUnchanged} as a new secret and cannot
  * tell otherwise, because a fresh salt changes every hash: until 00.84.20 a
  * reset of a credential declared {@code COMPROMISED} that wrote the leaked
  * password again returned it to {@code ACTIVE} and cleared the rotation proof,
@@ -1003,9 +1007,11 @@ public final class PasswordResetService implements HasLogger {
     }
     // JS-SEC-161 (CWE-620): a new secret - the store records the change and
     // clears the compromise marker in the same step as the hash.
-    CredentialUpdateResult credUpdate = credentialStore.replaceSecretIfCurrent(
-        account,
-        credentialRecord.encodedHash(),
+    // SL044 (CWE-367): the witness is the whole record the claim checked. A status
+    // set since then - COMPROMISED, then DISABLED - leaves the hash alone; with the
+    // hash as the only witness the write would clear the marker it never saw.
+    CredentialUpdateResult credUpdate = credentialStore.replaceSecretIfUnchanged(
+        credentialRecord,
         newHash.encodedHash(),
         now);
     if (!(credUpdate instanceof CredentialUpdateResult.Updated)) {
@@ -1043,7 +1049,7 @@ public final class PasswordResetService implements HasLogger {
             "reset-consumed");
       } catch (InvalidStatusTransitionException refused) {
         // JS-SEC-161: only a store that does not record the new secret gets here
-        // (replaceSecretIfCurrent left the compromise marker in place). The
+        // (replaceSecretIfUnchanged left the compromise marker in place). The
         // password is replaced; the credential keeps its status.
         logger().warn("credential/rotation-not-recorded: the password of user '{}' was"
             + " reset, but the credential store did not record the new secret, so the"
@@ -1406,7 +1412,7 @@ public final class PasswordResetService implements HasLogger {
           && outcome != CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED) {
         return refuse(PasswordResetRejected.Reason.UNAVAILABLE);
       }
-      // SB22 (CWE-620): replaceSecretIfCurrent records every write as a new secret
+      // SB22 (CWE-620): replaceSecretIfUnchanged records every write as a new secret
       // and clears the compromise marker; a fresh salt hides that the password is
       // the stored one. Writing the leaked password of a COMPROMISED credential
       // again would return it to ACTIVE with the rotation proof erased, and the

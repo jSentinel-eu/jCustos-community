@@ -792,6 +792,45 @@ deploy.
 | `demo-vaadin` `SetupView` | Uses `asvsLevel1()` explicitly. |
 | Tests | `StandardsMappingConsistencyTest` (2, new): the minimum and the form the mappings state are those of `asvsLevel1()` and `defaults()`. `PasswordInputNormalisationTest`: `asvsLevel1()` refuses 11 code points and accepts 12; `MinimumLengthPasswordPolicy` and `PasswordInputValidator` agree on emoji and unpaired surrogates. `PasswordNormalisationEndToEndTest`: a change to four U+1F600 or eleven ASCII characters is `TOO_SHORT` and leaves the hash unchanged. `PasswordInputValidatorTest`, `ContextAwarePasswordValidatorTest`, both compromised-password tests, `CompromisedPasswordServicesOverHibpTest` (jCustos-credentials-hibp) and the demo `SetupViewBrowserlessTest` use passwords of 12 code points or more. |
 
+### Notification attributes are printed from an allow-list (SL040, decision SL040-D1)
+
+| Area | Change |
+|---|---|
+| `JCustosNotification.toString()`, `LoggingNotificationSender` (behaviour change, CWE-532) | Only the values of the framework keys `email` and `expiresAt` are printed; every other attribute value is masked as `***`, with its key still shown. Until now only keys containing `token`, `secret` or `password` were masked, so a reset link under `resetUrl` or a one-time code under `otp` or `code` that an application placed in the map appeared in clear text in every string form and in the `NOTIFY` line. The notifications the framework itself sends were masked before and are unchanged. |
+| `JCustosNotification.isDisplayableAttribute(String)` (new, experimental) | The single rule both places use; keys are compared exactly. |
+| `JCustosNotification.isSensitiveAttribute(String)` (behaviour change) | Kept, now `!isDisplayableAttribute(key)`: it answers `true` for every key other than `email` and `expiresAt`, and for `null`. |
+| `JCustosNotification.ATTRIBUTE_TOKEN_PLAIN`, `ATTRIBUTE_EMAIL`, `ATTRIBUTE_EXPIRES_AT` (new) | The stable attribute keys as constants; `PasswordResetService` and `EmailVerificationService` use them. |
+| Javadoc | `JCustosNotification` no longer suggests the attribute map as the place for a ready-made reset link and names `tokenPlain` as the only key under which the framework places a secret; `LoggingNotificationSender` states the allow-list. |
+| Tests | `LoggingNotificationSenderTest` (3, new): `toString()` and the `NOTIFY` line mask `resetUrl`, `otp` and `tokenPlain` and keep `expiresAt`; a reset issued through `PasswordResetService` with the real `LoggingNotificationSender` never logs its plain token. `SecretRecordToStringTest.notificationMasksBySharedRule` follows the allow-list (an unknown key such as `link` or `locale` is masked, `email` and `expiresAt` are not). |
+
+### The metrics and tenant SPIs of the credential pipeline are documented as unwired (SL117, decision SL117-D1)
+
+| Area | Change |
+|---|---|
+| `traceability-matrix.md` (documentation fix, CWE-684, CWE-778) | PWH-M1 (`CredentialJCustosMetrics`, previously under the old name `CredentialJSentinelMetrics`) and PWH-R1..R3 (`TenantCredentialContext`, the tenant-aware policy and pepper resolvers) are marked 🔌 "SPI only, no consumer in this release" instead of ✅. No code of the framework publishes a `CredentialMetricEvent`, accepts a metrics sink or calls the resolvers: every tenant is hashed with the one policy and the one pepper of the hashing service. The release notes of 00.71.00 stay unchanged. |
+| `gaps.md` | A documented limitation for the five types, with the workaround: one `DefaultPasswordHashingService` per tenant where policies or peppers must differ. |
+| Javadoc | `CredentialJCustosMetrics`, `CredentialMetricEvent`, `TenantCredentialContext`, `TenantAwarePasswordHashPolicyResolver` and `TenantAwarePepperReferenceResolver` state that the framework does not call them; the wording "emitted by security-core", "register" and "the credential pipeline proceeds" is gone. No signature changes. |
+| Follow-up | Wiring (metrics and per-tenant hashing) or removal is open as decision SL117-D1; 00.87.00 corrects the documentation only. |
+| Tests | `UnwiredCredentialSpiDocumentationTest` (4, new): the four rows carry 🔌 and name SL117, PWH-M1 names the existing type, `gaps.md` lists all five types, and a scan of the compiled main classes finds no reference to them outside their own packages - once one appears, the test asks for the matrix to be revisited. |
+
+### `SecretValue` access and destruction are mutually exclusive (SL050)
+
+| Area | Change |
+|---|---|
+| `SecretValue` (behaviour change for concurrent use only, CWE-362, CWE-367) | `asChars()`, `asUtf8Bytes()` and `destroy()`/`close()` share a private lock, and `destroy()` sets the flag before it zeroes the storage. A reader racing a `close()` on another thread now gets either the complete content or `IllegalStateException`; until now it could get a partly or wholly zeroed copy without an exception - with a password change on a worker thread, the hash of a string of U+0000 could be stored. `isDestroyed()`, `length()` and `toString()` stay lock-free. Single-threaded use is unchanged. |
+| Javadoc | A section on concurrency in the class Javadoc. |
+| Tests | `SecretValueTest` (3, new): 2 000 rounds each of `asChars()` and `asUtf8Bytes()` against `close()` on two platform threads over 64 Ki characters never yield a copy with U+0000 or `0x00` (the unfixed class handed out more than a thousand per run); both accessors throw after `close()`, a second `close()` is a no-op. |
+
+### A new secret is written over the record that was judged (SL044)
+
+| Area | Change |
+|---|---|
+| `CredentialStore.replaceSecretIfUnchanged(CredentialRecord witness, String newEncodedHash, Instant when)` (new default method, experimental) | Writes a new secret only if the stored record is still `witness`, compared as a whole, version included - the counterpart of `updateStatusIfUnchanged`. The default delegates to `replaceSecretIfCurrent` (hash only), which suffices for a store with `recordsSecretRotation() == false`. `InMemoryCredentialStore` implements it. |
+| `PasswordChangeService`, `PasswordResetService` (behaviour change, CWE-367, CWE-362, CWE-620) | Both write the new secret through `replaceSecretIfUnchanged` with the record they judged. Until now the hash was the only witness, and a status change leaves the hash alone: an administrator's `ACTIVE -> COMPROMISED -> DISABLED` (or `-> MUST_CHANGE`) that landed while a change with the leaked password computed its two hashes was overwritten - the attacker's password was stored, the compromise marker cleared, and a later re-enable or the forced change brought the account back to `ACTIVE`. Now any change of the record since it was read ends the change in `Conflict` and the reset in `UPDATE_CONFLICT` (the link stays spent); the hash and the marker are kept. |
+| `CredentialStore.replaceSecretIfCurrent` Javadoc | Not for callers that judged the record before the write. |
+| `CredentialStoreContract` (jCustos-persistence-testkit) | Two new cases for stores that keep the rotation proof: a record whose status went `ACTIVE -> COMPROMISED -> DISABLED` after it was read refuses the new secret as `Stale` and keeps hash and marker; 16 concurrent new secrets over one judged record have exactly one winner. |
+| Tests | `SecretWriteWitnessRaceTest` (4, new, core): with a delegating decorator around the real store that runs the administrator's two steps just before the write, the change ends in `Conflict` (DISABLED: re-enabling is refused with `SECRET_ROTATION_REQUIRED`; MUST_CHANGE: the leaked password then gets `ResetRequired`) and the reset in `UPDATE_CONFLICT` with the link spent; without the interleaving both succeed and record the rotation. `CredentialStoreContractCatchesHashWitnessTest` (1, new, testkit): a store that inherits the hash-only default fails the new contract case and passes the others. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -888,6 +927,8 @@ maintainer's confirmation:
 | SL045-D1 (`73cd1f9c`) | Which normalisation form does the default policy use? | (a) NFKC, as documented |
 | SL045-D2 (`5ea83748`) | How do hashes written before the normalisation keep verifying? | (a) Both forms are derived when they differ; a match of the form as entered is rehashed through `INPUT_NOT_NORMALISED`; a marker in the envelope (b) is left for later |
 | SL047-D1 (`b7dc3814`) | Is the default minimum raised to 12 or only a named ASVS policy added? | (a) Both: `defaults()` returns `asvsLevel1()` with a minimum of 12 |
+| SL040-D1 (`090aa4b2`) | Which attribute values of a `JCustosNotification` may appear in logs and `toString()`? | (a) `email` and `expiresAt`, compared exactly; every other value is masked |
+| SL117-D1 (`791153f9`) | Are the metrics SPI and the tenant resolvers of the credential pipeline wired, removed or only documented for now? | (c) Documentation corrected in 00.87.00 (matrix 🔌, `gaps.md`, Javadoc, documentation test); wiring planned as a later feature |
 
 ## Upgrading
 
@@ -1601,3 +1642,24 @@ deploying, check:
   `PasswordNotRepresentableException`; a `PasswordHashingService` wrapper should forward
   `inputViolation`. Context-aware checks fold with `Locale.ROOT` and NFKC, so passwords containing
   a compatibility spelling of the user name or of a forbidden term are now refused.
+- **Notification attributes are masked unless allowed (SL040), behaviour change.**
+  `JCustosNotification.toString()` and `LoggingNotificationSender` print the values of `email`
+  and `expiresAt` only; any key of your own now shows as `key=***`. If a log line of yours needs
+  a non-secret attribute of your own, write it there yourself. `isSensitiveAttribute(key)` now
+  answers `true` for every other key (and for `null`); code that used it to decide what to print
+  keeps working and prints less. Do not place a ready-made reset link in the map for logging: it
+  is masked like the plain token under `tokenPlain`.
+- **New secrets are written over the judged record (SL044), behaviour change.** A password change
+  or a reset consume whose credential record changed in any way since it was read - most notably
+  a status change by an administrator - now fails with `Conflict` or `UPDATE_CONFLICT` instead of
+  writing. Clients retry as for any other conflict. A custom `CredentialStore` with
+  `recordsSecretRotation() == true` must override the new
+  `replaceSecretIfUnchanged(witness, newEncodedHash, when)` and compare the whole record,
+  version included, as `updateStatusIfUnchanged` does; the default compares the hash only and
+  leaves the race open. Run `CredentialStoreContract` against it: the new case
+  `newSecretComparesTheWholeRecord` fails for a store that inherits the default.
+- **`SecretValue` (SL050).** Accessors and `destroy()` are now mutually exclusive; a thread that
+  closes a secret another thread is copying waits for the copy. Nothing to change.
+- **Credential metrics and tenant SPIs (SL117), documentation only.** The traceability matrix no
+  longer lists PWH-M1 and PWH-R1..R3 as implemented controls; if a compliance document of yours
+  cites them, update it. Per-tenant hash policies or peppers need one hashing service per tenant.

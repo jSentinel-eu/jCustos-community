@@ -26,6 +26,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -143,5 +149,89 @@ class SecretValueTest {
     assertArrayEquals(new byte[0], secret.asUtf8Bytes());
     secret.destroy();
     assertThrows(IllegalStateException.class, secret::asChars);
+  }
+
+  private static final int RACE_ROUNDS = 2_000;
+  private static final int RACE_LENGTH = 64 * 1024;
+
+  /** One round's outcome of a reader racing {@link SecretValue#close()}. */
+  private enum RaceOutcome { COMPLETE, REFUSED, ZEROED }
+
+  /**
+   * Runs {@code reader} against {@code close()} of a fresh secret on two
+   * platform threads released together, {@link #RACE_ROUNDS} times.
+   */
+  private static int zeroedCopies(Function<SecretValue, RaceOutcome> reader)
+      throws Exception {
+    char[] content = new char[RACE_LENGTH];
+    Arrays.fill(content, 'k');
+    int zeroed = 0;
+    try (ExecutorService pool =
+             Executors.newFixedThreadPool(2)) {
+      for (int round = 0; round < RACE_ROUNDS; round++) {
+        SecretValue secret = SecretValue.ofChars(content);
+        CountDownLatch start = new CountDownLatch(1);
+        Future<RaceOutcome> read = pool.submit(() -> {
+          start.await();
+          try {
+            return reader.apply(secret);
+          } catch (IllegalStateException refused) {
+            return RaceOutcome.REFUSED;
+          }
+        });
+        Future<?> close = pool.submit(() -> {
+          start.await();
+          secret.close();
+          return null;
+        });
+        start.countDown();
+        close.get();
+        if (read.get() == RaceOutcome.ZEROED) {
+          zeroed++;
+        }
+      }
+    }
+    return zeroed;
+  }
+
+  @Test
+  @DisplayName("SL050: asChars racing close returns the complete content or throws, never a zeroed copy")
+  void asCharsRacingClose() throws Exception {
+    int zeroed = zeroedCopies(secret -> {
+      char[] copy = secret.asChars();
+      for (char c : copy) {
+        if (c != 'k') {
+          return RaceOutcome.ZEROED;
+        }
+      }
+      return copy.length == RACE_LENGTH ? RaceOutcome.COMPLETE : RaceOutcome.ZEROED;
+    });
+    assertEquals(0, zeroed, "copies containing U+0000 handed out without an exception");
+  }
+
+  @Test
+  @DisplayName("SL050: asUtf8Bytes racing close returns the complete encoding or throws, never 0x00")
+  void asUtf8BytesRacingClose() throws Exception {
+    int zeroed = zeroedCopies(secret -> {
+      byte[] copy = secret.asUtf8Bytes();
+      for (byte b : copy) {
+        if (b != (byte) 'k') {
+          return RaceOutcome.ZEROED;
+        }
+      }
+      return copy.length == RACE_LENGTH ? RaceOutcome.COMPLETE : RaceOutcome.ZEROED;
+    });
+    assertEquals(0, zeroed, "encodings containing 0x00 handed out without an exception");
+  }
+
+  @Test
+  @DisplayName("SL050: after close both accessors throw, a second close is a no-op")
+  void accessorsAfterClose() {
+    SecretValue secret = SecretValue.ofString("hunter2");
+    secret.close();
+    secret.close();
+    assertTrue(secret.isDestroyed());
+    assertThrows(IllegalStateException.class, secret::asChars);
+    assertThrows(IllegalStateException.class, secret::asUtf8Bytes);
   }
 }

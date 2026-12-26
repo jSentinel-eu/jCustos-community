@@ -308,8 +308,8 @@ public final class PasswordResetService implements HasLogger {
     notify(JCustosNotification.Kind.PASSWORD_RESET_REQUESTED,
         subjectId, now,
         Map.of(
-            "tokenPlain", plain,
-            "expiresAt", record.expiresAt().toString()));
+            JCustosNotification.ATTRIBUTE_TOKEN_PLAIN, plain,
+            JCustosNotification.ATTRIBUTE_EXPIRES_AT, record.expiresAt().toString()));
     return Result.success(new IssuedToken(plain, record));
   }
 

@@ -29,15 +29,23 @@ import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import java.util.Objects;
 
 /**
- * Sealed family of data-minimised metric events emitted by
- * security-core. The shape matches Konzept §16: durations,
+ * Sealed family of data-minimised metric events for the credential
+ * pipeline. The shape matches Konzept §16: durations,
  * algorithm/policy distributions, counters — never the password
  * material, salt, derived key, pepper key value, username or client
  * address (CWE-532 / CWE-359).
  *
- * <p>Adapters export these to whichever metrics backend they like
- * (Micrometer, OpenTelemetry, Prometheus, custom Statsd). The core
- * stays backend-free.</p>
+ * <p>A {@link CredentialJCustosMetrics} implementation may export these
+ * to whichever metrics backend it likes (Micrometer, OpenTelemetry,
+ * Prometheus, custom Statsd); the core stays backend-free.</p>
+ *
+ * <p><strong>Not wired in this release</strong> (SL117, CWE-684): no code of
+ * the framework publishes a {@link CredentialMetricEvent} or accepts a
+ * {@code CredentialJCustosMetrics} - neither {@code DefaultPasswordHashingService}
+ * nor a bootstrap, builder or {@code ServiceLoader} registration takes one. The
+ * types are a published SPI shape only; an exporter implemented against it
+ * receives events only from application code that publishes them itself. See
+ * {@code docs/security/credentials/standards/gaps.md}.</p>
  */
 public sealed interface CredentialMetricEvent
     permits CredentialMetricEvent.HashDuration,

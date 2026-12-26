@@ -53,6 +53,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * written with {@link CredentialStore#replaceSecretIfCurrent} records the
  * change and clears the marker, a rehash keeps both, and
  * {@link CredentialStore#updateStatusIfUnchanged} compares the whole record.
+ * Since 00.87.00 (SL044) {@link CredentialStore#replaceSecretIfUnchanged}
+ * compares the whole record as well, so a status set between the read and
+ * the write of a password change does not lose its compromise marker.
  * Without them {@code CredentialLifecycleService} cannot refuse to re-enable a
  * credential whose compromised secret was never replaced. A store that still
  * inherits the SPI defaults overrides {@link #implementsRotationProof()} to
@@ -408,5 +411,51 @@ public interface CredentialStoreContract {
         store.updateStatusIfUnchanged(current, CredentialStatus.LOCKED, T3));
     assertEquals(CredentialStatus.LOCKED, store.findByUsername("alice").orElseThrow().status());
     assertEquals(T1, store.findByUsername("alice").orElseThrow().compromisedSince());
+  }
+
+  // ── SL044: a new secret over the judged record ──────────────────────
+
+  @Test
+  @DisplayName("SL044: replaceSecretIfUnchanged refuses a record whose status changed twice since it was judged")
+  default void newSecretComparesTheWholeRecord() {
+    assumeTrue(implementsRotationProof());
+    CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+    CredentialRecord judged = store.findByUsername("alice").orElseThrow();
+    // the administrator's response to a leak, while a change computes its hashes
+    store.updateStatusIfCurrent("alice", CredentialStatus.ACTIVE, CredentialStatus.COMPROMISED, T1);
+    store.updateStatusIfCurrent("alice", CredentialStatus.COMPROMISED, CredentialStatus.DISABLED, T2);
+
+    assertSame(CredentialUpdateResult.Stale.INSTANCE,
+        store.replaceSecretIfUnchanged(judged, "encoded-alice-attacker", T3),
+        "same hash, but not the record that was judged");
+    CredentialRecord kept = store.findByUsername("alice").orElseThrow();
+    assertEquals("encoded-alice-v0", kept.encodedHash(), "the hash is unchanged");
+    assertEquals(CredentialStatus.DISABLED, kept.status());
+    assertEquals(T1, kept.compromisedSince(), "the compromise marker stays set");
+    assertTrue(kept.secretRotationRequired());
+
+    assertSame(CredentialUpdateResult.NotFound.INSTANCE,
+        store.replaceSecretIfUnchanged(row("nobody", CredentialStatus.ACTIVE), "encoded-x", T3));
+    CredentialUpdateResult.Updated changed = assertInstanceOf(CredentialUpdateResult.Updated.class,
+        store.replaceSecretIfUnchanged(kept, "encoded-alice-v1", T3));
+    assertEquals(T3, changed.newRecord().secretChangedAt());
+    CredentialRecord read = store.findByUsername("alice").orElseThrow();
+    assertEquals("encoded-alice-v1", read.encodedHash());
+    assertEquals(CredentialStatus.DISABLED, read.status(), "the status is not the write's to change");
+    assertNull(read.compromisedSince(), "the judged record's write records the rotation");
+    assertFalse(read.secretRotationRequired());
+  }
+
+  @Test
+  @DisplayName("SL044: of 16 concurrent new secrets over one judged record exactly one wins, in 50 rounds")
+  default void unchangedNewSecretSwapIsAtomic() throws Exception {
+    assumeTrue(implementsRotationProof());
+    for (int round = 0; round < 50; round++) {
+      CredentialStore store = newStore(row("alice", CredentialStatus.ACTIVE));
+      CredentialRecord judged = store.findByUsername("alice").orElseThrow();
+      List<CredentialUpdateResult> outcomes = this.<CredentialUpdateResult>race(16, i -> () ->
+          store.replaceSecretIfUnchanged(judged, "encoded-alice-new-" + i, T1));
+      assertOneWinner(store, outcomes, "replaceSecretIfUnchanged", round);
+    }
   }
 }

@@ -71,8 +71,9 @@ import java.util.Optional;
  * {@link CredentialStatus#ACTIVE} while its stored secret is the one that was
  * declared compromised. That needs a store which persists both components,
  * writes a new secret through {@link #replaceSecretIfCurrent}, compares the
- * whole record in {@link #updateStatusIfUnchanged} and says so in
- * {@link #recordsSecretRotation()}. The three operations are default methods
+ * whole record in {@link #updateStatusIfUnchanged} and
+ * {@link #replaceSecretIfUnchanged} and says so in
+ * {@link #recordsSecretRotation()}. These operations are default methods
  * so that an existing store still compiles; the defaults record nothing,
  * and the lifecycle service then keeps a compromised credential on the way
  * through a reset - see {@link #recordsSecretRotation()}.</p>
@@ -149,6 +150,14 @@ public interface CredentialStore {
    * set - the credential then cannot return to {@code ACTIVE} until the store
    * implements this method.</p>
    *
+   * <p><strong>Not for callers that judged the record before the write</strong>
+   * (SL044, CWE-367): the hash is the only witness, and a status change does
+   * not change the hash. A caller that read the record, decided on its status
+   * or compromise marker and then writes a new secret uses
+   * {@link #replaceSecretIfUnchanged} instead; otherwise an administrator's
+   * {@code ACTIVE -> COMPROMISED -> DISABLED} in between is overwritten and the
+   * marker cleared.</p>
+   *
    * @param username            credential identifier
    * @param expectedEncodedHash witness; the {@code encodedHash} just read
    * @param newEncodedHash      envelope of the new secret
@@ -163,6 +172,43 @@ public interface CredentialStore {
       String newEncodedHash,
       Instant when) {
     return updateHashIfCurrent(username, expectedEncodedHash, newEncodedHash, when);
+  }
+
+  /**
+   * Atomically replaces the stored hash with the hash of a <em>new</em>
+   * secret if the stored record is still {@code witness} - compared as a
+   * whole, version included, not only by its hash (SL044, CWE-367). This is
+   * the write for a caller that judged the record before the change: the
+   * status, the compromise marker, a secret rotation still outstanding. A
+   * status change in between - {@code ACTIVE -> COMPROMISED -> DISABLED}
+   * while a password change computes its hashes - does not change the hash,
+   * but it changes the record, and the update is refused as
+   * {@link CredentialUpdateResult.Stale}; the compromise marker stays set.
+   * Writes the same components as {@link #replaceSecretIfCurrent}, and the
+   * caller gives the same guarantee that the new hash encodes a different
+   * secret (SB22).
+   *
+   * <p>The default compares the hash only, through
+   * {@link #replaceSecretIfCurrent}; with it, such an interleaving is not
+   * noticed. That is sufficient for a store with
+   * {@link #recordsSecretRotation()} {@code == false}, whose lifecycle refuses
+   * {@code COMPROMISED -> DISABLED} and {@code COMPROMISED -> MUST_CHANGE}
+   * anyway. A store that keeps the rotation proof must override this method
+   * and compare the whole record, as {@link #updateStatusIfUnchanged} does.</p>
+   *
+   * @param witness        the record the caller read and judged; non-null
+   * @param newEncodedHash envelope of the new secret; non-null
+   * @param when           instant of the change; non-null
+   * @return the outcome of the compare-and-swap
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default CredentialUpdateResult replaceSecretIfUnchanged(
+      CredentialRecord witness,
+      String newEncodedHash,
+      Instant when) {
+    Objects.requireNonNull(witness, "witness");
+    return replaceSecretIfCurrent(witness.username(), witness.encodedHash(), newEncodedHash, when);
   }
 
   /**
@@ -199,7 +245,8 @@ public interface CredentialStore {
    * {@link CredentialRecord#secretChangedAt()} and
    * {@link CredentialRecord#compromisedSince()}, moves statuses through
    * {@link CredentialRecord#withStatus} (or equivalent code) and implements
-   * {@link #replaceSecretIfCurrent} and {@link #updateStatusIfUnchanged}.
+   * {@link #replaceSecretIfCurrent}, {@link #replaceSecretIfUnchanged} (since
+   * 00.87.00, SL044) and {@link #updateStatusIfUnchanged}.
    *
    * <p>The default is {@code false}. For such a store the lifecycle service
    * cannot carry the knowledge that a credential was compromised past the

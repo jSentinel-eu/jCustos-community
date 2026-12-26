@@ -55,7 +55,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@link CredentialRecord} - statuses move through
  * {@link CredentialRecord#withStatus}, a new secret through
  * {@link CredentialRecord#withNewSecret}, a rehash through
- * {@link CredentialRecord#withHash} - and says so in
+ * {@link CredentialRecord#withHash}; {@link #updateStatusIfUnchanged} and
+ * {@link #replaceSecretIfUnchanged} compare the whole record - and says so in
  * {@link #recordsSecretRotation()}.</p>
  */
 public final class InMemoryCredentialStore implements CredentialStore {
@@ -176,6 +177,33 @@ public final class InMemoryCredentialStore implements CredentialStore {
       return CredentialUpdateResult.Stale.INSTANCE;
     }
     // JS-SEC-161: hash, change time and the cleared compromise marker in one CAS
+    CredentialRecord updated = current.withNewSecret(newEncodedHash, when);
+    if (!records.replace(key, current, updated)) {
+      return CredentialUpdateResult.Stale.INSTANCE;
+    }
+    return new CredentialUpdateResult.Updated(updated);
+  }
+
+  @Override
+  public CredentialUpdateResult replaceSecretIfUnchanged(
+      CredentialRecord witness,
+      String newEncodedHash,
+      Instant when) {
+    Objects.requireNonNull(witness, "witness");
+    Objects.requireNonNull(newEncodedHash, "newEncodedHash");
+    Objects.requireNonNull(when, "when");
+
+    String key = key(witness.username());
+    CredentialRecord current = records.get(key);
+    if (current == null) {
+      return CredentialUpdateResult.NotFound.INSTANCE;
+    }
+    // SL044: the whole record is the witness - a status change since the caller
+    // judged the record (it leaves the hash alone) refuses the new secret, so
+    // the compromise marker is not cleared behind the administrator's back.
+    if (!current.equals(witness)) {
+      return CredentialUpdateResult.Stale.INSTANCE;
+    }
     CredentialRecord updated = current.withNewSecret(newEncodedHash, when);
     if (!records.replace(key, current, updated)) {
       return CredentialUpdateResult.Stale.INSTANCE;

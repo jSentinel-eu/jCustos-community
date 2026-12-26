@@ -25,17 +25,22 @@ package eu.jsentinel.jcustos.credential.metrics;
 /**
  * Backend-neutral sink for {@link CredentialMetricEvent}s.
  *
- * <p>The core never assumes a specific metrics framework. Adapters
- * plug in their preferred exporter (Micrometer, OpenTelemetry,
- * Statsd, Prometheus) through this interface. The default is
- * {@link NoOpCredentialJCustosMetrics}, which records nothing —
- * minimal deployments don't pay any cost.</p>
+ * <p>The SPI assumes no specific metrics framework: an implementation
+ * may forward to any exporter (Micrometer, OpenTelemetry, Statsd,
+ * Prometheus). {@link NoOpCredentialJCustosMetrics} records nothing.</p>
  *
  * <p>Implementations <strong>must</strong> swallow exceptions
- * internally; the credential pipeline is on a security-critical path
- * and must not be blocked by a metrics-backend hiccup (CWE-778).
- * The default {@link #publish} contract documents this — failed
- * publish calls are absorbed silently.</p>
+ * internally; a caller on a security-critical path must not be blocked
+ * by a metrics-backend hiccup (CWE-778). The {@link #publish} contract
+ * documents this — failed publish calls are absorbed silently.</p>
+ *
+ * <p><strong>Not wired in this release</strong> (SL117, CWE-684): no code of
+ * the framework publishes a {@link CredentialMetricEvent} or accepts a
+ * {@code CredentialJCustosMetrics} - neither {@code DefaultPasswordHashingService}
+ * nor a bootstrap, builder or {@code ServiceLoader} registration takes one. The
+ * types are a published SPI shape only; an exporter implemented against it
+ * receives events only from application code that publishes them itself. See
+ * {@code docs/security/credentials/standards/gaps.md}.</p>
  */
 public interface CredentialJCustosMetrics {
 

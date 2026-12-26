@@ -31,9 +31,9 @@ import java.util.Optional;
  * tenant context.
  *
  * <p>Returning {@link Optional#empty()} means "no pepper for this
- * tenant" — the credential pipeline proceeds without a pepper
- * application; this is the default for single-tenant deployments
- * that have opted out of pepper.</p>
+ * tenant" — a caller is to hash without a pepper application; this is
+ * the shape for single-tenant deployments that have opted out of
+ * pepper.</p>
  *
  * <p>A {@link PepperReference} carries no key bytes (since 00.85.00),
  * only the {@code keyId} and the {@code PepperMac} that computes the tag
@@ -46,6 +46,15 @@ import java.util.Optional;
  *
  * <p>The resolver must not throw on unknown tenants; an unknown
  * tenant simply has no pepper binding (single-tenant fallback).</p>
+ *
+ * <p><strong>Not wired in this release</strong> (SL117, CWE-684): no code of
+ * the framework calls this resolver. {@code DefaultPasswordHashingService}
+ * takes exactly one {@code PasswordHashPolicy} and one {@code PepperService},
+ * and neither the hashing service, the credential store nor the change and
+ * reset services take a {@link TenantCredentialContext}; every tenant is
+ * hashed with the same policy and the same pepper. A multi-tenant deployment
+ * that needs a policy or a pepper per tenant builds one hashing service per
+ * tenant itself. See {@code docs/security/credentials/standards/gaps.md}.</p>
  */
 @FunctionalInterface
 public interface TenantAwarePepperReferenceResolver {

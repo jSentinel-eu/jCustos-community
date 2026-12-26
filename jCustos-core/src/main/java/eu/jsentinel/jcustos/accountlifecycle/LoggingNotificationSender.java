@@ -34,11 +34,13 @@ import java.util.Objects;
  * scrapers can pivot on the {@link JCustosNotification.Kind} and
  * the attribute keys without parsing free-form text.
  *
- * <p>Secret-bearing attribute values (the plaintext reset /
- * verification token under {@code tokenPlain}, and any key whose name
- * contains {@code token} / {@code secret} / {@code password}) are
- * <strong>redacted</strong> to {@code ***} — the shipped default must
- * never write a single-use token into a log (CWE-532, V00.75.20 R020).
+ * <p>Attribute values are <strong>redacted</strong> to {@code ***} unless
+ * {@link JCustosNotification#isDisplayableAttribute(String)} allows them —
+ * only {@code email} and {@code expiresAt} are printed. The plaintext reset /
+ * verification token under {@code tokenPlain} and every key an application
+ * adds itself (a reset link, a one-time code) are masked, so the shipped
+ * default never writes a single-use secret into a log (CWE-532, V00.75.20
+ * R020, SL040). Attribute keys are always printed.
  * Production deployments register their own transport.
  */
 @ExperimentalJCustosApi
@@ -91,8 +93,9 @@ public final class LoggingNotificationSender implements JCustosNotificationSende
       sb.append(' ').append(LogFieldScrubber.scrub(key)).append('=')
           // JS-SEC-127 (CWE-532): one rule for what counts as a secret attribute,
           // shared with JCustosNotification.toString().
-          .append(JCustosNotification.isSensitiveAttribute(key)
-              ? "***" : LogFieldScrubber.scrub(value));
+          // SL040: an allow-list, so an application key such as resetUrl or otp is masked too.
+          .append(JCustosNotification.isDisplayableAttribute(key)
+              ? LogFieldScrubber.scrub(value) : "***");
     }
     return sb.toString();
   }

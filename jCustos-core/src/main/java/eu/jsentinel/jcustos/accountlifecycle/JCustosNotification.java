@@ -21,7 +21,6 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.logout.SubjectId;
 
 import java.time.Instant;
-import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -35,21 +34,30 @@ import static java.util.Objects.requireNonNull;
  * kind so a recipient (mail-provider adapter, SMS gateway, audit
  * mirror) can dispatch with a single {@code switch}. The
  * {@link #attributes()} map carries kind-specific metadata that
- * doesn't fit on the record (e.g. the plain reset-link URL, the
- * email address being verified) — the framework places stable keys
- * there and the sender is free to consume them by string.
+ * doesn't fit on the record — the framework places the stable keys
+ * listed below there and the sender is free to consume them by string.
  *
  * <p>Stable attribute keys (placed by the framework):
  * <ul>
- *   <li>{@code "tokenPlain"} — the plain token value (never the
+ *   <li>{@value #ATTRIBUTE_TOKEN_PLAIN} — the plain token value (never the
  *       hash) for {@link Kind#PASSWORD_RESET_REQUESTED} and
- *       {@link Kind#EMAIL_VERIFICATION_REQUESTED}.</li>
- *   <li>{@code "email"} — the email address being verified for
+ *       {@link Kind#EMAIL_VERIFICATION_REQUESTED}. This is the only key
+ *       under which the framework places a secret; the sender builds the
+ *       reset or verification link from it.</li>
+ *   <li>{@value #ATTRIBUTE_EMAIL} — the email address being verified for
  *       {@link Kind#EMAIL_VERIFICATION_REQUESTED} and
  *       {@link Kind#EMAIL_VERIFIED}.</li>
- *   <li>{@code "expiresAt"} — ISO-8601 string for
+ *   <li>{@value #ATTRIBUTE_EXPIRES_AT} — ISO-8601 string for
  *       {@code REQUESTED} kinds.</li>
  * </ul>
+ *
+ * <p><strong>Diagnostic output is an allow-list</strong> (SL040, CWE-532):
+ * {@link #toString()} and {@link LoggingNotificationSender} print the value
+ * of {@value #ATTRIBUTE_EMAIL} and {@value #ATTRIBUTE_EXPIRES_AT} only and
+ * mask every other attribute value with {@code ***} — including keys an
+ * application adds itself, such as a ready-made reset link or a short
+ * one-time code. An application that wants a non-secret attribute of its
+ * own in a log line writes it there itself.
  *
  * @param kind       notification category; non-null
  * @param subjectId  recipient subject; non-null
@@ -90,33 +98,74 @@ public record JCustosNotification(
   }
 
   /**
-   * The single rule for which attribute values are secrets: the key contains
-   * {@code token}, {@code secret} or {@code password}, compared without regard
-   * to case. {@link #toString()} and {@link LoggingNotificationSender} both
-   * use it, so that a new attribute key is masked in every place at once
-   * (JS-SEC-127, CWE-532).
+   * Attribute key of the plain reset or verification token.
    *
-   * @param key an attribute key; {@code null} is not sensitive
+   * @since 00.87.00
+   */
+  public static final String ATTRIBUTE_TOKEN_PLAIN = "tokenPlain";
+
+  /**
+   * Attribute key of the email address being verified.
+   *
+   * @since 00.87.00
+   */
+  public static final String ATTRIBUTE_EMAIL = "email";
+
+  /**
+   * Attribute key of the ISO-8601 expiry instant of an issued token.
+   *
+   * @since 00.87.00
+   */
+  public static final String ATTRIBUTE_EXPIRES_AT = "expiresAt";
+
+  /**
+   * The single rule for which attribute values may appear in a log line or a
+   * diagnostic string: only the values of the framework keys
+   * {@value #ATTRIBUTE_EMAIL} and {@value #ATTRIBUTE_EXPIRES_AT}, compared
+   * exactly. Every other key — the plain token under
+   * {@value #ATTRIBUTE_TOKEN_PLAIN} as well as any key an application adds,
+   * such as {@code resetUrl}, {@code otp} or {@code code} — is masked.
+   * {@link #toString()} and {@link LoggingNotificationSender} both use it, so
+   * that one rule governs every place at once (JS-SEC-127, SL040, CWE-532).
+   *
+   * @param key an attribute key; {@code null} is not displayable
+   * @return {@code true} when the value under {@code key} may be written to a
+   *     log or a diagnostic string
+   * @since 00.87.00
+   */
+  public static boolean isDisplayableAttribute(String key) {
+    // SL040: the only keys whose values appear in diagnostic output
+    return ATTRIBUTE_EMAIL.equals(key) || ATTRIBUTE_EXPIRES_AT.equals(key);
+  }
+
+  /**
+   * Whether the value under {@code key} must be kept out of logs and
+   * diagnostic strings; the complement of
+   * {@link #isDisplayableAttribute(String)}.
+   *
+   * <p>Since 00.87.00 (SL040) this is an allow-list rule: every key other
+   * than {@value #ATTRIBUTE_EMAIL} and {@value #ATTRIBUTE_EXPIRES_AT} counts
+   * as sensitive, not only keys containing {@code token}, {@code secret} or
+   * {@code password}; a {@code null} key counts as sensitive too.</p>
+   *
+   * @param key an attribute key
    * @return {@code true} when the value under {@code key} must not be written
    *     to a log or a diagnostic string
    * @since 00.84.00
    */
   public static boolean isSensitiveAttribute(String key) {
-    if (key == null) {
-      return false;
-    }
-    String k = key.toLowerCase(Locale.ROOT);
-    return k.contains("token") || k.contains("secret") || k.contains("password");
+    return !isDisplayableAttribute(key);
   }
 
   /**
-   * Masks the values of sensitive attributes
-   * ({@link #isSensitiveAttribute(String)}), above all the plain reset or
-   * verification token under {@code tokenPlain}. The compiler-generated
+   * Masks the value of every attribute that is not displayable
+   * ({@link #isDisplayableAttribute(String)}), above all the plain reset or
+   * verification token under {@value #ATTRIBUTE_TOKEN_PLAIN}. The compiler-generated
    * {@code toString()} would print the attribute map verbatim, so that any
    * {@link JCustosNotificationSender} which logs the notification it was
    * handed would write a usable reset link into the log (JS-SEC-127,
-   * CWE-532). Keys are listed in sorted order.
+   * CWE-532). Keys are listed in sorted order; their names are shown, their
+   * values only when displayable (SL040).
    *
    * @return a description without secret attribute values
    */
@@ -124,7 +173,7 @@ public record JCustosNotification(
   public String toString() {
     Map<String, String> shown = new TreeMap<>();
     attributes.forEach((key, value) ->
-        shown.put(key, isSensitiveAttribute(key) ? "***" : value));
+        shown.put(key, isDisplayableAttribute(key) ? value : "***"));
     return "JCustosNotification[kind=" + kind
         + ", subjectId=" + subjectId
         + ", tenant=" + tenant

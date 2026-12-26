@@ -143,10 +143,13 @@ import java.util.function.Function;
  *       input only inside {@code hash} → {@code NewPasswordRejected} with its
  *       reason, nothing written (since 00.87.00, defence in depth behind the
  *       check above).</li>
- *   <li>Compare-and-swap the encoded hash with the original envelope as
- *       witness, through {@link CredentialStore#replaceSecretIfCurrent}: the
- *       change time is recorded and a compromise marker cleared in the same
- *       step (JS-SEC-161). Stale → {@code Conflict} (CWE-362).</li>
+ *   <li>Compare-and-swap the new hash with the record read at the start as
+ *       witness - the whole record, version included - through
+ *       {@link CredentialStore#replaceSecretIfUnchanged}: the change time is
+ *       recorded and a compromise marker cleared in the same step
+ *       (JS-SEC-161). Any change of the record since it was judged, a status
+ *       change included, → {@code Conflict} and nothing written (CWE-362,
+ *       SL044, since 00.87.00).</li>
  *   <li>Record the new envelope in the password history, when one is
  *       configured. A failure there is logged and does not undo the change.</li>
  *   <li>If the credential was {@code MUST_CHANGE}, clear it to
@@ -655,7 +658,7 @@ public final class PasswordChangeService implements HasLogger {
   /** The steps of a change after the current password verified. */
   private PasswordChangeResult changeVerified(PasswordChangeCommand command,
                                               CredentialRecord record, String account) {
-    // SB22 (CWE-620): the store records every write through replaceSecretIfCurrent
+    // SB22 (CWE-620): the store records every write through replaceSecretIfUnchanged
     // as a new secret - it cannot tell, since a fresh salt changes every hash.
     // Writing the verified current password again would clear MUST_CHANGE with
     // the initial password still valid. Compared only now, after the
@@ -705,8 +708,13 @@ public final class PasswordChangeService implements HasLogger {
     Instant now = Instant.now(clock);
     // JS-SEC-161 (CWE-620): a new secret, not a rehash - the store records the
     // change and clears the compromise marker together with the hash.
-    CredentialUpdateResult update = store.replaceSecretIfCurrent(
-        command.username(), record.encodedHash(), newHash.encodedHash(), now);
+    // SL044 (CWE-367): the witness is the whole record the lifecycle and the
+    // rotation duty were judged on. A status change since the read - an
+    // administrator's ACTIVE -> COMPROMISED -> DISABLED during the two KDF runs -
+    // leaves the hash alone, and with the hash as the only witness this write
+    // would clear the compromise marker it never saw.
+    CredentialUpdateResult update =
+        store.replaceSecretIfUnchanged(record, newHash.encodedHash(), now);
     if (!(update instanceof CredentialUpdateResult.Updated)) {
       return rejected(account, PasswordChangeRejected.Reason.CONFLICT,
           PasswordChangeResult.Conflict.INSTANCE);

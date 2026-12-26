@@ -281,9 +281,9 @@ public final class EmailVerificationService implements HasLogger {
     notify(JCustosNotification.Kind.EMAIL_VERIFICATION_REQUESTED,
         subjectId, now,
         Map.of(
-            "tokenPlain", plain,
-            "email", email,
-            "expiresAt", record.expiresAt().toString()));
+            JCustosNotification.ATTRIBUTE_TOKEN_PLAIN, plain,
+            JCustosNotification.ATTRIBUTE_EMAIL, email,
+            JCustosNotification.ATTRIBUTE_EXPIRES_AT, record.expiresAt().toString()));
     return Result.success(new IssuedToken(plain, record));
   }
 
@@ -355,7 +355,7 @@ public final class EmailVerificationService implements HasLogger {
     publishVerified(now, record.subjectId(), record.email(), record.tokenHash());
     notify(JCustosNotification.Kind.EMAIL_VERIFIED,
         record.subjectId(), now,
-        Map.of("email", record.email()));
+        Map.of(JCustosNotification.ATTRIBUTE_EMAIL, record.email()));
     return Optional.of(record);
   }
 

@@ -18,10 +18,15 @@ package eu.jsentinel.jcustos.accountlifecycle;
 
 import eu.jsentinel.jcustos.audit.RecordingSlf4jLogger;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.CredentialTestKit;
+import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.credential.token.single.InMemorySingleUseTokenStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 
@@ -76,6 +81,72 @@ class LoggingNotificationSenderTest {
     // the injected " subject=admin" cannot appear as a standalone token — every space became '?'.
     assertFalse(line.contains(" subject=admin"), line);
     assertTrue(line.contains("x@evil.com??NOTIFY?type=PASSWORD_RESET_COMPLETED?subject=admin"), line);
+  }
+
+  private static final String RESET_URL = "https://app.example/reset?t=SYNTHETIC-PLAIN-VALUE";
+  private static final String OTP = "493817";
+  private static final String TOKEN = "SYNTHETIC-TOKEN";
+  private static final String EXPIRES_AT = "2026-12-22T10:00:00Z";
+
+  private static JCustosNotification applicationKeys() {
+    return new JCustosNotification(
+        JCustosNotification.Kind.PASSWORD_RESET_REQUESTED,
+        new SubjectId("alice"),
+        TenantId.DEFAULT,
+        Instant.parse("2026-12-22T09:45:00Z"),
+        Map.of("resetUrl", RESET_URL, "otp", OTP,
+            JCustosNotification.ATTRIBUTE_TOKEN_PLAIN, TOKEN,
+            JCustosNotification.ATTRIBUTE_EXPIRES_AT, EXPIRES_AT));
+  }
+
+  @Test
+  @DisplayName("SL040: toString masks a reset link and a one-time code under application keys")
+  void toStringMasksApplicationKeys() {
+    String text = applicationKeys().toString();
+
+    for (String secret : new String[] {RESET_URL, "SYNTHETIC-PLAIN-VALUE", OTP, TOKEN}) {
+      assertFalse(text.contains(secret), text);
+    }
+    assertTrue(text.contains("resetUrl=***"), text);
+    assertTrue(text.contains("otp=***"), text);
+    assertTrue(text.contains("expiresAt=" + EXPIRES_AT), text);
+  }
+
+  @Test
+  @DisplayName("SL040: the NOTIFY line masks a reset link and a one-time code under application keys")
+  void notifyLineMasksApplicationKeys() {
+    RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
+
+    new LoggingNotificationSender(logger).send(applicationKeys());
+
+    assertEquals(1, logger.messages.size());
+    String line = logger.messages.getFirst();
+    for (String secret : new String[] {RESET_URL, "SYNTHETIC-PLAIN-VALUE", OTP, TOKEN}) {
+      assertFalse(line.contains(secret), line);
+    }
+    assertTrue(line.contains(" resetUrl=***"), line);
+    assertTrue(line.contains(" otp=***"), line);
+    assertTrue(line.contains(" tokenPlain=***"), line);
+    assertTrue(line.contains(" expiresAt=" + EXPIRES_AT), line);
+  }
+
+  @Test
+  @DisplayName("SL040 / R020: a reset issued by PasswordResetService never logs its plain token")
+  void passwordResetEndToEnd() {
+    RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
+    PasswordResetService service = new PasswordResetService(
+        new InMemorySingleUseTokenStore<>(), new Sha256TokenHasher(),
+        new CredentialTestKit.RecordingAudit(), new LoggingNotificationSender(logger),
+        TenantId.DEFAULT, Clock.systemUTC());
+
+    PasswordResetService.IssuedToken issued =
+        service.request(new SubjectId("alice"), Duration.ofMinutes(15));
+
+    assertEquals(1, logger.messages.size());
+    String line = logger.messages.getFirst();
+    assertFalse(line.contains(issued.plainToken()), line);
+    assertTrue(line.contains(" tokenPlain=***"), line);
+    assertTrue(line.contains(" expiresAt=" + issued.record().expiresAt()), line);
   }
 
   @Test

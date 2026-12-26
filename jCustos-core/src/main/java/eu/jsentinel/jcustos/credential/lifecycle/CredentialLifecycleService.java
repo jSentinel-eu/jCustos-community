@@ -73,10 +73,13 @@ import java.util.function.Supplier;
  * refused with {@link InvalidStatusTransitionException.Reason#SECRET_ROTATION_REQUIRED}
  * while {@link CredentialRecord#secretRotationRequired()} holds - whichever
  * status it comes from. Only a password change or a consumed reset, which
- * write the new secret through {@link CredentialStore#replaceSecretIfCurrent},
- * clear the requirement. The update compares the whole record
+ * write the new secret through {@link CredentialStore#replaceSecretIfUnchanged},
+ * clear the requirement. The status update compares the whole record
  * ({@link CredentialStore#updateStatusIfUnchanged}), so the judgement and the
- * write concern the same version of it.</p>
+ * write concern the same version of it; since 00.87.00 (SL044, CWE-367) the
+ * write of the new secret does the same, so a status this service sets while
+ * a change or a reset is in flight refuses that write instead of having its
+ * compromise marker cleared by it.</p>
  *
  * <p>With a store that does not keep the proof
  * ({@link CredentialStore#recordsSecretRotation()} is {@code false}) the
