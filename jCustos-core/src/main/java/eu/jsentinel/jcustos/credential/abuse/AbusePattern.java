@@ -40,7 +40,12 @@ public enum AbusePattern {
   CREDENTIAL_STUFFING,
   /**
    * A burst of password-reset requests for the same identity or from
-   * the same client — automated reset abuse.
+   * the same client — automated reset abuse. The signal's
+   * {@link AbusePatternSignal#distinctTargets()} tells the two apart: {@code 1}
+   * for many requests for one username, the number of distinct usernames for
+   * one client that requested resets for many of them (the per-client
+   * detection since 00.87.00, SL049; until then only the per-username one
+   * existed).
    */
   RESET_ABUSE
 }

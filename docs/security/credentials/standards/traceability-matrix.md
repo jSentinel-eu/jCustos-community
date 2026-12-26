@@ -86,7 +86,7 @@ Status legend identical to `asvs-v2-mapping.md`.
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
 | PWH-K1 | `AbuseDetectionService` + multi-dim limits        | ✅ | `credential.abuse.*`                                       | `InMemoryAbuseDetectionServiceTest`                  | ASVS 2.2.1 / NIST 5.2.2 | CWE-307 |
-| PWH-K2 | Stuffing / spraying / reset detectors              | ✅ | `credential.abuse.AbusePatternMonitor`                     | `AbusePatternMonitorTest`                            | —                    | CWE-307   |
+| PWH-K2 | Stuffing / spraying / reset detectors              | ✅ | `credential.abuse.AbusePatternMonitor`                     | `AbusePatternMonitorTest`, `AbusePatternMonitorResetByClientTest`, `AbusePatternMonitorArrivalOrderTest` | —                    | CWE-307   |
 
 ## M — Metrics
 

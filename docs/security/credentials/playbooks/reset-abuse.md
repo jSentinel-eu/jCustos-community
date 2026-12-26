@@ -13,7 +13,14 @@ from that version on.
 
 ## Trigger
 
-- `AbusePatternMonitor` raises a `RESET_ABUSE` signal.
+- `AbusePatternMonitor` raises a `RESET_ABUSE` signal. Its
+  `distinctTargets` field tells the two shapes apart (since
+  V00.87.00, SL049): `1` is a burst of requests for one account
+  (default: 5 per account and hour); a value above `1` is one client
+  that asked for resets of that many different accounts (default:
+  10 per client and hour) - a campaign across accounts. Until
+  V00.87.00 the monitor only counted per account, and a client that
+  asked once for each of many accounts raised no signal.
 - Audit shows an elevated rate of
   `PasswordResetRequested` events against a single account or a
   set of accounts.
@@ -101,6 +108,16 @@ from that version on.
   account within an hour is answered with `AbuseDecision.Delay`
   and the seventh with `AbuseDecision.Block`; per client address
   the limits are 10 (delay) and 30 (block) per hour.
+- Per client address means per address bucket (since V00.87.00,
+  SL033, CWE-799): an IPv6 address counts for its /64 prefix
+  (`2001:db8:0:1::/64`), as the address counters of the login
+  policies do since V00.84.00; an IPv4 address counts exactly. A
+  host that picks a new source address from its /64 for every
+  request no longer gets a fresh budget each time. The `subjectId`
+  of a `RESET_REQUEST/CLIENT_ADDRESS` event is the bucket. Pass
+  another prefix length to the five-argument constructor of
+  `InMemoryAbuseDetectionService` - `128` counts every IPv6
+  address exactly.
 - The per-username counter is keyed on the account, not on the
   spelling: `InMemoryAbuseDetectionService` applies a
   `SubjectKeyCanonicalizer` (by default NFKC, lower case, trimmed),

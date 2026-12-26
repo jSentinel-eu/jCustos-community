@@ -179,6 +179,10 @@ public final class AbuseLimitsPolicy {
    * stays within its budget ({@value #PASSWORDLESS_START_GLOBAL_BLOCK} &times; 2 = 4 000,
    * {@value #CEREMONY_START_GLOBAL_BLOCK} &times; 2 = 6 000), so the throttle refuses before a
    * budget is full.</p>
+   *
+   * <p>"Per client address" means per address bucket (since 00.87.00, SL033):
+   * {@link InMemoryAbuseDetectionService} counts an IPv6 address for its /64 prefix by default,
+   * an IPv4 address exactly - see {@link eu.jsentinel.jcustos.net.AddressBucket}.</p>
    */
   public static AbuseLimitsPolicy defaults() {
     Duration loginWindow = Duration.ofMinutes(15);

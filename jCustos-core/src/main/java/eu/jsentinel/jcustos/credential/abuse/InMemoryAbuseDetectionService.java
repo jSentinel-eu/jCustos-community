@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.BoundedAttemptTable;
 import eu.jsentinel.jcustos.util.CapacityBound;
@@ -159,8 +160,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * an application passes as client address or tenant. The user name is the canonicaliser's output
  * passed through {@link SubjectKeyCanonicalizer#boundedKey(String)} - at most
  * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} (256) code units -, the client address is
- * {@link AddressBucket#boundedText(String)} of the text - trimmed, lower-cased and at most
- * {@link AddressBucket#MAX_TEXT_LENGTH} (80) code units -, and the tenant, in the key of the
+ * its {@link AddressBucket#of(String, int) bucket} - for text that is no IP literal
+ * {@link AddressBucket#boundedText(String)} of the text, trimmed, lower-cased and at most
+ * {@link AddressBucket#MAX_TEXT_LENGTH} (80) code units (see below for IP literals) -, and the
+ * tenant, in the key of the
  * {@link AbuseDimension#TENANT} dimension and in the account key, is bounded at 256 code units in
  * the same way. A text over its bound is replaced by its digest key
  * ({@link SubjectKeyCanonicalizer#OVERLONG_KEY_PREFIX} and a SHA-256): two different over-long
@@ -180,6 +183,23 @@ import java.util.concurrent.locks.ReentrantLock;
  * differs from another only in case or in surrounding whitespace shares its counter, and the
  * {@link RateLimitExceeded#subjectId()} of a {@link AbuseDimension#CLIENT_ADDRESS} event is the
  * address as counted.</p>
+ *
+ * <p>One counter per IPv6 prefix (since 00.87.00, SL033, the sibling of F22 / JS-SEC-062,
+ * CWE-799, CWE-307): the key of the {@link AbuseDimension#CLIENT_ADDRESS} dimension is
+ * {@link AddressBucket#of(String, int)} of the address, as in the address counters of the login
+ * policies. An IPv6 address counts for its network prefix of {@code ipv6PrefixLength} bits -
+ * {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH} (64) unless the full constructor is given
+ * another length - written in the canonical form of RFC 5952, so {@code 2001:db8:0:1::1},
+ * {@code 2001:0db8:0000:0001:0:0:0:1} and {@code [2001:db8:0:1::7]:4711} all count as
+ * {@code 2001:db8:0:1::/64}. An IPv4 address, an IPv4-mapped one included, stays exact; text that
+ * is no IP literal is the {@link AddressBucket#boundedText(String) bounded text} as before. An
+ * IPv6 host is usually given a whole /64 and can pick a new source address from it for every
+ * request; until 00.87.00 each of these addresses had a budget of its own, and the per-address
+ * limits of {@link AbuseLimitsPolicy#defaults()} - the only default limits on how many accounts
+ * one client may touch - never held back such a client. Hosts that share a prefix share its
+ * budget; a deployment that needs exact counting passes {@code 128}. The
+ * {@link RateLimitExceeded#subjectId()} of a {@link AbuseDimension#CLIENT_ADDRESS} event is the
+ * bucket, {@code 2001:db8:0:1::/64} for instance.</p>
  *
  * <p>Auditing is best-effort: block / step-up / delay decisions are
  * published as {@link RateLimitExceeded} events with the attempt type and the
@@ -354,6 +374,8 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   private final SafeAuditPublisher audit = new SafeAuditPublisher(InMemoryAbuseDetectionService.class);
   private final int maxEntries;
   private final SubjectKeyCanonicalizer canonicalizer;
+  /** SL033 (CWE-799): bits of an IPv6 address that identify its {@code CLIENT_ADDRESS} counter. */
+  private final int ipv6PrefixLength;
   /** Serialises every access to {@link #counters} (SB03); held for O(log n) work only. */
   private final ReentrantLock lock = new ReentrantLock();
   /**
@@ -391,7 +413,9 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   }
 
   /**
-   * Full constructor.
+   * Constructor with the default IPv6 prefix of
+   * {@link LoginAttemptLimits#DEFAULT_IPV6_PREFIX_LENGTH} bits for the
+   * {@link AbuseDimension#CLIENT_ADDRESS} dimension.
    *
    * @param policy        limits per attempt type and dimension; non-null
    * @param auditService  audit sink; non-null
@@ -405,6 +429,39 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
   public InMemoryAbuseDetectionService(
       AbuseLimitsPolicy policy, JCustosAuditService auditService, int maxEntries,
       SubjectKeyCanonicalizer canonicalizer) {
+    this(policy, auditService, maxEntries, canonicalizer,
+        LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH);
+  }
+
+  /**
+   * Full constructor.
+   *
+   * @param policy           limits per attempt type and dimension; non-null
+   * @param auditService     audit sink; non-null
+   * @param maxEntries       upper bound on tracked counter keys; at least 1
+   * @param canonicalizer    maps a user name onto the key of the
+   *                         {@link AbuseDimension#USERNAME} dimension (JS-SEC-123);
+   *                         use the instance the credential store and the login
+   *                         policy use; non-null
+   * @param ipv6PrefixLength bits of an IPv6 address that identify the
+   *                         {@link AbuseDimension#CLIENT_ADDRESS} counter it is counted in
+   *                         (SL033), from {@link LoginAttemptLimits#MIN_IPV6_PREFIX_LENGTH} to
+   *                         {@link LoginAttemptLimits#MAX_IPV6_PREFIX_LENGTH}; use the length
+   *                         of the login policy's {@code AddressLimit}; {@code 128} counts every
+   *                         IPv6 address exactly
+   * @throws IllegalArgumentException when {@code ipv6PrefixLength} is outside its range
+   * @since 00.87.00
+   */
+  public InMemoryAbuseDetectionService(
+      AbuseLimitsPolicy policy, JCustosAuditService auditService, int maxEntries,
+      SubjectKeyCanonicalizer canonicalizer, int ipv6PrefixLength) {
+    if (ipv6PrefixLength < LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH
+        || ipv6PrefixLength > LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH) {
+      throw new IllegalArgumentException("ipv6PrefixLength must be between "
+          + LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH + " and "
+          + LoginAttemptLimits.MAX_IPV6_PREFIX_LENGTH + ": " + ipv6PrefixLength);
+    }
+    this.ipv6PrefixLength = ipv6PrefixLength;
     this.policy = Objects.requireNonNull(policy, "policy");
     this.auditService = Objects.requireNonNull(auditService, "auditService");
     if (maxEntries < 1) {
@@ -979,8 +1036,10 @@ public final class InMemoryAbuseDetectionService implements AbuseDetectionServic
           .map(SubjectKeyCanonicalizer::boundedKey)
           .map(name -> accountKey(context.tenant(), name));
       // SB04: deliberately across tenants - an address belongs to no tenant;
-      // RF06 (CWE-770): bounded as the login throttles bound it.
-      case CLIENT_ADDRESS -> context.clientAddress().map(AddressBucket::boundedText);
+      // RF06 (CWE-770): bounded as the login throttles bound it;
+      // SL033 (CWE-799): an IPv6 address counts for its prefix, as in F22.
+      case CLIENT_ADDRESS -> context.clientAddress()
+          .map(address -> AddressBucket.of(address, ipv6PrefixLength));
       case TENANT -> Optional.of(tenantKey(context.tenant()));
       case GLOBAL -> Optional.of("*");
     };

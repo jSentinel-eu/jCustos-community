@@ -646,6 +646,31 @@ deploy.
 | Docs | `docs/dx/5-minute-setup-eventbus.md` section 5 (storing what was accepted), section 6 (the persistent stores of 00.87.00 and `purgeExpired` on earlier releases, SC027; the 503 answer and the request deadline of the bridge, SC028/SC029); `docs/operations/backup-and-restore.md` (the enterprise event storage changes its stored format in 00.87.00 - back it up before the upgrade); Javadoc of `ConsumePipeline`, the two SPIs and the new types. |
 | Tests | `ConsumePipelineAcceptTest` (10, new): a refusing sink on a fresh scope and on a scope at `5` with a tolerated gap leaves `hasSeen == false` and the original sequence, and the retry is accepted; a fresh scope whose first envelope is `50` (`new SequenceValidator(100, 10)`) is empty afterwards and accepts the retry and the next envelope (the blocker of the first review of this item); a throwing sink and an `Error` of the sink; a replay store without `forget` (`REPLAY_MARK_KEPT`, sequence kept, the next envelope passes); a later envelope committed inside the sink (`SEQUENCE_MOVED_ON`); a replay store that throws in `markSeen`, through `verifyAndAccept` and through `verify`; rejections never reach the sink. `ReplayStoreWithoutForgetContractTest` and `SequenceStoreWithoutClearContractTest` (testkit) run the contracts against stores that keep the defaults. |
 
+### The abuse detection counts an IPv6 client for its /64 (SL033)
+
+| Area | Change |
+|---|---|
+| `InMemoryAbuseDetectionService` (CWE-799, CWE-307; sibling of F22 / JS-SEC-062) | The key of the `CLIENT_ADDRESS` dimension is `AddressBucket.of(address, ipv6PrefixLength)`, as in the address counters of the login policies since 00.84.00: an IPv6 address counts for its network prefix, /64 by default, written in RFC 5952 form (`2001:db8:0:1::/64`); an IPv4 address, an IPv4-mapped one included, stays exact; brackets and port are dropped; text that is no IP literal stays the bounded text of RF06. Until now every address of a /64 had a budget of its own, so one IPv6 host that picked a new source address for every request was never held back by the per-address limits of `AbuseLimitsPolicy.defaults()` - the only default limits on how many accounts one client may touch (reset requests, sign-ins, single-use tokens, enrolment links, WebAuthn ceremonies). The `subjectId` of a `CLIENT_ADDRESS` `RateLimitExceeded` event is the bucket. |
+| New constructor | `InMemoryAbuseDetectionService(policy, audit, maxEntries, canonicalizer, ipv6PrefixLength)` (`@since 00.87.00`); the length runs from `LoginAttemptLimits.MIN_IPV6_PREFIX_LENGTH` (32) to `MAX_IPV6_PREFIX_LENGTH` (128), anything else is refused with `IllegalArgumentException`. The three existing constructors use `LoginAttemptLimits.DEFAULT_IPV6_PREFIX_LENGTH` (64). |
+| Docs | Javadoc of `InMemoryAbuseDetectionService`, `AbuseLimitsPolicy.defaults()` and `AddressBucket`; `docs/security/credentials/playbooks/reset-abuse.md` (section "Throttle"), `docs/security/deployment/cluster.md` (abuse detection per node). |
+| Tests | `InMemoryAbuseDetectionServiceIpv6PrefixTest` (7, new, `jCustos-core`): 400 reset requests for 400 accounts from 400 addresses of one /64 - 30 pass, the block event names `2001:db8:0:1::/64`; two /64 keep two budgets; five spellings of one address share a counter; IPv4 stays exact and an IPv4-mapped address shares its counter; /128 restores one budget per address, /48 joins two /64, a length outside 32 to 128 is refused; an address text of 10 000 characters keeps a bounded key; the same through a real `PasswordResetService`. `DemoLoginIpv6PrefixTest` (1, new, `demo-rest`): 200 sign-ins for 200 accounts through a trusted loopback proxy, each with another `X-Forwarded-For` of one /64 - 120 reach the password check, 80 are answered `429`. Six of the seven core tests fail against the code before the fix. |
+
+### The pattern monitor forgets a purged key completely (SL048)
+
+| Area | Change |
+|---|---|
+| `AbusePatternMonitor` (CWE-770, CWE-401; incomplete fix of ER11 / JS-SEC-078, sibling of SA18 (b)) | Each table keeps its keys and their order of arrival in one insertion-ordered map under one lock, as `InMemoryRateLimitStore` does since SA18 (b). `purgeIdle` and the bound remove a key together with its place in the order. Until now the order lived in a separate queue that only the bound shortened: with the retention sweep the Javadoc recommends, the tables stayed below `maxTrackedKeys` and the queues kept every user name and client address ever seen for the life of the process (measured: 100 000 queue entries with `maxTrackedKeys` 1 000 and empty tables), and a stale queue entry could evict a key that had just been tracked anew, so a pattern in progress was forgotten. An observation that races with the purge or the eviction of its key tracks the key anew instead of writing into a window nobody reads. Constructors, `observe`, `purgeIdle` and `snapshotCardinalities` keep their signatures and meaning. |
+| Tests | `AbusePatternMonitorArrivalOrderTest` (3, new): 500 rounds of 500 new keys per table, each followed by `purgeIdle(now + 2 h)` - the order never holds more than the bound and is empty after each purge; a key purged and tracked anew is not evicted by its stale place and its fifth reset request still signals (fails against the code before the fix); eight threads observe while another purges - the bound holds at every check, nothing throws, and each of 400 clients crosses the spraying threshold exactly once. |
+
+### The pattern monitor detects reset abuse per client (SL049)
+
+| Area | Change |
+|---|---|
+| `AbusePatternMonitor` (CWE-778, CWE-693) | `RESET_REQUEST` feeds a second detector keyed by the client: one client that requests resets for `resetAbuseDistinctUsersPerClient` distinct user names within `resetAbuseClientWindow` (default 10 per hour) raises `RESET_ABUSE` with `distinctTargets` = the number of those names. The client counts in its address bucket (IPv6 per /64, as in SL033); a request without a user name counts as a target of its own. The class description, `AbusePattern.RESET_ABUSE` and the playbook promised this detection, but until now the monitor counted per user name only, so a client that asked once for each of many accounts raised no signal. The per-user-name detector is unchanged and still reports `distinctTargets` 1. The client table is bounded by `maxTrackedKeys` and purged by `purgeIdle` like the others. |
+| `AbusePatternMonitor.Config` | Two new components, `resetAbuseDistinctUsersPerClient` (0 disables) and `resetAbuseClientWindow`; new constants `DEFAULT_RESET_ABUSE_DISTINCT_USERS_PER_CLIENT` (10) and `DEFAULT_RESET_ABUSE_CLIENT_WINDOW` (1 h), experimental. The six-argument constructor stays and takes these defaults; `Config.defaults()` contains them. |
+| Docs | Javadoc of `AbusePatternMonitor`, `AbusePattern.RESET_ABUSE` and `AbusePatternSignal.distinctTargets`; `docs/security/credentials/playbooks/reset-abuse.md` ("Trigger": what `distinctTargets` 1 and above 1 mean). |
+| Tests | `AbusePatternMonitorResetByClientTest` (9, new): ten requests from `127.0.0.1` for `u0` to `u9` raise exactly one signal with `distinctTargets` 10; from ten loopback addresses none; ten sources of one /64 count as one client; five requests for `alice` still give `distinctTargets` 1; threshold 0 disables the detector, and nine requests without a user name plus one with it reach the threshold; the window expires; with `maxTrackedKeys` 2 three clients leave two; the six-argument `Config` takes the defaults; over a JDK `HttpServer` on loopback with the real `InMemoryAbuseDetectionService` and `AbuseLimitsPolicy.defaults()`, the tenth reset request for ten names from one client raises the signal while every decision of the address throttle is still `Allow`. Two of them, run against the monitor before the fix, fail. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -729,11 +754,31 @@ maintainer's confirmation:
 | SC033-D1 (`a06b3889`) | How do consumers of `jCustos-vaadin` built with Maven 3.9 receive the pinned Jackson 3 version? | (a) `jCustos-vaadin` declares `jackson-core` and `jackson-databind` itself, managed at `jackson3.version`; the consumer probe stays strict |
 | SC028-D1 (`b1ca3c81`) | Does the publish endpoint record an envelope the event store could not take as a dead letter? | (b) No; a log line and a counter, the producer retries the unchanged envelope (enterprise) |
 | SC028-D2 (`2c0f93dc`) | How does the undo return a fresh sequence scope to its fresh state? | (b) A new SPI method `compareAndClear` with a non-writing default `false`; the shipped stores implement it atomically |
+| SL033-D1 (`2e744a99`) | Where is the IPv6 prefix length of the `CLIENT_ADDRESS` dimension of `InMemoryAbuseDetectionService` configured? | (a) A fifth constructor parameter, default 64 for the existing constructors |
+| SL049-D1 (`e142364e`) | How does the per-client reset detector count IPv6 addresses and requests without a user name? | (a) Per address bucket (IPv6 per /64); every request without a user name is a target of its own |
 
 ## Upgrading
 
 Raise the jCustos modules to 00.87.00 and resolve from `repo.jsentinel.eu/releases` first. Before
 deploying, check:
+
+- **Abuse detection counts IPv6 per /64 (SL033), behaviour change.** `InMemoryAbuseDetectionService`
+  counts the `CLIENT_ADDRESS` dimension per address bucket: every IPv6 address of one /64 now
+  draws on one budget, so several hosts behind one /64 - a company network, a carrier-grade
+  gateway - share the per-address limits. Raise those limits in your `AbuseLimitsPolicy` if
+  legitimate traffic reaches them, or pass a longer prefix to the new five-argument constructor;
+  `128` restores one budget per address (not recommended: one host then escapes the limits). Use
+  the same length as the `AddressLimit` of your login policy. Audit evaluations that read the
+  `subjectId` of a `CLIENT_ADDRESS` `RateLimitExceeded` event as an exact address now see the
+  bucket (`2001:db8:0:1::/64`). The counters live in memory, so no data migration is needed. A
+  custom `AbuseDetectionService` should key its address counters with `AddressBucket.of` too.
+- **`AbusePatternMonitor.Config` has two more components (SL049), source change.** The canonical
+  constructor takes eight arguments; the six-argument constructor remains and enables the new
+  per-client reset detector with 10 distinct user names per hour. Code that deconstructs `Config`
+  in a record pattern adds the two components `resetAbuseDistinctUsersPerClient` and
+  `resetAbuseClientWindow`. Alerting on `RESET_ABUSE` now also receives signals with
+  `distinctTargets` above 1 - one client across many accounts; pass `0` as threshold to keep the
+  per-user-name detection only.
 
 - **Own replay and sequence stores (SC028), new SPI methods.** `JCustosEventReplayStore.forget`
   and `JCustosEventSequenceStore.compareAndClear` are default methods that change nothing; a

@@ -27,7 +27,9 @@ import java.util.Optional;
 
 /**
  * The bucket in which a counter keyed on client addresses counts an address (JS-SEC-062,
- * CWE-307): the address counter of the login policies.
+ * CWE-307): the address counter of the login policies and, since 00.87.00 (SL033), the
+ * {@code CLIENT_ADDRESS} dimension of
+ * {@link eu.jsentinel.jcustos.credential.abuse.InMemoryAbuseDetectionService}.
  *
  * <p>An IPv6 host is usually given a whole prefix - a /64 through SLAAC and privacy extensions,
  * a mobile device, a customer LAN - and can pick a new source address within it for every

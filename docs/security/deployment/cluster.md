@@ -305,7 +305,12 @@ this release; their limits therefore add up across the nodes.
 - **Abuse detection** (`AbuseDetectionService`, `AbusePatternMonitor`, `eu.jsentinel.jcustos.credential.abuse`).
   The shipped `InMemoryAbuseDetectionService` keeps its counters on the heap of one node, and there
   is no store SPI for it. Its counters (`AbuseDimension`: user name, client address, tenant, the
-  global ceiling) are therefore per node: with `n` nodes an attacker gets `n` times the volume. The account and address counters
+  global ceiling) are therefore per node: with `n` nodes an attacker gets `n` times the volume.
+  The client-address counters count an IPv6 address for its prefix, /64 by default, like the
+  address counters of the login policy (since V00.87.00, SL033); give a custom implementation
+  the same bucket (`AddressBucket.of`), or a host that rotates its source address within its
+  prefix escapes the address limits. `AbusePatternMonitor` keeps its pattern tables on the heap
+  of one node as well; call its `purgeIdle(now)` from a retention sweep on every node. The account and address counters
   of the login policy above are the cluster-wide limit on password guessing. For cluster-wide abuse
   limits, implement `AbuseDetectionService` over a shared store, as its Javadoc asks of
   multi-node deployments - with an atomic `admit` (decide and count in one step of the store,

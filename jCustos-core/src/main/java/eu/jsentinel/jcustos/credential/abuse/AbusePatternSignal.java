@@ -43,7 +43,10 @@ import java.util.Objects;
  *                        across
  * @param distinctTargets size of the distinct-target set (e.g.
  *                        distinct usernames for SPRAYING, distinct
- *                        clients for STUFFING)
+ *                        clients for STUFFING; for RESET_ABUSE {@code 1}
+ *                        when one username received many requests, the
+ *                        number of distinct usernames when one client
+ *                        requested resets for many - since 00.87.00)
  * @param attempts        total attempts in the window (≥ distinctTargets)
  */
 public record AbusePatternSignal(
