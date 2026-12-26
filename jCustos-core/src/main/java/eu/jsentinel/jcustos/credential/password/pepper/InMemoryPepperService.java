@@ -121,6 +121,13 @@ public final class InMemoryPepperService implements PepperService {
    * Zeroes every held key and forgets all key ids. After this call
    * {@link #containsKey(String)} is {@code false} and {@link #mac(String, byte[])} answers
    * {@link PepperMacFailure#UNKNOWN_KEY} for every key id.
+   *
+   * <p>Only this service is affected: since 00.87.00 (SL039, CWE-664, CWE-374) every service
+   * owns its key copies, also when several were built from one {@link Builder}. Until 00.86.00
+   * services of one builder shared the arrays, so wiping one of them left the others computing
+   * the pepper HMAC with a key of zero bytes under the real key id, without any error.
+   * {@link #activeKeyId()} keeps its value, so a pipeline that hashes with a wiped service
+   * fails instead of writing hashes without a pepper.</p>
    */
   public synchronized void wipe() {
     for (byte[] key : keysById.values()) {
@@ -136,6 +143,15 @@ public final class InMemoryPepperService implements PepperService {
     return keysById.size();
   }
 
+  /**
+   * Assembles a service from one active and zero or more retired keys.
+   *
+   * <p>{@link #addKey(String, byte[])} keeps a copy of each key, so the caller can zero its
+   * array. {@link #build()} may be called more than once; since 00.87.00 (SL039) each call
+   * gives the new service its own copies, so {@link InMemoryPepperService#wipe()} on one
+   * service never zeroes the keys of another or of this builder. A builder that is no longer
+   * needed should be discarded; its own copies stay on the heap until then.</p>
+   */
   public static final class Builder {
 
     private final Map<String, byte[]> keys = new LinkedHashMap<>();
@@ -164,9 +180,11 @@ public final class InMemoryPepperService implements PepperService {
     }
 
     /**
-     * Zeroes every key copy this builder holds and forgets them - for a key source whose load
-     * failed after some keys were copied in (since 00.84.00). A service built from this builder
-     * shares the copies, so this is called instead of {@link #build()}, never after it.
+     * Zeroes every key copy this builder holds and forgets them (since 00.84.00) - for a key
+     * source whose load failed after some keys were copied in, and since 00.87.00 (SL039) also
+     * after a successful {@link #build()}: a built service owns separate copies, which this
+     * call leaves untouched, so the key sources call it on every outcome and no extra copy of
+     * the key material stays on the heap.
      */
     void wipe() {
       for (byte[] key : keys.values()) {
@@ -188,8 +206,11 @@ public final class InMemoryPepperService implements PepperService {
         throw new IllegalStateException(
             "activeKeyId must reference an added key");
       }
-      return new InMemoryPepperService(
-          new LinkedHashMap<>(keys), Optional.of(activeKeyId));
+      // SL039: one copy per service - a shallow map copy shared the arrays, so wipe() on one
+      // service left every other service of this builder computing with a zeroed key
+      Map<String, byte[]> copies = new LinkedHashMap<>();
+      keys.forEach((keyId, key) -> copies.put(keyId, key.clone()));
+      return new InMemoryPepperService(copies, Optional.of(activeKeyId));
     }
   }
 }

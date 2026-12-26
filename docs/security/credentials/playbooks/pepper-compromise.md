@@ -1,6 +1,6 @@
 # Playbook — Pepper Compromise
 
-Status: revised — V00.87.00 (SC034; first draft V00.71.00)
+Status: revised — V00.87.00 (SC034, SL051; first draft V00.71.00)
 CWE: CWE-320 (Key Management Errors), CWE-522 (Insufficiently
 Protected Credentials), CWE-778 (Insufficient Logging)
 
@@ -260,6 +260,24 @@ user base, idle accounts):
   removed key is refused as `emergency/puk-unverifiable` (exit code 5,
   not counted as a wrong PUK); restore the old key read-only or follow
   "PUK lost" in `docs/operations/second-factors.md`.
+- **The password history is not in the credential store either.** With
+  `withPasswordHistory(...)` on the password change or the reset,
+  `PasswordHistoryService.check` verifies every retained entry through
+  the same pipeline, and history entries are never re-encoded. An entry
+  under a removed key (or one the policy refuses, see below) is not a
+  mismatch: the history check becomes indeterminate, the password change
+  answers `VerificationUnavailable` and the reset
+  `PasswordResetRejected` with `UNAVAILABLE` - for an account whose
+  stored hash is already under the new key, too, and for the reset this
+  playbook sends accounts to. The entry never ages out, because no new
+  password can be recorded. Scan the history store as well, over the
+  same user names (`historyStore.recent(name, policy.retainLast())`,
+  then `decode(entry.encodedHash()).envelope().pepperKeyId()` as above),
+  and purge the entries under the old key in the backing storage of the
+  store before the key is removed - `PasswordHistoryStore` has no delete
+  method, and `InMemoryPasswordHistoryStore` loses its entries on a
+  restart. Purging gives up the reuse check against those passwords;
+  that is the price of removing the key.
 - Then remove the old key from the key source and, where it lives in an
   HSM, disable it there. Every account still under it is from now on in
   the state described at the top of this section: answered as
@@ -270,6 +288,77 @@ user base, idle accounts):
   (`rollback-boundaries.md`, "Pepper key destruction").
 - Archive the old key id and the rotation timestamps in the
   incident record. Do **not** archive the key material.
+- **Refusing the old key without destroying it (since 00.87.00,
+  SL051).** Instead of removing the old key at once, a policy built
+  with `acceptPepperKeyId("pepper-new")` refuses every stored hash that
+  names any other key id - like a wrong password, reported internally
+  as `VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED` - while the key
+  material stays in the key source. For the accounts concerned this has
+  the same consequences as the removal described above (no sign-in, no
+  password change, no reuse check in the reset), but it can be undone by
+  dropping the restriction. The pipeline refuses a policy whose accepted
+  key ids do not contain the active key. The restriction refuses
+  password-history entries and emergency PUKs under the old key in the
+  same way: scan and purge the history store as described above before
+  switching it on, or every account with such an entry can no longer
+  change or reset its password.
+
+## Making the pepper mandatory (since 00.87.00, SL051)
+
+Without a setting in the policy the stored envelope decides whether the
+pepper applies: a hash without a pepper key id verifies as a plain KDF
+hash even while a pepper is active, and is reported for a rehash
+(`PEPPER_KEY_ROTATED`). That keeps hashes written before the pepper was
+introduced working, but it also means that anyone who can write to the
+credential store without holding the pepper key can plant a hash
+without a pepper for a password of their choice. Close that path once
+the stock is migrated:
+
+1. **Introduce the pepper.** Load the key set and wire the pepper into
+   the pipeline; new and rehashed hashes carry the active key id.
+2. **Migrate the stock.** Every successful sign-in re-encodes its hash
+   under the pepper. For dormant accounts, scan the credential store as
+   in step 4 for envelopes without a pepper key id
+   (`decoded.envelope().pepperKeyId().isEmpty()`) and force `MUST_CHANGE`
+   or the reset flow for them. Replace the emergency PUKs (step 2): a PUK
+   hashed before the pepper was introduced carries none. With
+   `withPasswordHistory(...)`, scan the password-history store too
+   (`historyStore.recent(name, policy.retainLast())`, the same
+   `pepperKeyId().isEmpty()` test on each `entry.encodedHash()`): history
+   entries are never re-encoded, neither by a sign-in nor by a reset, so
+   every entry written before the pepper stays without one. Purge those
+   entries in the backing storage of the store (the SPI has no delete
+   method) before step 3, accepting that the reuse check no longer knows
+   those passwords.
+3. **Switch the pepper to mandatory.** Build the policy with
+   `requirePepper(true)` (`DefaultPasswordHashPolicy.Builder`, or
+   `pepperRequired()` in an own `PasswordHashPolicy`). From then on a
+   stored hash without a pepper is refused like a wrong password,
+   reported internally as `VERIFICATION_FAILED_PEPPER_REQUIRED` with a
+   WARN line `credential/verification-system-failure`, and an emergency
+   PUK without one is reported as unverifiable. A password-history entry
+   without one is refused too, which makes the history check
+   indeterminate: the password change of that account answers
+   `VerificationUnavailable`, its reset `PasswordResetRejected` with
+   `UNAVAILABLE` - the forced reset of step 2 included - and the entry
+   never ages out, because no new password can be recorded. Switch the
+   setting on only once the scans of the credential store, the emergency
+   PUKs and the history store are all clean. The pipeline refuses the
+   policy at construction when the pepper service has no active key.
+   DX applications build the pipeline with
+   `BouncyCastleHashingServices.modern(policy, limiter, pepper)` or
+   `PasswordHashingServices.defaults(policy, limiter, pepper)` and hand
+   it over with `.hashing(...)`; `.pepper(...)` with `.modern()` or
+   `.pbkdf2Defaults()` uses the shipped policies, which do not require
+   the pepper.
+4. **After a rotation,** restrict the accepted key ids
+   (`acceptPepperKeyId(...)`) as described in step 4 once the old key
+   is to be refused - again only after the credential store, the
+   emergency PUKs and the password history carry no hash under the old
+   key.
+
+The setting is a policy change, not a key operation: switching it off
+again restores the previous behaviour.
 
 ## Rollback boundary
 
@@ -322,6 +411,10 @@ the new active key. What follows depends on the branch of step 1:
       decision.
 - [ ] Scan the credential store for envelopes that still carry the old
       key id (step 4).
+- [ ] With `withPasswordHistory(...)`: scan the password-history store
+      for entries under the old key id and purge them (step 4); they
+      are never re-encoded and otherwise block password change and
+      reset of the account.
 - [ ] Only then remove the old key, knowing that every account still
       under it can no longer sign in, change its password or have its
       old password recognised in the reset.

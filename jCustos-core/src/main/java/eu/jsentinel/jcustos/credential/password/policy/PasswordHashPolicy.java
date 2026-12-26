@@ -93,6 +93,13 @@ public interface PasswordHashPolicy {
   /**
    * Returns whether the given provider identifier is acceptable for
    * verification under this policy.
+   *
+   * <p>Enforced since 00.87.00 (SL030, CWE-684): {@link DefaultPasswordHashValidator}
+   * refuses a stored envelope whose provider is not acceptable, like a wrong
+   * password, and the pipeline reports it internally as
+   * {@code VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED}. Until 00.86.00 the answer
+   * had no effect on verification; every registered provider verified every
+   * envelope that named it.</p>
    */
   boolean isProviderAcceptable(String providerId);
 
@@ -105,6 +112,22 @@ public interface PasswordHashPolicy {
   /**
    * Provider identifiers that are still accepted by this policy. The
    * preferred provider is always part of this set.
+   *
+   * <p>Since 00.87.00 (SL030) a stored hash verifies only through a provider in
+   * this set; one that is accepted but not preferred still verifies and is
+   * reported for a {@code PROVIDER_DEPRECATED} rehash. A policy must therefore
+   * list every provider whose stored hashes are to remain verifiable. Leaving a
+   * provider out refuses its hashes without removing it from the registry, which
+   * is a way to contain a provider that turned out to be faulty (see the
+   * provider-compromise playbook).</p>
+   *
+   * <p>The set applies to every stored hash the pipeline verifies, not only to
+   * the credential store: {@code PasswordHistoryService} verifies each retained
+   * history entry through the same pipeline, and a refused entry makes the
+   * history check indeterminate, so password change and reset of that account
+   * are refused (fail-closed) until the entry leaves the history. History entries
+   * are never rehashed. Before a provider is left out, check the password history
+   * store and the emergency PUKs for hashes of that provider as well.</p>
    */
   Set<String> acceptableProviderIds();
 
@@ -209,6 +232,77 @@ public interface PasswordHashPolicy {
    * <p>Default: empty (no policy versions explicitly rejected).</p>
    */
   default Set<Integer> rejectedPolicyVersions() {
+    return Set.of();
+  }
+
+  /**
+   * Whether every stored hash must carry a pepper (SL051, CWE-757, CWE-345).
+   *
+   * <p>With {@code true}, a stored envelope without a pepper key id is refused
+   * on verify, like a wrong password, and reported internally as
+   * {@code VERIFICATION_FAILED_PEPPER_REQUIRED}; the dummy KDF runs as for
+   * every refusal. Without it, the stored envelope decides whether the pepper
+   * applies: a hash without one verifies and is reported for a
+   * {@code PEPPER_KEY_ROTATED} rehash, so that a store can be migrated after a
+   * pepper is introduced &mdash; but then anyone who can write to the
+   * credential store without holding the pepper key can plant a hash without
+   * a pepper. Switch it on once the store is migrated (see the
+   * pepper-compromise playbook). {@code DefaultPasswordHashingService} refuses
+   * a policy with this setting when its pepper service has no active key; like
+   * the check of {@link #acceptedPepperKeyIds()} it runs once, at construction.</p>
+   *
+   * <p>"Migrated" covers every store whose hashes this pipeline verifies, not
+   * only the credential store: the emergency PUKs and, with
+   * {@code withPasswordHistory}, the password history. {@code PasswordHistoryService}
+   * verifies every retained entry through the same pipeline and never rehashes
+   * one; an entry without a pepper is then refused, the history check becomes
+   * indeterminate, and password change ({@code VerificationUnavailable}) and
+   * reset ({@code UNAVAILABLE}) of that account fail closed &mdash; the forced
+   * reset of the migration included, and the entry never ages out because no new
+   * password can be recorded. Scan the history store for entries without a
+   * pepper key id and purge them before switching this on; left alone, an entry
+   * leaves the history only after {@code retainLast} further password changes
+   * made while the setting is still off.</p>
+   *
+   * <p>Default: {@code false} &mdash; the behaviour of 00.86.00 and earlier.</p>
+   *
+   * @return {@code true} to refuse stored hashes without a pepper
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default boolean pepperRequired() {
+    return false;
+  }
+
+  /**
+   * Pepper key ids a stored hash may name (SL051, CWE-757).
+   *
+   * <p>A non-empty set refuses on verify a stored envelope whose pepper key id
+   * is not in it, like a wrong password, reported internally as
+   * {@code VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED} &mdash; a retired key
+   * can thus be refused without deleting it from the pepper source. An
+   * envelope without a pepper is governed by {@link #pepperRequired()} alone.
+   * {@code DefaultPasswordHashingService} refuses a policy whose non-empty set
+   * does not contain the active key of its pepper service. That check runs once,
+   * at construction, against the key that is active then; the shipped pepper
+   * services never change their active key, but an own {@code PepperService}
+   * whose active key changes at runtime is not checked again and must keep it
+   * inside this set.</p>
+   *
+   * <p>Like {@link #pepperRequired()}, the set also governs the emergency PUKs
+   * and the retained entries of the password history: a history entry under a
+   * refused key makes the history check indeterminate and blocks password change
+   * and reset of the account. Purge or replace such entries before restricting
+   * the keys.</p>
+   *
+   * <p>Default: empty &mdash; no restriction; every key id the pepper service
+   * holds is accepted, as in 00.86.00 and earlier.</p>
+   *
+   * @return the accepted pepper key ids; empty for no restriction
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Set<String> acceptedPepperKeyIds() {
     return Set.of();
   }
 }

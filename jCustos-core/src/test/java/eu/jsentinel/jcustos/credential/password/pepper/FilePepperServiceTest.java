@@ -180,6 +180,21 @@ class FilePepperServiceTest {
   }
 
   @Test
+  @DisplayName("SL039: a successful load zeroes the builder's copies; the service keeps its own")
+  void successfulLoadWipesTheBuilderCopies() throws IOException {
+    byte[] active = key(32);
+    keyFile("pepper-2026", active, "rw-------");
+    InMemoryPepperService.Builder keys = InMemoryPepperService.builder();
+
+    FilePepperService service =
+        FilePepperService.fromDirectory(dir).activeKeyId("pepper-2026").load(keys);
+
+    assertEquals(List.of(), keys.heldCopies(), "the builder forgot its copies");
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"),
+        "the service computes with its own copy");
+  }
+
+  @Test
   @DisplayName("a refused retired key file zeroes the keys the load had already copied")
   void failedLoadWipesTheCopiedKeys() throws IOException {
     keyFile("pepper-2026", key(32), "rw-------");

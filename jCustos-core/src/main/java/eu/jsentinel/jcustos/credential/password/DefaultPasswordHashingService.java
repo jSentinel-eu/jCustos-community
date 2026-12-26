@@ -47,6 +47,9 @@ import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperService;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
 import eu.jsentinel.jcustos.credential.password.policy.NewerPolicyVersionException;
+import eu.jsentinel.jcustos.credential.password.policy.PepperKeyNotAcceptedException;
+import eu.jsentinel.jcustos.credential.password.policy.PepperRequiredException;
+import eu.jsentinel.jcustos.credential.password.policy.ProviderNotAcceptedException;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicyConsistency;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationException;
@@ -62,6 +65,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Reference {@link PasswordHashingService}.
@@ -249,6 +253,35 @@ import java.util.Optional;
  * hash was refused as {@code VERIFICATION_FAILED_INVALID_PARAMETERS}, without
  * a log line, in a way indistinguishable from a wrong password.</p>
  *
+ * <p><strong>Providers the policy does not accept (SL030, CWE-684, CWE-1059,
+ * since 00.87.00):</strong> a stored hash whose provider is registered but not
+ * in {@link PasswordHashPolicy#acceptableProviderIds()} is refused through the
+ * dummy KDF as {@link InternalAuditEventType#VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED},
+ * publicly {@link PublicFailureType#INVALID_CREDENTIALS}, with a WARN line; a
+ * provider that is not registered stays
+ * {@link InternalAuditEventType#VERIFICATION_FAILED_UNKNOWN_PROVIDER}. Until
+ * 00.86.00 every registered provider verified the hashes that named it,
+ * whatever the policy listed.</p>
+ *
+ * <p><strong>Required pepper (SL051, CWE-757, CWE-345, since 00.87.00):</strong>
+ * without a pepper setting in the policy the stored envelope decides whether
+ * the pepper applies, so hashes written before a pepper was introduced keep
+ * verifying and are reported for a rehash. A policy with
+ * {@link PasswordHashPolicy#pepperRequired()} refuses a stored hash without a
+ * pepper as {@link InternalAuditEventType#VERIFICATION_FAILED_PEPPER_REQUIRED},
+ * and a non-empty {@link PasswordHashPolicy#acceptedPepperKeyIds()} refuses
+ * any other key id as
+ * {@link InternalAuditEventType#VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED};
+ * both run the dummy KDF, answer
+ * {@link PublicFailureType#INVALID_CREDENTIALS} and log a WARN line. The
+ * constructors refuse such a policy when the pepper service has no active key,
+ * or when the active key is not among the accepted ones, because every hash
+ * the pipeline wrote would then be refused. The check runs once, against the
+ * key active at construction; an own {@code PepperService} whose active key
+ * changes at runtime is not checked again. The settings apply to every hash
+ * this pipeline verifies, so the retained entries of the password history and
+ * the emergency PUKs are refused under them too.</p>
+ *
  * <h2>Unicode normalisation (since 00.87.00)</h2>
  * <p>The pipeline hashes and verifies the password in the form
  * {@link PasswordNormalizer#normalizedCopy(char[], PasswordInputPolicy)} gives
@@ -405,6 +438,9 @@ public final class DefaultPasswordHashingService
     PasswordHashPolicyConsistency.check(policy).peekFailure(reason -> {
       throw new IllegalStateException(reason);
     });
+    // SL051: the same for the pepper - a policy that requires one, or accepts only some keys,
+    // would refuse every hash this pipeline writes without a usable active key
+    requireUsablePepperKey(policy, pepperService);
 
     PasswordHashProvider preferred = providerRegistry.resolve(
         policy.preferredProviderId(), policy.preferredAlgorithm())
@@ -420,6 +456,33 @@ public final class DefaultPasswordHashingService
         ? VerificationCostFloor.calibrate(providerRegistry, policy, codec,
             calibrationPepper())
         : costFloor;
+  }
+
+  /**
+   * SL051: refuses a policy whose pepper settings the pepper service cannot satisfy for new
+   * hashes - one that requires a pepper while the service has no active key, or one whose
+   * non-empty set of accepted key ids does not contain the active key. Either way every hash
+   * this pipeline writes would be refused on its next verification. The check runs once, here:
+   * the shipped pepper services never change their active key, but an own PepperService whose
+   * active key changes at runtime is not checked again.
+   */
+  private static void requireUsablePepperKey(
+      PasswordHashPolicy policy, PepperService pepperService) {
+    Set<String> accepted = policy.acceptedPepperKeyIds();
+    if (!policy.pepperRequired() && accepted.isEmpty()) {
+      // no pepper setting: the pipeline behaves as before 00.87.00
+      return;
+    }
+    Optional<String> activeKey = pepperService.activeKeyId();
+    if (policy.pepperRequired() && (activeKey == null || activeKey.isEmpty())) {
+      throw new IllegalStateException(
+          "policy requires a pepper but the pepper service has no active key");
+    }
+    if (activeKey != null && activeKey.isPresent() && !accepted.isEmpty()
+        && !accepted.contains(activeKey.get())) {
+      throw new IllegalStateException(
+          "the active pepper key is not among the pepper key ids the policy accepts");
+    }
   }
 
   /**
@@ -853,6 +916,25 @@ public final class DefaultPasswordHashingService
       // SB25: distinguishable from damaged parameters; same dummy path
       return rejected(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR,
           InternalAuditEventType.VERIFICATION_FAILED_NEWER_POLICY_VERSION, envelope);
+    } catch (ProviderNotAcceptedException e) {
+      // SL030: a provider that is not registered at all stays an unknown provider, as
+      // before 00.87.00; a registered one the policy no longer lists is refused as such
+      InternalAuditEventType event = providerRegistry
+          .resolve(envelope.providerId(), envelope.algorithm()).isEmpty()
+          ? InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER
+          : InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED;
+      DummyVerificationContext context =
+          event == InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PROVIDER
+              ? DummyVerificationContext.PROVIDER_MISSING
+              : DummyVerificationContext.ENVELOPE_VALIDATION_ERROR;
+      return rejected(context, event, envelope);
+    } catch (PepperRequiredException e) {
+      // SL051: the policy, not the stored envelope, decides whether the pepper applies
+      return rejected(DummyVerificationContext.PEPPER_NOT_ACCEPTED,
+          InternalAuditEventType.VERIFICATION_FAILED_PEPPER_REQUIRED, envelope);
+    } catch (PepperKeyNotAcceptedException e) {
+      return rejected(DummyVerificationContext.PEPPER_NOT_ACCEPTED,
+          InternalAuditEventType.VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED, envelope);
     } catch (PasswordHashValidationException e) {
       return rejected(DummyVerificationContext.ENVELOPE_VALIDATION_ERROR,
           InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS, envelope);
@@ -944,7 +1026,10 @@ public final class DefaultPasswordHashingService
            VERIFICATION_FAILED_UNKNOWN_PROVIDER,
            VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY,
            VERIFICATION_FAILED_INVALID_PARAMETERS,
-           VERIFICATION_FAILED_PROVIDER_ERROR -> logSystemFailure(failed, envelope);
+           VERIFICATION_FAILED_PROVIDER_ERROR,
+           VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED,
+           VERIFICATION_FAILED_PEPPER_REQUIRED,
+           VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED -> logSystemFailure(failed, envelope);
       case VERIFICATION_FAILED_NEWER_POLICY_VERSION -> logNewerPolicyVersion(failed, envelope);
       // a mismatch and the dummy path follow the attacker's volume and would
       // enumerate user names; success is not a failure

@@ -230,18 +230,17 @@ public final class FilePepperService implements PepperService {
       return load(InMemoryPepperService.builder());
     }
 
-    /** Test seam: loads into {@code keys}, which is wiped when the load fails. */
+    /**
+     * Test seam: loads into {@code keys}, which is wiped afterwards whatever the outcome - the
+     * built service owns separate copies (SL039).
+     */
     FilePepperService load(InMemoryPepperService.Builder keys) {
-      boolean built = false;
       try {
-        FilePepperService service = loadInto(keys);
-        built = true;
-        return service;
+        return loadInto(keys);
       } finally {
-        if (!built) {
-          // the keys copied in before the failure must not stay on the heap
-          keys.wipe();
-        }
+        // the builder's copies must not stay on the heap, after a failure (keys copied in
+        // before it) or a success (the service holds its own copies since 00.87.00)
+        keys.wipe();
       }
     }
 

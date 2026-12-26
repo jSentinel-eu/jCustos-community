@@ -87,7 +87,11 @@ public final class EmergencyPukHasher {
       InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY,
       InternalAuditEventType.VERIFICATION_FAILED_INVALID_PARAMETERS,
       InternalAuditEventType.VERIFICATION_FAILED_NEWER_POLICY_VERSION,
-      InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR));
+      InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_ERROR,
+      // 00.87.00: refusals of the policy, which do not depend on the presented PUK
+      InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED,
+      InternalAuditEventType.VERIFICATION_FAILED_PEPPER_REQUIRED,
+      InternalAuditEventType.VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED));
 
   private final PasswordHashingService hashing;
   private final PasswordHashCodec codec;

@@ -242,6 +242,22 @@ class KeyStorePepperServiceTest {
   }
 
   @Test
+  @DisplayName("SL039: a successful copy-mode load zeroes the builder's copies; the service keeps its own")
+  void successfulLoadWipesTheBuilderCopies() throws Exception {
+    byte[] active = key(32);
+    KeyStore store = pkcs12(keys("pepper-2026", active));
+    InMemoryPepperService.Builder keys = InMemoryPepperService.builder();
+
+    KeyStorePepperService service =
+        KeyStorePepperService.fromKeyStore(store, STORE_PASSWORD.toCharArray())
+            .activeAlias("pepper-2026").copyKeys().load(keys);
+
+    assertEquals(List.of(), keys.heldCopies(), "the builder forgot its copies");
+    assertArrayEquals(ExpectedTags.tag(active), ExpectedTags.tagOf(service, "pepper-2026"),
+        "the service computes with its own copy");
+  }
+
+  @Test
   @DisplayName("a missing retired alias zeroes the active key the load had already copied")
   void failedLoadWipesTheCopiedKeys() throws Exception {
     KeyStore store = pkcs12(keys("pepper-2026", key(32)));

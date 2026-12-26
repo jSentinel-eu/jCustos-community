@@ -52,5 +52,14 @@ public enum DummyVerificationContext {
    *             will be removed
    */
   @Deprecated(since = "00.84.30", forRemoval = true)
-  NON_PREFERRED_ALGORITHM_COST_FLOOR
+  NON_PREFERRED_ALGORITHM_COST_FLOOR,
+
+  /**
+   * The stored hash carries no pepper although the policy requires one, or
+   * names a pepper key the policy does not accept (SL051, CWE-757). The
+   * refusal runs the dummy KDF like every other one.
+   *
+   * @since 00.87.00
+   */
+  PEPPER_NOT_ACCEPTED
 }

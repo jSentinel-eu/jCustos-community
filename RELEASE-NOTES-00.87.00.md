@@ -831,6 +831,39 @@ deploy.
 | `CredentialStoreContract` (jCustos-persistence-testkit) | Two new cases for stores that keep the rotation proof: a record whose status went `ACTIVE -> COMPROMISED -> DISABLED` after it was read refuses the new secret as `Stale` and keeps hash and marker; 16 concurrent new secrets over one judged record have exactly one winner. |
 | Tests | `SecretWriteWitnessRaceTest` (4, new, core): with a delegating decorator around the real store that runs the administrator's two steps just before the write, the change ends in `Conflict` (DISABLED: re-enabling is refused with `SECRET_ROTATION_REQUIRED`; MUST_CHANGE: the leaked password then gets `ResetRequired`) and the reset in `UPDATE_CONFLICT` with the link spent; without the interleaving both succeed and record the rotation. `CredentialStoreContractCatchesHashWitnessTest` (1, new, testkit): a store that inherits the hash-only default fails the new contract case and passes the others. |
 
+### The policy's acceptable providers are enforced on verify (SL030, decision SL030-D1)
+
+| Area | Change |
+|---|---|
+| `DefaultPasswordHashValidator` (behaviour change, CWE-684, CWE-1059) | A stored hash whose provider is not in `PasswordHashPolicy.acceptableProviderIds()` is refused with the new `ProviderNotAcceptedException`. Until now the set had no effect on verification although the policy documented it as a rule for it: every registered provider - with `PasswordHashProviderRegistry.fromServiceLoader()` every provider on the class path - verified the hashes that named it, and `addAcceptableProviderId` only fed a plausibility check of the preferred provider. A provider that is accepted but not preferred still verifies and is reported `PROVIDER_DEPRECATED` as before. The gate (and the two of SL051) runs after the format, policy-version and parameter checks, so an envelope those checks refuse keeps its classification of 00.86.00 (`VERIFICATION_FAILED_NEWER_POLICY_VERSION`, `VERIFICATION_FAILED_INVALID_PARAMETERS`) even when its provider is not accepted either. |
+| `DefaultPasswordHashingService` | The refusal runs the dummy KDF, answers `INVALID_CREDENTIALS` and is reported internally as the new `InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED`, with a WARN line `credential/verification-system-failure`. A provider that is not registered at all stays `VERIFICATION_FAILED_UNKNOWN_PROVIDER`, listed or not. |
+| Shipped policies | `BouncyCastleHashingServices.modernPolicy()`, `Pbkdf2Defaults.referencePolicy()`, `Argon2idDefaults`, `BcryptDefaults` and `ScryptDefaults` already list every provider they verify with; their behaviour is unchanged. |
+| Password history | `PasswordHistoryService.check` verifies every retained entry through the same pipeline, and history entries are never rehashed. An entry of a provider the policy does not accept is not a mismatch: the check is `Indeterminate`, so `PasswordChangeService` answers `VerificationUnavailable` and `PasswordResetService` `PasswordResetRejected` with `UNAVAILABLE` for that account (fail-closed, JS-SEC-126), and the entry never ages out because no new password is recorded. |
+| Javadoc and playbook | `PasswordHashPolicy.isProviderAcceptable`, `acceptableProviderIds` and `DefaultPasswordHashPolicy.Builder.addAcceptableProviderId` state the enforcement and name the password history and the emergency PUKs next to the credential store; `provider-compromise.md` names the policy as a containment step for a faulty provider that has to stay registered and asks for a scan of the credential store, the password-history store and the PUKs, with the history entries concerned purged, before the provider is dropped. |
+| Tests | `PolicyAcceptanceGatesTest.ProviderAcceptance` (4, new): with the real JDK provider and a second real PBKDF2 provider under another id, a hash of the second provider under a policy listing only `pbkdf2-jdk` fails with exactly one dummy run, verifies and is reported `PROVIDER_DEPRECATED` once the provider is added, and an unregistered id stays an unknown provider. `PolicyAcceptanceGatesTest.ProviderAcceptance.newerPolicyVersionKeepsItsClassification` (1, new): an unregistered, unlisted provider on a newer policy version is still `VERIFICATION_FAILED_NEWER_POLICY_VERSION`. `DefaultPasswordHashValidatorTest`: `unknownProviderIsNotAValidatorConcern` is replaced by two cases for the gate; `acceptanceGatesRunAfterTheOtherChecks` (1, new) pins the order. |
+
+### A policy can require the pepper and restrict its keys (SL051, decision SL051-D1)
+
+| Area | Change |
+|---|---|
+| `PasswordHashPolicy.pepperRequired()`, `acceptedPepperKeyIds()` (new default methods, experimental; CWE-757, CWE-345, CWE-916) | Until now the stored envelope alone decided whether the pepper applied: a hash without a `pep` field verified as a plain KDF hash although a pepper was active, so a store could never be closed for unpeppered hashes, and anyone with write access to the credential store but not to the pepper key could plant such a hash. With `pepperRequired()` a hash without a pepper is refused on verify; a non-empty `acceptedPepperKeyIds()` refuses every other pepper key id, so a retired key can be refused without deleting it. Defaults `false` and empty: without the settings the behaviour is unchanged (an unpeppered hash verifies and is reported `PEPPER_KEY_ROTATED`). |
+| `DefaultPasswordHashPolicy.Builder.requirePepper(boolean)`, `acceptPepperKeyId(String)` (new, experimental) | Set the two values. |
+| `DefaultPasswordHashValidator`, `DefaultPasswordHashingService` | The validator throws the new `PepperRequiredException` or `PepperKeyNotAcceptedException`; the pipeline runs the dummy KDF with the new `DummyVerificationContext.PEPPER_NOT_ACCEPTED`, answers `INVALID_CREDENTIALS` and reports the new internal types `VERIFICATION_FAILED_PEPPER_REQUIRED` and `VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED` with a WARN line. The constructors refuse a policy that requires a pepper while the pepper service has no active key, or whose accepted key ids do not contain the active key (`IllegalStateException`), because every hash written would be refused. The check runs once, against the key active at construction; the shipped pepper services never change their active key, an own `PepperService` that does is not checked again. |
+| `EmergencyPukHasher.UNVERIFIABLE_REASONS` | Contains the three new refusals of the policy (with SL030), so an emergency PUK stored without a pepper under `requirePepper(true)` is reported as unverifiable, not counted as a wrong PUK. |
+| Password history | The settings apply to every hash the pipeline verifies, the retained entries of `PasswordHistoryService` included, which are never rehashed. A history entry without a pepper under `requirePepper(true)`, or under a key outside `acceptPepperKeyId(...)`, makes the history check `Indeterminate`: the password change of that account answers `VerificationUnavailable`, its reset `PasswordResetRejected` with `UNAVAILABLE` (fail-closed), and the entry never ages out. The Javadoc of `pepperRequired()`, `acceptedPepperKeyIds()`, `requirePepper` and `acceptPepperKeyId` says so. |
+| Playbook | `pepper-compromise.md` describes the migration order: introduce the pepper, migrate or reset the stock and scan the credential store, the emergency PUKs and the password-history store, purge the history entries without a pepper, then switch `requirePepper(true)` on and, after a rotation, restrict the accepted keys under the same condition. Step 4 (removing the old key) and the checklist name the history scan as well. |
+| Follow-up | A DX shortcut (`.pepper(service, PepperMode.REQUIRED)` or a diagnostic "pepper active but not required") is not part of this release (SL051-D1); DX applications that need the setting build the pipeline with `BouncyCastleHashingServices.modern(policy, limiter, pepper)` or `PasswordHashingServices.defaults(policy, limiter, pepper)` and hand it over with `.hashing(...)`. |
+| Tests | `PolicyAcceptanceGatesTest.RequiredPepper` (6, new): with a real `InMemoryPepperService`, an unpeppered hash is refused under `requirePepper(true)` with exactly one dummy run, a hash peppered with the active key verifies without rehash, without the setting the unpeppered hash still verifies and is reported `PEPPER_KEY_ROTATED`, a hash with a still held key outside `acceptPepperKeyId("k2")` is refused through the dummy path, the constructor refuses unsatisfiable settings, and on a hand-driven clock the `PEPPER_REQUIRED` refusal waits for the same deadline (start + floor) as a peppered verification with the right and with a wrong password, with the dummy KDF on the refusal only. `DefaultPasswordHashValidatorTest` (3, new) covers the validator. `InternalAuditEventTypeOrderTest` pins the three constants appended for SL030 and SL051. |
+
+### Services built from one pepper builder no longer share their keys (SL039, decision SL039-D1)
+
+| Area | Change |
+|---|---|
+| `InMemoryPepperService.Builder.build()` (CWE-664, CWE-374) | Every built service gets its own copies of the keys. Until now `build()` copied the map but not the arrays, so all services of one builder shared the key bytes: `wipe()` on one of them left the others computing the pepper HMAC with 32 zero bytes under the real key id, without an error - peppered logins failed, and new hashes carried a publicly known pepper key. |
+| `FilePepperService`, `KeyStorePepperService` (copy mode) | The builder's copies are zeroed after every load, the successful one included, so no second copy of the key material stays on the heap. |
+| Javadoc | `InMemoryPepperService.wipe()`, `Builder` and `Builder.wipe()` describe the ownership of the copies. A wiped service keeps its `activeKeyId()`, so hashing through it fails instead of silently writing hashes without a pepper (optional step 5 of the finding deliberately not taken). |
+| Tests | `InMemoryPepperServiceTest` (2, new): two services of one builder, one wiped - the other answers the same tag as before and not that of a zero key; wiping the builder after `build()` leaves the service intact. `FilePepperServiceTest` and `KeyStorePepperServiceTest` (1 each, new): a successful load leaves no copy in the builder. `PolicyAcceptanceGatesTest.SharedPepperBuilder` (1, new): end to end through `DefaultPasswordHashingService`, a hash written before the wipe still verifies, and one written after it does not verify against a zero key under the same key id. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -929,6 +962,9 @@ maintainer's confirmation:
 | SL047-D1 (`b7dc3814`) | Is the default minimum raised to 12 or only a named ASVS policy added? | (a) Both: `defaults()` returns `asvsLevel1()` with a minimum of 12 |
 | SL040-D1 (`090aa4b2`) | Which attribute values of a `JCustosNotification` may appear in logs and `toString()`? | (a) `email` and `expiresAt`, compared exactly; every other value is masked |
 | SL117-D1 (`791153f9`) | Are the metrics SPI and the tenant resolvers of the credential pipeline wired, removed or only documented for now? | (c) Documentation corrected in 00.87.00 (matrix 🔌, `gaps.md`, Javadoc, documentation test); wiring planned as a later feature |
+| SL030-D1 (`f9f767cc`) | Is the policy's set of acceptable providers enforced on verify or documented as without effect? | (a) Enforced: `ProviderNotAcceptedException`, `VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED`; no switch to turn the enforcement off |
+| SL039-D1 (`7e900802`) | Does `InMemoryPepperService.Builder` clone the keys per service or allow a single `build()` only? | (a) Clone per service; the key sources zero the builder's copies after every load; no "wiped" flag on `activeKeyId()` |
+| SL051-D1 (`3d5e763e`) | Which parts of a mandatory pepper go into 00.87.00? | (a) `pepperRequired()` and `acceptedPepperKeyIds()` in the policy, enforced by validator and pipeline, construction check, playbook; the DX shortcut follows later |
 
 ## Upgrading
 
@@ -1002,6 +1038,46 @@ deploying, check:
 - **Log lines (SL052).** Line breaks and control characters in the user names and exception texts
   of the credential WARN lines are written as `?`; log parsers that matched the raw exception text
   of these lines see the scrubbed form.
+- **Acceptable providers are enforced (SL030, decision SL030-D1), breaking behaviour change for
+  own policies.** A stored hash whose provider is not listed in the policy is now refused like a
+  wrong password (`VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED`, WARN
+  `credential/verification-system-failure`). The shipped policies list all their providers. A
+  policy built with `DefaultPasswordHashPolicy.builder()` must call `addAcceptableProviderId(...)`
+  for every provider whose existing hashes are to keep verifying - a provider registered through
+  `PasswordHashProviderRegistry.fromServiceLoader()` or under an id of your own in particular;
+  otherwise those accounts are refused after the upgrade. An own `PasswordHashPolicy`
+  implementation must return every such provider from `isProviderAcceptable`. Before deploying,
+  compare the provider ids in the stored hashes (`PasswordHashCodec.DEFAULT.decode(hash)
+  .envelope().providerId()`) with the policy - in the credential store, in the emergency PUKs and,
+  with `withPasswordHistory(...)`, in the password-history store
+  (`PasswordHistoryStore.recent(name, retainLast)`). History entries are verified through the same
+  pipeline and never rehashed: an entry of a provider the policy does not list makes the history
+  check indeterminate, so the account can no longer change (`VerificationUnavailable`) or reset
+  (`UNAVAILABLE`) its password, and the entry never ages out. List the provider, or purge such
+  entries in the backing storage of the store before the upgrade. There is no switch to turn the
+  check off. The gate runs after the policy-version and parameter checks, so hashes those checks
+  refused keep their internal classification.
+- **Mandatory pepper (SL051, decision SL051-D1), opt-in.** `requirePepper(true)` and
+  `acceptPepperKeyId(...)` change nothing until they are set. Switch `requirePepper(true)` on only
+  once every stored hash carries a pepper: hashes without one - and emergency PUKs stored without
+  one - are refused from then on and need a password reset or a new PUK. That includes the
+  password history: with `withPasswordHistory(...)` every retained entry is verified through the
+  same pipeline and never rehashed, so an entry written before the pepper makes the history check
+  indeterminate, and the password change (`VerificationUnavailable`) and the reset (`UNAVAILABLE`)
+  of that account fail - the forced reset of the migration included; the entry never ages out.
+  Scan the history store for entries without a pepper key id and purge them before switching the
+  setting on; the same holds for entries under a key outside `acceptPepperKeyId(...)` after a
+  rotation (`pepper-compromise.md`). The construction check runs once; an own `PepperService`
+  whose active key changes at runtime must keep it among the accepted ids. A pipeline whose pepper
+  service has no active key, or whose active key is not among the accepted ones, is refused at
+  construction. New enum constants: `InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED`,
+  `VERIFICATION_FAILED_PEPPER_REQUIRED`, `VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED` (appended,
+  persisted audit storages keep their ordinals) and `DummyVerificationContext.PEPPER_NOT_ACCEPTED`;
+  a `switch` over these enums without a `default` branch must handle them.
+  `PasswordHashValidationException` permits three more subclasses.
+- **Pepper builders (SL039).** No action needed. Code that built several services from one
+  `InMemoryPepperService.Builder` and relied on `wipe()` of one service zeroing the others no
+  longer gets that effect; wipe each service.
 
 - **Own replay and sequence stores (SC028), new SPI methods.** `JCustosEventReplayStore.forget`
   and `JCustosEventSequenceStore.compareAndClear` are default methods that change nothing; a

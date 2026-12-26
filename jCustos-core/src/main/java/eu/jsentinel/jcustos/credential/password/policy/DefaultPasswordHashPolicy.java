@@ -55,6 +55,8 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
   private final Set<Integer> rejectedPolicyVersions;
   private final boolean rejectBelowMinimumOnVerify;
   private final boolean rejectNewerPolicyVersions;
+  private final boolean pepperRequired;
+  private final Set<String> acceptedPepperKeyIds;
 
   private DefaultPasswordHashPolicy(Builder b) {
     this.policyVersion = b.policyVersion;
@@ -75,6 +77,9 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     this.rejectedPolicyVersions = Set.copyOf(b.rejectedPolicyVersions);
     this.rejectBelowMinimumOnVerify = b.rejectBelowMinimumOnVerify;
     this.rejectNewerPolicyVersions = b.rejectNewerPolicyVersions;
+    this.pepperRequired = b.pepperRequired;
+    this.acceptedPepperKeyIds = Collections.unmodifiableSet(
+        new LinkedHashSet<>(b.acceptedPepperKeyIds));
 
     if (policyVersion < 1) {
       throw new IllegalArgumentException("policyVersion must be >= 1");
@@ -202,6 +207,26 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     return rejectNewerPolicyVersions;
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public boolean pepperRequired() {
+    return pepperRequired;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * @since 00.87.00
+   */
+  @Override
+  public Set<String> acceptedPepperKeyIds() {
+    return acceptedPepperKeyIds;
+  }
+
   @Override
   public Map<String, String> maximumParameters(String algorithm) {
     Map<String, String> m = maxByAlgorithm.get(algorithm);
@@ -237,6 +262,8 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     private final Set<Integer> rejectedPolicyVersions = new LinkedHashSet<>();
     private boolean rejectBelowMinimumOnVerify;
     private boolean rejectNewerPolicyVersions = true;
+    private boolean pepperRequired;
+    private final Set<String> acceptedPepperKeyIds = new LinkedHashSet<>();
 
     private Builder() { }
 
@@ -267,6 +294,18 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
       return this;
     }
 
+    /**
+     * Adds a provider whose stored hashes stay verifiable under this policy.
+     * Since 00.87.00 (SL030) the set is enforced on verify: a stored hash of a
+     * provider that is neither preferred nor added here is refused, like a
+     * wrong password, even when the provider is registered. List every provider
+     * whose existing hashes are to keep verifying - in the credential store, in
+     * the password history (a refused history entry blocks password change and
+     * reset of the account) and among the emergency PUKs.
+     *
+     * @param p the provider id
+     * @return this builder
+     */
     public Builder addAcceptableProviderId(String p) {
       this.acceptableProviderIds.add(p);
       return this;
@@ -342,6 +381,44 @@ public final class DefaultPasswordHashPolicy implements PasswordHashPolicy {
     @ExperimentalJCustosApi
     public Builder rejectNewerPolicyVersions(boolean reject) {
       this.rejectNewerPolicyVersions = reject;
+      return this;
+    }
+
+    /**
+     * Whether stored hashes without a pepper are refused on verify (SL051).
+     * Default {@code false}: the stored envelope decides whether the pepper
+     * applies, so a store can be migrated after a pepper is introduced. Switch
+     * it on once every stored hash carries a pepper; hashes without one then
+     * fail like a wrong password and need a password reset. That includes the
+     * emergency PUKs and the retained entries of the password history: a history
+     * entry without a pepper makes the history check indeterminate, so password
+     * change and reset of that account - the forced reset of the migration too -
+     * are refused until the entry is purged; history entries are never rehashed.
+     *
+     * @param require {@code true} to refuse stored hashes without a pepper
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder requirePepper(boolean require) {
+      this.pepperRequired = require;
+      return this;
+    }
+
+    /**
+     * Adds a pepper key id that stored hashes may name (SL051). Once at least
+     * one id is added, a stored hash naming any other key id is refused on
+     * verify, like a wrong password. Without any, every key the pepper service
+     * holds is accepted. Password-history entries and emergency PUKs under another
+     * key are refused as well; see {@link PasswordHashPolicy#acceptedPepperKeyIds()}.
+     *
+     * @param keyId the accepted pepper key id
+     * @return this builder
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Builder acceptPepperKeyId(String keyId) {
+      this.acceptedPepperKeyIds.add(Objects.requireNonNull(keyId, "keyId"));
       return this;
     }
 

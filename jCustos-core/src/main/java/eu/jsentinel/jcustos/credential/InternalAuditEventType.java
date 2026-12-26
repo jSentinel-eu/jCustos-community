@@ -136,5 +136,38 @@ public enum InternalAuditEventType {
    *
    * @since 00.85.00
    */
-  VERIFICATION_FAILED_PEPPER_UNAVAILABLE
+  VERIFICATION_FAILED_PEPPER_UNAVAILABLE,
+  /**
+   * A stored password hash was refused because its provider is not in the
+   * active policy's {@code acceptableProviderIds()} (SL030, CWE-684,
+   * CWE-1059). The provider may well be registered; the policy no longer
+   * accepts it. A dummy KDF runs as for every other refusal, the public outcome
+   * stays {@code INVALID_CREDENTIALS}, and the pipeline logs it at WARN under
+   * {@code credential/verification-system-failure}. A provider that is not
+   * registered at all stays {@link #VERIFICATION_FAILED_UNKNOWN_PROVIDER}.
+   * Until 00.86.00 provider acceptance was not enforced.
+   *
+   * @since 00.87.00
+   */
+  VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED,
+  /**
+   * A stored password hash without a pepper was refused because the active
+   * policy requires one ({@code PasswordHashPolicy.pepperRequired()}, SL051,
+   * CWE-757, CWE-345). A dummy KDF runs as for every other refusal, the public
+   * outcome stays {@code INVALID_CREDENTIALS}, and the pipeline logs it at WARN
+   * under {@code credential/verification-system-failure}.
+   *
+   * @since 00.87.00
+   */
+  VERIFICATION_FAILED_PEPPER_REQUIRED,
+  /**
+   * A stored password hash was refused because it names a pepper key id that
+   * the active policy's non-empty {@code acceptedPepperKeyIds()} does not list
+   * (SL051, CWE-757). A dummy KDF runs as for every other refusal, the public
+   * outcome stays {@code INVALID_CREDENTIALS}, and the pipeline logs it at WARN
+   * under {@code credential/verification-system-failure}.
+   *
+   * @since 00.87.00
+   */
+  VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED
 }

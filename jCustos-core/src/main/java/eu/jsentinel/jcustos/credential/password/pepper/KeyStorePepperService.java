@@ -638,14 +638,16 @@ public final class KeyStorePepperService implements PepperService {
       return logger != null ? logger : HasLogger.staticLogger();
     }
 
-    /** Test seam: loads into {@code keys}, which is wiped when the load fails. */
+    /**
+     * Test seam: loads into {@code keys}, which is wiped afterwards whatever the outcome - a
+     * service built in copy mode owns separate copies (SL039).
+     */
     KeyStorePepperService load(InMemoryPepperService.Builder keys) {
       if (loaded) {
         throw new IllegalStateException(CODE + ": this builder has already loaded its keys");
       }
       loaded = true;
       KeyStore.PasswordProtection protection = null;
-      boolean built = false;
       try {
         if (activeAlias == null) {
           throw new IllegalStateException(CODE + ": no active alias was set");
@@ -673,9 +675,7 @@ public final class KeyStorePepperService implements PepperService {
         protection = password == null ? null : new KeyStore.PasswordProtection(password);
         Set<String> listed = listedAliases(store, source);
         if (computeInStore) {
-          KeyStorePepperService service = loadHandles(store, protection, ids, listed, source);
-          built = true;
-          return service;
+          return loadHandles(store, protection, ids, listed, source);
         }
         for (String alias : ids) {
           byte[] key = secretKey(store, protection, alias, listed, source);
@@ -689,13 +689,11 @@ public final class KeyStorePepperService implements PepperService {
             new KeyStorePepperService(source, ids, keys.activeKeyId(activeAlias).build(), null);
         logger().info("pepper/keys-loaded: {} key(s) from {}, active key id {}",
             ids.size(), source, activeAlias);
-        built = true;
         return service;
       } finally {
-        if (!built) {
-          // the keys copied in before the failure must not stay on the heap
-          keys.wipe();
-        }
+        // the builder's copies must not stay on the heap, after a failure (keys copied in
+        // before it) or a success (the service holds its own copies since 00.87.00, SL039)
+        keys.wipe();
         if (password != null) {
           Arrays.fill(password, '\0');
         }

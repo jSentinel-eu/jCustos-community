@@ -36,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -221,21 +222,99 @@ class DefaultPasswordHashValidatorTest {
   }
 
   @Test
-  @DisplayName("Provider acceptability is left to the rehash engine, not the validator")
-  void unknownProviderIsNotAValidatorConcern() {
-    PasswordHashEnvelope env = new PasswordHashEnvelope(
+  @DisplayName("SL030: a provider the policy does not list is refused with its own exception")
+  void providerNotInPolicyIsRefused() {
+    PasswordHashEnvelope env = envelopeOf("other-provider", Optional.empty());
+    assertThrows(ProviderNotAcceptedException.class, () -> validator.validate(env, policy));
+  }
+
+  @Test
+  @DisplayName("SL030: a provider that is accepted but not preferred passes validation")
+  void acceptedButNotPreferredProviderPasses() {
+    PasswordHashPolicy withSecond = pbkdf2Policy(b -> b.addAcceptableProviderId("other-provider"));
+    assertNotNull(validator.validate(envelopeOf("other-provider", Optional.empty()), withSecond));
+  }
+
+  @Test
+  @DisplayName("SL051: without pepper settings an envelope without a pepper still passes")
+  void noPepperSettingKeepsUnpepperedEnvelope() {
+    assertNotNull(validator.validate(
+        envelopeOf(Pbkdf2ParameterNames.PROVIDER_ID, Optional.empty()), policy));
+  }
+
+  @Test
+  @DisplayName("SL051: requirePepper refuses an envelope without a pepper, not one with")
+  void requiredPepperRefusesUnpepperedEnvelope() {
+    PasswordHashPolicy required = pbkdf2Policy(b -> b.requirePepper(true));
+    assertTrue(required.pepperRequired());
+    assertThrows(PepperRequiredException.class, () -> validator.validate(
+        envelopeOf(Pbkdf2ParameterNames.PROVIDER_ID, Optional.empty()), required));
+    assertNotNull(validator.validate(
+        envelopeOf(Pbkdf2ParameterNames.PROVIDER_ID, Optional.of("k1")), required));
+  }
+
+  @Test
+  @DisplayName("SL051: a non-empty set of accepted pepper keys refuses every other key id")
+  void acceptedPepperKeysRefuseOtherKeys() {
+    PasswordHashPolicy onlyK2 = pbkdf2Policy(b -> b.acceptPepperKeyId("k2"));
+    PepperKeyNotAcceptedException refused = assertThrows(PepperKeyNotAcceptedException.class,
+        () -> validator.validate(
+            envelopeOf(Pbkdf2ParameterNames.PROVIDER_ID, Optional.of("k1")), onlyK2));
+    assertFalse(refused.getMessage().contains("k1"), "the message never names the key id");
+    assertNotNull(validator.validate(
+        envelopeOf(Pbkdf2ParameterNames.PROVIDER_ID, Optional.of("k2")), onlyK2));
+    // without requirePepper an envelope without a pepper is not governed by the key set
+    assertNotNull(validator.validate(
+        envelopeOf(Pbkdf2ParameterNames.PROVIDER_ID, Optional.empty()), onlyK2));
+  }
+
+  @Test
+  @DisplayName("SL030/SL051: the acceptance gates run last, so earlier refusals keep their classification")
+  void acceptanceGatesRunAfterTheOtherChecks() {
+    PasswordHashPolicy strict = pbkdf2Policy(b -> b.requirePepper(true).acceptPepperKeyId("k2"));
+    // newer policy version, provider not listed, no pepper: still the SB25 refusal
+    PasswordHashEnvelope newer = new PasswordHashEnvelope(PasswordHashFormatVersion.V1,
+        CredentialType.PASSWORD, Pbkdf2ParameterNames.ALGORITHM, "other-provider",
+        strict.policyVersion() + 1, Optional.empty(), validParams(), "ZGVyaXZlZA==");
+    assertThrows(NewerPolicyVersionException.class, () -> validator.validate(newer, strict));
+
+    // damaged parameters, provider not listed, refused pepper key: still INVALID_PARAMETERS
+    Map<String, String> damaged = validParams();
+    damaged.put(Pbkdf2ParameterNames.ITERATIONS,
+        Integer.toString(Pbkdf2Defaults.ABSOLUTE_MIN_ITERATIONS - 1));
+    PasswordHashEnvelope broken = new PasswordHashEnvelope(PasswordHashFormatVersion.V1,
+        CredentialType.PASSWORD, Pbkdf2ParameterNames.ALGORITHM, "other-provider",
+        strict.policyVersion(), Optional.of("k1"), damaged, "ZGVyaXZlZA==");
+    PasswordHashValidationException invalid = assertThrows(
+        PasswordHashValidationException.class, () -> validator.validate(broken, strict));
+    assertEquals(PasswordHashValidationException.class, invalid.getClass(),
+        "damaged parameters are refused as such, not by an acceptance gate");
+  }
+
+  private PasswordHashEnvelope envelopeOf(String providerId, Optional<String> pepperKeyId) {
+    return new PasswordHashEnvelope(
         PasswordHashFormatVersion.V1,
         CredentialType.PASSWORD,
         Pbkdf2ParameterNames.ALGORITHM,
-        "unknown-provider",
+        providerId,
         1,
-        Optional.empty(),
+        pepperKeyId,
         validParams(),
         "ZGVyaXZlZA=="
     );
-    // Validator accepts; the pipeline then asks the registry to resolve
-    // the provider id and decides UNKNOWN_PROVIDER vs. PROVIDER_DEPRECATED.
-    assertNotNull(validator.validate(env, policy));
+  }
+
+  private static PasswordHashPolicy pbkdf2Policy(
+      Consumer<DefaultPasswordHashPolicy.Builder> extra) {
+    DefaultPasswordHashPolicy.Builder builder = DefaultPasswordHashPolicy.builder()
+        .policyVersion(1)
+        .preferredAlgorithm(Pbkdf2ParameterNames.ALGORITHM)
+        .preferredProviderId(Pbkdf2ParameterNames.PROVIDER_ID)
+        .defaultParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.defaultParameters())
+        .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.minimumParameters())
+        .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, Pbkdf2Defaults.maximumParameters());
+    extra.accept(builder);
+    return builder.build();
   }
 
   private PasswordHashEnvelope envelopeOfPolicyVersion(int policyVersion) {

@@ -28,6 +28,8 @@ import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashFormatVersi
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Reference {@link PasswordHashValidator}.
@@ -63,6 +65,30 @@ import java.util.Objects;
  * Without that switch, rolling back a policy version increment, or a node
  * still running the previous policy during a rolling deployment, rejects
  * every account rehashed in the meantime.</p>
+ *
+ * <p><strong>Provider acceptance (SL030, CWE-684, CWE-1059, since
+ * 00.87.00).</strong> An envelope whose provider is not in
+ * {@link PasswordHashPolicy#acceptableProviderIds()} is refused with a
+ * {@link ProviderNotAcceptedException}. A provider that is accepted but no
+ * longer preferred still verifies, so its users can sign in and the rehash
+ * engine moves them to the preferred provider ({@code PROVIDER_DEPRECATED}).
+ * Until 00.86.00 provider acceptance was not checked here, although the policy
+ * documented it as a rule for verification.</p>
+ *
+ * <p><strong>Pepper requirement (SL051, CWE-757, CWE-345, since
+ * 00.87.00).</strong> A policy with {@link PasswordHashPolicy#pepperRequired()}
+ * refuses an envelope without a pepper key id with a
+ * {@link PepperRequiredException}; a non-empty
+ * {@link PasswordHashPolicy#acceptedPepperKeyIds()} refuses an envelope naming
+ * any other pepper key id with a {@link PepperKeyNotAcceptedException}. Without
+ * these settings the stored envelope decides whether the pepper applies, as
+ * before.</p>
+ *
+ * <p>Both gates run after the format, policy-version and parameter checks, so
+ * an envelope those checks refuse keeps its earlier classification
+ * ({@link NewerPolicyVersionException} or a plain
+ * {@link PasswordHashValidationException}) even when its provider or pepper key
+ * would be refused as well.</p>
  */
 public final class DefaultPasswordHashValidator implements PasswordHashValidator {
 
@@ -104,11 +130,6 @@ public final class DefaultPasswordHashValidator implements PasswordHashValidator
       throw new PasswordHashValidationException(
           "algorithm is not acceptable under the active policy");
     }
-    // Provider acceptability is NOT a verification gate: an old envelope
-    // pinned to a provider that is still registered must remain
-    // verifiable so the user can log in and the pipeline can rehash to
-    // the active policy's preferred provider. Whether the provider is
-    // still preferred is decided by the rehash engine, not here.
     // SB25: a newer label is refused by default, as before, but with its own
     // exception. A policy that opts out leaves the protection to the
     // algorithm and parameter checks, so a rollback or a rolling deployment
@@ -130,6 +151,28 @@ public final class DefaultPasswordHashValidator implements PasswordHashValidator
       paramValidator.validate(envelope.parameters(), min, max);
     } else {
       paramValidator.validateStored(envelope.parameters(), min, max);
+    }
+
+    // The acceptance gates of 00.87.00 run last: an envelope that an earlier
+    // check refuses keeps the classification it had up to 00.86.00
+    // (NEWER_POLICY_VERSION, INVALID_PARAMETERS); the gates only judge
+    // envelopes that pass every other check.
+    // SL030: provider acceptance is a verification gate. An envelope of a
+    // provider that is accepted but no longer preferred passes, so the user
+    // can sign in and the rehash engine moves the hash to the preferred
+    // provider (PROVIDER_DEPRECATED); one the policy does not list is refused.
+    if (!policy.isProviderAcceptable(envelope.providerId())) {
+      throw new ProviderNotAcceptedException();
+    }
+    // SL051: the envelope no longer decides alone whether the pepper applies.
+    Optional<String> pepperKeyId = envelope.pepperKeyId();
+    if (pepperKeyId.isEmpty() && policy.pepperRequired()) {
+      throw new PepperRequiredException();
+    }
+    Set<String> acceptedPepperKeyIds = policy.acceptedPepperKeyIds();
+    if (pepperKeyId.isPresent() && !acceptedPepperKeyIds.isEmpty()
+        && !acceptedPepperKeyIds.contains(pepperKeyId.get())) {
+      throw new PepperKeyNotAcceptedException();
     }
 
     return new ValidatedPasswordHash(envelope, policy);

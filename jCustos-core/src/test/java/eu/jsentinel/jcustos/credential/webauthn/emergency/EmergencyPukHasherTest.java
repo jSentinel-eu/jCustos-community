@@ -223,5 +223,12 @@ class EmergencyPukHasherTest {
         .contains(InternalAuditEventType.VERIFICATION_REJECTED_KDF_LIMIT));
     assertTrue(EmergencyPukHasher.UNVERIFIABLE_REASONS
         .contains(InternalAuditEventType.VERIFICATION_FAILED_UNKNOWN_PEPPER_KEY));
+    // SL030, SL051: refusals of the policy describe the stored hash, not the PUK
+    assertTrue(EmergencyPukHasher.UNVERIFIABLE_REASONS
+        .contains(InternalAuditEventType.VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED));
+    assertTrue(EmergencyPukHasher.UNVERIFIABLE_REASONS
+        .contains(InternalAuditEventType.VERIFICATION_FAILED_PEPPER_REQUIRED));
+    assertTrue(EmergencyPukHasher.UNVERIFIABLE_REASONS
+        .contains(InternalAuditEventType.VERIFICATION_FAILED_PEPPER_KEY_NOT_ACCEPTED));
   }
 }

@@ -25,7 +25,9 @@ package eu.jsentinel.jcustos.credential.password.pepper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -114,6 +116,46 @@ class InMemoryPepperServiceTest {
         .addKey("k1", key32((byte) 0x11))
         .activeKeyId("k-ghost");
     assertThrows(IllegalStateException.class, b::build);
+  }
+
+  @Test
+  @DisplayName("SL039: two services from one builder own their keys - wiping one leaves the other's tag unchanged")
+  void servicesOfOneBuilderDoNotShareKeys() {
+    byte[] key = new byte[PepperReference.MIN_KEY_BYTES];
+    new SecureRandom().nextBytes(key);
+    InMemoryPepperService.Builder builder = InMemoryPepperService.builder()
+        .addKey("k1", key).activeKeyId("k1");
+    InMemoryPepperService first = builder.build();
+    InMemoryPepperService second = builder.build();
+    byte[] before = ExpectedTags.tagOf(second, "k1");
+
+    first.wipe();
+
+    assertFalse(first.containsKey("k1"));
+    assertEquals(PepperMacFailure.UNKNOWN_KEY,
+        ExpectedTags.failureOf(first.mac("k1", ExpectedTags.INPUT)));
+    assertTrue(second.containsKey("k1"));
+    byte[] after = ExpectedTags.tagOf(second, "k1");
+    assertArrayEquals(before, after, "the other service still computes with the real key");
+    assertFalse(Arrays.equals(ExpectedTags.tag(new byte[PepperReference.MIN_KEY_BYTES]), after),
+        "and not with a key of zero bytes");
+    assertArrayEquals(ExpectedTags.tag(key), after);
+  }
+
+  @Test
+  @DisplayName("SL039: wiping the builder after build() leaves the built service intact")
+  void builderWipeAfterBuildKeepsTheService() {
+    InMemoryPepperService.Builder builder = InMemoryPepperService.builder()
+        .addKey("k1", key32((byte) 0x33)).activeKeyId("k1");
+    InMemoryPepperService svc = builder.build();
+    List<byte[]> copies = builder.heldCopies();
+
+    builder.wipe();
+
+    for (byte[] copy : copies) {
+      assertArrayEquals(new byte[copy.length], copy, "the builder's copy is zeroed");
+    }
+    assertArrayEquals(ExpectedTags.tag(key32((byte) 0x33)), ExpectedTags.tagOf(svc, "k1"));
   }
 
   @Test

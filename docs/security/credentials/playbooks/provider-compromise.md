@@ -42,6 +42,39 @@ Errors)
     envelopes will fail verification cleanly — fall back to the
     reset flow (see `../../playbooks/reset-abuse.md` for guidance
     on the volume that triggers).
+- For a faulty password-hash provider that has to stay registered -
+  typically a second provider for an algorithm that another,
+  unaffected provider also serves, under its own provider id (since
+  00.87.00, SL030):
+  - Leave its id out of the policy's acceptable providers (do not call
+    `addAcceptableProviderId` for it, or return `false` from
+    `isProviderAcceptable` in an own `PasswordHashPolicy`). Every
+    stored hash that names it is then refused like a wrong password,
+    reported internally as `VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED`
+    with a WARN line `credential/verification-system-failure`, and the
+    accounts concerned need the reset flow. Up to 00.86.00 the set had
+    no effect on verification; on those releases remove the provider
+    from the registry or the classpath instead.
+  - The refusal applies to every hash the pipeline verifies, not only
+    to the credential store. With `withPasswordHistory(...)` on the
+    password change or the reset, every retained history entry is
+    verified through the same pipeline and never re-encoded; an entry
+    of the dropped provider makes the history check indeterminate, so
+    the password change answers `VerificationUnavailable` and the reset
+    `PasswordResetRejected` with `UNAVAILABLE` - the reset the accounts
+    concerned need included - and the entry never ages out. Before
+    dropping the provider, scan the credential store, the
+    password-history store (`historyStore.recent(name,
+    policy.retainLast())`, then
+    `PasswordHashCodec.DEFAULT.decode(entry.encodedHash()).envelope().providerId()`)
+    and the emergency PUKs for hashes of that provider, and purge the
+    history entries concerned in the backing storage of the store
+    (`PasswordHistoryStore` has no delete method). The same applies to
+    removing the provider from the registry.
+  - A provider that stays acceptable but is no longer preferred keeps
+    verifying and is moved to the preferred provider on the next
+    sign-in (`PROVIDER_DEPRECATED`); that is the migration path when
+    the provider is not compromised but only being replaced.
 - For JDK security provider CVEs:
   - Upgrade the JDK to a fixed build. Some CVEs require a JCA
     provider order change — make that change **in the JDK
@@ -77,7 +110,11 @@ provider verifies existing envelopes normally.
 ## Operator checklist
 
 - [ ] Identify the provider in the deployment SBOM.
-- [ ] Decide containment: pin, remove, or upgrade.
+- [ ] Decide containment: pin, remove, upgrade, or (since 00.87.00)
+      drop the provider from the policy's acceptable providers.
+- [ ] Before dropping or removing a provider: scan the credential
+      store, the password-history store and the emergency PUKs for its
+      hashes and purge the history entries concerned.
 - [ ] Re-verify framework artefact signatures.
 - [ ] Decide whether re-encoding is required.
 - [ ] Update the operator checklist in

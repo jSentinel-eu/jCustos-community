@@ -34,12 +34,17 @@ package eu.jsentinel.jcustos.credential.password.policy;
  * salts, inner-hash material or pepper key identifiers.</p>
  *
  * <p>Since 00.84.30 the class is {@code sealed} rather than {@code final}:
- * its one permitted subclass, {@link NewerPolicyVersionException}, lets the
- * pipeline tell a refused newer policy version apart from parameters outside
- * the policy (SB25). Code that catches this type catches both.</p>
+ * its permitted subclasses let the pipeline tell a refused newer policy version
+ * ({@link NewerPolicyVersionException}, SB25) and, since 00.87.00, a provider
+ * the policy does not accept ({@link ProviderNotAcceptedException}, SL030), a
+ * missing required pepper ({@link PepperRequiredException}, SL051) and a pepper
+ * key the policy does not accept ({@link PepperKeyNotAcceptedException}, SL051)
+ * apart from parameters outside the policy. Code that catches this type catches
+ * all of them.</p>
  */
 public sealed class PasswordHashValidationException extends RuntimeException
-    permits NewerPolicyVersionException {
+    permits NewerPolicyVersionException, ProviderNotAcceptedException,
+    PepperRequiredException, PepperKeyNotAcceptedException {
 
   public PasswordHashValidationException(String message) {
     super(message);
