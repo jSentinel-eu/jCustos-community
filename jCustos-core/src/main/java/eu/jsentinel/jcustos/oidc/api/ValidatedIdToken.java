@@ -58,6 +58,24 @@ public record ValidatedIdToken(
     Objects.requireNonNull(sessionState, "sessionState");
   }
 
+  /**
+   * Masks the {@code nonce} and the {@code session_state} (SL194, CWE-532): both bind the
+   * sign-in session. The JWT is printed through the masking {@link ValidatedJwt#toString()}.
+   *
+   * @return a description without nonce and session state
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "ValidatedIdToken[jwt=" + jwt
+        + ", nonce=" + (nonce.isPresent() ? "***" : "<none>")
+        + ", authTime=" + authTime.map(Instant::toString).orElse("<none>")
+        + ", acr=" + acr.orElse("<none>")
+        + ", amr=" + amr
+        + ", authorizedParty=" + authorizedParty.orElse("<none>")
+        + ", sessionState=" + (sessionState.isPresent() ? "***" : "<none>") + "]";
+  }
+
   /** @return the {@code sub} (subject) claim. */
   public Optional<String> subject() {
     return jwt.subject();

@@ -1134,6 +1134,47 @@ deploy.
 | Javadoc | `LoginSucceeded` no longer asks for "the session identifier opened for the subject" but, like the other records, for its `SessionRef`, and says that the constructor reduces a raw value. The class Javadoc of `SessionRef` states that the records reduce and that the integrity chain has done so since JS-SEC-160. |
 | Tests | `SessionIdReductionTest`: each of the seven records maps a raw synthetic id to `SessionRef.of(raw)` and keeps a reference and `null` unchanged; an architecture check rebuilds every permitted `AuditEvent` record with a `sessionId` or `sessionRef` component through its canonical constructor with a raw value and fails for any record that keeps it; end to end, a `LoginSucceeded` with a raw id shows the same reference in the ring buffer, the `InMemoryAuditEventStore` and the audit line, and the raw value nowhere. `EclipseStoreAuditSessionRefTest` (`jCustos-persistence-eclipsestore`): the same record through the real store-backed service into the Eclipse-Store audit store carries the reference after a restart. |
 
+### Request objects expire, carry a `jti` and their own type (SL182)
+
+| Area | Change |
+|---|---|
+| `AuthorizationRequestSigner` (`jCustos-oauth2`, experimental, CWE-294, CWE-345), behaviour change | Every RFC 9101 request object carries `iat` and `nbf` (the time of signing), `exp` (plus the lifetime: `DEFAULT_LIFETIME`, 60 seconds; the new five-argument constructor takes a `Clock` and a lifetime of at most `MAX_LIFETIME`, 10 minutes) as epoch seconds and a random 128-bit `jti`, and it is signed with the header `typ: oauth-authz-req+jwt` (`REQUEST_OBJECT_TYPE`, RFC 9101 §10.8, RFC 8725 §3.11). Up to 00.86.00 a request object had neither lifetime nor identifier - a copy from a browser history or an access log stayed valid as long as the key - and shared the type `JWT` with the `private_key_jwt` client assertions of the same key. Parameters named `iss`, `aud`, `exp`, `nbf`, `iat`, `jti` or `sub`, and a `client_id` other than the configured one, are refused with `IllegalArgumentException`; a caller could not add `exp` before, because the parameters are strings and the claims set refused them. |
+| `JwtSigner.sign(claims, key, type)` (core SPI, new `default`, experimental) | Signs with a given `typ` header; `NimbusJwtSigner` implements it (`jwt-signing/invalid-type` for a blank type or one with white space or a non-printable character), `sign(claims, key)` keeps `typ: JWT`. The `default` throws `UnsupportedOperationException`, so an own signer written before 00.87.00 still compiles and a caller asking for a type never gets an untyped JWS. |
+| Documentation | Class Javadoc, `docs/dx/5-minute-setup-oidc.md` and the `jcustos-vaadin-oidc-hardening` skill: lifetime, `jti`, type, the reserved claims; prefer PAR to sending the object by value; do not share the key with `private_key_jwt` unless the authorisation server checks `typ`. |
+| Tests | `AuthorizationRequestSignerTest` (real RSA key, real `NimbusJwtSigner` and `NimbusJwtValidator`, fixed clock): the type is accepted by a validator expecting `oauth-authz-req+jwt` and refused by one expecting `JWT`; `iat`, `nbf` and `exp` are JSON numbers with `exp - iat` the lifetime and `nbf == iat`; the default lifetime is 60 seconds; two objects carry different `jti` of at least 128 bits; an object past lifetime plus skew is `Expired`; the reserved names and a foreign `client_id` raise `IllegalArgumentException`; lifetimes of zero, below zero and above 10 minutes are refused; `sign(claims, key)` still writes `typ: JWT`, and a signer without the typed method raises `UnsupportedOperationException`. |
+
+### Clock-skew leeway and DPoP freshness window are bounded (SL184, decision SL184-D1)
+
+| Area | Change |
+|---|---|
+| `JoseLimits` (core, experimental) | New bounds `MAX_CLOCK_SKEW` (5 minutes), `MAX_DPOP_PROOF_AGE` (5 minutes) and `MAX_DPOP_FUTURE_SKEW` (60 seconds). |
+| `ClockSkewPolicy`, `IdTokenExpectations` (CWE-613, CWE-1284), behaviour change | The leeway must lie between zero and `MAX_CLOCK_SKEW`; a longer one raises `IllegalArgumentException` in the constructor (SL184-D1, option a). Up to 00.86.00 `Duration.ofHours(12)` or `Duration.ofDays(30)` were accepted, and `NimbusJwtValidator` kept every expired token valid for that long. `IdTokenExpectations` refused only `null` and now refuses a negative skew too. The presets (`STRICT` 5 s, `DEFAULT` 30 s, `LENIENT` 2 min, `IdTokenExpectations.DEFAULT_CLOCK_SKEW` 60 s) are unchanged. |
+| DX: `.jwt(j -> j.clockSkew(...))` | A leeway outside the range is refused at configuration time with `IllegalArgumentException`, in every mode, before `install()` builds a validator; until now the bootstrap reported a missing issuer or audience but never an excessive skew. |
+| `NimbusDpopProofValidator` (`jCustos-dpop`, experimental) | `maxAge` must be positive and at most `MAX_DPOP_PROOF_AGE`, `maxFutureSkew` between zero and `MAX_DPOP_FUTURE_SKEW`; the window decides how long a captured proof stays acceptable and how long its `jti` must be retained, which an entry-bounded `JtiStore` cannot promise for hours. The defaults (60 s, 5 s) are unchanged. |
+| Tests | `ClockSkewBoundsTest` (core): 12 hours, 30 days, 30 minutes and the bound plus one nanosecond are refused, the bound, zero and the presets accepted; `IdTokenExpectations` refuses -1 s and 12 hours. `DpopWindowBoundsTest`: `maxAge` of -60 s, 0, 10 days and the bound plus 1 s and `maxFutureSkew` of -1 s, 1 day and the bound plus 1 s are refused; with 60 s / 5 s a proof signed with a fresh EC key 66 s ago is `ProofExpired` and one of 30 s ago accepted (real `InMemoryJtiStore`). `RestJwtValidatorExpectationsBootstrapTest` (`jCustos-dx-rest`, loopback JWKS on a JDK `HttpServer`): STRICT with `.clockSkew(12 hours)` is refused and installs no validator, 30 seconds installs one, and a validator with `MAX_CLOCK_SKEW` refuses a token that expired ten minutes ago as `Expired`. |
+
+### Foreign OAuth2 error values are kept only in the RFC grammar (SL190)
+
+| Area | Change |
+|---|---|
+| `OAuth2Error.ProtocolError`, `OAuth2Error.AuthorizationDenied` (core, CWE-117, CWE-20), behaviour change | The compact constructors keep the `error` value only when it consists of `%x21 / %x23-5B / %x5D-7E` (RFC 6749 §5.2 without the space) and has at most `MAX_ERROR_CODE_LENGTH` (64) characters; any other value becomes `INVALID_ERROR_CODE` (`invalid_error_code`, new constants, experimental). `code()`, `message()`, `oauthError()` and `toString()` therefore stay single-line and bounded. Up to 00.86.00 a token endpoint - or anybody calling the redirect URI with `error=` before the `state` is checked - put line breaks and kilobytes into `code()`, which the Javadoc called stable, and into the generated `toString()`. The standard codes (`invalid_grant`, `access_denied`, `authorization_pending`, `slow_down` …) are kept, so `DeviceTokenPoller` branches as before. `AuthorizationDenied` now refuses `null`. |
+| `StateInvalid`, `NetworkError`, `MalformedResponse` | Written `toString()` methods print the detail through `LogFieldScrubber.scrubMessage`; `NetworkError.message()` does the same for the kind. |
+| Javadoc | `OAuth2Error`, `ProtocolError`, `AuthorizationDenied` and `OAuth2TokenFailedEvent.errorCode` state the normalisation. |
+| Tests | `OAuth2RecordToStringTest` (core): the grammar, the length bound, the standard codes, `null`, and the scrubbed details. `OAuth2ForeignValueToStringTest` (`jCustos-oauth2`, token endpoint on a loopback JDK `HttpServer`, real `HttpTokenEndpointClient`, `HttpAuthorizationCodeFlow` and `JdkInMemoryStateStore`): `{"error":"invalid_grant\r\nFORGED…"}` yields a `code()` matching `^oauth2/protocol-error:[\x21\x23-\x5B\x5D-\x7E]{1,64}$`, a 100 000-character value a code of at most 86 characters, `invalid_grant` stays unchanged; a callback with `state=x` and `error=access_denied\r\nFORGED` plus 5000 characters gives an `AuthorizationDenied` whose `toString()` is one line under 200 characters, and a plain `access_denied` is kept. The record guard below covers `oauthError` and `detail`. |
+
+### OAuth2 and OIDC records no longer print state, nonce or personal data (SL194)
+
+| Area | Change |
+|---|---|
+| `AuthorizationCodeFlow.AuthorizationRequest` (core, CWE-532), behaviour change of `toString()` | Prints scheme, host and path of `redirectTo` - no query, which carried `state`, `nonce` and `code_challenge` - and `stateKey=***`. |
+| `StartRequestParams`, `CallbackResult`, `ValidatedIdToken` | `nonce` (and `sessionState`) appear as `***` or `<none>`; `StartRequestParams` shows only the names of `additionalParams` (a `login_hint` is personal data - a step beyond the finding, which kept the other components visible); `CallbackResult` prints the tokens through the masking `TokenResponse.toString()`. |
+| `LogoutRequest` | The `state` is masked like the `id_token_hint`. |
+| `UserInfoResponse` (CWE-359) | Prints the subject and the sorted claim names, never the claim values. |
+| `IntrospectionResult` | Prints `active`, the number of scopes and audiences, expiry, issue time, token type and issuer; `username`, `clientId` and `jti` only as present or absent. |
+| `BackChannelLogoutToken` | Prints the issuer and whether `sub` and `sid` are present; `jwtId=***`. |
+| `SecretBearingRecordToStringGuardTest` (core) | The OAuth2 and OIDC packages add `statekey`, `state`, `nonce`, `claims`, `username`, `sid` and `sessionstate`, the OAuth2 package also `oautherror` and `detail` (SL190), so a new record with such a component cannot keep the generated `toString()`. The module-local copies of the guard keep their lists until decision T4-D2 settles one shared list. |
+| Tests | The extended guard failed for all eleven records before the change. `OAuth2RecordToStringTest` (core) checks each description with synthetic values. Through the real clients: `HttpAuthorizationCodeFlow.startRequest` with a synthetic nonce gives an `AuthorizationRequest` whose `toString()` holds neither state nor nonce nor `code_challenge=`; an introspection against a loopback `HttpServer` holds neither user name nor client id nor `jti` (`OAuth2ForeignValueToStringTest`); a UserInfo fetch with synthetic `email`, `phone_number` and `birthdate` names the claims but holds none of their values (`HttpUserInfoClientTest`, `jCustos-identity-oidc`). |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1254,6 +1295,7 @@ maintainer's confirmation:
 | SL002-D1 (`daf3bbf8`) | How is the removal of a stale bootstrap token at the start audited? | (a) The new event `BootstrapTokenDiscarded` (`reason` `StaleAfterSetup`) plus the WARN `bootstrap/stale-token-removed` |
 | SL007-D1 (`cc2b4a71`) | Where and how far are over-long audit fields bounded? | (a) In the constructors of the records a client fills and, as a fallback, in `LoggingAuditSink`; one bound of 1024 characters with a length marker |
 | SL008-D1 (`9d86e7a5`) | How does the ring buffer protect administrative events, and how strict is `audit/volatile-only`? | (a) A separate buffer for administrative changes without `SessionInvalidated`, 256 slots by default, merged in arrival order; `audit/volatile-only` WARNING in PRODUCTION, ERROR in STRICT |
+| SL184-D1 (`738e007b`) | Is the bound of the clock-skew leeway enforced in the constructor of `ClockSkewPolicy` or only reported by the DX bootstrap? | (a) In the constructor, at most 5 minutes; `.clockSkew(...)` refuses beyond it at configuration time; `IdTokenExpectations` and the DPoP window are bounded as well |
 
 ## Upgrading
 
@@ -2219,3 +2261,28 @@ deploying, check:
   from an existing audit store (Eclipse-Store bypasses the constructor) keep their former content:
   entries written before 00.87.00 by a producer that passed raw ids may still hold them; purge
   them with `purgeOlderThan` once their retention has passed, or export and re-import the store.
+- **Request objects expire and are typed (SL182), behaviour change.** `AuthorizationRequestSigner`
+  adds `iat`, `nbf`, `exp` (60 seconds by default, at most 10 minutes) and `jti`, and signs with
+  `typ: oauth-authz-req+jwt`. Send the object right after signing; an authorisation server that
+  insists on `typ: JWT` (rare) refuses it. Parameters named `iss`, `aud`, `exp`, `nbf`, `iat`,
+  `jti` or `sub`, or a different `client_id`, now raise `IllegalArgumentException`. An own
+  `JwtSigner` used with the class must implement `sign(claims, key, type)`, or signing raises
+  `UnsupportedOperationException`.
+- **Clock-skew leeway at most 5 minutes; DPoP window bounded (SL184, decision SL184-D1),
+  behaviour change, fail closed.** `new ClockSkewPolicy(...)`, `.jwt(j -> j.clockSkew(...))` and
+  `IdTokenExpectations` refuse a leeway above 5 minutes (and below zero) with
+  `IllegalArgumentException`; `NimbusDpopProofValidator` refuses a `maxAge` that is not positive
+  or above 5 minutes and a `maxFutureSkew` below zero or above 60 seconds. Fix drifting clocks
+  with time synchronisation (NTP) instead of a wider window; check for a unit mistake such as
+  `Duration.ofMinutes(30)` where 30 seconds were meant.
+- **Foreign OAuth2 error values are normalised (SL190), behaviour change.** A token endpoint or
+  callback `error` outside the RFC 6749 §5.2 grammar, or longer than 64 characters, appears as
+  `invalid_error_code` in `oauthError()` and `code()` (`oauth2/protocol-error:invalid_error_code`).
+  Code that branches on such non-standard values sees the replacement; the standard codes are
+  unchanged. `new OAuth2Error.AuthorizationDenied(null)` now throws `NullPointerException`.
+- **`toString()` of OAuth2 and OIDC records changed (SL190, SL194).** `AuthorizationRequest`,
+  `StartRequestParams`, `CallbackResult`, `LogoutRequest`, `UserInfoResponse`,
+  `IntrospectionResult`, `ValidatedIdToken`, `BackChannelLogoutToken` and the `OAuth2Error`
+  variants print masked descriptions. Accessors and components are unchanged; tests or log
+  parsers that compared the former text must be adapted, and diagnostics that need a claim value
+  read it through the accessor.

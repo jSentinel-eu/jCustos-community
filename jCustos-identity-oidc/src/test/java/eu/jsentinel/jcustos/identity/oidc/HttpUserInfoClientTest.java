@@ -117,6 +117,25 @@ class HttpUserInfoClientTest {
   }
 
   @Test
+  @DisplayName("SL194: toString() of a fetched UserInfoResponse names the claims but holds no value")
+  void fetchedUserInfoToStringHoldsNoClaimValue() {
+    body = "{\"sub\":\"subject-synthetic-4711\",\"email\":\"jane.synthetic@example.org\","
+        + "\"phone_number\":\"+49-30-5550199\",\"birthdate\":\"1980-01-01\"}";
+    UserInfoResponse r = new HttpUserInfoClient(HttpClient.newHttpClient(), endpoint)
+        .fetch("ACCESS-TOKEN-1").toOptional().orElseThrow();
+
+    String text = r.toString();
+    for (String value : List.of("jane.synthetic@example.org", "+49-30-5550199", "1980-01-01")) {
+      assertFalse(text.contains(value), "claim value leaked: " + text);
+    }
+    for (String name : List.of("email", "phone_number", "birthdate", "sub")) {
+      assertTrue(text.contains(name), "claim name missing: " + text);
+    }
+    assertEquals(Optional.of("jane.synthetic@example.org"), r.claim("email", String.class),
+        "the accessor still returns the value");
+  }
+
+  @Test
   @DisplayName("a response without sub is rejected")
   void missingSubRejected() {
     body = "{\"email\":\"a@example.com\"}";

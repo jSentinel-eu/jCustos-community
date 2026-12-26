@@ -47,6 +47,13 @@ import java.util.function.Supplier;
  * window. Validation order rejects on the first failure with a leak-free
  * {@link DpopValidationError}.
  *
+ * <p>The freshness window defaults to 60 seconds of proof age and 5 seconds of future skew. Since
+ * 00.87.00 (SL184, CWE-613, CWE-1284) {@code maxAge} must be positive and at most
+ * {@link JoseLimits#MAX_DPOP_PROOF_AGE} (5 minutes), {@code maxFutureSkew} not negative and at
+ * most {@link JoseLimits#MAX_DPOP_FUTURE_SKEW} (60 seconds): the window decides how long a
+ * captured proof stays acceptable and how long its {@code jti} must be retained, which a
+ * {@link JtiStore} bounded by entries cannot promise for hours.
+ *
  * @since 00.79.10
  */
 @ExperimentalJCustosApi
@@ -62,6 +69,19 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
     this(allowedAlgorithms, jtiStore, clock, Duration.ofSeconds(60), Duration.ofSeconds(5));
   }
 
+  /**
+   * A validator with its own freshness window.
+   *
+   * @param allowedAlgorithms the accepted proof algorithms; non-empty, never {@code none}
+   * @param jtiStore          the store that enforces single use
+   * @param clock             the clock
+   * @param maxAge            the largest accepted proof age; positive, at most
+   *                          {@link JoseLimits#MAX_DPOP_PROOF_AGE}
+   * @param maxFutureSkew     the largest accepted distance of {@code iat} into the future; not
+   *                          negative, at most {@link JoseLimits#MAX_DPOP_FUTURE_SKEW}
+   * @throws IllegalArgumentException for an empty algorithm set, {@code none}, or a window
+   *                                  outside these bounds
+   */
   public NimbusDpopProofValidator(
       Set<String> allowedAlgorithms,
       JtiStore jtiStore,
@@ -79,6 +99,15 @@ public final class NimbusDpopProofValidator implements DpopProofValidator {
     this.clock = Objects.requireNonNull(clock, "clock");
     this.maxAge = Objects.requireNonNull(maxAge, "maxAge");
     this.maxFutureSkew = Objects.requireNonNull(maxFutureSkew, "maxFutureSkew");
+    if (maxAge.isNegative() || maxAge.isZero()
+        || maxAge.compareTo(JoseLimits.MAX_DPOP_PROOF_AGE) > 0) {
+      throw new IllegalArgumentException("maxAge must be positive and at most "
+          + JoseLimits.MAX_DPOP_PROOF_AGE + ", was " + maxAge);
+    }
+    if (maxFutureSkew.isNegative() || maxFutureSkew.compareTo(JoseLimits.MAX_DPOP_FUTURE_SKEW) > 0) {
+      throw new IllegalArgumentException("maxFutureSkew must be between 0 and "
+          + JoseLimits.MAX_DPOP_FUTURE_SKEW + ", was " + maxFutureSkew);
+    }
   }
 
   @Override

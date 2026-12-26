@@ -43,10 +43,16 @@ public record LogoutRequest(
     Objects.requireNonNull(state, "state");
   }
 
-  /** @return a string that masks the id_token_hint (a credential). */
+  /**
+   * Masks the {@code id_token_hint} (a credential) and, since 00.87.00, the {@code state} (SL194,
+   * CWE-532): the state protects the return of this logout and was printed as it was.
+   *
+   * @return a description without the id_token_hint and without the state
+   */
   @Override
   public String toString() {
-    return "LogoutRequest[idTokenHint=***, postLogoutRedirectUri=" + postLogoutRedirectUri
-        + ", state=" + state + "]";
+    return "LogoutRequest[idTokenHint=***, postLogoutRedirectUri="
+        + postLogoutRedirectUri.map(URI::toString).orElse("<none>")
+        + ", state=" + (state.isPresent() ? "***" : "<none>") + "]";
   }
 }

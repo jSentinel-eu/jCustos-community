@@ -308,6 +308,15 @@ String requestObject = new AuthorizationRequestSigner(new NimbusJwtSigner(), sig
     .sign(authParams, issuer);    // RFC 9101 signed request object
 ```
 
+Since 00.87.00 the request object carries `iat`, `nbf`, `exp` (60 seconds after signing by
+default; the five-argument constructor takes a `Clock` and a lifetime of at most 10 minutes) and
+a random `jti`, and its header is `typ: oauth-authz-req+jwt` (RFC 9101 §10.8). Parameters named
+`iss`, `aud`, `exp`, `nbf`, `iat`, `jti` or `sub` are refused, as is a `client_id` other than the
+configured one. Prefer PAR (`request_uri`) to sending the object by value through the browser,
+where it ends up in histories and access logs; and unless the authorisation server checks the
+`typ` header, do not sign request objects with the key of your `private_key_jwt` client
+authentication.
+
 ## 4. FIPS
 
 For a FIPS deployment, select `AlgorithmProfile.FIPS_140_3` on the validators,

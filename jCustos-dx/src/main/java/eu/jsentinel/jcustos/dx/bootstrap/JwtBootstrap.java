@@ -79,6 +79,15 @@ public interface JwtBootstrap {
   /**
    * The clock-skew leeway for {@code exp} / {@code nbf} (default 30s; not allowed together with
    * {@link #validator}).
+   *
+   * <p>Since 00.87.00 (SL184) the leeway must lie between zero and
+   * {@code JoseLimits.MAX_CLOCK_SKEW} (5 minutes); a value outside is refused here, at
+   * configuration time, with {@link IllegalArgumentException}. Until then any value was accepted
+   * and silently kept expired tokens valid for that long, in every mode.
+   *
+   * @param leeway the leeway; not negative and at most 5 minutes
+   * @return this builder
+   * @throws IllegalArgumentException when the leeway is negative or longer than 5 minutes
    */
   JwtBootstrap clockSkew(Duration leeway);
 

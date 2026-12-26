@@ -178,6 +178,11 @@ String requestUri = par.push(authParams).getOrThrow().requestUri();   // authPar
 URI redirect = HttpPushedAuthorizationRequestClient.authorizationRedirect(authzEndpoint, CLIENT_ID, requestUri);
 ```
 
+A request object from `AuthorizationRequestSigner` (since 00.87.00) expires 60 seconds after
+signing (configurable up to 10 minutes), carries a random `jti` and the header
+`typ: oauth-authz-req+jwt`; it refuses the reserved claims `iss`, `aud`, `exp`, `nbf`, `iat`,
+`jti` and `sub` in the parameters. Push it through PAR rather than sending it by value.
+
 ## Templates
 
 **Templated (new files):**

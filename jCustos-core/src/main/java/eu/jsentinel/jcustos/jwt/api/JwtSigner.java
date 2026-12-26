@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.jwt.api;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.util.Map;
 
 /**
@@ -52,4 +54,30 @@ public interface JwtSigner {
    * @throws JwtSigningException if the key/algorithm is unusable or signing fails
    */
   String sign(Map<String, Object> claims, JwtSigningKey key);
+
+  /**
+   * Signs {@code claims} into a compact JWS whose {@code typ} header is {@code type} (SL182,
+   * RFC 8725 §3.11): an explicit type keeps one kind of JWT of a key apart from another, such as
+   * a JWT-secured authorisation request ({@code oauth-authz-req+jwt}, RFC 9101 §10.8) from a
+   * {@code private_key_jwt} client assertion of the same key. Otherwise as
+   * {@link #sign(Map, JwtSigningKey)}, which keeps {@code typ: JWT}.
+   *
+   * <p>The default throws, so an implementation written before 00.87.00 stays source and binary
+   * compatible, and a caller that asks for a type never receives a JWS without it.
+   *
+   * @param claims the JWT claims to sign; non-null, non-empty
+   * @param key    the signing key + algorithm
+   * @param type   the {@code typ} header value, a media type such as
+   *               {@code oauth-authz-req+jwt}; non-blank, printable ASCII without white space
+   * @return the compact serialized JWS ({@code header.payload.signature})
+   * @throws JwtSigningException           if the key/algorithm is unusable, the type is invalid
+   *                                       or signing fails
+   * @throws UnsupportedOperationException if the implementation cannot set the {@code typ} header
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default String sign(Map<String, Object> claims, JwtSigningKey key, String type) {
+    throw new UnsupportedOperationException(
+        getClass().getName() + " cannot set the typ header; implement sign(claims, key, type)");
+  }
 }

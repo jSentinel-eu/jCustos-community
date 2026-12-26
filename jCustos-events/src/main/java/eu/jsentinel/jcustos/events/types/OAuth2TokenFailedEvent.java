@@ -40,7 +40,10 @@ import java.util.Objects;
  *
  * @param metadata  variable per-instance metadata
  * @param grantType the OAuth2 grant type
- * @param errorCode the stable kebab-case error code (e.g. {@code oauth2/protocol-error:invalid_grant})
+ * @param errorCode the stable kebab-case error code (e.g. {@code oauth2/protocol-error:invalid_grant});
+ *                  take it from {@code OAuth2Error.code()}, which since 00.87.00 (SL190) carries an
+ *                  error value outside the RFC 6749 §5.2 grammar, or longer than 64 characters, as
+ *                  {@code invalid_error_code}
  * @since 00.77.00
  */
 @ExperimentalJCustosApi

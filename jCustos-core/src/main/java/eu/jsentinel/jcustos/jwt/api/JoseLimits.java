@@ -18,6 +18,8 @@ package eu.jsentinel.jcustos.jwt.api;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
+import java.time.Duration;
+
 /**
  * The single home of the size and key-strength bounds every JOSE parser and verifier of
  * jCustos applies (CWE-770, CWE-326).
@@ -51,6 +53,31 @@ public final class JoseLimits {
 
   /** Maximum accepted length of a {@code jti} that is recorded for replay protection. */
   public static final int MAX_JTI_CHARS = 128;
+
+  /**
+   * Largest clock-skew leeway applied to {@code exp} and {@code nbf} of a JWT or ID token (SL184,
+   * CWE-613, CWE-1284): 5 minutes. A larger leeway keeps an expired token valid for that long;
+   * a drifting clock is fixed with time synchronisation (NTP), not with a wider window.
+   *
+   * @since 00.87.00
+   */
+  public static final Duration MAX_CLOCK_SKEW = Duration.ofMinutes(5);
+
+  /**
+   * Largest accepted age of a DPoP proof, measured from its {@code iat} (SL184, RFC 9449 §11.1):
+   * 5 minutes. The proof's {@code jti} is retained for this long, which a store bounded by its
+   * number of entries cannot promise for long windows.
+   *
+   * @since 00.87.00
+   */
+  public static final Duration MAX_DPOP_PROOF_AGE = Duration.ofMinutes(5);
+
+  /**
+   * Largest accepted distance of a DPoP proof's {@code iat} into the future (SL184): 60 seconds.
+   *
+   * @since 00.87.00
+   */
+  public static final Duration MAX_DPOP_FUTURE_SKEW = Duration.ofSeconds(60);
 
   private JoseLimits() {
   }

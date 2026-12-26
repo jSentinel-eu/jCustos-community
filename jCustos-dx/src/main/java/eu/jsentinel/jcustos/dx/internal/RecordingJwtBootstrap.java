@@ -3,6 +3,7 @@ package eu.jsentinel.jcustos.dx.internal;
 import eu.jsentinel.jcustos.dx.bootstrap.JwtBootstrap;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmAllowList;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmProfile;
+import eu.jsentinel.jcustos.jwt.api.ClockSkewPolicy;
 import eu.jsentinel.jcustos.jwt.api.JwtValidator;
 
 import java.net.URI;
@@ -104,6 +105,9 @@ public final class RecordingJwtBootstrap implements JwtBootstrap {
   public JwtBootstrap clockSkew(Duration leeway) {
     Objects.requireNonNull(leeway, "leeway");
     rejectBesideValidator(".clockSkew(...)");
+    // SL184: refuse an excessive leeway at configuration time, before install() builds the
+    // validator - the policy's own bound, so both places cannot drift apart
+    new ClockSkewPolicy(leeway);
     state.clockSkew(leeway);
     return this;
   }

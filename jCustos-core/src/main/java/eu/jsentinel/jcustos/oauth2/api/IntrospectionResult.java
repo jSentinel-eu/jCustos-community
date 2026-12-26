@@ -57,6 +57,29 @@ public record IntrospectionResult(
     Objects.requireNonNull(jti, "jti");
   }
 
+  /**
+   * Shows the validity and the metadata of the token, but neither user name nor client id nor
+   * {@code jti} (SL194, CWE-359, CWE-532): the user name is personal data, and the three values
+   * identify the holder and the token. They appear only as present or absent; scope and
+   * audience appear as counts.
+   *
+   * @return a description without user name, client id and token id
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "IntrospectionResult[active=" + active
+        + ", scopes=" + scope.size()
+        + ", clientId=" + (clientId.isPresent() ? "***" : "<none>")
+        + ", username=" + (username.isPresent() ? "***" : "<none>")
+        + ", expiresAt=" + expiresAt.map(Instant::toString).orElse("<none>")
+        + ", issuedAt=" + issuedAt.map(Instant::toString).orElse("<none>")
+        + ", tokenType=" + tokenType.orElse("<none>")
+        + ", audiences=" + audience.size()
+        + ", issuer=" + issuer.orElse("<none>")
+        + ", jti=" + (jti.isPresent() ? "***" : "<none>") + "]";
+  }
+
   /** An inactive (rejected) introspection result. */
   public static IntrospectionResult inactive() {
     return new IntrospectionResult(false, Set.of(), Optional.empty(), Optional.empty(),

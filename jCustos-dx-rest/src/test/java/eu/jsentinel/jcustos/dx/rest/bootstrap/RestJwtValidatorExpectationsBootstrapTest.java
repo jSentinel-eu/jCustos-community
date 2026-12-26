@@ -44,6 +44,8 @@ import eu.jsentinel.jcustos.dx.runtime.Severity;
 import eu.jsentinel.jcustos.jwt.api.AlgorithmProfile;
 import eu.jsentinel.jcustos.jwt.api.ClaimExpectations;
 import eu.jsentinel.jcustos.jwt.api.ClockSkewPolicy;
+import eu.jsentinel.jcustos.jwt.api.JoseLimits;
+import eu.jsentinel.jcustos.jwt.api.JwtValidationError;
 import eu.jsentinel.jcustos.jwt.api.JwtValidator;
 import eu.jsentinel.jcustos.jwt.api.JwtValidatorFactory;
 import eu.jsentinel.jcustos.jwt.api.JwtValidatorSpec;
@@ -100,6 +102,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link ServiceLoader}, the keys from a JWKS endpoint on a JDK {@link HttpServer} bound to
  * {@code 127.0.0.1}, the tokens are signed with a freshly generated RSA key, and the REST
  * credential filter is the shipped one.
+ *
+ * <p>SL184 (CWE-613, CWE-1284) uses the same fixtures: {@code .clockSkew(...)} beyond
+ * {@link JoseLimits#MAX_CLOCK_SKEW} is refused at configuration time, and even the largest
+ * permitted leeway refuses a token that expired ten minutes ago.
  */
 @DisplayName("RestSecurity.bootstrap().jwt(...) - a pre-built validator excludes the jwksUri expectations (SB42)")
 class RestJwtValidatorExpectationsBootstrapTest {
@@ -309,6 +315,61 @@ class RestJwtValidatorExpectationsBootstrapTest {
 
     assertConflict(refused, ".issuer(...)");
     assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty());
+  }
+
+  // ── 6. SL184: the clock-skew leeway is bounded ──
+
+  @Test
+  @DisplayName("SL184: STRICT with .clockSkew(12 hours) is refused at configuration time")
+  void strict_excessiveClockSkew_isRefused() {
+    RestJCustosBootstrap bootstrap = strictBaseline();
+
+    IllegalArgumentException refused = assertThrows(IllegalArgumentException.class, () ->
+        bootstrap.jwt(j -> j.jwksUri(jwksUri).algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+            .issuer(ISSUER).audience(AUDIENCE).clockSkew(Duration.ofHours(12))));
+
+    assertTrue(refused.getMessage().contains("at most"), refused.getMessage());
+    assertTrue(JCustosServiceResolver.findJwtValidator().isEmpty(),
+        "no validator may be installed with an excessive leeway");
+  }
+
+  @Test
+  @DisplayName("SL184: .clockSkew(30 seconds) installs the validator")
+  void ordinaryClockSkew_installs() {
+    // DEVELOPMENT: STRICT refuses the plain-http loopback JWKS of this fixture; the bound itself
+    // is checked at configuration time, in every mode (see the test above)
+    baseline(JCustosBootstrapMode.DEVELOPMENT)
+        .jwt(j -> j.jwksUri(jwksUri).algorithmProfile(AlgorithmProfile.STRICT_MODERN)
+            .issuer(ISSUER).audience(AUDIENCE).clockSkew(Duration.ofSeconds(30)))
+        .install();
+
+    assertTrue(JCustosServiceResolver.findJwtValidator().isPresent());
+    assertDoesNotThrow(() -> new RecordingJwtBootstrap(new JwtState())
+        .clockSkew(JoseLimits.MAX_CLOCK_SKEW));
+  }
+
+  @Test
+  @DisplayName("SL184: with the largest leeway a token expired ten minutes ago is refused")
+  void largestLeeway_refusesTokenExpiredTenMinutesAgo() throws Exception {
+    JwtValidatorFactory factory = ServiceLoader.load(JwtValidatorFactory.class).findFirst()
+        .orElseThrow();
+    JwtValidator validator = factory.create(new JwtValidatorSpec(jwksUri,
+        AlgorithmProfile.STRICT_MODERN.toAllowList(),
+        new ClaimExpectations(Optional.of(ISSUER), Set.of(AUDIENCE), true, false, false, false,
+            new ClockSkewPolicy(JoseLimits.MAX_CLOCK_SKEW))));
+    Instant now = Instant.now();
+    JWTClaimsSet claims = new JWTClaimsSet.Builder()
+        .issuer(ISSUER).subject("alice").audience(AUDIENCE)
+        .issueTime(Date.from(now.minus(Duration.ofMinutes(20))))
+        .expirationTime(Date.from(now.minus(Duration.ofMinutes(10))))
+        .build();
+    SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(KID).build(),
+        claims);
+    jwt.sign(new RSASSASigner(signingKey));
+
+    JwtValidationError error = validator.validate(jwt.serialize()).fold(ok -> null, e -> e);
+
+    assertInstanceOf(JwtValidationError.Expired.class, error);
   }
 
   // ── fixtures ──

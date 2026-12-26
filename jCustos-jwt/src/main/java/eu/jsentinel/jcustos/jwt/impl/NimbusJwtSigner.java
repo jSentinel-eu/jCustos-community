@@ -51,6 +51,7 @@ import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jose.util.Base64URL;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.autoservice.api.JCustosAutoService;
 import eu.jsentinel.jcustos.jwt.api.JwsAlgorithm;
 import eu.jsentinel.jcustos.jwt.api.JwtSigner;
@@ -83,6 +84,29 @@ public final class NimbusJwtSigner implements JwtSigner {
 
   @Override
   public String sign(Map<String, Object> claims, JwtSigningKey key) {
+    return sign(claims, key, JOSEObjectType.JWT);
+  }
+
+  /**
+   * Signs with the given {@code typ} header (SL182, RFC 8725 §3.11); {@link #sign(Map,
+   * JwtSigningKey)} keeps {@code typ: JWT}.
+   *
+   * @throws JwtSigningException {@code jwt-signing/invalid-type} for a blank type or one with a
+   *                             character outside printable ASCII or with white space
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  @Override
+  public String sign(Map<String, Object> claims, JwtSigningKey key, String type) {
+    Objects.requireNonNull(type, "type");
+    if (type.isBlank() || !type.chars().allMatch(c -> c > 0x20 && c < 0x7F)) {
+      throw new JwtSigningException("jwt-signing/invalid-type",
+          "the typ header must be printable ASCII without white space");
+    }
+    return sign(claims, key, new JOSEObjectType(type));
+  }
+
+  private static String sign(Map<String, Object> claims, JwtSigningKey key, JOSEObjectType type) {
     Objects.requireNonNull(claims, "claims");
     Objects.requireNonNull(key, "key");
     if (claims.isEmpty()) {
@@ -93,7 +117,7 @@ public final class NimbusJwtSigner implements JwtSigner {
     requireKeyFamily(alg, privateKey);
 
     JWSHeader.Builder header = new JWSHeader.Builder(JWSAlgorithm.parse(alg.name()))
-        .type(JOSEObjectType.JWT);
+        .type(type);
     key.keyId().ifPresent(header::keyID);
 
     JWTClaimsSet claimsSet;

@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -207,6 +208,26 @@ public interface AuthorizationCodeFlow {
           .collect(Collectors.joining(" ")));
     }
 
+    /**
+     * Masks the {@code nonce} and shows only the names of {@code additionalParams} (SL194,
+     * CWE-532, CWE-359): the nonce binds the ID token of the pending sign-in, and further
+     * parameters such as {@code login_hint} may carry personal data. The other components are
+     * shown as they are.
+     *
+     * @return a description without the nonce and without parameter values
+     * @since 00.87.00
+     */
+    @Override
+    public String toString() {
+      return "StartRequestParams[additionalScopes=" + new TreeSet<>(additionalScopes)
+          + ", additionalParams=" + new TreeSet<>(additionalParams.keySet())
+          + ", nonce=" + (nonce.isPresent() ? "***" : "<none>")
+          + ", resumeTarget=" + resumeTarget.map(URI::toString).orElse("<none>")
+          + ", acrValues=" + acrValues
+          + ", maxAge=" + maxAge.map(Duration::toString).orElse("<none>")
+          + ", prompt=" + prompt + "]";
+    }
+
     private static void rejectRawDuplicate(Map<String, String> params, String name, boolean typed) {
       if (typed && params.containsKey(name)) {
         throw new IllegalArgumentException(
@@ -268,11 +289,40 @@ public interface AuthorizationCodeFlow {
     }
   }
 
-  /** The result of {@link #startRequest}: where the browser must go. */
+  /**
+   * The result of {@link #startRequest}: where the browser must go.
+   *
+   * @param redirectTo the authorisation URL, carrying {@code state}, {@code nonce} and the PKCE
+   *                   {@code code_challenge} in its query
+   * @param stateKey   the {@code state} of the pending sign-in
+   */
   record AuthorizationRequest(URI redirectTo, String stateKey) {
     public AuthorizationRequest {
       Objects.requireNonNull(redirectTo, "redirectTo");
       Objects.requireNonNull(stateKey, "stateKey");
+    }
+
+    /**
+     * Masks the {@code state} and leaves out the query of {@code redirectTo} (SL194, CWE-532):
+     * the state is the key of the pending sign-in and can still be redeemed, and the query
+     * repeats it next to the {@code nonce} and the {@code code_challenge}. Up to 00.86.00 the
+     * generated {@code toString()} printed all of them.
+     *
+     * @return a description with scheme, host and path of the authorisation URL only
+     * @since 00.87.00
+     */
+    @Override
+    public String toString() {
+      return "AuthorizationRequest[redirectTo=" + withoutQuery(redirectTo) + ", stateKey=***]";
+    }
+
+    private static String withoutQuery(URI uri) {
+      if (uri.getHost() == null) {
+        return "<opaque>";
+      }
+      String port = uri.getPort() == -1 ? "" : ":" + uri.getPort();
+      String path = uri.getRawPath() == null ? "" : uri.getRawPath();
+      return LogFieldScrubber.scrub(uri.getScheme() + "://" + uri.getHost() + port + path);
     }
   }
 

@@ -287,7 +287,7 @@ RestSecurity.bootstrap()
         .algorithmProfile(AlgorithmProfile.STRICT_MODERN)  // RS256/PS256/ES256/EdDSA
         .issuer("https://idp.example/")                    // exact-match iss
         .audience("api.example")                           // any-match aud
-        .clockSkew(Duration.ofSeconds(30)))                // exp/nbf leeway
+        .clockSkew(Duration.ofSeconds(30)))                // exp/nbf leeway, at most 5 minutes
     .install();
 ```
 

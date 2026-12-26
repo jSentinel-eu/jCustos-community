@@ -58,7 +58,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * stored password hash count as well - {@code encoded}, {@code encodedHash},
  * {@code storedHash}, {@code salt} everywhere, and a {@code parameters} map in
  * the authentication package, which carries the salt of a {@code PasswordHash}
- * (the {@code parameters} of the credential packages are KDF costs). The module-local copies in the other modules keep their
+ * (the {@code parameters} of the credential packages are KDF costs). Since 00.87.00 (SL194,
+ * SL190) the OAuth2 and OIDC packages add the state and nonce of a pending sign-in
+ * ({@code stateKey}, {@code state}, {@code nonce}), the values that bind a session
+ * ({@code sid}, {@code sessionState}), personal data ({@code claims}, {@code username}) and, in
+ * the OAuth2 package, the foreign error value and free detail texts of a failure
+ * ({@code oauthError}, {@code detail}). The module-local copies in the other modules keep their
  * lists until decision T4-D2 settles one shared list.</p>
  *
  * <p>Every other library module runs a copy of this guard with the same naming
@@ -95,8 +100,15 @@ class SecretBearingRecordToStringGuardTest {
       "eu.jsentinel.jcustos.credential", Set.of("value"),
       "eu.jsentinel.jcustos.accountlifecycle", Set.of("value"),
       "eu.jsentinel.jcustos.bootstrap", Set.of("value"),
-      "eu.jsentinel.jcustos.oauth2", Set.of("code", "codeforchash", "body"),
-      "eu.jsentinel.jcustos.oidc", Set.of("code", "codeforchash"),
+      // SL194 (CWE-532, CWE-359): the state and nonce of a pending sign-in, the values that
+      // bind a session (sid, session_state) and personal data (user-info claims, the user
+      // name of an introspection); SL190 (CWE-117): the foreign error value and free detail
+      // texts of an OAuth2 failure
+      "eu.jsentinel.jcustos.oauth2", Set.of("code", "codeforchash", "body",
+          "statekey", "state", "nonce", "claims", "username", "sid", "sessionstate",
+          "oautherror", "detail"),
+      "eu.jsentinel.jcustos.oidc", Set.of("code", "codeforchash",
+          "statekey", "state", "nonce", "claims", "username", "sid", "sessionstate"),
       "eu.jsentinel.jcustos.propagation", Set.of("body"));
 
   private static final String MODULE_PACKAGE = "eu.jsentinel.jcustos";
@@ -169,7 +181,20 @@ class SecretBearingRecordToStringGuardTest {
             "eu.jsentinel.jcustos.oauth2.api.StateEntry",
             "eu.jsentinel.jcustos.oauth2.http.OAuth2FormPost$Outcome",
             "eu.jsentinel.jcustos.oidc.api.IdTokenExpectations",
-            "eu.jsentinel.jcustos.authentication.PasswordHash")),
+            "eu.jsentinel.jcustos.authentication.PasswordHash",
+            // SL194 and SL190: state, nonce, personal data and foreign error values
+            "eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow$AuthorizationRequest",
+            "eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow$StartRequestParams",
+            "eu.jsentinel.jcustos.oauth2.api.CallbackResult",
+            "eu.jsentinel.jcustos.oauth2.api.IntrospectionResult",
+            "eu.jsentinel.jcustos.oidc.api.LogoutRequest",
+            "eu.jsentinel.jcustos.oidc.api.UserInfoResponse",
+            "eu.jsentinel.jcustos.oidc.api.ValidatedIdToken",
+            "eu.jsentinel.jcustos.oidc.api.BackChannelLogoutToken",
+            "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$ProtocolError",
+            "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$AuthorizationDenied",
+            "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$StateInvalid",
+            "eu.jsentinel.jcustos.oauth2.api.OAuth2Error$MalformedResponse")),
         "the naming rule no longer recognises a known secret-bearing record: " + guarded);
   }
 

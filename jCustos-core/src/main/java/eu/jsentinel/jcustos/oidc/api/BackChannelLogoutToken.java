@@ -46,4 +46,20 @@ public record BackChannelLogoutToken(
       throw new IllegalArgumentException("a logout token must carry sub and/or sid");
     }
   }
+
+  /**
+   * Shows the issuer and which of {@code sub} and {@code sid} the token carries, without their
+   * values and without the {@code jti} (SL194, CWE-532, CWE-359): they name the user and the
+   * session to end.
+   *
+   * @return a description without subject, session id and token id
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "BackChannelLogoutToken[issuer=" + issuer
+        + ", subject=" + (subject.isPresent() ? "***" : "<none>")
+        + ", sid=" + (sid.isPresent() ? "***" : "<none>")
+        + ", jwtId=***]";
+  }
 }

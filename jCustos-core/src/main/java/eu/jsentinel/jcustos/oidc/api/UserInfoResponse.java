@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeSet;
 
 /**
  * The claims returned by the OIDC UserInfo endpoint (OIDC Core §5.3, V00.78). The
@@ -61,6 +62,20 @@ public record UserInfoResponse(String subject, Map<String, Object> claims) {
       }
     });
     return Map.copyOf(present);
+  }
+
+  /**
+   * Shows the subject and the names of the claims, never their values (SL194, CWE-359,
+   * CWE-532): the claims are the profile of the user - name, e-mail address, telephone number,
+   * date of birth. Up to 00.86.00 the generated {@code toString()} printed the whole map.
+   *
+   * @return a description with the subject and the sorted claim names
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "UserInfoResponse[subject=" + subject + ", claimNames=" + new TreeSet<>(claims.keySet())
+        + "]";
   }
 
   /** @return the claim {@code name} as {@code type}, if present and assignable. */

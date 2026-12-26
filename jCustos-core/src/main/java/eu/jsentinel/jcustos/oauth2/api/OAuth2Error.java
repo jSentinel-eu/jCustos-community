@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.oauth2.api;
 
 import com.svenruppert.dependencies.core.net.HttpStatus;
+import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.util.Objects;
@@ -28,6 +29,18 @@ import java.util.Optional;
  * the raw {@code error_description} from a token/introspection endpoint is never
  * propagated verbatim (it can echo internals), and no token value ever appears.
  *
+ * <p><strong>Foreign error values (SL190, CWE-117, CWE-20, since 00.87.00).</strong> The
+ * {@code error} value of {@link ProtocolError} and {@link AuthorizationDenied} comes from outside:
+ * from the body of a token endpoint, or from the query of a redirect that anybody can call. Both
+ * constructors keep it only when it is a well-formed RFC 6749 §5.2 error code - the characters
+ * {@code %x21 / %x23-5B / %x5D-7E} (no space, no quote, no backslash, no control character) and
+ * at most {@link #MAX_ERROR_CODE_LENGTH} characters; any other value is replaced by
+ * {@link #INVALID_ERROR_CODE}. {@link #code()}, {@link #message()} and {@code toString()}
+ * therefore stay single-line and bounded, whatever the remote party sent. Up to 00.86.00 the raw
+ * value - line breaks and kilobytes included - reached all three. The variants with a free
+ * detail text ({@link StateInvalid}, {@link NetworkError}, {@link MalformedResponse}) scrub it
+ * with {@link LogFieldScrubber#scrubMessage(String)} in their {@code toString()}.
+ *
  * @since 00.77.00
  */
 public sealed interface OAuth2Error
@@ -36,21 +49,73 @@ public sealed interface OAuth2Error
             OAuth2Error.DeviceCodeExpired, OAuth2Error.EndpointError,
             OAuth2Error.NetworkError, OAuth2Error.MalformedResponse {
 
-  /** @return a stable kebab-case error code. */
+  /**
+   * The value that replaces a foreign {@code error} value outside the RFC 6749 §5.2 grammar or
+   * longer than {@link #MAX_ERROR_CODE_LENGTH} (SL190).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String INVALID_ERROR_CODE = "invalid_error_code";
+
+  /**
+   * The longest foreign {@code error} value that is kept as it is; the codes of RFC 6749, RFC 8628
+   * and OpenID Connect are far shorter (SL190).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  int MAX_ERROR_CODE_LENGTH = 64;
+
+  /**
+   * @return a stable kebab-case error code; for {@link ProtocolError} it ends with an error value
+   *     of at most {@link #MAX_ERROR_CODE_LENGTH} characters of the RFC 6749 §5.2 grammar
+   */
   String code();
 
-  /** @return a short, non-secret description. */
+  /** @return a short, non-secret description on a single line. */
   String message();
+
+  /**
+   * Keeps a foreign {@code error} value only when it is a well-formed RFC 6749 §5.2 error code
+   * without space and of at most {@link #MAX_ERROR_CODE_LENGTH} characters (SL190).
+   *
+   * @param oauthError the value as the remote party sent it, non-null
+   * @return {@code oauthError} itself, or {@link #INVALID_ERROR_CODE}
+   */
+  private static String normalizedErrorCode(String oauthError) {
+    if (oauthError.isEmpty() || oauthError.length() > MAX_ERROR_CODE_LENGTH) {
+      return INVALID_ERROR_CODE;
+    }
+    for (int i = 0; i < oauthError.length(); i++) {
+      char c = oauthError.charAt(i);
+      boolean allowed = c == 0x21 || (c >= 0x23 && c <= 0x5B) || (c >= 0x5D && c <= 0x7E);
+      if (!allowed) {
+        return INVALID_ERROR_CODE;
+      }
+    }
+    return oauthError;
+  }
+
+  /** The detail of a variant for {@code toString()}: single-line, as {@code <none>} for null. */
+  private static String scrubbedDetail(String detail) {
+    return detail == null ? "<none>" : LogFieldScrubber.scrubMessage(detail);
+  }
 
   /**
    * A standard RFC 6749 §5.2 token-endpoint error (e.g. {@code invalid_grant},
    * {@code invalid_client}, {@code unauthorized_client}, {@code invalid_scope}).
    *
-   * @param oauthError the RFC error identifier as returned by the endpoint
+   * <p>Since 00.87.00 (SL190) a value outside the RFC 6749 §5.2 grammar or longer than
+   * {@link OAuth2Error#MAX_ERROR_CODE_LENGTH} characters is replaced by
+   * {@link OAuth2Error#INVALID_ERROR_CODE}; the standard codes are kept as they are.
+   *
+   * @param oauthError the RFC error identifier as returned by the endpoint, normalised
    */
   record ProtocolError(String oauthError) implements OAuth2Error {
     public ProtocolError {
       Objects.requireNonNull(oauthError, "oauthError");
+      oauthError = normalizedErrorCode(oauthError);
     }
 
     @Override
@@ -61,6 +126,12 @@ public sealed interface OAuth2Error
     @Override
     public String message() {
       return "token endpoint rejected the request: " + oauthError;
+    }
+
+    /** @return the description with the normalised error value (SL190, CWE-117) */
+    @Override
+    public String toString() {
+      return "ProtocolError[oauthError=" + oauthError + "]";
     }
   }
 
@@ -75,10 +146,37 @@ public sealed interface OAuth2Error
     public String message() {
       return "the authorization state could not be validated";
     }
+
+    /** @return the description with the detail on a single line (SL190, CWE-117) */
+    @Override
+    public String toString() {
+      return "StateInvalid[detail=" + scrubbedDetail(detail) + "]";
+    }
   }
 
-  /** The authorization endpoint returned an {@code error} on the callback (user denied / IdP error). */
+  /**
+   * The authorization endpoint returned an {@code error} on the callback (user denied / IdP error).
+   *
+   * <p>The value comes from the query of the redirect, which anybody can call before the
+   * {@code state} is checked. Since 00.87.00 (SL190) a value outside the RFC 6749 §5.2 grammar or
+   * longer than {@link OAuth2Error#MAX_ERROR_CODE_LENGTH} characters is replaced by
+   * {@link OAuth2Error#INVALID_ERROR_CODE}; {@code access_denied} and the other standard codes are
+   * kept as they are.
+   *
+   * @param oauthError the {@code error} value of the callback, normalised
+   */
   record AuthorizationDenied(String oauthError) implements OAuth2Error {
+    public AuthorizationDenied {
+      Objects.requireNonNull(oauthError, "oauthError");
+      oauthError = normalizedErrorCode(oauthError);
+    }
+
+    /** @return the description with the normalised error value (SL190, CWE-117) */
+    @Override
+    public String toString() {
+      return "AuthorizationDenied[oauthError=" + oauthError + "]";
+    }
+
     @Override
     public String code() {
       return "oauth2/authorization-denied";
@@ -164,7 +262,13 @@ public sealed interface OAuth2Error
 
     @Override
     public String message() {
-      return "could not reach the OAuth2 endpoint (" + kind + ")";
+      return "could not reach the OAuth2 endpoint (" + scrubbedDetail(kind) + ")";
+    }
+
+    /** @return the description with the kind on a single line (SL190, CWE-117) */
+    @Override
+    public String toString() {
+      return "NetworkError[kind=" + scrubbedDetail(kind) + "]";
     }
   }
 
@@ -178,6 +282,12 @@ public sealed interface OAuth2Error
     @Override
     public String message() {
       return "the OAuth2 endpoint response was malformed";
+    }
+
+    /** @return the description with the detail on a single line (SL190, CWE-117) */
+    @Override
+    public String toString() {
+      return "MalformedResponse[detail=" + scrubbedDetail(detail) + "]";
     }
   }
 }

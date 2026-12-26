@@ -17,6 +17,7 @@
 package eu.jsentinel.jcustos.oidc.api;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.jwt.api.JoseLimits;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.RequestedAuthentication;
 
@@ -46,7 +47,8 @@ import java.util.Set;
  * @param codeForCHash          the authorization code to verify {@code c_hash} against, if any
  * @param maxAge                the maximum acceptable age since {@code auth_time}, if any
  * @param requestedAcr          the acceptable {@code acr} values (empty = no acr check)
- * @param clockSkew             the allowed clock skew for time-based checks
+ * @param clockSkew             the allowed clock skew for time-based checks; not negative and,
+ *                              since 00.87.00 (SL184), at most {@link JoseLimits#MAX_CLOCK_SKEW}
  * @since 00.78.00
  */
 public record IdTokenExpectations(
@@ -71,6 +73,11 @@ public record IdTokenExpectations(
     Objects.requireNonNull(maxAge, "maxAge");
     requestedAcr = Set.copyOf(Objects.requireNonNull(requestedAcr, "requestedAcr"));
     Objects.requireNonNull(clockSkew, "clockSkew");
+    if (clockSkew.isNegative() || clockSkew.compareTo(JoseLimits.MAX_CLOCK_SKEW) > 0) {
+      // SL184 (CWE-613): a wider window keeps an expired ID token valid for that long
+      throw new IllegalArgumentException("clockSkew must be between 0 and "
+          + JoseLimits.MAX_CLOCK_SKEW + ", was " + clockSkew);
+    }
   }
 
   /**

@@ -92,4 +92,20 @@ public record CallbackResult(
     return new CallbackResult(tokens, state.nonce(), state.resumeTarget(),
         state.requestedAuthentication());
   }
+
+  /**
+   * Masks the {@code nonce} (SL194, CWE-532) - it binds the ID token of this sign-in - and
+   * prints the tokens through the masking {@link TokenResponse#toString()}.
+   *
+   * @return a description without the nonce and without token values
+   * @since 00.87.00
+   */
+  @Override
+  public String toString() {
+    return "CallbackResult[tokens=" + tokens
+        + ", nonce=" + (nonce.isPresent() ? "***" : "<none>")
+        + ", resumeTarget=" + resumeTarget.map(URI::toString).orElse("<none>")
+        + ", requestedAuthentication=" + requestedAuthentication.map(Object::toString)
+            .orElse("<none>") + "]";
+  }
 }
