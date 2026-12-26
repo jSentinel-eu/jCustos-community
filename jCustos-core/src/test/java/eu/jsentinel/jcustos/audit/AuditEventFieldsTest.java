@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.audit;
 
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
+import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
+import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.password.RehashReason;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
@@ -92,6 +94,9 @@ class AuditEventFieldsTest {
         new PasswordChanged(T0, ALICE),
         new PasswordChangeRejected(T0, ALICE,
             PasswordChangeRejected.Reason.NEW_PASSWORD_REJECTED, PasswordInputViolation.TOO_SHORT),
+        new CompromisedPasswordCheckFailed(T0, ALICE,
+            CompromisedPasswordResult.FailureReason.NETWORK, CheckFailurePolicy.ALLOW,
+            "HaveIBeenPwnedCompromisedPasswordChecker", true),
         new EmailVerificationRequested(T0, ALICE, "alice@example.com", "h:abc"),
         new EmailVerified(T0, ALICE, "alice@example.com", "h:abc"),
         new EmailVerificationRejected(T0, ALICE, "h:abc",

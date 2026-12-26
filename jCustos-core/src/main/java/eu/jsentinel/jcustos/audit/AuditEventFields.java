@@ -164,6 +164,11 @@ final class AuditEventFields {
       case PasswordChangeRejected e -> f.put(SUBJECT, e.subjectId())
           .put("reason", e.reason())
           .put("violation", e.violation());
+      case CompromisedPasswordCheckFailed e -> f.put(SUBJECT, e.subjectId())
+          .put("reason", e.reason())
+          .put("policy", e.policy())
+          .put("checker", e.checker())
+          .put("accepted", e.accepted());
       case EmailVerificationRequested e -> f.put(SUBJECT, e.subjectId())
           .put("email", e.email())
           .put("tokenHash", e.tokenHash());

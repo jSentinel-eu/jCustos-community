@@ -23,12 +23,14 @@
 package eu.jsentinel.jcustos.credential.compromised;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 
 /**
  * Asks several {@link CompromisedPasswordChecker}s in turn - the local
@@ -48,8 +50,12 @@ import java.util.Objects;
  *       returns the first failure, {@link CheckFailurePolicy#ALLOW} and
  *       {@link CheckFailurePolicy#WARN} return
  *       {@link CompromisedPasswordResult.Clean} - {@code WARN} logs
- *       {@code credential/compromised-check-failed} for every failed checker.
- *       A thrown exception is logged with its class name only.</li>
+ *       {@code credential/compromised-check-failed} at WARN for every failed
+ *       checker, {@code ALLOW} logs it at WARN for the first failure and then at
+ *       most once a minute, with the number of failed checks so far (since
+ *       00.87.00, SL034, CWE-778; up to 00.86.00 {@code ALLOW} logged at debug
+ *       level only, so a checker that failed for good stayed unnoticed). A
+ *       thrown exception is logged with its class name only.</li>
  * </ul>
  *
  * <p><strong>With the password services</strong>
@@ -72,11 +78,16 @@ public final class CompositeCompromisedPasswordChecker
 
   private final List<CompromisedPasswordChecker> checkers;
   private final CheckFailurePolicy onFailure;
+  /** SL034: lets the {@code ALLOW} warning through once per interval. */
+  private final RateLimitedWarning allowWarning;
 
   private CompositeCompromisedPasswordChecker(
-      List<CompromisedPasswordChecker> checkers, CheckFailurePolicy onFailure) {
+      List<CompromisedPasswordChecker> checkers, CheckFailurePolicy onFailure,
+      LongSupplier nanoTime) {
     this.checkers = checkers;
     this.onFailure = onFailure;
+    this.allowWarning =
+        new RateLimitedWarning(CompromisedPasswordScreen.FAILURE_WARNING_INTERVAL, nanoTime);
   }
 
   /**
@@ -112,13 +123,22 @@ public final class CompositeCompromisedPasswordChecker
   public static CompositeCompromisedPasswordChecker of(
       CheckFailurePolicy onFailure,
       List<? extends CompromisedPasswordChecker> checkers) {
+    return of(onFailure, checkers, System::nanoTime);
+  }
+
+  /** Test seam: {@code nanoTime} drives the interval of the {@code ALLOW} warning. */
+  static CompositeCompromisedPasswordChecker of(
+      CheckFailurePolicy onFailure,
+      List<? extends CompromisedPasswordChecker> checkers,
+      LongSupplier nanoTime) {
     Objects.requireNonNull(onFailure, "onFailure");
     Objects.requireNonNull(checkers, "checkers");
+    Objects.requireNonNull(nanoTime, "nanoTime");
     List<CompromisedPasswordChecker> copy = List.copyOf(checkers);
     if (copy.isEmpty()) {
       throw new IllegalArgumentException("a composite needs at least one checker");
     }
-    return new CompositeCompromisedPasswordChecker(copy, onFailure);
+    return new CompositeCompromisedPasswordChecker(copy, onFailure, nanoTime);
   }
 
   /**
@@ -128,33 +148,77 @@ public final class CompositeCompromisedPasswordChecker
     return onFailure;
   }
 
+  /**
+   * @return the checkers, in the order they are asked
+   */
+  List<CompromisedPasswordChecker> checkers() {
+    return checkers;
+  }
+
   @Override
   public CompromisedPasswordResult check(SecretValue password) {
+    return combine(password).verdict();
+  }
+
+  /**
+   * The combined verdict together with the first failure behind it (SL034):
+   * {@link CompromisedPasswordScreen} reports a {@link CompromisedPasswordResult.Clean} that
+   * {@code ALLOW} or {@code WARN} made of a failed check as accepted without a verdict.
+   */
+  Combined combine(SecretValue password) {
     Objects.requireNonNull(password, "password");
     CompromisedPasswordResult.CheckFailed firstFailure = null;
+    String firstFailedChecker = null;
     for (CompromisedPasswordChecker checker : checkers) {
       CompromisedPasswordResult verdict = ask(checker, password);
       if (verdict instanceof CompromisedPasswordResult.Pwned) {
-        return verdict;
+        return new Combined(verdict, null, null);
       }
       if (verdict instanceof CompromisedPasswordResult.CheckFailed failed) {
+        String name = checker.getClass().getSimpleName();
         if (firstFailure == null) {
           firstFailure = failed;
+          firstFailedChecker = name;
         }
-        if (onFailure == CheckFailurePolicy.WARN) {
-          logger().warn("credential/compromised-check-failed: {} gave no verdict ({}); the"
-                  + " password counts as not listed (CheckFailurePolicy.WARN)",
-              checker.getClass().getSimpleName(), failed.reason());
-        } else {
-          logger().debug("credential/compromised-check-failed: {} gave no verdict ({}); {}",
-              checker.getClass().getSimpleName(), failed.reason(), onFailure);
-        }
+        logFailure(name, failed.reason());
       }
     }
     if (firstFailure != null && onFailure == CheckFailurePolicy.BLOCK) {
-      return firstFailure;
+      return new Combined(firstFailure, firstFailure, firstFailedChecker);
     }
-    return CompromisedPasswordResult.Clean.INSTANCE;
+    return new Combined(CompromisedPasswordResult.Clean.INSTANCE, firstFailure,
+        firstFailedChecker);
+  }
+
+  /**
+   * {@code WARN}: every failure at WARN. {@code ALLOW}: the first failure and then one per
+   * interval at WARN, with the count (SL034, CWE-778). {@code BLOCK}: debug only - the
+   * failure is the verdict, and the screen above logs it.
+   */
+  private void logFailure(String checker, CompromisedPasswordResult.FailureReason reason) {
+    if (onFailure == CheckFailurePolicy.WARN) {
+      logger().warn("credential/compromised-check-failed: {} gave no verdict ({}); the password"
+          + " counts as not listed (CheckFailurePolicy.WARN)", checker, reason);
+    } else if (onFailure == CheckFailurePolicy.ALLOW) {
+      allowWarning.occurred(count -> logger().warn(
+          "credential/compromised-check-failed: {} gave no verdict ({}); {} failed checks so"
+              + " far, each counted as not listed (CheckFailurePolicy.ALLOW)",
+          checker, reason, count));
+    } else {
+      logger().debug("credential/compromised-check-failed: {} gave no verdict ({}); {}",
+          checker, reason, onFailure);
+    }
+  }
+
+  /**
+   * @param verdict            the combined verdict {@link #check(SecretValue)} returns
+   * @param firstFailure       the first failure among the checkers, or {@code null}
+   * @param firstFailedChecker the simple class name of the checker that failed first, or
+   *                           {@code null}
+   */
+  record Combined(CompromisedPasswordResult verdict,
+                  CompromisedPasswordResult.CheckFailed firstFailure,
+                  String firstFailedChecker) {
   }
 
   /** A checker that throws or answers {@code null} gave no verdict. */

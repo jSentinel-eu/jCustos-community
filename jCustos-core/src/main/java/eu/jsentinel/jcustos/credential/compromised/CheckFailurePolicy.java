@@ -38,16 +38,29 @@ public enum CheckFailurePolicy {
    * Treat a failed check as {@code Clean} — the change proceeds.
    * Default for online checkers where availability would otherwise
    * cause an outage in the credential pipeline.
+   *
+   * <p>Since 00.87.00 (SL034, CWE-778) the failure stays visible:
+   * {@link CompromisedPasswordScreen} answers
+   * {@code Outcome.ACCEPTED_UNCHECKED}, and it and
+   * {@link CompositeCompromisedPasswordChecker} log
+   * {@code credential/compromised-check-failed} at WARN for the first
+   * failure and then at most once a minute, with the number of failed
+   * checks so far. Up to 00.86.00 the failure was logged at debug level
+   * only.</p>
    */
   ALLOW,
 
   /**
-   * Treat a failed check as {@code Clean} but raise a structured
-   * audit event so operators can review later. The library has no
-   * audit event for it yet: {@link CompromisedPasswordScreen} and
-   * {@link CompositeCompromisedPasswordChecker} log
-   * {@code credential/compromised-check-failed} at WARN level with the
-   * failure reason (since 00.84.00).
+   * Treat a failed check as {@code Clean}, like {@link #ALLOW}, but log
+   * {@code credential/compromised-check-failed} at WARN for every failed
+   * check, with the failure reason (since 00.84.00), instead of once a
+   * minute.
+   *
+   * <p>Under both policies {@code PasswordChangeService} and
+   * {@code PasswordResetService} publish the audit event
+   * {@code CompromisedPasswordCheckFailed} for every check without a
+   * verdict (since 00.87.00, SL034); up to 00.86.00 the library had no
+   * audit event for it.</p>
    */
   WARN,
 

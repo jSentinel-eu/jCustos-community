@@ -251,6 +251,7 @@ public class AuditView extends Composite<VerticalLayout> {
       case eu.jsentinel.jcustos.audit.PasswordResetRejected e -> e.subjectId();
       case eu.jsentinel.jcustos.audit.PasswordChanged e -> e.subjectId();
       case eu.jsentinel.jcustos.audit.PasswordChangeRejected e -> e.subjectId();
+      case eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed e -> e.subjectId();
       case EmailVerificationRequested e -> e.subjectId();
       case EmailVerified e -> e.subjectId();
       case eu.jsentinel.jcustos.audit.EmailVerificationRejected e -> e.subjectId();
@@ -314,6 +315,8 @@ public class AuditView extends Composite<VerticalLayout> {
       case eu.jsentinel.jcustos.audit.PasswordChanged e -> "—";
       case eu.jsentinel.jcustos.audit.PasswordChangeRejected e -> "reason=" + e.reason().name()
           + (e.violation() == null ? "" : " violation=" + e.violation().name());
+      case eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed e -> "reason="
+          + e.reason().name() + " policy=" + e.policy().name() + " accepted=" + e.accepted();
       case EmailVerificationRequested e -> "email=" + e.email()
           + " tokenHash=" + e.tokenHash();
       case EmailVerified e -> "email=" + e.email()

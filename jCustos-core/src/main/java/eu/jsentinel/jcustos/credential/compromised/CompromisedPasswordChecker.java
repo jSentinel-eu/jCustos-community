@@ -33,10 +33,11 @@ import eu.jsentinel.jcustos.credential.secret.SecretValue;
  * range queries — the plain candidate must never leave the process.</p>
  *
  * <p>The check is invoked from the credential set / change / reset
- * pipeline only. {@link CompromisedPasswordPolicy#checkOnLogin()}
- * defaults to {@code false} to keep the login hot path constant-time
- * and avoid burning external rate-limit budget on every attempt
- * (CWE-203, CWE-307).</p>
+ * pipeline only, never at login: that keeps the login hot path
+ * constant-time and avoids burning external rate-limit budget on every
+ * attempt (CWE-203, CWE-307). The policy component
+ * {@code CompromisedPasswordPolicy.checkOnLogin} has no effect and is
+ * deprecated for removal (since 00.87.00, SL035).</p>
  */
 @FunctionalInterface
 public interface CompromisedPasswordChecker {

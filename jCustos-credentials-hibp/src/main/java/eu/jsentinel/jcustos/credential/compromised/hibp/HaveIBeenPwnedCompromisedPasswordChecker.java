@@ -26,6 +26,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.dependencies.core.net.MediaType;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
@@ -102,13 +103,26 @@ import java.util.function.IntFunction;
  * {@code CheckFailurePolicy.BLOCK} applies to it. Before 00.85.00 every non-empty
  * 2xx body that did not happen to contain the suffix was {@code Clean}, and a
  * non-numeric count was {@code Pwned(1)}.</p>
+ *
+ * <p>Every check without a verdict is logged at WARN (since 00.87.00, SL034,
+ * SL038, CWE-778): {@code hibp/range-status} for a non-2xx status other than
+ * {@code 429}, {@code hibp/range-rate-limited} for a {@code 429},
+ * {@code hibp/range-unreachable} for a transport failure or timeout and
+ * {@code hibp/range-check-failed} for an unexpected exception - each with the
+ * status or the exception class, never a message, a prefix or a body, and each
+ * kind at most once a minute with the number of occurrences so far. Up to
+ * 00.86.00 only a malformed range response was logged, so under the
+ * {@code ALLOW} policy an unreachable service stayed unnoticed.</p>
  */
 public final class HaveIBeenPwnedCompromisedPasswordChecker
     implements CompromisedPasswordChecker, HasLogger {
 
   /**
    * Default endpoint per the HaveIBeenPwned k-anonymity API.
-   * Operators with private mirrors point this elsewhere.
+   * Operators with private mirrors point this elsewhere: an absolute
+   * {@code https} URI with a host and no user info, query or fragment, whose
+   * path is the directory of the range resources - a missing trailing
+   * {@code /} is added (since 00.87.00, SL038).
    */
   public static final URI DEFAULT_ENDPOINT =
       URI.create("https://api.pwnedpasswords.com/range/");
@@ -132,6 +146,20 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
   @ExperimentalJCustosApi
   public static final int DEFAULT_MIN_RANGE_ENTRIES = 100;
 
+  /** Error code of an endpoint that is not a plain base URI (SL038); starts the message. */
+  static final String ERROR_ENDPOINT_SHAPE = "hibp/endpoint-shape";
+  /** Key of the WARN line about a non-2xx status other than 429 (SL038). */
+  static final String RANGE_STATUS = "hibp/range-status";
+  /** Key of the WARN line about a 429 (SL034). */
+  static final String RANGE_RATE_LIMITED = "hibp/range-rate-limited";
+  /** Key of the WARN line about a transport failure or a timeout (SL034). */
+  static final String RANGE_UNREACHABLE = "hibp/range-unreachable";
+  /** Key of the WARN line about an unexpected exception during a check (SL034). */
+  static final String RANGE_CHECK_FAILED = "hibp/range-check-failed";
+  /** Shortest time between two WARN lines of one kind (SL034). */
+  private static final Duration WARNING_INTERVAL = Duration.ofMinutes(1);
+  private static final char PATH_SEPARATOR = '/';
+
   /** Length of the suffix part of a range line: the SHA-1 hex digest without its prefix. */
   private static final int SUFFIX_LENGTH = 35;
   /** Most digits a count may have; a 19-digit count above {@link Long#MAX_VALUE} is refused too. */
@@ -143,6 +171,8 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
   private final IntFunction<byte[]> utf8Buffers;
   /** Fewest well-formed entries a body must carry to yield a verdict. */
   private final int minEntries;
+  /** SL034: lets the warning about an unexpected exception through once per interval. */
+  private final RateLimitedWarning unexpectedWarning = new RateLimitedWarning(WARNING_INTERVAL);
 
   HaveIBeenPwnedCompromisedPasswordChecker(
       Function<String, RangeResponse> rangeLookup) {
@@ -193,7 +223,15 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
    * @param endpoint base URI; the 5-char prefix is appended as a
    *                 path segment. {@code https}; plain {@code http} only
    *                 to a loopback host with {@code -Djcustos.dev=true}
-   *                 (since 00.84.00, see {@link EndpointSecurity})
+   *                 (since 00.84.00, see {@link EndpointSecurity}). It must
+   *                 be absolute, name a host and carry no user info, query
+   *                 or fragment; a path without a trailing {@code /} gets
+   *                 one, so {@code https://mirror.example/range} queries
+   *                 {@code https://mirror.example/range/5BAA6} (since
+   *                 00.87.00, SL038 - before, {@code URI.resolve} replaced the
+   *                 last path segment and queried
+   *                 {@code https://mirror.example/5BAA6}, and a query or
+   *                 fragment was dropped without notice)
    * @param timeout  deadline of one range query - connection, response
    *                 headers and the whole body. Since 00.84.00 it covers the
    *                 body on every JDK, and a body that does not arrive in
@@ -201,6 +239,11 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
    *                 request timeout bounded the headers only on some JDKs,
    *                 and where it did bound the body, its expiry was reported
    *                 as {@code NETWORK}.
+   * @return the checker
+   * @throws IllegalArgumentException if the endpoint is not {@code https}
+   *                                  ({@code hibp/endpoint-not-https}) or not a
+   *                                  plain base URI ({@code hibp/endpoint-shape},
+   *                                  since 00.87.00)
    */
   public static HaveIBeenPwnedCompromisedPasswordChecker usingJdkHttpClient(
       URI endpoint, Duration timeout) {
@@ -219,8 +262,10 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
    *                   response with fewer is a
    *                   {@link CompromisedPasswordResult.FailureReason#MALFORMED_RESPONSE} failure
    * @return the checker
-   * @throws IllegalArgumentException if {@code minEntries} is below 1, or the endpoint is not
-   *                                  {@code https}
+   * @throws IllegalArgumentException if {@code minEntries} is below 1, the endpoint is not
+   *                                  {@code https} ({@code hibp/endpoint-not-https}) or not a
+   *                                  plain base URI ({@code hibp/endpoint-shape}, since
+   *                                  00.87.00)
    * @since 00.85.00
    */
   @ExperimentalJCustosApi
@@ -235,6 +280,10 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
     // 'Clean'. JS-SEC-098: the one https rule of jCustos - loopback http (a local mirror, a test
     // stub) only with -Djcustos.dev=true; up to 00.83.00 loopback http needed no flag.
     EndpointSecurity.requireHttps(endpoint, "hibp/endpoint-not-https");
+    // SL038 (CWE-20, CWE-636): a base URI the prefix is appended to - URI.resolve replaced the
+    // last segment of a path without a trailing slash and dropped query and fragment, so a
+    // mirror configured as ".../range" answered every query with 404, silently under ALLOW.
+    String base = baseOf(endpoint);
     // R12 (V00.76.10): cap the response body so a hostile / compromised mirror
     // (operators may repoint the endpoint) cannot return a multi-GB body and OOM
     // the verifying JVM - MAX_RANGE_BYTES sits far above any legitimate response.
@@ -245,9 +294,14 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
         .followRedirects(HttpClient.Redirect.NEVER)
         .build();
     long deadlineNanos = saturatedNanos(timeout);
+    // SL034 (CWE-778): one limiter per kind, so a lasting outage is reported once a minute.
+    RateLimitedWarning statusWarning = new RateLimitedWarning(WARNING_INTERVAL);
+    RateLimitedWarning rateLimitWarning = new RateLimitedWarning(WARNING_INTERVAL);
+    RateLimitedWarning transportWarning = new RateLimitedWarning(WARNING_INTERVAL);
     Function<String, RangeResponse> lookup = prefix -> {
       HttpRequest req = HttpRequest.newBuilder()
-          .uri(endpoint.resolve(prefix))
+          // the prefix is five upper-case hex characters of the SHA-1 digest: no escaping needed
+          .uri(URI.create(base + prefix))
           .header("Accept", MediaType.TEXT_PLAIN.mime())
           // R022: request padded range responses so a network observer cannot
           // infer the queried bucket size. Padding entries arrive with a count
@@ -267,32 +321,38 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
         res = pending.get(deadlineNanos, TimeUnit.NANOSECONDS);
       } catch (TimeoutException expired) {
         pending.cancel(true);
-        return new RangeResponse(null,
+        return unreachable(transportWarning, expired,
             CompromisedPasswordResult.FailureReason.TIMEOUT);
       } catch (ExecutionException failed) {
         Throwable cause = failed.getCause();
         if (cause instanceof HttpTimeoutException) {
           // the connect timeout
-          return new RangeResponse(null,
+          return unreachable(transportWarning, cause,
               CompromisedPasswordResult.FailureReason.TIMEOUT);
         }
         // R12: a body over the cap is an IOException of the limiting handler - a network
         // failure rather than a body buffered into the heap
-        return new RangeResponse(null, cause instanceof IOException
-            ? CompromisedPasswordResult.FailureReason.NETWORK
-            : CompromisedPasswordResult.FailureReason.UNKNOWN);
+        return unreachable(transportWarning, cause == null ? failed : cause,
+            cause instanceof IOException
+                ? CompromisedPasswordResult.FailureReason.NETWORK
+                : CompromisedPasswordResult.FailureReason.UNKNOWN);
       } catch (InterruptedException ie) {
         pending.cancel(true);
         Thread.currentThread().interrupt();
-        return new RangeResponse(null,
+        return unreachable(transportWarning, ie,
             CompromisedPasswordResult.FailureReason.NETWORK);
       }
       int status = res.statusCode();
       if (status == HttpStatus.TOO_MANY_REQUESTS.code()) {
+        rateLimitWarning.occurred(count -> HasLogger.staticLogger().warn("{}: status {} from"
+            + " the range API; no verdict ({} so far)", RANGE_RATE_LIMITED, status, count));
         return new RangeResponse(null,
             CompromisedPasswordResult.FailureReason.RATE_LIMITED);
       }
       if (!successful(status)) {
+        // SL038: a 404 of a mirror queried on the wrong path is visible under ALLOW too
+        statusWarning.occurred(count -> HasLogger.staticLogger().warn("{}: status {} from the"
+            + " range API; no verdict ({} so far)", RANGE_STATUS, status, count));
         return new RangeResponse(null,
             CompromisedPasswordResult.FailureReason.NETWORK);
       }
@@ -308,6 +368,38 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
       return new RangeResponse(new String(res.body(), StandardCharsets.US_ASCII), null);
     };
     return new HaveIBeenPwnedCompromisedPasswordChecker(lookup, byte[]::new, minEntries);
+  }
+
+  /**
+   * SL038: the endpoint as the base the prefix is appended to - absolute, with a host, without
+   * user info, query or fragment, its path ending in {@code /}.
+   *
+   * @throws IllegalArgumentException {@code hibp/endpoint-shape}; the message names the rule,
+   *                                  not the URI, which may carry a credential
+   */
+  static String baseOf(URI endpoint) {
+    if (!endpoint.isAbsolute() || endpoint.isOpaque() || endpoint.getHost() == null
+        || endpoint.getRawUserInfo() != null || endpoint.getRawQuery() != null
+        || endpoint.getRawFragment() != null) {
+      throw new IllegalArgumentException(ERROR_ENDPOINT_SHAPE + ": the range endpoint must be"
+          + " an absolute URI with a host and without user info, query or fragment");
+    }
+    String path = endpoint.getRawPath() == null ? "" : endpoint.getRawPath();
+    if (path.isEmpty() || path.charAt(path.length() - 1) != PATH_SEPARATOR) {
+      path = path + PATH_SEPARATOR;
+    }
+    return endpoint.getScheme() + "://" + endpoint.getRawAuthority() + path;
+  }
+
+  /**
+   * SL034: a transport failure or timeout - logged with the exception class only, never its
+   * message, which may name the host and path - and its failure.
+   */
+  private static RangeResponse unreachable(RateLimitedWarning warning, Throwable failure,
+                                           CompromisedPasswordResult.FailureReason reason) {
+    warning.occurred(count -> HasLogger.staticLogger().warn("{}: {} ({}); no verdict ({} so"
+        + " far)", RANGE_UNREACHABLE, failure.getClass().getName(), reason, count));
+    return new RangeResponse(null, reason);
   }
 
   /**
@@ -397,6 +489,9 @@ public final class HaveIBeenPwnedCompromisedPasswordChecker
       // response as a whole - a block page or an error document is MALFORMED_RESPONSE too.
       return scan(response.body(), suffix);
     } catch (RuntimeException unexpected) {
+      // SL034: class name only - the message might repeat a URI or a body
+      unexpectedWarning.occurred(count -> logger().warn("{}: {}; no verdict ({} so far)",
+          RANGE_CHECK_FAILED, unexpected.getClass().getName(), count));
       return new CompromisedPasswordResult.CheckFailed(
           CompromisedPasswordResult.FailureReason.UNKNOWN);
     } finally {

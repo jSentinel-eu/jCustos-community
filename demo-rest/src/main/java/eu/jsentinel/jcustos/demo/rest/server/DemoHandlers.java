@@ -579,8 +579,16 @@ public final class DemoHandlers {
   /**
    * Demo-grade compromised-password checker. Ships with a short
    * blocklist of obviously-bad entries that the user-create flow
-   * rejects up-front. Operators upgrading to {@code security-credentials-hibp}
-   * swap this for a {@code HaveIBeenPwnedCompromisedPasswordChecker}.
+   * rejects up-front. Operators upgrading to {@code jCustos-credentials-hibp}
+   * swap this for a {@code HaveIBeenPwnedCompromisedPasswordChecker} - and
+   * choose the {@code CheckFailurePolicy} with it: the local list cannot fail,
+   * an online checker can. {@code CompromisedPasswordPolicy.defaults()}
+   * ({@code ALLOW}) lets a password through without a verdict and logs the
+   * outage once a minute; {@code new CompromisedPasswordPolicy(true, false,
+   * CheckFailurePolicy.WARN)} logs every failed check, and
+   * {@code CompromisedPasswordPolicy.failClosed()} refuses the change until the
+   * service answers again. Every check without a verdict is audited as
+   * {@code CompromisedPasswordCheckFailed} (since 00.87.00, SL034).
    */
   private static CompromisedPasswordChecker defaultCompromisedChecker() {
     return new LocalBlocklistCompromisedPasswordChecker(
@@ -1857,6 +1865,13 @@ public final class DemoHandlers {
         if (e.violation() != null) {
           map.put("violation", e.violation().name());
         }
+      }
+      case eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed e -> {
+        map.put("subjectId", e.subjectId());
+        map.put("reason", e.reason().name());
+        map.put("policy", e.policy().name());
+        map.put("checker", e.checker());
+        map.put("accepted", e.accepted());
       }
       case eu.jsentinel.jcustos.audit.EmailVerificationRequested e -> {
         map.put("subjectId", e.subjectId());

@@ -61,12 +61,12 @@ class CompromisedPasswordScreenTest {
   }
 
   @Test
-  @DisplayName("a failed check: ALLOW and WARN accept, BLOCK is UNAVAILABLE - never LISTED")
+  @DisplayName("a failed check: ALLOW and WARN accept unchecked, BLOCK is UNAVAILABLE - never LISTED")
   void failedCheckFollowsThePolicy() {
-    assertEquals(CompromisedPasswordScreen.Outcome.ACCEPTED,
+    assertEquals(CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED,
         new CompromisedPasswordScreen(FAILING, CompromisedPasswordPolicy.defaults())
             .screen(secret("password")));
-    assertEquals(CompromisedPasswordScreen.Outcome.ACCEPTED,
+    assertEquals(CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED,
         new CompromisedPasswordScreen(FAILING,
             new CompromisedPasswordPolicy(true, false, CheckFailurePolicy.WARN))
             .screen(secret("password")));
@@ -87,7 +87,7 @@ class CompromisedPasswordScreenTest {
     assertEquals(CompromisedPasswordScreen.Outcome.UNAVAILABLE,
         new CompromisedPasswordScreen(password -> null, CompromisedPasswordPolicy.failClosed())
             .screen(secret("x")));
-    assertEquals(CompromisedPasswordScreen.Outcome.ACCEPTED,
+    assertEquals(CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED,
         new CompromisedPasswordScreen(throwing, CompromisedPasswordPolicy.defaults())
             .screen(secret("x")));
   }

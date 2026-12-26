@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.change;
 
+import eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed;
+import eu.jsentinel.jcustos.audit.PasswordChanged;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
 import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
@@ -53,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -293,5 +296,66 @@ class PasswordChangeCompromisedPasswordTest {
         .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, min)
         .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, max)
         .build();
+  }
+
+  /** The {@link CompromisedPasswordCheckFailed} events the kit's audit received. */
+  private List<CompromisedPasswordCheckFailed> checkFailures() {
+    return kit.audit.events.stream()
+        .filter(CompromisedPasswordCheckFailed.class::isInstance)
+        .map(CompromisedPasswordCheckFailed.class::cast)
+        .toList();
+  }
+
+  @Test
+  @DisplayName("SL034: a change with a failing checker under ALLOW succeeds and audits exactly one CompromisedPasswordCheckFailed")
+  void failedCheckUnderAllowIsAudited() {
+    kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
+    PasswordChangeService change = checkingService(failing(), CompromisedPasswordPolicy.defaults())
+        .withAuditService(kit.audit);
+
+    assertInstanceOf(PasswordChangeResult.Succeeded.class,
+        change.change(command(CURRENT, "Glacier-Lantern-Orbit-42")));
+
+    List<CompromisedPasswordCheckFailed> failures = checkFailures();
+    assertEquals(1, failures.size(), "events: " + kit.audit.events);
+    CompromisedPasswordCheckFailed failure = failures.getFirst();
+    assertEquals("alice", failure.subjectId());
+    assertEquals(CompromisedPasswordResult.FailureReason.NETWORK, failure.reason());
+    assertEquals(CheckFailurePolicy.ALLOW, failure.policy());
+    assertTrue(failure.accepted());
+    assertTrue(kit.audit.events.stream().anyMatch(PasswordChanged.class::isInstance));
+  }
+
+  @Test
+  @DisplayName("SL034: a clean check audits no CompromisedPasswordCheckFailed; a failure under BLOCK audits one, not accepted")
+  void cleanCheckIsNotAuditedAndBlockIsMarkedRefused() {
+    kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
+    assertInstanceOf(PasswordChangeResult.Succeeded.class,
+        checkingService(blocklist, CompromisedPasswordPolicy.defaults())
+            .withAuditService(kit.audit)
+            .change(command(CURRENT, "Glacier-Lantern-Orbit-42")));
+    assertTrue(checkFailures().isEmpty(), "events: " + kit.audit.events);
+
+    assertSame(PasswordChangeResult.VerificationUnavailable.INSTANCE,
+        checkingService(failing(), CompromisedPasswordPolicy.failClosed())
+            .withAuditService(kit.audit)
+            .change(command("Glacier-Lantern-Orbit-42", "Harbour-Quartz-Meadow-19")));
+    List<CompromisedPasswordCheckFailed> failures = checkFailures();
+    assertEquals(1, failures.size());
+    assertEquals(CheckFailurePolicy.BLOCK, failures.getFirst().policy());
+    assertFalse(failures.getFirst().accepted());
+  }
+
+  @Test
+  @DisplayName("SL041: a listed password with a trailing space is refused as COMPROMISED; the stored password stays")
+  void paddedListedPasswordIsRefused() {
+    String stored = kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
+
+    PasswordChangeResult result = checkingService(blocklist, CompromisedPasswordPolicy.defaults())
+        .change(command(CURRENT, LISTED + " "));
+
+    assertEquals(PasswordInputViolation.COMPROMISED,
+        assertInstanceOf(PasswordChangeResult.NewPasswordRejected.class, result).violation());
+    assertEquals(stored, kit.credentials.findByUsername("alice").orElseThrow().encodedHash());
   }
 }

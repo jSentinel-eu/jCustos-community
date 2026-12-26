@@ -341,6 +341,12 @@ preflight's `CompositeCompromisedPasswordChecker` is built with
 design: a network outage should not block legitimate password
 changes). Use `CheckFailurePolicy.BLOCK` where an unchecked password
 must not be set; the change service then answers "try again later".
+Since 00.87.00 (SL034) the outage is not silent under `ALLOW` either:
+`credential/compromised-check-failed` and the checker's own
+`hibp/range-status`, `hibp/range-rate-limited` or `hibp/range-unreachable`
+appear at WARN at most once a minute, the screen answers
+`ACCEPTED_UNCHECKED`, and the password services audit
+`CompromisedPasswordCheckFailed`.
 
 Since 00.85.00 (SB70) only a well-formed range response counts as a
 verdict: status `200`, a `Content-Type` of `text/plain` (or none), every
@@ -351,6 +357,11 @@ index page of a mirror that does not know the path, is a `CheckFailed`
 than a silent "clean". If `-Djcustos.demo.hibpEndpoint` points at a mirror
 that does not pad its responses, wire the checker with
 `usingJdkHttpClient(endpoint, timeout, 1)`.
+The mirror URI must be a plain base URI: absolute, with a host, without
+user info, query or fragment - anything else is refused with
+`hibp/endpoint-shape` at start-up (since 00.87.00, SL038). A missing
+trailing `/` is added, so `https://hibp.internal/range` queries
+`https://hibp.internal/range/<prefix>`.
 
 ### Argon2id is intentionally slow
 

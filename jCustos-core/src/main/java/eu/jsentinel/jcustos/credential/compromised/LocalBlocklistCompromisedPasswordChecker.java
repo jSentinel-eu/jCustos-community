@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.compromised;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.input.PasswordNormalizer;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
@@ -58,14 +59,22 @@ import java.util.stream.Stream;
  * lookup. Case variants of a listed password are therefore listed too, as NIST
  * SP 800-63B advises, and so are compatibility spellings such as the full-width
  * {@code ｐａｓｓｗｏｒｄ} (since 00.84.00; up to 00.83.00 only the case was folded
- * and only the entries were trimmed). The blocklist exists only in memory —
- * never logged, never serialised.</p>
+ * and only the entries were trimmed). The whitespace is stripped after the
+ * folding, so a character that NFKC folds into a space - a no-break space, for
+ * instance - is stripped as well. Since 00.87.00 (SL041, CWE-521) the candidate
+ * is stripped too: up to 00.86.00 only the entries were, so {@code "password "}
+ * passed a list that held {@code password}. Whitespace inside a password stays
+ * significant. The blocklist exists only in memory — never logged, never
+ * serialised.</p>
  *
  * <h2>Providing a list</h2>
  * <p>jCustos ships no list: the operator chooses one, checks its licence and
  * keeps it current. {@link #fromFile(Path)} loads a UTF-8 text file with one
  * password per line; blank lines and lines that start with {@code #} are
- * skipped. Suitable sources are lists of the most common passwords - for
+ * skipped, and a line that starts with {@code \#} is a password that starts with
+ * {@code #}. Leak lists taken over unchanged may hold such passwords as plain
+ * lines; load them with {@link BlocklistLoadOptions#rawLines()}, where no line
+ * is a comment. Suitable sources are lists of the most common passwords - for
  * example the "Pwned Passwords top 100 000" list published by the UK NCSC, or
  * the {@code Passwords/Common-Credentials} files of the SecLists collection -
  * extended by terms of the deployment itself: the product and company name,
@@ -84,13 +93,21 @@ import java.util.stream.Stream;
  * applies, the line number - never the content of a line. Nothing is loaded
  * partially.</p>
  *
+ * <p>Since 00.87.00 (SL042, CWE-636, CWE-778) a loaded list that holds no entry
+ * - an empty file, a file of comments, a truncated download - is refused with
+ * {@code blocklist/empty} unless {@link BlocklistLoadOptions#allowEmpty()} is
+ * given; up to 00.86.00 it became a checker that listed no password, without
+ * any notice. Every load logs {@code blocklist/loaded} at INFO with the number
+ * of entries, lines, comments and blank lines - never a line itself - and
+ * {@link #size()} tells the number of entries.</p>
+ *
  * <p>This implementation copies the candidate password into a temporary
  * folded {@link String} for the {@link Set#contains} call and
  * does not retain it. Callers that consider this trade-off
  * unacceptable can wrap with their own hash-only blocklist.</p>
  */
 public final class LocalBlocklistCompromisedPasswordChecker
-    implements CompromisedPasswordChecker {
+    implements CompromisedPasswordChecker, HasLogger {
 
   /**
    * Largest file, in bytes, that {@link #fromFile(Path)} reads: 64 MiB.
@@ -129,9 +146,15 @@ public final class LocalBlocklistCompromisedPasswordChecker
   static final String ERROR_NOT_UTF8 = "blocklist/not-utf-8";
   /** Error code of a line with an unpaired surrogate. */
   static final String ERROR_MALFORMED_LINE = "blocklist/malformed-line";
+  /** Error code of a loaded list without entries (SL042). */
+  static final String ERROR_EMPTY = "blocklist/empty";
+  /** Key of the INFO line that reports a loaded list (SL042). */
+  static final String LOADED = "blocklist/loaded";
 
   /** First character of a comment line. */
   private static final char COMMENT = '#';
+  /** Escapes a {@link #COMMENT} at the start of a line: {@code \#} is an entry starting with #. */
+  private static final String ESCAPED_COMMENT = "\\#";
   /** A byte order mark at the start of a file is not part of the first entry. */
   private static final char BYTE_ORDER_MARK = '﻿';
   private static final int READ_BUFFER_CHARS = 8192;
@@ -139,10 +162,11 @@ public final class LocalBlocklistCompromisedPasswordChecker
   private final Set<String> blocklist;
 
   /**
-   * @param entries blocklist entries; each is stripped of surrounding
-   *                whitespace and folded into its comparison form. Blank and
+   * @param entries blocklist entries; each is folded into its comparison form
+   *                and stripped of surrounding whitespace. Blank and
    *                {@code null} entries are skipped; no entry is read as a
-   *                comment, and the bounds of a loaded list do not apply.
+   *                comment, and neither the bounds of a loaded list nor the
+   *                refusal of an empty one apply.
    */
   public LocalBlocklistCompromisedPasswordChecker(Collection<String> entries) {
     Objects.requireNonNull(entries, "entries");
@@ -151,12 +175,20 @@ public final class LocalBlocklistCompromisedPasswordChecker
       if (entry == null) {
         continue;
       }
-      String stripped = entry.strip();
-      if (!stripped.isEmpty()) {
-        folded.add(PasswordNormalizer.comparisonForm(stripped));
+      String comparable = fold(entry);
+      if (!comparable.isEmpty()) {
+        folded.add(comparable);
       }
     }
     this.blocklist = Collections.unmodifiableSet(folded);
+  }
+
+  /**
+   * The comparison form of an entry and of a candidate alike (SL041): folded first, then
+   * stripped, so that a character NFKC folds into a space is stripped too.
+   */
+  private static String fold(CharSequence value) {
+    return PasswordNormalizer.comparisonForm(value).strip();
   }
 
   private LocalBlocklistCompromisedPasswordChecker(Set<String> folded) {
@@ -167,7 +199,10 @@ public final class LocalBlocklistCompromisedPasswordChecker
    * Loads a blocklist from a UTF-8 text file: one password per line, lines
    * separated by {@code \n}, {@code \r\n} or {@code \r}. Surrounding whitespace
    * of a line is stripped; blank lines and lines that then start with
-   * {@code #} are skipped; a byte order mark at the start is ignored.
+   * {@code #} are skipped, a line that starts with {@code \#} is an entry that
+   * starts with {@code #} (since 00.87.00, SL042); a byte order mark at the start
+   * is ignored. A file without entries is refused (since 00.87.00, SL042); see
+   * {@link #fromFile(Path, BlocklistLoadOptions)} for a raw or an empty list.
    *
    * <p>The file is decoded strictly: a malformed or truncated UTF-8 sequence
    * refuses the file. It must not be larger than {@link #MAX_FILE_BYTES}, hold
@@ -183,29 +218,56 @@ public final class LocalBlocklistCompromisedPasswordChecker
    *                                  well-formed UTF-8; the message starts with
    *                                  {@code blocklist/file-too-large},
    *                                  {@code blocklist/too-many-entries},
-   *                                  {@code blocklist/line-too-long} or
-   *                                  {@code blocklist/not-utf-8} and never
+   *                                  {@code blocklist/line-too-long},
+   *                                  {@code blocklist/not-utf-8} or
+   *                                  {@code blocklist/empty} and never
    *                                  contains a line of the list
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
   public static LocalBlocklistCompromisedPasswordChecker fromFile(Path file) throws IOException {
+    return fromFile(file, BlocklistLoadOptions.defaults());
+  }
+
+  /**
+   * {@link #fromFile(Path)} with explicit {@link BlocklistLoadOptions}: a raw list without
+   * comment lines, or a list that may be empty (SL042).
+   *
+   * @param file    the list; non-null
+   * @param options how the lines are read; non-null
+   * @return a checker over the folded entries
+   * @throws IOException              if the file cannot be read
+   * @throws IllegalArgumentException as for {@link #fromFile(Path)}; a list without entries
+   *                                  unless {@link BlocklistLoadOptions#isEmptyAllowed()}, with
+   *                                  a message that starts with {@code blocklist/empty}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static LocalBlocklistCompromisedPasswordChecker fromFile(
+      Path file, BlocklistLoadOptions options) throws IOException {
     Objects.requireNonNull(file, "file");
+    Objects.requireNonNull(options, "options");
     if (Files.size(file) > MAX_FILE_BYTES) {
       throw fileTooLarge();
     }
-    return fromStream(Files.newInputStream(file));
+    return fromStream(Files.newInputStream(file), options);
+  }
+
+  /** {@link #fromStream(InputStream, BlocklistLoadOptions)} with the default options. */
+  static LocalBlocklistCompromisedPasswordChecker fromStream(InputStream raw) throws IOException {
+    return fromStream(raw, BlocklistLoadOptions.defaults());
   }
 
   /**
    * Reads, decodes and loads {@code raw} under the bounds of
    * {@link #fromFile(Path)}, the byte bound counted while reading; closes it.
    */
-  static LocalBlocklistCompromisedPasswordChecker fromStream(InputStream raw) throws IOException {
+  static LocalBlocklistCompromisedPasswordChecker fromStream(
+      InputStream raw, BlocklistLoadOptions options) throws IOException {
     CharsetDecoder strictUtf8 = StandardCharsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPORT)
         .onUnmappableCharacter(CodingErrorAction.REPORT);
-    Loader loader = new Loader();
+    Loader loader = new Loader(options);
     try (raw;
          Reader reader = new InputStreamReader(new BoundedInputStream(raw), strictUtf8)) {
       char[] buffer = new char[READ_BUFFER_CHARS];
@@ -227,7 +289,7 @@ public final class LocalBlocklistCompromisedPasswordChecker
       }
     }
     loader.finish();
-    return new LocalBlocklistCompromisedPasswordChecker(loader.entries);
+    return loader.checker();
   }
 
   /**
@@ -237,8 +299,8 @@ public final class LocalBlocklistCompromisedPasswordChecker
    * whitespace is stripped, blank elements and comments starting with
    * {@code #} are skipped, {@code null} elements are skipped, at most
    * {@link #MAX_ENTRIES} entries and {@link #MAX_LINE_LENGTH} characters per
-   * element are accepted, and an element with an unpaired surrogate refuses
-   * the list.
+   * element are accepted, an element with an unpaired surrogate refuses
+   * the list, and so does a list without entries (since 00.87.00, SL042).
    *
    * <p>The stream is consumed but not closed; the caller closes it.</p>
    *
@@ -247,28 +309,53 @@ public final class LocalBlocklistCompromisedPasswordChecker
    * @throws IllegalArgumentException if the lines exceed a bound or one of them
    *                                  is malformed; the message starts with
    *                                  {@code blocklist/too-many-entries},
-   *                                  {@code blocklist/line-too-long} or
-   *                                  {@code blocklist/malformed-line} and never
+   *                                  {@code blocklist/line-too-long},
+   *                                  {@code blocklist/malformed-line} or
+   *                                  {@code blocklist/empty} and never
    *                                  contains a line of the list
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
   public static LocalBlocklistCompromisedPasswordChecker fromLines(Stream<String> lines) {
+    return fromLines(lines, BlocklistLoadOptions.defaults());
+  }
+
+  /**
+   * {@link #fromLines(Stream)} with explicit {@link BlocklistLoadOptions}: a raw list without
+   * comment lines, or a list that may be empty (SL042).
+   *
+   * @param lines   the lines; non-null
+   * @param options how the lines are read; non-null
+   * @return a checker over the folded entries
+   * @throws IllegalArgumentException as for {@link #fromLines(Stream)}; a list without entries
+   *                                  unless {@link BlocklistLoadOptions#isEmptyAllowed()}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static LocalBlocklistCompromisedPasswordChecker fromLines(
+      Stream<String> lines, BlocklistLoadOptions options) {
     Objects.requireNonNull(lines, "lines");
-    Loader loader = new Loader();
+    Objects.requireNonNull(options, "options");
+    Loader loader = new Loader(options);
     Iterator<String> iterator = lines.iterator();
     while (iterator.hasNext()) {
       String line = iterator.next();
       if (line != null) {
         loader.addLine(line);
+      } else {
+        loader.blank++;
       }
       loader.nextLine();
     }
-    return new LocalBlocklistCompromisedPasswordChecker(loader.entries);
+    return loader.checker();
   }
 
-  /** Number of distinct folded entries. */
-  int size() {
+  /**
+   * @return the number of distinct folded entries - 0 for a list that lists no password
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int size() {
     return blocklist.size();
   }
 
@@ -277,9 +364,10 @@ public final class LocalBlocklistCompromisedPasswordChecker
     Objects.requireNonNull(password, "password");
     char[] chars = password.asChars();
     try {
-      // The same folding as the entries (NFKC + Locale.ROOT lower case): the
-      // full-width or upper-case spelling of a listed password is listed too.
-      String candidate = PasswordNormalizer.comparisonForm(CharBuffer.wrap(chars));
+      // The same folding as the entries (NFKC + Locale.ROOT lower case, then the
+      // surrounding whitespace stripped, SL041): the full-width, upper-case or
+      // space-padded spelling of a listed password is listed too.
+      String candidate = fold(CharBuffer.wrap(chars));
       try {
         if (blocklist.contains(candidate)) {
           return new CompromisedPasswordResult.Pwned(1L);
@@ -309,9 +397,32 @@ public final class LocalBlocklistCompromisedPasswordChecker
   private static final class Loader {
     private final Set<String> entries = new HashSet<>();
     private final StringBuilder line = new StringBuilder(MAX_LINE_LENGTH);
+    private final BlocklistLoadOptions options;
     private long lineNumber = 1L;
     private int entryCount;
+    private long comments;
+    private long blank;
     private boolean afterCarriageReturn;
+
+    Loader(BlocklistLoadOptions options) {
+      this.options = options;
+    }
+
+    /**
+     * The checker over the loaded entries: refuses an empty list unless allowed and reports
+     * the counts - never a line - at INFO (SL042).
+     */
+    LocalBlocklistCompromisedPasswordChecker checker() {
+      long lines = lineNumber - 1L;
+      if (entries.isEmpty() && !options.isEmptyAllowed()) {
+        throw new IllegalArgumentException(ERROR_EMPTY + ": the blocklist has no entries ("
+            + lines + " lines, " + comments + " comments, " + blank + " blank); load it with"
+            + " BlocklistLoadOptions.allowEmpty() if that is intended");
+      }
+      HasLogger.staticLogger().info("{}: {} entries from {} lines ({} comments, {} blank)",
+          LOADED, entries.size(), lines, comments, blank);
+      return new LocalBlocklistCompromisedPasswordChecker(entries);
+    }
 
     /** One decoded character of a file. */
     void accept(char c) {
@@ -362,7 +473,17 @@ public final class LocalBlocklistCompromisedPasswordChecker
       String text = lineNumber == 1L && !raw.isEmpty() && raw.charAt(0) == BYTE_ORDER_MARK
           ? raw.substring(1) : raw;
       String stripped = text.strip();
-      if (stripped.isEmpty() || stripped.charAt(0) == COMMENT) {
+      if (!options.isRaw() && !stripped.isEmpty() && stripped.charAt(0) == COMMENT) {
+        comments++;
+        return;
+      }
+      // SL042: "\#" starts an entry with a literal "#"; a raw list has no escape.
+      String entry = !options.isRaw() && stripped.startsWith(ESCAPED_COMMENT)
+          ? stripped.substring(1) : stripped;
+      // SL041: folded, then stripped - a line of no-break spaces is blank as well.
+      String comparable = fold(entry);
+      if (comparable.isEmpty()) {
+        blank++;
         return;
       }
       entryCount++;
@@ -370,7 +491,7 @@ public final class LocalBlocklistCompromisedPasswordChecker
         throw new IllegalArgumentException(ERROR_TOO_MANY_ENTRIES
             + ": the blocklist has more than " + MAX_ENTRIES + " entries (MAX_ENTRIES)");
       }
-      entries.add(PasswordNormalizer.comparisonForm(stripped));
+      entries.add(comparable);
     }
 
     private IllegalArgumentException lineTooLong() {

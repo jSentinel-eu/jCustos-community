@@ -43,6 +43,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The bounded loader of {@link LocalBlocklistCompromisedPasswordChecker}: an
@@ -221,17 +222,38 @@ class LocalBlocklistLoaderTest {
   }
 
   @Test
-  @DisplayName("an empty list lists nothing")
-  void emptyListListsNothing() throws IOException {
+  @DisplayName("SL042: an empty list is refused with blocklist/empty, file and lines alike")
+  void emptyListIsRefused() throws IOException {
+    Path commentsOnly = dir.resolve("comments.txt");
+    Files.writeString(commentsOnly, "# nothing yet\n\n", StandardCharsets.UTF_8);
+    Path empty = dir.resolve("empty.txt");
+    Files.writeString(empty, "", StandardCharsets.UTF_8);
+
+    for (Path file : List.of(commentsOnly, empty)) {
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> LocalBlocklistCompromisedPasswordChecker.fromFile(file));
+      assertTrue(refused.getMessage().startsWith(LocalBlocklistCompromisedPasswordChecker.ERROR_EMPTY),
+          refused.getMessage());
+    }
+    IllegalArgumentException lines = assertThrows(IllegalArgumentException.class,
+        () -> LocalBlocklistCompromisedPasswordChecker.fromLines(Stream.empty()));
+    assertTrue(lines.getMessage().startsWith("blocklist/empty"), lines.getMessage());
+  }
+
+  @Test
+  @DisplayName("SL042: allowEmpty() loads an empty list on purpose; it lists nothing")
+  void emptyListOnPurpose() throws IOException {
     Path file = dir.resolve("empty.txt");
     Files.writeString(file, "# nothing yet\n\n", StandardCharsets.UTF_8);
     LocalBlocklistCompromisedPasswordChecker checker =
-        LocalBlocklistCompromisedPasswordChecker.fromFile(file);
+        LocalBlocklistCompromisedPasswordChecker.fromFile(file,
+            BlocklistLoadOptions.defaults().allowEmpty());
     assertEquals(0, checker.size());
     assertSame(CompromisedPasswordResult.Clean.INSTANCE,
         checker.check(SecretValue.ofString("password")));
     assertInstanceOf(CompromisedPasswordResult.Clean.class,
-        LocalBlocklistCompromisedPasswordChecker.fromLines(Stream.empty())
+        LocalBlocklistCompromisedPasswordChecker.fromLines(Stream.empty(),
+                BlocklistLoadOptions.defaults().allowEmpty())
             .check(SecretValue.ofString("password")));
   }
 }

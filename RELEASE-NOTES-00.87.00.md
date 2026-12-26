@@ -703,6 +703,53 @@ deploy.
 | `PasswordChangeService`, `PasswordResetService`, `MassCredentialStatusChange`, `SingleUseTokenService`, `CredentialLifecycleService`, `RevokingCredentialChangeListener` | Every WARN line that reports a failed listener, store, audit sink or throttle passes the exception text through `scrubCause` and the user name through `scrub`. Until now four of them - `credential/change-listener-failed`, `credential/change-reset-links-not-retired`, `credential/reset-listener-failed` and the audit-sink line of the emergency status change - wrote both raw, so a user name or an exception message with a line break forged a second log line; the same held for the exception text in the other lines listed. The event keys and the order of the fields are unchanged; a line break, `U+2028` or another control character now appears as `?`. |
 | Tests | `CredentialLogInjectionTest` (4, new): with the user name `x\r\nFORGED LINE` and the exception text `boom\nFORGED AGAIN`, each of the four lines appears exactly once, carries `x??FORGED?LINE` and `boom?FORGED?AGAIN`, no carriage return or line separator reaches the log, and the operation succeeds; all four fail with an unscrubbed `scrubCause`. `CredentialLogArgumentsGuardTest` (2, new): a source guard over `eu.jsentinel.jcustos.credential` refuses a `toString()`, `getMessage()` or `getLocalizedMessage()` of a catch parameter inside a log call; it found the three remaining lines in `CredentialLifecycleService` and `RevokingCredentialChangeListener`. |
 
+### A failed compromised-password check is visible and audited (SL034, decision SL034-D1)
+
+| Area | Change |
+|---|---|
+| `CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED` (new constant, CWE-778, CWE-636) | A check without a verdict that the policy lets pass (`ALLOW`, `WARN`) is `ACCEPTED_UNCHECKED`; until now it was `ACCEPTED`, like a clean check, so a caller could neither count nor report it. A composite under `ALLOW` or `WARN` that counted a failed checker as clean is `ACCEPTED_UNCHECKED` as well. The decision to accept is unchanged. |
+| `CompromisedPasswordScreen.assess(password)`, `CompromisedPasswordScreen.Screening` (new, experimental) | The outcome with the failure reason and the simple class name of the checker that gave no verdict; `screen(password)` returns `assess(password).outcome()`. |
+| `CompromisedPasswordCheckFailed` (new audit event, experimental) | `PasswordChangeService` and `PasswordResetService` publish it for every check without a verdict: subject, `FailureReason`, the effective `CheckFailurePolicy`, the checker class and whether the password was accepted - no password, hash or prefix. Until now a change after a failed check appeared in the audit like a checked one. `AuditEventFields` and `LoggingAuditSink` project the fields `reason`, `policy`, `checker` and `accepted`. |
+| `CheckFailurePolicy.ALLOW` (behaviour change, log only) | `CompromisedPasswordScreen` and `CompositeCompromisedPasswordChecker` log `credential/compromised-check-failed` at WARN for the first failure and then at most once a minute, with the number of failed checks so far; until now `ALLOW` logged at debug level only. `WARN` keeps logging every failure. `CompromisedPasswordPolicy.defaults()` stays `ALLOW` (decision SL034-D1). |
+| `HaveIBeenPwnedCompromisedPasswordChecker` (log only) | A non-2xx status other than `429` (`hibp/range-status`), a `429` (`hibp/range-rate-limited`), a transport failure or timeout (`hibp/range-unreachable`) and an unexpected exception (`hibp/range-check-failed`) are logged at WARN with the status or the exception class - never a message, prefix or body - each kind at most once a minute. Until now only a malformed range response was logged. |
+| `PasswordResetService` | Treats `ACCEPTED_UNCHECKED` as accepted, as it treated a failed check under `ALLOW` before; any outcome other than `LISTED` and the two accepted ones remains "could not check". |
+| Docs | `demo-rest` explains the choice of `CheckFailurePolicy` for an online checker; `FEATURES.md`, `README.md`, the Vaadin hardening skill. |
+| Tests | `CompromisedPasswordVisibilityTest` (7, new): a failing checker under `defaults()` is `ACCEPTED_UNCHECKED` with reason `NETWORK`, a clean one `ACCEPTED`; a composite under `ALLOW` names the failed checker; 1 000 failures over 1 000 seconds write 17 WARN lines, the last with the count 961, none with a password; the composite throttles likewise while `WARN` logs every failure. `PasswordChangeCompromisedPasswordTest`, `PasswordResetCompromisedPasswordTest` (+2 each): exactly one `CompromisedPasswordCheckFailed` (`NETWORK` or `TIMEOUT`, `ALLOW`, accepted) for a failing checker, none for a clean one, one not accepted under `BLOCK`; the reset under `ALLOW` succeeds. `AuditEventFieldsTest`, `LoggingAuditSinkAllVariantsTest`: the new event. `HaveIBeenPwnedEndpointShapeTest` (7, new, JDK `HttpServer` on loopback): a `503`, a `429` and a closed port each write one WARN line without the prefix. |
+
+### `checkOnLogin` has no effect and is deprecated for removal (SL035, decision SL035-D1)
+
+| Area | Change |
+|---|---|
+| `CompromisedPasswordPolicy.checkOnLogin()` (deprecated for removal, CWE-440) | No flow of jCustos ever read the component; a policy built with `true` behaved exactly like one built with `false`, while the record's Javadoc described it as a switch. The accessor is `@Deprecated(since = "00.87.00", forRemoval = true)`; the Javadoc of the record and of `CompromisedPasswordChecker` states that the library never checks at login. The three-argument constructor stays source-compatible until the component is removed. |
+| `CompromisedPasswordScreen` | Logs `credential/compromised-check-on-login-not-supported` at WARN when it is built with `checkOnLogin = true`, so an existing configuration is noticed. |
+| Tests | `CompromisedPasswordVisibilityTest`: one WARN line for `(true, true, BLOCK)`, none for `(true, false, BLOCK)`; the accessor carries `@Deprecated(since = "00.87.00", forRemoval = true)`. |
+
+### The HIBP endpoint is a plain base URI; the prefix is appended (SL038, decision SL038-D1)
+
+| Area | Change |
+|---|---|
+| `HaveIBeenPwnedCompromisedPasswordChecker.usingJdkHttpClient(...)` (behaviour change, CWE-20, CWE-636) | The endpoint must be absolute, name a host and carry no user info, query or fragment; otherwise `IllegalArgumentException` with `hibp/endpoint-shape` (the message does not repeat the URI). A path without a trailing `/` gets one (decision SL038-D1, option a), and the request URI is the base followed by the five hex characters. Until now `URI.resolve` replaced the last segment of a path without a trailing slash - `https://hibp.internal/range` queried `https://hibp.internal/5BAA6` - and dropped a query or fragment without notice; the mirror's 404 then turned every check into a silent `NETWORK` failure under `ALLOW`. `DEFAULT_ENDPOINT` is unchanged. |
+| Docs | Javadoc of both factories and of `DEFAULT_ENDPOINT`, `demo-jcustos-vaadin-hardening` (`HIBP_ENDPOINT_PROPERTY`), the Vaadin hardening skill, `FEATURES.md`. |
+| Tests | `HaveIBeenPwnedEndpointShapeTest` (7, new): over a loopback mirror that answers only `/mirror/range/<PREFIX>`, the endpoints `.../mirror/range/` and `.../mirror/range` both query that path and give a verdict; a query, a fragment or user info is refused before any request; a `404` is `CheckFailed(NETWORK)` with WARN `hibp/range-status`, and the screen under `defaults()` answers `ACCEPTED_UNCHECKED`; `DEFAULT_ENDPOINT` still yields `https://api.pwnedpasswords.com/range/5BAA6`. |
+
+### The local blocklist strips the candidate like its entries (SL041)
+
+| Area | Change |
+|---|---|
+| `LocalBlocklistCompromisedPasswordChecker.check` (behaviour change, CWE-521) | The candidate is folded (NFKC, lower case) and then stripped of surrounding whitespace, like the entries - as the class documentation already promised. Until now only the entries were stripped, so `"password "` or a tab before `password` passed a list that held `password`. Entries are now stripped after the folding as well, so a no-break space around an entry or a candidate is removed too. Whitespace inside a password stays significant. No stored password changes; the check applies when a password is set. |
+| Tests | `LocalBlocklistHardeningTest`: a trailing or leading space, a tab, a trailing no-break space and the full-width spelling with a trailing space are listed, `"pass word"` is not. `PasswordChangeCompromisedPasswordTest`: a change to a listed password with a trailing space is refused as `COMPROMISED` and the stored hash stays. |
+
+### The local blocklist reports what it loaded and refuses an empty list (SL042, decision SL042-D1)
+
+| Area | Change |
+|---|---|
+| `LocalBlocklistCompromisedPasswordChecker.fromFile`, `fromLines` (behaviour change, CWE-636, CWE-778) | A list without entries - an empty file, comments only, a truncated download - is refused with `IllegalArgumentException` `blocklist/empty`. Until now it became a checker that listed no password, without any notice. Every load logs `blocklist/loaded: N entries from L lines (C comments, B blank)` at INFO - never a line of the list. |
+| `BlocklistLoadOptions` (new, experimental); `fromFile(path, options)`, `fromLines(lines, options)` (new) | `allowEmpty()` loads an empty list on purpose; `rawLines()` reads every non-blank line as an entry, with no comments and no escape - for a leak list taken over unchanged. |
+| `\#` at the start of a line (new) | In the default mode a line that starts with `\#` is an entry that starts with `#`; `# ...` stays a comment. |
+| `size()` (now public, experimental) | The number of distinct folded entries, for health checks and diagnostics. |
+| `CompromisedPasswordScreen` | Logs `credential/compromised-blocklist-empty` at WARN when it is built over a local blocklist without entries, also inside a composite. A diagnostic of the DX bootstrap is not part of this change, because the bootstrap does not see the screen. |
+| Tests | `LocalBlocklistLoaderTest`: an empty file, a file of comments and an empty stream are refused with `blocklist/empty` (replaces "an empty list lists nothing"); `allowEmpty()` loads them. `LocalBlocklistHardeningTest` (6, new): the escape and the raw mode; the INFO line names the counts and no entry; the screen warns once for an empty list, alone and inside a composite. `BlocklistSizeVisibilityTest` (1, new): `size()` is readable from another package. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -791,6 +838,10 @@ maintainer's confirmation:
 | SL043-D1 (`de319dac`) | How does a caller learn the account after a successful reset, now that the history is recorded under the record's name? | (a) `PasswordResetConsumeResult.Succeeded` becomes a record `Succeeded(String username)`; `Succeeded.INSTANCE` is removed |
 | SL046-D1 (`ca46d23d`) | How does `PasswordChangeService` answer a throttled change? | (a) `VerificationUnavailable` ("try again later"), audited as `PasswordChangeRejected` with reason `THROTTLED`; no new result variant |
 | SL046-D2 (`cee459da`) | Is the shipped `RESET_CONSUME` limit applied to the consume of reset links? | (a) Yes, per client address through the new `consume(wireToken, newPassword, clientAddress)` when the service has a throttle |
+| SL034-D1 (`596c4cf3`) | How do callers and the audit tell a check without a verdict under `ALLOW` from a clean one? | (a) `Outcome.ACCEPTED_UNCHECKED`, `assess(...)` with the reason, a throttled WARN line under `ALLOW` and the audit event `CompromisedPasswordCheckFailed`; `defaults()` stays `ALLOW` |
+| SL035-D1 (`34cbb7d6`) | Is the ineffective `checkOnLogin` withdrawn, or is a check at login implemented? | (a) Withdrawn: deprecated for removal, Javadoc corrected, WARN when it is set |
+| SL038-D1 (`72cefde5`) | Is a mirror endpoint without a trailing slash normalised or refused? | (a) Normalised; query, fragment, user info and a missing host are refused |
+| SL042-D1 (`feddaa52`) | Is an empty blocklist refused, and how are entries that start with `#` loaded? | (a) Refused with `blocklist/empty` unless `allowEmpty()`; escape `\#` and `rawLines()`; load report at INFO; `size()` public |
 
 ## Upgrading
 
@@ -828,6 +879,30 @@ deploying, check:
   checked the history in front of `PasswordChangeService.change` should drop that call and wire
   `withPasswordHistory(...)` instead: the manual check answered before the current password was
   proven. Wire the same seams into `PasswordResetService`, which until now applied neither.
+- **`CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED` and the audit event
+  `CompromisedPasswordCheckFailed` (SL034), source change for exhaustive switches.** A `switch`
+  over `Outcome` or over `AuditEvent` without a `default` branch must handle the new constant and
+  the new record. A caller that compared `screen(...)` with `ACCEPTED` and treated everything else
+  as a refusal now refuses a password whose check failed under `ALLOW` or `WARN`; accept
+  `ACCEPTED_UNCHECKED` where that is intended. Expect WARN lines
+  `credential/compromised-check-failed` (under `ALLOW` at most one a minute) and, with the HIBP
+  module, `hibp/range-status`, `hibp/range-rate-limited`, `hibp/range-unreachable` and
+  `hibp/range-check-failed` where an outage used to be silent.
+- **`CompromisedPasswordPolicy.checkOnLogin()` is deprecated for removal (SL035).** It never had
+  an effect; build policies with `false` and screen at login in the application if required. A
+  screen over a policy with `true` now logs `credential/compromised-check-on-login-not-supported`.
+- **HIBP mirror endpoints are validated (SL038), behaviour change.** An endpoint with user info, a
+  query or a fragment is refused at start-up with `hibp/endpoint-shape`: give the mirror's base
+  URI without them. A path without a trailing `/` now queries `<path>/<prefix>` instead of
+  replacing the last path segment; check that the mirror serves that path.
+- **The local blocklist strips the candidate (SL041), behaviour change.** A password that differs
+  from a listed one only by surrounding whitespace (a no-break space included) is now reported as
+  listed. No stored password needs a migration.
+- **An empty local blocklist is refused (SL042), behaviour change.** `fromFile` and `fromLines` throw
+  `IllegalArgumentException` `blocklist/empty` for a list without entries; an installation that loads an empty or comments-only file on purpose passes
+  `BlocklistLoadOptions.defaults().allowEmpty()`. A line that starts with `\#` is now the entry
+  `#...` instead of the entry `\#...`; load a leak list that contains such lines verbatim with
+  `BlocklistLoadOptions.defaults().rawLines()`.
 - **Throttling the change and the reset consume (SL046), behaviour change on opt-in.** Wire
   `withAbuseDetection(...)` into `PasswordChangeService` and pass the client address to the new
   overloads `change(command, clientAddress)` and `consume(wireToken, newPassword, clientAddress)`.

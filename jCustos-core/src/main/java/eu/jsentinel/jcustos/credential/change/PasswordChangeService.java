@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.change;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.PasswordChangeRejected;
@@ -227,7 +228,10 @@ import java.util.function.Function;
  * events go to the audit service set with
  * {@link #withAuditService(JCustosAuditService)}, otherwise to
  * {@link JCustosServiceResolver#securityAuditService()}, resolved per event. An
- * audit service that throws is logged at WARN and never changes the result.</p>
+ * audit service that throws is logged at WARN and never changes the result.
+ * Since 00.87.00 (SL034) a compromised-password check that gave no verdict adds
+ * a {@link CompromisedPasswordCheckFailed} before that event, whether the policy
+ * let the new password pass or not.</p>
  *
  * <h2>Optional collaborators</h2>
  * <p>{@link #withResetTokenStore(ResetTokenStore)},
@@ -335,7 +339,10 @@ public final class PasswordChangeService implements HasLogger {
    * a check that could not be carried out is decided by
    * {@link CompromisedPasswordPolicy#onFailure()}: {@code ALLOW} and {@code WARN}
    * let the change proceed, {@code BLOCK} answers
-   * {@link PasswordChangeResult.VerificationUnavailable}. With
+   * {@link PasswordChangeResult.VerificationUnavailable}; in every case the service
+   * publishes {@link CompromisedPasswordCheckFailed} (since 00.87.00, SL034). For an
+   * online checker, {@code WARN} or {@link CompromisedPasswordPolicy#failClosed()}
+   * makes an outage visible on every attempt; {@code ALLOW} logs it once a minute. With
    * {@link CompromisedPasswordPolicy#checkOnSetOrChange()} {@code false} the
    * checker is not asked. Typical checker: a
    * {@link eu.jsentinel.jcustos.credential.compromised.CompositeCompromisedPasswordChecker}
@@ -591,12 +598,14 @@ public final class PasswordChangeService implements HasLogger {
     }
     // NIST SP 800-63B §5.1.1.2 (CWE-521): a listed password is refused before it
     // is hashed. "Could not check" under BLOCK is "try again later", not "listed".
-    CompromisedPasswordScreen.Outcome screened =
-        seams.compromisedScreen().screen(command.newPassword());
-    if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
+    CompromisedPasswordScreen screen = seams.compromisedScreen();
+    CompromisedPasswordScreen.Screening screened = screen.assess(command.newPassword());
+    // SL034 (CWE-778): a check without a verdict is audited, accepted or not.
+    publishUncheckedScreening(account, screen, screened);
+    if (screened.outcome() == CompromisedPasswordScreen.Outcome.LISTED) {
       return Verdict.notCounted(newPasswordRejected(account, PasswordInputViolation.COMPROMISED));
     }
-    if (screened == CompromisedPasswordScreen.Outcome.UNAVAILABLE) {
+    if (screened.outcome() == CompromisedPasswordScreen.Outcome.UNAVAILABLE) {
       return Verdict.notCounted(unavailable(account));
     }
 
@@ -798,6 +807,17 @@ public final class PasswordChangeService implements HasLogger {
       logger().warn("credential/change-throttle-abandon-failed: {}",
           LogFieldScrubber.scrubCause(failure));
     }
+  }
+
+  /**
+   * Publishes a {@link CompromisedPasswordCheckFailed} when the compromised-password check gave
+   * no verdict on the new password (SL034, CWE-778).
+   */
+  private void publishUncheckedScreening(String account, CompromisedPasswordScreen screen,
+                                         CompromisedPasswordScreen.Screening screened) {
+    screened.failureReason().ifPresent(reason -> publish(new CompromisedPasswordCheckFailed(
+        Instant.now(clock), account, reason, screen.policy().onFailure(), screened.checker(),
+        screened.outcome() == CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED)));
   }
 
   /** Publishes the refusal of a new password and returns its result (SB23). */

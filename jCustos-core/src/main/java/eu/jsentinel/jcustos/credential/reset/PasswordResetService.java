@@ -26,6 +26,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditCorrelation;
 import eu.jsentinel.jcustos.audit.AuditEvent;
+import eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.audit.PasswordResetCompleted;
@@ -501,7 +502,9 @@ public final class PasswordResetService implements HasLogger {
    * {@link eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy#BLOCK},
    * fail the consume with {@link PasswordResetConsumeResult.Failed}, the link
    * stays usable and nothing is hashed. {@code ALLOW} and {@code WARN} let a
-   * reset whose check failed proceed. With
+   * reset whose check failed proceed. Since 00.87.00 (SL034) every check without a
+   * verdict publishes
+   * {@link eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed}. With
    * {@link CompromisedPasswordPolicy#checkOnSetOrChange()} {@code false} the
    * checker is not asked.</p>
    *
@@ -969,6 +972,7 @@ public final class PasswordResetService implements HasLogger {
     try (SecretValue presented = SecretValue.ofString(wireToken)) {
       redeemed = links.redeem(TenantId.DEFAULT, presented, check);
     }
+    publishUncheckedScreening(now, account, check.screening);
     if (redeemed instanceof Result.Failure<BasicSingleUseToken,
         RedeemRefusal<BasicSingleUseToken>> refused) {
       return refusedConsume(refused.error(), check, account, selector, token.selector(), now);
@@ -1327,6 +1331,8 @@ public final class PasswordResetService implements HasLogger {
     private CredentialRecord credential;
     /** Whether every check passed, so that a refused claim lost a race. */
     private boolean passed;
+    /** The compromised-password step, once it ran; {@code null} before (SL034). */
+    private CompromisedPasswordScreen.Screening screening;
 
     private ConsumeCheck(SecretValue newPassword, Instant now) {
       this.newPassword = newPassword;
@@ -1363,11 +1369,18 @@ public final class PasswordResetService implements HasLogger {
       // a structurally invalid one - before the claim, so the link stays usable,
       // and before the KDF. Asked only for a token that verified, so an
       // unauthenticated request never reaches the online service.
-      CompromisedPasswordScreen.Outcome screened = compromisedScreen.screen(newPassword);
-      if (screened == CompromisedPasswordScreen.Outcome.LISTED) {
+      CompromisedPasswordScreen.Screening screened = compromisedScreen.assess(newPassword);
+      // SL034 (CWE-778): kept for the audit event published after the redeem, outside the
+      // store's claim.
+      screening = screened;
+      CompromisedPasswordScreen.Outcome outcome = screened.outcome();
+      if (outcome == CompromisedPasswordScreen.Outcome.LISTED) {
         return refuse(PasswordResetRejected.Reason.COMPROMISED_PASSWORD);
       }
-      if (screened != CompromisedPasswordScreen.Outcome.ACCEPTED) {
+      // SL034: a check without a verdict that the policy lets pass is no refusal; any other
+      // outcome is "could not check".
+      if (outcome != CompromisedPasswordScreen.Outcome.ACCEPTED
+          && outcome != CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED) {
         return refuse(PasswordResetRejected.Reason.UNAVAILABLE);
       }
       // SB22 (CWE-620): replaceSecretIfCurrent records every write as a new secret
@@ -1545,6 +1558,20 @@ public final class PasswordResetService implements HasLogger {
     return key == null
         ? new PasswordResetRejected(now, "", "", reason, refusals)
         : new PasswordResetRejected(now, key.subjectId(), key.selector(), reason, refusals);
+  }
+
+  /**
+   * Publishes a {@link CompromisedPasswordCheckFailed} when the compromised-password check of a
+   * consume gave no verdict on the new password (SL034, CWE-778).
+   */
+  private void publishUncheckedScreening(Instant now, String account,
+                                         CompromisedPasswordScreen.Screening screened) {
+    if (screened == null) {
+      return;
+    }
+    screened.failureReason().ifPresent(reason -> publish(new CompromisedPasswordCheckFailed(
+        now, account, reason, compromisedScreen.policy().onFailure(), screened.checker(),
+        screened.outcome() == CompromisedPasswordScreen.Outcome.ACCEPTED_UNCHECKED)));
   }
 
   /** Publishes an event that stands for other requests, without a correlation id (RF11). */

@@ -22,6 +22,7 @@
  */
 package eu.jsentinel.jcustos.credential.reset;
 
+import eu.jsentinel.jcustos.audit.CompromisedPasswordCheckFailed;
 import eu.jsentinel.jcustos.credential.CredentialTestKit;
 import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
 import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordChecker;
@@ -51,6 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -247,5 +249,49 @@ class PasswordResetCompromisedPasswordTest {
         .minimumParameters(Pbkdf2ParameterNames.ALGORITHM, min)
         .maximumParameters(Pbkdf2ParameterNames.ALGORITHM, max)
         .build();
+  }
+
+  /** The {@link CompromisedPasswordCheckFailed} events the kit's audit received. */
+  private List<CompromisedPasswordCheckFailed> checkFailures() {
+    return kit.audit.events.stream()
+        .filter(CompromisedPasswordCheckFailed.class::isInstance)
+        .map(CompromisedPasswordCheckFailed.class::cast)
+        .toList();
+  }
+
+  @Test
+  @DisplayName("SL034: a reset under ALLOW with a failing checker is accepted, not UNAVAILABLE, and audited once")
+  void failedCheckUnderAllowIsAudited() {
+    kit.register("alice", "correct horse battery", CredentialStatus.ACTIVE);
+    PasswordResetService allowing = checkingService(failing(), CompromisedPasswordPolicy.defaults());
+
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
+        allowing.consume(issue(allowing).encode(), SecretValue.ofString(FRESH)));
+    assertTrue(kit.passwordIs("alice", FRESH));
+
+    List<CompromisedPasswordCheckFailed> failures = checkFailures();
+    assertEquals(1, failures.size(), "events: " + kit.audit.events);
+    assertEquals("alice", failures.getFirst().subjectId());
+    assertEquals(CompromisedPasswordResult.FailureReason.TIMEOUT, failures.getFirst().reason());
+    assertEquals(CheckFailurePolicy.ALLOW, failures.getFirst().policy());
+    assertTrue(failures.getFirst().accepted());
+  }
+
+  @Test
+  @DisplayName("SL034: a clean reset audits no CompromisedPasswordCheckFailed; BLOCK audits one, not accepted")
+  void cleanResetIsNotAuditedAndBlockIsMarkedRefused() {
+    kit.register("alice", "correct horse battery", CredentialStatus.ACTIVE);
+    PasswordResetService clean = checkingService(blocklist, CompromisedPasswordPolicy.defaults());
+    assertInstanceOf(PasswordResetConsumeResult.Succeeded.class,
+        clean.consume(issue(clean).encode(), SecretValue.ofString(FRESH)));
+    assertTrue(checkFailures().isEmpty(), "events: " + kit.audit.events);
+
+    PasswordResetService blocking = checkingService(failing(), CompromisedPasswordPolicy.failClosed());
+    assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
+        blocking.consume(issue(blocking).encode(), SecretValue.ofString("Harbour-Quartz-Meadow-19")));
+    List<CompromisedPasswordCheckFailed> failures = checkFailures();
+    assertEquals(1, failures.size());
+    assertEquals(CheckFailurePolicy.BLOCK, failures.getFirst().policy());
+    assertFalse(failures.getFirst().accepted());
   }
 }

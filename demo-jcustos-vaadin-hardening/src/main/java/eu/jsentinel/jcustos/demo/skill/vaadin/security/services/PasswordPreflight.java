@@ -67,7 +67,11 @@ public final class PasswordPreflight {
           "iloveyou", "monkey", "dragon",
           "hunter2", "trustno1"));
 
-  /** System property naming another HIBP range endpoint. */
+  /**
+   * System property naming another HIBP range endpoint: a plain base URI - absolute, with a
+   * host, without user info, query or fragment; a missing trailing {@code /} is added. Any
+   * other form is refused with {@code hibp/endpoint-shape} (since 00.87.00, SL038).
+   */
   public static final String HIBP_ENDPOINT_PROPERTY = "jcustos.demo.hibpEndpoint";
 
   // true=true → activate; false → leave null (lambda skip)

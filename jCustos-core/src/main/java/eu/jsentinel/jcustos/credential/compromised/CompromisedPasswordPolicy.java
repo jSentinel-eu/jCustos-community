@@ -31,13 +31,18 @@ import java.util.Objects;
  * <p>Defaults:</p>
  * <ul>
  *   <li>{@code checkOnSetOrChange} = true — NIST SP 800-63B §5.1.1</li>
- *   <li>{@code checkOnLogin} = false — checking on every login would
- *       leak timing information and rate-limit budget (CWE-203 /
- *       CWE-307)</li>
+ *   <li>{@code checkOnLogin} = false — and it has no effect when set:
+ *       the library never checks a password at login (see
+ *       {@link #checkOnLogin()}).</li>
  *   <li>{@code onFailure} = {@link CheckFailurePolicy#ALLOW} for
  *       online checkers; deployments that prefer fail-closed should
  *       set this to {@link CheckFailurePolicy#BLOCK} explicitly.</li>
  * </ul>
+ *
+ * @param checkOnSetOrChange whether a password that is set, changed or reset is checked
+ * @param checkOnLogin       no effect; deprecated for removal since 00.87.00 (SL035), see
+ *                           {@link #checkOnLogin()}
+ * @param onFailure          how a check without a verdict counts; non-null
  */
 public record CompromisedPasswordPolicy(
     boolean checkOnSetOrChange,
@@ -46,6 +51,27 @@ public record CompromisedPasswordPolicy(
 
   public CompromisedPasswordPolicy {
     Objects.requireNonNull(onFailure, "onFailure");
+  }
+
+  /**
+   * Has no effect and is deprecated for removal (since 00.87.00, SL035, CWE-440).
+   *
+   * <p>No flow of jCustos reads it: the compromised-password check runs only where a password is
+   * set, changed or reset ({@code PasswordChangeService}, {@code PasswordResetService}, an adapter
+   * that runs {@link CompromisedPasswordScreen}), never at login - a check on every login would
+   * leak timing information and burn the rate-limit budget of an online checker (CWE-203,
+   * CWE-307). Up to 00.86.00 the record documented the component as a switch, and a policy built
+   * with {@code true} behaved exactly like one built with {@code false}, without any notice.
+   * {@link CompromisedPasswordScreen} now logs
+   * {@code credential/compromised-check-on-login-not-supported} at WARN when it is built with
+   * such a policy. An application that wants to screen at login does so itself, after a
+   * successful verification.</p>
+   *
+   * @return the value the policy was built with; it changes nothing
+   */
+  @Deprecated(since = "00.87.00", forRemoval = true)
+  public boolean checkOnLogin() {
+    return checkOnLogin;
   }
 
   /**

@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.audit;
 
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
+import eu.jsentinel.jcustos.credential.compromised.CheckFailurePolicy;
+import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.password.RehashReason;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
@@ -391,6 +393,20 @@ class LoggingAuditSinkAllVariantsTest {
     assertTrue(line.contains("violation=TOO_SHORT"));
     assertFalse(log(new PasswordChangeRejected(T0, "alice",
         PasswordChangeRejected.Reason.CURRENT_PASSWORD_REJECTED)).contains("violation="));
+  }
+
+  @Test
+  @DisplayName("SL034: CompromisedPasswordCheckFailed line carries subject, reason, policy, checker and acceptance")
+  void compromisedPasswordCheckFailed() {
+    String line = log(new CompromisedPasswordCheckFailed(T0, "alice",
+        CompromisedPasswordResult.FailureReason.RATE_LIMITED, CheckFailurePolicy.ALLOW,
+        "HaveIBeenPwnedCompromisedPasswordChecker", true));
+    assertTrue(line.contains("type=CompromisedPasswordCheckFailed"), line);
+    assertTrue(line.contains("subject=alice"), line);
+    assertTrue(line.contains("reason=RATE_LIMITED"), line);
+    assertTrue(line.contains("policy=ALLOW"), line);
+    assertTrue(line.contains("checker=HaveIBeenPwnedCompromisedPasswordChecker"), line);
+    assertTrue(line.contains("accepted=true"), line);
   }
 
   @Test
