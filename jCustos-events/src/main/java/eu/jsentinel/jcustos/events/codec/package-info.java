@@ -35,6 +35,9 @@
  * {@link eu.jsentinel.jcustos.events.codec.CanonicalLeafRenderer} holds the
  * whitelist of component types and the leaf rendering that the event
  * canonicaliser shares with the enterprise audit chain (ER59).
+ * {@link eu.jsentinel.jcustos.events.codec.EnvelopeSeverity} reads the
+ * producer severity out of a signed envelope's canonical payload for the
+ * exporters that grade records (SC030).
  *
  * <p>Codecs serialize the canonical payload, never an arbitrary event, so the
  * signed bytes stay deterministic and versionable. Jackson / Gson / org.json

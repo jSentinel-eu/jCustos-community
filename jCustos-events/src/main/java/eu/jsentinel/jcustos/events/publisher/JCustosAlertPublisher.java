@@ -45,7 +45,10 @@ import java.util.Objects;
  * in-tree publishers this is a typed {@link JCustosEventListener}, not a
  * {@link SignedEnvelopePublisher}: alert filtering needs
  * {@link JCustosEvent#severity()}, and the signed envelope deliberately
- * carries no severity field. Subscribing via {@link #subscribeTo} also means
+ * carries no severity field (the severity sits in the signed payload, where
+ * envelope exporters read it through
+ * {@link eu.jsentinel.jcustos.events.codec.EnvelopeSeverity} since 00.87.00,
+ * SC030). Subscribing via {@link #subscribeTo} also means
  * self-observability events (which never produce an envelope) can raise
  * alerts — e.g. a {@code SignatureInvalidEvent} on a critical verification
  * failure reaches the sink.

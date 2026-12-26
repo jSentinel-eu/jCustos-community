@@ -256,6 +256,13 @@ request. A bus that refuses or fails the event never reaches the security flow:
 exception class and the record type only. Installing again replaces the
 earlier bridge.
 
+The severity travels inside the signed payload, not as an envelope field. Since
+00.87.00 (SC030) the Enterprise SIEM (CEF, LEEF, JSON lines) and OpenTelemetry
+exporters read it from there with `EnvelopeSeverity.of(envelope)` and grade the
+record accordingly — a `CRITICAL` record arrives as CEF 10 and OpenTelemetry
+`ERROR2`; up to 00.86 they graded every envelope of the local bus as CEF 3 and
+`INFO`. A tap of your own can use `EnvelopeSeverity` the same way.
+
 Order and wiring:
 
 - **After the audit service is set.** `install(...)` wraps the audit service

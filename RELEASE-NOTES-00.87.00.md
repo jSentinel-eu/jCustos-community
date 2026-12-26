@@ -597,6 +597,14 @@ deploy.
 | `RevokingCredentialChangeListener` (Javadoc, SC023) | Names the enterprise authorisation server's adapter `credentialChangeListener(...)`, which the listener does not replace, and its composition through `CredentialChangeListener.composite`. The playbook `docs/security/credentials/playbooks/account-takeover.md` lists the grants of the authorisation server in its pre-conditions, the wiring table, the checks and "What the framework does not do". |
 | Tests | `LoginContinuationHierarchyTest` (5, new, `jCustos-vaadin`; `StaticRoleHierarchy` `chief -> finance` registered in the resolver, reset around each test; real evaluator): `{chief}` holding only TOTP is refused with `held-factor-not-accepted` (before: asked for TOTP), `{chief}` with a key is asked for the key alone (before: key and recovery codes), `{chief}` after the enrolment period is refused with `webauthn/enrolment-overdue` (before: `Complete`), each equal to the answer for `{finance}`; a role without an implied requirement is unchanged; a failing hierarchy is undecidable. `AccountSecurityKeyRulesImpliedRolesTest` (3, new, `jCustos-core`). |
 
+### Envelope exporters can read the producer severity (SC030)
+
+| Area | Change |
+|---|---|
+| `EnvelopeSeverity.of(envelope)` (new, experimental, `jCustos-events`, package `codec`; CWE-223, CWE-778) | Reads the `JCustosEventSeverity` the producer signed into a canonical-JSON payload, as `Result<JCustosEventSeverity, String>`. Another content type, a payload that does not decode and an unknown severity name are failures with a fixed reason (`UNSUPPORTED_CONTENT_TYPE`, `UNDECODABLE_PAYLOAD`, `UNKNOWN_SEVERITY`); no exception leaves the method and no reason quotes payload content. The envelope format and the signature base are unchanged. The enterprise SIEM (CEF, LEEF, JSON lines) and OpenTelemetry exporters use it since this release, so a `CRITICAL` multi-factor record of the `MultiFactorAuditBusBridge` is no longer exported in the lowest grade (see the enterprise release notes); a tap of your own can use it the same way. |
+| Docs | `docs/dx/5-minute-setup-eventbus.md` section 4a (the severity travels in the payload; from which version the exporters honour it); Javadoc of `JCustosAlertPublisher`, `EventStreamPublisher` (SC031: no longer claims to mirror the SSE drop policy, which now closes the stream after a drop) and the package `eu.jsentinel.jcustos.events.codec`. |
+| Tests | `EnvelopeSeverityTest` (11, new): every severity of a canonical payload reads back; an envelope payload built by the real canonicaliser carries the metadata severity; a foreign content type, broken and incomplete JSON, an unknown and a lower-case name are failures; a `null` envelope is refused. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the

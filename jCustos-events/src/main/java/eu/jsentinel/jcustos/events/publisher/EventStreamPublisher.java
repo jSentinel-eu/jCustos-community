@@ -50,9 +50,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * whose buffer is full loses the envelope instead of stalling the bus's
  * publish thread. Each drop increments {@link #droppedEnvelopeCount()} and is
  * WARN-logged rate-limited to the 1st and every
- * {@value #DROP_LOG_INTERVAL}-th drop — mirroring
- * {@code SseEventBroadcaster}'s drop policy (R041). Consumers needing
- * lossless delivery use
+ * {@value #DROP_LOG_INTERVAL}-th drop, like the drop counter and log line of
+ * {@code SseEventBroadcaster} (R041). Unlike the SSE stream, which closes after
+ * a drop so that its client resumes below the gap (SC031, since 00.87.00), this
+ * tap keeps delivering after a drop and the dropped envelope is not handed out
+ * again. Consumers needing lossless delivery use
  * {@link eu.jsentinel.jcustos.events.store.JCustosEventEnvelopeStore#findAfter}.
  *
  * @since 00.80.00
