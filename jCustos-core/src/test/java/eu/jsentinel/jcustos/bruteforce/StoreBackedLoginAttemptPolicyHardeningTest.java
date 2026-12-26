@@ -281,10 +281,10 @@ class StoreBackedLoginAttemptPolicyHardeningTest {
         exact.beforeAttempt(ctx("ALICE", "10.0.0.1", T0)));
   }
 
-  // ── stores that only inherit the SPI defaults ──────────────────────
+  // ── stores that extend the non-atomic LegacyLoginAttemptStore (SL014) ──
 
   @Test
-  @DisplayName("a store without atomic operations keeps working through the SPI defaults")
+  @DisplayName("a store without atomic operations keeps working through LegacyLoginAttemptStore")
   void legacyStoreKeepsWorking() {
     CounterOnlyStore store = new CounterOnlyStore();
     MutableClock clock = new MutableClock(T0);
@@ -313,7 +313,7 @@ class StoreBackedLoginAttemptPolicyHardeningTest {
   }
 
   @Test
-  @DisplayName("ER55 acceptance over the SPI defaults: five failures at T0, one at T0+16 min - the key is allowed again")
+  @DisplayName("ER55 acceptance over LegacyLoginAttemptStore: five failures at T0, one at T0+16 min - the key is allowed again")
   void legacyStoreForgetsTheCounterAfterTheWindow() {
     CounterOnlyStore store = new CounterOnlyStore();
     MutableClock clock = new MutableClock(T0);
@@ -333,7 +333,7 @@ class StoreBackedLoginAttemptPolicyHardeningTest {
   }
 
   @Test
-  @DisplayName("ER55 over the SPI defaults: failures spaced closer than the window still add up and lock")
+  @DisplayName("ER55 over LegacyLoginAttemptStore: failures spaced closer than the window still add up and lock")
   void legacyStoreKeepsCountingASlowChain() {
     CounterOnlyStore store = new CounterOnlyStore();
     MutableClock clock = new MutableClock(T0);
@@ -350,8 +350,11 @@ class StoreBackedLoginAttemptPolicyHardeningTest {
         policy.beforeAttempt(ctx("alice", "10.0.0.1", clock.instant())));
   }
 
-  /** A third-party store as it could exist today: the four counter methods and nothing else. */
-  private static final class CounterOnlyStore implements LoginAttemptStore {
+  /**
+   * A third-party store as it could exist before 00.87.00: the four counter methods and nothing
+   * else; since then it has to choose the non-atomic adapter explicitly (SL014).
+   */
+  private static final class CounterOnlyStore extends LegacyLoginAttemptStore {
     private record Entry(int count, Instant last) {
     }
 

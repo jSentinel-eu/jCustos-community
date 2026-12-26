@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
 
@@ -104,6 +105,19 @@ import java.util.function.Predicate;
  * {@link LoginAttemptDecision.LockedOut} with the time until a slot frees up.
  * A reservation whose report never comes lapses after
  * {@link #ATTEMPT_RESERVATION_TTL}.
+ *
+ * <h2>Attempts without a user name (SL010, CWE-645)</h2>
+ *
+ * <p>An attempt whose user name is missing, blank or canonically empty - a token, API-key or
+ * device sign-in that passes no name - has no user-name counter: it is checked, reserved and
+ * counted on the (empty name, address) pair and, with {@link LoginAttemptLimits#perAddress()}, on
+ * the address counter only. Nameless attempts from different addresses therefore no longer share
+ * one counter, one lockout and one budget of {@code failureThreshold} attempts in flight; until
+ * 00.87.00 five failures from anywhere locked every nameless sign-in. An attempt with neither a
+ * user name nor a client address still has its pair - the one pair all such attempts share -, so
+ * it stays throttled, and a lockout of that pair refuses all of them; the first such attempt is
+ * logged as {@code bruteforce/unattributable-attempt}. A caller with an identifier of its own (a
+ * device id, a key id) passes it as the user name to be throttled per identifier.
  *
  * <h2>Capacity (JS-SEC-122, CWE-307, CWE-770)</h2>
  *
@@ -238,6 +252,8 @@ public final class InMemoryLoginAttemptPolicy
   private Instant lastUnrecordedWarning;
   /** Failures that found no room in a table (JS-SEC-122); guarded by {@link #monitor}. */
   private long unrecordedFailures;
+  /** Whether {@code bruteforce/unattributable-attempt} was logged (SL010). */
+  private final AtomicBoolean unattributableWarned = new AtomicBoolean();
 
   /**
    * The sign-in path {@link SignInPathPolicies} bound this policy to (00.86.00, WebAuthn-6), or
@@ -427,14 +443,16 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    AccountKey usernameKey = combinedKey.account();
+    // SL010 (CWE-645): an attempt without a user name has no user-name counter
+    AccountKey usernameKey = accountKeyOf(combinedKey);
     String addressKey = addressKey(context);
+    warnIfUnattributable(combinedKey);
 
     boolean capacityExhausted = false;
     LoginAttemptDecision decision;
     synchronized (monitor) {
       State combined = byCombinedKey.get(combinedKey, now);
-      State user = byUsername.get(usernameKey, now);
+      State user = usernameKey == null ? null : byUsername.get(usernameKey, now);
       State address = addressKey == null ? null : byAddress.get(addressKey, now);
 
       // JS-SEC-062 (CWE-307): a spray across many accounts locks the address. The address counts
@@ -448,9 +466,9 @@ public final class InMemoryLoginAttemptPolicy
       // JS-SEC-123 (CWE-367): the check and the reservation are one step. Requests that arrive
       // together see each other's attempts in flight instead of all reading "below threshold".
       combined = prepare(combined, now, config);
-      user = prepare(user, now, config);
+      user = usernameKey == null ? null : prepare(user, now, config);
       Optional<LoginAttemptDecision> saturated = saturation(combined, now, config);
-      if (saturated.isEmpty()) {
+      if (saturated.isEmpty() && user != null) {
         saturated = saturation(user, now, config);
       }
       if (saturated.isPresent()) {
@@ -468,6 +486,8 @@ public final class InMemoryLoginAttemptPolicy
         if (!store(byCombinedKey, combinedKey, combined, now, config)) {
           decision = capacityRefusal(byCombinedKey, now);
           capacityExhausted = true;
+        } else if (user == null) {
+          decision = LoginAttemptDecision.allowed();
         } else {
           user.reserve(reservedUntil);
           if (!store(byUsername, usernameKey, user, now, config)) {
@@ -498,10 +518,12 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
+    AccountKey usernameKey = accountKeyOf(combinedKey);
     String addressKey = addressKey(context);
     synchronized (monitor) {
       return firstLockout(now,
-          byCombinedKey.get(combinedKey, now), byUsername.get(combinedKey.account(), now),
+          byCombinedKey.get(combinedKey, now),
+          usernameKey == null ? null : byUsername.get(usernameKey, now),
           addressKey == null ? null : byAddress.get(addressKey, now))
           .orElseGet(LoginAttemptDecision::allowed);
     }
@@ -517,12 +539,12 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    AccountKey usernameKey = combinedKey.account();
+    AccountKey usernameKey = accountKeyOf(combinedKey);
     String addressKey = addressKey(context);
 
     synchronized (monitor) {
       State combined = byCombinedKey.get(combinedKey, now);
-      State user = byUsername.get(usernameKey, now);
+      State user = usernameKey == null ? null : byUsername.get(usernameKey, now);
       State address = addressKey == null ? null : byAddress.get(addressKey, now);
       if (combined != null) {
         combined.release(now);
@@ -558,7 +580,7 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    AccountKey usernameKey = combinedKey.account();
+    AccountKey usernameKey = accountKeyOf(combinedKey);
 
     // JS-SEC-126 (CWE-703): the check produced no verdict - release the slot, count nothing.
     synchronized (monitor) {
@@ -567,7 +589,7 @@ public final class InMemoryLoginAttemptPolicy
         combined.release(now);
         store(byCombinedKey, combinedKey, combined, now, config);
       }
-      State user = byUsername.get(usernameKey, now);
+      State user = usernameKey == null ? null : byUsername.get(usernameKey, now);
       if (user != null) {
         user.release(now);
         store(byUsername, usernameKey, user, now, config);
@@ -586,7 +608,7 @@ public final class InMemoryLoginAttemptPolicy
     Objects.requireNonNull(context, "context");
     Instant now = Instant.now(clock);
     CombinedKey combinedKey = combinedKey(context);
-    AccountKey usernameKey = combinedKey.account();
+    AccountKey usernameKey = accountKeyOf(combinedKey);
     String addressKey = addressKey(context);
 
     State justLocked;
@@ -598,19 +620,22 @@ public final class InMemoryLoginAttemptPolicy
     long unrecordedSoFar = 0;
     synchronized (monitor) {
       State combined = recordOn(byCombinedKey, combinedKey, now, config);
-      State user = recordOn(byUsername, usernameKey, now, config);
+      // SL010 (CWE-645): without a user name only the (empty name, address) pair and the address
+      // count - a user-name counter of "" would be one lock for every nameless attempt
+      State user = usernameKey == null ? null : recordOn(byUsername, usernameKey, now, config);
       // JS-SEC-062: recordOn releases no reservation on the address - it never took one
       State address = addressKey == null
           ? null
           : recordOn(byAddress, addressKey, now, addressConfig);
-      justLocked = combined.justLocked ? combined : user.justLocked ? user : null;
+      justLocked = combined.justLocked ? combined : user != null && user.justLocked ? user : null;
       lockedUntil = justLocked == null ? null : justLocked.lockedUntil;
       totalFailures = justLocked == null ? 0 : justLocked.totalFailuresObserved;
       if (address != null && address.justLocked) {
         addressLockedUntil = address.lockedUntil;
         addressFailures = address.totalFailuresObserved;
       }
-      if (combined.unrecorded || user.unrecorded || (address != null && address.unrecorded)) {
+      if (combined.unrecorded || (user != null && user.unrecorded)
+          || (address != null && address.unrecorded)) {
         unrecordedFailures++;
         unrecordedSoFar = unrecordedFailures;
         unrecordedWarningDue = unrecordedWarningDue(now);
@@ -795,6 +820,11 @@ public final class InMemoryLoginAttemptPolicy
     Instant now = Instant.now(clock);
     AccountKey usernameKey = new AccountKey(
         tenantKey(LockoutAdministrationSupport.tenantOrDefault(tenant)), canonicalUsername(userName));
+    if (usernameKey.username().isEmpty()) {
+      // SL010: no counter carries an empty name - that pair is the nameless attempts' one
+      return Result.failure(new UnlockError.InvalidTarget(
+          "the user name to unlock is empty once canonicalised"));
+    }
     int reset = 0;
     synchronized (monitor) {
       List<CombinedKey> combinedKeys = new ArrayList<>();
@@ -823,6 +853,11 @@ public final class InMemoryLoginAttemptPolicy
    * cannot lift the counter that protects every tenant (SC013, CWE-639). Until 00.87.00 any
    * tenant was accepted and reported back as given.
    *
+   * <p>Since 00.87.00 (SL010) it also lifts the counter of the attempts without a user name from
+   * {@code address} - the pair the lockout list shows with an empty user name and that
+   * {@link #unlock} cannot name - in {@link TenantId#DEFAULT}; give the address as that list shows
+   * it. Such pairs of other tenants expire with their lockout.
+   *
    * @since 00.84.30
    */
   @Override
@@ -839,11 +874,15 @@ public final class InMemoryLoginAttemptPolicy
     }
     Instant now = Instant.now(clock);
     String bucket = LockoutAdministrationSupport.addressBucket(addressLimit, address);
+    // SL010: the (empty name, address) pair of the nameless attempts from this address - no
+    // user name reaches it through unlock(...)
+    CombinedKey nameless = new CombinedKey(tenantKey(TenantId.DEFAULT), "", normaliseAddress(address));
     int reset = 0;
-    if (byAddress != null) {
-      synchronized (monitor) {
-        reset = lift(byAddress, bucket, now, addressConfig) ? 1 : 0;
+    synchronized (monitor) {
+      if (byAddress != null) {
+        reset += lift(byAddress, bucket, now, addressConfig) ? 1 : 0;
       }
+      reset += lift(byCombinedKey, nameless, now, config) ? 1 : 0;
     }
     return LockoutAdministrationSupport.lifted(auditService, Instant.now(clock),
         UnlockOutcome.onPath(TenantId.DEFAULT, "", bucket, reset, signInPath()),
@@ -857,8 +896,9 @@ public final class InMemoryLoginAttemptPolicy
    *
    * @return whether the entry held failures or a lockout
    */
-  private static <K> boolean lift(BoundedAttemptTable<K, State> table, K key, Instant now,
-                                  LoginAttemptConfiguration thresholds) {
+  private static <K extends Comparable<? super K>> boolean lift(
+      BoundedAttemptTable<K, State> table, K key, Instant now,
+      LoginAttemptConfiguration thresholds) {
     State state = table.get(key, now);
     if (state == null) {
       return false;
@@ -874,10 +914,9 @@ public final class InMemoryLoginAttemptPolicy
    * Caller holds the monitor. Adds the live lockouts of {@code table} whose key {@code include}
    * accepts, at most {@code limit}.
    */
-  private static <K> void collectLockouts(BoundedAttemptTable<K, State> table, Instant now,
-                                          int limit, List<LockoutInfo> found,
-                                          Predicate<K> include,
-                                          BiFunction<K, State, LockoutInfo> info) {
+  private static <K extends Comparable<? super K>> void collectLockouts(
+      BoundedAttemptTable<K, State> table, Instant now, int limit, List<LockoutInfo> found,
+      Predicate<K> include, BiFunction<K, State, LockoutInfo> info) {
     int[] taken = {0};
     table.forEachProtected((key, state) -> {
       if (include.test(key) && state.isLocked(now)) {
@@ -894,8 +933,9 @@ public final class InMemoryLoginAttemptPolicy
         state.totalFailuresObserved, state.lockedUntil, state.lockoutLevel, signInPath());
   }
 
-  private <K> State recordOn(BoundedAttemptTable<K, State> table, K key, Instant now,
-                             LoginAttemptConfiguration thresholds) {
+  private <K extends Comparable<? super K>> State recordOn(
+      BoundedAttemptTable<K, State> table, K key, Instant now,
+      LoginAttemptConfiguration thresholds) {
     State state = prepare(table.get(key, now), now, thresholds);
     state.release(now);
     state.addFailure(now, thresholds);
@@ -997,8 +1037,9 @@ public final class InMemoryLoginAttemptPolicy
    *
    * @return {@code false} when the key is new and the table refused it
    */
-  private static <K> boolean store(BoundedAttemptTable<K, State> table, K key, State state,
-                                   Instant now, LoginAttemptConfiguration thresholds) {
+  private static <K extends Comparable<? super K>> boolean store(
+      BoundedAttemptTable<K, State> table, K key, State state, Instant now,
+      LoginAttemptConfiguration thresholds) {
     Instant reservedUntil = state.latestReservationEnd();
     Instant lockEnds = state.isLocked(now) ? state.lockedUntil : null;
     // failures count up to and including the instant the window ends, see prepare(...)
@@ -1018,8 +1059,9 @@ public final class InMemoryLoginAttemptPolicy
     return table.put(key, state, expiresAt, latest(lockEnds, reservedUntil), now);
   }
 
-  private static <K> void restore(BoundedAttemptTable<K, State> table, K key, State state,
-                                  Instant now, LoginAttemptConfiguration thresholds) {
+  private static <K extends Comparable<? super K>> void restore(
+      BoundedAttemptTable<K, State> table, K key, State state, Instant now,
+      LoginAttemptConfiguration thresholds) {
     if (state != null) {
       store(table, key, state, now, thresholds);
     }
@@ -1028,6 +1070,28 @@ public final class InMemoryLoginAttemptPolicy
   private CombinedKey combinedKey(LoginAttemptContext context) {
     return new CombinedKey(tenantKey(context.tenant()), canonicalUsername(context.username()),
         normaliseAddress(context.clientAddress()));
+  }
+
+  /**
+   * SL010 (CWE-645): the user-name key of {@code combinedKey}, or {@code null} when the attempt
+   * carries no user name - a missing, blank or canonically empty one. Such an attempt is counted on
+   * the (empty name, address) pair and the address counter only, so nameless attempts from many
+   * addresses do not share one counter, one lockout and one budget of attempts in flight.
+   */
+  private static AccountKey accountKeyOf(CombinedKey combinedKey) {
+    return combinedKey.username().isEmpty() ? null : combinedKey.account();
+  }
+
+  /**
+   * SL010: an attempt with neither a user name nor a client address can only be counted on the one
+   * pair (empty name, no address) that every such attempt shares - a lockout of it refuses all of
+   * them. Logged once per policy as {@code bruteforce/unattributable-attempt}.
+   */
+  private void warnIfUnattributable(CombinedKey combinedKey) {
+    if (combinedKey.username().isEmpty() && combinedKey.clientAddress().isEmpty()
+        && unattributableWarned.compareAndSet(false, true)) {
+      logger().warn(LoginAttemptWarnings.UNATTRIBUTABLE_ATTEMPT_MESSAGE);
+    }
   }
 
   /**
@@ -1054,12 +1118,18 @@ public final class InMemoryLoginAttemptPolicy
 
   /**
    * SB06 (CWE-770): the canonical user name, bounded at
-   * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} whatever the canonicaliser returns.
+   * {@link SubjectKeyCanonicalizer#MAX_KEY_LENGTH} whatever the canonicaliser returns - or
+   * {@code ""}, no name, for a missing or blank value and for a blank canonical form (SL010), the
+   * rule of {@link StoreBackedLoginAttemptPolicy}. A canonicaliser that does not trim, such as
+   * {@link SubjectKeyCanonicalizer#exact()}, would otherwise keep {@code " "} as a user name, and
+   * blank-name attempts from every address would share one user-name counter and one lockout.
    */
   private String canonicalUsername(String value) {
-    return value == null
-        ? ""
-        : SubjectKeyCanonicalizer.boundedKey(canonicalizer.canonicalize(value));
+    if (value == null || value.isBlank()) {
+      return "";
+    }
+    String canonical = SubjectKeyCanonicalizer.boundedKey(canonicalizer.canonicalize(value));
+    return canonical.isBlank() ? "" : canonical;
   }
 
   /** SB06 (CWE-770): the address text, bounded at {@link AddressBucket#MAX_TEXT_LENGTH}. */
@@ -1104,20 +1174,61 @@ public final class InMemoryLoginAttemptPolicy
   /**
    * The (tenant, user, client) key. A record instead of a joined string, so a separator inside a
    * tenant or a user name cannot make two different triples collide.
+   *
+   * <p>SL016 (CWE-407): comparable - tenant, user, client, consistent with {@code equals} - so that
+   * the hash table of {@link BoundedAttemptTable} keeps a bucket of keys with one hash, which an
+   * attacker produces at will from user names such as {@code "az"} and {@code "b["}, as a balanced
+   * tree instead of walking it under the policy's monitor on every login.
    */
-  private record CombinedKey(String tenant, String username, String clientAddress) {
+  private record CombinedKey(String tenant, String username, String clientAddress)
+      implements Comparable<CombinedKey> {
+
+    private static final Comparator<CombinedKey> ORDER =
+        Comparator.comparing(CombinedKey::tenant)
+            .thenComparing(CombinedKey::username)
+            .thenComparing(CombinedKey::clientAddress);
 
     /** @return the key of the user-name counter of the same tenant and user */
     AccountKey account() {
       return new AccountKey(tenant, username);
     }
+
+    @Override
+    public int compareTo(CombinedKey other) {
+      return ORDER.compare(this, other);
+    }
   }
 
   /**
    * SC008: the (tenant, user) key of the user-name counter; a record for the same reason as
-   * {@link CombinedKey}.
+   * {@link CombinedKey}, and comparable for the same reason (SL016).
    */
-  private record AccountKey(String tenant, String username) {
+  private record AccountKey(String tenant, String username) implements Comparable<AccountKey> {
+
+    private static final Comparator<AccountKey> ORDER =
+        Comparator.comparing(AccountKey::tenant).thenComparing(AccountKey::username);
+
+    @Override
+    public int compareTo(AccountKey other) {
+      return ORDER.compare(this, other);
+    }
+  }
+
+  /**
+   * Package-visible for tests (SL016): whether the keys of the account and (account, address)
+   * tables order consistently with {@code equals}.
+   *
+   * @return {@code compareTo} of two keys built from the given components, first against second
+   */
+  static int compareCombinedKeys(String tenantA, String userA, String addressA,
+                                 String tenantB, String userB, String addressB) {
+    return new CombinedKey(tenantA, userA, addressA)
+        .compareTo(new CombinedKey(tenantB, userB, addressB));
+  }
+
+  /** Package-visible for tests (SL016): {@code compareTo} of two user-name keys. */
+  static int compareAccountKeys(String tenantA, String userA, String tenantB, String userB) {
+    return new AccountKey(tenantA, userA).compareTo(new AccountKey(tenantB, userB));
   }
 
   /**

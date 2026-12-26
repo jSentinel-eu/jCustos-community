@@ -102,13 +102,14 @@ class LoginAttemptGapsTest {
   }
 
   @Test
-  @DisplayName("store-backed policy over a store with the SPI defaults audits the lockout as well")
+  @DisplayName("store-backed policy over a LegacyLoginAttemptStore audits the lockout as well")
   void storeBackedPolicyOverDefaultsAuditsTheLockout() {
     MutableClock clock = new MutableClock(T0);
     RecordingAudit audit = new RecordingAudit();
     InMemoryLoginAttemptStore real = new InMemoryLoginAttemptStore();
-    // counter primitives only - the atomic operations come from the SPI defaults
-    LoginAttemptStore countersOnly = new LoginAttemptStore() {
+    // counter primitives only - the attempt operations come from the non-atomic adapter, the
+    // SPI defaults before 00.87.00 (SL014)
+    LoginAttemptStore countersOnly = new LegacyLoginAttemptStore() {
       @Override
       public void recordFailure(LoginAttemptKey key, Instant at) {
         real.recordFailure(key, at);

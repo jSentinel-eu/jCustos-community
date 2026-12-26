@@ -19,11 +19,14 @@ package eu.jsentinel.jcustos.authentication;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PasswordHashTest {
 
@@ -79,5 +82,55 @@ class PasswordHashTest {
         Map.of("iterations", "not-a-number"));
 
     assertEquals(0, hash.intParameter("iterations", 0));
+  }
+
+  // ── SL013 (CWE-532, CWE-916): toString never prints the hash or the salt ──
+
+  private static final char[] SYNTHETIC_PASSWORD = "synthetic-pw".toCharArray();
+
+  @Test
+  @DisplayName("SL013: toString of a fresh hash shows algorithm and iterations, never hash or salt")
+  void toStringRedactsHashAndSalt() {
+    PasswordHash hash = new Pbkdf2PasswordHasher(1_000, new SecureRandom())
+        .hashTo(SYNTHETIC_PASSWORD.clone());
+
+    assertRedacted(hash, hash.toString());
+    assertRedacted(hash, String.valueOf(hash));
+    assertRedacted(hash, new IllegalStateException("x " + hash).getMessage());
+  }
+
+  @Test
+  @DisplayName("SL013: a parsed wire string is redacted as well and still round-trips")
+  void parsedHashIsRedactedAndRoundTrips() {
+    Pbkdf2PasswordHasher hasher = new Pbkdf2PasswordHasher(1_000, new SecureRandom());
+    String wire = hasher.hash(SYNTHETIC_PASSWORD.clone());
+    PasswordHash parsed = hasher.parse(wire);
+
+    assertRedacted(parsed, parsed.toString());
+    assertTrue(hasher.verify(SYNTHETIC_PASSWORD.clone(), parsed));
+    assertEquals(wire, hasher.serialize(hasher.parse(wire)));
+  }
+
+  @Test
+  @DisplayName("SL013: a parameter that is not on the allow-list is masked by name")
+  void unknownParametersAreMasked() {
+    PasswordHash hash = new PasswordHash("future-kdf", "SYNTHETICHASH",
+        Map.of("iterations", "1000", "pepperKeyId", "SYNTHPEPPER", "memory", "65536"));
+
+    String text = hash.toString();
+
+    assertEquals("PasswordHash[algorithm=future-kdf, encoded=<redacted>, parameters="
+        + "{iterations=1000, memory=<redacted>, pepperKeyId=<redacted>}]", text);
+    assertFalse(text.contains("SYNTHETICHASH"));
+    assertFalse(text.contains("SYNTHPEPPER"));
+  }
+
+  private static void assertRedacted(PasswordHash hash, String text) {
+    assertFalse(text.contains(hash.encoded()), "the hash leaked: " + text);
+    assertFalse(text.contains(hash.parameters().get(Pbkdf2PasswordHasher.PARAM_SALT)),
+        "the salt leaked: " + text);
+    assertTrue(text.contains(Pbkdf2PasswordHasher.ALGORITHM_ID), text);
+    assertTrue(text.contains("iterations=1000"), text);
+    assertTrue(text.contains("<redacted>"), text);
   }
 }

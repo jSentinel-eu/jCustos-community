@@ -159,6 +159,7 @@ final class AuditEventFields {
       case PasswordResetRejected e -> f.put(SUBJECT, e.subjectId())
           .put("selector", e.selector())
           .put("reason", e.reason())
+          // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put("refusals", e.refusals());
       case PasswordChanged e -> f.put(SUBJECT, e.subjectId());
       case PasswordChangeRejected e -> f.put(SUBJECT, e.subjectId())
@@ -178,13 +179,16 @@ final class AuditEventFields {
       case EmailVerificationRejected e -> f.put(SUBJECT, e.subjectId())
           .put("tokenHash", e.tokenHash())
           .put("reason", e.reason())
+          // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
           .put("refusals", e.refusals());
       case ApiKeyUsed e -> f.put(SUBJECT, e.subjectId())
           .put("keyName", e.keyName())
           .put("keyHash", e.keyHash());
       case ApiKeyDenied e -> f.put(SUBJECT, e.subjectId())
           .put("keyHash", e.keyHash())
-          .put("reason", e.reason());
+          .put("reason", e.reason())
+          // SL011: present for a bundle only - a single refusal keeps the line of 00.86.00
+          .put("refusals", e.refusals());
       case TokenRotated e -> f.put(SUBJECT, e.subjectId())
           .put("oldHash", e.oldHash())
           .put("newHash", e.newHash());

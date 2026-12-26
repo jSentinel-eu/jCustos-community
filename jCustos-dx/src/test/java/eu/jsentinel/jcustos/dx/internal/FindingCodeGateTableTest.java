@@ -152,6 +152,7 @@ class FindingCodeGateTableTest {
     row(FindingCode.BRUTEFORCE_ADDRESS_LIMIT_WITHOUT_RESOLVER,
         "bruteforce/address-limit-without-resolver", "WWWW");
     row(FindingCode.BRUTEFORCE_CONFIG_KEYS_IGNORED, "bruteforce/config-keys-ignored", "WWWW");
+    row(FindingCode.BRUTEFORCE_STORE_NOT_ATOMIC, "bruteforce/store-not-atomic", "WWWE");
     row(FindingCode.RATE_LIMIT_RECORDED_NOT_WIRED, "dx/rate-limit-recorded-not-wired", "WWWE");
     row(FindingCode.API_KEYS_RECORDED_NOT_WIRED, "dx/api-keys-recorded-not-wired", "WWWE");
     row(FindingCode.API_KEYS_WITHOUT_ACCOUNT_CHECK, "dx/api-keys-without-account-check",

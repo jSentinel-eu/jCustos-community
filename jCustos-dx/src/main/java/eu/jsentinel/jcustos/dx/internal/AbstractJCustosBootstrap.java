@@ -2373,7 +2373,7 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   }
 
   /**
-   * Four findings about where the login throttle counts and where its limits come from. The
+   * Five findings about where the login throttle counts and where its limits come from. The
    * first two do not apply to {@link AdapterKind#STANDALONE}: the CLI adapter has neither a
    * session model nor a client address. The fourth applies to it alone: a CLI is typically
    * started once per login, so a throttle that lives in the heap ends with every attempt.
@@ -2419,6 +2419,12 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    *       forgets every lockout. A WARNING in PRODUCTION and STRICT, INFO in the development
    *       modes; STRICT still boots. A long-running standalone process whose accounts end with
    *       it can ignore the finding.</li>
+   *   <li>{@code bruteforce/store-not-atomic} (SL014, 00.87.00, CWE-367, CWE-307) - the effective
+   *       policy is a {@link StoreBackedLoginAttemptPolicy} whose store extends
+   *       {@code LegacyLoginAttemptStore} ({@link StoreBackedLoginAttemptPolicy#isStoreAtomic()}
+   *       answers {@code false}): the store reserves no attempt, so parallel guesses are all
+   *       evaluated against the threshold, and a late success can lift a lockout set meanwhile. A
+   *       WARNING, an ERROR in STRICT; on every adapter.</li>
    * </ul>
    *
    * <p>A policy of another type than the two shipped ones is not inspected, and the no-op is
@@ -2458,6 +2464,18 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         || registered.get() instanceof InMemoryLoginAttemptPolicy
         || registered.get() instanceof StoreBackedLoginAttemptPolicy storeBacked
             && storeBacked.isStoreProcessScoped();
+    // SL014: a store that chose the non-atomic adapter - on every adapter, before the early return
+    if (registered.isPresent()
+        && registered.get() instanceof StoreBackedLoginAttemptPolicy storeBacked
+        && !storeBacked.isStoreAtomic()) {
+      report(warnings, FindingCode.BRUTEFORCE_STORE_NOT_ATOMIC,
+          "The login throttle's LoginAttemptStore extends LegacyLoginAttemptStore: it reserves no "
+              + "attempt, so parallel guesses are all evaluated against the threshold, and a late "
+              + "successful login can lift a lockout that was set in the meantime.",
+          "Implement tryBeginAttempt, completeFailure, completeSuccess and abandonAttempt in the "
+              + "store, each as one atomic step per key, and run AtomicLoginAttemptStoreContract "
+              + "from jCustos-persistence-testkit against it.");
+    }
     if (adapter == AdapterKind.STANDALONE) {
       if (inMemory) {
         // SB80: also in the development modes - the shipped CLI demos run in DEVELOPMENT

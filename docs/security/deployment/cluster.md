@@ -161,8 +161,9 @@ together add up, however long the chain grows, and the count does not restart at
 `window` longer than `initialLockout`, one further failure after a lockout locks the key again -
 the flat lockout's stand-in for the backoff. The in-memory policy counts in a fixed window from the
 first failure and restarts at every lockout. A shared store applies the rule in its atomic
-operations; a store that keeps the SPI defaults applies it through the default `completeFailure`
-since 00.87.00 - before that its counters never expired.
+operations; a store that extends `LegacyLoginAttemptStore` applies it through that class's
+`completeFailure` since 00.87.00 - before that a store that kept the SPI defaults never forgot a
+counter.
 
 The tuple, the account and the address are separate store operations, not one atomic step: a
 lockout of one of them that sets in between them is caught by the next attempt. A shared store
@@ -209,7 +210,11 @@ it takes about five requests every 15 minutes.
    every (account, address) counter of the user name - failures, lockout and lockout level, so the
    next breach locks for `initialLockout` again - and keeps the attempts that are being checked at
    that moment. The user name is canonicalised as a login does. `unlockAddress(tenant, address,
-   actor)` lifts an address lockout (only with an address limit). The result is a
+   actor)` lifts an address lockout (only with an address limit) and, since 00.87.00 (SL010,
+   decision SL010-D2), also the lockout of the attempts without a user name from that address -
+   the entry the overview shows with an empty user name, which `unlock` cannot name (it answers
+   `InvalidTarget` for a name that is blank once canonicalised); give the address as the overview
+   shows it. That part works without an address limit as well. The result is a
    `Result<UnlockOutcome, UnlockError>`; the store-backed policy refuses another tenant than its own
    (`lockout/foreign-tenant`), and an unlock without an actor is refused (`lockout/missing-actor`).
    With the store-backed policy the account is lifted through `LoginAttemptStore.resetAccount`; the
@@ -356,9 +361,15 @@ this release; their limits therefore add up across the nodes.
   with a row lock, a compare-and-set loop, a server-side script). `RateLimitStore.tryAdmit` checks
   the window and records the event in one step; `block` only ever extends a block, also when two
   nodes block at the same time. `JtiStore.record` is a set-if-absent with a lifetime, and the
-  replay store's `markSeen` lets exactly one consumer win. A store that inherits the SPI defaults
-  of `LoginAttemptStore` keeps working, but without reservations: parallel guesses on several nodes
-  can then all be evaluated.
+  replay store's `markSeen` lets exactly one consumer win. Since 00.87.00 (SL014, CWE-367) the four
+  attempt operations of `LoginAttemptStore` are abstract: a store has to implement them, or choose
+  the non-atomic implementation of earlier releases explicitly by extending
+  `LegacyLoginAttemptStore`. Such a store keeps working, but without reservations: parallel
+  guesses on several nodes can then all be evaluated, and a late success can lift a lockout another
+  node set meanwhile. `StoreBackedLoginAttemptPolicy.isStoreAtomic()` answers `false` for it, the
+  policy logs `bruteforce/store-not-atomic` once, and the bootstrap reports the finding of the same
+  name - a WARNING, an ERROR in `STRICT`. Before 00.87.00 these operations were `default` methods,
+  and a store that implemented only the four counter methods inherited them without any signal.
 - **Instants may be coarse.** A store may keep lockout ends in milliseconds or whole seconds (a JDBC
   `TIMESTAMP(3)` or `DATETIME` column). The store-backed login policy decides whether a failure
   caused the lockout it reads back within `StoreBackedLoginAttemptPolicy.STORE_INSTANT_TOLERANCE`
@@ -390,7 +401,7 @@ this release; their limits therefore add up across the nodes.
   session with an exception. See the `SessionStore` Javadoc; `SessionStoreContract` checks it
   since 00.85.00 (SB89).
 - **Lockouts follow from counter, last failure and the caller's limits.** The store keeps a
-  counter and a last-failure instant per key, as the SPI defaults do; a lockout restored from them
+  counter and a last-failure instant per key, as `LegacyLoginAttemptStore` does; a lockout restored from them
   survives a restart of the store as well.
 
 ## Clock synchronisation
@@ -473,6 +484,7 @@ nodes (the standalone adapter has neither sessions nor client addresses):
 |---|---|---|
 | `bruteforce/in-memory-with-shared-sessions` | WARNING in PRODUCTION and STRICT; not reported in DEVELOPMENT and COMMUNITY_DEFAULTS | sessions are store-backed (`.sessions(s -> s.storeBacked(...))`), but the effective login policy is an `InMemoryLoginAttemptPolicy` - passed to `.bruteForce(...)` or the resolver default - or, since 00.85.00 (RF02), a `StoreBackedLoginAttemptPolicy` over a process-scoped store such as `InMemoryLoginAttemptStore` |
 | `bruteforce/address-limit-without-resolver` | WARNING | the effective login policy has an address limit (`LoginAttemptLimits.perAddress()`), but no `ClientAddressResolver` was passed to `.clientAddress(...)` or registered; behind a reverse proxy every client then shares the proxy's counter. Without a proxy, confirm the connection peer with `.clientAddress(ClientAddressResolver.remoteAddress())` |
+| `bruteforce/store-not-atomic` (since 00.87.00, SL014) | WARNING in COMMUNITY_DEFAULTS, DEVELOPMENT and PRODUCTION; ERROR in STRICT (decision SL014-D1); on every adapter | the effective login policy is a `StoreBackedLoginAttemptPolicy` whose store extends `LegacyLoginAttemptStore` (`isStoreAtomic()` answers `false`): the store reserves no attempt, parallel guesses are all evaluated, and a late success can lift a lockout another node set meanwhile. Implement the four attempt operations atomically and run `AtomicLoginAttemptStoreContract` |
 
 The standalone adapter has a finding of its own (SB80, since 00.85.00):
 `bruteforce/in-memory-standalone` - WARNING in PRODUCTION and STRICT, INFO in the development

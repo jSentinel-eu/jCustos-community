@@ -3,6 +3,8 @@ package eu.jsentinel.jcustos.dx.bootstrap;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.InMemoryLoginAttemptStore;
+import eu.jsentinel.jcustos.bruteforce.LegacyLoginAttemptStore;
+import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptLimits;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.bruteforce.NoopLoginAttemptPolicy;
@@ -26,8 +28,10 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -44,6 +48,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@link InMemoryLoginAttemptStore} keeps its counters on the heap as well and is reported like
  * an {@link InMemoryLoginAttemptPolicy}; a policy over the Eclipse-Store adapter, opened in a
  * temporary directory, stays quiet.
+ *
+ * <p>SL014 (CWE-367): {@code bruteforce/store-not-atomic} for a store that extends
+ * {@code LegacyLoginAttemptStore}.
  */
 @DisplayName("JS-SEC-166 / JS-SEC-062 / SB80: findings about the scope of the login throttle")
 class LoginThrottleScopeBootstrapTest {
@@ -51,6 +58,7 @@ class LoginThrottleScopeBootstrapTest {
   private static final String SHARED_SESSIONS = "bruteforce/in-memory-with-shared-sessions";
   private static final String ADDRESS_WITHOUT_RESOLVER = "bruteforce/address-limit-without-resolver";
   private static final String IN_MEMORY_STANDALONE = "bruteforce/in-memory-standalone";
+  private static final String STORE_NOT_ATOMIC = StoreBackedLoginAttemptPolicy.STORE_NOT_ATOMIC_CODE;
   private static final LoginAttemptLimits ADDRESS_LIMITED = LoginAttemptLimits.defaults()
       .withAddressLimit(new LoginAttemptLimits.AddressLimit(20, Duration.ofHours(1),
           Duration.ofMinutes(30), Duration.ofHours(2)));
@@ -290,7 +298,70 @@ class LoginThrottleScopeBootstrapTest {
     }
   }
 
+  // ── bruteforce/store-not-atomic (SL014) ────────────────────────────
+
+  @Test
+  @DisplayName("SL014: a store that extends LegacyLoginAttemptStore is reported - WARNING, ERROR in STRICT, on every adapter")
+  void legacyStoreIsReported() {
+    for (String adapter : List.of("REST", "VAADIN", "STANDALONE")) {
+      for (JCustosBootstrapMode mode : JCustosBootstrapMode.values()) {
+        JCustosServiceResolver.resetAll();
+        List<JCustosBootstrapWarning> found = findings(new TestBootstrap(adapter).mode(mode)
+            .bruteForce(new StoreBackedLoginAttemptPolicy(new CountersOnlyStore())).apply(),
+            STORE_NOT_ATOMIC);
+        assertEquals(1, found.size(), adapter + " / " + mode);
+        Severity expected = mode == JCustosBootstrapMode.STRICT ? Severity.ERROR : Severity.WARNING;
+        assertEquals(expected, found.getFirst().severity(), adapter + " / " + mode);
+        assertTrue(found.getFirst().suggestedFix().contains("AtomicLoginAttemptStoreContract"),
+            found.getFirst().suggestedFix());
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("SL014: not reported for the shipped atomic stores, the in-memory policy and the resolver default")
+  void atomicStoresStayQuiet() {
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(storageDirectory)) {
+      List<LoginAttemptPolicy> policies = List.of(
+          new StoreBackedLoginAttemptPolicy(new InMemoryLoginAttemptStore()),
+          new StoreBackedLoginAttemptPolicy(storage.loginAttemptStore()),
+          new InMemoryLoginAttemptPolicy());
+      for (LoginAttemptPolicy policy : policies) {
+        JCustosServiceResolver.resetAll();
+        assertTrue(findings(rest(JCustosBootstrapMode.STRICT).bruteForce(policy).apply(),
+            STORE_NOT_ATOMIC).isEmpty(), policy.getClass().getSimpleName());
+      }
+      JCustosServiceResolver.resetAll();
+      assertTrue(findings(rest(JCustosBootstrapMode.STRICT).apply(), STORE_NOT_ATOMIC).isEmpty());
+    }
+  }
+
   // ── test double ──────────────────────────────────────────────────
+
+  /** A store of one's own that keeps only the counter methods (SL014). */
+  private static final class CountersOnlyStore extends LegacyLoginAttemptStore {
+    private final InMemoryLoginAttemptStore counters = new InMemoryLoginAttemptStore();
+
+    @Override
+    public void recordFailure(LoginAttemptKey key, Instant at) {
+      counters.recordFailure(key, at);
+    }
+
+    @Override
+    public int failureCount(LoginAttemptKey key) {
+      return counters.failureCount(key);
+    }
+
+    @Override
+    public Optional<Instant> lastFailureAt(LoginAttemptKey key) {
+      return counters.lastFailureAt(key);
+    }
+
+    @Override
+    public void reset(LoginAttemptKey key) {
+      counters.reset(key);
+    }
+  }
 
   /** Runs the shared configuration pass of the adapters for one adapter kind. */
   private static final class TestBootstrap extends AbstractJCustosBootstrap<TestBootstrap> {

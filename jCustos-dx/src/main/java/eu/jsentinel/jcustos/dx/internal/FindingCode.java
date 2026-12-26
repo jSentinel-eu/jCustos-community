@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.dx.internal;
 
+import eu.jsentinel.jcustos.bruteforce.StoreBackedLoginAttemptPolicy;
 import eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapExtension;
 import eu.jsentinel.jcustos.dx.diagnostics.SecurityKeyDiagnosticCodes;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
@@ -250,6 +251,12 @@ public enum FindingCode {
   /** A per-address limit without a client address resolver. */
   BRUTEFORCE_ADDRESS_LIMIT_WITHOUT_RESOLVER("bruteforce/address-limit-without-resolver",
       GateClass.ADVISORY),
+  /**
+   * SL014: a store-backed login throttle over a store that extends {@code LegacyLoginAttemptStore}
+   * and therefore reserves no attempt.
+   */
+  BRUTEFORCE_STORE_NOT_ATOMIC(StoreBackedLoginAttemptPolicy.STORE_NOT_ATOMIC_CODE,
+      GateClass.UNSAFE),
   /** SB68: login throttle keys a registered policy does not read. */
   BRUTEFORCE_CONFIG_KEYS_IGNORED("bruteforce/config-keys-ignored", GateClass.ADVISORY),
 

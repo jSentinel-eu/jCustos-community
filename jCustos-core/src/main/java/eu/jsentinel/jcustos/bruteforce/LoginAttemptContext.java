@@ -48,8 +48,19 @@ import java.util.Objects;
  * and the factory without a tenant keep {@link TenantId#DEFAULT}, the
  * behaviour before 00.87.00.
  *
+ * <p>
+ * <strong>Without a user name (SL010, CWE-645, since 00.87.00).</strong> A
+ * {@code null}, blank or canonically empty user name is throttled, not exempt:
+ * the shipped policies count such an attempt on the (empty name, client address)
+ * pair and on the address counter only, never on a user-name counter, so
+ * nameless attempts from different addresses count apart. Without a user name
+ * and without a client address every such attempt shares one counter. A caller
+ * with an identifier of its own - a device id, a key id - passes it as the user
+ * name to be throttled per identifier.
+ *
  * @param username      the username being attempted; may be {@code null}
- *                      if not yet known (e.g. raw form submission)
+ *                      if not yet known (e.g. raw form submission); without
+ *                      it only the client address is counted
  * @param clientAddress the remote client address as observed by the
  *                      adapter; may be {@code null} if unavailable
  * @param sessionId     session identifier, or {@code null} if there is no
@@ -92,7 +103,9 @@ public record LoginAttemptContext(
    * Factory for the common case — the policy supplies the timestamp.
    *
    * @param username      attempted username (may be {@code null} for
-   *                      anonymous flows; throttling does not apply)
+   *                      anonymous flows; then only the client address is
+   *                      counted, and without either all such attempts share
+   *                      one counter - see the type description, SL010)
    * @param clientAddress remote client address (may be {@code null})
    * @param sessionId     bound session id, if available (may be {@code null})
    * @return a context in {@link TenantId#DEFAULT} with {@link Instant#now()} as the timestamp

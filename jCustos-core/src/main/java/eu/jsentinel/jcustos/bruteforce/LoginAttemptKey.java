@@ -21,6 +21,8 @@ import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.net.AddressBucket;
 import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
+import java.util.Comparator;
+
 /**
  * Composite key under which {@link LoginAttemptStore} tracks
  * failed-attempt counters and the last failure instant.
@@ -50,8 +52,10 @@ import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
  * {@link StoreBackedLoginAttemptPolicy} passes every user name through it.
  *
  * <p><strong>Reserved user ids.</strong> A user id that starts with exactly one
- * {@link #RESERVED_PREFIX} belongs to a factory key: {@link #ADDRESS_USER_ID}
- * and every id that starts with {@link #ACCOUNT_USER_ID_PREFIX}. The user id of
+ * {@link #RESERVED_PREFIX} belongs to a factory key: {@link #ADDRESS_USER_ID},
+ * every id that starts with {@link #ACCOUNT_USER_ID_PREFIX}, and - since
+ * 00.87.00 - {@link #ANONYMOUS_USER_ID}, the tuple key of an attempt without a
+ * user name. The user id of
  * a tuple key passes through {@link #accountUserId(String)} and therefore either
  * does not start with the prefix or starts with it twice, so the three kinds of
  * key never share a counter.
@@ -70,7 +74,17 @@ import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
  * @param ip     client-address dimension; non-blank
  */
 @ExperimentalJCustosApi
-public record LoginAttemptKey(TenantId tenant, String userId, String ip) {
+public record LoginAttemptKey(TenantId tenant, String userId, String ip)
+    implements Comparable<LoginAttemptKey> {
+
+  /**
+   * The order of {@link #compareTo}: tenant value, user id, address - consistent with
+   * {@link #equals}.
+   */
+  private static final Comparator<LoginAttemptKey> ORDER =
+      Comparator.<LoginAttemptKey, String>comparing(key -> key.tenant().value())
+          .thenComparing(LoginAttemptKey::userId)
+          .thenComparing(LoginAttemptKey::ip);
 
   /**
    * First character of every reserved user id: {@value}. An account user
@@ -94,6 +108,18 @@ public record LoginAttemptKey(TenantId tenant, String userId, String ip) {
    * @since 00.84.00
    */
   public static final String ACCOUNT_USER_ID_PREFIX = RESERVED_PREFIX + "account:";
+
+  /**
+   * The {@code userId} of the tuple key of an attempt without a user name (SL010, CWE-645):
+   * {@value}. {@link StoreBackedLoginAttemptPolicy} counts such an attempt on
+   * {@code (tenant, ANONYMOUS_USER_ID, address)} and on no account key, so nameless attempts
+   * from different addresses count apart, and no account - not even one named {@code "-"},
+   * which stood for a missing name until 00.87.00 - shares their counter.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String ANONYMOUS_USER_ID = RESERVED_PREFIX + "anonymous";
 
   /**
    * The {@code ip} of every account key (JS-SEC-166): {@value}. An account key
@@ -232,5 +258,20 @@ public record LoginAttemptKey(TenantId tenant, String userId, String ip) {
    */
   public boolean accountScoped() {
     return userId.startsWith(ACCOUNT_USER_ID_PREFIX);
+  }
+
+  /**
+   * Orders keys by tenant value, then user id, then address (SL016, CWE-407), so that a hash
+   * table keeps a bucket of colliding keys as a balanced tree. Consistent with {@link #equals}:
+   * {@code 0} exactly for equal keys.
+   *
+   * @param other the key to compare with; non-null
+   * @return a negative number, zero or a positive number as this key sorts before, with or after
+   *         {@code other}
+   * @since 00.87.00
+   */
+  @Override
+  public int compareTo(LoginAttemptKey other) {
+    return ORDER.compare(this, other);
   }
 }

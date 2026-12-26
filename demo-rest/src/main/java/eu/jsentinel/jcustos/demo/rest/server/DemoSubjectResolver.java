@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.demo.rest.server;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.ApiKeyDenied;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authentication.ApiKeyAuthenticationService;
 import eu.jsentinel.jcustos.authentication.ApiKeyRecord;
@@ -31,6 +32,7 @@ import eu.jsentinel.jcustos.demo.rest.domain.DemoUser;
 import eu.jsentinel.jcustos.demo.rest.domain.DemoUserStore;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.rest.BearerTokenExtractor;
+import eu.jsentinel.jcustos.rest.RestClientAddress;
 import eu.jsentinel.jcustos.rest.RestHeaders;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestJCustosVersionContext;
@@ -42,7 +44,9 @@ import eu.jsentinel.jcustos.session.SessionPolicyDecision;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -85,7 +89,8 @@ import java.util.Set;
  *   <li>A key whose account no longer exists resolves to no subject - the request is
  *       answered with {@code 401} unless it also carries a valid bearer token - and an
  *       {@link ApiKeyDenied} event with the reason {@value #REASON_SUBJECT_REMOVED} records
- *       the refusal.</li>
+ *       the refusal - since 00.87.00 bundled per key and second like the refusals of the
+ *       service (SL011, CWE-779).</li>
  *   <li>The subject of a key carries the key's scopes <em>intersected</em> with the
  *       permissions of the account's current role, so a role change narrows the key at
  *       once, and a key cannot grant its subject more than the subject's role does.</li>
@@ -136,6 +141,9 @@ public final class DemoSubjectResolver implements RestSubjectResolver {
   private final ApiKeyAuthenticationService apiKeyAuth;
   private final DemoApiKeyIndex apiKeys;
   private final DemoUserStore users;
+  /** SL011: at most one {@value #REASON_SUBJECT_REMOVED} event per key and second. */
+  private final RefusalAuditThrottle<RemovedKey> subjectRemovedAudit = new RefusalAuditThrottle<>(
+      RefusalAuditThrottle.INTERVAL, ApiKeyAuthenticationService.MAX_TRACKED_REFUSAL_KEYS);
 
   public DemoSubjectResolver(DemoTokenStore tokens, DemoRolePermissionMapping mapping) {
     this(tokens, mapping, null);
@@ -197,8 +205,10 @@ public final class DemoSubjectResolver implements RestSubjectResolver {
     if (apiKeyAuth == null || users == null) {
       return Optional.empty();
     }
+    // SL011 (CWE-779): the refusals of unknown keys are bundled per client address
+    String clientAddress = RestClientAddress.resolve(request).orElse(null);
     Optional<ApiKeyRecord> record = RestHeaders.first(request, API_KEY_HEADER)
-        .flatMap(apiKeyAuth::authenticate);
+        .flatMap(plainKey -> apiKeyAuth.authenticate(plainKey, clientAddress));
     if (record.isEmpty()) {
       return Optional.empty();
     }
@@ -248,16 +258,68 @@ public final class DemoSubjectResolver implements RestSubjectResolver {
         Set.copyOf(effective));
   }
 
-  private static void auditSubjectRemoved(ApiKeyRecord record) {
-    HasLogger.staticLogger().info("API key {} refused: account {} no longer exists",
-        SessionRef.of(record.keyHash()), record.subjectId().value());
-    try {
-      JCustosServiceResolver.securityAuditService().publish(new ApiKeyDenied(
-          Instant.now(Clock.systemUTC()), record.subjectId().value(), record.keyHash(),
-          REASON_SUBJECT_REMOVED));
-    } catch (RuntimeException ignored) {
-      // sinks must not block authentication
+  /**
+   * SL011 (CWE-779): counts the refusal under the key and publishes what the throttle releases,
+   * together with the held-back counts of other keys whose second is over. The log line follows
+   * the published events, so it is bounded the same way.
+   */
+  private void auditSubjectRemoved(ApiKeyRecord record) {
+    Instant now = Instant.now(Clock.systemUTC());
+    List<RefusalAuditThrottle.Publication<RemovedKey>> publications = new ArrayList<>(
+        subjectRemovedAudit.refused(
+            new RemovedKey(record.keyHash(), record.subjectId().value()), now));
+    publications.addAll(
+        subjectRemovedAudit.flushDue(now, RefusalAuditThrottle.MAX_EVENTS_PER_SWEEP));
+    for (RefusalAuditThrottle.Publication<RemovedKey> publication : publications) {
+      ApiKeyDenied event = switch (publication) {
+        case RefusalAuditThrottle.Publication.OfKey<RemovedKey> ofKey -> new ApiKeyDenied(now,
+            ofKey.key().subjectId(), ofKey.key().keyHash(), REASON_SUBJECT_REMOVED,
+            ofKey.refusals());
+        case RefusalAuditThrottle.Publication.Aggregate<RemovedKey> aggregate -> new ApiKeyDenied(
+            now, "", ApiKeyDenied.UNATTRIBUTED_KEY_HASH, REASON_SUBJECT_REMOVED,
+            aggregate.refusals());
+      };
+      HasLogger.staticLogger().info("API key {} refused {} time(s): account {} no longer exists",
+          SessionRef.of(event.keyHash()), event.refusalCount(), event.subjectId());
+      try {
+        JCustosServiceResolver.securityAuditService().publish(event);
+      } catch (RuntimeException ignored) {
+        // sinks must not block authentication
+      }
     }
+  }
+
+  /**
+   * Publishes every refusal of an API key still counted - by the service and by the
+   * {@value #REASON_SUBJECT_REMOVED} throttle - for a server that shuts down (SL011).
+   *
+   * @return the number of events published
+   */
+  int flushRefusalAudit() {
+    int published = apiKeyAuth == null ? 0 : apiKeyAuth.flushRefusalAudit();
+    Instant now = Instant.now(Clock.systemUTC());
+    for (RefusalAuditThrottle.Publication<RemovedKey> publication
+        : subjectRemovedAudit.flushAll(now)) {
+      ApiKeyDenied event = switch (publication) {
+        case RefusalAuditThrottle.Publication.OfKey<RemovedKey> ofKey -> new ApiKeyDenied(now,
+            ofKey.key().subjectId(), ofKey.key().keyHash(), REASON_SUBJECT_REMOVED,
+            ofKey.refusals());
+        case RefusalAuditThrottle.Publication.Aggregate<RemovedKey> aggregate -> new ApiKeyDenied(
+            now, "", ApiKeyDenied.UNATTRIBUTED_KEY_HASH, REASON_SUBJECT_REMOVED,
+            aggregate.refusals());
+      };
+      try {
+        JCustosServiceResolver.securityAuditService().publish(event);
+        published++;
+      } catch (RuntimeException ignored) {
+        // sinks must not block the shutdown
+      }
+    }
+    return published;
+  }
+
+  /** Key hash and subject a {@value #REASON_SUBJECT_REMOVED} refusal is counted under. */
+  private record RemovedKey(String keyHash, String subjectId) {
   }
 
   @Override

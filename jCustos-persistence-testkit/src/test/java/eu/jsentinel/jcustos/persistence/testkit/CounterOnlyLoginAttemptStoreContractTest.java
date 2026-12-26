@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.persistence.testkit;
 
+import eu.jsentinel.jcustos.bruteforce.LegacyLoginAttemptStore;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptKey;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptStore;
 
@@ -28,9 +29,10 @@ import static java.util.Objects.requireNonNull;
 /**
  * Runs {@link LoginAttemptStoreContract} against a store that implements
  * only the four counter methods and inherits the attempt operations from
- * the SPI defaults - the shape of a third-party store written before
- * 00.84.00. Proves that the base contract does not demand more than the
- * defaults deliver; the atomic guarantees are a separate contract.
+ * {@link LegacyLoginAttemptStore} - the shape of a third-party store written
+ * before 00.84.00. In the releases before 00.87.00 the same operations were
+ * the SPI defaults (SL014). Proves that the base contract does not demand more than the
+ * adapter delivers; the atomic guarantees are a separate contract.
  */
 class CounterOnlyLoginAttemptStoreContractTest implements LoginAttemptStoreContract {
 
@@ -45,7 +47,7 @@ class CounterOnlyLoginAttemptStoreContractTest implements LoginAttemptStoreContr
     return Optional.empty();
   }
 
-  private static final class CounterOnlyStore implements LoginAttemptStore {
+  private static final class CounterOnlyStore extends LegacyLoginAttemptStore {
 
     private record Entry(int count, Instant last) {
     }

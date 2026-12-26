@@ -864,6 +864,61 @@ deploy.
 | Javadoc | `InMemoryPepperService.wipe()`, `Builder` and `Builder.wipe()` describe the ownership of the copies. A wiped service keeps its `activeKeyId()`, so hashing through it fails instead of silently writing hashes without a pepper (optional step 5 of the finding deliberately not taken). |
 | Tests | `InMemoryPepperServiceTest` (2, new): two services of one builder, one wiped - the other answers the same tag as before and not that of a zero key; wiping the builder after `build()` leaves the service intact. `FilePepperServiceTest` and `KeyStorePepperServiceTest` (1 each, new): a successful load leaves no copy in the builder. `PolicyAcceptanceGatesTest.SharedPepperBuilder` (1, new): end to end through `DefaultPasswordHashingService`, a hash written before the wipe still verifies, and one written after it does not verify against a zero key under the same key id. |
 
+### Sign-ins without a user name no longer share one lock (SL010, decision SL010-D1)
+
+| Area | Change |
+|---|---|
+| `InMemoryLoginAttemptPolicy`, `StoreBackedLoginAttemptPolicy` (CWE-645, CWE-307) | An attempt without a user name - `null`, blank, or blank once canonicalised (one rule for both policies, also with a canonicaliser that does not trim, such as `SubjectKeyCanonicalizer.exact()`) - is counted on the pair of name and client address and on the address counter only, no longer on an account counter. Until now every such attempt landed on one account (the empty key of the in-memory policy, the account `-` of the store-backed one), so five failed token or device sign-ins from anywhere locked every sign-in without a user name. The store-backed policy writes the tuple under the reserved user id `LoginAttemptKey.ANONYMOUS_USER_ID` (`#anonymous`, new, experimental) and writes no account key; `lockouts()` reports such a lockout with an empty user name, and `unlock("")` - and in both policies `unlock` of a name that is blank once canonicalised - answers `InvalidTarget`. |
+| `unlockAddress(...)` of both policies | Also lifts the counter of the nameless attempts from that address (the pair shown with an empty user name) in the tenant of the call - `TenantId.DEFAULT` for the in-memory policy, the tenant of the constructor for the store-backed one -, also with the address counter off; `keysReset` counts it. Without that, such a lockout could only expire. Give the address as `lockouts()` shows it; nameless pairs of other tenants expire with their lockout. |
+| Neither name nor address (SL010-D1) | With no client address either, nothing tells attempts apart: they still share one counter (fail-closed - no existing throttle is relaxed), and the policy logs `bruteforce/unattributable-attempt` once. Register a `ClientAddressResolver`, or pass a device or key id as user name. |
+| Javadoc | `LoginAttemptContext`, both policies and `StandaloneLoginFlow` describe the rule; `StandaloneLoginFlow` recommends a device or key id as user name for token sign-ins. |
+| Tests | `LoginAttemptWithoutUsernameTest` (new, parameterised over both policies): five nameless failures from five addresses leave a sixth address open, six attempts in flight from six addresses are admitted, a lockout of one address does not reach another address or `alice`, the address limit still catches a nameless spray, the unattributable case stays locked, the store-backed policy writes no account key, a blank name stays nameless under `SubjectKeyCanonicalizer.exact()`, a name the canonicaliser empties is nameless and refused by `unlock`, and `unlockAddress` lifts a locked nameless pair. `StandaloneLoginFlowHardeningTest`: five invalid nameless tokens from other addresses do not lock a valid one. |
+
+### `PasswordHash.toString()` no longer prints the hash and the salt (SL013)
+
+| Area | Change |
+|---|---|
+| `PasswordHash` (CWE-532, CWE-916) | The record printed its components, the encoded hash with salt and derived key included, so every log line or exception message that formatted a `PasswordHash` carried verifier material for an offline attack. `toString()` now prints `PasswordHash[algorithm=…, encoded=<redacted>, parameters={…}]`; of the parameters only the iteration count is shown, every other value - a salt, a pepper key id, parameters of a future algorithm - as `<redacted>`. `serialize()`, `parse()` and verification are unchanged. |
+| Tests | `PasswordHashTest` (3, new): neither the encoded hash nor its salt appear in `toString()`, `String.valueOf` or an exception message, a parsed hash round-trips, unknown parameters are masked. `SecretBearingRecordToStringGuardTest` knows the component names `encoded`, `encodedHash`, `storedHash` and `salt`, and `parameters` in the package `authentication`; with the override removed it fails for `PasswordHash`. |
+
+### The attempt operations of `LoginAttemptStore` are abstract (SL014, decision SL014-D1)
+
+| Area | Change |
+|---|---|
+| `LoginAttemptStore` (CWE-367, CWE-307) | `tryBeginAttempt`, `completeFailure`, `completeSuccess` and `abandonAttempt` have no default any more. A store that implemented only the four counter methods used to inherit defaults that reserve nothing - fifty parallel guesses were all evaluated against a threshold of five (JS-SEC-123) and a late success lifted a lockout another node had set (JS-SEC-122) - without any signal. The shipped stores implement all four atomically, as before. |
+| `LegacyLoginAttemptStore` (new, experimental) | The former defaults, unchanged apart from an overflow guard on the lockout end, as an abstract class: a store that knowingly keeps the non-atomic behaviour extends it. Its Javadoc spells out what it does not guarantee. |
+| `StoreBackedLoginAttemptPolicy.isStoreAtomic()` (new, experimental) | `false` for a store that extends `LegacyLoginAttemptStore`; the policy logs `bruteforce/store-not-atomic` once when it is built. |
+| Bootstrap | New finding `bruteforce/store-not-atomic` (`StoreBackedLoginAttemptPolicy.STORE_NOT_ATOMIC_CODE`, new, experimental) - gate class UNSAFE: a WARNING in COMMUNITY_DEFAULTS, DEVELOPMENT and PRODUCTION, an ERROR in STRICT, on every adapter - for a registered `StoreBackedLoginAttemptPolicy` over such a store. The finding asked for an ERROR in PRODUCTION as well; decision SL014-D1 keeps PRODUCTION at WARNING, so that a product with a store that extends `LegacyLoginAttemptStore` on purpose still starts in PRODUCTION, while STRICT refuses it. |
+| Documentation | `docs/security/deployment/cluster.md` (requirements for a store of several nodes, finding table), the Javadoc of the store, the policy, the in-memory store and the testkit contracts. |
+| Tests | `LoginAttemptStoreAtomicityChoiceTest` (4, new): the four operations are abstract, the adapter admits six attempts in flight against a threshold of five while sequential failures still lock, the in-memory store refuses the sixth, `isStoreAtomic()` tells the two apart. `LoginThrottleScopeBootstrapTest` (2, new): the finding in every mode and on every adapter kind of the shared configuration pass, and not for the shipped stores. `RestStoreNotAtomicBootstrapTest` (3, new, `jCustos-dx-rest`): through the real `RestSecurity.bootstrap()`, STRICT refuses to start with the finding as ERROR, PRODUCTION starts with it as WARNING, the shipped in-memory store starts STRICT without it. The counter-only test stores of core and testkit extend the adapter. |
+
+### `ApiKeyDenied` is bundled per key and second (SL011)
+
+| Area | Change |
+|---|---|
+| `ApiKeyAuthenticationService` (CWE-779, CWE-400) | A request with a made-up API key needs no authentication, and every one of them published an `ApiKeyDenied`, so a client could fill a bounded audit sink, an event store or the audit chain at its own pace. The refusals are now throttled with `RefusalAuditThrottle`, as `RateLimitExceeded` and `PasswordResetRejected` are: per reason at most one event per key and second. An unknown key is counted under the client address, every other reason (`Revoked`, `Expired`, `ForeignTenant`, `AccountInactive`) under the key hash, so it stays attributed to its subject. The first refusal of a key is published at once with the hash of the presented key; an event that bundles two or more refusals of unknown keys carries `ApiKeyDenied.UNATTRIBUTED_KEY_HASH` instead, since those requests presented different keys, while a bundle of a known key keeps its hash and subject. At most 1 024 keys per reason are tracked, beyond that the refusals are counted in one aggregate event. Held-back counts are published by the next refusal of the key, by the first call a second after the previous sweep (at most 256 events on the request thread), by `publishDueRefusalAudit()` and, at shutdown, by `flushRefusalAudit()` (both new). A copy from `withSignInGate` shares the counts. |
+| `ApiKeyAuthenticationService.authenticate(String plainKey, String clientAddress)` (new, experimental) | Counts unknown keys per client address; `authenticate(String)` counts them under one collective key. New constants `REASON_UNKNOWN`, `REASON_FOREIGN_TENANT`, `REASON_REVOKED`, `REASON_EXPIRED`, `MAX_TRACKED_REFUSAL_KEYS`. |
+| `ApiKeyDenied` | New component `Integer refusals`: the count of a bundle of two or more refusals, `null` for a single refusal - the constructor stores `1` as `null` and refuses values below one; the four-argument constructor remains. New `refusalCount()` (experimental) answers the count, `1` for `null`. A single refusal therefore keeps the shape of 00.86.00: the payload-2 bytes of the enterprise audit chain are unchanged for it, and an event chained before the upgrade and read back by the Eclipse-Store adapter without the component (`refusals() == null`) is not reported as a content mismatch by the chain/store cross-check. An event that stands for the refusals of several unknown keys carries `ApiKeyDenied.UNATTRIBUTED_KEY_HASH` (`-`) and an empty subject. `AuditEventFields` exports `refusals` for a bundle only. |
+| `demo-rest` | `DemoSubjectResolver` passes the client address of `RestClientAddress.resolve` and bundles its own `SubjectRemoved` refusals the same way; `DemoRestServer.stop()` publishes the counts still held. |
+| Tests | `ApiKeyDeniedAuditThrottleTest` (7, new): 1 000 unknown keys within a second give at most two events whose `refusalCount()` sum to 1 000, the next interval publishes at once with the unattributed hash for the bundle of unknown keys, a bundle of a revoked key keeps its hash and subject, one refusal is stored as `null`, two revoked keys are counted apart with their subject, client addresses are bundled apart and the aggregate beyond the bound loses no refusal, the sweep runs on the request thread. `DemoApiKeyDeniedFloodTest` (new, loopback `HttpServer`): 500 random keys are answered with 401, the audit holds at most a few `ApiKeyDenied` whose refusals sum to 500, and a valid key is still accepted. `ApiKeyDeniedCanonicalisationTest` (enterprise, 4, new) pins the payload-2 bytes of a four-argument `ApiKeyDenied` against those of 00.86.00. |
+
+### Login audit events carry a bounded user name (SL015, decision SL015-D1)
+
+| Area | Change |
+|---|---|
+| `SubjectKeyCanonicalizer.boundedForAudit(String)` (new, experimental; CWE-770, CWE-779, CWE-532) | A user name of at most 256 characters (`MAX_RAW_LENGTH`) is returned unchanged; a longer one as its first 128 characters (`AUDIT_PREFIX_LENGTH`), `...` (`AUDIT_OVERLONG_SEPARATOR`) and the digest key `overlong-sha256:<hex>` the throttle counts it under - at most 211 characters, without splitting a surrogate pair. Until now the throttle bounded its keys since SB06, but `LoginFailed` and `BruteForceLimitReached` carried the name as entered, so one failed login could put megabytes - or a password typed into the wrong field - into every audit sink. |
+| `LoginFailureAudit`, `StandaloneLoginFlow`, `LoginView` | Every shipped policy, the standalone flow (`LoginFailed` of a lockout in flight, `LoginSucceeded`) and the undo path of the Vaadin view publish the bounded name. |
+| `LoginView` | The field's maximum length was a browser hint only. A longer value sent by a manipulated request is now refused on the server like wrong credentials: the failure is recorded with the policy and `reactOnFailedLogin()` is called, without running `checkCredentials()`. |
+| Tests | `LoginFailureAuditUsernameBoundTest` (3, new): a name of 1 000 000 characters is bounded in the events of the in-memory, the store-backed and the no-op policy, ends with the throttle key and stays below 5 × 356 characters in total over five failures; the lockout event is bounded; short names and names at the bound are kept and a surrogate pair is not split. `LoginViewOverlongUsernameBrowserlessTest` (3, new) and `StandaloneLoginFlowHardeningTest` (1, new). |
+
+### Throttle table keys are ordered (SL016)
+
+| Area | Change |
+|---|---|
+| `LoginAttemptKey`, `InMemoryLoginAttemptPolicy` (CWE-407) | The keys of the throttle tables did not implement `Comparable`, so names with one hash code - easy to generate, `"az"` and `"b["` collide - turned a bucket of a `HashMap` into a list and every lookup into a linear search under the table's lock. `LoginAttemptKey` (and the internal keys of the in-memory policy) now implement `Comparable` consistently with `equals`, so the JDK turns such a bucket into a tree with logarithmic lookups. |
+| `BoundedAttemptTable` (internal API) | The key type is bounded `K extends Comparable<? super K>`. |
+| Tests | `LoginAttemptKeyCollisionTest` (new): 20 000 distinct canonical names with one hash code; `compareTo` is consistent with `equals` and antisymmetric; filling either policy with them and measuring 2 000 further lookups stays within a factor of 10 of distinct names. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -965,6 +1020,12 @@ maintainer's confirmation:
 | SL030-D1 (`f9f767cc`) | Is the policy's set of acceptable providers enforced on verify or documented as without effect? | (a) Enforced: `ProviderNotAcceptedException`, `VERIFICATION_FAILED_PROVIDER_NOT_ACCEPTED`; no switch to turn the enforcement off |
 | SL039-D1 (`7e900802`) | Does `InMemoryPepperService.Builder` clone the keys per service or allow a single `build()` only? | (a) Clone per service; the key sources zero the builder's copies after every load; no "wiped" flag on `activeKeyId()` |
 | SL051-D1 (`3d5e763e`) | Which parts of a mandatory pepper go into 00.87.00? | (a) `pepperRequired()` and `acceptedPepperKeyIds()` in the policy, enforced by validator and pipeline, construction check, playbook; the DX shortcut follows later |
+| SL010-D1 (`a78f8bd4`) | How are sign-ins without a user name and without a client address counted? | (b) They keep sharing one counter (fail-closed) and the policy logs `bruteforce/unattributable-attempt` once |
+| SL010-D2 (`aba09721`) | How is a lockout of nameless attempts from one address lifted? | (a) `unlockAddress(...)` resets the nameless pair of that address as well, in the tenant of the call; no new API. |
+| SL011-D1 (`1d5ac062`) | How do the `ApiKeyDenied` entries chained before the upgrade keep verifying? | (a) `refusals` is a nullable `Integer`, `null` for a single refusal, read through `refusalCount()`; payload 2 of a single refusal keeps the bytes of 00.86.00. |
+| SL011-D2 (`abde2596`) | Which key hash does a bundle of unknown keys from one client address carry? | (a) `UNATTRIBUTED_KEY_HASH` and an empty subject once it stands for more than one refusal. |
+| SL014-D1 (`79fcf438`) | How is a `LoginAttemptStore` without atomic attempt operations handled? | (a) The four operations are abstract; the former defaults are `LegacyLoginAttemptStore`, reported by `isStoreAtomic()`, a WARN line and the finding `bruteforce/store-not-atomic` - a WARNING in PRODUCTION, an ERROR in STRICT only, although the finding asked for an ERROR in PRODUCTION as well |
+| SL015-D1 (`53d59a60`) | From which length and in which form is the user name of login audit events bounded? | (a) Unchanged up to 256 characters, beyond that 128 characters, `...` and the throttle's digest key; `LoginView` refuses such a name on the server |
 
 ## Upgrading
 
@@ -1739,3 +1800,44 @@ deploying, check:
 - **Credential metrics and tenant SPIs (SL117), documentation only.** The traceability matrix no
   longer lists PWH-M1 and PWH-R1..R3 as implemented controls; if a compliance document of yours
   cites them, update it. Per-tenant hash policies or peppers need one hashing service per tenant.
+- **Sign-ins without a user name are no longer counted on one account (SL010, decision
+  SL010-D1), behaviour change.** Token or device sign-ins that pass no user name now lock only
+  their pair of name and client address (and the address counter), not each other. Counters the
+  store-backed policy kept under the account `-` are no longer read and expire with their
+  window; a tuple key now uses the reserved user id `#anonymous`. Without a client address as
+  well, such attempts still share one counter, and `bruteforce/unattributable-attempt` is logged:
+  register a `ClientAddressResolver` or pass a device or key id as user name. A blank name counts
+  as no name also under a canonicaliser that does not trim; `unlock` of a name that is blank once
+  canonicalised answers `InvalidTarget`. A lockout of nameless attempts from one address is
+  lifted with `unlockAddress(...)` for that address, which now resets that pair as well.
+- **`PasswordHash.toString()` masks the hash (SL013), behaviour change.** Code or tests that
+  parsed the `toString()` text of a `PasswordHash` use `serialize()` instead.
+- **The attempt operations of `LoginAttemptStore` are abstract (SL014, decision SL014-D1),
+  breaking change.** A `LoginAttemptStore` of your own that does not implement `tryBeginAttempt`,
+  `completeFailure`, `completeSuccess` and `abandonAttempt` no longer compiles. Implement them,
+  each as one atomic step per key, and run `AtomicLoginAttemptStoreContract` from
+  `jCustos-persistence-testkit` against the store. To keep the former, non-atomic behaviour for
+  now, extend `LegacyLoginAttemptStore` instead of implementing the interface: the policy then
+  logs `bruteforce/store-not-atomic`, and the bootstrap reports the finding of the same name -
+  a WARNING in PRODUCTION and the development modes, an ERROR in STRICT, so a STRICT start
+  fails until the store is atomic.
+- **`ApiKeyDenied` events are bundled per key and second (SL011), breaking change for record
+  patterns.** `ApiKeyDenied` has a fifth component `refusals`; the four-argument constructor
+  remains, but a record pattern `ApiKeyDenied(var t, var s, var h, var r)` must name the fifth
+  component, which is an `Integer` and `null` for a single refusal. Audit evaluations that count
+  refusals sum `refusalCount()` (never unbox `refusals()`) instead of counting events, and treat
+  `keyHash` `-` as "several keys". Events stored by the Eclipse-Store adapter before the upgrade
+  are read back with `refusals() == null` and `refusalCount() == 1`; their payload in the
+  enterprise audit chain is unchanged, so the chain/store cross-check stays clean for them. In
+  log lines and `AuditEventFields`, `refusals` appears for a bundle only: count a line without
+  it as one. Pass the client
+  address to `authenticate(plainKey, clientAddress)`, schedule `publishDueRefusalAudit()` (for
+  instance once a minute) and call `flushRefusalAudit()` at shutdown.
+- **Login audit events carry a bounded user name (SL015, decision SL015-D1), behaviour change.**
+  A user name longer than 256 characters appears in `LoginFailed`, `BruteForceLimitReached` and
+  the `LoginSucceeded` of `StandaloneLoginFlow` as its first 128 characters, `...` and the digest
+  key `overlong-sha256:<hex>`; search such names by the digest. `LoginView` refuses a longer name
+  without running `checkCredentials()`. Existing audit entries are unchanged.
+- **Throttle keys are `Comparable` (SL016), source change.** `LoginAttemptKey` implements
+  `Comparable<LoginAttemptKey>`; nothing to change unless code of yours relied on it not doing
+  so.

@@ -47,6 +47,7 @@ import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.InMemoryCredentialStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -387,6 +388,58 @@ class StandaloneLoginFlowHardeningTest {
     assertInstanceOf(LoginAttemptDecision.LockedOut.class,
         policy.peek(LoginAttemptContext.now("victim", null, null)),
         "and the lockout is still in force afterwards");
+  }
+
+  // ── SL010 / SL015 ──────────────────────────────────────────────────
+
+  @Test
+  @DisplayName("SL010 acceptance 5: five invalid tokens without a user name from other addresses do not lock a valid one")
+  void namelessTokenSignInsDoNotShareOneLock() {
+    PasswordAuthentication auth = new PasswordAuthentication(new SemaphoreKdfExecutionLimiter(
+        new KdfResourceBudget(4, Duration.ofMillis(250))));
+    auth.register("device-7", "valid-device-token");
+    JCustosServiceResolver.setLoginAttemptPolicy(new InMemoryLoginAttemptPolicy());
+    StandaloneLoginFlow<Login, String> flow = new StandaloneLoginFlow<>(auth, Clock.systemUTC());
+
+    for (int i = 1; i <= THRESHOLD; i++) {
+      assertInstanceOf(StandaloneLoginFlow.LoginResult.Rejected.class,
+          flow.login(new Login("device-7", "invalid-token-" + i), null, "192.0.2." + i));
+    }
+
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class,
+        flow.login(new Login("device-7", "valid-device-token"), null, "192.0.2.99"),
+        "nameless sign-ins from other addresses must not lock this one");
+  }
+
+  @Test
+  @DisplayName("SL015 acceptance 6: the LoginFailed of a lockout in flight carries the bounded user name")
+  void lockedInFlightAuditsTheBoundedName() {
+    InMemoryLoginAttemptPolicy policy = new InMemoryLoginAttemptPolicy();
+    JCustosServiceResolver.setLoginAttemptPolicy(policy);
+    String name = "v".repeat(100_000);
+    AuthenticationService<Login, String> racing = new PasswordAuthentication(
+        new SemaphoreKdfExecutionLimiter(new KdfResourceBudget(1, Duration.ofMillis(50)))) {
+      @Override
+      public boolean checkCredentials(Login credentials) {
+        for (int i = 0; i < THRESHOLD; i++) {
+          policy.recordFailure(LoginAttemptContext.now(name, "10.0.0." + i, null));
+        }
+        return true;
+      }
+    };
+    StandaloneLoginFlow<Login, String> flow = new StandaloneLoginFlow<>(racing, Clock.systemUTC());
+
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.LockedOut.class,
+        flow.login(new Login(name, "Correct-Horse-1"), name));
+
+    List<LoginFailed> inFlight = audit.all(LoginFailed.class).stream()
+        .filter(event -> StandaloneLoginFlow.REASON_LOCKED_IN_FLIGHT.equals(event.reason()))
+        .toList();
+    assertEquals(1, inFlight.size());
+    assertEquals(SubjectKeyCanonicalizer.boundedForAudit(name), inFlight.getFirst().username());
+    audit.all(LoginFailed.class).forEach(event ->
+        assertTrue(event.username().length() < SubjectKeyCanonicalizer.MAX_RAW_LENGTH,
+            "every LoginFailed is bounded: " + event.username().length()));
   }
 
   // ── JS-SEC-124 ─────────────────────────────────────────────────────

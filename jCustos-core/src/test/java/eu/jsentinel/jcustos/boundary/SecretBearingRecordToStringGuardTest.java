@@ -54,7 +54,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code value} holds the token itself in the credential packages
  * ({@code HeaderValue.value}, {@code BootstrapToken.value}), {@code code} the
  * authorisation code in the OAuth2 and OIDC packages, {@code body} the
- * response of a token endpoint.</p>
+ * response of a token endpoint. Since 00.87.00 (SL013, CWE-532) the names of a
+ * stored password hash count as well - {@code encoded}, {@code encodedHash},
+ * {@code storedHash}, {@code salt} everywhere, and a {@code parameters} map in
+ * the authentication package, which carries the salt of a {@code PasswordHash}
+ * (the {@code parameters} of the credential packages are KDF costs). The module-local copies in the other modules keep their
+ * lists until decision T4-D2 settles one shared list.</p>
  *
  * <p>Every other library module runs a copy of this guard with the same naming
  * rule (SA27 follow-up); a module cannot see another module's test classes. A
@@ -75,14 +80,18 @@ class SecretBearingRecordToStringGuardTest {
       "token", "tokenplain", "plaintoken", "secret", "password",
       "refreshtoken", "accesstoken", "bootstraptoken", "idtoken", "idtokenhint",
       "accesstokenforathash", "privatekey", "clientsecret", "pkceverifier", "codeverifier",
-      "proofcompact");
+      "proofcompact",
+      // SL013 (CWE-532, CWE-916): stored password hashes and their salt
+      "encoded", "encodedhash", "storedhash", "salt");
 
   /**
    * Further secret names in the packages (and sub-packages) given: the token itself in a
    * {@code value}, the authorisation code, and the body of a token-endpoint response.
    */
   private static final Map<String, Set<String>> PACKAGE_NAMES = Map.of(
-      "eu.jsentinel.jcustos.authentication", Set.of("value"),
+      // SL013: the parameters of a password hash carry its salt; the parameters of the
+      // credential packages are KDF costs (CalibrationProfile) and stay out of the rule
+      "eu.jsentinel.jcustos.authentication", Set.of("value", "parameters"),
       "eu.jsentinel.jcustos.credential", Set.of("value"),
       "eu.jsentinel.jcustos.accountlifecycle", Set.of("value"),
       "eu.jsentinel.jcustos.bootstrap", Set.of("value"),
@@ -159,7 +168,8 @@ class SecretBearingRecordToStringGuardTest {
             "eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow$CallbackParams",
             "eu.jsentinel.jcustos.oauth2.api.StateEntry",
             "eu.jsentinel.jcustos.oauth2.http.OAuth2FormPost$Outcome",
-            "eu.jsentinel.jcustos.oidc.api.IdTokenExpectations")),
+            "eu.jsentinel.jcustos.oidc.api.IdTokenExpectations",
+            "eu.jsentinel.jcustos.authentication.PasswordHash")),
         "the naming rule no longer recognises a known secret-bearing record: " + guarded);
   }
 

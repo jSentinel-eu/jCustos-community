@@ -68,7 +68,7 @@ import static java.util.Objects.requireNonNull;
  * operation on the key or, through the expiry index, on any other. The count
  * does not restart at a lockout; a lockout that ends within the window leaves
  * the counter at the threshold, and one further failure locks again. Since
- * 00.87.00 the SPI defaults forget a counter by the same rule.
+ * 00.87.00 {@link LegacyLoginAttemptStore} forgets a counter by the same rule.
  *
  * <p>A failure reported after its reservation lapsed finds no entry for its
  * key, and when the store is full of entries it must keep there is no room

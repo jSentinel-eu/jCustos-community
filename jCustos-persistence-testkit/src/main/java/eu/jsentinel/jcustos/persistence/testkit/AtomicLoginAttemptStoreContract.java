@@ -52,7 +52,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * What a {@link LoginAttemptStore} must satisfy when it implements the
  * attempt operations <em>atomically</em> (JS-SEC-122, JS-SEC-123) instead
- * of inheriting the SPI defaults: an admitted attempt is a reservation,
+ * of extending {@code LegacyLoginAttemptStore} (the SPI defaults up to
+ * 00.87.00, SL014): an admitted attempt is a reservation,
  * parallel requests cannot exceed the threshold, a counter is
  * forgotten once no failure has been recorded for a full window, and a
  * failure reported for a key without an attempt in flight - the address key

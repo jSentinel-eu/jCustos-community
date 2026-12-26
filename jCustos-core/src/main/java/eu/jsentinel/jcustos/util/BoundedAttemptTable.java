@@ -58,15 +58,20 @@ import java.util.function.Consumer;
  * <p>All operations are O(log n). The table is <strong>not</strong> thread-safe; its owner
  * serialises access, which is also what makes "check the counter, reserve the attempt" one step.
  *
- * @param <K> key type
+ * <p>SL016 (CWE-407): the key type is {@link Comparable}, consistent with {@code equals}. The keys
+ * carry text an attacker chooses, and keys with one {@link Object#hashCode()} are cheap to produce;
+ * the {@link HashMap} behind the table keeps such a bucket as a balanced tree only for comparable
+ * keys and would otherwise walk every key of it on each access, under the owner's one lock.
+ *
+ * @param <K> key type; comparable, consistent with {@code equals} (since 00.87.00)
  * @param <S> state type; owned and mutated by the caller, who reports the entry's deadlines on
  *            every {@link #put}
  * @since 00.84.30
  */
 @ExperimentalJCustosApi
-public final class BoundedAttemptTable<K, S> {
+public final class BoundedAttemptTable<K extends Comparable<? super K>, S> {
 
-  private static final class Node<K, S> {
+  private static final class Node<K extends Comparable<? super K>, S> {
     private final K key;
     private final long sequence;
     private S state;

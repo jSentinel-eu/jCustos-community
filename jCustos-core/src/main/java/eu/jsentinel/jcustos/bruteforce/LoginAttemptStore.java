@@ -19,7 +19,6 @@ package eu.jsentinel.jcustos.bruteforce;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 
-import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -64,17 +63,26 @@ import java.util.Optional;
  *       failure was counted.</li>
  * </ul>
  *
- * <p>The four operations have {@code default} implementations built on the
- * older methods, so an existing store keeps compiling and keeps its former
- * behaviour: no reservation, no protection of lockouts against the store's
- * own eviction. Since 00.87.00 the defaults apply the window of
- * {@link AttemptLimits} as the atomic stores do (ER55, CWE-684): a counter
- * whose last failure lies a full window back and that holds no live lockout
- * is forgotten before the next failure is counted. A store that wants the full guarantees overrides all four
- * and performs each as one atomic step per key —
- * {@link InMemoryLoginAttemptStore} and the Eclipse-Store adapter do. The
- * shared contract in {@code jCustos-persistence-testkit} states what an
- * atomic implementation has to satisfy. Since 00.85.00 (SB89) that includes
+ * <p><strong>The four operations are abstract (SL014, CWE-367, CWE-307,
+ * since 00.87.00).</strong> Every store implements them, each as one atomic
+ * step per key - {@link InMemoryLoginAttemptStore} and the Eclipse-Store
+ * adapter do. Until 00.87.00 they were {@code default} methods built on the
+ * four older methods: a store that implemented only {@code recordFailure},
+ * {@code failureCount}, {@code lastFailureAt} and {@code reset} compiled,
+ * started and locked an account after five sequential failures, but reserved
+ * nothing - fifty parallel guesses were all evaluated against a threshold of
+ * five (JS-SEC-123) - and a late success could lift a lockout set in the
+ * meantime (JS-SEC-122), without any signal. The non-atomic behaviour is
+ * still available, as a deliberate and visible choice: a store that extends
+ * {@link LegacyLoginAttemptStore} inherits it, and
+ * {@link StoreBackedLoginAttemptPolicy} logs {@code bruteforce/store-not-atomic}
+ * for such a store, answers {@code false} from
+ * {@link StoreBackedLoginAttemptPolicy#isStoreAtomic()}, and the bootstrap
+ * reports it (a WARNING, an ERROR in {@code STRICT}). The
+ * shared contract {@code AtomicLoginAttemptStoreContract} in
+ * {@code jCustos-persistence-testkit} states what an atomic implementation
+ * has to satisfy; every store of one's own must run it in its tests - only
+ * the contract shows whether the store is atomic under contention. Since 00.85.00 (SB89) that includes
  * the bound: a binding of {@code AtomicLoginAttemptStoreContract} declares it
  * through {@code newBoundedStore(int)}, and the contract checks that a live
  * lockout survives a spray of new keys, that every new key of the spray is
@@ -356,8 +364,8 @@ public interface LoginAttemptStore {
    * {@code InMemoryLoginAttemptPolicy}, which instead counts in a fixed window
    * from the first failure and restarts the count at every lockout. Every
    * store applies the window: an atomic store in its own operations, a store
-   * that keeps the SPI defaults through the default {@link #completeFailure}
-   * (since 00.87.00).
+   * that extends {@link LegacyLoginAttemptStore} through its
+   * {@code completeFailure} (since 00.87.00).
    *
    * @param failureThreshold failures that lock a key; at least 1
    * @param window           a counter is forgotten once no failure has been
@@ -446,8 +454,9 @@ public interface LoginAttemptStore {
    * failures held against it plus the attempts in flight have reached the
    * threshold, or when the key is new and the store is full of entries it
    * must not evict (JS-SEC-122, CWE-770). Otherwise it records the
-   * reservation and admits. The default only evaluates the lockout from
-   * {@link #failureCount} and {@link #lastFailureAt}; it reserves nothing.
+   * reservation and admits. Abstract since 00.87.00 (SL014); the non-atomic
+   * implementation of earlier releases, which reserves nothing, is
+   * {@link LegacyLoginAttemptStore#tryBeginAttempt}.
    *
    * @param key    failure dimension; must not be {@code null}
    * @param now    current instant; must not be {@code null}
@@ -456,11 +465,7 @@ public interface LoginAttemptStore {
    *         attempt must not be evaluated
    * @since 00.84.00
    */
-  default AttemptStatus tryBeginAttempt(LoginAttemptKey key, Instant now, AttemptLimits limits) {
-    Objects.requireNonNull(now, "now must not be null");
-    Objects.requireNonNull(limits, "limits must not be null");
-    return legacyLockStatus(key, now, limits);
-  }
+  AttemptStatus tryBeginAttempt(LoginAttemptKey key, Instant now, AttemptLimits limits);
 
   /**
    * Reports that an admitted attempt failed: releases its reservation,
@@ -470,17 +475,9 @@ public interface LoginAttemptStore {
    * <p>The counter follows the {@linkplain AttemptLimits#window() window} of
    * {@code limits}: a counter whose last failure lies a full window back and
    * that holds no live lockout is forgotten before the failure is counted, so
-   * the failure starts a new count at one.
-   *
-   * <p>The default does this with the older methods: when {@link #lastFailureAt}
-   * lies at least {@code window} before {@code now} and the key is not locked,
-   * it calls {@link #reset} before {@link #recordFailure}. Until 00.87.00 it
-   * never forgot a counter (ER55, CWE-684): failures added up over months, and
-   * once a store had locked a key, every further single failure locked it
-   * again. The three calls are not one atomic step; two failures that arrive
-   * together after a quiet window may count as one, which is no worse than
-   * the race between read and write the defaults have always had. A store
-   * that implements this method atomically does the same in one step.
+   * the failure starts a new count at one (ER55, CWE-684). Abstract since
+   * 00.87.00 (SL014); {@link LegacyLoginAttemptStore#completeFailure} is the
+   * non-atomic implementation built on the older methods.
    *
    * @param key    failure dimension; must not be {@code null}
    * @param now    current instant; must not be {@code null}
@@ -488,19 +485,16 @@ public interface LoginAttemptStore {
    * @return the key's status after the failure
    * @since 00.84.00
    */
-  default AttemptStatus completeFailure(LoginAttemptKey key, Instant now, AttemptLimits limits) {
-    Objects.requireNonNull(now, "now must not be null");
-    Objects.requireNonNull(limits, "limits must not be null");
-    forgetOutdatedCounter(key, now, limits);
-    recordFailure(key, now);
-    return legacyLockStatus(key, now, limits);
-  }
+  AttemptStatus completeFailure(LoginAttemptKey key, Instant now, AttemptLimits limits);
 
   /**
    * Reports that an admitted attempt succeeded: releases its reservation
    * and clears the counter — unless the key is locked. A live lockout is
    * kept and reported (JS-SEC-123, CWE-307); the caller then denies the
-   * login.
+   * login. Check and clear are one step: a lockout another node set while
+   * this attempt was checked must not be cleared. Abstract since 00.87.00
+   * (SL014); {@link LegacyLoginAttemptStore#completeSuccess} reads and then
+   * resets, two steps.
    *
    * @param key    failure dimension; must not be {@code null}
    * @param now    current instant; must not be {@code null}
@@ -509,68 +503,18 @@ public interface LoginAttemptStore {
    *         lockout stands and the login must be denied
    * @since 00.84.00
    */
-  default AttemptStatus completeSuccess(LoginAttemptKey key, Instant now, AttemptLimits limits) {
-    Objects.requireNonNull(now, "now must not be null");
-    Objects.requireNonNull(limits, "limits must not be null");
-    AttemptStatus status = legacyLockStatus(key, now, limits);
-    if (status.blocked()) {
-      return status;
-    }
-    reset(key);
-    return AttemptStatus.open(0);
-  }
+  AttemptStatus completeSuccess(LoginAttemptKey key, Instant now, AttemptLimits limits);
 
   /**
    * Gives back an admitted attempt that ended without an outcome — the
    * credential check was shed or threw (JS-SEC-126, CWE-703). The
-   * reservation is released; the counter is not touched. The default does
-   * nothing because the default {@link #tryBeginAttempt} reserves nothing.
+   * reservation is released; the counter is not touched. Abstract since
+   * 00.87.00 (SL014); {@link LegacyLoginAttemptStore#abandonAttempt} does
+   * nothing, because its {@code tryBeginAttempt} reserves nothing.
    *
    * @param key failure dimension; must not be {@code null}
    * @param now current instant; must not be {@code null}
    * @since 00.84.00
    */
-  default void abandonAttempt(LoginAttemptKey key, Instant now) {
-    Objects.requireNonNull(key, "key must not be null");
-    Objects.requireNonNull(now, "now must not be null");
-  }
-
-  /**
-   * ER55 (CWE-684): resets a counter whose last failure lies a full window back, unless the key
-   * is still locked - a lockout longer than the window is never cut short. The boundary is the
-   * one of {@link InMemoryLoginAttemptStore}: at {@code lastFailureAt + window} the counter is
-   * forgotten.
-   */
-  private void forgetOutdatedCounter(LoginAttemptKey key, Instant now, AttemptLimits limits) {
-    Optional<Instant> last = lastFailureAt(key);
-    if (last.isEmpty() || now.isBefore(saturatingPlus(last.get(), limits.window()))) {
-      return;
-    }
-    if (legacyLockStatus(key, now, limits).blocked()) {
-      return;
-    }
-    reset(key);
-  }
-
-  private static Instant saturatingPlus(Instant instant, Duration duration) {
-    try {
-      return instant.plus(duration);
-    } catch (DateTimeException | ArithmeticException overflow) {
-      return Instant.MAX;
-    }
-  }
-
-  private AttemptStatus legacyLockStatus(LoginAttemptKey key, Instant now, AttemptLimits limits) {
-    int failures = failureCount(key);
-    if (failures >= limits.failureThreshold()) {
-      Optional<Instant> last = lastFailureAt(key);
-      if (last.isPresent()) {
-        Instant unlocksAt = last.get().plus(limits.lockout());
-        if (now.isBefore(unlocksAt)) {
-          return AttemptStatus.blocked(failures, unlocksAt);
-        }
-      }
-    }
-    return AttemptStatus.open(failures);
-  }
+  void abandonAttempt(LoginAttemptKey key, Instant now);
 }

@@ -30,6 +30,7 @@ import eu.jsentinel.jcustos.bruteforce.LoginAttemptDecision;
 import eu.jsentinel.jcustos.bruteforce.LoginAttemptPolicy;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.credential.propagation.TokenCredential;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -92,6 +93,16 @@ import java.util.Objects;
  * locks a spraying address, and the {@link LoginSucceeded} and
  * {@link LoginFailed} events the flow publishes carry it.
  *
+ * <p><strong>Sign-ins without a user name (SL010, CWE-645).</strong> A token,
+ * API-key or device sign-in may pass a {@code null} or empty user name. The
+ * shipped policies then count the attempt on the (empty name, client address)
+ * pair and on the address counter only - without a user name only the client
+ * address is counted; without either, all such attempts share one counter and
+ * one lockout. Until 00.87.00 every nameless attempt, from any address, shared
+ * one counter, so five invalid tokens locked the whole flow. An application with
+ * an identifier of its own - a device id, a key id - passes it as
+ * {@code username}, so that every identifier is throttled on its own.
+ *
  * @param <T> the credentials type
  * @param <U> the subject type
  */
@@ -150,7 +161,9 @@ public final class StandaloneLoginFlow<T, U> {
    *                    {@link AuthenticationService}
    * @param username    displayed username, used for brute-force tracking
    *                    and audit; may be {@code null} or empty for
-   *                    anonymous flows (all of which share one throttle key)
+   *                    anonymous flows, which this method - passing no client
+   *                    address - counts on one shared counter (SL010, see the
+   *                    type description)
    * @return the outcome
    * @throws CredentialVerificationUnavailableException when the
    *         {@link AuthenticationService} could not verify the credentials
@@ -186,7 +199,9 @@ public final class StandaloneLoginFlow<T, U> {
    *
    * @param credentials   credentials accepted by the configured {@link AuthenticationService}
    * @param username      displayed username, used for brute-force tracking and audit; may be
-   *                      {@code null} or empty for anonymous flows
+   *                      {@code null} or empty for anonymous flows - then only the client
+   *                      address is counted, and without either all such attempts share one
+   *                      counter (SL010)
    * @param clientAddress the client's IP address; {@code null} or blank when it is not known -
    *                      the address counter then does not apply
    * @return the outcome
@@ -258,11 +273,14 @@ public final class StandaloneLoginFlow<T, U> {
     // JS-SEC-123 (CWE-367, CWE-307): the key can have been locked while the credentials were
     // being checked. A correct password neither lifts that lockout nor passes it.
     if (policy.confirmSuccess(attempt) instanceof LoginAttemptDecision.LockedOut lockout) {
-      audit(new LoginFailed(now(), username, clientAddress, REASON_LOCKED_IN_FLIGHT));
+      // SL015 (CWE-770, CWE-779): the name as the policy's own events record it - bounded
+      audit(new LoginFailed(now(), SubjectKeyCanonicalizer.boundedForAudit(username),
+          clientAddress, REASON_LOCKED_IN_FLIGHT));
       return LoginResult.lockedOut(lockout);
     }
     SubjectStores.subjectStore().setCurrentSubject(subject, authenticationService.subjectType());
-    audit(new LoginSucceeded(now(), username, clientAddress, null));
+    audit(new LoginSucceeded(now(), SubjectKeyCanonicalizer.boundedForAudit(username),
+        clientAddress, null));
     return LoginResult.success(subject);
   }
 

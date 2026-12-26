@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.bruteforce;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static java.util.Objects.requireNonNull;
 
@@ -64,9 +66,12 @@ import static java.util.Objects.requireNonNull;
  * parallel requests cannot exceed the threshold, a late success does not
  * lift a lockout, a full store refuses new keys instead of evicting a
  * lockout, and a counter is forgotten once no failure has been recorded
- * for a full {@link LoginAttemptConfiguration#window()}. With a store that
- * only inherits the SPI defaults the policy behaves as it did before
- * 00.84.00, apart from the late success and - since 00.87.00 - the window.
+ * for a full {@link LoginAttemptConfiguration#window()}. Since 00.87.00
+ * (SL014) every store implements the four operations; a store that extends
+ * {@link LegacyLoginAttemptStore} - the SPI defaults of earlier releases -
+ * behaves as before 00.84.00, apart from the late success and the window, and
+ * the policy logs {@code bruteforce/store-not-atomic} for it once, see
+ * {@link #isStoreAtomic()}.
  *
  * <p><strong>The window (ER55, CWE-684).</strong> Every store applies
  * {@link LoginAttemptConfiguration#window()} as an inactivity window anchored at
@@ -79,9 +84,9 @@ import static java.util.Objects.requireNonNull;
  * window from the first failure instead and restarts the count at every lockout;
  * see {@link LoginAttemptConfiguration}. With the {@link LoginAttemptConfiguration#defaults()
  * defaults} - window and lockout both 15 minutes - both policies admit a key with
- * a fresh count once its lockout has ended. Until 00.87.00 a store that kept the
- * SPI defaults never forgot a counter: failures added up over months, and after
- * the first lockout every single failure locked the key again.
+ * a fresh count once its lockout has ended. Before 00.87.00 a store that relied on the
+ * SPI defaults of those releases never forgot a counter: failures added up over months,
+ * and after the first lockout every single failure locked the key again.
  *
  * <p><strong>Scope (JS-SEC-012, JS-SEC-166, CWE-307).</strong> Every attempt is
  * counted on two keys with the thresholds of
@@ -108,6 +113,20 @@ import static java.util.Objects.requireNonNull;
  * force; the next one is possible after it ends. The tuple, the account and the
  * address key are separate store operations, not one atomic step: a lockout of
  * one of them that sets in between them is caught by the next attempt.
+ *
+ * <p><strong>Attempts without a user name (SL010, CWE-645, since 00.87.00).</strong>
+ * An attempt whose user name is missing, blank or canonically empty has no account
+ * key: it is checked, reserved and counted on its tuple key - with the reserved user
+ * id {@link LoginAttemptKey#ANONYMOUS_USER_ID} and the client address - and on the
+ * address key only. Nameless attempts from different addresses therefore do not share
+ * one counter, one lockout and one budget of attempts in flight. Until 00.87.00 every
+ * such attempt was counted on the account key of the user name {@code "-"}: five
+ * failures from anywhere locked every nameless sign-in, and the real account
+ * {@code "-"} shared that counter. An attempt with neither a user name nor a client
+ * address keeps the one tuple key all such attempts share, so it stays throttled; the
+ * first one is logged as {@code bruteforce/unattributable-attempt}. Counters an older
+ * release left under the account key of {@code "-"} are not read any more and expire
+ * with the window.
  *
  * <p><strong>Password spraying (JS-SEC-062, CWE-307).</strong> With
  * {@link LoginAttemptLimits#perAddress()} set, the failures of every attempt
@@ -202,9 +221,9 @@ import static java.util.Objects.requireNonNull;
  */
 @ExperimentalJCustosApi
 public final class StoreBackedLoginAttemptPolicy
-    implements LoginAttemptPolicy, LoginAttemptAdministration {
+    implements LoginAttemptPolicy, LoginAttemptAdministration, HasLogger {
 
-  /** Stands for a missing or blank user name or client address in a key. */
+  /** Stands for a missing or blank client address in a key. */
   private static final String NO_VALUE = "-";
 
   /**
@@ -218,6 +237,16 @@ public final class StoreBackedLoginAttemptPolicy
    */
   public static final Duration STORE_INSTANT_TOLERANCE = Duration.ofSeconds(1);
 
+  /**
+   * Code of the WARN this policy logs once for a store that extends
+   * {@link LegacyLoginAttemptStore} (SL014, CWE-367), and of the bootstrap finding of the same
+   * name: {@value}.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String STORE_NOT_ATOMIC_CODE = "bruteforce/store-not-atomic";
+
   private final LoginAttemptStore store;
   private final LoginAttemptLimits loginLimits;
   private final AttemptLimits limits;
@@ -230,6 +259,8 @@ public final class StoreBackedLoginAttemptPolicy
   private final Clock clock;
   private final SubjectKeyCanonicalizer canonicalizer;
   private final JCustosAuditService auditService;
+  /** Whether {@code bruteforce/unattributable-attempt} was logged (SL010). */
+  private final AtomicBoolean unattributableWarned = new AtomicBoolean();
 
   /**
    * The sign-in path {@link SignInPathPolicies} bound this policy to (00.86.00, WebAuthn-6), or
@@ -355,6 +386,14 @@ public final class StoreBackedLoginAttemptPolicy
         : new AttemptLimits(addressLimit.failureThreshold(), addressLimit.window(),
             addressLimit.initialLockout(), InMemoryLoginAttemptPolicy.ATTEMPT_RESERVATION_TTL);
     this.gate = CredentialCheckGate.of(limits, clock, auditService);
+    if (!isStoreAtomic()) {
+      // SL014 (CWE-367): the inherited operations reserve nothing - say so once, at construction
+      logger().warn(STORE_NOT_ATOMIC_CODE + ": the LoginAttemptStore {} extends "
+          + "LegacyLoginAttemptStore - attempts are not reserved, concurrent guesses are not "
+          + "bounded by the threshold, and a late success can lift a lockout set meanwhile. "
+          + "Implement the four attempt operations atomically and run "
+          + "AtomicLoginAttemptStoreContract.", store.getClass().getName());
+    }
   }
 
   /**
@@ -381,6 +420,24 @@ public final class StoreBackedLoginAttemptPolicy
   }
 
   /**
+   * Whether the store of this policy implements the four attempt operations itself (SL014,
+   * CWE-367). {@code false} for a store that extends {@link LegacyLoginAttemptStore}: it reserves
+   * no attempt, so concurrent guesses are not bounded by the threshold and a late success can lift
+   * a lockout set meanwhile. Such a policy logs {@code bruteforce/store-not-atomic} once when it
+   * is built, and the bootstrap reports the finding of the same name. {@code true} does not prove
+   * atomicity - only {@code AtomicLoginAttemptStoreContract} from
+   * {@code jCustos-persistence-testkit} does - it says that the store did not choose the
+   * non-atomic implementation.
+   *
+   * @return {@code false} when the store extends {@link LegacyLoginAttemptStore}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public boolean isStoreAtomic() {
+    return !(store instanceof LegacyLoginAttemptStore);
+  }
+
+  /**
    * The gate of this policy's {@link LoginAttemptLimits}; the same instance on every call.
    *
    * @return the gate
@@ -396,6 +453,7 @@ public final class StoreBackedLoginAttemptPolicy
     requireNonNull(context, "context must not be null");
     Instant now = clock.instant();
     Keys keys = keys(context);
+    warnIfUnattributable(keys);
     // JS-SEC-123 (CWE-367): one store operation per key checks the lockout and reserves the
     // attempt. JS-SEC-166 / JS-SEC-062 (CWE-307): the tuple first, then the account, then the
     // address; a refusal gives back what the keys before it reserved.
@@ -500,17 +558,21 @@ public final class StoreBackedLoginAttemptPolicy
       // as a lockout of the account does (JS-SEC-123), and leaves the account counters alone.
       LoginAttemptDecision addressLock = derivedLockout(keys.address(), addressLimits, now);
       if (addressLock instanceof LoginAttemptDecision.LockedOut) {
-        store.abandonAttempt(keys.account(), now);
+        if (keys.account() != null) {
+          store.abandonAttempt(keys.account(), now);
+        }
         store.abandonAttempt(keys.tuple(), now);
         return addressLock;
       }
     }
     // JS-SEC-166 (CWE-307): the account before the tuple. A lockout earned from other addresses
     // while this attempt was checked denies the login and leaves the tuple's counter alone.
-    AttemptStatus account = store.completeSuccess(keys.account(), now, limits);
-    if (account.blocked()) {
-      store.abandonAttempt(keys.tuple(), now);
-      return decision(account, now);
+    if (keys.account() != null) {
+      AttemptStatus account = store.completeSuccess(keys.account(), now, limits);
+      if (account.blocked()) {
+        store.abandonAttempt(keys.tuple(), now);
+        return decision(account, now);
+      }
     }
     // JS-SEC-123 (CWE-307): the store keeps a live lockout and reports it; the login is denied.
     return decision(store.completeSuccess(keys.tuple(), now, limits), now);
@@ -539,14 +601,17 @@ public final class StoreBackedLoginAttemptPolicy
     Instant now = clock.instant();
     Keys keys = keys(context);
     AttemptStatus status = store.completeFailure(keys.tuple(), now, limits);
-    AttemptStatus accountStatus = store.completeFailure(keys.account(), now, limits);
+    // SL010 (CWE-645): an attempt without a user name has no account key
+    AttemptStatus accountStatus = keys.account() == null
+        ? null
+        : store.completeFailure(keys.account(), now, limits);
     AttemptStatus addressStatus = keys.address() == null
         ? null
         : store.completeFailure(keys.address(), now, addressLimits);
     LoginFailureAudit.publish(auditService, now, context, reason);
     if (lockedByThisFailure(status, now, limits)) {
       publishLimitReached(context, status, now);
-    } else if (lockedByThisFailure(accountStatus, now, limits)) {
+    } else if (accountStatus != null && lockedByThisFailure(accountStatus, now, limits)) {
       // JS-SEC-166: the account reached the threshold across several addresses
       publishLimitReached(context, accountStatus, now);
     }
@@ -683,6 +748,9 @@ public final class StoreBackedLoginAttemptPolicy
     }
     Instant now = clock.instant();
     String canonical = canonicalUsername(userName);
+    if (canonical == null) {
+      return Optional.empty();
+    }
     TenantId keyTenant = accountTenant(tenant);
     LoginAttemptKey account = LoginAttemptKey.forAccount(keyTenant, canonical);
     int failures = store.failureCount(account);
@@ -768,6 +836,10 @@ public final class StoreBackedLoginAttemptPolicy
       return Result.failure(foreignTenant());
     }
     String canonical = canonicalUsername(userName);
+    if (canonical == null) {
+      return Result.failure(new UnlockError.InvalidTarget(
+          "the user name to unlock is empty once canonicalised"));
+    }
     TenantId keyTenant = accountTenant(tenant);
     int reset;
     try {
@@ -782,6 +854,12 @@ public final class StoreBackedLoginAttemptPolicy
 
   /**
    * {@inheritDoc}
+   *
+   * <p>Since 00.87.00 (SL010) it also resets the tuple key of the attempts without a user name
+   * from {@code address} ({@link LoginAttemptKey#ANONYMOUS_USER_ID}) in the tenant of the
+   * constructor - the lockout the list shows with an empty user name and that {@link #unlock}
+   * cannot name; give the address as that list shows it. It does so with the address counter off
+   * as well. Such tuples of other tenants expire with their lockout.
    *
    * @since 00.84.30
    */
@@ -799,15 +877,20 @@ public final class StoreBackedLoginAttemptPolicy
       return Result.failure(foreignTenant());
     }
     String bucket = LockoutAdministrationSupport.addressBucket(addressLimit, address);
+    // SL010: the tuple of the nameless attempts from this address - unlock(...) cannot name it
+    LoginAttemptKey nameless =
+        new LoginAttemptKey(this.tenant, LoginAttemptKey.ANONYMOUS_USER_ID, address(address));
     int reset = 0;
-    if (addressLimit != null) {
-      LoginAttemptKey key = LoginAttemptKey.forAddress(this.tenant, bucket);
-      try {
-        reset = store.failureCount(key) > 0 ? 1 : 0;
+    try {
+      if (addressLimit != null) {
+        LoginAttemptKey key = LoginAttemptKey.forAddress(this.tenant, bucket);
+        reset += store.failureCount(key) > 0 ? 1 : 0;
         store.reset(key);
-      } catch (RuntimeException storeFailure) {
-        return LockoutAdministrationSupport.storeFailed(storeFailure);
       }
+      reset += store.failureCount(nameless) > 0 ? 1 : 0;
+      store.reset(nameless);
+    } catch (RuntimeException storeFailure) {
+      return LockoutAdministrationSupport.storeFailed(storeFailure);
     }
     return LockoutAdministrationSupport.lifted(auditService, clock.instant(),
         UnlockOutcome.onPath(this.tenant, "", bucket, reset, signInPath()),
@@ -871,11 +954,14 @@ public final class StoreBackedLoginAttemptPolicy
           key.userId().substring(LoginAttemptKey.ACCOUNT_USER_ID_PREFIX.length()), "",
           locked.failures(), locked.lockedUntil(), 0, signInPath());
     }
-    // the tuple key carries the canonical name escaped by accountUserId: undo the one prefix
+    // the tuple key carries the canonical name escaped by accountUserId: undo the one prefix;
+    // the tuple of an attempt without a user name reports an empty one (SL010)
     String userId = key.userId();
-    String userName = userId.startsWith(LoginAttemptKey.RESERVED_PREFIX)
-        ? userId.substring(LoginAttemptKey.RESERVED_PREFIX.length())
-        : userId;
+    String userName = LoginAttemptKey.ANONYMOUS_USER_ID.equals(userId)
+        ? ""
+        : userId.startsWith(LoginAttemptKey.RESERVED_PREFIX)
+            ? userId.substring(LoginAttemptKey.RESERVED_PREFIX.length())
+            : userId;
     return new LockoutInfo(LockoutInfo.Scope.ACCOUNT_AT_ADDRESS, key.tenant(), userName,
         key.ip(), locked.failures(), locked.lockedUntil(), 0, signInPath());
   }
@@ -892,16 +978,36 @@ public final class StoreBackedLoginAttemptPolicy
   /**
    * The keys of one attempt. The user name is canonicalised once: the tuple key carries it
    * escaped ({@link LoginAttemptKey#accountUserId(String)}), the account key unchanged behind
-   * its reserved prefix (JS-SEC-166).
+   * its reserved prefix (JS-SEC-166). An attempt without a user name (SL010, CWE-645) has a tuple
+   * key with the reserved {@link LoginAttemptKey#ANONYMOUS_USER_ID}, which no account can own,
+   * and no account key.
    */
   private Keys keys(LoginAttemptContext context) {
     TenantId keyTenant = attemptTenant(context);
     String canonical = canonicalUsername(context.username());
     String address = address(context.clientAddress());
+    if (canonical == null) {
+      return new Keys(
+          new LoginAttemptKey(keyTenant, LoginAttemptKey.ANONYMOUS_USER_ID, address),
+          null,
+          addressKey(context));
+    }
     return new Keys(
         new LoginAttemptKey(keyTenant, LoginAttemptKey.accountUserId(canonical), address),
         LoginAttemptKey.forAccount(keyTenant, canonical),
         addressKey(context));
+  }
+
+  /**
+   * SL010: an attempt with neither a user name nor a client address can only be counted on the one
+   * tuple key every such attempt shares - a lockout of it refuses all of them. Logged once per
+   * policy as {@code bruteforce/unattributable-attempt}.
+   */
+  private void warnIfUnattributable(Keys keys) {
+    if (keys.account() == null && NO_VALUE.equals(keys.tuple().ip())
+        && unattributableWarned.compareAndSet(false, true)) {
+      logger().warn(LoginAttemptWarnings.UNATTRIBUTABLE_ATTEMPT_MESSAGE);
+    }
   }
 
   /**
@@ -917,14 +1023,18 @@ public final class StoreBackedLoginAttemptPolicy
     return LoginAttemptKey.forAddress(tenant, addressLimit.bucketOf(address));
   }
 
-  /** The canonical user name, or {@code "-"} for a missing or blank one. */
+  /**
+   * The canonical user name, or {@code null} for a missing or blank one and for one the
+   * canonicaliser empties (SL010). Until 00.87.00 such a name became {@code "-"}, the name a real
+   * account may carry.
+   */
   private String canonicalUsername(String value) {
     if (value == null || value.isBlank()) {
-      return NO_VALUE;
+      return null;
     }
     // SB06 (CWE-770): bounded whatever the canonicaliser returns
     String canonical = SubjectKeyCanonicalizer.boundedKey(canonicalizer.canonicalize(value));
-    return canonical.isBlank() ? NO_VALUE : canonical;
+    return canonical.isBlank() ? null : canonical;
   }
 
   /** SB06 (CWE-770): the address text, bounded at {@link AddressBucket#MAX_TEXT_LENGTH}. */
@@ -936,7 +1046,8 @@ public final class StoreBackedLoginAttemptPolicy
    * The keys one attempt is counted on (JS-SEC-166).
    *
    * @param tuple   the {@code (tenant, username, ip)} key
-   * @param account the account key across all addresses
+   * @param account the account key across all addresses; {@code null} for an attempt without a
+   *                user name (SL010)
    * @param address the address key; {@code null} when the address counter does not apply
    */
   private record Keys(LoginAttemptKey tuple, LoginAttemptKey account, LoginAttemptKey address) {
@@ -946,7 +1057,7 @@ public final class StoreBackedLoginAttemptPolicy
      * account, both with the account limits. The address reserves nothing (exit review RF03).
      */
     List<LoginAttemptKey> reserving() {
-      return List.of(tuple, account);
+      return account == null ? List.of(tuple) : List.of(tuple, account);
     }
   }
 }

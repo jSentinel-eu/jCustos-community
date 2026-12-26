@@ -164,6 +164,13 @@ import java.util.function.Consumer;
  * counts as a failed attempt and is answered exactly like wrong credentials, so a check that
  * can be made to throw cannot be used for unlimited guesses.
  * <p>
+ * <strong>An over-long user name (SL015, 00.87.00, CWE-770).</strong> The field's maximum
+ * length of {@link SubjectKeyCanonicalizer#MAX_RAW_LENGTH} characters is enforced by the browser
+ * only. A longer value - sent by a manipulated request - is refused on the server like wrong
+ * credentials: the failure is recorded with the policy, {@link #reactOnFailedLogin()} is called,
+ * and {@link #checkCredentials()} does not run. The audit events of the view and of the shipped
+ * policies record such a name bounded, see {@link SubjectKeyCanonicalizer#boundedForAudit(String)}.
+ * <p>
  * <strong>Remember me (ER44, 00.87.00, CWE-684).</strong> The remember-me checkbox is hidden
  * unless {@link #offerRememberMe()} answers {@code true}; up to 00.86.00 it was always shown,
  * although nothing read it, so the form promised a function the application did not have. A
@@ -321,7 +328,8 @@ public abstract class LoginView
     setId(TF_USERNAME_ID);
     setWidthFull();
     setAutocomplete(Autocomplete.USERNAME);
-    // SB06 (CWE-770): a client-side hint only - the throttle bounds its keys on the server
+    // SB06 (CWE-770): a client-side hint only - the throttle bounds its keys on the server, and
+    // the view refuses a longer value before the credential check (SL015)
     setMaxLength(SubjectKeyCanonicalizer.MAX_RAW_LENGTH);
   }};
 
@@ -503,6 +511,20 @@ public abstract class LoginView
       // Denied before the check: nothing was reserved, so there is nothing to report back.
       logger().warn("Login was throttled .. {}", LocalDateTime.now());
       reactOnLockedOut(lockout);
+      return;
+    }
+
+    if (username().length() > SubjectKeyCanonicalizer.MAX_RAW_LENGTH) {
+      // SL015 (CWE-770): the field's maximum length is a hint to the browser only; a
+      // manipulated request sends any length. No account has such a name, so it is refused
+      // like wrong credentials - counted and audited with the bounded name - without running
+      // the credential check.
+      if (policy != null) {
+        policy.recordFailure(attempt);
+      }
+      logger().warn("Login was not accepted: the user name exceeds {} characters .. {}",
+          SubjectKeyCanonicalizer.MAX_RAW_LENGTH, LocalDateTime.now());
+      reactOnFailedLogin();
       return;
     }
 
@@ -889,8 +911,10 @@ public abstract class LoginView
    */
   private void undoLogin(String username, String clientAddress, String auditReason) {
     try {
+      // SL015 (CWE-770, CWE-779): the name as the policy's own events record it - bounded
       JCustosServiceResolver.securityAuditService().publish(new LoginFailed(
-          Instant.now(), username == null ? "" : username, clientAddress, auditReason));
+          Instant.now(), SubjectKeyCanonicalizer.boundedForAudit(username), clientAddress,
+          auditReason));
     } catch (RuntimeException auditFailure) {
       // never keep a refused login alive because the audit sink failed
     }

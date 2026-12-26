@@ -95,6 +95,57 @@ public interface SubjectKeyCanonicalizer {
   int MAX_KEY_LENGTH = 256;
 
   /**
+   * How many leading UTF-16 code units of an over-long user name {@link #boundedForAudit(String)}
+   * keeps: {@value} (SL015).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  int AUDIT_PREFIX_LENGTH = 128;
+
+  /**
+   * What {@link #boundedForAudit(String)} puts between the kept start of an over-long user name
+   * and its digest key: {@value} (SL015).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String AUDIT_OVERLONG_SEPARATOR = "...";
+
+  /**
+   * The user name as an audit event records it (SL015, CWE-770, CWE-779, CWE-532): a name of at
+   * most {@link #MAX_RAW_LENGTH} code units unchanged; a longer one as its first
+   * {@link #AUDIT_PREFIX_LENGTH} code units, then {@link #AUDIT_OVERLONG_SEPARATOR}, then its
+   * digest key {@link #boundedKey(String) boundedKey(name)} - {@link #OVERLONG_KEY_PREFIX} and
+   * the SHA-256 of the name, the key the login throttles count an over-long name on with
+   * {@link #defaults()}. The result is at most 211 code units long, and the cut never splits a
+   * surrogate pair. {@code null} becomes the empty string.
+   *
+   * <p>The login throttles bound their keys since 00.84.30 (SB06); until 00.87.00 their
+   * {@code LoginFailed} and {@code BruteForceLimitReached} events carried the name as entered,
+   * so a client that sent megabytes in the user-name field had them stored, chained, signed and
+   * forwarded by every audit sink - together with a password typed into the wrong field.
+   *
+   * @param userName the user name as entered; may be {@code null}
+   * @return the bounded name; never {@code null}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  static String boundedForAudit(String userName) {
+    if (userName == null) {
+      return "";
+    }
+    if (userName.length() <= MAX_RAW_LENGTH) {
+      return userName;
+    }
+    int end = AUDIT_PREFIX_LENGTH;
+    if (Character.isHighSurrogate(userName.charAt(end - 1))) {
+      end--;
+    }
+    return userName.substring(0, end) + AUDIT_OVERLONG_SEPARATOR + overlongKey(userName);
+  }
+
+  /**
    * Returns the canonical key for {@code raw}.
    *
    * @param raw the name as supplied; never {@code null}

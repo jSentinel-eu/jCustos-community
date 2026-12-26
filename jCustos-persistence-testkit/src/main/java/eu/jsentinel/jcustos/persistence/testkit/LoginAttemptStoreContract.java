@@ -63,13 +63,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * satisfy.
  *
  * <p>The tests on the attempt operations in this interface hold for a
- * store that merely inherits the SPI defaults as well as for one that
- * implements them atomically. What only an atomic implementation can
+ * store that extends the non-atomic {@code LegacyLoginAttemptStore} (the SPI
+ * defaults before 00.87.00, SL014) as well as for one that implements them
+ * atomically. What only an atomic implementation can
  * promise — reservations, the sweep of outdated counters of other keys,
  * parallel requests — is in {@link AtomicLoginAttemptStoreContract}.
  *
  * <p>The window (ER55, since 00.87.00): the tests whose name starts with
- * {@code ER55} hold every store, the SPI defaults included, to the window of
+ * {@code ER55} hold every store, {@code LegacyLoginAttemptStore} included, to the window of
  * {@code AttemptLimits} - an inactivity window anchored at the last failure. A
  * counter whose last failure lies a full window back and that holds no live
  * lockout is forgotten by the next failure; failures closer together add up and

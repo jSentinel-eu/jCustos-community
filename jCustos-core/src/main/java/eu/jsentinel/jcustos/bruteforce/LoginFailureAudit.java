@@ -25,6 +25,7 @@ import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.RateLimitExceeded;
 import eu.jsentinel.jcustos.audit.RoleRevoked;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.util.SubjectKeyCanonicalizer;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -45,6 +46,12 @@ import java.util.function.Supplier;
  * failed for hours left no failed login in the audit trail and nothing in the log. Every failure
  * is now counted, and a WARN {@code bruteforce/audit-sink-failed} is logged at most once per
  * {@link #SINK_FAILURE_WARNING_INTERVAL} (JS-SEC-123, CWE-778).</p>
+ *
+ * <p>The user name of {@link LoginFailed} and {@link BruteForceLimitReached} passes through
+ * {@link SubjectKeyCanonicalizer#boundedForAudit(String)} (SL015, CWE-770, CWE-779, CWE-532): a
+ * name longer than {@link SubjectKeyCanonicalizer#MAX_RAW_LENGTH} is recorded as its start and the
+ * digest key the throttle counts it on. Until 00.87.00 the events carried the name as entered,
+ * of whatever length the transport accepted.</p>
  */
 final class LoginFailureAudit {
 
@@ -71,7 +78,7 @@ final class LoginFailureAudit {
                       LoginAttemptContext context, String reason) {
     publishGuarded(auditService, () -> new LoginFailed(
         at,
-        context.username() == null ? "" : context.username(),
+        SubjectKeyCanonicalizer.boundedForAudit(context.username()),
         context.clientAddress(),
         reason == null || reason.isBlank()
             ? LoginAttemptPolicy.REASON_CREDENTIALS_REJECTED
@@ -92,7 +99,7 @@ final class LoginFailureAudit {
                                   Duration lockout) {
     publishGuarded(auditService, () -> new BruteForceLimitReached(
         at,
-        context.username() == null ? "" : context.username(),
+        SubjectKeyCanonicalizer.boundedForAudit(context.username()),
         context.clientAddress(),
         failedAttempts,
         lockout));

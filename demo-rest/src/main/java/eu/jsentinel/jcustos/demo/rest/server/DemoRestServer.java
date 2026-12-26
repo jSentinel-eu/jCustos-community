@@ -307,6 +307,15 @@ public final class DemoRestServer {
     return purged;
   }
 
+  /**
+   * Publishes the API-key refusals the subject resolver still counts (SL011, CWE-779).
+   *
+   * @return the number of events published
+   */
+  int flushApiKeyRefusalAudit() {
+    return subjectResolver instanceof DemoSubjectResolver demo ? demo.flushRefusalAudit() : 0;
+  }
+
   /** @return {@code true} once the purge thread has been shut down by {@link #stop()} */
   boolean housekeepingStopped() {
     return housekeeping.isShutdown();
@@ -779,6 +788,8 @@ public final class DemoRestServer {
    * (SB74).
    */
   public void stop() {
+    // SL011: the API-key refusals still counted are published before the server goes
+    flushApiKeyRefusalAudit();
     housekeeping.shutdownNow();
     httpServer.stop(0);
     requestThreads.shutdownNow();
