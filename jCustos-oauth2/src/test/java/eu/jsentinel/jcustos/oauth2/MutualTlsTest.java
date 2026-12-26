@@ -81,6 +81,12 @@ class MutualTlsTest {
   private static KeyStore clientTrust;
   private static KeyStore serverKs;
   private static KeyStore serverTrust;
+  private static final String WANTED_ALIAS = "wanted-client";
+  /** Sorts before the wanted alias, so an unpinned key manager tends to pick it. */
+  private static final String OTHER_ALIAS = "a-other-client";
+  private static KeyStore multiKs;
+  private static KeyStore serverTrustsBoth;
+  private static KeyStore serverTrustsOther;
 
   @BeforeAll
   static void generateKeystores(@TempDir Path dir) throws Exception {
@@ -112,6 +118,34 @@ class MutualTlsTest {
     clientTrust = load(clientTrustP);
     serverKs = load(server);
     serverTrust = load(serverTrustP);
+
+    // SL187: one PKCS#12 store with two key entries; the server trusts both, or only the other
+    Path multi = dir.resolve("multi.p12");
+    Path wantedCrt = dir.resolve("wanted.crt");
+    Path otherCrt = dir.resolve("other.crt");
+    Path bothTrustP = dir.resolve("both-trust.p12");
+    Path otherTrustP = dir.resolve("other-trust.p12");
+    keytool("-genkeypair", "-alias", WANTED_ALIAS, "-keyalg", "RSA", "-keysize", "2048",
+        "-dname", "CN=wanted-client", "-validity", "1",
+        "-keystore", multi.toString(), "-storetype", "PKCS12", "-storepass", "changeit",
+        "-keypass", "changeit", "-noprompt");
+    keytool("-genkeypair", "-alias", OTHER_ALIAS, "-keyalg", "RSA", "-keysize", "2048",
+        "-dname", "CN=other-client", "-validity", "1",
+        "-keystore", multi.toString(), "-storetype", "PKCS12", "-storepass", "changeit",
+        "-keypass", "changeit", "-noprompt");
+    keytool("-exportcert", "-alias", WANTED_ALIAS, "-keystore", multi.toString(),
+        "-storepass", "changeit", "-file", wantedCrt.toString());
+    keytool("-exportcert", "-alias", OTHER_ALIAS, "-keystore", multi.toString(),
+        "-storepass", "changeit", "-file", otherCrt.toString());
+    for (Path trust : new Path[] {bothTrustP, otherTrustP}) {
+      keytool("-importcert", "-alias", OTHER_ALIAS, "-keystore", trust.toString(),
+          "-storetype", "PKCS12", "-storepass", "changeit", "-file", otherCrt.toString(), "-noprompt");
+    }
+    keytool("-importcert", "-alias", WANTED_ALIAS, "-keystore", bothTrustP.toString(),
+        "-storetype", "PKCS12", "-storepass", "changeit", "-file", wantedCrt.toString(), "-noprompt");
+    multiKs = load(multi);
+    serverTrustsBoth = load(bothTrustP);
+    serverTrustsOther = load(otherTrustP);
   }
 
   private static void keytool(String... args) throws Exception {
@@ -136,10 +170,14 @@ class MutualTlsTest {
   }
 
   private static SSLContext serverContext() throws Exception {
+    return serverContext(serverTrust);
+  }
+
+  private static SSLContext serverContext(KeyStore trust) throws Exception {
     KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
     kmf.init(serverKs, PW);
     TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-    tmf.init(serverTrust);
+    tmf.init(trust);
     SSLContext ctx = SSLContext.getInstance("TLSv1.3");
     ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
     return ctx;
@@ -179,6 +217,64 @@ class MutualTlsTest {
     } finally {
       pool.shutdownNow();
     }
+  }
+
+  /** Runs one handshake against a server trusting {@code serverTrustStore}; the peer's subject. */
+  private static String presentedSubject(SSLContext clientCtx, KeyStore serverTrustStore)
+      throws Exception {
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (SSLServerSocket server =
+        (SSLServerSocket) serverContext(serverTrustStore).getServerSocketFactory()
+            .createServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+      server.setNeedClientAuth(true);
+      server.setEnabledProtocols(new String[] {"TLSv1.3"});
+      int port = server.getLocalPort();
+      Future<String> serverSide = pool.submit(() -> {
+        try (SSLSocket s = (SSLSocket) server.accept()) {
+          s.getInputStream().read();
+          s.getOutputStream().write(42);
+          return s.getSession().getPeerPrincipal().getName();
+        }
+      });
+      try (SSLSocket client = (SSLSocket) clientCtx.getSocketFactory()
+          .createSocket("127.0.0.1", port)) {
+        client.getOutputStream().write(7);
+        client.getOutputStream().flush();
+        assertEquals(42, client.getInputStream().read());
+      }
+      return serverSide.get(10, java.util.concurrent.TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  @DisplayName("SL187: with two key entries the certificate under the configured alias is presented")
+  void configuredAliasIsPresented() throws Exception {
+    for (String alias : new String[] {WANTED_ALIAS, OTHER_ALIAS}) {
+      String expected = ((java.security.cert.X509Certificate) multiKs.getCertificate(alias))
+          .getSubjectX500Principal().getName();
+      SSLContext ctx = MutualTls.sslContext(new MutualTlsClientConfig(multiKs, PW, alias), clientTrust);
+      assertEquals(expected, presentedSubject(ctx, serverTrustsBoth),
+          "the server must see the certificate under alias " + alias);
+    }
+  }
+
+  @Test
+  @DisplayName("SL187: the client never falls back to another entry the server would accept")
+  void noFallbackToAnotherEntry() throws Exception {
+    SSLContext ctx = MutualTls.sslContext(
+        new MutualTlsClientConfig(multiKs, PW, WANTED_ALIAS), clientTrust);
+    assertThrows(Exception.class, () -> presentedSubject(ctx, serverTrustsOther));
+  }
+
+  @Test
+  @DisplayName("SL187: building the context leaves the caller's keystore unchanged")
+  void callerKeystoreUnchanged() throws Exception {
+    MutualTls.sslContext(new MutualTlsClientConfig(multiKs, PW, WANTED_ALIAS), clientTrust);
+    assertTrue(multiKs.isKeyEntry(WANTED_ALIAS));
+    assertTrue(multiKs.isKeyEntry(OTHER_ALIAS));
+    assertEquals(2, multiKs.size());
   }
 
   @Test

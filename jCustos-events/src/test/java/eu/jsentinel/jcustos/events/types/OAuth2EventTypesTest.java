@@ -42,6 +42,8 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 @DisplayName("V00.77 OAuth2 event types canonicalise only non-secret fields (no tokens)")
+// SL183-D3: the deprecated, never-published types stay covered until their removal
+@SuppressWarnings("removal")
 class OAuth2EventTypesTest {
 
   private final RecordReflectionCanonicalizer canonicalizer = new RecordReflectionCanonicalizer();

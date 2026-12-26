@@ -243,7 +243,9 @@ This skill surfaces three integration gaps worth closing in the framework:
 ## What this skill deliberately does NOT cover
 - The OIDC login flow itself — `jcustos-vaadin-oidc` (prerequisite).
 - Front-Channel Logout (`FrontChannelLogoutEndpoint` exists; the back-channel variant is
-  the robust default and is what this skill templates).
+  the robust default and is what this skill templates). The front-channel request is not
+  authenticated: the `iss` check only discards requests for another OP, and anybody who
+  knows a `sid` can end that session.
 - A live resource-server example for DPoP — the helper is provided; the server side is
   out of scope.
 - PAR/JAR end-to-end (documented, pending the framework gap).

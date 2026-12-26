@@ -42,6 +42,8 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 @DisplayName("V00.78 OIDC event types canonicalise only non-secret fields (no tokens/claims)")
+// SL183-D3: the deprecated, never-published types stay covered until their removal
+@SuppressWarnings("removal")
 class OidcEventTypesTest {
 
   private final RecordReflectionCanonicalizer canonicalizer = new RecordReflectionCanonicalizer();

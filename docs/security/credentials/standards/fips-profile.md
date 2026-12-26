@@ -134,7 +134,8 @@ Notes:
 
 - **`MutualTls.sslContext(...)` builds a `TLSv1.3` `SSLContext`** explicitly — it
   never negotiates down. The presented client certificate's key must itself be an
-  approved type (RSA-2048+ / P-256).
+  approved type (RSA-2048+ / P-256); it is always the entry under the configured alias,
+  never another entry of the same keystore (since 00.87.00).
 - **JWE downgrade defence**: `NimbusJweDecoder` enforces the `alg`/`enc`
   allow-list *before* decryption, so a `RSA1_5` / `dir` header is rejected without
   touching the ciphertext. Pass `JweAlgorithmAllowList.fips()` for the FIPS subset:

@@ -45,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.IntFunction;
 
 /**
  * Argon2id password hash provider backed by BouncyCastle's low-level
@@ -64,11 +65,19 @@ import java.util.Optional;
  * source computes the tag, on a PKCS#11 token in store mode the token
  * itself, and an unreachable source ({@link PepperUnavailableException})
  * passes through to the pipeline instead of becoming a provider error.</p>
+ *
+ * <p>Since 00.87.00 (SL031) the provider encodes the password into a UTF-8 buffer it owns
+ * and zeroes that buffer after every derivation, on every path of {@code hash(...)} and
+ * {@code verify(...)}. The encoding matches the Bouncy Castle converter used before
+ * bit for bit, so stored hashes stay verifiable; a password with an unpaired surrogate is
+ * refused as before (see {@link Argon2idPasswordEncoder}).</p>
  */
 public final class Argon2idPasswordHashProvider implements PasswordHashProvider {
 
   private final PasswordHashCodec codec;
   private final SecureRandom random;
+  /** Hands out the buffer the password's UTF-8 bytes are encoded into; a test seam (SL031). */
+  private final IntFunction<byte[]> passwordBuffers;
 
   public Argon2idPasswordHashProvider() {
     this(PasswordHashCodec.DEFAULT, new SecureRandom());
@@ -76,8 +85,15 @@ public final class Argon2idPasswordHashProvider implements PasswordHashProvider 
 
   public Argon2idPasswordHashProvider(
       PasswordHashCodec codec, SecureRandom random) {
+    this(codec, random, byte[]::new);
+  }
+
+  /** Test seam: {@code passwordBuffers} allocates the buffer the password is encoded into. */
+  Argon2idPasswordHashProvider(
+      PasswordHashCodec codec, SecureRandom random, IntFunction<byte[]> passwordBuffers) {
     this.codec = Objects.requireNonNull(codec, "codec");
     this.random = Objects.requireNonNull(random, "random");
+    this.passwordBuffers = Objects.requireNonNull(passwordBuffers, "passwordBuffers");
   }
 
   @Override
@@ -260,8 +276,21 @@ public final class Argon2idPasswordHashProvider implements PasswordHashProvider 
     return new ResourceEstimate(cpuMicros, memoryBytes);
   }
 
-  private static byte[] deriveKey(
+  private byte[] deriveKey(
       char[] password, byte[] salt,
+      int iterations, int memoryKib, int parallelism, int hashLength) {
+    // SL031 (CWE-226/316): the char[] overload of generateBytes lets Bouncy Castle make a
+    // UTF-8 copy of the password that nobody zeroes; encode into an owned buffer instead
+    byte[] passwordBytes = Argon2idPasswordEncoder.encode(password, passwordBuffers);
+    try {
+      return generate(passwordBytes, salt, iterations, memoryKib, parallelism, hashLength);
+    } finally {
+      Arrays.fill(passwordBytes, (byte) 0);
+    }
+  }
+
+  private static byte[] generate(
+      byte[] password, byte[] salt,
       int iterations, int memoryKib, int parallelism, int hashLength) {
     Argon2Parameters parameters = new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
         .withVersion(Argon2Parameters.ARGON2_VERSION_13)

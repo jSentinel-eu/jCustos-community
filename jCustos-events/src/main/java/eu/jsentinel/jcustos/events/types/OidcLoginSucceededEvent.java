@@ -40,8 +40,15 @@ import java.util.Objects;
  *
  * @param metadata variable per-instance metadata
  * @param issuer   the OIDC issuer the user authenticated with
+ * @deprecated since 00.87.00, for removal (SL183, decision SL183-D3): no component of jCustos
+ *     has ever published this type, so a listener or metric built on it never fired. Since 00.87.00
+ *     the shipped OAuth2/OIDC adapters record a completed federated login as a {@code
+ *     LoginSucceeded} audit event with the local account and the session reference, through {@code
+ *     eu.jsentinel.jcustos.oauth2.FederatedLoginAudit}; consume those from the audit service
+ *     instead.
  * @since 00.78.00
  */
+@Deprecated(since = "00.87.00", forRemoval = true)
 @ExperimentalJCustosApi
 public record OidcLoginSucceededEvent(EventMetadata metadata, String issuer) implements JCustosEvent {
 

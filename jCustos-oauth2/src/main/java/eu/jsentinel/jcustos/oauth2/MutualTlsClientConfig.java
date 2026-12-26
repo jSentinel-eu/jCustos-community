@@ -49,7 +49,9 @@ import java.util.Objects;
 /**
  * Client-side mTLS material for OAuth2 mutual-TLS client authentication (V00.79,
  * RFC 8705): the {@link KeyStore} holding the client certificate + private key, its
- * password, and the {@code alias} under which the client key lives. jCustos does not
+ * password, and the {@code alias} under which the client key lives. Only the entry under
+ * {@code alias} is ever presented in the handshake; further key entries of the store are
+ * ignored (SL187, since 00.87.00). jCustos does not
  * load this from a hardware token / OS keychain — the consumer pre-loads the
  * {@code KeyStore} and passes it here (Konzept §4.5).
  *

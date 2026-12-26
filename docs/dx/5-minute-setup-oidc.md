@@ -45,6 +45,35 @@ passed raw in
 `additionalParams` are sent but not enforced. The audience (`aud`) check is set on the validator
 you build, not by the bootstrap.
 
+Since 00.87.00 both callbacks leave an audit trail (SL183). A refused callback is a
+`LoginFailed` with an empty user name, the client address and a fixed reason -
+`oauth2/callback-refused`, `oauth2/binding-mismatch`, `oauth2/state-invalid`,
+`oauth2/issuer-mismatch`, `oauth2/authorization-denied`, `oauth2/token-endpoint`,
+`oauth2/id-token-<code>` and, in the Vaadin view, `oauth2/step-up-expired` and
+`oauth2/rotation-failed`; never a value of the request. Refusals are throttled per reason and
+client address: one `LoginFailed` a second, the rest counted in one `RateLimitExceeded` with the
+scope `oauth2:<reason>`. A completed login is a `LoginSucceeded`. The Vaadin view takes the
+account from the subject `onTokens` bound; over REST name it in the sink (or the
+`FederatedSession`):
+
+```java
+OAuth2CallbackHandler.validatingIdToken(flow, validator, ISSUER, CLIENT_ID,
+    new OAuth2CallbackHandler.ValidatedTokenSink() {
+      @Override public void accept(CallbackResult result, ValidatedIdToken token, RestRequest request) {
+        sessions.signIn(request, accountFor(token));              // your mapping
+      }
+      @Override public Optional<String> subjectId(RestRequest request) {
+        return sessions.accountOf(request);                       // for LoginSucceeded
+      }
+      @Override public Optional<String> sessionId(RestRequest request) {
+        return sessions.idOf(request);                            // reduced to its SessionRef
+      }
+    });
+```
+
+Without an account the login is not audited and `oauth2/login-unaudited` is logged as a WARN, at
+most once a minute.
+
 You may keep `.oidc(...)` as a validated record of the configuration in DEVELOPMENT or
 PRODUCTION. It checks the following and reports each violation as an ERROR:
 
@@ -277,6 +306,15 @@ var receiver = new BackChannelLogoutReceiver(
 // the constructors without ISSUER and CLIENT_ID are deprecated and reject every token
 // receiver.receive(logoutToken) → Accepted(200) / Rejected(400); never dereferences a token URL (no SSRF)
 ```
+
+Since 00.87.00 the receiver audits every token (SL183): each session an accepted token ends is a
+`SessionInvalidated` with the reason `BackChannelLogout`; a refused token is an `AccessDenied` on
+the route `oidc/backchannel-logout` with the validator's code, throttled like the refused
+callbacks (scope `oidc:backchannel-logout-rejected`).
+
+Prefer the back channel. `FrontChannelLogoutEndpoint` handles the front-channel variant, but
+that request carries no token and is not authenticated: the `iss` comparison only discards
+requests for another OP, and anybody who knows a `sid` can end the matching session.
 
 ### Encrypted ID tokens — JWE (RFC 7516)
 

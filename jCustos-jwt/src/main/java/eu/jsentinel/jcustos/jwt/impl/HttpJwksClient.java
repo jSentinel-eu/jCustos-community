@@ -55,6 +55,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -101,6 +104,19 @@ import java.util.regex.Pattern;
  * key below {@link JoseLimits#MIN_RSA_MODULUS_BITS} bits. A key that declares an {@code alg} is
  * served only for a token whose header names that very algorithm.
  *
+ * <p><strong>SL186 — the single flight is released on every path (CWE-460, CWE-833):</strong>
+ * since 00.87.00 the refresh leader frees the single-flight slot and completes the shared future
+ * in a {@code finally}, also when the fetch ends in a {@link Error} (an {@code OutOfMemoryError}
+ * while reading or parsing the body) or the clock throws. The waiting callers then receive a
+ * failed {@link JwksRefreshResult}, the negative-cache window opens as for any failed refresh,
+ * {@code jwks/refresh-failed} is logged with the class name, and the leader rethrows the
+ * {@code Error}. Up to 00.86.00 such a failure left the slot occupied for good: every later key
+ * lookup that needed a refresh, and every operator call of {@link #refreshOnce()}, waited forever
+ * until the process was restarted. A caller that waits on another caller's refresh waits at most
+ * the HTTP timeout plus five seconds; after that it counts the refresh as failed, logs
+ * {@code jwks/refresh-wait-timeout} and is served what {@link #findKey} may still serve within
+ * the maximum staleness.
+ *
  * @since 00.76.00
  */
 public final class HttpJwksClient implements JwksClient, HasLogger {
@@ -113,6 +129,9 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
   private static final Duration REFRESH_MIN_INTERVAL = Duration.ofSeconds(20);
   private static final Pattern MAX_AGE = Pattern.compile("max-age\\s*=\\s*(\\d+)");
   private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
+  /** SL186: how long a caller waits on another caller's refresh before counting it as failed. */
+  private static final Duration FOLLOWER_WAIT = HTTP_TIMEOUT.plusSeconds(5);
+  private static final String REFRESH_WAIT_TIMEOUT = "RefreshWaitTimeout";
   /** RF01: a JWKS document is a few KB; a larger body is a hostile / MITM'd endpoint. */
   private static final int MAX_JWKS_BYTES = 1 << 20;
   /**
@@ -127,6 +146,7 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
   private final HttpClient httpClient;
   private final Supplier<Instant> clock;
   private final Duration maxStale;
+  private final Duration followerWait;
 
   private final ReentrantLock lock = new ReentrantLock();
   private volatile State state = new State(Map.of(), Instant.EPOCH, Instant.EPOCH, Instant.EPOCH);
@@ -150,6 +170,12 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
    * @since 00.84.00
    */
   public HttpJwksClient(URI jwksUri, HttpClient httpClient, Supplier<Instant> clock, Duration maxStale) {
+    this(jwksUri, httpClient, clock, maxStale, FOLLOWER_WAIT);
+  }
+
+  /** Test seam (SL186): {@code followerWait} bounds the wait on another caller's refresh. */
+  HttpJwksClient(URI jwksUri, HttpClient httpClient, Supplier<Instant> clock, Duration maxStale,
+      Duration followerWait) {
     // JS-SEC-018 (CWE-319), JS-SEC-098: the one https rule of jCustos.
     this.jwksUri = EndpointSecurity.requireHttps(Objects.requireNonNull(jwksUri, "jwksUri"),
         "jwks/uri-not-https");
@@ -159,6 +185,7 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
     if (maxStale.isZero() || maxStale.isNegative()) {
       throw new IllegalArgumentException("jwks/max-stale-not-positive: maxStale must be positive");
     }
+    this.followerWait = Objects.requireNonNull(followerWait, "followerWait");
   }
 
   @Override
@@ -269,24 +296,75 @@ public final class HttpJwksClient implements JwksClient, HasLogger {
 
     if (!lead) {
       // a refresh is already running — wait on the leader (stampede protection).
-      return mine.join();
+      return awaitLeader(mine);
     }
 
-    FetchOutcome outcome = fetch();
-    lock.lock();
+    // SL186 (CWE-460, CWE-833): whatever fetch() ends with — an Error included — the slot is
+    // freed and the followers are answered; otherwise every later refresh would wait forever.
+    FetchOutcome outcome = null;
+    Error error = null;
     try {
-      apply(outcome);
-      inFlight = null;
+      outcome = fetch();
+    } catch (Error e) {
+      error = e;
+      logger().warn("jwks/refresh-failed: {}", e.getClass().getSimpleName());
+      outcome = failed(nowOrEpoch(), e.getClass().getSimpleName());
     } finally {
-      lock.unlock();
+      if (outcome == null) {
+        outcome = failed(nowOrEpoch(), Error.class.getSimpleName());
+      }
+      lock.lock();
+      try {
+        apply(outcome);
+      } finally {
+        inFlight = null;
+        lock.unlock();
+        mine.complete(outcome.result());
+      }
     }
-    mine.complete(outcome.result());
+    if (error != null) {
+      throw error;
+    }
     return outcome.result();
   }
 
-  private FetchOutcome fetch() {
-    Instant now = clock.get();
+  /**
+   * SL186: waits on the leader's refresh for at most {@link #followerWait}; a timeout, an
+   * interruption or a failed future count as a failed refresh, so that the caller falls back to
+   * the keys it may still serve instead of waiting without end.
+   */
+  private JwksRefreshResult awaitLeader(CompletableFuture<JwksRefreshResult> leader) {
     try {
+      return leader.get(followerWait.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      logger().warn("jwks/refresh-wait-timeout: no refresh result within {}", followerWait);
+      return failed(nowOrEpoch(), REFRESH_WAIT_TIMEOUT).result();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return failed(nowOrEpoch(), e.getClass().getSimpleName()).result();
+    } catch (ExecutionException e) {
+      return failed(nowOrEpoch(), e.getClass().getSimpleName()).result();
+    }
+  }
+
+  private static FetchOutcome failed(Instant at, String errorClass) {
+    return new FetchOutcome(new JwksRefreshResult(0, at, NEGATIVE_TTL, Optional.of(errorClass)), null);
+  }
+
+  /** The clock's instant, or the epoch when the clock itself fails (SL186). */
+  private Instant nowOrEpoch() {
+    try {
+      return clock.get();
+    } catch (RuntimeException e) {
+      return Instant.EPOCH;
+    }
+  }
+
+  private FetchOutcome fetch() {
+    // SL186: the clock is read inside the try, so a throwing clock is a failed refresh
+    Instant now = Instant.EPOCH;
+    try {
+      now = clock.get();
       HttpRequest request = HttpRequest.newBuilder(jwksUri).timeout(HTTP_TIMEOUT).GET().build();
       HttpResponse<byte[]> response =
           httpClient.send(request, BoundedHttpBody.ofByteArray(MAX_JWKS_BYTES + 1));

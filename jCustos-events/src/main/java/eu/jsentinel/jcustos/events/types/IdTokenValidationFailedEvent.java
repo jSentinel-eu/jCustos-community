@@ -40,8 +40,15 @@ import java.util.Objects;
  *
  * @param metadata  variable per-instance metadata
  * @param errorCode the stable kebab-case validation error code
+ * @deprecated since 00.87.00, for removal (SL183, decision SL183-D3): no component of jCustos
+ *     has ever published this type, so a listener or metric built on it never fired. Since 00.87.00
+ *     the shipped OAuth2/OIDC adapters record a refused ID token as a {@code LoginFailed} audit
+ *     event with the reason {@code oauth2/id-token-...}, throttled per reason and client address,
+ *     through {@code eu.jsentinel.jcustos.oauth2.FederatedLoginAudit}; consume those from the audit
+ *     service instead.
  * @since 00.78.00
  */
+@Deprecated(since = "00.87.00", forRemoval = true)
 @ExperimentalJCustosApi
 public record IdTokenValidationFailedEvent(EventMetadata metadata, String errorCode)
     implements JCustosEvent {

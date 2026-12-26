@@ -44,6 +44,7 @@ package eu.jsentinel.jcustos.oauth2.vaadin;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.audit.StepUpSatisfied;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationAssurance;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
@@ -52,8 +53,11 @@ import eu.jsentinel.jcustos.authentication.assurance.vaadin.VaadinAuthentication
 import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinFederatedLogin;
+import eu.jsentinel.jcustos.net.vaadin.VaadinClientAddress;
+import eu.jsentinel.jcustos.oauth2.FederatedLoginAudit;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
@@ -74,6 +78,7 @@ import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.WrappedSession;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -182,6 +187,23 @@ import java.util.Optional;
  * {@code unmet_authentication_requirements}) is remembered with the session
  * ({@link FederatedStepUp#RETRY_INTERVAL}), so that a guarded {@link #errorTarget()} leads to the
  * step-up route instead of straight back to the identity provider.
+ *
+ * <p><strong>Audit of the federated login (SL183, CWE-778, since 00.87.00).</strong> A callback
+ * that forwards to {@link #errorTarget()} is audited through {@link #federatedLoginAudit()} -
+ * {@link FederatedLoginAudit#shared()} by default - as {@code LoginFailed} with the client address ({@link VaadinClientAddress#current()}) and a
+ * fixed reason code: {@code oauth2/callback-refused} for refused parameters,
+ * {@code oauth2/step-up-expired} for the callback of a step-up that no longer waits,
+ * {@code oauth2/id-token-...} for a refused ID token, {@code oauth2/rotation-failed} for a failed
+ * rotation, and {@code oauth2/state-invalid}, {@code oauth2/issuer-mismatch},
+ * {@code oauth2/authorization-denied} or {@code oauth2/token-endpoint} for the errors of the flow.
+ * Refusals are throttled per reason and client address (one {@code LoginFailed} a second, the
+ * rest counted in one {@code RateLimitExceeded}). A completed login that is no step-up is audited
+ * as {@code LoginSucceeded} once the session id has rotated, with the subject
+ * {@link #onTokens(CallbackResult)} bound ({@link CurrentSubject}) and the reference of the rotated
+ * session, next to the {@code SessionInvalidated} of the rotation; without a bound subject it is
+ * logged as {@code oauth2/login-unaudited}, at most once a minute. The step-up keeps its own
+ * records. Up to 00.86.00 an ordinary federated login and every refused callback left no event.
+ * The audit never changes where the view forwards to.
  */
 public abstract class AbstractOAuth2CallbackView extends Div
     implements BeforeEnterObserver, HasLogger {
@@ -226,6 +248,10 @@ public abstract class AbstractOAuth2CallbackView extends Div
    */
   @ExperimentalJCustosApi
   public static final String REASON_STEP_UP_UNVERIFIED = "FederatedStepUpUnverified";
+
+  /** SL183: one {@code oauth2/login-unaudited} line a minute for all callback views. */
+  private static final RateLimitedWarning LOGIN_UNAUDITED_WARNING =
+      new RateLimitedWarning(Duration.ofMinutes(1));
 
   /**
    * SB82: the facts {@link #recordFederatedLogin(ValidatedIdToken)} handed over in this callback.
@@ -284,6 +310,9 @@ public abstract class AbstractOAuth2CallbackView extends Div
    */
   private transient boolean idTokenRefused;
 
+  /** SL183: the code of the refusal behind {@link #idTokenRefused}, for the audit. */
+  private transient String idTokenRefusalCode;
+
   /**
    * Validates the ID token of this callback against the expectations of the request that was
    * sent - {@link IdTokenExpectations#forRequest(String, String, CallbackResult)}: the nonce and
@@ -334,6 +363,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
 
   private Result<ValidatedIdToken, String> refuse(String code) {
     idTokenRefused = true;
+    idTokenRefusalCode = code;
     pendingFacts = null;
     pendingUpstream = null;
     logger().warn("OAuth2 login refused: the ID token does not meet the expectations of the "
@@ -390,6 +420,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
     Result<AuthorizationCodeFlow.CallbackParams, OAuth2Error> callback =
         AuthorizationCodeFlow.CallbackParams.fromMultiValued(query);
     if (callback.isFailure()) {
+      auditRefused(FederatedLoginAudit.REASON_CALLBACK_REFUSED);
       event.forwardTo(errorTarget());
       return;
     }
@@ -397,6 +428,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
     pendingFacts = null;
     pendingUpstream = null;
     idTokenRefused = false;
+    idTokenRefusalCode = null;
     AuthorizationCodeFlow.CallbackParams params = callback.getOrThrow();
     // B4: a step-up started with FederatedStepUp is recognised by its state; it is taken before
     // the flow runs, so it is gone whatever the callback turns out to be
@@ -412,6 +444,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
         // refused before onTokens, nothing reaches the session.
         logger().warn("step-up/federated-expired: the callback belongs to a step-up that no "
             + "longer waits in this session; refused, the session is left as it was");
+        auditRefused(FederatedLoginAudit.REASON_STEP_UP_EXPIRED);
         event.forwardTo(errorTarget());
         return;
       }
@@ -425,6 +458,8 @@ public abstract class AbstractOAuth2CallbackView extends Div
         pendingFacts = null;
         pendingUpstream = null;
         VaadinSessionRevocation.endCurrentSession(REASON_ID_TOKEN_REFUSED);
+        auditRefused(FederatedLoginAudit.idTokenReason(idTokenRefusalCode));
+        idTokenRefusalCode = null;
         event.forwardTo(errorTarget());
         return;
       }
@@ -449,6 +484,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
         pendingFacts = null;
         pendingUpstream = null;
         VaadinSessionRevocation.endCurrentSession(REASON_ROTATION_FAILED);
+        auditRefused(FederatedLoginAudit.REASON_ROTATION_FAILED);
         event.forwardTo(errorTarget());
         return;
       }
@@ -461,6 +497,7 @@ public abstract class AbstractOAuth2CallbackView extends Div
         returnAfterStepUp(stepUp.get(), event);
         return;
       }
+      auditLoginSucceeded();
       event.forwardTo(successTarget());
     } else {
       if (stepUp.isPresent()) {
@@ -472,7 +509,56 @@ public abstract class AbstractOAuth2CallbackView extends Div
             FederatedStepUp.RETRY_INTERVAL.toSeconds());
         FederatedStepUp.failed(VaadinSession.getCurrent());
       }
+      auditRefused(FederatedLoginAudit.reasonFor(result.fold(ok -> (OAuth2Error) null, e -> e)));
       event.forwardTo(errorTarget());
+    }
+  }
+
+  /**
+   * The audit of this view's refused callbacks and completed logins (SL183). Override to keep the
+   * counts of this route apart from the other adapters, for instance with a
+   * {@link FederatedLoginAudit} of its own.
+   *
+   * @return {@link FederatedLoginAudit#shared()} by default
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  protected FederatedLoginAudit federatedLoginAudit() {
+    return FederatedLoginAudit.shared();
+  }
+
+  /** SL183: audits a refused callback, throttled per reason and client address. */
+  private void auditRefused(String reason) {
+    try {
+      federatedLoginAudit().callbackRefused(reason,
+          VaadinClientAddress.current().orElse(null));
+    } catch (RuntimeException auditFailure) {
+      // the forward stands regardless
+      logger().warn("oauth2/login-audit-failed: the refused callback could not be audited ({})",
+          auditFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * SL183: audits the completed login as {@code LoginSucceeded} with the subject {@code onTokens}
+   * bound and the reference of the rotated session. Failure-isolated.
+   */
+  private void auditLoginSucceeded() {
+    try {
+      Optional<String> subjectId = CurrentSubject.current()
+          .map(CurrentSubject::subjectIdOf)
+          .filter(id -> !id.isBlank());
+      if (subjectId.isEmpty()) {
+        LOGIN_UNAUDITED_WARNING.occurred(count -> logger().warn("oauth2/login-unaudited: "
+            + "onTokens bound no subject; LoginSucceeded is not published ({} so far)", count));
+        return;
+      }
+      federatedLoginAudit().loginSucceeded(subjectId.get(),
+          VaadinClientAddress.current().orElse(null), currentSessionId());
+    } catch (RuntimeException auditFailure) {
+      // the login stands regardless
+      logger().warn("oauth2/login-audit-failed: LoginSucceeded could not be published ({})",
+          auditFailure.getClass().getName());
     }
   }
 

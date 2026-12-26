@@ -47,6 +47,9 @@ import eu.jsentinel.jcustos.session.JCustosVersionKey;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.JCustosVersionEnforcerListener;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
+import eu.jsentinel.jcustos.audit.LoginFailed;
+import eu.jsentinel.jcustos.audit.LoginSucceeded;
+import eu.jsentinel.jcustos.oauth2.FederatedLoginAudit;
 import eu.jsentinel.jcustos.test.FakeAuthenticationService;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
 import eu.jsentinel.jcustos.test.oidc.StubIdentityProvider;
@@ -138,6 +141,9 @@ class OAuth2CallbackSessionRotationTest {
     CallbackView.rotatedTo = null;
     CallbackView.tokensSeen = false;
     CallbackView.whileRotating = () -> { };
+    // SL183: an audit of its own per test, so that no refusal of an earlier test is held back
+    CallbackView.loginAudit = new FederatedLoginAudit(Duration.ofSeconds(1), 100,
+        Clock.systemUTC(), () -> audit);
 
     Routes routes = new Routes();
     routes.getRoutes().addAll(List.of(CallbackView.class, LandingView.class, ErrorLandingView.class));
@@ -192,6 +198,13 @@ class OAuth2CallbackSessionRotationTest {
 
     assertEquals(fixatedId, CallbackView.rotatedFrom, "the hook sees the retired id");
     assertEquals(currentId, CallbackView.rotatedTo, "the hook sees the surviving id");
+
+    // SL183 (decision SL183-D1): the federated login itself is audited, after the rotation
+    LoginSucceeded login = audit.single(LoginSucceeded.class);
+    assertEquals("alice", login.username());
+    assertEquals(SessionRef.of(currentId), login.sessionId(),
+        "the login names the reference of the rotated session, never the planted one");
+    assertTrue(audit.events().stream().noneMatch(LoginFailed.class::isInstance));
   }
 
   @Test
@@ -317,10 +330,13 @@ class OAuth2CallbackSessionRotationTest {
     assertEquals("alice", invalidated.subjectId());
     assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0),
         "the user lands on the error target, not in the application");
+    // SL183: the aborted login is a refused one
+    assertEquals(FederatedLoginAudit.REASON_ROTATION_FAILED, audit.single(LoginFailed.class).reason());
+    assertTrue(audit.events().stream().noneMatch(LoginSucceeded.class::isInstance));
   }
 
   @Test
-  @DisplayName("a failed callback neither binds a subject nor rotates")
+  @DisplayName("a failed callback neither binds a subject nor rotates; SL183: it is audited as LoginFailed")
   void failedCallback_changesNothing() {
     String before = session.getSession().getId();
 
@@ -328,7 +344,12 @@ class OAuth2CallbackSessionRotationTest {
 
     assertEquals(before, session.getSession().getId());
     assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty());
-    assertTrue(audit.events().isEmpty());
+    // SL183: up to 00.86.00 a refused callback left no event at all
+    assertEquals(1, audit.events().size(), audit.events().toString());
+    LoginFailed failed = audit.single(LoginFailed.class);
+    assertEquals(FederatedLoginAudit.REASON_STATE_INVALID, failed.reason());
+    assertEquals("", failed.username(), "a refused callback names no account");
+    assertFalse(audit.events().toString().contains("unknown-state"), "never the state value");
     assertNotNull(UI.getCurrent());
     assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
   }
@@ -350,6 +371,8 @@ class OAuth2CallbackSessionRotationTest {
     assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty());
     assertEquals(before, session.getSession().getId());
     assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+    assertEquals(FederatedLoginAudit.REASON_ISSUER_MISMATCH, audit.single(LoginFailed.class).reason(),
+        "SL183: a mix-up attempt is audited");
 
     // The state was not consumed: the response of the expected issuer completes the login.
     UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state
@@ -401,6 +424,9 @@ class OAuth2CallbackSessionRotationTest {
     assertFalse(CallbackView.tokensSeen, "the code must not be exchanged for a polluted callback");
     assertEquals(before, session.getSession().getId());
     assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0));
+    assertEquals(FederatedLoginAudit.REASON_CALLBACK_REFUSED, audit.single(LoginFailed.class).reason(),
+        "SL183: a polluted callback is audited");
+    assertFalse(audit.events().toString().contains(state), "never the state value");
 
     // The state is still there for the well-formed response.
     UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
@@ -430,6 +456,12 @@ class OAuth2CallbackSessionRotationTest {
     static boolean tokensSeen;
     /** SC020: runs inside the rotation, after the version was read at binding. */
     static Runnable whileRotating = () -> { };
+    /** SL183: the audit of this route, one per test. */
+    static FederatedLoginAudit loginAudit;
+
+    @Override protected FederatedLoginAudit federatedLoginAudit() {
+      return loginAudit;
+    }
 
     @Override protected AuthorizationCodeFlow flow() {
       return flow;

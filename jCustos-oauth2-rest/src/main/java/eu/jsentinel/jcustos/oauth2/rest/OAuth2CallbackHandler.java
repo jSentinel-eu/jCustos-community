@@ -46,10 +46,12 @@ import com.svenruppert.dependencies.core.net.HttpStatus;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.FederatedStepUpSubjectMismatch;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
+import eu.jsentinel.jcustos.audit.RateLimitedWarning;
 import eu.jsentinel.jcustos.audit.StepUpSatisfied;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
+import eu.jsentinel.jcustos.oauth2.FederatedLoginAudit;
 import eu.jsentinel.jcustos.oauth2.api.AuthorizationCodeFlow;
 import eu.jsentinel.jcustos.oauth2.api.CallbackResult;
 import eu.jsentinel.jcustos.oauth2.api.OAuth2Error;
@@ -58,14 +60,17 @@ import eu.jsentinel.jcustos.oidc.api.IdTokenExpectations;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidationError;
 import eu.jsentinel.jcustos.oidc.api.IdTokenValidator;
 import eu.jsentinel.jcustos.oidc.api.ValidatedIdToken;
+import eu.jsentinel.jcustos.rest.RestClientAddress;
 import eu.jsentinel.jcustos.rest.RestHandler;
 import eu.jsentinel.jcustos.rest.RestRequest;
 import eu.jsentinel.jcustos.rest.RestResponse;
 
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * The REST-side OAuth2 redirect-callback handler (V00.77). Reads {@code code} +
@@ -148,6 +153,22 @@ import java.util.Optional;
  * {@code oauth2/step-up-unaudited}. The handler cannot tell a step-up from a renewed sign-in of the
  * same subject, so every such callback is audited, also one that no {@code StepUpChallenged}
  * preceded; the proof is recorded either way, as with a local step-up.
+ *
+ * <p><strong>Audit of the federated login (SL183, CWE-778, since 00.87.00).</strong> Every refused
+ * callback is audited through {@link FederatedLoginAudit#shared()} as {@code LoginFailed} with the
+ * client address ({@link RestClientAddress#resolve(RestRequest)}) and a fixed reason code - never a
+ * value of the request: {@code oauth2/callback-refused} for refused parameters,
+ * {@code oauth2/binding-mismatch} for a callback without the binding cookie (also logged as a
+ * rate-limited WARN), {@code oauth2/state-invalid}, {@code oauth2/issuer-mismatch},
+ * {@code oauth2/authorization-denied} and {@code oauth2/token-endpoint} for the errors of the
+ * flow, and {@code oauth2/id-token-...} for a refused ID token. Refusals are throttled per reason
+ * and client address: one {@code LoginFailed} a second, the rest counted in one
+ * {@code RateLimitExceeded}. A completed login - also one with a validated ID token outside a
+ * step-up - is audited as {@code LoginSucceeded} with the account and session the
+ * {@link FederatedSession} names, or else the sink ({@link TokenSink#subjectId(RestRequest)},
+ * {@link ValidatedTokenSink#subjectId(RestRequest)}); without an account it is skipped and logged
+ * as {@code oauth2/login-unaudited}, at most once a minute (decision SL183-D1). Up to 00.86.00
+ * neither outcome left an event. The audit never changes the answer.
  */
 public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
 
@@ -161,6 +182,32 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   @FunctionalInterface
   public interface TokenSink {
     void accept(CallbackResult result, RestRequest request);
+
+    /**
+     * The local account the login of {@code request} signed in, for {@code LoginSucceeded};
+     * asked after {@link #accept(CallbackResult, RestRequest)} returned (SL183).
+     *
+     * @param request the callback request
+     * @return the subject id; empty by default, then the login is not audited
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    default Optional<String> subjectId(RestRequest request) {
+      return Optional.empty();
+    }
+
+    /**
+     * The session the login opened, for {@code LoginSucceeded}; reduced to its
+     * {@code SessionRef} there.
+     *
+     * @param request the callback request
+     * @return the session id; empty by default
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    default Optional<String> sessionId(RestRequest request) {
+      return Optional.empty();
+    }
   }
 
   /**
@@ -179,6 +226,33 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
      * @param request the callback request
      */
     void accept(CallbackResult result, ValidatedIdToken idToken, RestRequest request);
+
+    /**
+     * The local account the login of {@code request} signed in, for {@code LoginSucceeded};
+     * asked after {@code accept} returned, when the handler has no {@link FederatedSession} or it
+     * names no account (SL183).
+     *
+     * @param request the callback request
+     * @return the subject id; empty by default, then the login is not audited
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    default Optional<String> subjectId(RestRequest request) {
+      return Optional.empty();
+    }
+
+    /**
+     * The session the login opened, for {@code LoginSucceeded}; reduced to its
+     * {@code SessionRef} there.
+     *
+     * @param request the callback request
+     * @return the session id; empty by default
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    default Optional<String> sessionId(RestRequest request) {
+      return Optional.empty();
+    }
   }
 
   /**
@@ -243,6 +317,9 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   @ExperimentalJCustosApi
   public static final String FEDERATED_METHOD = "FEDERATED";
 
+  /** SL183: at most one WARN line of a kind per this interval. */
+  private static final Duration WARNING_INTERVAL = Duration.ofMinutes(1);
+
   /** B4: the outcome of the subject comparison of a callback. */
   private enum SubjectCheck {
     /** No session with a federated login: an ordinary login. */
@@ -258,6 +335,10 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
   private final CallbackStateBinding stateBinding;
   /** G17: the ID-token step of a validating handler; empty for a plain {@link TokenSink}. */
   private final Optional<IdTokenStep> idTokenStep;
+  /** SL183: the audit of refused callbacks and completed logins. */
+  private final FederatedLoginAudit audit = FederatedLoginAudit.shared();
+  private final RateLimitedWarning bindingMismatchWarning = new RateLimitedWarning(WARNING_INTERVAL);
+  private final RateLimitedWarning loginUnauditedWarning = new RateLimitedWarning(WARNING_INTERVAL);
 
   /**
    * The ID-token validation of a handler built by {@code validatingIdToken} or
@@ -478,6 +559,7 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
       String reason = callback.fold(ok -> "",
           e -> e instanceof OAuth2Error.StateInvalid invalid ? invalid.detail() : e.code());
       logger().debug("oauth2/callback-refused: {}", reason);
+      auditRefused(FederatedLoginAudit.REASON_CALLBACK_REFUSED, request);
       response.status(HttpStatus.BAD_REQUEST);
       response.body(INVALID_CALLBACK_BODY);
       return;
@@ -486,6 +568,11 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     // BL01 (CWE-352): reject an unbound callback BEFORE driving the flow — the
     // single-use state stays unconsumed, so the legitimate browser still wins.
     if (!stateBinding.matches(params.state(), request)) {
+      // SL183: a login-CSRF attempt, or a browser that lost its cookie - never silent
+      bindingMismatchWarning.occurred(count -> logger().warn("oauth2/binding-mismatch: a callback "
+          + "without the binding cookie of the browser that started the flow was refused "
+          + "({} so far)", count));
+      auditRefused(FederatedLoginAudit.REASON_BINDING_MISMATCH, request);
       response.status(HttpStatus.BAD_REQUEST);
       response.body(INVALID_CALLBACK_BODY);
       return;
@@ -499,10 +586,12 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
         return;
       }
       tokenSink.accept(outcome, request);
+      auditLogin(Optional.empty(), tokenSink::subjectId, tokenSink::sessionId, request);
       response.status(HttpStatus.NO_CONTENT);
       return;
     }
     OAuth2Error error = result.fold(ok -> (OAuth2Error) null, e -> e);
+    auditRefused(FederatedLoginAudit.reasonFor(error), request);
     response.status(statusFor(error));
     response.body(messageFor(error));
   }
@@ -517,13 +606,13 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
         IdTokenExpectations.forRequest(step.issuer(), step.audience(), outcome);
     Optional<String> idToken = outcome.tokens().idToken();
     if (idToken.isEmpty()) {
-      refuse(IdTokenValidationError.ID_TOKEN_MISSING, response);
+      refuse(IdTokenValidationError.ID_TOKEN_MISSING, request, response);
       return;
     }
     Result<ValidatedIdToken, IdTokenValidationError> validated =
         step.validator().validate(idToken.get(), expectations);
     if (validated.isFailure()) {
-      refuse(validated.fold(ok -> "", IdTokenValidationError::code), response);
+      refuse(validated.fold(ok -> "", IdTokenValidationError::code), request, response);
       return;
     }
     ValidatedIdToken token = validated.getOrThrow();
@@ -538,8 +627,58 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     step.sink().accept(outcome, token, request);
     if (check == SubjectCheck.SAME_SUBJECT) {
       auditStepUpSatisfied(step.session().orElseThrow(), outcome, request);
+    } else {
+      // SL183: an ordinary login; the step-up has its own record
+      auditLogin(step.session(), step.sink()::subjectId, step.sink()::sessionId, request);
     }
     response.status(HttpStatus.NO_CONTENT);
+  }
+
+  /** SL183: audits a refused callback, throttled per reason and client address. */
+  private void auditRefused(String reason, RestRequest request) {
+    try {
+      audit.callbackRefused(reason, RestClientAddress.resolve(request).orElse(null));
+    } catch (RuntimeException auditFailure) {
+      // the answer stands regardless
+      logger().warn("oauth2/login-audit-failed: the refused callback could not be audited ({})",
+          auditFailure.getClass().getName());
+    }
+  }
+
+  /**
+   * SL183 (decision SL183-D1): audits a completed login as {@code LoginSucceeded}. The account
+   * and session come from the {@link FederatedSession}, else from the sink, asked after the sink
+   * returned. Failure-isolated; skipped without an account.
+   */
+  private void auditLogin(Optional<FederatedSession> session,
+                          Function<RestRequest, Optional<String>> sinkSubject,
+                          Function<RestRequest, Optional<String>> sinkSession,
+                          RestRequest request) {
+    try {
+      Optional<String> subjectId = session
+          .flatMap(s -> Objects.requireNonNull(s.subjectId(request), "subjectId"))
+          .filter(id -> !id.isBlank());
+      Optional<String> sessionId;
+      if (subjectId.isPresent()) {
+        sessionId = Objects.requireNonNull(session.get().sessionId(request), "sessionId");
+      } else {
+        subjectId = Objects.requireNonNull(sinkSubject.apply(request), "subjectId")
+            .filter(id -> !id.isBlank());
+        sessionId = Objects.requireNonNull(sinkSession.apply(request), "sessionId");
+      }
+      if (subjectId.isEmpty()) {
+        loginUnauditedWarning.occurred(count -> logger().warn("oauth2/login-unaudited: neither "
+            + "the FederatedSession nor the sink names the account (subjectId); LoginSucceeded is "
+            + "not published ({} so far)", count));
+        return;
+      }
+      audit.loginSucceeded(subjectId.get(), RestClientAddress.resolve(request).orElse(null),
+          sessionId.orElse(null));
+    } catch (RuntimeException auditFailure) {
+      // the login stands regardless
+      logger().warn("oauth2/login-audit-failed: LoginSucceeded could not be published ({})",
+          auditFailure.getClass().getName());
+    }
   }
 
   /**
@@ -648,9 +787,10 @@ public final class OAuth2CallbackHandler implements RestHandler, HasLogger {
     }
   }
 
-  private void refuse(String code, RestResponse response) {
+  private void refuse(String code, RestRequest request, RestResponse response) {
     logger().warn("oauth2/id-token-refused: the ID token does not meet the expectations of the "
         + "request ({})", code);
+    auditRefused(FederatedLoginAudit.idTokenReason(code), request);
     response.status(HttpStatus.FORBIDDEN);
     response.body(LOGIN_REFUSED_BODY);
   }

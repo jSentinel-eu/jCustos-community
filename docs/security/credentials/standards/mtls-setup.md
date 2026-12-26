@@ -49,6 +49,14 @@ Constraints (FIPS profile — see [`fips-profile.md`](fips-profile.md)):
 - Key type **RSA-2048+** or **EC P-256**.
 - The keystore **must** contain a *key entry* under the configured alias —
   `MutualTls.sslContext` raises `oauth2/mtls-keystore-empty` otherwise.
+- **Only the entry under the configured alias is presented** (since 00.87.00, SL187).
+  A keystore may hold further key entries (for other authorisation servers, staging and
+  production, a server certificate); the handshake never sees them. An exportable key is
+  copied into an in-memory store holding this one entry; a key that cannot leave its
+  store (PKCS#11) is served through a key manager pinned to the alias. If neither is
+  possible, `MutualTls.sslContext` fails with `oauth2/mtls-alias-ambiguous` rather than
+  letting the TLS layer pick an entry. Up to 00.86.00 the default key manager chose among
+  all key entries the server's certificate request accepted.
 - The connection is **TLS 1.3 only**; the provider's mTLS endpoint must support it.
 
 ## `mtls_endpoint_aliases`
@@ -72,7 +80,8 @@ server is the resource server's responsibility.
 
 ## Checklist
 
-- [ ] Client `KeyStore` (PKCS#12) holds an RSA-2048+/P-256 key entry under the alias.
+- [ ] Client `KeyStore` (PKCS#12) holds an RSA-2048+/P-256 key entry under the alias;
+      only that entry is presented, other entries in the store are ignored.
 - [ ] Keystore password supplied out-of-band (never logged; `MutualTlsClientConfig`
       defensively copies and the SSLContext build zeroes its copy).
 - [ ] Provider token endpoint supports TLS 1.3 + client-cert auth.

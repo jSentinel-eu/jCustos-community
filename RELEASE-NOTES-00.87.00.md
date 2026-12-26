@@ -1175,6 +1175,49 @@ deploy.
 | `SecretBearingRecordToStringGuardTest` (core) | The OAuth2 and OIDC packages add `statekey`, `state`, `nonce`, `claims`, `username`, `sid` and `sessionstate`, the OAuth2 package also `oautherror` and `detail` (SL190), so a new record with such a component cannot keep the generated `toString()`. The module-local copies of the guard keep their lists until decision T4-D2 settles one shared list. |
 | Tests | The extended guard failed for all eleven records before the change. `OAuth2RecordToStringTest` (core) checks each description with synthetic values. Through the real clients: `HttpAuthorizationCodeFlow.startRequest` with a synthetic nonce gives an `AuthorizationRequest` whose `toString()` holds neither state nor nonce nor `code_challenge=`; an introspection against a loopback `HttpServer` holds neither user name nor client id nor `jti` (`OAuth2ForeignValueToStringTest`); a UserInfo fetch with synthetic `email`, `phone_number` and `birthdate` names the claims but holds none of their values (`HttpUserInfoClientTest`, `jCustos-identity-oidc`). |
 
+### Argon2id zeroes the UTF-8 copy of the password (SL031)
+
+| Area | Change |
+|---|---|
+| `Argon2idPasswordHashProvider` (`jCustos-crypto-bc`, CWE-226, CWE-316) | The provider encodes the password into a UTF-8 buffer it owns, hands it to `Argon2BytesGenerator.generateBytes(byte[], byte[])` and zeroes it in a `finally` after every derivation - on success, on a mismatch and when the generator refuses its parameters. Up to 00.86.00 the `char[]` went to Bouncy Castle's `PasswordConverter.UTF8`, which left an unzeroed copy of the plain-text password on the heap at every `hash()` and `verify()`. The new package-private `Argon2idPasswordEncoder` measures the exact length first, so no oversized buffer is allocated, and refuses an unpaired surrogate before any allocation, as Bouncy Castle did (`IllegalStateException` in `hash`, `ProviderError` in `verify`). The bytes are identical to the former converter's, so stored hashes stay valid; no migration. |
+| Tests | `Argon2idPasswordBufferTest` (9): three hashes produced by 00.86.00 (ASCII, umlauts with the euro sign, a surrogate pair) still verify and are reproduced bit for bit; 2000 random passwords encode exactly like `PasswordConverter.UTF8`; the owned buffer is all zeroes after `hash`, a matching and a mismatching `verify` and a generator refusal (`p = 0`); an unpaired surrogate is refused before any buffer is allocated. |
+
+### Federated logins, refused callbacks and back-channel logouts are audited (SL183, decisions SL183-D1 to D3)
+
+| Area | Change |
+|---|---|
+| `FederatedLoginAudit` (`jCustos-oauth2`, new, experimental, CWE-778, CWE-352) | The audit trail of the federated sign-in, shared by the adapters through `shared()`. A refused callback is a `LoginFailed` with an empty user name, the client address and a fixed reason (`oauth2/callback-refused`, `oauth2/binding-mismatch`, `oauth2/state-invalid`, `oauth2/issuer-mismatch`, `oauth2/authorization-denied`, `oauth2/token-endpoint`, `oauth2/id-token-<code>`, `oauth2/step-up-expired`, `oauth2/rotation-failed`) - never a value of the request. Refusals pass a `RefusalAuditThrottle` per reason and client address (one event a second, 10 000 keys): further refusals become one `RateLimitExceeded` with the scope `oauth2:<reason>` and the count, beyond the key bound one aggregate `oauth2:federated-refusals` (SL183-D2, option a: existing audit events, no new variant). A completed login is a `LoginSucceeded`; logout tokens are `AccessDenied` on `oidc/backchannel-logout` or one `SessionInvalidated` (`BackChannelLogout`) per ended session. A failing sink never changes an answer. |
+| `OAuth2CallbackHandler` (`jCustos-oauth2-rest`), behaviour change | Audits every refusal - repeated parameters, the missing binding cookie (now also a WARN `oauth2/binding-mismatch` at most once a minute, without values), every error of the flow, a refused ID token - and every completed login, also a validated login outside a step-up. The account and the session come from the `FederatedSession`, else from the new `default` methods `subjectId(RestRequest)` and `sessionId(RestRequest)` of `TokenSink` and `ValidatedTokenSink` (SL183-D1, option a); without an account the login is not audited and `oauth2/login-unaudited` is logged, at most once a minute. Up to 00.86.00 only the step-up was audited. |
+| `AbstractOAuth2CallbackView` (`jCustos-oauth2-vaadin`), behaviour change | Every forward to the error target is a `LoginFailed` with the reasons above; a completed login that is no step-up is a `LoginSucceeded` with the subject `onTokens` bound and the reference of the rotated session. New `protected federatedLoginAudit()` (experimental) to keep the counts of a route apart. |
+| `BackChannelLogoutReceiver` (`jCustos-identity-oidc`), behaviour change | Audits every accepted and refused token as above, logs `oidc/backchannel-logout-accepted` (INFO, number of sessions) and `oidc/backchannel-logout-rejected` (DEBUG, validator code); new constructor with a `FederatedLoginAudit`. Until now the class had neither a logger nor an audit call. |
+| `OAuth2StateInvalidEvent`, `IdTokenValidationFailedEvent`, `OidcLoginSucceededEvent` (`jCustos-events`) | Deprecated for removal (SL183-D3, option a): no component has ever published them, so listeners and metrics built on them never fired. The Javadoc names the audit events that replace them; the Javadoc of `MetricsEventBusListener` (Enterprise) no longer claims that a federated login reaches the bus as `LoginSucceededEvent`. |
+| Documentation | `docs/dx/5-minute-setup-oidc.md` (reasons, throttling, a sink naming the account, the back-channel events) and the audit review checklist (count federated logins apart; a rise of `oauth2/binding-mismatch` or `oauth2/issuer-mismatch` is an attack signal). |
+| Tests | `OAuth2CallbackHandlerAuditTest` (11; real `HttpAuthorizationCodeFlow`, `JdkInMemoryStateStore` and ID tokens of the loopback `StubIdentityProvider`, a loopback JDK `HttpServer` answering 500 as token endpoint): one `LoginFailed` each for a missing binding cookie (the state stays usable), a repeated state, a consumed state, a foreign `iss`, `error=access_denied`, a failing token endpoint and an ID token for another audience; a valid callback gives one `LoginSucceeded` with the account and `SessionRef.of(session)`; no event carries state, code, cookie or raw session id; 1000 refused callbacks give at most two events before the flush and account for all 1000 refusals after it. 10 of the 11 fail against the 00.86.00 handler. `OAuth2CallbackSessionRotationTest` (Vaadin) adds `LoginSucceeded` with the rotated session's reference and `LoginFailed` for an unknown state, a foreign issuer, a repeated state and a failed rotation (5 fail against the former view). `BackChannelLogoutAuditTest` (5; real RSA-signed logout tokens, `NimbusJwtValidator`, `InMemoryJtiStore`, `InMemorySessionRegistry`): two ended sessions give two `SessionInvalidated`, a refused and a replayed token one `AccessDenied` each, 200 forged tokens one `AccessDenied` plus one `RateLimitExceeded` counting 199, and a failing audit service changes no outcome. |
+
+### Front-channel logout: the documentation no longer calls the issuer check a protection (SL185)
+
+| Area | Change |
+|---|---|
+| `FrontChannelLogoutEndpoint` (`jCustos-identity-oidc`, CWE-306, CWE-352), Javadoc and behaviour change | The class Javadoc states that the endpoint is not authenticated, that `iss` is public and only discards requests for another OP, and that anybody who knows a `sid` can end the matching session; it recommends the back channel. A request without `sid` is now refused before the `SessionRegistry` is called (secure tightening; an own registry no longer sees `terminate(issuer, empty, empty)`). |
+| Correction of the 00.79.10 release notes | `RELEASE-NOTES-00.79.10.md` (lines 71-73) said that "a forged issuer is a silent no-op (an attacker cannot force-logout via a spoofed `iss`)". The issuer is not secret, so the comparison is no protection against a forced logout: it only filters requests meant for another OP. The file is left as released; this entry corrects it. |
+| Documentation | `docs/dx/5-minute-setup-oidc.md` and the `jcustos-vaadin-oidc-hardening` skill: prefer the back channel, the front-channel caveat. |
+| Tests | `LogoutHardeningTest.frontChannelWithoutSid`: a request with the trusted issuer and no `sid` ends neither of two registered sessions and never reaches the registry. |
+
+### The JWKS single flight is released after an `Error` (SL186)
+
+| Area | Change |
+|---|---|
+| `HttpJwksClient` (`jCustos-jwt`, CWE-400, CWE-460, CWE-833), behaviour change | The refresh leader frees the single-flight slot and completes the shared future in a `finally`, also when the fetch ends in an `Error` (an `OutOfMemoryError` while reading or parsing the body) or the clock throws; the waiting callers receive a failed `JwksRefreshResult`, the negative-cache window opens as after any failed refresh, and the leader rethrows the `Error`. Up to 00.86.00 a single such failure left the slot occupied for good: every later lookup that needed a refresh, and every operator call of `refreshOnce()`, waited until the process was restarted. A caller waiting on another caller's refresh waits at most the HTTP timeout plus five seconds, then counts it as failed and logs `jwks/refresh-wait-timeout`; an interrupt is restored. |
+| Tests | `HttpJwksClientSingleFlightTest` (5; JWKS on a loopback JDK `HttpServer`): a throwing clock, an `Error` in the fetch (the negative window holds, a refresh 31 s later succeeds, an operator refresh succeeds), 16 concurrent lookups share one fetch, and a follower gives up after the bounded wait. |
+
+### mTLS presents the configured alias only (SL187)
+
+| Area | Change |
+|---|---|
+| `MutualTls.sslContext` (`jCustos-oauth2`, CWE-287, CWE-684), behaviour change | The key managers are bound to the alias of `MutualTlsClientConfig`: an exportable entry is copied alone into an in-memory PKCS#12 store, any other key store is wrapped in a key manager that offers only that alias (server-side methods return `null`). If neither works the call fails with `IllegalStateException` `oauth2/mtls-alias-ambiguous`. Up to 00.86.00 the alias was only checked to exist; with several key entries the JDK key manager chose by the server's CA list and could present another client's certificate. The caller's key store is not modified; the password copy is zeroed. |
+| Documentation | `MutualTls` and `MutualTlsClientConfig` Javadoc, `mtls-setup.md` (constraint and checklist), `fips-profile.md` (a non-exportable HSM key uses the alias-pinned key manager). |
+| Tests | `MutualTlsTest` (8; generated PKCS#12 store with two client entries, TLS handshake on loopback): the configured alias is presented even when the server trusts both, there is no fallback to the other entry when the server trusts only that one, and the caller's key store keeps both entries. The first two fail against the 00.86.00 code. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1296,6 +1339,9 @@ maintainer's confirmation:
 | SL007-D1 (`cc2b4a71`) | Where and how far are over-long audit fields bounded? | (a) In the constructors of the records a client fills and, as a fallback, in `LoggingAuditSink`; one bound of 1024 characters with a length marker |
 | SL008-D1 (`9d86e7a5`) | How does the ring buffer protect administrative events, and how strict is `audit/volatile-only`? | (a) A separate buffer for administrative changes without `SessionInvalidated`, 256 slots by default, merged in arrival order; `audit/volatile-only` WARNING in PRODUCTION, ERROR in STRICT |
 | SL184-D1 (`738e007b`) | Is the bound of the clock-skew leeway enforced in the constructor of `ClockSkewPolicy` or only reported by the DX bootstrap? | (a) In the constructor, at most 5 minutes; `.clockSkew(...)` refuses beyond it at configuration time; `IdTokenExpectations` and the DPoP window are bounded as well |
+| SL183-D1 (`e11fe347`) | Where does the REST callback take the account and session of `LoginSucceeded` from? | (a) The `FederatedSession` first, else new `default` methods `subjectId`/`sessionId` of the sinks; without an account no event, a rate-limited WARN `oauth2/login-unaudited` |
+| SL183-D2 (`02c46908`) | Which events record refused callbacks and back-channel logouts, and how is a flood bounded? | (a) Existing audit events (`LoginFailed`, `RateLimitExceeded`, `AccessDenied`, `SessionInvalidated`), throttled per reason and client address with `RefusalAuditThrottle` (1 s, 10 000 keys) |
+| SL183-D3 (`eb3fd278`) | What happens to the three event types no component publishes? | (a) Deprecated for removal, Javadoc names the audit events that replace them; the Enterprise metrics Javadoc corrected |
 
 ## Upgrading
 
@@ -2286,3 +2332,26 @@ deploying, check:
   variants print masked descriptions. Accessors and components are unchanged; tests or log
   parsers that compared the former text must be adapted, and diagnostics that need a claim value
   read it through the accessor.
+- **Argon2id zeroes its password copy (SL031).** No action: stored hashes verify unchanged.
+- **Federated logins and refused callbacks appear in the audit (SL183, decisions SL183-D1 to
+  D3), behaviour change.** The OAuth2 callbacks (REST and Vaadin) publish `LoginFailed` (user name
+  empty, reason `oauth2/...`), `RateLimitExceeded` (scope `oauth2:...`) and `LoginSucceeded`;
+  the Back-Channel Logout receiver publishes `AccessDenied` (route `oidc/backchannel-logout`) and
+  `SessionInvalidated` (`BackChannelLogout`). Alerting and login-failure baselines that count
+  `LoginFailed` now include federated refusals - filter by the `oauth2/` reason if they must stay
+  apart. Over REST, implement `subjectId(RestRequest)` (and `sessionId`) in your sink or
+  `FederatedSession`, or the login is not audited and `oauth2/login-unaudited` is logged. Code
+  that asserted an empty audit after a refused Vaadin callback sees one `LoginFailed`.
+  `OAuth2StateInvalidEvent`, `IdTokenValidationFailedEvent` and `OidcLoginSucceededEvent` are
+  deprecated for removal; they were never published, so move listeners to the audit events.
+- **Front-channel logout without `sid` is refused (SL185), behaviour change.** It no longer
+  reaches `SessionRegistry.terminate`. Prefer the back channel: a front-channel `sid` is enough
+  to end a session.
+- **JWKS refresh after an `Error` (SL186).** No action. A key lookup that waits on another
+  caller's refresh now gives up after the HTTP timeout plus five seconds instead of waiting
+  indefinitely.
+- **mTLS presents only the configured alias (SL187), behaviour change, fail closed.** With
+  several key entries in the store, `MutualTls.sslContext` presents the entry named in
+  `MutualTlsClientConfig` and never another one; a configuration that relied on the JDK picking
+  a different entry now fails the handshake - name the right alias. A store whose key is neither
+  exportable nor usable through the key manager raises `oauth2/mtls-alias-ambiguous`.

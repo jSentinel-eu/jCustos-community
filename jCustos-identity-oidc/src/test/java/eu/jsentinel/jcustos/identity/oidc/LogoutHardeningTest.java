@@ -490,4 +490,40 @@ class LogoutHardeningTest {
     assertEquals(Set.of(), endpoint.logout("https://evil.example.com", Optional.of("sess-9")));
     assertEquals(Set.of("rp-session-fc"), endpoint.logout(ISSUER, Optional.of("sess-9")));
   }
+
+  @Test
+  @DisplayName("SL185: front-channel logout without sid terminates nothing and never asks the registry")
+  void frontChannelWithoutSid() {
+    InMemorySessionRegistry registry = new InMemorySessionRegistry();
+    registry.register(ISSUER, "alice", Optional.of("sess-1"), "rp-alice");
+    registry.register(ISSUER, "bob", Optional.of("sess-2"), "rp-bob");
+    FrontChannelLogoutEndpoint endpoint = new FrontChannelLogoutEndpoint(ISSUER, registry);
+
+    assertEquals(Set.of(), endpoint.logout(ISSUER, Optional.empty()));
+    assertEquals(Set.of("rp-alice"), registry.terminate(ISSUER, Optional.empty(), Optional.of("sess-1")),
+        "alice's session survived the sid-less request");
+    assertEquals(Set.of("rp-bob"), registry.terminate(ISSUER, Optional.of("bob"), Optional.empty()),
+        "bob's session survived the sid-less request");
+
+    // an own registry that reads (empty subject, empty sid) as "everything" is never reached
+    java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+    eu.jsentinel.jcustos.oidc.api.SessionRegistry everything = new eu.jsentinel.jcustos.oidc.api.SessionRegistry() {
+      @Override
+      public void register(String issuer, String subject, Optional<String> sid, String sessionId) {
+      }
+
+      @Override
+      public Set<String> terminate(String issuer, Optional<String> subject, Optional<String> sid) {
+        calls.incrementAndGet();
+        return Set.of("every-session");
+      }
+
+      @Override
+      public void unregister(String sessionId) {
+      }
+    };
+    assertEquals(Set.of(), new FrontChannelLogoutEndpoint(ISSUER, everything)
+        .logout(ISSUER, Optional.empty()));
+    assertEquals(0, calls.get());
+  }
 }

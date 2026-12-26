@@ -44,16 +44,27 @@ package eu.jsentinel.jcustos.oauth2;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.net.EndpointSecurity;
 
+import java.net.Socket;
 import java.net.URI;
+import java.security.GeneralSecurityException;
+import java.security.Key;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedKeyManager;
 
 /**
  * Builds a TLS-1.3 {@link SSLContext} that presents a client certificate for OAuth2
@@ -66,6 +77,16 @@ import javax.net.ssl.TrustManagerFactory;
  * TLS 1.3 is negotiated, but an {@code SSLContext} alone does not disable a 1.2 fallback —
  * to forbid downgrade entirely, pin {@code SSLParameters.setProtocols("TLSv1.3")} on the
  * {@code HttpClient} ({@code .sslParameters(...)}) / socket. See {@code mtls-setup.md}.
+ *
+ * <p><strong>Only the configured alias is presented (SL187, since 00.87.00):</strong> the
+ * context offers the TLS layer the key entry under {@link MutualTlsClientConfig#alias()} and
+ * nothing else, however many key entries the keystore holds. An exportable key is copied with
+ * its certificate chain into an in-memory PKCS#12 store that holds this one entry; a key that
+ * cannot leave its store (a PKCS#11 token) is served through a key manager pinned to the alias.
+ * Where neither is possible the build fails with {@code oauth2/mtls-alias-ambiguous} instead of
+ * letting JSSE pick an entry. Up to 00.86.00 the alias was only checked for existence and the
+ * default key manager chose among all key entries the server's certificate request accepted, so
+ * a different certificate than the configured one could be presented.
  *
  * @since 00.79.20
  */
@@ -85,25 +106,147 @@ public final class MutualTls {
    * {@code trustStore} (or the JVM default when {@code null}). Pin {@code enabledProtocols}
    * to {@code TLSv1.3} on the socket / {@code HttpClient} to forbid a 1.2 downgrade.
    *
+   * <p>Only the key entry under {@code config.alias()} is ever presented (SL187); the other
+   * entries of the keystore are invisible to the handshake.</p>
+   *
    * @throws IllegalStateException if the keystore holds no key entry under the alias
-   *                               ({@code oauth2/mtls-keystore-empty})
+   *                               ({@code oauth2/mtls-keystore-empty}), or if the entry can be
+   *                               neither copied nor pinned ({@code oauth2/mtls-alias-ambiguous})
    */
   public static SSLContext sslContext(MutualTlsClientConfig config, KeyStore trustStore) {
     Objects.requireNonNull(config, "config");
     requireKeyEntry(config);
     char[] password = config.password();
     try {
-      KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-      kmf.init(config.keyStore(), password);
+      KeyManager[] keyManagers = aliasOnlyKeyManagers(config, password);
       TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
       tmf.init(trustStore); // null → JVM default trust store
       SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-      ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+      ctx.init(keyManagers, tmf.getTrustManagers(), null);
       return ctx;
+    } catch (IllegalStateException e) {
+      throw e;
     } catch (Exception e) {
       throw new IllegalStateException("failed to build mTLS SSLContext", e);
     } finally {
-      java.util.Arrays.fill(password, '\0');
+      Arrays.fill(password, '\0');
+    }
+  }
+
+  /**
+   * SL187 (CWE-684): key managers that can present the entry under the configured alias only -
+   * from a single-entry copy of the keystore where the key is exportable, else from a key manager
+   * pinned to the alias.
+   */
+  private static KeyManager[] aliasOnlyKeyManagers(MutualTlsClientConfig config, char[] password)
+      throws GeneralSecurityException, java.io.IOException {
+    String alias = config.alias();
+    KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    Optional<KeyStore> single = singleEntryCopy(config.keyStore(), alias, password);
+    if (single.isPresent()) {
+      kmf.init(single.get(), password);
+      return kmf.getKeyManagers();
+    }
+    kmf.init(config.keyStore(), password);
+    for (KeyManager km : kmf.getKeyManagers()) {
+      if (km instanceof X509ExtendedKeyManager x509 && x509.getPrivateKey(alias) != null) {
+        return new KeyManager[] {new AliasPinnedKeyManager(x509, alias)};
+      }
+    }
+    throw new IllegalStateException("oauth2/mtls-alias-ambiguous: the key entry under alias '"
+        + alias + "' can be neither copied nor pinned; refusing to let the TLS layer choose");
+  }
+
+  /**
+   * Copies the entry under {@code alias} into an in-memory PKCS#12 store holding nothing else;
+   * empty when the key does not leave its store (no encoded form, as on a PKCS#11 token).
+   */
+  private static Optional<KeyStore> singleEntryCopy(KeyStore source, String alias, char[] password)
+      throws GeneralSecurityException, java.io.IOException {
+    Key key = source.getKey(alias, password);
+    Certificate[] chain = source.getCertificateChain(alias);
+    if (!(key instanceof PrivateKey privateKey) || privateKey.getEncoded() == null
+        || chain == null || chain.length == 0) {
+      return Optional.empty();
+    }
+    KeyStore copy = KeyStore.getInstance("PKCS12");
+    copy.load(null, null);
+    try {
+      copy.setKeyEntry(alias, privateKey, password, chain);
+    } catch (KeyStoreException notExportable) {
+      return Optional.empty();
+    }
+    return Optional.of(copy);
+  }
+
+  /**
+   * SL187: a client key manager that knows exactly one alias. It never serves as a server key
+   * manager.
+   */
+  private static final class AliasPinnedKeyManager extends X509ExtendedKeyManager {
+    private final X509ExtendedKeyManager delegate;
+    private final String alias;
+
+    AliasPinnedKeyManager(X509ExtendedKeyManager delegate, String alias) {
+      this.delegate = delegate;
+      this.alias = alias;
+    }
+
+    private boolean offers(String keyType) {
+      PrivateKey key = delegate.getPrivateKey(alias);
+      return key != null && keyType != null && keyType.equals(key.getAlgorithm());
+    }
+
+    private String choose(String[] keyTypes) {
+      if (keyTypes == null) {
+        return null;
+      }
+      for (String keyType : keyTypes) {
+        if (offers(keyType)) {
+          return alias;
+        }
+      }
+      return null;
+    }
+
+    @Override
+    public String[] getClientAliases(String keyType, Principal[] issuers) {
+      return offers(keyType) ? new String[] {alias} : null;
+    }
+
+    @Override
+    public String chooseClientAlias(String[] keyTypes, Principal[] issuers, Socket socket) {
+      return choose(keyTypes);
+    }
+
+    @Override
+    public String chooseEngineClientAlias(String[] keyTypes, Principal[] issuers, SSLEngine engine) {
+      return choose(keyTypes);
+    }
+
+    @Override
+    public String[] getServerAliases(String keyType, Principal[] issuers) {
+      return null;
+    }
+
+    @Override
+    public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
+      return null;
+    }
+
+    @Override
+    public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
+      return null;
+    }
+
+    @Override
+    public X509Certificate[] getCertificateChain(String requested) {
+      return alias.equals(requested) ? delegate.getCertificateChain(alias) : null;
+    }
+
+    @Override
+    public PrivateKey getPrivateKey(String requested) {
+      return alias.equals(requested) ? delegate.getPrivateKey(alias) : null;
     }
   }
 
