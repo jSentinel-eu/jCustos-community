@@ -40,7 +40,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * SL052 (CWE-117): a source guard over the package {@code eu.jsentinel.jcustos.credential}.
+ * SL052 (CWE-117): a source guard over the package {@code eu.jsentinel.jcustos.credential}, and
+ * since SL019 over {@code eu.jsentinel.jcustos.authentication} as well.
  * Inside a {@code logger().…(…)} call, the text of a caught exception -
  * {@code failure.toString()}, {@code failure.getMessage()} - must not be passed raw; it goes
  * through {@code LogFieldScrubber.scrubCause(failure)} instead. The message of an exception
@@ -56,18 +57,31 @@ class CredentialLogArgumentsGuardTest {
 
   private static final Path CREDENTIAL_SOURCES =
       Path.of("src", "main", "java", "eu", "jsentinel", "jcustos", "credential");
+  /** SL019 (CWE-117): the remember-me, token and TOTP services are held to the same rule. */
+  private static final Path AUTHENTICATION_SOURCES =
+      Path.of("src", "main", "java", "eu", "jsentinel", "jcustos", "authentication");
   private static final Pattern CATCH_PARAMETER =
       Pattern.compile("catch\\s*\\(\\s*(?:final\\s+)?[\\w.|\\s]+?\\s+(\\w+)\\s*\\)");
   private static final Pattern LOG_CALL =
-      Pattern.compile("logger\\(\\)\\s*\\.\\s*(?:trace|debug|info|warn|error)\\s*\\(");
+      Pattern.compile("(?:logger|staticLogger)\\(\\)\\s*\\.\\s*(?:trace|debug|info|warn|error)\\s*\\(");
 
   @Test
   @DisplayName("every log call of the credential package scrubs the exception text it reports")
   void noRawExceptionTextInLogCalls() throws IOException {
-    assertTrue(Files.isDirectory(CREDENTIAL_SOURCES),
+    assertNoViolations(CREDENTIAL_SOURCES);
+  }
+
+  @Test
+  @DisplayName("SL019: every log call of the authentication package scrubs the exception text it reports")
+  void noRawExceptionTextInAuthenticationLogCalls() throws IOException {
+    assertNoViolations(AUTHENTICATION_SOURCES);
+  }
+
+  private static void assertNoViolations(Path sources) throws IOException {
+    assertTrue(Files.isDirectory(sources),
         "the guard runs in the module directory of jCustos-core");
     List<String> violations = new ArrayList<>();
-    try (Stream<Path> files = Files.walk(CREDENTIAL_SOURCES)) {
+    try (Stream<Path> files = Files.walk(sources)) {
       for (Path file : files.filter(p -> p.toString().endsWith(".java")).toList()) {
         violations.addAll(violationsIn(file, Files.readString(file)));
       }

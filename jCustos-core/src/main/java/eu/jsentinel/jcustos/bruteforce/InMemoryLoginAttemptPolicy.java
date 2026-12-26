@@ -19,8 +19,9 @@ package eu.jsentinel.jcustos.bruteforce;
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.BruteForceLimitReached;
-import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.LoginFailed;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
@@ -162,6 +163,19 @@ import java.util.function.Predicate;
  *       {@link #credentialCheckGate() gate} defers attempts - at most one a
  *       second, with the number of deferrals in {@code eventsInWindow}
  *       (exit review RF11)</li>
+ *   <li>since 00.87.00 (SL018, CWE-778), {@link eu.jsentinel.jcustos.audit.RateLimitExceeded}
+ *       for the attempts {@link #beforeAttempt} refuses - with the scope
+ *       {@link LoginAttemptPolicy#AUDIT_SCOPE_LOCKOUT} for a lockout or a threshold used up by
+ *       attempts in flight (subject: the canonical user name, the address bucket of an address
+ *       lockout, or the client address of an attempt without a user name), with
+ *       {@link LoginAttemptPolicy#AUDIT_SCOPE_CAPACITY} for a new key refused because the tables
+ *       are full - and, with {@link LoginAttemptPolicy#AUDIT_SCOPE_FAILURE_NOT_RECORDED}, for a
+ *       failure that found no room. At most one event per key and second, with the number of
+ *       refusals in {@code eventsInWindow}; held-back counts are published by the key's next
+ *       refusal, by the sweep of a later {@link #beforeAttempt} at most once a second, and by
+ *       {@link #flushRefusalAudit()}. Until 00.87.00 a refused attempt left no audit event, so
+ *       an attack that went on during a lockout, and a throttle that refused every new account
+ *       because it was full, were invisible to audit consumers.</li>
  * </ul>
  *
  * <p>Audit-sink failures never break the security flow that emitted them.
@@ -254,6 +268,10 @@ public final class InMemoryLoginAttemptPolicy
   private long unrecordedFailures;
   /** Whether {@code bruteforce/unattributable-attempt} was logged (SL010). */
   private final AtomicBoolean unattributableWarned = new AtomicBoolean();
+  /** SL018 (CWE-778): the bundled audit of refused attempts and of failures not counted. */
+  private final LoginRefusalAudit refusalAudit;
+  /** Whether the last {@link #reserve} refused for capacity; guarded by {@link #monitor}. */
+  private boolean lastRefusalWasCapacity;
 
   /**
    * The sign-in path {@link SignInPathPolicies} bound this policy to (00.86.00, WebAuthn-6), or
@@ -370,6 +388,8 @@ public final class InMemoryLoginAttemptPolicy
     this.byUsername = new BoundedAttemptTable<>(maxEntries, null);
     this.byAddress = addressConfig == null ? null : new BoundedAttemptTable<>(maxEntries, null);
     this.gate = CredentialCheckGate.of(limits, clock, auditService);
+    this.refusalAudit = new LoginRefusalAudit(auditService, config.failureThreshold(),
+        config.window());
   }
 
   /**
@@ -450,6 +470,8 @@ public final class InMemoryLoginAttemptPolicy
 
     boolean capacityExhausted = false;
     LoginAttemptDecision decision;
+    // SL018 (CWE-778): what the refusal is audited under; published after the monitor is left
+    LoginRefusalAudit.Key refusal = null;
     synchronized (monitor) {
       State combined = byCombinedKey.get(combinedKey, now);
       State user = usernameKey == null ? null : byUsername.get(usernameKey, now);
@@ -460,44 +482,15 @@ public final class InMemoryLoginAttemptPolicy
       // reservation below, so concurrent logins behind one NAT address do not throttle each other.
       Optional<LoginAttemptDecision> locked = firstLockout(now, combined, user, address);
       if (locked.isPresent()) {
-        return locked.get();
-      }
-
-      // JS-SEC-123 (CWE-367): the check and the reservation are one step. Requests that arrive
-      // together see each other's attempts in flight instead of all reading "below threshold".
-      combined = prepare(combined, now, config);
-      user = usernameKey == null ? null : prepare(user, now, config);
-      Optional<LoginAttemptDecision> saturated = saturation(combined, now, config);
-      if (saturated.isEmpty() && user != null) {
-        saturated = saturation(user, now, config);
-      }
-      if (saturated.isPresent()) {
-        return saturated.get();
-      }
-
-      Instant reservedUntil = plus(now, ATTEMPT_RESERVATION_TTL);
-      if (address == null && addressKey != null && !byAddress.hasRoomFor(addressKey, now)) {
-        // JS-SEC-122 (CWE-770): the address map is full of live address lockouts; a new address
-        // is refused, as a new account is, instead of evicting one of them or going uncounted.
-        decision = capacityRefusal(byAddress, now);
-        capacityExhausted = true;
+        decision = locked.get();
+        refusal = lockedState(now, combined, user) != null
+            ? accountRefusal(combinedKey)
+            : addressRefusal(addressKey);
       } else {
-        combined.reserve(reservedUntil);
-        if (!store(byCombinedKey, combinedKey, combined, now, config)) {
-          decision = capacityRefusal(byCombinedKey, now);
-          capacityExhausted = true;
-        } else if (user == null) {
-          decision = LoginAttemptDecision.allowed();
-        } else {
-          user.reserve(reservedUntil);
-          if (!store(byUsername, usernameKey, user, now, config)) {
-            combined.release(now);
-            store(byCombinedKey, combinedKey, combined, now, config);
-            decision = capacityRefusal(byUsername, now);
-            capacityExhausted = true;
-          } else {
-            decision = LoginAttemptDecision.allowed();
-          }
+        decision = reserve(combinedKey, usernameKey, addressKey, combined, user, address, now);
+        if (decision instanceof LoginAttemptDecision.LockedOut) {
+          capacityExhausted = lastRefusalWasCapacity;
+          refusal = capacityExhausted ? capacityRefusalKey() : accountRefusal(combinedKey);
         }
       }
       if (capacityExhausted) {
@@ -510,7 +503,112 @@ public final class InMemoryLoginAttemptPolicy
           + "attempt in flight; attempts on further keys are denied until the first lockout ends.",
           maxEntries);
     }
+    if (refusal != null) {
+      refusalAudit.refused(refusal, now);
+    }
+    refusalAudit.sweepIfDue(now);
     return decision;
+  }
+
+  /**
+   * Caller holds the monitor. The saturation check and the reservation of an attempt that no
+   * lockout refused; sets {@link #lastRefusalWasCapacity} when the answer is a capacity refusal.
+   */
+  private LoginAttemptDecision reserve(CombinedKey combinedKey, AccountKey usernameKey,
+                                       String addressKey, State combined, State user,
+                                       State address, Instant now) {
+    lastRefusalWasCapacity = false;
+    // JS-SEC-123 (CWE-367): the check and the reservation are one step. Requests that arrive
+    // together see each other's attempts in flight instead of all reading "below threshold".
+    combined = prepare(combined, now, config);
+    user = usernameKey == null ? null : prepare(user, now, config);
+    Optional<LoginAttemptDecision> saturated = saturation(combined, now, config);
+    if (saturated.isEmpty() && user != null) {
+      saturated = saturation(user, now, config);
+    }
+    if (saturated.isPresent()) {
+      return saturated.get();
+    }
+
+    Instant reservedUntil = plus(now, ATTEMPT_RESERVATION_TTL);
+    if (address == null && addressKey != null && !byAddress.hasRoomFor(addressKey, now)) {
+      // JS-SEC-122 (CWE-770): the address map is full of live address lockouts; a new address
+      // is refused, as a new account is, instead of evicting one of them or going uncounted.
+      lastRefusalWasCapacity = true;
+      return capacityRefusal(byAddress, now);
+    }
+    combined.reserve(reservedUntil);
+    if (!store(byCombinedKey, combinedKey, combined, now, config)) {
+      lastRefusalWasCapacity = true;
+      return capacityRefusal(byCombinedKey, now);
+    }
+    if (user == null) {
+      return LoginAttemptDecision.allowed();
+    }
+    user.reserve(reservedUntil);
+    if (!store(byUsername, usernameKey, user, now, config)) {
+      combined.release(now);
+      store(byCombinedKey, combinedKey, combined, now, config);
+      lastRefusalWasCapacity = true;
+      return capacityRefusal(byUsername, now);
+    }
+    return LoginAttemptDecision.allowed();
+  }
+
+  /** @return the first of the account states that is locked, or {@code null} */
+  private static State lockedState(Instant now, State combined, State user) {
+    if (combined != null && combined.isLocked(now)) {
+      return combined;
+    }
+    return user != null && user.isLocked(now) ? user : null;
+  }
+
+  /**
+   * SL018: the key a refusal of the account counters is audited under - the canonical user name,
+   * or, for an attempt without one (SL010), the client address of the (empty name, address) pair.
+   */
+  private LoginRefusalAudit.Key accountRefusal(CombinedKey combinedKey) {
+    String subject = combinedKey.username().isEmpty()
+        ? combinedKey.clientAddress()
+        : combinedKey.username();
+    return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_LOCKOUT,
+        combinedKey.tenant(), subject, config.failureThreshold(), config.window());
+  }
+
+  /** SL018: the key a refusal of the address counter is audited under - the address bucket. */
+  private LoginRefusalAudit.Key addressRefusal(String addressKey) {
+    return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_LOCKOUT, DEFAULT_TENANT_KEY,
+        addressKey, addressConfig.failureThreshold(), addressConfig.window());
+  }
+
+  /** SL018: the one key the capacity refusals of this policy are audited under. */
+  private LoginRefusalAudit.Key capacityRefusalKey() {
+    return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_CAPACITY, "", "", maxEntries,
+        RefusalAuditThrottle.INTERVAL);
+  }
+
+  /** SL018: the one key the failures this policy could not count are audited under. */
+  private LoginRefusalAudit.Key unrecordedFailureKey() {
+    return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_FAILURE_NOT_RECORDED, "", "",
+        maxEntries, RefusalAuditThrottle.INTERVAL);
+  }
+
+  /**
+   * Publishes every refusal count still held back (SL018), due or not - call it when the policy
+   * is shut down, since the counts live in memory. Held-back counts are otherwise published by
+   * the next refusal of their key or by the sweep of a later {@link #beforeAttempt} call.
+   *
+   * @return the number of audit events published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int flushRefusalAudit() {
+    return refusalAudit.flushAll(Instant.now(clock));
+  }
+
+  /** Package-visible for tests: refusals counted but not yet published (SL018). */
+  long pendingRefusalAudit() {
+    return refusalAudit.pendingRefusals();
   }
 
   @Override
@@ -617,6 +715,7 @@ public final class InMemoryLoginAttemptPolicy
     Instant addressLockedUntil = null;
     int addressFailures = 0;
     boolean unrecordedWarningDue = false;
+    boolean unrecorded = false;
     long unrecordedSoFar = 0;
     synchronized (monitor) {
       State combined = recordOn(byCombinedKey, combinedKey, now, config);
@@ -636,6 +735,7 @@ public final class InMemoryLoginAttemptPolicy
       }
       if (combined.unrecorded || (user != null && user.unrecorded)
           || (address != null && address.unrecorded)) {
+        unrecorded = true;
         unrecordedFailures++;
         unrecordedSoFar = unrecordedFailures;
         unrecordedWarningDue = unrecordedWarningDue(now);
@@ -646,6 +746,10 @@ public final class InMemoryLoginAttemptPolicy
       logger().warn("bruteforce/failure-not-recorded: a failed login arrived after its reservation"
           + " had lapsed and the {} tracked login keys were all locked or in flight; the failure"
           + " was not counted ({} so far).", maxEntries, unrecordedSoFar);
+    }
+    if (unrecorded) {
+      // SL018 (CWE-778): the audit trail learns of it too, bundled once a second
+      refusalAudit.refused(unrecordedFailureKey(), now);
     }
 
     LoginFailureAudit.publish(auditService, Instant.now(clock), context, reason);

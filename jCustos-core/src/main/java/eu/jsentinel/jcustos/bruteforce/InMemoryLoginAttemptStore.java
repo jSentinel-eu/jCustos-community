@@ -17,6 +17,8 @@
 package eu.jsentinel.jcustos.bruteforce;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.RefusalAuditThrottle;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.util.BoundedAttemptTable;
@@ -75,7 +77,10 @@ import static java.util.Objects.requireNonNull;
  * for one either. Such a failure is not counted against the key - the bound
  * holds and no lockout is evicted for it - but it is counted and logged as
  * {@code bruteforce/failure-not-recorded}, at most once a minute (JS-SEC-122,
- * CWE-770); until 00.84.00 it was lost without a trace. The status
+ * CWE-770); until 00.84.00 it was lost without a trace. Since 00.87.00 (SL018, CWE-778) it is
+ * also audited as {@link eu.jsentinel.jcustos.audit.RateLimitExceeded} with the scope
+ * {@link LoginAttemptPolicy#AUDIT_SCOPE_FAILURE_NOT_RECORDED}, at most one event a second with
+ * the number of such failures. The status
  * {@link #completeFailure} returns is the one the failure would have caused.
  *
  * <p>The older {@link #recordFailure}/{@link #failureCount}/
@@ -108,6 +113,9 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
   /** When the last {@code bruteforce/failure-not-recorded} line was logged; guarded by the monitor. */
   private Instant lastUnrecordedWarning;
   private final BoundedAttemptTable<LoginAttemptKey, Ledger> table;
+  private final int maxEntries;
+  /** SL018 (CWE-778): the bundled audit of the failures that found no room. */
+  private final LoginRefusalAudit refusalAudit;
   /** The limits of the first atomic operation on an account key; applied to entries that carry none. */
   private AttemptLimits knownLimits;
   /** The same for address keys (JS-SEC-062), which a policy counts with limits of their own. */
@@ -140,7 +148,25 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
    * @since 00.84.00
    */
   public InMemoryLoginAttemptStore(int maxEntries, Consumer<LoginAttemptKey> removalListener) {
+    this(maxEntries, removalListener, null);
+  }
+
+  /**
+   * As {@link #InMemoryLoginAttemptStore(int, Consumer)}, with the audit service the failures
+   * that find no room are audited through (SL018, scope
+   * {@link LoginAttemptPolicy#AUDIT_SCOPE_FAILURE_NOT_RECORDED}).
+   *
+   * @param maxEntries      key cap
+   * @param removalListener receives every removed key; may be {@code null}
+   * @param auditService    audit sink, or {@code null} to resolve the registered one on each event
+   * @since 00.87.00
+   */
+  public InMemoryLoginAttemptStore(int maxEntries, Consumer<LoginAttemptKey> removalListener,
+                                   JCustosAuditService auditService) {
     this.table = new BoundedAttemptTable<>(maxEntries, removalListener);
+    this.maxEntries = maxEntries;
+    this.refusalAudit = new LoginRefusalAudit(auditService, CapacityBound.requirePositiveCapacity(
+        maxEntries), RefusalAuditThrottle.INTERVAL);
   }
 
   /** Package-visible for tests: number of tracked ledger keys (JS-SEC-048 / JS-SEC-122 bound). */
@@ -240,6 +266,8 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     requireNonNull(key, "key must not be null");
     requireNonNull(now, "now must not be null");
     requireNonNull(limits, "limits must not be null");
+    boolean unrecorded;
+    AttemptStatus status;
     synchronized (monitor) {
       adopt(key, limits, now);
       Ledger ledger = table.get(key, now);
@@ -255,14 +283,19 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
       ledger.count++;
       ledger.lastFailureAt = now;
       ledger.limits = limits;
-      if (!store(key, ledger, now)) {
+      unrecorded = !store(key, ledger, now);
+      if (unrecorded) {
         failureNotRecorded(now);
       }
       Instant lockedUntil = lockedUntil(ledger, limits);
-      return lockedUntil == null
+      status = lockedUntil == null
           ? AttemptStatus.open(ledger.count)
           : AttemptStatus.blocked(ledger.count, lockedUntil);
     }
+    if (unrecorded) {
+      auditUnrecorded(now);
+    }
+    return status;
   }
 
   @Override
@@ -311,6 +344,7 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
   public void recordFailure(LoginAttemptKey key, Instant at) {
     requireNonNull(key, "key must not be null");
     requireNonNull(at, "at must not be null");
+    boolean unrecorded;
     synchronized (monitor) {
       Ledger ledger = table.get(key, at);
       if (ledger == null) {
@@ -318,9 +352,13 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
       }
       ledger.count++;
       ledger.lastFailureAt = at;
-      if (!store(key, ledger, at)) {
+      unrecorded = !store(key, ledger, at);
+      if (unrecorded) {
         failureNotRecorded(at);
       }
+    }
+    if (unrecorded) {
+      auditUnrecorded(at);
     }
   }
 
@@ -493,6 +531,19 @@ public final class InMemoryLoginAttemptStore implements LoginAttemptStore, HasLo
     logger().warn("bruteforce/failure-not-recorded: a failed login arrived for a key the store no"
         + " longer tracked while all its entries were locked or in flight; the failure was not"
         + " counted ({} so far).", unrecordedFailures);
+  }
+
+  /**
+   * SL018 (CWE-778): a failure that found no room reaches the audit trail as well, as
+   * {@link eu.jsentinel.jcustos.audit.RateLimitExceeded} with the scope
+   * {@link LoginAttemptPolicy#AUDIT_SCOPE_FAILURE_NOT_RECORDED}, bundled once a second. Called
+   * after the monitor is left, so the audit sink never runs while the store is locked.
+   */
+  private void auditUnrecorded(Instant now) {
+    refusalAudit.refused(new LoginRefusalAudit.Key(
+        LoginAttemptPolicy.AUDIT_SCOPE_FAILURE_NOT_RECORDED, "", "", maxEntries,
+        RefusalAuditThrottle.INTERVAL), now);
+    refusalAudit.sweepIfDue(now);
   }
 
   /**

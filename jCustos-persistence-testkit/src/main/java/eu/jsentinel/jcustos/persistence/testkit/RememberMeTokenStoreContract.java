@@ -62,6 +62,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@link RememberMeTokenStore#deleteBySubject(TenantId, SubjectId, Instant)}.
  * A store that inherits the defaults overrides
  * {@link #implementsAtomicRotation()} to return {@code false}.</p>
+ *
+ * <p>Since 00.87.00 (SL020, CWE-613) the trail of a {@link RememberMeTokenStore#rotate} names
+ * the successor's hash ({@link RememberMeTokenStore.RotatedToken#successorHash()}), so that
+ * {@code StoreBackedRememberMeService.revoke} with the token a client held before a concurrent
+ * rotation reaches the live successor; the test {@code sl020RotationTrailNamesTheSuccessor}
+ * checks it for every store with atomic rotation.</p>
  */
 @DisplayName("RememberMeTokenStore — contract")
 public interface RememberMeTokenStoreContract {
@@ -341,6 +347,33 @@ public interface RememberMeTokenStoreContract {
   }
 
   // ── JS-SEC-129: atomic rotation and the "invalid before" mark ────────
+
+  @Test
+  @DisplayName("SL020: the trail of a rotation names the successor's hash; markRotated leaves none")
+  default void sl020RotationTrailNamesTheSuccessor() {
+    assumeTrue(implementsAtomicRotation());
+    RememberMeTokenStore store = newStore();
+    store.save(token("old", TenantId.DEFAULT, ALICE));
+    store.save(token("other", TenantId.DEFAULT, BOB));
+    Instant now = T0.plusSeconds(60);
+    RememberMeTokenRecord successor =
+        new RememberMeTokenRecord("next", TenantId.DEFAULT, ALICE, now, EXPIRY);
+
+    assertTrue(store.rotate("old", successor, now));
+    assertEquals(Optional.of("next"), store.findRotated("old").orElseThrow().successor());
+
+    RememberMeTokenRecord third =
+        new RememberMeTokenRecord("next-2", TenantId.DEFAULT, ALICE, now, EXPIRY);
+    assertTrue(store.rotate("next", third, now.plusSeconds(1)));
+    assertEquals(Optional.of("next-2"), store.findRotated("next").orElseThrow().successor(),
+        "every link of the chain names its successor");
+
+    if (implementsRotationTrail()) {
+      assertTrue(store.markRotated("other", now));
+      assertEquals(Optional.empty(), store.findRotated("other").orElseThrow().successor(),
+          "a trail without a successor stays one");
+    }
+  }
 
   @Test
   @DisplayName("JS-SEC-129: rotate retires the old token, leaves its trail and stores the successor")

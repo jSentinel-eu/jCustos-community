@@ -165,6 +165,18 @@ import static java.util.Objects.requireNonNull;
  * the policy still recognises the lockout a failure caused and audits it, within
  * {@link #STORE_INSTANT_TOLERANCE}.
  *
+ * <p><strong>Audit of refusals (SL018, CWE-778, since 00.87.00).</strong> An attempt that
+ * {@link #beforeAttempt} refuses because a key is locked or its threshold is used up by attempts
+ * in flight is audited as {@link eu.jsentinel.jcustos.audit.RateLimitExceeded} with the scope
+ * {@link LoginAttemptPolicy#AUDIT_SCOPE_LOCKOUT}: subject the canonical user name - the address
+ * bucket for the address counter, the client address for an attempt without a user name -, at
+ * most one event per key and second with the number of refusals in {@code eventsInWindow}.
+ * Held-back counts are published by the key's next refusal, by the sweep of a later
+ * {@link #beforeAttempt} at most once a second, and by {@link #flushRefusalAudit()}. Until
+ * 00.87.00 such refusals left no audit event: an attack that went on during a lockout was
+ * invisible to audit consumers. A store that cannot count a failure audits that itself
+ * ({@link InMemoryLoginAttemptStore}, scope {@link LoginAttemptPolicy#AUDIT_SCOPE_FAILURE_NOT_RECORDED}).
+ *
  * <p><strong>Concurrent credential checks (JS-SEC-063, CWE-770).</strong>
  * {@link #credentialCheckGate()} returns the gate of the policy's
  * {@link LoginAttemptLimits}: unbounded by default.
@@ -259,6 +271,8 @@ public final class StoreBackedLoginAttemptPolicy
   private final Clock clock;
   private final SubjectKeyCanonicalizer canonicalizer;
   private final JCustosAuditService auditService;
+  /** SL018 (CWE-778): the bundled audit of refused attempts. */
+  private final LoginRefusalAudit refusalAudit;
   /** Whether {@code bruteforce/unattributable-attempt} was logged (SL010). */
   private final AtomicBoolean unattributableWarned = new AtomicBoolean();
 
@@ -386,6 +400,8 @@ public final class StoreBackedLoginAttemptPolicy
         : new AttemptLimits(addressLimit.failureThreshold(), addressLimit.window(),
             addressLimit.initialLockout(), InMemoryLoginAttemptPolicy.ATTEMPT_RESERVATION_TTL);
     this.gate = CredentialCheckGate.of(limits, clock, auditService);
+    this.refusalAudit = new LoginRefusalAudit(auditService, config.failureThreshold(),
+        config.window());
     if (!isStoreAtomic()) {
       // SL014 (CWE-367): the inherited operations reserve nothing - say so once, at construction
       logger().warn(STORE_NOT_ATOMIC_CODE + ": the LoginAttemptStore {} extends "
@@ -468,6 +484,8 @@ public final class StoreBackedLoginAttemptPolicy
       }
       if (status.blocked()) {
         giveBack(reserved, now, null);
+        // SL018 (CWE-778): a refusal during a lockout is audited, bundled once a second
+        auditRefusal(accountRefusal(context, keys), now);
         return decision(status, now);
       }
       reserved.add(key);
@@ -485,10 +503,53 @@ public final class StoreBackedLoginAttemptPolicy
       }
       if (addressLock instanceof LoginAttemptDecision.LockedOut) {
         giveBack(reserved, now, null);
+        auditRefusal(new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_LOCKOUT, "",
+            keys.address().ip(), addressLimits.failureThreshold(), addressLimits.window()), now);
         return addressLock;
       }
     }
+    refusalAudit.sweepIfDue(now);
     return LoginAttemptDecision.allowed();
+  }
+
+  /** SL018: counts the refusal, publishes what is due, then sweeps the held-back counts. */
+  private void auditRefusal(LoginRefusalAudit.Key refusal, Instant now) {
+    refusalAudit.refused(refusal, now);
+    refusalAudit.sweepIfDue(now);
+  }
+
+  /**
+   * SL018: the key a refusal of the tuple or account key is audited under - the canonical user
+   * name, or, for an attempt without one (SL010), the client address of the tuple.
+   */
+  private LoginRefusalAudit.Key accountRefusal(LoginAttemptContext context, Keys keys) {
+    String subject;
+    if (keys.account() == null) {
+      String address = keys.tuple().ip();
+      subject = NO_VALUE.equals(address) ? "" : address;
+    } else {
+      subject = canonicalUsername(context.username());
+    }
+    return new LoginRefusalAudit.Key(LoginAttemptPolicy.AUDIT_SCOPE_LOCKOUT,
+        keys.tuple().tenant().value(), subject, limits.failureThreshold(), limits.window());
+  }
+
+  /**
+   * Publishes every refusal count still held back (SL018), due or not - call it when the policy
+   * is shut down, since the counts live in memory. Held-back counts are otherwise published by
+   * the next refusal of their key or by the sweep of a later {@link #beforeAttempt} call.
+   *
+   * @return the number of audit events published
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public int flushRefusalAudit() {
+    return refusalAudit.flushAll(clock.instant());
+  }
+
+  /** Package-visible for tests: refusals counted but not yet published (SL018). */
+  long pendingRefusalAudit() {
+    return refusalAudit.pendingRefusals();
   }
 
   /**

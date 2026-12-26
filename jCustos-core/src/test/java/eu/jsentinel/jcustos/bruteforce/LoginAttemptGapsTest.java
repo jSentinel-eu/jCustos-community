@@ -174,11 +174,12 @@ class LoginAttemptGapsTest {
           policy.beforeAttempt(ctx("alice", clock.instant())), "the throttle still works");
     }
 
-    // per policy: three LoginFailed and one BruteForceLimitReached
-    assertEquals(8L, LoginFailureAudit.sinkFailures() - failuresBefore);
+    // per policy: three LoginFailed, one BruteForceLimitReached and, since SL018, the
+    // RateLimitExceeded (login:lockout) of the refused attempt
+    assertEquals(10L, LoginFailureAudit.sinkFailures() - failuresBefore);
     assertTrue(LoginFailureAudit.warningsLogged() >= 1L, "a failing sink is announced");
     assertTrue(LoginFailureAudit.warningsLogged() - warningsBefore <= 1L,
-        "eight failures within a minute give at most one warning");
+        "ten failures within a minute give at most one warning");
   }
 
   // ── XR07-9: a failure that finds no room is counted ──────────────────

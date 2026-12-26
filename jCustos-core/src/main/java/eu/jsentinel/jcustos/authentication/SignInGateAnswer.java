@@ -58,7 +58,7 @@ enum SignInGateAnswer {
         failure -> {
           HasLogger.staticLogger().warn("authentication/sign-in-gate-failed: the sign-in gate "
               + "could not judge subject '{}'; the token is refused, nothing is revoked: {}",
-              LogFieldScrubber.scrub(subject.value()), failure);
+              LogFieldScrubber.scrub(subject.value()), LogFieldScrubber.scrubMessage(failure));
           return UNDECIDABLE;
         });
   }

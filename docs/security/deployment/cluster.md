@@ -440,6 +440,19 @@ cutoff themselves when they are full: they drop the assurances that have not cha
 their maximum session lifetime (12 hours unless configured) before they refuse a new session; a
 shared implementation of an application needs the same bound or a periodic purge.
 
+Since 00.87.00 (SL197) the replay stores have contracts too: `JtiStoreContract` for a
+`JtiStore`, `NonceStoreContract` for a `NonceStore` and `StateStoreContract` for an OAuth2
+`StateStore`. A binding implements `newStore(Clock)` and returns a fresh store that reads the
+time from the given clock. Besides the sequential rules - a second `record` of a `jti` within its
+lifetime is a replay, `consume` hands out a bound value once and never after its lifetime, a new
+`bind` replaces the old value, `clear` empties a `StateStore` - each contract races sixteen
+threads against one key and requires exactly one success. A shared store that implements
+`record` as a read followed by a write, or `consume` as a read followed by a delete, passes the
+sequential tests and fails the race; on several nodes it would accept one DPoP proof, logout
+token or callback twice. The shipped `InMemoryJtiStore`, `InMemoryNonceStore` and
+`JdkInMemoryStateStore` are bound to these contracts. `VaadinSessionStateStore` keeps its entries
+in one Vaadin session and is not bound; it is covered by its own tests.
+
 The TOTP credentials (00.86.00, T2) have `TotpCredentialStoreContract`. They must be shared by
 every node: the last accepted step is the replay barrier, and only a store whose
 `advanceLastStep` is a compare-and-set across all nodes lets exactly one of two concurrent checks

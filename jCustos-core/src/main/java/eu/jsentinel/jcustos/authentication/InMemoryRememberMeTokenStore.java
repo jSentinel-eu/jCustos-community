@@ -176,7 +176,8 @@ public final class InMemoryRememberMeTokenStore implements RememberMeTokenStore,
         return false;
       }
       tokens.remove(oldHash);
-      putTrail(oldHash, new RotatedToken(live, now), now);
+      // SL020 (CWE-613): the trail names the successor, so a revoke of the old token reaches it
+      putTrail(oldHash, new RotatedToken(live, now, successor.tokenHash()), now);
       putLive(successor, now);
       return true;
     } finally {

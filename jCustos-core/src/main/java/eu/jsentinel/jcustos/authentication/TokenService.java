@@ -711,7 +711,7 @@ public final class TokenService implements HasLogger {
       // The rotation is refused either way; the next presentation tries again.
       logger().warn("authentication/refresh-token-account-inactive-revoke-failed: the refresh "
           + "tokens of subject '{}' could not be revoked: {}",
-          LogFieldScrubber.scrub(subjectId.value()), storeFailure.toString());
+          LogFieldScrubber.scrub(subjectId.value()), LogFieldScrubber.scrubCause(storeFailure));
     }
     publishRefusal(now, subjectId.value(), InternalAuditEventType.REFRESH_TOKEN_ACCOUNT_INACTIVE);
   }

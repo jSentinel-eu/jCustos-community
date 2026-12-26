@@ -919,6 +919,46 @@ deploy.
 | `BoundedAttemptTable` (internal API) | The key type is bounded `K extends Comparable<? super K>`. |
 | Tests | `LoginAttemptKeyCollisionTest` (new): 20 000 distinct canonical names with one hash code; `compareTo` is consistent with `equals` and antisymmetric; filling either policy with them and measuring 2 000 further lookups stays within a factor of 10 of distinct names. |
 
+### Rate-limit scopes are bounded (SL017)
+
+| Area | Change |
+|---|---|
+| `RateLimitKey` (CWE-770) | The scope of a key - which carries the subject the caller names, often a user name or an address the client chooses - had no length bound, so one request with a scope of a million characters left an entry of that size in the store and in the audit throttle, and the entry count of a bounded store was no bound on its memory. A scope of more than `MAX_SCOPE_LENGTH` (256) characters is now replaced by a fixed-size form: the namespace head of an `InMemoryRateLimitPolicy` (`#p:<id>\|`) is kept, so `purgeOlderThan` by namespace still matches, then the dimension up to the first `:` when it is at most `MAX_KEPT_DIMENSION_LENGTH` (64) characters, then `overlong-sha256:` and the SHA-256 digest of the rest. Two different long scopes stay distinct; a scope up to 256 characters is unchanged; the bound is idempotent. |
+| `InMemoryRateLimitPolicy.withPolicyId` | Refuses a policy id whose namespace would exceed `RateLimitKey.MAX_NAMESPACE_LENGTH` (256) with `IllegalArgumentException`. |
+| `RateLimitStore`, `RateLimitStoreContract` | The SPI Javadoc names the bound; the contract checks that overlong scopes stay bounded and apart and that the bound is exact. |
+| Tests | `RateLimitKeyScopeBoundTest` (new, eight tests including a loopback HTTP server and 1 000 scopes of 100 000 characters each); two new `RateLimitStoreContract` cases, bound to the in-memory, primitives-only and Eclipse-Store stores. |
+
+### Refused sign-in attempts are audited (SL018)
+
+| Area | Change |
+|---|---|
+| `InMemoryLoginAttemptPolicy`, `StoreBackedLoginAttemptPolicy` (CWE-778) | An attempt that `beforeAttempt` refused - during an account or address lockout, or because the policy's table was full - left no audit event; only the failures that caused the lockout did, so a password-spraying burst against a locked account was invisible. Such refusals now publish `RateLimitExceeded` with the new scopes `LoginAttemptPolicy.AUDIT_SCOPE_LOCKOUT` (`login:lockout`) and `AUDIT_SCOPE_CAPACITY` (`login:capacity`); a failure the full in-memory table cannot record publishes `AUDIT_SCOPE_FAILURE_NOT_RECORDED` (`login:failure-not-recorded`). The events are throttled like the other throttle events: at most one a second per scope, tenant and subject, `eventsInWindow` counts the refusals it stands for, and the events are published outside the policy's locks; a failing audit sink never changes the decision. |
+| New API | `flushRefusalAudit()` on both policies publishes the counts held back (call it on shutdown); `InMemoryLoginAttemptStore(int, Consumer, JCustosAuditService)` reports failures its full table cannot record. |
+| Tests | `LoginRefusalAuditTest` (new, 13 tests over both policies: 1 001 refusals give two events whose counts sum to 1 001, address lockout, saturation, failing sink, sweep and flush, capacity, unrecorded failures); `StandaloneLoginRefusalAuditTest` (new, loopback HTTP server: 50 refused requests during a lockout give one event at once and a count of 50 after the flush). |
+
+### Remember-me log lines scrub the subject and exception texts (SL019)
+
+| Area | Change |
+|---|---|
+| `StoreBackedRememberMeService`, `SignInGateAnswer`, `TokenService` (CWE-117) | The replay warning wrote the subject id of the replayed token unchanged, and three warnings wrote the text of a store or sink exception with `toString()`; a subject id or message with a line break or a Unicode line separator forged a further log line. They now pass through `LogFieldScrubber.scrub` and `scrubCause`. |
+| Tests | `RememberMeReplayLogScrubTest` (new, six tests with U+000A, U+000D, U+2028 and U+0085); `CredentialLogArgumentsGuardTest` checks the log calls of the authentication package for raw exception text. |
+
+### Signing out with a rotated-away remember-me cookie ends the remembered sign-in (SL020)
+
+| Area | Change |
+|---|---|
+| `StoreBackedRememberMeService.revoke(String)` (CWE-613) | A sign-out names the cookie the browser held when it sent the request. When a rotation in a parallel tab had exchanged it a moment before, `revoke` found no live token, returned `false`, and the successor stayed valid until it expired - the remember-me counterpart of JS-SEC-129. `revoke` now follows the rotation trail from the presented token to the live head of the chain (bounded by `MAX_REVOKE_HOPS`, re-reading the store at each step, only within the service's tenant and subject) and revokes it. When a trail names no successor - a trail written before 00.87.00, or a store that does not record it - or the chain breaks, it revokes every remember-me token of the subject in the tenant and logs `authentication/remember-me-revoke-chain-incomplete` (fail closed). |
+| `RememberMeTokenStore.RotatedToken` | Has a third component `successorHash` (nullable) and `successor()`; the two-argument constructor remains. `rotate` of `InMemoryRememberMeTokenStore` and `EclipseStoreRememberMeTokenStore` records the successor; `markRotated` leaves none. A storage written by 00.86.00 opens unchanged; its trails read back without a successor. |
+| Tests | `RememberMeRevokeAfterRotationTest` (new: one and two rotations, 200 rounds of a racing rotation and sign-out, a latch-ordered round, the fallback with another subject and another tenant untouched, a foreign tenant's chain); `EclipseStoreRememberMeTrailRestartTest` (new, across a restart); `RememberMeTrailLayoutCompatibilityTest` (new, a storage written by the released 00.86.00); `RememberMeTokenStoreContract.sl020RotationTrailNamesTheSuccessor`. |
+
+### Contracts for the replay stores (SL197)
+
+| Area | Change |
+|---|---|
+| `jCustos-persistence-testkit` (CWE-362, CWE-693) | `JtiStore`, `NonceStore` and `StateStore` carry a single-use decision under concurrency, and a multi-node installation replaces them with shared implementations, but the testkit had no contract for them while README, FEATURES and the cluster guide described it as covering every store. New `JtiStoreContract`, `NonceStoreContract` and `StateStoreContract` (binding: `newStore(Clock)`): the sequential rules, the expiry, a replacing `bind`, `clear`, and a race of sixteen threads on one key that requires exactly one success. |
+| Bindings | `InMemoryJtiStore`, `InMemoryNonceStore` (testkit) and `JdkInMemoryStateStore` (`jCustos-oauth2`). `ReplayStoreContractsCatchTwoStepStoresTest` proves that a store which reads and then writes or deletes passes the sequential cases and fails the race. |
+| Documentation | README, FEATURES and `docs/security/deployment/cluster.md` name the contracts that exist instead of claiming one for every SPI. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1841,3 +1881,27 @@ deploying, check:
 - **Throttle keys are `Comparable` (SL016), source change.** `LoginAttemptKey` implements
   `Comparable<LoginAttemptKey>`; nothing to change unless code of yours relied on it not doing
   so.
+- **Rate-limit scopes longer than 256 characters are stored as a digest (SL017), behaviour
+  change.** A `RateLimitKey` whose scope is longer than 256 characters keeps its policy namespace
+  and short dimension and replaces the rest by `overlong-sha256:<hex>`; audit events and store
+  keys of such scopes show that form, search them by the digest. Buckets of longer scopes that a
+  persistent store wrote before the upgrade are no longer matched and age out with the next
+  purge. `InMemoryRateLimitPolicy.withPolicyId` refuses an id of more than 249 characters.
+- **Refused sign-in attempts publish `RateLimitExceeded` (SL018), behaviour change.** Audit
+  filters and alerts see the new scopes `login:lockout`, `login:capacity` and
+  `login:failure-not-recorded`; sum their `eventsInWindow` instead of counting events. Call
+  `flushRefusalAudit()` of your login-attempt policy on shutdown, next to the other audit
+  flushes, or the counts held back at that moment are lost.
+- **Remember-me log lines are scrubbed (SL019), behaviour change.** Log searches for a subject id
+  or exception text with control or separator characters find them replaced by `?`.
+- **`revoke(cookie)` of a remember-me token reaches its successor (SL020), behaviour change.** A
+  sign-out with a cookie that a rotation exchanged a moment before now revokes the newer token;
+  where the chain cannot be followed - for trails written before the upgrade - it revokes every
+  remember-me token of the subject in the tenant, so the user signs in again on their other
+  devices. A custom `RememberMeTokenStore` should record the successor in `rotate`
+  (`new RotatedToken(old, now, successor.tokenHash())`); without it every such sign-out takes the
+  subject-wide path. Code that deconstructs `RotatedToken` in a record pattern adds the third
+  component.
+- **Bind the replay-store contracts (SL197).** A custom `JtiStore`, `NonceStore` or `StateStore`
+  - in particular a shared one for several nodes - should implement `JtiStoreContract`,
+  `NonceStoreContract` or `StateStoreContract` in a test class.

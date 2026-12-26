@@ -75,6 +75,14 @@ import static java.util.Objects.requireNonNull;
  * store directly gives each window keys of its own. The shipped stores log the
  * warning {@code ratelimit/bucket-shared-by-windows} once per bucket when an
  * admission with a narrower window meets a bucket that a wider one used.
+ *
+ * <p><strong>Bounded entries</strong> (SL017, since 00.87.00). The keys of a store are client
+ * addresses, user names and paths an attacker chooses freely, and a capacity bound that counts
+ * entries is not a memory bound unless the size of each entry is bounded as well. A
+ * {@link RateLimitKey} bounds its scope ({@link RateLimitKey#MAX_SCOPE_LENGTH}, plus a policy's
+ * namespace of at most {@link RateLimitKey#MAX_NAMESPACE_LENGTH}) whatever text the caller
+ * passes; an implementation MUST keep the key it is given - a JDBC, Redis or Eclipse-Store store
+ * persists {@link RateLimitKey#scope()} and nothing longer - so an entry stays of bounded size.
  */
 @ExperimentalJCustosApi
 public interface RateLimitStore {

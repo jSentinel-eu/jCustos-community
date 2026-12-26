@@ -128,6 +128,27 @@ final class LoginFailureAudit {
   }
 
   /**
+   * Publishes {@link RateLimitExceeded} for attempts a policy refused before the credential
+   * check, or failures it could not count (SL018, CWE-778): bundled by a
+   * {@link LoginRefusalAudit}, at most one event per key and second.
+   *
+   * @param auditService the policy's audit service, or {@code null} for the registered one
+   * @param at           event time
+   * @param scope        one of the {@code AUDIT_SCOPE_*} constants of {@link LoginAttemptPolicy}
+   * @param subject      canonical user name, address bucket, or empty
+   * @param limit        the threshold or bound of the refusing counter; positive
+   * @param window       the window of the refusing counter; positive
+   * @param refusals     the refusals the event stands for - recorded as
+   *                     {@link RateLimitExceeded#eventsInWindow()}; positive
+   * @since 00.87.00
+   */
+  static void publishRefused(JCustosAuditService auditService, Instant at, String scope,
+                             String subject, int limit, Duration window, int refusals) {
+    publishGuarded(auditService, () -> new RateLimitExceeded(
+        at, scope, subject, limit, window, refusals));
+  }
+
+  /**
    * Publishes the {@link RoleRevoked} event of an operator's unlock (SB07, CWE-645; decision
    * {@code b780bf50}): the lockout is recorded as a revoked pseudo-role of the account or the
    * address, {@code revokedBy} names the acting subject.

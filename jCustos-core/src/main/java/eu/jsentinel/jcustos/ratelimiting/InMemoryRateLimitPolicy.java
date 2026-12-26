@@ -168,7 +168,10 @@ import static java.util.Objects.requireNonNull;
  * with the {@code "subject:"} prefix — purely a convenience so
  * audit consumers can pivot on subject without parsing the
  * composite scope themselves. For other scopes the audit event's
- * {@code subjectId} is empty.
+ * {@code subjectId} is empty. Since 00.87.00 (SL017) both carry the bounded scope of the
+ * key: a scope longer than {@link RateLimitKey#MAX_SCOPE_LENGTH} appears in its digest form
+ * ({@code subject:overlong-sha256:<hex>}, subject {@code overlong-sha256:<hex>}), so one
+ * throttled request can no longer copy a scope of any length into the audit.
  *
  * <p>Thread-safe via the underlying store; the audit counts are kept under a lock of
  * their own ({@link RefusalAuditThrottle}).
@@ -381,9 +384,15 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * different ids. Call it where the policy is built: the returned policy starts with no audit
    * counts of its own.
    *
-   * @param policyId the id; not blank, without {@code |}
+   * <p>Since 00.87.00 (SL017) the namespace {@code #p:id:<policyId>|} is at most
+   * {@link RateLimitKey#MAX_NAMESPACE_LENGTH} code units long, so that a {@link RateLimitKey}
+   * keeps it in front of the bounded scope and the store can still find the policy's buckets by
+   * it; a longer id is refused.</p>
+   *
+   * @param policyId the id; not blank, without {@code |}, at most
+   *                 {@link RateLimitKey#MAX_NAMESPACE_LENGTH} minus 7 code units
    * @return a new policy with the same store, audit service, limit, window, clock and escalation
-   * @throws IllegalArgumentException if the id is blank or contains {@code |}
+   * @throws IllegalArgumentException if the id is blank, contains {@code |} or is too long
    * @since 00.84.30
    */
   @ExperimentalJCustosApi
@@ -392,6 +401,14 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
     if (policyId.isBlank() || policyId.indexOf(NAMESPACE_END) >= 0) {
       throw new IllegalArgumentException("policyId must not be blank and must not contain "
           + NAMESPACE_END);
+    }
+    int namespaceLength = POLICY_SCOPE_PREFIX.length() + POLICY_ID_MARK.length()
+        + policyId.length() + 1;
+    if (namespaceLength > RateLimitKey.MAX_NAMESPACE_LENGTH) {
+      // SL017 (CWE-770): a key keeps a bounded namespace only; a longer one would be digested
+      throw new IllegalArgumentException("policyId makes a bucket namespace of "
+          + namespaceLength + " code units; at most " + RateLimitKey.MAX_NAMESPACE_LENGTH
+          + " are allowed");
     }
     return new InMemoryRateLimitPolicy(store, auditService, limit, window, clock,
         Optional.ofNullable(escalation), policyId);
@@ -539,7 +556,9 @@ public final class InMemoryRateLimitPolicy implements RateLimitPolicy {
    * in its store: the same tenant, the scope behind the policy's {@link #bucketNamespace()}
    * (SB10, since 00.84.30). For code that reads the store directly - an administration view, a
    * caller that looks at the window before it asks the policy; {@link #reset(RateLimitKey)}
-   * resets a key through the policy.
+   * resets a key through the policy. The caller's scope is already bounded
+   * ({@link RateLimitKey#MAX_SCOPE_LENGTH}, SL017), so the store key is at most the namespace
+   * plus that bound long, and the namespace stays in front of it.
    *
    * @param key the caller's key; non-null
    * @return the key in the store

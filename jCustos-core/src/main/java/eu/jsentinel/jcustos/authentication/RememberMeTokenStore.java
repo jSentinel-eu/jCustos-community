@@ -125,18 +125,49 @@ public interface RememberMeTokenStore {
   /**
    * Trail of a token that was consumed by a rotation.
    *
-   * @param record    the record as it was when it was retired; carries the
-   *                  hash only, never the plain token
-   * @param rotatedAt the instant of the rotation
+   * <p>Since 00.87.00 (SL020, CWE-613) the trail of a {@link #rotate} names the hash of the
+   * successor, so that {@code StoreBackedRememberMeService.revoke(plainToken)} with the token a
+   * client held before a concurrent rotation can follow the chain to the live token and revoke
+   * it. A trail left by {@link #markRotated}, by a store written before 00.87.00 or read back
+   * from storage written before it carries no successor; the service then revokes every token of
+   * the subject instead (fail closed).</p>
+   *
+   * @param record        the record as it was when it was retired; carries the
+   *                      hash only, never the plain token
+   * @param rotatedAt     the instant of the rotation
+   * @param successorHash the hash of the record that replaced it, or {@code null} when the trail
+   *                      does not know it; never blank
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  record RotatedToken(RememberMeTokenRecord record, Instant rotatedAt) {
+  record RotatedToken(RememberMeTokenRecord record, Instant rotatedAt, String successorHash) {
 
     /** Validates the components. */
     public RotatedToken {
       Objects.requireNonNull(record, "record must not be null");
       Objects.requireNonNull(rotatedAt, "rotatedAt must not be null");
+      if (successorHash != null && successorHash.isBlank()) {
+        throw new IllegalArgumentException("successorHash must not be blank");
+      }
+    }
+
+    /**
+     * A trail without a successor, as {@link #markRotated} leaves it.
+     *
+     * @param record    the record as it was when it was retired
+     * @param rotatedAt the instant of the rotation
+     */
+    public RotatedToken(RememberMeTokenRecord record, Instant rotatedAt) {
+      this(record, rotatedAt, null);
+    }
+
+    /**
+     * @return the hash of the successor, or empty when the trail does not know it
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Optional<String> successor() {
+      return Optional.ofNullable(successorHash);
     }
   }
 
@@ -151,6 +182,10 @@ public interface RememberMeTokenStore {
    * {@link #deleteBySubject(TenantId, SubjectId, Instant)}). Of several
    * concurrent calls for the same hash at most one succeeds. On refusal
    * nothing is changed.</p>
+   *
+   * <p>Since 00.87.00 (SL020) an implementation records the successor's hash in the trail
+   * ({@link RotatedToken#successorHash()}), so that a revocation with the old token reaches the
+   * successor; {@code RememberMeTokenStoreContract} checks it.</p>
    *
    * <p><strong>The default is not atomic.</strong> It calls
    * {@link #markRotated} and then {@link #saveUnlessInvalidated}; a

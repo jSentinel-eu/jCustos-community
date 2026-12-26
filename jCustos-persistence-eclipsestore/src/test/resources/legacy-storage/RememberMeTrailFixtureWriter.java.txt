@@ -1,0 +1,44 @@
+import eu.jsentinel.jcustos.authentication.StoreBackedRememberMeService;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.credential.token.Sha256TokenHasher;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.persistence.eclipsestore.EclipseStoreJCustosStorage;
+
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Iterator;
+import java.util.List;
+
+/**
+ * Writes the storage directory that {@code RememberMeTrailLayoutCompatibilityTest} opens: a
+ * remember-me rotation trail in the layout before SL020 (00.87.00), whose RotatedToken had two
+ * components and did not name the successor. It uses the public API only and is run against the
+ * released 00.86.00 artefacts. Synthetic data only; the plain tokens are fixed so that the test
+ * can present them. Usage: {@code RememberMeTrailFixtureWriter <empty directory>}.
+ */
+public final class RememberMeTrailFixtureWriter {
+
+  static final Instant T0 = Instant.parse("2026-03-01T08:00:00Z");
+
+  private RememberMeTrailFixtureWriter() {
+  }
+
+  public static void main(String[] args) {
+    Path directory = Path.of(args[0]);
+    Iterator<String> plain = List.of("fixture-alice-laptop", "fixture-alice-laptop-rotated",
+        "fixture-alice-tablet", "fixture-bob-laptop").iterator();
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(directory)) {
+      StoreBackedRememberMeService service = new StoreBackedRememberMeService(
+          storage.rememberMeTokenStore(), new Sha256TokenHasher(), TenantId.DEFAULT,
+          Clock.fixed(T0, ZoneOffset.UTC), plain::next);
+      Duration ttl = Duration.ofDays(3650);
+      String laptop = service.issue(SubjectId.of("alice"), ttl).plainToken();
+      service.rotate(laptop).orElseThrow();      // trail of the laptop token, no successor named
+      service.issue(SubjectId.of("alice"), ttl); // a second device of alice
+      service.issue(SubjectId.of("bob"), ttl);
+    }
+  }
+}

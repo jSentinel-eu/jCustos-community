@@ -143,7 +143,8 @@ final class EclipseStoreRememberMeTokenStore implements RememberMeTokenStore, Ha
         return false;
       }
       tokens.remove(oldHash);
-      putTrail(oldHash, new RotatedToken(live, now));
+      // SL020 (CWE-613): the trail names the successor, so a revoke of the old token reaches it
+      putTrail(oldHash, new RotatedToken(live, now, successor.tokenHash()));
       putLive(successor);
       return true;
     });

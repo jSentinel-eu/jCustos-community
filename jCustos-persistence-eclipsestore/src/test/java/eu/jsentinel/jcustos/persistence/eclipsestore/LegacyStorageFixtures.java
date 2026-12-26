@@ -53,6 +53,12 @@ final class LegacyStorageFixtures {
    */
   static final String RATE_LIMIT_LISTS_WRITTEN_BY_00_84_30 = "written-by-00.84.30-rate-limit-lists";
 
+  /**
+   * Written with the released 00.86.00 artefacts: a remember-me rotation trail whose
+   * RotatedToken has two components, before SL020 named the successor.
+   */
+  static final String REMEMBER_ME_TRAIL_WRITTEN_BY_00_86_00 = "written-by-00.86.00-remember-me-trail";
+
   /** An application root holding credential records of 00.83.00 - no security store. */
   static final String CREDENTIAL_RECORDS_WRITTEN_BY_00_83_00 = "written-by-00.83.00-credential-records";
 

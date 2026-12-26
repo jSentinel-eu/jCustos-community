@@ -193,6 +193,16 @@ public final class InMemoryRateLimitStore implements RateLimitStore {
     }
   }
 
+  /** Package-visible for tests: a snapshot of every tracked key (SL017). */
+  List<RateLimitKey> trackedKeys() {
+    lock.lock();
+    try {
+      return List.copyOf(buckets.keySet());
+    } finally {
+      lock.unlock();
+    }
+  }
+
   /** Package-visible for tests: keys kept apart because their block may still last. */
   int shieldedKeyCount() {
     lock.lock();

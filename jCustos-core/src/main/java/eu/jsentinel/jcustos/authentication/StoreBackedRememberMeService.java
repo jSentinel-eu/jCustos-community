@@ -32,7 +32,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -132,6 +134,15 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * @since 00.84.00
    */
   public static final Duration ROTATION_RACE_TOLERANCE = Duration.ofSeconds(5);
+
+  /**
+   * Safety bound on the walk along a rotation chain in {@link #revoke(String)}: {@value}
+   * links. Reaching it revokes every token of the subject (SL020).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final int MAX_REVOKE_HOPS = 10_000;
 
   /**
    * Reason key of the {@link SessionInvalidated} event that records a replayed
@@ -493,7 +504,8 @@ public final class StoreBackedRememberMeService implements HasLogger {
     } catch (RuntimeException storeFailure) {
       logger().warn("authentication/remember-me-account-inactive-revoke-failed: the "
           + "remember-me tokens of subject '{}' could not be revoked: {}",
-          LogFieldScrubber.scrub(record.subjectId().value()), storeFailure.toString());
+          LogFieldScrubber.scrub(record.subjectId().value()),
+          LogFieldScrubber.scrubCause(storeFailure));
     }
     publishInvalidated(now, record.subjectId(), REASON_ACCOUNT_INACTIVE);
     return false;
@@ -522,7 +534,7 @@ public final class StoreBackedRememberMeService implements HasLogger {
     int revoked = store.deleteBySubject(tenant, consumed.subjectId(), now);
     logger().warn("authentication/remember-me-replay: a remember-me token that was "
         + "already rotated was presented again; revoked {} token(s) of subject '{}'",
-        revoked, consumed.subjectId().value());
+        revoked, LogFieldScrubber.scrub(consumed.subjectId().value()));
     publishInvalidated(now, consumed.subjectId(), REASON_TOKEN_REPLAY);
   }
 
@@ -544,8 +556,9 @@ public final class StoreBackedRememberMeService implements HasLogger {
       String code = REASON_TOKEN_REPLAY.equals(reason)
           ? "authentication/remember-me-replay-not-audited"
           : "authentication/remember-me-account-inactive-not-audited";
+      // SL019 (CWE-117): the sink's message is foreign text and may echo the subject
       logger().warn("{}: the audit sink failed for the {} event: {}",
-          code, reason, sinkFailure.toString());
+          code, reason, LogFieldScrubber.scrubCause(sinkFailure));
     }
   }
 
@@ -553,14 +566,68 @@ public final class StoreBackedRememberMeService implements HasLogger {
    * Revokes the supplied plain token. Idempotent — unknown tokens
    * return {@code false} rather than throwing.
    *
+   * <p>A sign-out names the token the client held when it sent the request, and a rotation
+   * that completed just before - a parallel tab, a page request racing the click on "sign out"
+   * - must not leave the newer token of that remembered sign-in alive (SL020, CWE-613; the
+   * remember-me counterpart of JS-SEC-129 in {@code TokenService.revoke}). Since 00.87.00, when
+   * {@code plainToken} is no longer live but was consumed by a rotation in this service's
+   * tenant, the service follows the successors the rotation trails name
+   * ({@link RememberMeTokenStore.RotatedToken#successorHash()}), re-reading the store at every
+   * step, and revokes the live head of the chain. When a trail names no successor (a trail left
+   * before 00.87.00 or by a store that does not record it), the chain breaks or the walk reaches
+   * {@link #MAX_REVOKE_HOPS}, the service revokes every remember-me token of the subject in its
+   * tenant instead ({@link RememberMeTokenStore#deleteBySubject(TenantId, SubjectId, Instant)},
+   * which also refuses a rotation still under way) and logs
+   * {@code authentication/remember-me-revoke-chain-incomplete} - fail closed. Until 00.87.00
+   * such a sign-out returned {@code false} and the successor stayed valid until it expired.</p>
+   *
    * @param plainToken plain token; null/blank returns {@code false}
-   * @return {@code true} when a record was removed
+   * @return {@code true} when a record was removed - the token itself, the live head of its
+   *         rotation chain, or, in the fallback, any token of the subject
    */
   public boolean revoke(String plainToken) {
     if (plainToken == null || plainToken.isBlank()) {
       return false;
     }
-    return store.deleteByHash(hasher.hash(plainToken.toCharArray()));
+    String hash = hasher.hash(plainToken.toCharArray());
+    if (store.deleteByHash(hash)) {
+      return true;
+    }
+    return revokeRotationChain(hash);
+  }
+
+  /** SL020 (CWE-613): the token was rotated away - revoke the live head of its chain. */
+  private boolean revokeRotationChain(String hash) {
+    Optional<RememberMeTokenStore.RotatedToken> trail = store.findRotated(hash);
+    if (trail.isEmpty() || !trail.get().record().tenant().equals(tenant)) {
+      return false;
+    }
+    SubjectId subject = trail.get().record().subjectId();
+    Set<String> seen = new HashSet<>();
+    seen.add(hash);
+    RememberMeTokenStore.RotatedToken current = trail.get();
+    for (int hops = 0; hops < MAX_REVOKE_HOPS; hops++) {
+      Optional<String> successor = current.successor();
+      if (successor.isEmpty() || !seen.add(successor.get())) {
+        break;
+      }
+      if (store.deleteByHash(successor.get())) {
+        return true;
+      }
+      // read again: the successor may have been rotated in the meantime
+      Optional<RememberMeTokenStore.RotatedToken> next = store.findRotated(successor.get());
+      if (next.isEmpty() || !next.get().record().tenant().equals(tenant)
+          || !next.get().record().subjectId().equals(subject)) {
+        break;
+      }
+      current = next.get();
+    }
+    // fail closed: the chain could not be followed to its live head
+    int revoked = store.deleteBySubject(tenant, subject, clock.instant());
+    logger().warn("authentication/remember-me-revoke-chain-incomplete: a revoked remember-me "
+        + "token had been rotated and its successor could not be followed; revoked all {} "
+        + "token(s) of subject '{}'", revoked, LogFieldScrubber.scrub(subject.value()));
+    return revoked > 0;
   }
 
   /**

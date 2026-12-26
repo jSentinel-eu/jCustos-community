@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.bruteforce;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 /**
  * Policy that throttles repeated failed login attempts.
  * <p>
@@ -74,10 +76,58 @@ public interface LoginAttemptPolicy {
    * but an implementation may reserve the attempt, see the type
    * description.
    *
+   * <p><strong>Audit of refusals</strong> (SL018, CWE-778, since 00.87.00). The shipped
+   * policies audit the attempts they refuse here themselves: a refusal because of a lockout or
+   * because the attempts in flight have used up the threshold as
+   * {@link eu.jsentinel.jcustos.audit.RateLimitExceeded} with the scope {@link #AUDIT_SCOPE_LOCKOUT},
+   * a refusal because the throttle's table is full with the scope
+   * {@link #AUDIT_SCOPE_CAPACITY} - at most one event per locked key (or per policy for the
+   * capacity) and second, carrying the number of refusals it stands for in
+   * {@code eventsInWindow}. A caller - {@code LoginView}, {@code StandaloneLoginFlow}, the REST
+   * adapters - publishes no event of its own for such a refusal. Until 00.87.00 a refusal left no
+   * audit event, so an attack that went on during a lockout was invisible in the audit trail.
+   *
    * @param context attempt context
    * @return decision; never {@code null}
    */
   LoginAttemptDecision beforeAttempt(LoginAttemptContext context);
+
+  /**
+   * The {@link eu.jsentinel.jcustos.audit.RateLimitExceeded#scope()} under which the shipped
+   * policies audit the attempts {@link #beforeAttempt} refuses for a lockout or a used-up
+   * threshold: {@value} (SL018). The event's {@code subjectId} is the canonical user name -
+   * for an attempt without one, and for the address counter, the address bucket -, its
+   * {@code limit} the failure threshold and its {@code window} the failure window of the
+   * counter that refused, its {@code eventsInWindow} the refusals it stands for.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String AUDIT_SCOPE_LOCKOUT = "login:lockout";
+
+  /**
+   * The {@link eu.jsentinel.jcustos.audit.RateLimitExceeded#scope()} under which
+   * {@link InMemoryLoginAttemptPolicy} audits the attempts on new keys it refuses because its
+   * tables are full of lockouts and attempts in flight: {@value} (SL018). The event names no
+   * subject; its {@code limit} is the table bound, its {@code eventsInWindow} the refusals it
+   * stands for. The WARN line {@code bruteforce/capacity-exhausted} stays.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String AUDIT_SCOPE_CAPACITY = "login:capacity";
+
+  /**
+   * The {@link eu.jsentinel.jcustos.audit.RateLimitExceeded#scope()} under which
+   * {@link InMemoryLoginAttemptPolicy} and {@link InMemoryLoginAttemptStore} audit failed
+   * logins they could not count because their table was full: {@value} (SL018). The event
+   * names no subject; its {@code eventsInWindow} is the number of such failures it stands for.
+   * The WARN line {@code bruteforce/failure-not-recorded} stays.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  String AUDIT_SCOPE_FAILURE_NOT_RECORDED = "login:failure-not-recorded";
 
   /**
    * Reports whether {@code context} is locked out right now, without

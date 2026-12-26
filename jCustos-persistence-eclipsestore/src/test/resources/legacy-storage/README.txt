@@ -30,6 +30,16 @@ keeps every record and works afterwards.
       Opened by RateLimitChunkLayoutCompatibilityTest. Run like LegacyStorageFixtureWriter below,
       without an argument.
 
+  written-by-00.86.00-remember-me-trail/
+      written with the released artefacts eu.jsentinel:jCustos-core:00.86.00 and
+      eu.jsentinel:jCustos-persistence-eclipsestore:00.86.00 (Eclipse Store 4.1.0) by
+      RememberMeTrailFixtureWriter (source next to this file, as .txt): the trail of a rotated
+      remember-me token in the layout before SL020 (00.87.00), whose RotatedToken had two
+      components and named no successor; alice's rotated laptop token and its successor, a second
+      token of alice and one of bob. The plain tokens are fixed ("fixture-alice-laptop" ...).
+      Opened by RememberMeTrailLayoutCompatibilityTest. Run like LegacyStorageFixtureWriter below,
+      without an argument.
+
 These were produced by LegacyStorageFixtureWriter (source next to this file, kept as .txt so that it
 is not compiled with the tests; it uses the public API only). Synthetic data only.
 

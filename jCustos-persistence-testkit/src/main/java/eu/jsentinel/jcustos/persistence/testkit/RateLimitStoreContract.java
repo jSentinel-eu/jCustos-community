@@ -105,6 +105,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * to every key. A store with the safety net of the shipped stores - the warning
  * {@link RateLimitWindowSharing#LOG_CODE} when a narrower window meets a bucket a wider
  * one used - opts in with {@link #reportsWindowSharing()}.</p>
+ *
+ * <p>Bounded entries (SL017, since 00.87.00): the tests whose name starts with {@code sl017}
+ * pass keys built from scopes of a million characters; the key bounds them
+ * ({@link RateLimitKey#MAX_SCOPE_LENGTH}), and the store has to find the bucket of such a key
+ * again, keep two long scopes with one beginning apart and keep a scope at the bound
+ * literally - so it persists the bounded scope of the key and nothing it derives from the
+ * caller's text.</p>
  */
 @DisplayName("RateLimitStore — contract")
 public interface RateLimitStoreContract {
@@ -230,6 +237,43 @@ public interface RateLimitStoreContract {
 
     assertEquals(2, store.countSince(a, T0));
     assertEquals(1, store.countSince(b, T0));
+  }
+
+  @Test
+  @DisplayName("SL017: an over-long scope is kept in bounded form; two long scopes with one beginning stay apart")
+  default void sl017OverlongScopesStayBoundedAndApart() {
+    RateLimitStore store = newStore();
+    String common = "subject:" + "a".repeat(1_000_000);
+    RateLimitKey first = key(common + "-1");
+    RateLimitKey second = key(common + "-2");
+    assertTrue(first.scope().length() <= RateLimitKey.MAX_SCOPE_LENGTH, "bounded by the key");
+
+    store.recordEvent(first, T0);
+    store.recordEvent(first, T0.plusSeconds(1));
+    store.recordEvent(second, T0);
+
+    assertEquals(2, store.countSince(first, T0));
+    assertEquals(1, store.countSince(second, T0), "the bound must not let long scopes collapse");
+    assertEquals(2, store.countSince(key(common + "-1"), T0),
+        "the same long scope finds its bucket again");
+  }
+
+  @Test
+  @DisplayName("SL017: a scope of exactly MAX_SCOPE_LENGTH is kept literally, one more character is bounded")
+  default void sl017BoundIsExact() {
+    RateLimitStore store = newStore();
+    String atBound = "ip:" + "b".repeat(RateLimitKey.MAX_SCOPE_LENGTH - 3);
+    RateLimitKey literal = key(atBound);
+    RateLimitKey bounded = key(atBound + "b");
+    assertEquals(atBound, literal.scope());
+    assertFalse(bounded.scope().equals(atBound + "b"));
+
+    store.recordEvent(literal, T0);
+    store.recordEvent(bounded, T0);
+    store.recordEvent(bounded, T0.plusSeconds(1));
+
+    assertEquals(1, store.countSince(literal, T0));
+    assertEquals(2, store.countSince(bounded, T0));
   }
 
   @Test
