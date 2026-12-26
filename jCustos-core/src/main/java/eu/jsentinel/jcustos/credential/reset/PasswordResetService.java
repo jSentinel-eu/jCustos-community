@@ -58,6 +58,7 @@ import eu.jsentinel.jcustos.credential.lifecycle.InvalidStatusTransitionExceptio
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
+import eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
 import eu.jsentinel.jcustos.credential.store.CredentialStatus;
@@ -212,7 +213,15 @@ import java.util.function.Predicate;
  * <p>A new password that the input policy or the compromised-password check
  * refuses fails the consume <em>before</em> the token is claimed and before
  * anything is hashed: the link stays usable, and the user can choose another
- * password with it.</p>
+ * password with it. Since 00.87.00 (SL032, CWE-755) the same holds for a new
+ * password the hashing algorithm cannot take
+ * ({@link PasswordHashingService#inputViolation(SecretValue)} - bcrypt refuses
+ * more than 71 UTF-8 bytes and U+0000): up to 00.86.00 it was found only by
+ * the hash after the claim, so the link was spent, no password was set and the
+ * exception reached the caller. Should a hashing service still refuse inside
+ * {@code hash}, the consume fails with
+ * {@link PasswordResetRejected.Reason#NEW_PASSWORD_REJECTED} instead of
+ * throwing.</p>
  *
  * <h2>The same secret is no new secret</h2>
  * <p>Since 00.84.30 (SB22, CWE-620) a new password that verifies against the
@@ -983,7 +992,15 @@ public final class PasswordResetService implements HasLogger {
     // From here on the token is spent. If hashing throws or the compare-and-swap
     // loses against a concurrent credential change, the reset fails and the
     // token stays consumed — a link must never become usable again.
-    PasswordHashResult newHash = hashingService.hash(newPassword);
+    PasswordHashResult newHash;
+    try {
+      newHash = hashingService.hash(newPassword);
+    } catch (PasswordNotRepresentableException notRepresentable) {
+      // SL032 (CWE-755): defence in depth behind the check on the open link, for a hashing
+      // service or provider that refuses only inside hash. The link stays spent, but the
+      // holder gets an orderly refusal instead of an exception.
+      return failed(now, account, selector, PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
+    }
     // JS-SEC-161 (CWE-620): a new secret - the store records the change and
     // clears the compromise marker in the same step as the hash.
     CredentialUpdateResult credUpdate = credentialStore.replaceSecretIfCurrent(
@@ -1344,6 +1361,12 @@ public final class PasswordResetService implements HasLogger {
       PasswordInputValidationResult inputCheck =
           inputValidator.validate(newPassword, inputPolicy);
       if (inputCheck instanceof PasswordInputValidationResult.Rejected) {
+        return refuse(PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
+      }
+      // SL032 (CWE-755): what the hashing algorithm cannot take - bcrypt's 71 UTF-8 bytes,
+      // U+0000 - is refused on the open link. Found only by hash, after the claim, it spent
+      // the link without setting a password.
+      if (hashingService.inputViolation(newPassword).isPresent()) {
         return refuse(PasswordResetRejected.Reason.NEW_PASSWORD_REJECTED);
       }
       Optional<CredentialRecord> found = credentialStore.findByUsername(link.owner().key());

@@ -24,6 +24,7 @@ package eu.jsentinel.jcustos.credential.input;
 
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 
+import java.nio.CharBuffer;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -43,10 +44,22 @@ import java.util.Objects;
  * rejection of brittle reused tokens. Operators who want strict
  * composition rules layer their own validator on top.</p>
  *
- * <p>All substring checks are case-insensitive. Comparison uses
- * {@link String#toLowerCase()} on copies of the borrowed
- * {@code char[]} that the validator zeroes in a {@code finally}
- * block (CWE-226).</p>
+ * <p>All substring checks are case-insensitive and blind to Unicode
+ * compatibility spellings: the password and every value it is compared
+ * with - user name, e-mail local part and domain, forbidden terms - are
+ * folded with {@link PasswordNormalizer#comparisonForm(CharSequence)}
+ * (NFKC, then lower case under {@link java.util.Locale#ROOT}), the folding
+ * the blocklist comparison uses. A value that folds to blank text is
+ * skipped. The borrowed {@code char[]} copy is zeroed in a {@code finally}
+ * block (CWE-226); the folded password is a {@code String}, with the
+ * JVM-memory caveat documented on {@link PasswordNormalizer}.</p>
+ *
+ * <p>Up to and including 00.86.00 the comparison used
+ * {@link String#toLowerCase()} under the JVM's default locale and no
+ * Unicode folding (SL036, CWE-178, CWE-176): under a Turkish or Azerbaijani
+ * default locale {@code ADMIN} lowered to {@code admın} and no longer
+ * contained the user name {@code admin}, and the full-width spelling
+ * {@code ａｄｍｉｎ} passed under every locale.</p>
  */
 public final class ContextAwarePasswordValidator {
 
@@ -80,7 +93,8 @@ public final class ContextAwarePasswordValidator {
 
     char[] chars = secret.asChars();
     try {
-      String lowered = new String(chars).toLowerCase();
+      // SL036 (CWE-178, CWE-176): locale-independent, compatibility-folded comparison form.
+      String lowered = PasswordNormalizer.comparisonForm(CharBuffer.wrap(chars));
       if (containsCaseInsensitive(lowered, context.username())) {
         return new PasswordInputValidationResult.Rejected(
             PasswordInputViolation.CONTAINS_USERNAME);
@@ -108,10 +122,15 @@ public final class ContextAwarePasswordValidator {
   }
 
   private static boolean containsCaseInsensitive(
-      String passwordLower, String needle) {
-    if (needle == null || needle.isBlank()) {
+      String passwordFolded, String needle) {
+    if (needle == null) {
       return false;
     }
-    return passwordLower.contains(needle.toLowerCase());
+    String foldedNeedle = PasswordNormalizer.comparisonForm(needle);
+    // a value the folding empties would otherwise match every password
+    if (foldedNeedle.isBlank()) {
+      return false;
+    }
+    return passwordFolded.contains(foldedNeedle);
   }
 }

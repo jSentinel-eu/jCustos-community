@@ -32,10 +32,10 @@ requirements is a deployment-level concern.
 
 | ASVS req. | Summary                                                         | Status | Maps to | Notes |
 |----------:|------------------------------------------------------------------|:------:|---------|-------|
-| 2.1.1     | Min 12 characters                                                | ✅ | PWH-B1 / PasswordInputPolicy | `PasswordInputPolicy.defaults()` enforces. |
+| 2.1.1     | Min 12 characters                                                | ✅ | PWH-B1 / PasswordInputPolicy | `PasswordInputPolicy.asvsLevel1()`, which `defaults()` returns, enforces 12 code points (since 00.87.00; 8 before). |
 | 2.1.2     | Max ≥ 128 characters                                             | ✅ | PWH-B1 | Defaults to 1024-char max. |
-| 2.1.3     | Truncation disallowed                                            | ✅ | PWH-A4 / PasswordNormalizer | Normalisation preserves length. |
-| 2.1.4     | Allow all printable Unicode                                      | ✅ | PWH-A4 | NFKC normalisation. |
+| 2.1.3     | Truncation disallowed                                            | ✅ | PWH-A4 / PasswordNormalizer | Nothing is truncated; bcrypt refuses more than 71 UTF-8 bytes before any KDF run (SL032). NFKC can change the length, so the length is checked on the normalised form. |
+| 2.1.4     | Allow all printable Unicode                                      | ✅ | PWH-A4 | NFKC normalisation, applied before hashing and verifying since 00.87.00 (SL045). |
 | 2.1.5     | Account password change supported                                | ✅ | PWH-C2 / PasswordChangeService | Atomic, re-auth required. |
 | 2.1.6     | Compromised password check on set / change                        | ✅ | PWH-F1…F6 | Local blocklist + optional HIBP module. |
 | 2.1.7     | Compromised check uses k-anonymity                                | ✅ | PWH-F3 | `jSentinel-credentials-hibp` uses SHA-1 5-char prefix. |

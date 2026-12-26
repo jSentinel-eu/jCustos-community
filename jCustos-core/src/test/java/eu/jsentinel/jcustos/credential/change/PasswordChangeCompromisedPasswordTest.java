@@ -73,7 +73,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PasswordChangeCompromisedPasswordTest {
 
   private static final String CURRENT = "correct horse battery";
-  private static final String LISTED = "Sommer2026!";
+  private static final String LISTED = "Sommer-2026!";
 
   /** Counts the KDF permits it hands out; never refuses. */
   private static final class CountingLimiter implements KdfExecutionLimiter {
@@ -138,7 +138,7 @@ class PasswordChangeCompromisedPasswordTest {
     kit.register("alice", CURRENT, CredentialStatus.ACTIVE);
 
     PasswordChangeResult result = checkingService(blocklist, CompromisedPasswordPolicy.defaults())
-        .change(command(CURRENT, "ｓｏｍｍｅｒ２０２６！"));
+        .change(command(CURRENT, "ｓｏｍｍｅｒ－２０２６！"));
 
     assertEquals(PasswordInputViolation.COMPROMISED,
         assertInstanceOf(PasswordChangeResult.NewPasswordRejected.class, result).violation());

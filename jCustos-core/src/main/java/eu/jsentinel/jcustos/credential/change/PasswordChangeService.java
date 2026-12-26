@@ -52,6 +52,7 @@ import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidationResult;
 import eu.jsentinel.jcustos.credential.input.PasswordInputValidator;
 import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
+import eu.jsentinel.jcustos.credential.input.PasswordNormalizer;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleDecision;
 import eu.jsentinel.jcustos.credential.lifecycle.CredentialLifecycleService;
 import eu.jsentinel.jcustos.credential.lifecycle.InvalidStatusTransitionException;
@@ -60,6 +61,7 @@ import eu.jsentinel.jcustos.credential.password.DefaultPasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.PasswordHashingService;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperUnavailableException;
+import eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException;
 import eu.jsentinel.jcustos.credential.reset.ResetTokenStore;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 import eu.jsentinel.jcustos.credential.store.CredentialRecord;
@@ -67,6 +69,9 @@ import eu.jsentinel.jcustos.credential.store.CredentialStatus;
 import eu.jsentinel.jcustos.credential.store.CredentialStore;
 import eu.jsentinel.jcustos.credential.store.CredentialUpdateResult;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
@@ -99,7 +104,13 @@ import java.util.function.Function;
  *   <li>Validate the proposed new password through the input policy and,
  *       when configured ({@link #withContextAwareValidation}), through the
  *       context-aware rules - user name, e-mail parts, forbidden terms. A
- *       rejection here surfaces the structural reason.</li>
+ *       rejection here surfaces the structural reason. Since 00.87.00 the
+ *       hashing service is asked in the same step whether its algorithm can
+ *       hash the new password at all
+ *       ({@link PasswordHashingService#inputViolation(SecretValue)}; bcrypt
+ *       cannot take more than 71 UTF-8 bytes or U+0000) - before the
+ *       verification, so that the answer says nothing about the current
+ *       password (SL032, CWE-203).</li>
  *   <li>When a compromised-password check is configured
  *       ({@link #withCompromisedPasswordCheck}), ask it: a listed password →
  *       {@code NewPasswordRejected(COMPROMISED)}; a check that could not be
@@ -127,7 +138,11 @@ import java.util.function.Function;
  *       → {@code VerificationUnavailable}, the answer of a shed verification,
  *       so that it does not single out a right guess of the current password
  *       (since 00.84.00); likewise a hash whose pepper source cannot compute
- *       the tag ({@code PepperUnavailableException}, since 00.85.00).</li>
+ *       the tag ({@code PepperUnavailableException}, since 00.85.00). A
+ *       {@code PasswordNotRepresentableException} of a provider that refuses
+ *       input only inside {@code hash} → {@code NewPasswordRejected} with its
+ *       reason, nothing written (since 00.87.00, defence in depth behind the
+ *       check above).</li>
  *   <li>Compare-and-swap the encoded hash with the original envelope as
  *       witness, through {@link CredentialStore#replaceSecretIfCurrent}: the
  *       change time is recorded and a compromise marker cleared in the same
@@ -587,6 +602,15 @@ public final class PasswordChangeService implements HasLogger {
     if (inputCheck instanceof PasswordInputValidationResult.Rejected rejected) {
       return Verdict.notCounted(newPasswordRejected(account, rejected.violation()));
     }
+    // SL032 (CWE-203, CWE-755): what the hashing algorithm cannot take - bcrypt's
+    // 71 UTF-8 bytes, U+0000 - is refused here, before the verification. Found only
+    // when the new password is hashed, it told a right guess of the current password
+    // from a wrong one.
+    Optional<PasswordInputViolation> unrepresentable =
+        hashingService.inputViolation(command.newPassword());
+    if (unrepresentable.isPresent()) {
+      return Verdict.notCounted(newPasswordRejected(account, unrepresentable.get()));
+    }
     // SL043 (CWE-521): the context-aware rules are free as well.
     Result<PasswordInputValidationResult, String> contextCheck =
         checkContext(record, command.newPassword());
@@ -636,8 +660,8 @@ public final class PasswordChangeService implements HasLogger {
     // Writing the verified current password again would clear MUST_CHANGE with
     // the initial password still valid. Compared only now, after the
     // verification: before it, the answer would be a KDF-free oracle for the
-    // current password (CWE-203). The hashing service does not normalise its
-    // input, so the plain UTF-8 bytes are the comparison form.
+    // current password (CWE-203). Since 00.87.00 the hashing service hashes the
+    // normalised form (SL045), so the two passwords are compared in that form.
     if (sameSecret(command.currentPassword(), command.newPassword())) {
       return newPasswordRejected(account, PasswordInputViolation.SAME_AS_CURRENT);
     }
@@ -671,6 +695,11 @@ public final class PasswordChangeService implements HasLogger {
       // F26 (CWE-703): the pepper source - a token in store mode - could not compute the tag
       // of the new hash. Same answer as a shed hash: try again later, nothing written.
       return unavailable(account);
+    } catch (PasswordNotRepresentableException notRepresentable) {
+      // SL032 (CWE-755): defence in depth behind the check before the verification, for a
+      // hashing service or provider that refuses only inside hash. An orderly refusal of the
+      // new password, nothing written.
+      return newPasswordRejected(account, notRepresentable.violation());
     }
 
     Instant now = Instant.now(clock);
@@ -864,15 +893,51 @@ public final class PasswordChangeService implements HasLogger {
    * Compares two passwords in constant time over their UTF-8 encoding and
    * zeroes the copies afterwards (SB22).
    */
-  private static boolean sameSecret(
-      SecretValue current, SecretValue proposed) {
-    byte[] currentBytes = current.asUtf8Bytes();
-    byte[] proposedBytes = proposed.asUtf8Bytes();
+  /**
+   * SB22, SL045 (CWE-620, CWE-176): whether the two passwords are one secret for the
+   * hashing service - equal in the normalised form of the input policy, compared in
+   * constant time over their UTF-8 bytes. Every temporary is zeroed (CWE-226).
+   */
+  private boolean sameSecret(SecretValue current, SecretValue proposed) {
+    char[] currentChars = current.asChars();
+    char[] proposedChars = proposed.asChars();
+    char[] currentForm = null;
+    char[] proposedForm = null;
+    byte[] currentBytes = null;
+    byte[] proposedBytes = null;
     try {
+      currentForm = PasswordNormalizer.normalizedCopy(currentChars, inputPolicy);
+      proposedForm = PasswordNormalizer.normalizedCopy(proposedChars, inputPolicy);
+      currentBytes = utf8(currentForm);
+      proposedBytes = utf8(proposedForm);
       return MessageDigest.isEqual(currentBytes, proposedBytes);
     } finally {
-      Arrays.fill(currentBytes, (byte) 0);
-      Arrays.fill(proposedBytes, (byte) 0);
+      Arrays.fill(currentChars, '\0');
+      Arrays.fill(proposedChars, '\0');
+      zero(currentForm);
+      zero(proposedForm);
+      if (currentBytes != null) {
+        Arrays.fill(currentBytes, (byte) 0);
+      }
+      if (proposedBytes != null) {
+        Arrays.fill(proposedBytes, (byte) 0);
+      }
+    }
+  }
+
+  private static byte[] utf8(char[] chars) {
+    ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(chars));
+    byte[] out = new byte[encoded.remaining()];
+    encoded.get(out);
+    if (encoded.hasArray()) {
+      Arrays.fill(encoded.array(), (byte) 0);
+    }
+    return out;
+  }
+
+  private static void zero(char[] chars) {
+    if (chars != null) {
+      Arrays.fill(chars, '\0');
     }
   }
 

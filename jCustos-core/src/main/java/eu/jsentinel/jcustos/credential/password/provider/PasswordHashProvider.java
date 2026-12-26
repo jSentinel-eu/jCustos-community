@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.password.provider;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.ProviderVerificationResult;
 import eu.jsentinel.jcustos.credential.password.RehashReason;
@@ -147,6 +149,37 @@ public interface PasswordHashProvider {
    */
   default Optional<RehashReason> rehashHint(PasswordHashEnvelope envelope) {
     Objects.requireNonNull(envelope, "envelope");
+    return Optional.empty();
+  }
+
+  /**
+   * Whether {@link #hash(char[], PasswordHashPolicy, Optional)} can take
+   * {@code password} as it stands (SL032, CWE-203, CWE-755).
+   *
+   * <p>Some algorithms cannot represent every password: bcrypt takes at most
+   * 71 UTF-8 bytes and refuses U+0000 and the empty password. Reported only
+   * inside {@code hash}, such a refusal surfaced after the current password of
+   * a change had been verified - an oracle for that password - and after a
+   * reset link had been redeemed, which spent the link. Callers ask here
+   * first, before any KDF run; a provider that refuses input in {@code hash}
+   * reports the same refusal here and throws a
+   * {@link PasswordNotRepresentableException} carrying the same
+   * {@link PasswordInputViolation} from {@code hash}.</p>
+   *
+   * <p>Must be cheap: no KDF, no copy of the password into a {@code String},
+   * no dependency on where in the password the offending character sits that
+   * a caller could time. Must not throw for a non-null array and must not
+   * modify it. The password reaches this method in the form the pipeline
+   * hashes, that is after the Unicode normalisation of the input policy.</p>
+   *
+   * @param password caller-owned character array; not modified
+   * @return the structural reason {@code hash} would refuse the password, or
+   *         empty when it can be hashed (the default)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<PasswordInputViolation> inputViolation(char[] password) {
+    Objects.requireNonNull(password, "password");
     return Optional.empty();
   }
 

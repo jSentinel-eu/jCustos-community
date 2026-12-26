@@ -28,6 +28,9 @@ import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
 import eu.jsentinel.jcustos.credential.PublicFailureType;
+import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
+import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
+import eu.jsentinel.jcustos.credential.input.PasswordNormalizer;
 import eu.jsentinel.jcustos.credential.password.dummy.DummyVerificationContext;
 import eu.jsentinel.jcustos.credential.password.dummy.DummyVerificationService;
 import eu.jsentinel.jcustos.credential.password.envelope.PasswordHashCodec;
@@ -50,10 +53,12 @@ import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidationExc
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashValidator;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProviderRegistry;
+import eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException;
 import eu.jsentinel.jcustos.credential.password.provider.ResourceEstimate;
 import eu.jsentinel.jcustos.credential.password.rehash.RehashDecisionEngine;
 
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -243,6 +248,34 @@ import java.util.Optional;
  * lock out the accounts rehashed in the meantime. Until 00.84.30 every such
  * hash was refused as {@code VERIFICATION_FAILED_INVALID_PARAMETERS}, without
  * a log line, in a way indistinguishable from a wrong password.</p>
+ *
+ * <h2>Unicode normalisation (since 00.87.00)</h2>
+ * <p>The pipeline hashes and verifies the password in the form
+ * {@link PasswordNormalizer#normalizedCopy(char[], PasswordInputPolicy)} gives
+ * under its {@link #inputPolicy() input policy} - {@link PasswordInputPolicy#defaults()},
+ * NFKC, unless {@link #withInputPolicy(PasswordInputPolicy)} set another - so a
+ * password set with a precomposed {@code ö} verifies when a client sends
+ * {@code o} and a combining diaeresis, and a full-width spelling verifies as
+ * its ASCII form (SL045, CWE-176). Up to and including 00.86.00 nothing was
+ * normalised, although {@link PasswordInputPolicy} and the standards mappings
+ * said so. A hash written then from a password whose normalised form differs
+ * keeps verifying: when the two forms differ, both are verified under the one
+ * KDF permit, which then weighs two derivations, and a match of the form as
+ * entered is reported once by {@link #needsRehash(String)} as
+ * {@link RehashReason#INPUT_NOT_NORMALISED}, so the caller rewrites the hash
+ * from the normalised form (decision SL045-D2). Both forms always run, and the
+ * dummy paths run twice as well, so the duration depends only on the input. A
+ * password whose forms do not differ - every ASCII password - costs one
+ * derivation as before.</p>
+ *
+ * <h2>Input the preferred provider cannot hash (since 00.87.00)</h2>
+ * <p>{@link #inputViolation(char[])} asks the preferred provider, without a KDF
+ * run, whether it can hash a new password in its normalised form - bcrypt
+ * cannot take more than 71 UTF-8 bytes, U+0000 or the empty password. The
+ * password change and reset services ask before they verify the current
+ * password or redeem a link (SL032, CWE-203, CWE-755). {@link #hash(char[])}
+ * passes the provider's {@link PasswordNotRepresentableException} on
+ * unchanged.</p>
  */
 public final class DefaultPasswordHashingService
     implements PasswordHashingService, HasLogger {
@@ -264,6 +297,8 @@ public final class DefaultPasswordHashingService
   private final ResourceEstimate dummyEstimate;
   private final VerificationCostFloor costFloor;
   private final CredentialVerificationObserver observer;
+  private final PasswordInputPolicy inputPolicy;
+  private final RawFormMatches rawFormMatches;
   private final ShedLogThrottle shedLogThrottle = new ShedLogThrottle();
   private final ShedLogThrottle pepperLogThrottle = new ShedLogThrottle();
 
@@ -282,7 +317,8 @@ public final class DefaultPasswordHashingService
       KdfExecutionLimiter limiter,
       DummyVerificationService dummyService) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
-        dummyService, null, true, CredentialVerificationObserver.NONE);
+        dummyService, null, true, CredentialVerificationObserver.NONE,
+        PasswordInputPolicy.defaults(), new RawFormMatches());
   }
 
 
@@ -306,7 +342,7 @@ public final class DefaultPasswordHashingService
       VerificationCostFloor costFloor) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
         dummyService, Objects.requireNonNull(costFloor, "costFloor"), false,
-        CredentialVerificationObserver.NONE);
+        CredentialVerificationObserver.NONE, PasswordInputPolicy.defaults(), new RawFormMatches());
   }
 
   /**
@@ -334,7 +370,8 @@ public final class DefaultPasswordHashingService
       VerificationCostFloor costFloor,
       CredentialVerificationObserver observer) {
     this(codec, validator, providerRegistry, pepperService, policy, rehashEngine, limiter,
-        dummyService, Objects.requireNonNull(costFloor, "costFloor"), false, observer);
+        dummyService, Objects.requireNonNull(costFloor, "costFloor"), false, observer,
+        PasswordInputPolicy.defaults(), new RawFormMatches());
   }
 
   private DefaultPasswordHashingService(
@@ -348,8 +385,12 @@ public final class DefaultPasswordHashingService
       DummyVerificationService dummyService,
       VerificationCostFloor costFloor,
       boolean calibrate,
-      CredentialVerificationObserver observer) {
+      CredentialVerificationObserver observer,
+      PasswordInputPolicy inputPolicy,
+      RawFormMatches rawFormMatches) {
     this.observer = Objects.requireNonNull(observer, "observer");
+    this.inputPolicy = Objects.requireNonNull(inputPolicy, "inputPolicy");
+    this.rawFormMatches = Objects.requireNonNull(rawFormMatches, "rawFormMatches");
     this.codec = Objects.requireNonNull(codec, "codec");
     this.validator = Objects.requireNonNull(validator, "validator");
     this.providerRegistry = Objects.requireNonNull(
@@ -412,12 +453,85 @@ public final class DefaultPasswordHashingService
   @ExperimentalJCustosApi
   public DefaultPasswordHashingService withObserver(CredentialVerificationObserver observer) {
     return new DefaultPasswordHashingService(codec, validator, providerRegistry, pepperService,
-        policy, rehashEngine, limiter, dummyService, costFloor, false, observer);
+        policy, rehashEngine, limiter, dummyService, costFloor, false, observer, inputPolicy,
+        rawFormMatches);
+  }
+
+  /**
+   * The same pipeline &mdash; same providers, policy, limiter, observer and
+   * floor &mdash; normalising passwords under {@code inputPolicy} instead of
+   * {@link PasswordInputPolicy#defaults()} (SL045, CWE-176). Pass the policy
+   * that the password change and reset services validate with, so that the
+   * form that is measured is the form that is hashed. A policy with
+   * {@link PasswordInputPolicy#unicodeNormalisationEnabled()} {@code false}
+   * hashes and verifies passwords as they are entered, as every pipeline did
+   * up to and including 00.86.00. This pipeline is left unchanged.
+   *
+   * @param inputPolicy the policy whose normalisation applies; non-null
+   * @return a pipeline that normalises under {@code inputPolicy}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public DefaultPasswordHashingService withInputPolicy(PasswordInputPolicy inputPolicy) {
+    return new DefaultPasswordHashingService(codec, validator, providerRegistry, pepperService,
+        policy, rehashEngine, limiter, dummyService, costFloor, false, observer,
+        Objects.requireNonNull(inputPolicy, "inputPolicy"), rawFormMatches);
+  }
+
+  /**
+   * The input policy whose Unicode normalisation this pipeline applies before
+   * it hashes or verifies a password (SL045).
+   *
+   * @return the input policy; {@link PasswordInputPolicy#defaults()} unless
+   *         {@link #withInputPolicy(PasswordInputPolicy)} set another
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public PasswordInputPolicy inputPolicy() {
+    return inputPolicy;
   }
 
   @Override
   public PasswordHashResult hash(char[] password) {
     Objects.requireNonNull(password, "password");
+    // SL045 (CWE-176): the normalised form is what is stored, so equivalent spellings verify.
+    char[] hashed = PasswordNormalizer.normalizedCopy(password, inputPolicy);
+    try {
+      return hashNormalized(hashed);
+    } finally {
+      Arrays.fill(hashed, '\0');
+    }
+  }
+
+  /**
+   * SL032 (CWE-203, CWE-755): asks the preferred provider, with the password in
+   * the normalised form {@link #hash(char[])} would hand it. A check that fails
+   * is logged and reported as "no violation"; {@code hash} then still refuses
+   * the password, through a {@link PasswordNotRepresentableException} the
+   * callers of the library catch.
+   */
+  @Override
+  public Optional<PasswordInputViolation> inputViolation(char[] password) {
+    Objects.requireNonNull(password, "password");
+    Optional<PasswordHashProvider> provider = providerRegistry
+        .resolve(policy.preferredProviderId(), policy.preferredAlgorithm());
+    if (provider.isEmpty()) {
+      return Optional.empty();
+    }
+    char[] hashed = PasswordNormalizer.normalizedCopy(password, inputPolicy);
+    try {
+      return Objects.requireNonNull(provider.get().inputViolation(hashed), "inputViolation");
+    } catch (RuntimeException checkFailure) {
+      logger().warn("credential/input-check-failed: provider {} could not check a new"
+              + " password: {}", LogFieldScrubber.scrub(provider.get().providerId()),
+          checkFailure.getClass().getName());
+      return Optional.empty();
+    } finally {
+      Arrays.fill(hashed, '\0');
+    }
+  }
+
+  private PasswordHashResult hashNormalized(char[] password) {
     PasswordHashProvider provider = providerRegistry
         .resolve(policy.preferredProviderId(), policy.preferredAlgorithm())
         .orElseThrow(() -> new IllegalStateException(
@@ -462,10 +576,34 @@ public final class DefaultPasswordHashingService
   public CredentialVerificationResult verify(
       char[] password, String encodedHash) {
     Objects.requireNonNull(password, "password");
+    // SL045 (CWE-176): the normalised form first; the form as entered as well when the two
+    // differ, because every hash up to 00.86.00 was derived from the form as entered.
+    char[] normalized = PasswordNormalizer.normalizedCopy(password, inputPolicy);
+    try {
+      return verifyForms(normalized,
+          Arrays.equals(normalized, password) ? null : password, encodedHash);
+    } finally {
+      Arrays.fill(normalized, '\0');
+    }
+  }
+
+  /**
+   * The verification pipeline for one or two forms of the password.
+   *
+   * @param normalized the normalised form; always evaluated
+   * @param asEntered  the form as entered when it differs from {@code normalized},
+   *                   otherwise {@code null}
+   */
+  private CredentialVerificationResult verifyForms(
+      char[] normalized, char[] asEntered, String encodedHash) {
     // SB21: decode, validate and resolve first - all cheap, no KDF - so the
     // permit can be weighed with the cost of what follows.
     PreparedVerification prepared = prepare(encodedHash);
-    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(prepared.estimate());
+    // SL045-D2: two forms run two KDFs under the one lease, which weighs both.
+    ResourceEstimate estimate = asEntered == null
+        ? prepared.estimate()
+        : twice(prepared.estimate());
+    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(estimate);
     if (lease.isEmpty()) {
       return report(shed(), Optional.empty(), true);
     }
@@ -477,9 +615,9 @@ public final class DefaultPasswordHashingService
       try (KdfExecutionLimiter.Lease l = lease.get()) {
         result = switch (prepared) {
           case PreparedVerification.Rejected rejected ->
-              dummyUnderLease(password, rejected.context(), rejected.event());
+              dummyForms(normalized, asEntered, rejected.context(), rejected.event());
           case PreparedVerification.Ready ready ->
-              verifyUnderLease(password, ready.record(), ready.provider());
+              verifyReadyForms(normalized, asEntered, ready, encodedHash);
         };
       }
       // SB19: logged and observed after the lease is returned, inside the floor.
@@ -498,23 +636,77 @@ public final class DefaultPasswordHashingService
     }
   }
 
+  /**
+   * SL045-D2 (CWE-176, CWE-208): the real verification of one or both forms. With
+   * two forms both always run, so the duration depends on the input and not on
+   * which form the stored hash was derived from. The normalised form wins; a match
+   * of the form as entered only is a hash written before 00.87.00, which
+   * {@link #needsRehash(String)} then reports once as
+   * {@link RehashReason#INPUT_NOT_NORMALISED}. A first run that could not be
+   * carried out - a pepper source that is down - ends the attempt.
+   */
+  private CredentialVerificationResult verifyReadyForms(
+      char[] normalized, char[] asEntered, PreparedVerification.Ready ready,
+      String encodedHash) {
+    CredentialVerificationResult first =
+        verifyUnderLease(normalized, ready.record(), ready.provider());
+    if (asEntered == null || first.temporarilyUnavailable()) {
+      return first;
+    }
+    CredentialVerificationResult second =
+        verifyUnderLease(asEntered, ready.record(), ready.provider());
+    if (first instanceof CredentialVerificationResult.Verified) {
+      return first;
+    }
+    if (second instanceof CredentialVerificationResult.Verified) {
+      // keyed by the caller's string, which is what needsRehash receives
+      rawFormMatches.remember(encodedHash);
+      return second;
+    }
+    // "could not tell" for the form as entered is no mismatch (JS-SEC-126, CWE-636)
+    return second.temporarilyUnavailable() ? second : first;
+  }
+
+  /**
+   * SL045-D2 (CWE-203, CWE-208): the dummy KDF once per form, so that a password
+   * whose normalised form differs costs as much for an unknown user or a damaged
+   * hash as for a real one - otherwise such a password would enumerate accounts.
+   */
+  private CredentialVerificationResult.Failed dummyForms(
+      char[] normalized, char[] asEntered, DummyVerificationContext context,
+      InternalAuditEventType event) {
+    CredentialVerificationResult.Failed first = dummyUnderLease(normalized, context, event);
+    if (asEntered == null || first.temporarilyUnavailable()) {
+      return first;
+    }
+    CredentialVerificationResult.Failed second = dummyUnderLease(asEntered, context, event);
+    return second.temporarilyUnavailable() ? second : first;
+  }
+
   @Override
   public CredentialVerificationResult verifyAgainstNothing(char[] password) {
     Objects.requireNonNull(password, "password");
-    Optional<KdfExecutionLimiter.Lease> lease = limiter.acquire(dummyEstimate);
-    if (lease.isEmpty()) {
-      return report(shed(), Optional.empty(), false);
-    }
-    long start = costFloor.start();
+    char[] normalized = PasswordNormalizer.normalizedCopy(password, inputPolicy);
+    char[] asEntered = Arrays.equals(normalized, password) ? null : password;
     try {
-      CredentialVerificationResult.Failed result;
-      try (KdfExecutionLimiter.Lease l = lease.get()) {
-        result = dummyUnderLease(password, DummyVerificationContext.UNKNOWN_USER,
-            InternalAuditEventType.VERIFICATION_DUMMY_PATH);
+      Optional<KdfExecutionLimiter.Lease> lease =
+          limiter.acquire(asEntered == null ? dummyEstimate : twice(dummyEstimate));
+      if (lease.isEmpty()) {
+        return report(shed(), Optional.empty(), false);
       }
-      return report(result, Optional.empty(), false);
+      long start = costFloor.start();
+      try {
+        CredentialVerificationResult.Failed result;
+        try (KdfExecutionLimiter.Lease l = lease.get()) {
+          result = dummyForms(normalized, asEntered, DummyVerificationContext.UNKNOWN_USER,
+              InternalAuditEventType.VERIFICATION_DUMMY_PATH);
+        }
+        return report(result, Optional.empty(), false);
+      } finally {
+        costFloor.awaitFloor(start);
+      }
     } finally {
-      costFloor.awaitFloor(start);
+      Arrays.fill(normalized, '\0');
     }
   }
 
@@ -522,6 +714,11 @@ public final class DefaultPasswordHashingService
   public RehashDecision needsRehash(String encodedHash) {
     if (encodedHash == null) {
       return RehashDecision.NotRequired.INSTANCE;
+    }
+    // SL045-D2: verified only in the form as entered - rewrite it from the normalised form.
+    if (rawFormMatches.consume(encodedHash)) {
+      return new RehashDecision.Required(
+          RehashReason.INPUT_NOT_NORMALISED, policy.policyVersion());
     }
     try {
       PasswordHashRecord record = codec.decode(encodedHash);
@@ -890,6 +1087,14 @@ public final class DefaultPasswordHashingService
     }
   }
 
+  /** SL045-D2: two derivations in a row - twice the time, the memory of one. */
+  private static ResourceEstimate twice(ResourceEstimate estimate) {
+    long cpu = estimate.estimatedCpuTimeMicros();
+    return new ResourceEstimate(
+        cpu > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : cpu * 2,
+        estimate.estimatedMemoryBytes());
+  }
+
   private static ResourceEstimate larger(ResourceEstimate a, ResourceEstimate b) {
     return new ResourceEstimate(
         Math.max(a.estimatedCpuTimeMicros(), b.estimatedCpuTimeMicros()),
@@ -1118,6 +1323,34 @@ public final class DefaultPasswordHashingService
       public Optional<PasswordHashEnvelope> envelope() {
         return Optional.of(record.envelope());
       }
+    }
+  }
+
+  /**
+   * SL045-D2: the stored hashes that verified in the form as entered only, so
+   * that the next {@link #needsRehash(String)} of each asks for a rewrite from
+   * the normalised form. Bounded; the oldest entry gives way first. Shared by
+   * the copies {@link #withObserver} and {@link #withInputPolicy} build. The
+   * entries are encoded hashes the caller holds anyway, never a password.
+   */
+  private static final class RawFormMatches {
+
+    /** At most this many hashes wait for their rewrite at a time. */
+    private static final int CAPACITY = 1024;
+
+    private final Map<String, Boolean> pending = new LinkedHashMap<>() {
+      @Override
+      protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+        return size() > CAPACITY;
+      }
+    };
+
+    synchronized void remember(String encodedHash) {
+      pending.put(encodedHash, Boolean.TRUE);
+    }
+
+    synchronized boolean consume(String encodedHash) {
+      return pending.remove(encodedHash) != null;
     }
   }
 

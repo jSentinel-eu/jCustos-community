@@ -68,7 +68,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("Password blocklists — the reset service refuses a listed new password and keeps the link")
 class PasswordResetCompromisedPasswordTest {
 
-  private static final String LISTED = "Sommer2026!";
+  private static final String LISTED = "Sommer-2026!";
   private static final String FRESH = "Glacier-Lantern-Orbit-42";
 
   /** Counts the KDF permits it hands out; never refuses. */
@@ -144,7 +144,7 @@ class PasswordResetCompromisedPasswordTest {
     SelectorVerifierToken token = issue(reset);
 
     assertSame(PasswordResetConsumeResult.Failed.INSTANCE,
-        reset.consume(token.encode(), SecretValue.ofString("ＳＯＭＭＥＲ２０２６！")));
+        reset.consume(token.encode(), SecretValue.ofString("ＳＯＭＭＥＲ－２０２６！")));
     assertTrue(kit.passwordIs("alice", "correct horse battery"));
     assertEquals(ResetTokenStatus.ISSUED, status(token));
   }

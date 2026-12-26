@@ -25,6 +25,7 @@ package eu.jsentinel.jcustos.credential.password.bouncycastle.bcrypt;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.credential.CredentialType;
 import eu.jsentinel.jcustos.credential.InternalAuditEventType;
+import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.password.PasswordHashResult;
 import eu.jsentinel.jcustos.credential.password.ProviderVerificationResult;
 import eu.jsentinel.jcustos.credential.password.RehashReason;
@@ -34,6 +35,7 @@ import eu.jsentinel.jcustos.credential.password.pepper.PepperApplicator;
 import eu.jsentinel.jcustos.credential.password.pepper.PepperReference;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider;
+import eu.jsentinel.jcustos.credential.password.provider.PasswordNotRepresentableException;
 import org.bouncycastle.crypto.generators.BCrypt;
 
 import java.nio.charset.StandardCharsets;
@@ -86,6 +88,24 @@ import java.util.Optional;
  * policy-level length cap. A configured pepper does not lift the limit: it
  * is applied to the bcrypt output, not to the password.</p>
  *
+ * <h2>Asking before hashing (since 00.87.00)</h2>
+ * <p>{@link #inputViolation(char[])} reports the three refusals of
+ * {@code hash} without a KDF run: more than
+ * {@value BcryptParameterNames#MAX_TERMINATED_PASSWORD_BYTES} UTF-8 bytes as
+ * {@link PasswordInputViolation#TOO_LONG}, U+0000 as
+ * {@link PasswordInputViolation#CONTAINS_CONTROL_CHARACTER} and the empty
+ * password as {@link PasswordInputViolation#TOO_SHORT} (decision SL032-D1).
+ * The default hashing service passes the question on, and
+ * {@code PasswordChangeService} and {@code PasswordResetService} ask before
+ * they verify the current password or redeem a reset link (SL032, CWE-203,
+ * CWE-755). Up to 00.86.00 the refusals surfaced only from {@code hash}:
+ * after the current password of a change had verified - telling a right guess
+ * from a wrong one - and after a reset link had been spent. The three
+ * exceptions of {@code hash} extend {@link PasswordNotRepresentableException}
+ * since 00.87.00 and carry the same reason; {@link BcryptDefaults#inputPolicy()}
+ * is an input policy that refuses control characters and caps the length at
+ * the byte limit for ASCII input.</p>
+ *
  * <h2>Password shucking</h2>
  * <p>Pre-hashing a password before handing it to bcrypt without a
  * site-wide secret (pepper) lets attackers shuck the outer hash. This
@@ -137,6 +157,61 @@ public final class BcryptPasswordHashProvider implements PasswordHashProvider {
     return BcryptParameterNames.TERMINATOR_NUL.equals(terminator)
         ? Optional.empty()
         : Optional.of(RehashReason.PARAMETERS_OUTDATED);
+  }
+
+  /**
+   * SL032 (CWE-203, CWE-755): what {@link #hash(char[], PasswordHashPolicy, Optional)}
+   * refuses, reported without a KDF run and without copying the password: the empty
+   * password as {@link PasswordInputViolation#TOO_SHORT}, U+0000 as
+   * {@link PasswordInputViolation#CONTAINS_CONTROL_CHARACTER} and more than
+   * {@value BcryptParameterNames#MAX_TERMINATED_PASSWORD_BYTES} UTF-8 bytes as
+   * {@link PasswordInputViolation#TOO_LONG}, in the order {@code hash} checks them. The
+   * byte count follows the encoder {@code hash} uses: an unpaired surrogate becomes the
+   * one-byte replacement character.
+   *
+   * @param password caller-owned character array; not modified
+   * @return the refusal {@code hash} would raise, or empty
+   * @since 00.87.00
+   */
+  @Override
+  @ExperimentalJCustosApi
+  public Optional<PasswordInputViolation> inputViolation(char[] password) {
+    Objects.requireNonNull(password, "password");
+    if (password.length == 0) {
+      return Optional.of(PasswordInputViolation.TOO_SHORT);
+    }
+    if (containsNul(password)) {
+      return Optional.of(PasswordInputViolation.CONTAINS_CONTROL_CHARACTER);
+    }
+    return utf8Length(password) > BcryptParameterNames.MAX_TERMINATED_PASSWORD_BYTES
+        ? Optional.of(PasswordInputViolation.TOO_LONG)
+        : Optional.empty();
+  }
+
+  /**
+   * The length of the UTF-8 encoding {@link #encodeUtf8(char[], int)} produces, counted
+   * without encoding: a surrogate pair takes four bytes, an unpaired surrogate the one
+   * byte of the replacement character {@code ?}.
+   */
+  private static int utf8Length(char[] password) {
+    int bytes = 0;
+    for (int i = 0; i < password.length; i++) {
+      char c = password[i];
+      if (c < 0x80) {
+        bytes += 1;
+      } else if (c < 0x800) {
+        bytes += 2;
+      } else if (Character.isHighSurrogate(c) && i + 1 < password.length
+          && Character.isLowSurrogate(password[i + 1])) {
+        bytes += 4;
+        i++;
+      } else if (Character.isSurrogate(c)) {
+        bytes += 1;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
   }
 
   @Override
@@ -406,13 +481,18 @@ public final class BcryptPasswordHashProvider implements PasswordHashProvider {
    * the 72 key bytes (JS-SEC-133). Surfaced to callers of
    * {@link #hash(char[], PasswordHashPolicy, java.util.Optional)} so
    * the bootstrap or registration path can reject overlong passwords
-   * up front instead of silently truncating them.
+   * up front instead of silently truncating them. Since 00.87.00 a
+   * {@link PasswordNotRepresentableException} with
+   * {@link PasswordInputViolation#TOO_LONG}; {@link #inputViolation(char[])}
+   * reports the same limit without a KDF run.
    */
-  public static final class BcryptInputTooLongException extends RuntimeException {
+  public static final class BcryptInputTooLongException
+      extends PasswordNotRepresentableException {
     public BcryptInputTooLongException() {
       super("password exceeds the bcrypt input limit of "
           + BcryptParameterNames.MAX_TERMINATED_PASSWORD_BYTES
-          + " UTF-8 bytes (72 including the NUL terminator)");
+          + " UTF-8 bytes (72 including the NUL terminator)",
+          PasswordInputViolation.TOO_LONG);
     }
   }
 
@@ -426,9 +506,10 @@ public final class BcryptPasswordHashProvider implements PasswordHashProvider {
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  public static final class BcryptEmptyPasswordException extends RuntimeException {
+  public static final class BcryptEmptyPasswordException
+      extends PasswordNotRepresentableException {
     public BcryptEmptyPasswordException() {
-      super("bcrypt cannot hash an empty password");
+      super("bcrypt cannot hash an empty password", PasswordInputViolation.TOO_SHORT);
     }
   }
 
@@ -444,9 +525,11 @@ public final class BcryptPasswordHashProvider implements PasswordHashProvider {
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  public static final class BcryptNulCharacterException extends RuntimeException {
+  public static final class BcryptNulCharacterException
+      extends PasswordNotRepresentableException {
     public BcryptNulCharacterException() {
-      super("bcrypt cannot hash a password that contains U+0000");
+      super("bcrypt cannot hash a password that contains U+0000",
+          PasswordInputViolation.CONTAINS_CONTROL_CHARACTER);
     }
   }
 }

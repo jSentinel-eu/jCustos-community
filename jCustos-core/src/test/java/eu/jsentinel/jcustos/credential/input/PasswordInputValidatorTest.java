@@ -40,10 +40,10 @@ class PasswordInputValidatorTest {
   private final PasswordInputPolicy defaults = PasswordInputPolicy.defaults();
 
   @Test
-  @DisplayName("OWASP defaults accept an 8-character password")
+  @DisplayName("SL047: the defaults accept a 12-character password")
   void acceptMinLength() {
     PasswordInputValidationResult result = validator.validate(
-        "hunter22".toCharArray(), defaults);
+        "hunter22-abc".toCharArray(), defaults);
     assertSame(PasswordInputValidationResult.Accepted.INSTANCE, result);
   }
 
@@ -81,7 +81,7 @@ class PasswordInputValidatorTest {
   @DisplayName("Control characters are accepted by default")
   void controlCharsAcceptedByDefault() {
     assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
-        validator.validate("hunter22\t".toCharArray(), defaults));
+        validator.validate("hunter22-abc\t".toCharArray(), defaults));
   }
 
   @Test
@@ -99,7 +99,7 @@ class PasswordInputValidatorTest {
   @Test
   @DisplayName("SecretValue overload defends the borrowed array (CWE-226)")
   void secretValueOverloadZeroesBorrowedArray() {
-    SecretValue secret = SecretValue.ofString("hunter22");
+    SecretValue secret = SecretValue.ofString("hunter22-abc");
     validator.validate(secret, defaults);
     // Secret still usable afterwards — the overload zeroes its own
     // borrowed copy, not the SecretValue's internal storage.
@@ -139,13 +139,14 @@ class PasswordInputValidatorTest {
   }
 
   @Test
-  @DisplayName("Defaults are 8..1024 with NFC normalisation enabled")
+  @DisplayName("SL047-D1, SL045-D1: defaults are 12..1024 with NFKC normalisation enabled, as asvsLevel1()")
   void defaultsReflectOwasp() {
-    assertEquals(8, defaults.minLengthChars());
+    assertEquals(12, defaults.minLengthChars());
     assertEquals(1024, defaults.maxLengthChars());
     assertEquals(true, defaults.unicodeNormalisationEnabled());
-    assertEquals(Normalizer.Form.NFC, defaults.normalisationForm());
+    assertEquals(Normalizer.Form.NFKC, defaults.normalisationForm());
     assertEquals(false, defaults.rejectControlCharacters());
+    assertEquals(PasswordInputPolicy.asvsLevel1(), defaults);
   }
 
   // ── Counting units (PWLEN-D1, NIST SP 800-63B-4 §3.1.1.2) ──
@@ -154,7 +155,7 @@ class PasswordInputValidatorTest {
   private static final String SUPPLEMENTARY = Character.toString(0x1F600);
 
   @Test
-  @DisplayName("PWLEN-D1: 4 supplementary characters (8 UTF-16 units) are TOO_SHORT for a minimum of 8")
+  @DisplayName("PWLEN-D1: 4 supplementary characters (8 UTF-16 units) are TOO_SHORT for the default minimum")
   void supplementaryBelowMinimumIsTooShort() {
     char[] password = SUPPLEMENTARY.repeat(4).toCharArray();
     assertEquals(8, password.length, "precondition: two UTF-16 units per character");
@@ -165,18 +166,18 @@ class PasswordInputValidatorTest {
   }
 
   @Test
-  @DisplayName("PWLEN-D1: 7 code points are rejected, 8 accepted, whatever their UTF-16 length")
+  @DisplayName("PWLEN-D1, SL047: 11 code points are rejected, 12 accepted, whatever their UTF-16 length")
   void minimumCountsCodePointsAtBoundary() {
-    // 4 BMP + 3 supplementary = 7 code points, 10 units
-    char[] seven = ("abcd" + SUPPLEMENTARY.repeat(3)).toCharArray();
-    assertEquals(10, seven.length);
+    // 4 BMP + 7 supplementary = 11 code points, 18 units
+    char[] eleven = ("abcd" + SUPPLEMENTARY.repeat(7)).toCharArray();
+    assertEquals(18, eleven.length);
     assertInstanceOf(PasswordInputValidationResult.Rejected.class,
-        validator.validate(seven, defaults));
-    // 4 BMP + 4 supplementary = 8 code points, 12 units
+        validator.validate(eleven, defaults));
+    // 4 BMP + 8 supplementary = 12 code points, 20 units
     assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
-        validator.validate(("abcd" + SUPPLEMENTARY.repeat(4)).toCharArray(), defaults));
+        validator.validate(("abcd" + SUPPLEMENTARY.repeat(8)).toCharArray(), defaults));
     assertSame(PasswordInputValidationResult.Accepted.INSTANCE,
-        validator.validate(SUPPLEMENTARY.repeat(8).toCharArray(), defaults));
+        validator.validate(SUPPLEMENTARY.repeat(12).toCharArray(), defaults));
   }
 
   @Test

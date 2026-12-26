@@ -19,14 +19,14 @@ Status legend identical to `asvs-v2-mapping.md`.
 | PWH-A1 | `PasswordHashingService` facade                  | ✅ | `credential.password.PasswordHashingService`              | `DefaultPasswordHashingServiceTest`                  | ASVS 2.2.5            | CWE-287   |
 | PWH-A2 | Sealed `CredentialVerificationResult`            | ✅ | `credential.password.CredentialVerificationResult`        | ditto                                                | —                    | CWE-203   |
 | PWH-A3 | `$pwh$v=1$…` envelope codec                       | ✅ | `credential.password.envelope.PasswordHashCodec`          | `PasswordHashCodecTest`                              | —                    | CWE-916   |
-| PWH-A4 | Input hygiene + NFKC normalisation                | ✅ | `credential.input.PasswordNormalizer`                     | `PasswordNormalizerTest`                             | NIST 5.1.1.2          | —         |
+| PWH-A4 | Input hygiene + NFKC normalisation; hashed, verified and measured in the normalised form since 00.87.00 (SL045; up to 00.86.00 the normaliser was not called) | ✅ | `credential.input.PasswordNormalizer#normalizedCopy`, `credential.password.DefaultPasswordHashingService` (`withInputPolicy`), `credential.input.PasswordInputValidator` | `PasswordNormalizerTest`, `PasswordNormalisationPipelineTest`, `PasswordInputNormalisationTest`, `PasswordNormalisationEndToEndTest`, `StandardsMappingConsistencyTest` | NIST 5.1.1.2          | CWE-176   |
 
 ## B — Input policy
 
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
-| PWH-B1 | `PasswordInputPolicy` (length + violations)       | ✅ | `credential.input.PasswordInputPolicy/Validator`          | `PasswordInputValidatorTest`                         | ASVS 2.1.1 / 2.1.2    | CWE-521   |
-| PWH-B2 | Context-aware password policy                     | ✅ | `credential.input.ContextAwarePasswordValidator`; wired into change and reset via `withContextAwareValidation` (SL043, 00.87.00) | `ContextAwarePasswordValidatorTest`, `PasswordChangeHistoryTest`, `PasswordResetHistoryTest` | ASVS 2.1.x            | CWE-521   |
+| PWH-B1 | `PasswordInputPolicy` (length + violations); `defaults()` = `asvsLevel1()`: 12..1024, minimum in code points (since 00.87.00, SL047; 8 before) | ✅ | `credential.input.PasswordInputPolicy/Validator`          | `PasswordInputValidatorTest`, `PasswordInputNormalisationTest`, `StandardsMappingConsistencyTest` | ASVS 2.1.1 / 2.1.2    | CWE-521   |
+| PWH-B2 | Context-aware password policy; compared under `PasswordNormalizer.comparisonForm` (NFKC, `Locale.ROOT`) since 00.87.00 (SL036) | ✅ | `credential.input.ContextAwarePasswordValidator`; wired into change and reset via `withContextAwareValidation` (SL043, 00.87.00) | `ContextAwarePasswordValidatorTest`, `ContextAwarePasswordFoldingTest`, `PasswordChangeHistoryTest`, `PasswordResetHistoryTest` | ASVS 2.1.x            | CWE-521, CWE-178, CWE-176 |
 
 ## C — Lifecycle and recovery
 

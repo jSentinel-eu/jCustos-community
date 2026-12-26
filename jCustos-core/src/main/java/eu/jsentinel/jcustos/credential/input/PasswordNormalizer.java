@@ -46,6 +46,14 @@ import java.util.Objects;
  * object. This is the same caveat documented on {@link SecretValue};
  * see CWE-226.</p>
  *
+ * <h2>Where the normalisation runs</h2>
+ * <p>Since 00.87.00 (SL045) {@link #normalizedCopy(char[], PasswordInputPolicy)}
+ * is applied by {@code DefaultPasswordHashingService} to every password it
+ * hashes or verifies and by {@link PasswordInputValidator} before it counts.
+ * Up to and including 00.86.00 nothing in the production code called this
+ * class for the hashed secret, although the policy switched the normalisation
+ * on by default.</p>
+ *
  * <p>Pre-hashing of overlong inputs is intentionally not performed
  * here. The Konzept §11 forbids silent pre-hashing without a real
  * pepper service (password shucking risk); the bcrypt provider rejects
@@ -87,6 +95,40 @@ public final class PasswordNormalizer {
   public static String comparisonForm(CharSequence value) {
     Objects.requireNonNull(value, "value");
     return Normalizer.normalize(value, COMPARISON_FORM).toLowerCase(Locale.ROOT);
+  }
+
+  /**
+   * Returns the form of {@code password} that the pipeline counts, compares and
+   * hashes: the Unicode normalisation of {@code policy} when
+   * {@link PasswordInputPolicy#unicodeNormalisationEnabled()} is set, otherwise
+   * an unchanged copy (SL045, CWE-176).
+   *
+   * <p>This is the one normalisation step of the password pipeline since
+   * 00.87.00: {@code DefaultPasswordHashingService} hashes and verifies this
+   * form, {@link PasswordInputValidator} measures it, and
+   * {@code PasswordChangeService} compares the new password with the current
+   * one in it. Until 00.86.00 no production path called the normaliser, so
+   * every password was hashed as it was entered.</p>
+   *
+   * <p>The result is a fresh array the caller owns and must zero; the input is
+   * neither modified nor zeroed. The JVM-memory caveat of the class applies to
+   * the {@code String} the JDK normaliser builds on the way.</p>
+   *
+   * @param password the password as entered; non-null, not modified
+   * @param policy   the input policy that names the form; non-null
+   * @return a fresh array holding the normalised form
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static char[] normalizedCopy(char[] password, PasswordInputPolicy policy) {
+    Objects.requireNonNull(password, "password");
+    Objects.requireNonNull(policy, "policy");
+    if (!policy.unicodeNormalisationEnabled()
+        || Normalizer.isNormalized(CharBuffer.wrap(password), policy.normalisationForm())) {
+      return password.clone();
+    }
+    return Normalizer.normalize(CharBuffer.wrap(password), policy.normalisationForm())
+        .toCharArray();
   }
 
   /**

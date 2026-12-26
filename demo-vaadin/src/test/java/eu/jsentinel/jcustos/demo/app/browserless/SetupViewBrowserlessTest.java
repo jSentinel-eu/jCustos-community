@@ -175,7 +175,7 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
   void passwordMismatchWarns() {
     navigate(SetupView.class);
     setValue(PasswordField.class, "Bootstrap token", KNOWN_TOKEN);
-    setValue(PasswordField.class, "New password", "p4ssw0rd!");
+    setValue(PasswordField.class, "New password", "p4ssw0rd!-setup");
     setValue(PasswordField.class, "Repeat password", "different");
     submit();
 
@@ -189,8 +189,8 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
   void invalidTokenRejected() {
     navigate(SetupView.class);
     setValue(PasswordField.class, "Bootstrap token", "WRONG-TOKN-9999-0000-ZZZZ");
-    setValue(PasswordField.class, "New password", "p4ssw0rd!");
-    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!");
+    setValue(PasswordField.class, "New password", "p4ssw0rd!-setup");
+    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!-setup");
     submit();
 
     assertNotification("Bootstrap token rejected.");
@@ -222,8 +222,8 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
     navigate(SetupView.class);
     setValue(TextField.class, "Admin username", "not allowed!!");
     setValue(PasswordField.class, "Bootstrap token", KNOWN_TOKEN);
-    setValue(PasswordField.class, "New password", "p4ssw0rd!");
-    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!");
+    setValue(PasswordField.class, "New password", "p4ssw0rd!-setup");
+    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!-setup");
     submit();
 
     assertNotification("username must be 1-64 chars");
@@ -243,8 +243,8 @@ class SetupViewBrowserlessTest extends BrowserlessTest {
     PasswordField confirmField = privateField(view, "confirmField");
 
     setValue(PasswordField.class, "Bootstrap token", KNOWN_TOKEN);
-    setValue(PasswordField.class, "New password", "p4ssw0rd!");
-    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!");
+    setValue(PasswordField.class, "New password", "p4ssw0rd!-setup");
+    setValue(PasswordField.class, "Repeat password", "p4ssw0rd!-setup");
     setValue(TextField.class, "Display name (optional)", "Initial Admin");
     setValue(TextField.class, "Email (optional)", "admin@example.com");
     submit();

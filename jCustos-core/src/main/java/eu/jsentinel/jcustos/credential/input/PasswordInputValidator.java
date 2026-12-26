@@ -42,6 +42,15 @@ import java.util.Objects;
  * the number of UTF-16 code units, so four emoji met a minimum of eight
  * (decision PWLEN-D1).</p>
  *
+ * <p><b>Normalised form.</b> Since 00.87.00 (SL045, CWE-176) the lengths and
+ * the control characters are checked on the form
+ * {@link PasswordNormalizer#normalizedCopy(char[], PasswordInputPolicy)} gives
+ * under the policy - the form {@code DefaultPasswordHashingService} hashes -
+ * because a normalisation can shorten or lengthen the input: NFKC turns the
+ * ligature {@code ﬁ} into {@code fi}. The input as entered is measured against
+ * the maximum first, so an overlong input is refused before it is normalised
+ * (CWE-400).</p>
+ *
  * <p>The validator works in two modes:</p>
  * <ul>
  *   <li>{@link #validate(SecretValue, PasswordInputPolicy)} for the
@@ -72,6 +81,21 @@ public final class PasswordInputValidator {
       char[] chars, PasswordInputPolicy policy) {
     Objects.requireNonNull(chars, "chars");
     Objects.requireNonNull(policy, "policy");
+    // CWE-400: the bound on the input as entered comes before the work of normalising it.
+    if (chars.length > policy.maxLengthChars()) {
+      return new PasswordInputValidationResult.Rejected(
+          PasswordInputViolation.TOO_LONG);
+    }
+    char[] normalized = PasswordNormalizer.normalizedCopy(chars, policy);
+    try {
+      return validateNormalized(normalized, policy);
+    } finally {
+      java.util.Arrays.fill(normalized, '\0');
+    }
+  }
+
+  private static PasswordInputValidationResult validateNormalized(
+      char[] chars, PasswordInputPolicy policy) {
     int length = chars.length;
     if (Character.codePointCount(chars, 0, length) < policy.minLengthChars()) {
       return new PasswordInputValidationResult.Rejected(

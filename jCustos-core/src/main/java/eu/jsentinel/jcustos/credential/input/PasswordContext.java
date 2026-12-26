@@ -50,8 +50,12 @@ import java.util.Set;
  * @param emailLocalPart  optional — used for the local-part check
  * @param emailDomain     optional — used for the domain check
  * @param tenant          {@link TenantId#DEFAULT} for single-tenant
- * @param forbiddenTerms  case-insensitive substrings rejected by the
- *                        validator; defensively copied
+ * @param forbiddenTerms  substrings rejected by the validator, compared
+ *                        under {@link PasswordNormalizer#comparisonForm(CharSequence)}
+ *                        (case- and compatibility-insensitive, independent
+ *                        of the default locale); defensively copied. The
+ *                        components keep the values as given; the
+ *                        validator folds them for each comparison
  */
 public record PasswordContext(
     String username,

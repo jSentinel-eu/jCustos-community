@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.password.bouncycastle.bcrypt;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.input.PasswordInputPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.DefaultPasswordHashPolicy;
 import eu.jsentinel.jcustos.credential.password.policy.PasswordHashPolicy;
 
@@ -95,6 +97,15 @@ public final class BcryptDefaults {
   /**
    * Single-algorithm reference policy that emits bcrypt envelopes under
    * the Phase-1b defaults.
+   *
+   * <p>bcrypt takes at most
+   * {@value BcryptParameterNames#MAX_TERMINATED_PASSWORD_BYTES} UTF-8 bytes
+   * and no U+0000. A password change or reset that runs under this policy
+   * refuses such a new password before the current password is verified or
+   * the link is redeemed, through the pipeline's
+   * {@code inputViolation} (SL032, since 00.87.00); pair the policy with
+   * {@link #inputPolicy()} so that the input check reports the length limit
+   * for ASCII input already.</p>
    */
   public static PasswordHashPolicy referencePolicy() {
     return DefaultPasswordHashPolicy.builder()
@@ -105,5 +116,30 @@ public final class BcryptDefaults {
         .minimumParameters(BcryptParameterNames.ALGORITHM, minimumParameters())
         .maximumParameters(BcryptParameterNames.ALGORITHM, maximumParameters())
         .build();
+  }
+
+  /**
+   * An input policy for a bcrypt pipeline: the minimum of
+   * {@link PasswordInputPolicy#defaults()}, at most
+   * {@value BcryptParameterNames#MAX_TERMINATED_PASSWORD_BYTES} UTF-16 code
+   * units - the byte limit of bcrypt for ASCII input - and NFKC
+   * normalisation (SL032, CWE-755).
+   *
+   * <p>A password of fewer code units can still exceed the byte limit when it
+   * holds non-ASCII characters, and a U+0000 is no length matter; both are
+   * refused by the pipeline's {@code inputViolation}, which the password
+   * change and reset services consult before any KDF run. Control characters
+   * other than U+0000 stay allowed, as under the default policy.</p>
+   *
+   * @return the input policy for bcrypt
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static PasswordInputPolicy inputPolicy() {
+    PasswordInputPolicy defaults = PasswordInputPolicy.defaults();
+    return new PasswordInputPolicy(defaults.minLengthChars(),
+        BcryptParameterNames.MAX_TERMINATED_PASSWORD_BYTES,
+        defaults.unicodeNormalisationEnabled(), defaults.normalisationForm(),
+        defaults.rejectControlCharacters());
   }
 }

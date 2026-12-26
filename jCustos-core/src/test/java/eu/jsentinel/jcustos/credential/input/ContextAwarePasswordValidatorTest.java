@@ -86,7 +86,7 @@ class ContextAwarePasswordValidatorTest {
     PasswordInputValidationResult.Rejected r = assertInstanceOf(
         PasswordInputValidationResult.Rejected.class,
         validator.validate(
-            SecretValue.ofString("hunterADA22"), policy, ctx));
+            SecretValue.ofString("hunterADA22-x"), policy, ctx));
     assertEquals(PasswordInputViolation.CONTAINS_EMAIL_LOCAL_PART,
         r.violation());
   }

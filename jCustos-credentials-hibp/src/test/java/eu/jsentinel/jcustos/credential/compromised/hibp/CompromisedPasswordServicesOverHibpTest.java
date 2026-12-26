@@ -100,7 +100,7 @@ class CompromisedPasswordServicesOverHibpTest {
   /** Listed by neither. */
   private static final String FRESH = "Glacier-Lantern-Orbit-42";
   /** Listed by the local list only. */
-  private static final String COMMON = "password123";
+  private static final String COMMON = "password1234";
 
   private final InMemoryCredentialStore credentials = new InMemoryCredentialStore();
   private final InMemoryResetTokenStore resetTokens = new InMemoryResetTokenStore();
@@ -231,7 +231,7 @@ class CompromisedPasswordServicesOverHibpTest {
     assertEquals(PasswordInputViolation.COMPROMISED,
         assertInstanceOf(PasswordChangeResult.NewPasswordRejected.class,
             change(CheckFailurePolicy.BLOCK, CompromisedPasswordPolicy.failClosed())
-                .change(command("PASSWORD123"))).violation());
+                .change(command("PASSWORD1234"))).violation());
     assertEquals(0, rangeRequests.get());
   }
 

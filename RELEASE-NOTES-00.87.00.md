@@ -34,9 +34,9 @@ deploy.
 | Area | Change |
 |---|---|
 | `MinimumLengthPasswordPolicy` (CWE-521) | The minimum length is now counted in Unicode code points (`Character.codePointCount`), as NIST SP 800-63B-4 §3.1.1.2 requires, instead of in UTF-16 code units (`char[].length`). A character outside the Basic Multilingual Plane, such as the emoji U+1F600, counts once instead of twice; an unpaired surrogate counts once. Until now a password of eight such emoji (16 code units) met a minimum of 15, also during the set-up of the first administrator (`InitialAdminBootstrapService`). The violation message and `minLength()` are unchanged. |
-| `PasswordInputValidator` (CWE-521, PWLEN-D1, option a) | The same correction for password change (`PasswordChangeService`), password reset (`PasswordResetService`) and `ContextAwarePasswordValidator`: `PasswordInputPolicy.minLengthChars` is compared with the number of code points, so four emoji no longer meet the default minimum of 8. `maxLengthChars` stays counted in UTF-16 code units; it bounds the work of normalisation and key derivation (CWE-400), and in code units it is the stricter bound. |
+| `PasswordInputValidator` (CWE-521, PWLEN-D1, option a) | The same correction for password change (`PasswordChangeService`), password reset (`PasswordResetService`) and `ContextAwarePasswordValidator`: `PasswordInputPolicy.minLengthChars` is compared with the number of code points, so four emoji no longer meet the minimum (8 up to 00.86.00, 12 since SL047). `maxLengthChars` stays counted in UTF-16 code units; it bounds the work of normalisation and key derivation (CWE-400), and in code units it is the stricter bound. |
 | `PasswordPolicy.minLength()` | The Javadoc states that the hint is a number of code points, and that client-side checks counting UTF-16 code units (HTML `minlength`, Vaadin `PasswordField.setMinLength`) may accept a password the server rejects. |
-| Unicode normalisation (PWLEN-D2, option a) | Not part of this change: passwords are still counted and hashed as entered, on the bootstrap path as on change and reset. Normalising them (NFC/NFKC) before counting and hashing would change the input of existing hashes and is left to a separate item. |
+| Unicode normalisation (PWLEN-D2, option a) | Not part of this change; it was left to a separate item. That item is SL045 in this release: change, reset and the hashing pipeline now count and hash the NFKC form - see "Passwords are normalised before they are measured, hashed and verified" below. The bootstrap path (`MinimumLengthPasswordPolicy`) still counts the password as entered. |
 
 ### `SecuredProxy.requireAllowed` no longer guesses between overloads (ER41)
 
@@ -750,6 +750,48 @@ deploy.
 | `CompromisedPasswordScreen` | Logs `credential/compromised-blocklist-empty` at WARN when it is built over a local blocklist without entries, also inside a composite. A diagnostic of the DX bootstrap is not part of this change, because the bootstrap does not see the screen. |
 | Tests | `LocalBlocklistLoaderTest`: an empty file, a file of comments and an empty stream are refused with `blocklist/empty` (replaces "an empty list lists nothing"); `allowEmpty()` loads them. `LocalBlocklistHardeningTest` (6, new): the escape and the raw mode; the INFO line names the counts and no entry; the screen warns once for an empty list, alone and inside a composite. `BlocklistSizeVisibilityTest` (1, new): `size()` is readable from another package. |
 
+### A new password the algorithm cannot hash is refused before any KDF run (SL032, decision SL032-D1)
+
+| Area | Change |
+|---|---|
+| `PasswordChangeService`, `PasswordResetService` (behaviour change, CWE-203, CWE-755) | A new password the preferred hash provider cannot take is refused as `NewPasswordRejected(violation)` before the current password is verified, and by the reset before the link is redeemed (`Failed`; the link stays usable). Until now bcrypt refused a new password of more than 71 UTF-8 bytes or with U+0000 only inside `hash`, after the current password had been verified: a wrong guess answered `CurrentPasswordRejected`, a right one an unchecked exception (HTTP 500 in an adapter) - an oracle for the current password - and a reset ended in an exception with the link still open. A provider that refuses only inside `hash` now ends in the same orderly refusal as well. |
+| `PasswordHashProvider.inputViolation(char[])`, `PasswordHashingService.inputViolation(char[])` and `inputViolation(SecretValue)` (new default methods, experimental) | Ask, without running a KDF, whether a password can be hashed; the default answers that every password can. `DefaultPasswordHashingService` asks the preferred provider with the normalised form (SL045). `BcryptPasswordHashProvider` reports an empty password (`TOO_SHORT`), U+0000 (`CONTAINS_CONTROL_CHARACTER`) and more than 71 UTF-8 bytes (`TOO_LONG`), exactly what its `hash` refuses. |
+| `PasswordNotRepresentableException` (new, experimental) | Common supertype of the refusals of `hash`, carrying the `PasswordInputViolation`. The three bcrypt exceptions (`BcryptInputTooLongException`, `BcryptEmptyPasswordException`, `BcryptNulCharacterException`) now extend it instead of `RuntimeException` directly; they remain unchecked, and a `catch (RuntimeException e)` still catches them. |
+| `BcryptDefaults.inputPolicy()` (new, experimental) | The default input policy with the maximum set to the bcrypt limit of 71, for an application that also wants the length hint of its form to match. |
+| Tests | `UnrepresentablePasswordTest` (4, new, core): a right and a wrong guess of the current password get the same `NewPasswordRejected` without a key derivation; a provider without the pre-check ends in `NewPasswordRejected` and `Failed`; the reset link stays `ISSUED` and then sets a valid password. `BcryptInputViolationTest` (6, new, crypto-bc): the pre-check agrees with `hash` for empty, NUL, 71/72 bytes, two- and four-byte characters and unpaired surrogates; change with 72 bytes and with NUL answers both guesses alike without a KDF permit; the reset keeps its link; the pre-check sees the normalised form. |
+
+### The context-aware checks no longer depend on the default locale (SL036)
+
+| Area | Change |
+|---|---|
+| `ContextAwarePasswordValidator` (behaviour change, CWE-178, CWE-176, CWE-521) | The password and every needle (user name, e-mail local part and domain, forbidden terms) are compared under `PasswordNormalizer.comparisonForm`: NFKC and `toLowerCase(Locale.ROOT)`. Until now both sides were lower-cased with the default locale and not normalised: under `tr` or `az` an upper-case `I` became a dotless `ı`, so `ADMIN-...` passed for the user `admin`, and a full-width or ligature spelling (`ａｄｍｉｎ`, `proﬁt`) passed for `admin` or `profit`. A needle that folds to blank text refuses nothing. |
+| `PasswordContext` | The Javadoc of `forbiddenTerms` states the folding. |
+| Tests | `ContextAwarePasswordFoldingTest` (14, new): under `tr-TR`, `az-AZ`, `en-US` and the root locale an upper-case user name or term is found, full-width and ligature spellings are found in both directions, an upper-case e-mail domain is found, an unrelated passphrase is accepted, and a term that folds to a space refuses nothing. |
+
+### Passwords are normalised before they are measured, hashed and verified (SL045, decisions SL045-D1 and SL045-D2)
+
+| Area | Change |
+|---|---|
+| `DefaultPasswordHashingService` (behaviour change, CWE-176) | `hash` and `verify` apply the normalisation of the input policy (default NFKC) before the KDF. Until now `PasswordNormalizer` was called nowhere in the pipeline: a password set in NFD (as some macOS input methods produce it) did not verify when typed in NFC, and the documented NFKC never applied. A password that is already in normal form - every ASCII password - takes exactly the path it took before. |
+| Hashes written before 00.87.00 (SL045-D2, option a) | When the input as entered is not in normal form, `verify` derives both forms under one permit of double weight, on the real path as on the dummy paths, so the time does not tell which form matched (CWE-208). A hash that matches only the form as entered verifies; `needsRehash` then answers `Required(INPUT_NOT_NORMALISED)` once, so the usual rehash on sign-in rewrites it in the normalised form. The note of that match is kept in memory (at most 1024 hashes); after a restart the next such sign-in sets it again. |
+| `RehashReason.INPUT_NOT_NORMALISED` (new, experimental) | The reason for the rehash above. |
+| `DefaultPasswordHashingService.withInputPolicy(PasswordInputPolicy)`, `inputPolicy()` (new, experimental) | Set the normalisation the pipeline applies; use the policy that the change and reset services validate with. A policy with normalisation switched off restores the old hashing of the input as entered. |
+| `PasswordInputValidator` | The minimum, the maximum and the control-character check are applied to the normalised form, which is what is hashed; the maximum also to the input as entered, so normalisation never runs on oversized input. |
+| `PasswordNormalizer.normalizedCopy(char[], PasswordInputPolicy)` (new, experimental) | The normalised copy the pipeline and the validator use; the caller zeroes it. |
+| `PasswordChangeService` | `SAME_AS_CURRENT` compares the normalised forms, so the NFD spelling of the current password is the same secret. |
+| `PasswordInputPolicy.defaults()` (behaviour change, SL045-D1, option a) | Normalisation form NFKC, as documented, instead of NFC. |
+| Tests | `PasswordNormalisationPipelineTest` (11, new): NFC and NFD verify each other, full-width ASCII verifies under NFKC, switched off they do not; a legacy raw-form hash verifies, asks for `INPUT_NOT_NORMALISED` once and verifies both spellings after the rehash; ASCII costs one derivation at single weight, two forms two derivations under one permit of double weight, on the real and on both dummy paths. `PasswordInputNormalisationTest` (8, new): the validator measures the normalised form. `PasswordNormalisationEndToEndTest` (4, new): change and reset through the real stores. |
+
+### The default input policy follows ASVS level 1 (SL047, decision SL047-D1)
+
+| Area | Change |
+|---|---|
+| `PasswordInputPolicy.defaults()` (behaviour change, CWE-521) | Minimum 12 code points instead of 8, maximum 1024, NFKC, control characters allowed. The NIST and ASVS mappings and the traceability matrix claimed a 12-character default all along; the code had 8. |
+| `PasswordInputPolicy.asvsLevel1()` (new, experimental) | The named policy of ASVS V2.1.1; `defaults()` returns it. |
+| Standards mappings | `nist-800-63b-mapping.md`, `asvs-v2-mapping.md` and `traceability-matrix.md` name `asvsLevel1()`, the code-point count, the NFKC form and the version since which they apply. |
+| `demo-vaadin` `SetupView` | Uses `asvsLevel1()` explicitly. |
+| Tests | `StandardsMappingConsistencyTest` (2, new): the minimum and the form the mappings state are those of `asvsLevel1()` and `defaults()`. `PasswordInputNormalisationTest`: `asvsLevel1()` refuses 11 code points and accepts 12; `MinimumLengthPasswordPolicy` and `PasswordInputValidator` agree on emoji and unpaired surrogates. `PasswordNormalisationEndToEndTest`: a change to four U+1F600 or eleven ASCII characters is `TOO_SHORT` and leaves the hash unchanged. `PasswordInputValidatorTest`, `ContextAwarePasswordValidatorTest`, both compromised-password tests, `CompromisedPasswordServicesOverHibpTest` (jCustos-credentials-hibp) and the demo `SetupViewBrowserlessTest` use passwords of 12 code points or more. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -842,6 +884,10 @@ maintainer's confirmation:
 | SL035-D1 (`34cbb7d6`) | Is the ineffective `checkOnLogin` withdrawn, or is a check at login implemented? | (a) Withdrawn: deprecated for removal, Javadoc corrected, WARN when it is set |
 | SL038-D1 (`72cefde5`) | Is a mirror endpoint without a trailing slash normalised or refused? | (a) Normalised; query, fragment, user info and a missing host are refused |
 | SL042-D1 (`feddaa52`) | Is an empty blocklist refused, and how are entries that start with `#` loaded? | (a) Refused with `blocklist/empty` unless `allowEmpty()`; escape `\#` and `rawLines()`; load report at INFO; `size()` public |
+| SL032-D1 (`b2508f8e`) | Which violation does a password the provider cannot hash carry? | (a) The existing constants `TOO_LONG`, `TOO_SHORT`, `CONTAINS_CONTROL_CHARACTER`; no new constant |
+| SL045-D1 (`73cd1f9c`) | Which normalisation form does the default policy use? | (a) NFKC, as documented |
+| SL045-D2 (`5ea83748`) | How do hashes written before the normalisation keep verifying? | (a) Both forms are derived when they differ; a match of the form as entered is rehashed through `INPUT_NOT_NORMALISED`; a marker in the envelope (b) is left for later |
+| SL047-D1 (`b7dc3814`) | Is the default minimum raised to 12 or only a named ASVS policy added? | (a) Both: `defaults()` returns `asvsLevel1()` with a minimum of 12 |
 
 ## Upgrading
 
@@ -1537,3 +1583,21 @@ deploying, check:
   earlier 25.3 release - and rebuild the frontend bundle, which takes `@vaadin/icon` from the
   plugin version. With Maven 3.9, a consumer of `jCustos-vaadin` now receives Jackson 3 at 3.2.4
   (the version jCustos is tested with) instead of Flow's 3.1.x. The jCustos API is unchanged.
+- **Password input defaults and normalisation (SL045, SL047, SL032), behaviour change.**
+  `PasswordInputPolicy.defaults()` now requires 12 code points instead of 8 and normalises with
+  NFKC instead of NFC; `DefaultPasswordHashingService` applies that normalisation in `hash` and
+  `verify`. Stored hashes keep verifying: ASCII passwords are unaffected, and a hash of a
+  non-normalised spelling verifies and is rewritten through the usual rehash on sign-in (a
+  `needsRehash` answer `Required(INPUT_NOT_NORMALISED)`). Until it has been rewritten, a sign-in
+  with a non-normalised spelling costs two key derivations. A new password between 8 and 11 code
+  points is now refused as `TOO_SHORT`; pass `new PasswordInputPolicy(8, ...)` if you must keep the
+  old minimum (not recommended), and update form hints such as `minlength`. A policy with
+  normalisation switched off and `withInputPolicy(...)` restore the old hashing of the input as
+  entered. Code that switches over `RehashReason` handles the new constant
+  `INPUT_NOT_NORMALISED`. Under a bcrypt policy a new password of more than 71 UTF-8 bytes or with
+  U+0000 is now `NewPasswordRejected` (change) or `Failed` (reset) instead of an exception; code
+  that caught `BcryptInputTooLongException` and its siblings around the services can drop that. A custom
+  `PasswordHashProvider` with input it cannot hash should implement `inputViolation` and throw a
+  `PasswordNotRepresentableException`; a `PasswordHashingService` wrapper should forward
+  `inputViolation`. Context-aware checks fold with `Locale.ROOT` and NFKC, so passwords containing
+  a compatibility spelling of the user name or of a forbidden term are now refused.

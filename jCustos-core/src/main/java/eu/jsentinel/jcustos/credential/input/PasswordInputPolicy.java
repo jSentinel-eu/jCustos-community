@@ -22,6 +22,8 @@
  */
 package eu.jsentinel.jcustos.credential.input;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+
 import java.text.Normalizer;
 import java.util.Objects;
 
@@ -30,9 +32,16 @@ import java.util.Objects;
  *
  * <p>Length bounds keep callers safe against overlong-input abuse
  * (CWE-400). The Unicode normalisation flag controls whether passwords
- * are normalised to a canonical form before hashing — if enabled, the
+ * are normalised before they are measured and hashed — if enabled, the
  * same normalisation runs on hash <em>and</em> verify so two
- * representations of the same characters still match (CWE-176).</p>
+ * representations of the same characters still match (CWE-176). The
+ * normalisation is applied by
+ * {@link PasswordNormalizer#normalizedCopy(char[], PasswordInputPolicy)}:
+ * {@link PasswordInputValidator} measures the normalised form, and
+ * {@code DefaultPasswordHashingService} hashes and verifies it under the
+ * policy set with its {@code withInputPolicy} (default {@link #defaults()}).
+ * Pass the same policy to both. Up to and including 00.86.00 the flag had no
+ * effect: no production path normalised the hashed secret (SL045).</p>
  *
  * <p>Pre-hashing of overlong inputs is intentionally absent: silent
  * pre-hashing without a real pepper service makes credentials shuckable
@@ -41,18 +50,22 @@ import java.util.Objects;
  * here serves the other algorithms too.</p>
  *
  * @param minLengthChars              minimum number of characters, counted
- *                                    as Unicode code points (default 8);
- *                                    0 means "no minimum". Counted in
- *                                    UTF-16 code units up to and including
- *                                    00.86.00
+ *                                    as Unicode code points of the
+ *                                    normalised form (default 12 since
+ *                                    00.87.00, 8 before); 0 means "no
+ *                                    minimum". Counted in UTF-16 code units
+ *                                    up to and including 00.86.00
  * @param maxLengthChars              maximum number of Java characters
- *                                    (UTF-16 code units, default 1024);
- *                                    guards against pathological inputs
+ *                                    (UTF-16 code units, default 1024) of
+ *                                    the input as entered and of its
+ *                                    normalised form; guards against
+ *                                    pathological inputs
  * @param unicodeNormalisationEnabled whether the normalizer runs at all
  *                                    (default {@code true})
- * @param normalisationForm           which Unicode form to use; only
- *                                    consulted when normalisation is
- *                                    enabled
+ * @param normalisationForm           which Unicode form to use (default
+ *                                    NFKC since 00.87.00, NFC before, when
+ *                                    it was not applied); only consulted
+ *                                    when normalisation is enabled
  * @param rejectControlCharacters     whether
  *                                    {@link Character#isISOControl(int)}
  *                                    code points are rejected (default
@@ -81,12 +94,43 @@ public record PasswordInputPolicy(
     Objects.requireNonNull(normalisationForm, "normalisationForm");
   }
 
+  /** Minimum length of {@link #defaults()} and {@link #asvsLevel1()}, in code points. */
+  private static final int ASVS_MIN_LENGTH = 12;
+
+  /** Maximum length of {@link #defaults()} and {@link #asvsLevel1()}, in UTF-16 code units. */
+  private static final int DEFAULT_MAX_LENGTH = 1024;
+
   /**
-   * OWASP-2023 baseline: 8..1024 characters, NFC normalisation on,
-   * control characters allowed.
+   * The default policy: 12..1024 characters, NFKC normalisation on, control
+   * characters allowed - the same rules as {@link #asvsLevel1()}.
+   *
+   * <p>Since 00.87.00 (SL047, decision SL047-D1, SL045-D1) the minimum is 12
+   * code points instead of 8 and the form is NFKC instead of NFC, so that the
+   * default configuration meets OWASP ASVS 4.0.3 V2.1.1 as the standards
+   * mappings state and normalises as NIST SP 800-63B §5.1.1.2 recommends. Only
+   * newly set passwords are affected; stored passwords and sign-ins are not.
+   * Whoever needs the old minimum constructs the policy with {@code 8}.</p>
+   *
+   * @return the default policy
    */
   public static PasswordInputPolicy defaults() {
+    return asvsLevel1();
+  }
+
+  /**
+   * OWASP ASVS 4.0.3 level 1 for password input (V2.1.1, V2.1.2, V2.1.4): at
+   * least 12 code points, at most 1024 UTF-16 code units (V2.1.2 requires
+   * that at least 64 characters are permitted), every printable Unicode character allowed,
+   * NFKC normalisation on (NIST SP 800-63B §5.1.1.2). Control characters are
+   * allowed so that a newline or tab inside a passphrase stays legal. The
+   * standards mappings name this method for ASVS 2.1.1 and 2.1.2.
+   *
+   * @return the ASVS level 1 policy
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static PasswordInputPolicy asvsLevel1() {
     return new PasswordInputPolicy(
-        8, 1024, true, Normalizer.Form.NFC, false);
+        ASVS_MIN_LENGTH, DEFAULT_MAX_LENGTH, true, Normalizer.Form.NFKC, false);
   }
 }

@@ -65,7 +65,7 @@ public class SetupView extends Composite<Div> implements BeforeEnterObserver {
   private static final ContextAwarePasswordValidator INPUT_VALIDATOR =
       new ContextAwarePasswordValidator();
   private static final PasswordInputPolicy INPUT_POLICY =
-      PasswordInputPolicy.defaults();
+      PasswordInputPolicy.asvsLevel1();
   private static final CompromisedPasswordChecker COMPROMISED_CHECKER =
       new LocalBlocklistCompromisedPasswordChecker(List.of(
           "password", "password1", "password123",

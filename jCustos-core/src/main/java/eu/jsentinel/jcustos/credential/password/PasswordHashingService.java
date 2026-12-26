@@ -22,9 +22,13 @@
  */
 package eu.jsentinel.jcustos.credential.password;
 
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import eu.jsentinel.jcustos.credential.input.PasswordInputViolation;
 import eu.jsentinel.jcustos.credential.secret.SecretValue;
 
 import java.util.Arrays;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Front-door facade for the Phase-1a password hashing and verification
@@ -79,6 +83,51 @@ public interface PasswordHashingService {
    * as for a real verification of a peppered hash (SC006, since 00.87.00).
    */
   CredentialVerificationResult verifyAgainstNothing(char[] password);
+
+  /**
+   * Whether {@link #hash(char[])} can take {@code password} under the active
+   * policy, asked without a KDF run (SL032, CWE-203, CWE-755).
+   *
+   * <p>A caller that hashes a new password after an expensive or one-way step
+   * asks here first: {@code PasswordChangeService} before it verifies the
+   * current password, {@code PasswordResetService} before it redeems the
+   * reset link. Otherwise a refusal that only {@code hash} reports - bcrypt's
+   * limit of 71 UTF-8 bytes, say - tells whoever guesses the current password
+   * that the guess was right, and spends a reset link without setting a
+   * password. The reference implementation asks the preferred provider
+   * ({@link eu.jsentinel.jcustos.credential.password.provider.PasswordHashProvider#inputViolation(char[])})
+   * with the password in the form it would hash.</p>
+   *
+   * @param password caller-owned character buffer; not modified
+   * @return the structural reason {@code hash} would refuse the password, or
+   *         empty when it can be hashed (the default, for implementations
+   *         written before 00.87.00)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<PasswordInputViolation> inputViolation(char[] password) {
+    Objects.requireNonNull(password, "password");
+    return Optional.empty();
+  }
+
+  /**
+   * SecretValue overload for {@link #inputViolation(char[])}. The borrowed
+   * {@code char[]} copy is zeroed in a {@code finally} block (CWE-226).
+   *
+   * @param password the new password; not closed
+   * @return the structural reason {@code hash} would refuse the password, or
+   *         empty when it can be hashed
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  default Optional<PasswordInputViolation> inputViolation(SecretValue password) {
+    char[] chars = password.asChars();
+    try {
+      return inputViolation(chars);
+    } finally {
+      Arrays.fill(chars, '\0');
+    }
+  }
 
   /**
    * SecretValue overload for {@link #hash(char[])}. The borrowed
