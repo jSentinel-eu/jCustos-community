@@ -117,15 +117,17 @@ class PepperRotationTest {
   }
 
   @Test
-  @DisplayName("Retired key (not in service) verifies as UNKNOWN_PEPPER_KEY (CWE-693)")
-  void retiredKeyIsRejected() {
+  @DisplayName("Removed key (no longer in the service) verifies as UNKNOWN_PEPPER_KEY (CWE-693)")
+  void removedKeyIsRejected() {
     InMemoryPepperService oldOnly = InMemoryPepperService.withActiveKey(
         "k1", key32((byte) 0x11));
     PasswordHashingService oldService = PasswordHashingServices.defaults(
         fastTestPolicy(), NoLimitKdfExecutionLimiter.INSTANCE, oldOnly);
     PasswordHashResult historicalHash = oldService.hash("hunter2".toCharArray());
 
-    // After full retirement of k1, only k2 is known.
+    // After k1 has been removed from the key source, only k2 is known. Not to be
+    // confused with a retired key of FilePepperService / KeyStorePepperService,
+    // which still verifies (SC034).
     InMemoryPepperService afterRetirement = InMemoryPepperService.withActiveKey(
         "k2", key32((byte) 0x22));
     PasswordHashingService cutover = PasswordHashingServices.defaults(

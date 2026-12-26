@@ -44,7 +44,13 @@ executing them.
 - **Pepper key destruction.** Once an HSM key has been
   destroyed (not merely disabled), every envelope produced under
   it is permanently unverifiable. The credential is effectively
-  reset to no-password state and the user must re-enrol.
+  reset to no-password state and the user must re-enrol. During a
+  pepper incident keep the old key verify-only until the store scan
+  finds no envelope under it - where the hashes may have leaked too,
+  only once the affected accounts are `COMPROMISED`;
+  `pepper-compromise.md` (step 1, the decision between key alone and
+  key with hashes, and step 4) gives the order. Until 00.87.00 that playbook removed the key first
+  (SC034).
 - **Credential hash deletion** (admin force-reset that overwrites
   the stored envelope). The previous envelope is gone; the user
   must re-enrol through the reset flow.

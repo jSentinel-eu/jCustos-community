@@ -54,7 +54,7 @@ Status legend identical to `asvs-v2-mapping.md`.
 | ID    | Feature                                          | Status | Code                                                      | Tests                                                | Standards            | CWE       |
 |-------|--------------------------------------------------|:------:|-----------------------------------------------------------|------------------------------------------------------|----------------------|-----------|
 | PWH-E1 | `PepperService` SPI + InMemory impl               | ✅ | `credential.password.pepper.*`                            | `PepperServiceTest`                                  | ASVS 2.4.1            | CWE-522   |
-| PWH-E2 | Pepper rotation `RehashReason.PEPPER_KEY_ROTATED` | ✅ | `RehashDecisionEngine`                                    | `RehashDecisionEngineTest`                           | —                    | CWE-916   |
+| PWH-E2 | Pepper rotation `RehashReason.PEPPER_KEY_ROTATED` | ✅ | `RehashDecisionEngine`                                    | `RehashDecisionEngineTest`, `PepperCompromisePlaybookTest` | —                    | CWE-916   |
 
 ## F — Compromised passwords
 

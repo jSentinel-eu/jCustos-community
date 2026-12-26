@@ -389,8 +389,12 @@ Load the new key as active and the old one as retired
 Hashes peppered with the old key keep verifying; `needsRehash` reports
 `RehashReason.PEPPER_KEY_ROTATED`, and they are re-encoded under the new
 key at the next successful login. Retire a key only after the
-population has been rehashed or reset. Store mode rotates the same way;
-both keys stay on the token.
+population has been rehashed or reset: scan the credential store for
+envelopes that still carry the old key id, as in step 4 of
+`../playbooks/pepper-compromise.md`, rather than waiting for the audit
+stream, which never shows dormant accounts. Here "retire" means removing
+the key from the token; a key loaded with `retiredAlias(...)` still
+verifies. Store mode rotates the same way; both keys stay on the token.
 
 ## What the framework guarantees
 

@@ -162,6 +162,16 @@ templates do. Check before you rely on the numbers:
   dropped algorithm or above the new maximum is refused as
   `emergency/puk-unverifiable` (exit code 5, not counted as a wrong
   PUK).
+- **Scan the credential store before you drop the algorithm
+  (SC034).** The audit query of step 4 sees only accounts that sign
+  in; a dormant account still under the old algorithm never shows up
+  there. Over the user names in scope, decode each stored hash with
+  `PasswordHashCodec.DEFAULT.decode(record.encodedHash())` and check
+  `envelope().algorithm()`, as step 4 of `pepper-compromise.md` does for
+  the pepper key id. Drop the algorithm only when no envelope carries
+  it, or when the remaining accounts have deliberately been sent to the
+  reset flow: after the drop their owners can neither sign in nor change
+  the password, because the change verifies the current password first.
 - Drop the deprecated algorithm from the policy entirely.
 - Any envelope still using it will fail verification cleanly and
   fall to the dummy KDF path, preserving observational
@@ -198,7 +208,8 @@ envelopes once a verification has rehashed them.
 - [ ] Optionally force `MUST_CHANGE` via the mass helper, with
       `EmergencyPolicyOverride.Reason.ALGORITHM_COMPROMISE`.
 - [ ] Track the rehash audit stream until the old-algorithm count
-      reaches zero.
+      reaches zero, then scan the credential store for envelopes that
+      still carry the old algorithm (SC034).
 - [ ] Replace the emergency PUK of every tenant and let holders
       regenerate their recovery codes (SC003).
 - [ ] Drop the deprecated algorithm class from the policy.
