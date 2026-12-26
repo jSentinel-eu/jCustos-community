@@ -241,8 +241,8 @@ class JCustosAnnotationScannerTest {
   }
 
   @Test
-  @DisplayName("an annotation bound through @JCustosAnnotation to a non-evaluator is no restriction")
-  void nonEvaluatorBindingIsNoRestriction() throws NoSuchMethodException {
+  @DisplayName("SL021: a binding declared ADVICE is no restriction")
+  void adviceBindingIsNoRestriction() throws NoSuchMethodException {
     assertTrue(scanner.scan(AdvisedView.class).isEmpty(),
         "a binding the enforcer cannot evaluate must not make the class scan as restricted");
     Method method = AdvisedHandler.class.getDeclaredMethod("call");
@@ -252,6 +252,35 @@ class JCustosAnnotationScannerTest {
         scanner.scan(AdvisedAndRestrictedView.class).orElseThrow().annotation().annotationType());
     // and a composition of it neither restricts nor fails
     assertTrue(scanner.scan(ComposedAdviceView.class).isEmpty());
+    // core's own advice annotation
+    assertTrue(scanner.scan(PropagatingClient.class).isEmpty());
+    assertTrue(scanner.scan(PropagatingClient.class.getDeclaredMethod("fetch"),
+        PropagatingClient.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SL021: a restriction bound to a class that is no evaluator is refused, not ignored")
+  void misboundRestrictionIsRefused() throws NoSuchMethodException {
+    IllegalStateException onClass = assertThrows(IllegalStateException.class,
+        () -> scanner.scan(MisboundView.class));
+    assertTrue(onClass.getMessage().contains(Misbound.class.getName())
+        && onClass.getMessage().contains(NotAnEvaluator.class.getName())
+        && onClass.getMessage().contains("Kind.ADVICE"), onClass.getMessage());
+
+    Method method = MisboundHandler.class.getDeclaredMethod("delete");
+    assertThrows(IllegalStateException.class, () -> scanner.scan(method));
+    assertThrows(IllegalStateException.class, () -> scanner.scan(method, MisboundHandler.class));
+    // a method of a class that carries the misbound restriction inherits the refusal
+    Method inherited = MisboundView.class.getDeclaredMethod("open");
+    assertThrows(IllegalStateException.class, () -> scanner.scan(inherited, MisboundView.class));
+  }
+
+  @Test
+  @DisplayName("SL021: a composed annotation carrying a misbound restriction is refused as well")
+  void composedMisboundRestrictionIsRefused() {
+    IllegalStateException composed = assertThrows(IllegalStateException.class,
+        () -> scanner.scan(ComposedMisboundView.class));
+    assertTrue(composed.getMessage().contains(Misbound.class.getName()), composed.getMessage());
   }
 
   @Test
@@ -606,8 +635,45 @@ class JCustosAnnotationScannerTest {
   }
 
   @Retention(RetentionPolicy.RUNTIME)
-  @JCustosAnnotation(Advisor.class)
+  @JCustosAnnotation(value = Advisor.class, kind = JCustosAnnotation.Kind.ADVICE)
   @interface Advised {
+  }
+
+  /** SL021: meant to restrict, bound to a class that implements neither evaluator. */
+  static final class NotAnEvaluator {
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @JCustosAnnotation(NotAnEvaluator.class)
+  @interface Misbound {
+  }
+
+  @Misbound
+  static class MisboundView {
+    public void open() {
+    }
+  }
+
+  static class MisboundHandler {
+    @Misbound
+    public void delete() {
+    }
+  }
+
+  @Misbound
+  @Retention(RetentionPolicy.RUNTIME)
+  @interface ComposedMisbound {
+  }
+
+  @ComposedMisbound
+  static class ComposedMisboundView {
+  }
+
+  @eu.jsentinel.jcustos.annotations.PropagateToken
+  static class PropagatingClient {
+    @eu.jsentinel.jcustos.annotations.PropagateToken(strategy = "exchange")
+    public void fetch() {
+    }
   }
 
   @Advised

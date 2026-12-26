@@ -39,9 +39,15 @@ import java.util.Optional;
 public interface PolicyRegistry {
 
   /**
-   * Registers a policy. Implementations decide whether duplicate names
-   * replace or reject the existing entry — see the implementation's
-   * Javadoc.
+   * Registers a policy.
+   *
+   * <p>A second policy under a name already registered should be refused - with
+   * {@link IllegalStateException}, the policy registered first staying in force - not
+   * replace the first one silently: the replacing policy brings its own rules and its own
+   * {@link Policy#allowsAnonymous()} flag, so a name collision would exchange the rule a
+   * protected element was written against (SL024, CWE-694). The in-memory default refuses;
+   * the DX bootstrap reports a collision as {@code policies/duplicate-policy} before it
+   * registers.
    *
    * @param policy policy; must not be {@code null}
    */
@@ -64,6 +70,18 @@ public interface PolicyRegistry {
    * framework and lets adapters fall through to a standard
    * {@code Forbidden} response without special-casing missing policies.
    *
+   * <p>SL024 (CWE-367), contract change in 00.87.00: the enforcement paths
+   * ({@code RequiresPolicyEvaluator}, and through it
+   * {@code JCustosEnforcer.requirePolicy(..)}) read the policy once through
+   * {@link #find(String)} and evaluate that instance directly with
+   * {@link Policy#evaluate(PolicyContext)}, so its anonymous flag and its rules
+   * come from the same object. This method is called by them only when
+   * {@code find(..)} does not answer for the name. Logic a custom registry puts
+   * here around the policy - decoration, audit, tenant scoping - therefore no
+   * longer runs for a policy its {@code find(..)} returns; such a registry
+   * returns the decorated policy from {@code find(..)} instead, or answers
+   * {@code find(..)} with {@link Optional#empty()} to keep this path.
+   *
    * @param name    policy name
    * @param context policy context
    * @return decision
@@ -79,6 +97,12 @@ public interface PolicyRegistry {
    * <p>The default looks the policy up through {@link #find(String)} and reads
    * {@link Policy#allowsAnonymous()}; an unknown policy does not allow
    * anonymous evaluation. Registries that keep policies elsewhere override it.
+   *
+   * <p>SL024: when {@link #find(String)} answers, the enforcement paths admit an
+   * anonymous request only when both this method and the found instance's
+   * {@link Policy#allowsAnonymous()} say {@code true}; an override returning
+   * {@code false} (for example from a separate allow-list) keeps refusing
+   * anonymous requests even for a policy that opted in.
    *
    * @param name policy name
    * @return {@code true} only when the policy is known and opted in

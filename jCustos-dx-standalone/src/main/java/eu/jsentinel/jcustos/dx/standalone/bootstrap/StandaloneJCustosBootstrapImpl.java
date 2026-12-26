@@ -26,6 +26,7 @@ import eu.jsentinel.jcustos.standalone.ThreadLocalSubjectStore;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -43,6 +44,19 @@ final class StandaloneJCustosBootstrapImpl
    */
   static final String THREAD_PROPAGATION_WITH_SHARED_STORE =
       "standalone/thread-propagation-with-shared-store";
+
+  /**
+   * SL172 (00.87.00): no {@code .subjectStore(...)}, none set before, and no {@link SubjectStore}
+   * registered through {@code META-INF/services}; the first login would fail.
+   */
+  static final String MISSING_SUBJECT_STORE = "missing-subject-store";
+
+  /**
+   * SL172 (00.87.00): no {@code .subjectStore(...)}, none set before, and more than one
+   * {@link SubjectStore} registered through {@code META-INF/services}; the first login would
+   * fail with {@link IllegalStateException}.
+   */
+  static final String AMBIGUOUS_SUBJECT_STORE = "ambiguous-subject-store";
 
   private SubjectStore subjectStore;
   private ThreadPropagationStrategy threadPropagation;
@@ -105,27 +119,7 @@ final class StandaloneJCustosBootstrapImpl
     // the resolver finds it at run time (StandaloneLoginFlow's default constructor does).
     applyAuthenticationAndAuthorization("StandaloneSecurity.bootstrap()", services, warnings);
 
-    SubjectStore effectiveSubjectStore = subjectStore;
-    boolean subjectStoreDefaulted = false;
-    if (effectiveSubjectStore != null) {
-      // R008: actually wire the caller-provided store. Previously it was only
-      // added to the runtime report while the resolver kept returning the SPI
-      // default (ThreadLocalSubjectStore) — a cross-adapter asymmetry vs Vaadin,
-      // which does call SubjectStores.setSubjectStore(...). Caller wins.
-      SubjectStores.setSubjectStore(effectiveSubjectStore);
-    } else {
-      // No explicit store: fall back to the SPI-registered default
-      // (ThreadLocalSubjectStore ships in jCustos-standalone). Mirrors
-      // Vaadin's caller-wins-else-default — we do not override an existing
-      // registration when the caller supplied nothing.
-      effectiveSubjectStore = new ThreadLocalSubjectStore();
-      subjectStoreDefaulted = true;
-    }
-    services.add(new RegisteredJCustosService(
-        SubjectStore.class,
-        effectiveSubjectStore.getClass(),
-        subjectStoreDefaulted ? ServiceSource.DEFAULT.value() : ServiceSource.EXPLICIT.value(),
-        subjectStoreDefaulted));
+    SubjectStore effectiveSubjectStore = resolveSubjectStore(services, warnings);
 
     // V00.74: apply direct-set services from CommonJCustosBootstrap
     // (logout / bruteForce / rateLimit / apiKeys / refreshTokens).
@@ -144,7 +138,10 @@ final class StandaloneJCustosBootstrapImpl
           ThreadPropagationStrategy.class,
           ServiceSource.THREAD_PROPAGATION.value(threadPropagation.mode()),
           false));
-      reportPropagationIntoSharedStore(effectiveSubjectStore, warnings);
+      // SL172: the store in force, not a stand-in; without one the ERROR above applies
+      if (effectiveSubjectStore != null) {
+        reportPropagationIntoSharedStore(effectiveSubjectStore, warnings);
+      }
     }
     // V00.74 (A2.3): publish interactive-login configuration.
     if (interactiveLogin != null) {
@@ -164,6 +161,63 @@ final class StandaloneJCustosBootstrapImpl
     }
 
     return new JCustosRuntime(services, warnings, mode);
+  }
+
+  /**
+   * The subject store the resolver hands out after {@code install()}, reported with its actual
+   * class and source.
+   *
+   * <p>R008: a store passed to {@code .subjectStore(...)} is wired into the resolver - caller
+   * wins. SL172 (00.87.00, CWE-684, CWE-392): without one the bootstrap used to report a
+   * {@link ThreadLocalSubjectStore} it never installed, as {@code bootstrap-default}, while the
+   * resolver handed out a store set before {@code install()} or failed at the first login on two
+   * registrations; the SB59 check then examined the unused instance. The bootstrap now leaves an
+   * existing store in place and reports it as {@code pre-set}, resolves the registered one
+   * through {@code META-INF/services} as {@code spi-registered}, and reports an unresolvable
+   * store as {@link #MISSING_SUBJECT_STORE} or {@link #AMBIGUOUS_SUBJECT_STORE}, ERROR in every
+   * mode.
+   *
+   * @return the store in force, or {@code null} when none can be resolved (the ERROR is
+   * reported)
+   */
+  private SubjectStore resolveSubjectStore(List<RegisteredJCustosService> services,
+                                           List<JCustosBootstrapWarning> warnings) {
+    if (subjectStore != null) {
+      SubjectStores.setSubjectStore(subjectStore);
+      services.add(new RegisteredJCustosService(SubjectStore.class, subjectStore.getClass(),
+          ServiceSource.EXPLICIT.value(), false));
+      return subjectStore;
+    }
+    Optional<SubjectStore> preSet = SubjectStores.configuredSubjectStore();
+    if (preSet.isPresent()) {
+      services.add(new RegisteredJCustosService(SubjectStore.class, preSet.get().getClass(),
+          ServiceSource.PRE_SET.value(), false));
+      return preSet.get();
+    }
+    try {
+      Optional<SubjectStore> registered = SubjectStores.findSubjectStore();
+      if (registered.isPresent()) {
+        services.add(new RegisteredJCustosService(SubjectStore.class,
+            registered.get().getClass(), ServiceSource.SPI_REGISTERED.value(), false));
+        return registered.get();
+      }
+      GateClass.FATAL.warningIn(state.mode(), MISSING_SUBJECT_STORE,
+          "No SubjectStore is configured for StandaloneSecurity.bootstrap(): none was passed to "
+              + ".subjectStore(...), none was set before install(), and none is registered "
+              + "through META-INF/services. The first login would fail.",
+          "Add jCustos-standalone (ThreadLocalSubjectStore) to the class path, or call "
+              + ".subjectStore(...).")
+          .ifPresent(warnings::add);
+    } catch (IllegalStateException ambiguous) {
+      GateClass.FATAL.warningIn(state.mode(), AMBIGUOUS_SUBJECT_STORE,
+          "No SubjectStore is passed to .subjectStore(...) and none was set before install(), "
+              + "and META-INF/services registers more than one: " + ambiguous.getMessage()
+              + ". The first login would fail.",
+          "Call .subjectStore(...) with the store to use, or remove all but one registration "
+              + "from the class path.")
+          .ifPresent(warnings::add);
+    }
+    return null;
   }
 
   /**

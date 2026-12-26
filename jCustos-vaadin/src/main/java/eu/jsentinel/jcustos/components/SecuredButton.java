@@ -49,6 +49,10 @@ import static java.util.Objects.requireNonNull;
  * <strong>must</strong> still call {@code PermissionGuard.require*}
  * (or its annotation-driven equivalent) in the click listener.
  * A hidden button does not protect against a hand-crafted RPC.
+ * Both sides match alike (SL023, since 00.87.00): the requirement and
+ * {@code PermissionGuard} honour the registered role hierarchy and the
+ * terminal wildcard {@code resource:*}, as {@code JCustosEnforcer} does, so
+ * the visible button and the guard in its handler agree.
  */
 @ExperimentalJCustosApi
 public class SecuredButton extends Button {

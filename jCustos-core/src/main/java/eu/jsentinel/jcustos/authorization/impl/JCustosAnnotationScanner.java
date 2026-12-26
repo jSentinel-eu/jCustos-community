@@ -45,12 +45,19 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * A restriction is an annotation whose type carries {@link JCustosAnnotation} naming an
  * evaluator - an {@link AccessEvaluator} or an {@link AuthorizationEvaluator}. An
- * annotation bound to anything else through {@code @JCustosAnnotation}, such as
+ * annotation whose binding is declared {@link JCustosAnnotation.Kind#ADVICE}, such as
  * {@code @PropagateToken}, is not a restriction and is ignored: it used to be taken for
  * one, so a class-level {@code @PropagateToken} made every method of the class scan as
  * restricted, and the enforcer then failed on an evaluator it could not run - while the
  * {@code @Secured} wrapper left those methods unguarded even under deny-by-default
  * (since 00.84.00).
+ * <p>
+ * <strong>Misbound restrictions (SL021, CWE-1188, CWE-862).</strong> From 00.84.00 to
+ * 00.86.x every binding to a class that is not an evaluator was ignored the same way, so a
+ * restriction annotation bound to the wrong class protected nothing and kept deny-by-default
+ * from applying. Since 00.87.00 only a binding declared {@code ADVICE} is ignored; a
+ * restriction binding without an evaluator - written on the element or carried by a composed
+ * annotation - raises {@link IllegalStateException} naming the annotation and the bound class.
  * <p>
  * A restriction is found in three places: written on the element itself, inherited
  * from the superclass or an implemented interface (JS-SEC-040, JS-SEC-081), or
@@ -692,15 +699,40 @@ public final class JCustosAnnotationScanner {
 
   /**
    * Whether {@code type} is a restriction annotation type: {@link JCustosAnnotation} on it
-   * names an evaluator the enforcement paths can run. Any other binding - core's
-   * {@code @PropagateToken} names a token-propagation advisor - is not a restriction.
+   * names an evaluator the enforcement paths can run. A binding declared
+   * {@link JCustosAnnotation.Kind#ADVICE} - core's {@code @PropagateToken} names a
+   * token-propagation advisor - is not a restriction.
+   *
+   * <p>SL021 (CWE-1188, CWE-862): a {@link JCustosAnnotation.Kind#RESTRICTION} binding to a
+   * class that is neither an {@link AccessEvaluator} nor an {@link AuthorizationEvaluator} used
+   * to count as "no restriction", so a restriction annotation bound to the wrong class left the
+   * element open - and outside deny-by-default as well. It is refused with
+   * {@link IllegalStateException}, directly and in a composed annotation alike.
+   *
+   * @throws IllegalStateException when the binding is a restriction without an evaluator
    */
   private static boolean isRestrictionType(Class<? extends Annotation> type) {
     JCustosAnnotation binding = type.getAnnotation(JCustosAnnotation.class);
-    return binding != null
-        && (AccessEvaluator.class.isAssignableFrom(binding.value())
-        || AuthorizationEvaluator.class.isAssignableFrom(binding.value()));
+    if (binding == null || binding.kind() == JCustosAnnotation.Kind.ADVICE) {
+      return false;
+    }
+    Class<?> bound = binding.value();
+    if (AccessEvaluator.class.isAssignableFrom(bound)
+        || AuthorizationEvaluator.class.isAssignableFrom(bound)) {
+      return true;
+    }
+    throw new IllegalStateException(MISBOUND_RESTRICTION.formatted(type.getName(),
+        bound.getName()));
   }
+
+  /**
+   * SL021: the message for a restriction binding without an evaluator; {@code %1$s} is the
+   * annotation type, {@code %2$s} the bound class.
+   */
+  static final String MISBOUND_RESTRICTION = "@%1$s is bound to %2$s, which is neither an "
+      + "AccessEvaluator nor an AuthorizationEvaluator; implement one of them, or mark the "
+      + "binding as non-restricting with @JCustosAnnotation(value = ..., kind = "
+      + "JCustosAnnotation.Kind.ADVICE)";
 
   /**
    * Whether an annotation of {@code type} brings a restriction with it at any depth: a

@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.authorization.annotations;
 
 import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.lang.annotation.*;
 
@@ -83,6 +84,26 @@ import java.lang.annotation.*;
  * refuses a hand-written container of a restriction - and the {@code @Secured}
  * processor reports as {@code processing/multiple-security-annotations} (SB14, since
  * 00.84.30).
+ * <p>
+ * <strong>The bound class must be an evaluator, or the binding must say it restricts nothing
+ * (SL021, since 00.87.00).</strong> A binding whose {@link #value()} is neither an
+ * {@link AccessEvaluator} nor an {@link AuthorizationEvaluator} used to be taken for "no
+ * restriction" without a word, so a restriction annotation bound to the wrong class left the
+ * element it was written on open - unguarded and, with deny-by-default, not even refused. Such a
+ * binding is now refused: the scanner throws {@link IllegalStateException} naming the annotation
+ * and the bound class, and the {@code @Secured} processor fails the compilation with
+ * {@code processing/restriction-without-evaluator}. An annotation that uses the binding for
+ * another purpose - core's {@code @PropagateToken} names a token-propagation advisor - declares
+ * {@link #kind() kind = Kind.ADVICE}; it is then no restriction and does not count against the
+ * one restriction an element may carry.
+ *
+ * <pre>
+ *     &#064;Retention(RUNTIME)
+ *     &#064;JCustosAnnotation(value = AuditTagAdvisor.class, kind = JCustosAnnotation.Kind.ADVICE)
+ *     public &#064;interface AuditTag {
+ *         String value();
+ *     }
+ * </pre>
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.ANNOTATION_TYPE)
@@ -93,4 +114,36 @@ public @interface JCustosAnnotation {
    * @return the evaluator class
    */
   Class<?> value();
+
+  /**
+   * What the binding is: a {@linkplain Kind#RESTRICTION restriction}, whose {@link #value()}
+   * must be an evaluator, or {@linkplain Kind#ADVICE advice} for another component, which
+   * restricts nothing (SL021). Annotations written before 00.87.00 keep the default and are
+   * restrictions, as before.
+   *
+   * @return the kind of the binding; {@link Kind#RESTRICTION} by default
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  Kind kind() default Kind.RESTRICTION;
+
+  /**
+   * The kinds of binding (SL021).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  enum Kind {
+    /**
+     * A restriction: the bound class is an {@link AccessEvaluator} or an
+     * {@link AuthorizationEvaluator} the enforcement paths run. A restriction bound to any other
+     * class is refused.
+     */
+    RESTRICTION,
+    /**
+     * Advice for another component, such as the token-propagation advisor of
+     * {@code @PropagateToken}: the annotation guards nothing and is no restriction.
+     */
+    ADVICE
+  }
 }

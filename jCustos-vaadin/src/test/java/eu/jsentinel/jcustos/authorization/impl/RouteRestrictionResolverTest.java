@@ -209,7 +209,56 @@ class RouteRestrictionResolverTest {
     assertInstanceOf(RequiresScope.class, restrictions.get(0).annotation());
   }
 
+  @Test
+  @DisplayName("SL021: a view or layout with a restriction bound to a non-evaluator fails instead of being open")
+  void misboundRestriction_fails() {
+    IllegalStateException failure = assertThrows(IllegalStateException.class,
+        () -> resolver.resolve(MisboundView.class, List.of()));
+    assertTrue(failure.getMessage().contains(RequiresAudit.class.getName()), failure.getMessage());
+    assertThrows(IllegalStateException.class,
+        () -> resolver.isOpenByOmission(MisboundView.class, List.of()),
+        "the view used to count as open by omission");
+    assertThrows(IllegalStateException.class,
+        () -> resolver.resolve(PlainView.class, List.of(MisboundLayout.class)));
+  }
+
+  @Test
+  @DisplayName("SL021: a binding declared ADVICE is no restriction of a view")
+  void adviceBinding_isNoRestriction() {
+    assertTrue(resolver.resolve(AdvisedView.class, List.of()).isEmpty());
+    assertTrue(resolver.isOpenByOmission(AdvisedView.class, List.of()));
+  }
+
   // ── Fixtures ───────────────────────────────────────────────────
+
+  /** SL021: implements neither evaluator. */
+  static final class AuditNote {
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @JCustosAnnotation(AuditNote.class)
+  @interface RequiresAudit {
+  }
+
+  @Retention(RetentionPolicy.RUNTIME)
+  @JCustosAnnotation(value = AuditNote.class, kind = JCustosAnnotation.Kind.ADVICE)
+  @interface AuditAdvice {
+  }
+
+  @Tag("div")
+  @RequiresAudit
+  static class MisboundView extends Component {
+  }
+
+  @Tag("div")
+  @RequiresAudit
+  static class MisboundLayout extends Component implements RouterLayout {
+  }
+
+  @Tag("div")
+  @AuditAdvice
+  static class AdvisedView extends Component {
+  }
 
   @Retention(RetentionPolicy.RUNTIME)
   @Repeatable(RequiresScopes.class)

@@ -130,6 +130,9 @@ class FindingCodeGateTableTest {
     row(FindingCode.SECURITY_KEYS_NO_VERSION_STORE, "webauthn/no-version-store", "WWWE");
     row(FindingCode.ROLES_MISSING_HIERARCHY, "roles/missing-hierarchy", "IIII");
     row(FindingCode.ROLES_HIERARCHY_CYCLE, "roles/hierarchy-cycle", "EEEE");
+    row(FindingCode.POLICIES_DUPLICATE_POLICY, "policies/duplicate-policy", "WWEE");
+    row(FindingCode.POLICIES_DUPLICATE_RESOURCE_RESOLVER, "policies/duplicate-resource-resolver",
+        "WWEE");
     row(FindingCode.CREDENTIALS_MODERN_WITHOUT_BC, "credentials/modern-without-bc", "EEEE");
     row(FindingCode.CREDENTIALS_MISSING_HASHING, "credentials/missing-hashing", "EEEE");
     row(FindingCode.CREDENTIAL_PEPPER_RECORDED_NOT_WIRED,

@@ -32,8 +32,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @DisplayName("PolicyBootstrap real surface (V00.73)")
@@ -82,6 +84,155 @@ class PolicyBootstrapTest {
         .install();
     assertTrue(JCustosServiceResolver.resourceResolverRegistry()
         .find("document").isPresent());
+  }
+
+  // ── SL024: one policy per name, one resolver per resource type ───
+
+  private static Policy ownerOrAdminFor(String adminRole) {
+    return eu.jsentinel.jcustos.policy.api.JCustosPolicies.ownerOrAdmin(
+        "document", "ownerId", adminRole);
+  }
+
+  private static JCustosBootstrapWarning single(List<JCustosBootstrapWarning> warnings,
+                                                String code) {
+    List<JCustosBootstrapWarning> found = warnings.stream()
+        .filter(w -> code.equals(w.code()))
+        .toList();
+    assertEquals(1, found.size(), () -> "expected one " + code + " in " + warnings);
+    return found.getFirst();
+  }
+
+  @Test
+  @DisplayName("SL024: two policies of one name in .policies(...) - the first stays, WARNING in DEVELOPMENT")
+  void duplicatePolicyInTheBuilderKeepsTheFirst() {
+    Policy first = ownerOrAdminFor("ROLE_ADMIN");
+    Policy second = ownerOrAdminFor("ROLE_SUPPORT");
+
+    JCustosRuntime runtime = new TestBootstrap()
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
+        .policies(p -> p.register(first).register(second))
+        .install();
+
+    assertSame(first, JCustosServiceResolver.policyRegistry()
+        .find("document.owner-or-admin").orElseThrow());
+    JCustosBootstrapWarning finding = single(runtime.warnings(), "policies/duplicate-policy");
+    assertEquals(Severity.WARNING, finding.severity());
+    assertTrue(finding.message().contains("document.owner-or-admin"), finding.message());
+  }
+
+  @Test
+  @DisplayName("SL024: a name the active registry holds already is not replaced; STRICT refuses the start")
+  void duplicatePolicyAgainstTheRegistryRefusesStrict() {
+    Policy present = ownerOrAdminFor("ROLE_ADMIN");
+    JCustosServiceResolver.policyRegistry().register(present);
+
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> new TestBootstrap()
+            .mode(JCustosBootstrapMode.STRICT)
+            .policies(p -> p.register(ownerOrAdminFor("ROLE_SUPPORT")))
+            .install());
+
+    assertEquals(Severity.ERROR,
+        single(refused.warnings(), "policies/duplicate-policy").severity());
+    assertSame(present, JCustosServiceResolver.policyRegistry()
+        .find("document.owner-or-admin").orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL024: two policies with names of their own register both without a finding")
+  void distinctNamesRegisterBoth() {
+    JCustosRuntime runtime = new TestBootstrap()
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
+        .policies(p -> p
+            .register(ownerOrAdminFor("ROLE_ADMIN"))
+            .register(eu.jsentinel.jcustos.policy.api.JCustosPolicies.namedOwnerOrAdmin(
+                "document.owner-or-support", "document", "ownerId", "ROLE_SUPPORT")))
+        .install();
+
+    assertTrue(runtime.warnings().stream()
+        .noneMatch(w -> w.code().startsWith("policies/duplicate")), runtime.warnings()::toString);
+    assertTrue(JCustosServiceResolver.policyRegistry().find("document.owner-or-support")
+        .isPresent());
+  }
+
+  @Test
+  @DisplayName("SL024: a second resolver of a resource type is not registered; WARNING in DEVELOPMENT")
+  void duplicateResourceResolverKeepsTheFirst() {
+    StringResourceResolver first = new StringResourceResolver();
+    StringResourceResolver second = new StringResourceResolver();
+
+    JCustosRuntime runtime = new TestBootstrap()
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
+        .policies(p -> p.resourceResolver(first).resourceResolver(second))
+        .install();
+
+    assertSame(first, JCustosServiceResolver.resourceResolverRegistry()
+        .find("document").orElseThrow());
+    assertEquals(Severity.WARNING,
+        single(runtime.warnings(), "policies/duplicate-resource-resolver").severity());
+  }
+
+  @Test
+  @DisplayName("SL024-D2: a second resolver of a resource type refuses a PRODUCTION start")
+  void duplicateResourceResolverRefusesProduction() {
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> new TestBootstrap()
+            .mode(JCustosBootstrapMode.PRODUCTION)
+            .policies(p -> p.resourceResolver(new StringResourceResolver())
+                .resourceResolver(new StringResourceResolver()))
+            .install());
+
+    assertEquals(Severity.ERROR,
+        single(refused.warnings(), "policies/duplicate-resource-resolver").severity());
+    assertTrue(JCustosServiceResolver.resourceResolverRegistry().find("document").isEmpty(),
+        "a refused start registers nothing");
+  }
+
+  @Test
+  @DisplayName("SL024-D2: a name the active registry holds refuses a PRODUCTION start; nothing "
+      + "else of .policies(...) is registered")
+  void duplicatePolicyRefusesProductionAndRegistersNothing() {
+    Policy present = ownerOrAdminFor("ROLE_ADMIN");
+    JCustosServiceResolver.policyRegistry().register(present);
+    Policy unrelated = Policy.named("docs.viewer")
+        .allowIf(SubjectPredicates.hasRole("ROLE_USER")).deny("not a user").build();
+
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class,
+        () -> new TestBootstrap()
+            .mode(JCustosBootstrapMode.PRODUCTION)
+            .policies(p -> p.register(unrelated).register(ownerOrAdminFor("ROLE_SUPPORT")))
+            .install());
+
+    JCustosBootstrapWarning finding = single(refused.warnings(), "policies/duplicate-policy");
+    assertEquals(Severity.ERROR, finding.severity());
+    assertTrue(finding.message().contains("document.owner-or-admin"), finding.message());
+    assertSame(present, JCustosServiceResolver.policyRegistry()
+        .find("document.owner-or-admin").orElseThrow());
+    assertTrue(JCustosServiceResolver.policyRegistry().find("docs.viewer").isEmpty(),
+        "a refused start leaves the registry as it found it");
+  }
+
+  @Test
+  @DisplayName("SL024: installing the same policy and resolver instances again is no collision, "
+      + "in PRODUCTION neither")
+  void reInstallingTheSameInstancesIsNoCollision() {
+    Policy policy = ownerOrAdminFor("ROLE_ADMIN");
+    StringResourceResolver resolver = new StringResourceResolver();
+
+    for (JCustosBootstrapMode mode : List.of(JCustosBootstrapMode.DEVELOPMENT,
+        JCustosBootstrapMode.PRODUCTION)) {
+      JCustosRuntime runtime = new TestBootstrap()
+          .mode(mode)
+          .policies(p -> p.register(policy).register(policy).resourceResolver(resolver))
+          .install();
+      assertTrue(runtime.warnings().stream()
+              .noneMatch(w -> w.code().startsWith("policies/duplicate")),
+          runtime.warnings()::toString);
+    }
+    assertSame(policy, JCustosServiceResolver.policyRegistry()
+        .find("document.owner-or-admin").orElseThrow());
+    assertSame(resolver, JCustosServiceResolver.resourceResolverRegistry()
+        .find("document").orElseThrow());
   }
 
   // ── helpers ──────────────────────────────────────────────────────

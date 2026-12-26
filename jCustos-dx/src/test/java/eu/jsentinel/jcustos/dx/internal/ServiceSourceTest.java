@@ -41,6 +41,7 @@ class ServiceSourceTest {
     GOLDEN.put(ServiceSource.COMPOSED, new Golden("bootstrap-composed", null));
     GOLDEN.put(ServiceSource.SPI_DEFAULT, new Golden("spi-default", null));
     GOLDEN.put(ServiceSource.SPI_REGISTERED, new Golden("spi-registered", null));
+    GOLDEN.put(ServiceSource.PRE_SET, new Golden("pre-set", null));
     GOLDEN.put(ServiceSource.DEFAULT_STRATEGY, new Golden("bootstrap-default-strategy", null));
     GOLDEN.put(ServiceSource.STRATEGY, new Golden("bootstrap-strategy", ":"));
     GOLDEN.put(ServiceSource.JWKS, new Golden("bootstrap-jwks", null));

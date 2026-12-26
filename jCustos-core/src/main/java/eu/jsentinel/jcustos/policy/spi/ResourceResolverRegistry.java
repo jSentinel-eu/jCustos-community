@@ -48,8 +48,14 @@ import static java.util.Objects.requireNonNull;
 public interface ResourceResolverRegistry {
 
   /**
-   * Registers a resolver. Duplicate {@link ResourceResolver#resourceType()}
-   * registrations replace the previous entry.
+   * Registers a resolver.
+   *
+   * <p>A second resolver for a {@link ResourceResolver#resourceType()} already registered
+   * should be refused - with {@link IllegalStateException}, the resolver registered first
+   * staying in force - not replace the first one silently (SL024, CWE-694). The in-memory
+   * default refuses; the DX bootstrap reports a collision as
+   * {@code policies/duplicate-resource-resolver} before it registers. Until 00.87.00 this
+   * contract prescribed the replacement.
    *
    * @param resolver non-{@code null} resolver
    */

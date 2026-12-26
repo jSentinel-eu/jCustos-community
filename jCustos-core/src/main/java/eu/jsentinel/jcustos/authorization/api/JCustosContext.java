@@ -54,12 +54,15 @@ import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -96,6 +99,19 @@ import java.util.stream.StreamSupport;
  * subject store, and the static {@link SubjectStores} facade delegates to the
  * default context. Enforcement paths ({@link CurrentSubject}, the adapters)
  * still read the default context only.
+ * <p>
+ * <strong>Class loaders (SL022, CWE-665).</strong> A lookup asks the calling thread's
+ * context class loader and, when that finds nothing, the class loader of jCustos as well.
+ * The slots with a default - the client-address and correlation-id resolvers, the role
+ * hierarchy, the login-attempt and session policies, the two hashing services, the policy
+ * and resource-resolver registries - and the subject id resolver no longer keep "nothing
+ * registered" for good: while the default is in force, a lookup is repeated once under each
+ * further context class loader, and a registration found then replaces the default with a
+ * {@code spi/late-registration} WARN line (state the default held, such as the counters of
+ * the in-memory login policy, does not carry over). A default chosen on a thread whose
+ * context class loader does not see jCustos is announced once per slot as
+ * {@code spi/fallback-under-foreign-loader}. The DX bootstrap resolves the slots on the
+ * starting thread (ER32), which remains the recommended way.
  *
  * @since 00.75.10
  */
@@ -158,8 +174,6 @@ public final class JCustosContext {
       new AtomicReference<>();
   private final AtomicReference<SubjectIdResolver<?>> subjectIdResolverRef =
       new AtomicReference<>();
-  /** RF17: the SPI lookup found no {@link SubjectIdResolver}; not repeated until a set or reset. */
-  private final AtomicBoolean subjectIdResolverAbsent = new AtomicBoolean(false);
   /** RF17: why the SPI lookup of the {@link SubjectIdResolver} failed - several registered. */
   private final AtomicReference<String> subjectIdResolverAmbiguityRef = new AtomicReference<>();
   // V00.84 (JS-SEC-061, CWE-348): which address identifies the client.
@@ -192,6 +206,35 @@ public final class JCustosContext {
       jwtValidatorRef = new AtomicReference<>();
   // ER36 (CWE-1041): the subject store, formerly a process-wide cache in SubjectStores.
   private final AtomicReference<SubjectStore> subjectStoreRef = new AtomicReference<>();
+  /**
+   * SL022 (CWE-665): per thread-context class loader, the service types a lookup of this context
+   * found nothing for. The lookup is not repeated under the same loader until a setter of the
+   * slot or {@link #resetAll()} forgets it, but it is repeated under another loader, so a first
+   * lookup on a thread whose context class loader cannot see the registrations no longer cements
+   * the default. Weak keys: recording a loader does not keep it reachable.
+   */
+  private final Map<ClassLoader, Set<Class<?>>> emptyLookups =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  /**
+   * SL022: lock-free fast path of {@link #lookup(Class)} while a default is in force, so the
+   * accessors of the defaulted slots - {@link #roleHierarchy()} runs on every role check - do not
+   * take the lock of {@link #emptyLookups} on each call. Written only while that lock is held,
+   * together with the state of {@link #emptyLookups} it mirrors, and cleared under the same lock
+   * by every change that forgets an entry; so a hint never outlives the entry it repeats.
+   */
+  private final AtomicReference<EmptyLookupHint> emptyLookupHint = new AtomicReference<>();
+  /**
+   * SL022: the slots - keyed by their service type - that hold a default this context put there
+   * rather than a registration or a set service. Used for the defaults that cannot be told apart
+   * by identity: the shared {@link DefaultClientAddressResolver#INSTANCE} and
+   * {@link NoopRoleHierarchy#INSTANCE}, and the fresh {@link Pbkdf2PasswordHasher},
+   * {@link InMemoryPolicyRegistry} and {@link InMemoryResourceResolverRegistry}.
+   */
+  private final Set<Class<?>> defaultedSlots = ConcurrentHashMap.newKeySet();
+  /** SL022: guards installing and replacing a default; never a slot itself. */
+  private final Object defaultedSlotsLock = new Object();
+  /** SL022: the slots whose fallback under a foreign context class loader was announced. */
+  private final Set<Class<?>> announcedFallbacks = ConcurrentHashMap.newKeySet();
 
   /**
    * Creates a fresh, empty context. Use {@link #createIsolated()} for a
@@ -230,7 +273,7 @@ public final class JCustosContext {
 
     AuthenticationService<T, U> loaded = (AuthenticationService<T, U>) requireSingleService(
         AuthenticationService.class,
-        ServiceLoader.load(AuthenticationService.class));
+        services(AuthenticationService.class));
 
     authenticationServiceRef.compareAndSet(null, loaded);
     return (AuthenticationService<T, U>) authenticationServiceRef.get();
@@ -253,7 +296,7 @@ public final class JCustosContext {
 
     Optional<AuthenticationService> loaded = findSingleService(
         AuthenticationService.class,
-        ServiceLoader.load(AuthenticationService.class));
+        services(AuthenticationService.class));
     loaded.ifPresent(service -> authenticationServiceRef.compareAndSet(null, service));
     return Optional.ofNullable((AuthenticationService<T, U>) authenticationServiceRef.get());
   }
@@ -290,7 +333,7 @@ public final class JCustosContext {
 
     AuthorizationService<U> loaded = (AuthorizationService<U>) requireSingleService(
         AuthorizationService.class,
-        ServiceLoader.load(AuthorizationService.class));
+        services(AuthorizationService.class));
 
     authorizationServiceRef.compareAndSet(null, loaded);
     return (AuthorizationService<U>) authorizationServiceRef.get();
@@ -325,7 +368,7 @@ public final class JCustosContext {
 
     Optional<AuthorizationService> loaded = findSingleService(
         AuthorizationService.class,
-        ServiceLoader.load(AuthorizationService.class));
+        services(AuthorizationService.class));
     loaded.ifPresent(service -> authorizationServiceRef.compareAndSet(null, service));
     return Optional.ofNullable((AuthorizationService<U>) authorizationServiceRef.get());
   }
@@ -357,7 +400,7 @@ public final class JCustosContext {
 
     JCustosAuditService loaded = findSingleService(
         JCustosAuditService.class,
-        ServiceLoader.load(JCustosAuditService.class))
+        services(JCustosAuditService.class))
         .orElse(null);
     if (loaded == null) {
       // JS-SEC-080 (CWE-778): running without an audit trail must never be silent.
@@ -425,7 +468,7 @@ public final class JCustosContext {
 
     Optional<JCustosAuditService> loaded = findSingleService(
         JCustosAuditService.class,
-        ServiceLoader.load(JCustosAuditService.class));
+        services(JCustosAuditService.class));
     loaded.ifPresent(service -> auditServiceRef.compareAndSet(null, service));
     return loaded;
   }
@@ -460,7 +503,7 @@ public final class JCustosContext {
     ActionAuthorizationService<U> loaded =
         (ActionAuthorizationService<U>) requireSingleService(
             ActionAuthorizationService.class,
-            ServiceLoader.load(ActionAuthorizationService.class));
+            services(ActionAuthorizationService.class));
 
     actionAuthServiceRef.compareAndSet(null, loaded);
     return (ActionAuthorizationService<U>) actionAuthServiceRef.get();
@@ -482,7 +525,7 @@ public final class JCustosContext {
 
     Optional<ActionAuthorizationService> loaded = findSingleService(
         ActionAuthorizationService.class,
-        ServiceLoader.load(ActionAuthorizationService.class));
+        services(ActionAuthorizationService.class));
     loaded.ifPresent(service -> actionAuthServiceRef.compareAndSet(null, service));
     return Optional.ofNullable((ActionAuthorizationService<U>) actionAuthServiceRef.get());
   }
@@ -527,15 +570,18 @@ public final class JCustosContext {
    */
   public LoginAttemptPolicy loginAttemptPolicy() {
     LoginAttemptPolicy cached = loginAttemptPolicyRef.get();
-    if (cached == null) {
-      LoginAttemptPolicy loaded = findSingleService(
-          LoginAttemptPolicy.class,
-          ServiceLoader.load(LoginAttemptPolicy.class))
-          .orElse(null);
+    if (cached == null || cached == defaultedLoginAttemptPolicy) {
+      // SL022: while the default is in force, a lookup under another context class loader may
+      // still find the registration; the default instance - and its counters - stays otherwise
+      LoginAttemptPolicy loaded = lookup(LoginAttemptPolicy.class).orElse(null);
       if (loaded != null) {
-        loginAttemptPolicyRef.compareAndSet(null, loaded);
+        if (cached == null) {
+          loginAttemptPolicyRef.compareAndSet(null, loaded);
+        } else {
+          replaceDefault(LoginAttemptPolicy.class, loginAttemptPolicyRef, cached, loaded);
+        }
         cached = loginAttemptPolicyRef.get();
-      } else {
+      } else if (cached == null) {
         cached = secureDefaultLoginAttemptPolicy();
       }
     }
@@ -576,6 +622,7 @@ public final class JCustosContext {
         defaultedLoginAttemptPolicy = null;
       } else {
         logDefaultLoginLimits(limits, loader.loginKeysSet());
+        announceFallback(LoginAttemptPolicy.class, created);
       }
       return loginAttemptPolicyRef.get();
     }
@@ -674,16 +721,19 @@ public final class JCustosContext {
    */
   public Optional<LoginAttemptPolicy> findLoginAttemptPolicy() {
     LoginAttemptPolicy cached = loginAttemptPolicyRef.get();
-    if (cached != null) {
-      boolean configured = !(cached instanceof NoopLoginAttemptPolicy)
-          && cached != defaultedLoginAttemptPolicy;
-      return configured ? Optional.of(cached) : Optional.empty();
+    if (cached != null && cached != defaultedLoginAttemptPolicy) {
+      return cached instanceof NoopLoginAttemptPolicy ? Optional.empty() : Optional.of(cached);
     }
 
-    Optional<LoginAttemptPolicy> loaded = findSingleService(
-        LoginAttemptPolicy.class,
-        ServiceLoader.load(LoginAttemptPolicy.class));
-    loaded.ifPresent(policy -> loginAttemptPolicyRef.compareAndSet(null, policy));
+    // SL022: the default does not end the search - see loginAttemptPolicy()
+    Optional<LoginAttemptPolicy> loaded = lookup(LoginAttemptPolicy.class);
+    loaded.ifPresent(policy -> {
+      if (cached == null) {
+        loginAttemptPolicyRef.compareAndSet(null, policy);
+      } else {
+        replaceDefault(LoginAttemptPolicy.class, loginAttemptPolicyRef, cached, policy);
+      }
+    });
     return loaded.filter(policy -> !(policy instanceof NoopLoginAttemptPolicy));
   }
 
@@ -703,7 +753,7 @@ public final class JCustosContext {
     }
     return findSingleService(
         LoginAttemptPolicy.class,
-        ServiceLoader.load(LoginAttemptPolicy.class))
+        services(LoginAttemptPolicy.class))
         .filter(NoopLoginAttemptPolicy.class::isInstance)
         .isPresent();
   }
@@ -718,6 +768,7 @@ public final class JCustosContext {
    */
   public void setLoginAttemptPolicy(LoginAttemptPolicy policy) {
     loginAttemptPolicyRef.set(policy);
+    forgetEmptyLookups(LoginAttemptPolicy.class);
     announceDisabledLoginThrottling(policy);
   }
 
@@ -741,17 +792,11 @@ public final class JCustosContext {
    */
   public ClientAddressResolver clientAddressResolver() {
     ClientAddressResolver cached = clientAddressResolverRef.get();
-    if (cached != null) {
+    if (cached != null && !defaultedSlots.contains(ClientAddressResolver.class)) {
       return cached;
     }
-
-    ClientAddressResolver loaded = findSingleService(
-        ClientAddressResolver.class,
-        ServiceLoader.load(ClientAddressResolver.class))
-        .orElse(DefaultClientAddressResolver.INSTANCE);
-
-    clientAddressResolverRef.compareAndSet(null, loaded);
-    return clientAddressResolverRef.get();
+    return registeredOrDefault(ClientAddressResolver.class, clientAddressResolverRef, cached,
+        () -> DefaultClientAddressResolver.INSTANCE);
   }
 
   /**
@@ -764,18 +809,12 @@ public final class JCustosContext {
    */
   public Optional<ClientAddressResolver> findClientAddressResolver() {
     ClientAddressResolver cached = clientAddressResolverRef.get();
-    if (cached != null && cached != DefaultClientAddressResolver.INSTANCE) {
-      return Optional.of(cached);
+    if (cached != null && !defaultedSlots.contains(ClientAddressResolver.class)) {
+      return cached == DefaultClientAddressResolver.INSTANCE
+          ? Optional.empty()
+          : Optional.of(cached);
     }
-    if (cached == DefaultClientAddressResolver.INSTANCE) {
-      return Optional.empty();
-    }
-
-    Optional<ClientAddressResolver> loaded = findSingleService(
-        ClientAddressResolver.class,
-        ServiceLoader.load(ClientAddressResolver.class));
-    loaded.ifPresent(resolver -> clientAddressResolverRef.compareAndSet(null, resolver));
-    return loaded;
+    return registration(ClientAddressResolver.class, clientAddressResolverRef, cached);
   }
 
   /**
@@ -786,7 +825,7 @@ public final class JCustosContext {
    * @since 00.84.00
    */
   public void setClientAddressResolver(ClientAddressResolver resolver) {
-    clientAddressResolverRef.set(resolver);
+    setTracked(ClientAddressResolver.class, clientAddressResolverRef, resolver);
   }
 
   // ── CorrelationIdResolver ──────────────────────────────────────
@@ -802,11 +841,13 @@ public final class JCustosContext {
    * RF22: more than one implementation registered through
    * {@code META-INF/services} is a misconfiguration this method reports with an
    * {@link IllegalStateException} naming them; it does not pick one.
-   * {@code AuditCorrelation} then falls back to a UUID and warns once. The
-   * outcome of the lookup - the resolver, the default, or the ambiguity - is
-   * kept until {@link #setCorrelationIdResolver(CorrelationIdResolver)} or
-   * {@link #resetAll()}, so a misconfigured application does not scan the class
-   * path on every request.
+   * {@code AuditCorrelation} then falls back to a UUID and warns once. A found
+   * resolver and an ambiguity are kept until
+   * {@link #setCorrelationIdResolver(CorrelationIdResolver)} or {@link #resetAll()}, so a
+   * misconfigured application does not scan the class path on every request. Since 00.87.00
+   * (SL022) the default does not end the search: a lookup that found nothing is repeated
+   * once under each further thread-context class loader, and a resolver found then replaces
+   * the default with a WARN line.
    *
    * @return the resolver, never {@code null}
    * @throws IllegalStateException when more than one implementation is registered
@@ -814,14 +855,23 @@ public final class JCustosContext {
    */
   public CorrelationIdResolver correlationIdResolver() {
     CorrelationIdResolver cached = correlationIdResolverRef.get();
-    if (cached != null) {
+    CorrelationIdResolver defaulted = defaultedCorrelationIdResolverRef.get();
+    if (cached != null && cached != defaulted) {
       return cached;
     }
 
-    CorrelationIdResolver loaded = findCorrelationIdResolverRegistration()
-        .orElseGet(this::defaultCorrelationIdResolver);
-
-    correlationIdResolverRef.compareAndSet(null, loaded);
+    Optional<CorrelationIdResolver> registered = findCorrelationIdResolverRegistration();
+    if (registered.isPresent()) {
+      if (cached == null) {
+        correlationIdResolverRef.compareAndSet(null, registered.get());
+      } else {
+        replaceDefault(CorrelationIdResolver.class, correlationIdResolverRef, cached,
+            registered.get());
+      }
+    } else if (cached == null && correlationIdResolverRef.compareAndSet(null,
+        defaultCorrelationIdResolver())) {
+      announceFallback(CorrelationIdResolver.class, correlationIdResolverRef.get());
+    }
     return correlationIdResolverRef.get();
   }
 
@@ -832,9 +882,7 @@ public final class JCustosContext {
       throw new IllegalStateException(ambiguity);
     }
     try {
-      return findSingleService(
-          CorrelationIdResolver.class,
-          ServiceLoader.load(CorrelationIdResolver.class));
+      return lookup(CorrelationIdResolver.class);
     } catch (IllegalStateException ambiguous) {
       correlationIdResolverAmbiguityRef.compareAndSet(null, ambiguous.getMessage());
       throw ambiguous;
@@ -864,14 +912,18 @@ public final class JCustosContext {
    */
   public Optional<CorrelationIdResolver> findCorrelationIdResolver() {
     CorrelationIdResolver cached = correlationIdResolverRef.get();
-    if (cached != null) {
-      return cached == defaultedCorrelationIdResolverRef.get()
-          ? Optional.empty()
-          : Optional.of(cached);
+    if (cached != null && cached != defaultedCorrelationIdResolverRef.get()) {
+      return Optional.of(cached);
     }
 
     Optional<CorrelationIdResolver> loaded = findCorrelationIdResolverRegistration();
-    loaded.ifPresent(resolver -> correlationIdResolverRef.compareAndSet(null, resolver));
+    loaded.ifPresent(resolver -> {
+      if (cached == null) {
+        correlationIdResolverRef.compareAndSet(null, resolver);
+      } else {
+        replaceDefault(CorrelationIdResolver.class, correlationIdResolverRef, cached, resolver);
+      }
+    });
     return loaded;
   }
 
@@ -886,6 +938,7 @@ public final class JCustosContext {
   public void setCorrelationIdResolver(CorrelationIdResolver resolver) {
     correlationIdResolverRef.set(resolver);
     correlationIdResolverAmbiguityRef.set(null);
+    forgetEmptyLookups(CorrelationIdResolver.class);
   }
 
   // ── SessionPolicy ──────────────────────────────────────────────
@@ -909,20 +962,25 @@ public final class JCustosContext {
   @SuppressWarnings("unchecked")
   public <U> SessionPolicy<U> sessionPolicy() {
     SessionPolicy<?> cached = sessionPolicyRef.get();
-    if (cached != null) {
+    if (cached != null && cached != defaultedSessionPolicy) {
       return (SessionPolicy<U>) cached;
     }
 
-    SessionPolicy<?> loaded = findSingleService(
-        SessionPolicy.class,
-        ServiceLoader.load(SessionPolicy.class))
+    // SL022: while the default is in force, a lookup under another context class loader may
+    // still find the registration
+    SessionPolicy<?> loaded = lookup(SessionPolicy.class)
         .map(p -> (SessionPolicy<?>) p)
         .orElse(null);
-    if (loaded == null) {
-      loaded = secureDefaultSessionPolicy();
+    if (loaded != null) {
+      if (cached == null) {
+        sessionPolicyRef.compareAndSet(null, loaded);
+      } else {
+        replaceDefault(SessionPolicy.class, sessionPolicyRef, cached, loaded);
+      }
+    } else if (cached == null && sessionPolicyRef.compareAndSet(null,
+        secureDefaultSessionPolicy())) {
+      announceFallback(SessionPolicy.class, sessionPolicyRef.get());
     }
-
-    sessionPolicyRef.compareAndSet(null, loaded);
     return (SessionPolicy<U>) sessionPolicyRef.get();
   }
 
@@ -951,15 +1009,20 @@ public final class JCustosContext {
   @SuppressWarnings("unchecked")
   public <U> Optional<SessionPolicy<U>> findSessionPolicy() {
     SessionPolicy<?> cached = sessionPolicyRef.get();
-    if (cached != null) {
-      boolean configured = !(cached instanceof NoopSessionPolicy<?>) && cached != defaultedSessionPolicy;
-      return configured ? Optional.of((SessionPolicy<U>) cached) : Optional.empty();
+    if (cached != null && cached != defaultedSessionPolicy) {
+      return cached instanceof NoopSessionPolicy<?>
+          ? Optional.empty()
+          : Optional.of((SessionPolicy<U>) cached);
     }
 
-    Optional<SessionPolicy> loaded = findSingleService(
-        SessionPolicy.class,
-        ServiceLoader.load(SessionPolicy.class));
-    loaded.ifPresent(policy -> sessionPolicyRef.compareAndSet(null, policy));
+    Optional<SessionPolicy> loaded = lookup(SessionPolicy.class);
+    loaded.ifPresent(policy -> {
+      if (cached == null) {
+        sessionPolicyRef.compareAndSet(null, policy);
+      } else {
+        replaceDefault(SessionPolicy.class, sessionPolicyRef, cached, policy);
+      }
+    });
     return loaded.map(p -> (SessionPolicy<U>) p);
   }
 
@@ -972,6 +1035,7 @@ public final class JCustosContext {
    */
   public <U> void setSessionPolicy(SessionPolicy<U> policy) {
     sessionPolicyRef.set(policy);
+    forgetEmptyLookups(SessionPolicy.class);
   }
 
   // ── PasswordHasher ─────────────────────────────────────────────
@@ -996,17 +1060,11 @@ public final class JCustosContext {
    */
   public PasswordHasher passwordHashingService() {
     PasswordHasher cached = passwordHasherRef.get();
-    if (cached != null) {
+    if (cached != null && !defaultedSlots.contains(PasswordHasher.class)) {
       return cached;
     }
-
-    PasswordHasher loaded = findSingleService(
-        PasswordHasher.class,
-        ServiceLoader.load(PasswordHasher.class))
-        .orElseGet(Pbkdf2PasswordHasher::new);
-
-    passwordHasherRef.compareAndSet(null, loaded);
-    return passwordHasherRef.get();
+    return registeredOrDefault(PasswordHasher.class, passwordHasherRef, cached,
+        Pbkdf2PasswordHasher::new);
   }
 
   /**
@@ -1017,20 +1075,12 @@ public final class JCustosContext {
    */
   public Optional<PasswordHasher> findPasswordHashingService() {
     PasswordHasher cached = passwordHasherRef.get();
-    if (cached != null && !(cached instanceof Pbkdf2PasswordHasher)) {
-      return Optional.of(cached);
+    if (cached != null && !defaultedSlots.contains(PasswordHasher.class)) {
+      // a Pbkdf2PasswordHasher set explicitly still counts as "no SPI", as before
+      return cached instanceof Pbkdf2PasswordHasher ? Optional.empty() : Optional.of(cached);
     }
-    if (cached instanceof Pbkdf2PasswordHasher) {
-      // The cached instance is the default fallback. Allow SPI to
-      // override on the next lookup by reporting "no SPI" here.
-      return Optional.empty();
-    }
-
-    Optional<PasswordHasher> loaded = findSingleService(
-        PasswordHasher.class,
-        ServiceLoader.load(PasswordHasher.class));
-    loaded.ifPresent(hasher -> passwordHasherRef.compareAndSet(null, hasher));
-    return loaded;
+    // SL022: the default does not end the search
+    return registration(PasswordHasher.class, passwordHasherRef, cached);
   }
 
   /**
@@ -1040,7 +1090,7 @@ public final class JCustosContext {
    * @param hasher the hasher, or {@code null} to clear
    */
   public void setPasswordHashingService(PasswordHasher hasher) {
-    passwordHasherRef.set(hasher);
+    setTracked(PasswordHasher.class, passwordHasherRef, hasher);
   }
 
   // ── PasswordHashingService (credential pipeline) ───────────────
@@ -1066,17 +1116,22 @@ public final class JCustosContext {
    */
   public PasswordHashingService credentialHashingService() {
     PasswordHashingService cached = credentialHashingServiceRef.get();
-    if (cached != null) {
+    if (cached != null && cached != defaultedCredentialHashingService) {
       return cached;
     }
-    PasswordHashingService loaded = findSingleService(
-        PasswordHashingService.class,
-        ServiceLoader.load(PasswordHashingService.class))
-        .orElse(null);
-    if (loaded == null) {
-      loaded = defaultCredentialHashingService();
+    // SL022: while the default is in force, a lookup under another context class loader may
+    // still find the registration
+    PasswordHashingService loaded = lookup(PasswordHashingService.class).orElse(null);
+    if (loaded != null) {
+      if (cached == null) {
+        credentialHashingServiceRef.compareAndSet(null, loaded);
+      } else {
+        replaceDefault(PasswordHashingService.class, credentialHashingServiceRef, cached, loaded);
+      }
+    } else if (cached == null && credentialHashingServiceRef.compareAndSet(null,
+        defaultCredentialHashingService())) {
+      announceFallback(PasswordHashingService.class, credentialHashingServiceRef.get());
     }
-    credentialHashingServiceRef.compareAndSet(null, loaded);
     return credentialHashingServiceRef.get();
   }
 
@@ -1099,13 +1154,18 @@ public final class JCustosContext {
    */
   public Optional<PasswordHashingService> findCredentialHashingService() {
     PasswordHashingService cached = credentialHashingServiceRef.get();
-    if (cached != null) {
-      return cached == defaultedCredentialHashingService ? Optional.empty() : Optional.of(cached);
+    if (cached != null && cached != defaultedCredentialHashingService) {
+      return Optional.of(cached);
     }
-    Optional<PasswordHashingService> loaded = findSingleService(
-        PasswordHashingService.class,
-        ServiceLoader.load(PasswordHashingService.class));
-    loaded.ifPresent(service -> credentialHashingServiceRef.compareAndSet(null, service));
+    Optional<PasswordHashingService> loaded = lookup(PasswordHashingService.class);
+    loaded.ifPresent(service -> {
+      if (cached == null) {
+        credentialHashingServiceRef.compareAndSet(null, service);
+      } else {
+        replaceDefault(PasswordHashingService.class, credentialHashingServiceRef, cached,
+            service);
+      }
+    });
     return loaded;
   }
 
@@ -1182,7 +1242,7 @@ public final class JCustosContext {
 
     LogoutService loaded = findSingleService(
         LogoutService.class,
-        ServiceLoader.load(LogoutService.class))
+        services(LogoutService.class))
         .orElse(null);
     if (loaded == null) {
       // JS-SEC-124 (CWE-1188): a logout that does nothing must never be silent. Same shape as
@@ -1236,7 +1296,7 @@ public final class JCustosContext {
 
     Optional<LogoutService> loaded = findSingleService(
         LogoutService.class,
-        ServiceLoader.load(LogoutService.class));
+        services(LogoutService.class));
     loaded.ifPresent(service -> logoutServiceRef.compareAndSet(null, service));
     return loaded.filter(service -> !(service instanceof NoopLogoutService));
   }
@@ -1273,17 +1333,11 @@ public final class JCustosContext {
    */
   public PolicyRegistry policyRegistry() {
     PolicyRegistry cached = policyRegistryRef.get();
-    if (cached != null) {
+    if (cached != null && !defaultedSlots.contains(PolicyRegistry.class)) {
       return cached;
     }
-
-    PolicyRegistry loaded = findSingleService(
-        PolicyRegistry.class,
-        ServiceLoader.load(PolicyRegistry.class))
-        .orElseGet(InMemoryPolicyRegistry::new);
-
-    policyRegistryRef.compareAndSet(null, loaded);
-    return policyRegistryRef.get();
+    return registeredOrDefault(PolicyRegistry.class, policyRegistryRef, cached,
+        InMemoryPolicyRegistry::new);
   }
 
   /**
@@ -1294,20 +1348,12 @@ public final class JCustosContext {
    */
   public Optional<PolicyRegistry> findPolicyRegistry() {
     PolicyRegistry cached = policyRegistryRef.get();
-    if (cached != null && !(cached instanceof InMemoryPolicyRegistry)) {
-      return Optional.of(cached);
+    if (cached != null && !defaultedSlots.contains(PolicyRegistry.class)) {
+      // an InMemoryPolicyRegistry set explicitly still counts as "no SPI", as before
+      return cached instanceof InMemoryPolicyRegistry ? Optional.empty() : Optional.of(cached);
     }
-    if (cached instanceof InMemoryPolicyRegistry) {
-      // The cached instance is the default fallback. Report "no SPI"
-      // so callers can decide whether to override.
-      return Optional.empty();
-    }
-
-    Optional<PolicyRegistry> loaded = findSingleService(
-        PolicyRegistry.class,
-        ServiceLoader.load(PolicyRegistry.class));
-    loaded.ifPresent(registry -> policyRegistryRef.compareAndSet(null, registry));
-    return loaded;
+    // SL022: the default does not end the search
+    return registration(PolicyRegistry.class, policyRegistryRef, cached);
   }
 
   /**
@@ -1317,7 +1363,7 @@ public final class JCustosContext {
    * @param registry the registry, or {@code null} to clear
    */
   public void setPolicyRegistry(PolicyRegistry registry) {
-    policyRegistryRef.set(registry);
+    setTracked(PolicyRegistry.class, policyRegistryRef, registry);
   }
 
   // ── ResourceResolverRegistry ──────────────────────────────────
@@ -1341,17 +1387,11 @@ public final class JCustosContext {
    */
   public ResourceResolverRegistry resourceResolverRegistry() {
     ResourceResolverRegistry cached = resourceResolverRegistryRef.get();
-    if (cached != null) {
+    if (cached != null && !defaultedSlots.contains(ResourceResolverRegistry.class)) {
       return cached;
     }
-
-    ResourceResolverRegistry loaded = findSingleService(
-        ResourceResolverRegistry.class,
-        ServiceLoader.load(ResourceResolverRegistry.class))
-        .orElseGet(InMemoryResourceResolverRegistry::new);
-
-    resourceResolverRegistryRef.compareAndSet(null, loaded);
-    return resourceResolverRegistryRef.get();
+    return registeredOrDefault(ResourceResolverRegistry.class, resourceResolverRegistryRef,
+        cached, InMemoryResourceResolverRegistry::new);
   }
 
   /**
@@ -1363,18 +1403,13 @@ public final class JCustosContext {
    */
   public Optional<ResourceResolverRegistry> findResourceResolverRegistry() {
     ResourceResolverRegistry cached = resourceResolverRegistryRef.get();
-    if (cached != null && !(cached instanceof InMemoryResourceResolverRegistry)) {
-      return Optional.of(cached);
+    if (cached != null && !defaultedSlots.contains(ResourceResolverRegistry.class)) {
+      return cached instanceof InMemoryResourceResolverRegistry
+          ? Optional.empty()
+          : Optional.of(cached);
     }
-    if (cached instanceof InMemoryResourceResolverRegistry) {
-      return Optional.empty();
-    }
-
-    Optional<ResourceResolverRegistry> loaded = findSingleService(
-        ResourceResolverRegistry.class,
-        ServiceLoader.load(ResourceResolverRegistry.class));
-    loaded.ifPresent(registry -> resourceResolverRegistryRef.compareAndSet(null, registry));
-    return loaded;
+    // SL022: the default does not end the search
+    return registration(ResourceResolverRegistry.class, resourceResolverRegistryRef, cached);
   }
 
   /**
@@ -1385,7 +1420,7 @@ public final class JCustosContext {
    * @param registry the registry, or {@code null} to clear
    */
   public void setResourceResolverRegistry(ResourceResolverRegistry registry) {
-    resourceResolverRegistryRef.set(registry);
+    setTracked(ResourceResolverRegistry.class, resourceResolverRegistryRef, registry);
   }
 
   // ── RoleHierarchy ─────────────────────────────────────────────
@@ -1407,17 +1442,11 @@ public final class JCustosContext {
    */
   public RoleHierarchy roleHierarchy() {
     RoleHierarchy cached = roleHierarchyRef.get();
-    if (cached != null) {
+    if (cached != null && !defaultedSlots.contains(RoleHierarchy.class)) {
       return cached;
     }
-
-    RoleHierarchy loaded = findSingleService(
-        RoleHierarchy.class,
-        ServiceLoader.load(RoleHierarchy.class))
-        .orElse(NoopRoleHierarchy.INSTANCE);
-
-    roleHierarchyRef.compareAndSet(null, loaded);
-    return roleHierarchyRef.get();
+    return registeredOrDefault(RoleHierarchy.class, roleHierarchyRef, cached,
+        () -> NoopRoleHierarchy.INSTANCE);
   }
 
   /**
@@ -1428,18 +1457,11 @@ public final class JCustosContext {
    */
   public Optional<RoleHierarchy> findRoleHierarchy() {
     RoleHierarchy cached = roleHierarchyRef.get();
-    if (cached != null && cached != NoopRoleHierarchy.INSTANCE) {
-      return Optional.of(cached);
+    if (cached != null && !defaultedSlots.contains(RoleHierarchy.class)) {
+      return cached == NoopRoleHierarchy.INSTANCE ? Optional.empty() : Optional.of(cached);
     }
-    if (cached == NoopRoleHierarchy.INSTANCE) {
-      return Optional.empty();
-    }
-
-    Optional<RoleHierarchy> loaded = findSingleService(
-        RoleHierarchy.class,
-        ServiceLoader.load(RoleHierarchy.class));
-    loaded.ifPresent(hierarchy -> roleHierarchyRef.compareAndSet(null, hierarchy));
-    return loaded;
+    // SL022: the default does not end the search
+    return registration(RoleHierarchy.class, roleHierarchyRef, cached);
   }
 
   /**
@@ -1449,7 +1471,7 @@ public final class JCustosContext {
    * @param hierarchy the hierarchy, or {@code null} to clear
    */
   public void setRoleHierarchy(RoleHierarchy hierarchy) {
-    roleHierarchyRef.set(hierarchy);
+    setTracked(RoleHierarchy.class, roleHierarchyRef, hierarchy);
   }
 
   // ── JCustosVersionStore ──────────────────────────────────────
@@ -1470,7 +1492,7 @@ public final class JCustosContext {
     }
     Optional<JCustosVersionStore> loaded = findSingleService(
         JCustosVersionStore.class,
-        ServiceLoader.load(JCustosVersionStore.class));
+        services(JCustosVersionStore.class));
     loaded.ifPresent(store -> securityVersionStoreRef.compareAndSet(null, store));
     return loaded;
   }
@@ -1495,9 +1517,11 @@ public final class JCustosContext {
    * RF17 (CWE-400): {@code CurrentSubject.subjectIdOf(...)} asks for the
    * resolver on every subject id, so the outcome of the SPI lookup is kept until
    * {@link #setSubjectIdResolver(SubjectIdResolver)} or {@link #resetAll()} -
-   * the resolver, its absence, and an ambiguous registration (more than one
-   * implementation), which is thrown again without another scan of the class
-   * path.
+   * the resolver, and an ambiguous registration (more than one implementation),
+   * which is thrown again without another scan of the class path. Its absence is
+   * kept per thread-context class loader since 00.87.00 (SL022): a lookup that found
+   * nothing is repeated once under each further loader, so a first lookup on a thread
+   * whose loader cannot see the registration no longer hides it for good.
    *
    * @param <U> application user type
    * @return the registered resolver, or empty
@@ -1514,23 +1538,15 @@ public final class JCustosContext {
     if (ambiguity != null) {
       throw new IllegalStateException(ambiguity);
     }
-    if (subjectIdResolverAbsent.get()) {
-      return Optional.empty();
-    }
     Optional<SubjectIdResolver> loaded;
     try {
-      loaded = findSingleService(
-          SubjectIdResolver.class,
-          ServiceLoader.load(SubjectIdResolver.class));
+      // SL022: an empty result is remembered per context class loader, not for good
+      loaded = lookup(SubjectIdResolver.class);
     } catch (IllegalStateException ambiguous) {
       subjectIdResolverAmbiguityRef.compareAndSet(null, ambiguous.getMessage());
       throw ambiguous;
     }
-    if (loaded.isPresent()) {
-      subjectIdResolverRef.compareAndSet(null, loaded.get());
-    } else {
-      subjectIdResolverAbsent.set(true);
-    }
+    loaded.ifPresent(resolver -> subjectIdResolverRef.compareAndSet(null, resolver));
     // a resolver set while the class path was scanned wins
     return Optional.ofNullable((SubjectIdResolver<U>) subjectIdResolverRef.get());
   }
@@ -1546,8 +1562,8 @@ public final class JCustosContext {
    */
   public <U> void setSubjectIdResolver(SubjectIdResolver<U> resolver) {
     subjectIdResolverRef.set(resolver);
-    subjectIdResolverAbsent.set(false);
     subjectIdResolverAmbiguityRef.set(null);
+    forgetEmptyLookups(SubjectIdResolver.class);
   }
 
   // ── Step-up route ─────────────────────────────────────────────
@@ -1676,7 +1692,7 @@ public final class JCustosContext {
 
     SubjectStore loaded = requireSingleService(
         SubjectStore.class,
-        ServiceLoader.load(SubjectStore.class));
+        services(SubjectStore.class));
 
     subjectStoreRef.compareAndSet(null, loaded);
     return subjectStoreRef.get();
@@ -1700,7 +1716,7 @@ public final class JCustosContext {
 
     Optional<SubjectStore> loaded = findSingleService(
         SubjectStore.class,
-        ServiceLoader.load(SubjectStore.class));
+        services(SubjectStore.class));
     loaded.ifPresent(store -> subjectStoreRef.compareAndSet(null, store));
     return Optional.ofNullable(subjectStoreRef.get());
   }
@@ -1716,6 +1732,20 @@ public final class JCustosContext {
   @ExperimentalJCustosApi
   public void setSubjectStore(SubjectStore store) {
     subjectStoreRef.set(store);
+  }
+
+  /**
+   * Returns the {@link SubjectStore} this context holds already - installed through
+   * {@link #setSubjectStore(SubjectStore)} or cached by an earlier lookup - without consulting
+   * the {@link ServiceLoader} and without caching anything (SL172). A bootstrap asks this first
+   * to tell a store set before it ran from one it resolves itself.
+   *
+   * @return the store held by this context, or empty
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<SubjectStore> configuredSubjectStore() {
+    return Optional.ofNullable(subjectStoreRef.get());
   }
 
   /**
@@ -1744,7 +1774,7 @@ public final class JCustosContext {
     TokenCredentialStore cached = tokenCredentialStoreRef.get();
     if (cached != null) return cached;
     TokenCredentialStore resolved = findSingleService(
-        TokenCredentialStore.class, ServiceLoader.load(TokenCredentialStore.class))
+        TokenCredentialStore.class, services(TokenCredentialStore.class))
         .orElseThrow(() -> missingService(TokenCredentialStore.class));
     tokenCredentialStoreRef.compareAndSet(null, resolved);
     return tokenCredentialStoreRef.get();
@@ -1760,7 +1790,7 @@ public final class JCustosContext {
     TokenCredentialStore cached = tokenCredentialStoreRef.get();
     if (cached != null) return Optional.of(cached);
     Optional<TokenCredentialStore> resolved = findSingleService(
-        TokenCredentialStore.class, ServiceLoader.load(TokenCredentialStore.class));
+        TokenCredentialStore.class, services(TokenCredentialStore.class));
     resolved.ifPresent(s -> tokenCredentialStoreRef.compareAndSet(null, s));
     return resolved;
   }
@@ -1878,7 +1908,6 @@ public final class JCustosContext {
     keep(restorers, roleHierarchyRef);
     keep(restorers, securityVersionStoreRef);
     keep(restorers, subjectIdResolverRef);
-    keep(restorers, subjectIdResolverAbsent);
     keep(restorers, subjectIdResolverAmbiguityRef);
     keep(restorers, clientAddressResolverRef);
     keep(restorers, correlationIdResolverRef);
@@ -1895,6 +1924,15 @@ public final class JCustosContext {
     });
     keep(restorers, jwtValidatorRef);
     keep(restorers, subjectStoreRef);
+    keepEmptyLookups(restorers, emptyLookupHint);
+    List<Class<?>> keptDefaultedSlots = List.copyOf(defaultedSlots);
+    List<Class<?>> keptAnnouncedFallbacks = List.copyOf(announcedFallbacks);
+    restorers.add(() -> {
+      defaultedSlots.clear();
+      defaultedSlots.addAll(keptDefaultedSlots);
+      announcedFallbacks.clear();
+      announcedFallbacks.addAll(keptAnnouncedFallbacks);
+    });
     return new Snapshot(this, restorers);
   }
 
@@ -1915,6 +1953,27 @@ public final class JCustosContext {
           "The snapshot was taken from another JCustosContext and cannot be restored here.");
     }
     snapshot.restorers.forEach(Runnable::run);
+  }
+
+  /**
+   * SL022: keeps {@link #emptyLookups} together with the hint that mirrors it, both read and put
+   * back under the lock of the map, so the hint is valid again once its state is back. The values
+   * of the map are immutable sets, so a shallow copy keeps the state exactly.
+   */
+  private <T> void keepEmptyLookups(List<Runnable> restorers, AtomicReference<T> hint) {
+    Map<ClassLoader, Set<Class<?>>> kept;
+    T keptHint;
+    synchronized (emptyLookups) {
+      kept = new java.util.HashMap<>(emptyLookups);
+      keptHint = hint.get();
+    }
+    restorers.add(() -> {
+      synchronized (emptyLookups) {
+        emptyLookups.clear();
+        emptyLookups.putAll(kept);
+        hint.set(keptHint);
+      }
+    });
   }
 
   private static <T> void keep(List<Runnable> restorers, AtomicReference<T> slot) {
@@ -1987,7 +2046,6 @@ public final class JCustosContext {
     roleHierarchyRef.set(null);
     securityVersionStoreRef.set(null);
     subjectIdResolverRef.set(null);
-    subjectIdResolverAbsent.set(false);
     subjectIdResolverAmbiguityRef.set(null);
     clientAddressResolverRef.set(null);
     correlationIdResolverRef.set(null);
@@ -2003,6 +2061,250 @@ public final class JCustosContext {
     jwtValidatorRef.set(null);
     // ER36 (CWE-1041): the subject store is a slot of the context since 00.87.00.
     subjectStoreRef.set(null);
+    // SL022: the remembered empty lookups, the default marks and the announced fallbacks
+    synchronized (emptyLookups) {
+      emptyLookups.clear();
+      emptyLookupHint.set(null);
+    }
+    defaultedSlots.clear();
+    announcedFallbacks.clear();
+  }
+
+  // ── SPI lookup (SL022) ────────────────────────────────────────
+
+  /**
+   * SL022 (CWE-665): the registrations of {@code type} through {@code META-INF/services}. The
+   * calling thread's context class loader is asked first, as {@code ServiceLoader.load(Class)}
+   * does; when it finds nothing and is not the class loader of jCustos itself, that loader is
+   * asked as well. A first lookup on a thread whose context class loader is the system or the
+   * platform loader - a thread of the common fork-join pool, a timer or scheduler thread, some
+   * container threads - therefore still finds what is registered next to jCustos, for instance
+   * in the {@code WEB-INF/lib} of a web application.
+   *
+   * @param type the service type
+   * @param <S>  the service type
+   * @return the registrations found, possibly empty
+   */
+  static <S> List<S> services(Class<S> type) {
+    ClassLoader context = Thread.currentThread().getContextClassLoader();
+    List<S> found = load(type, context);
+    ClassLoader own = JCustosContext.class.getClassLoader();
+    if (!found.isEmpty() || context == own) {
+      return found;
+    }
+    return load(type, own);
+  }
+
+  private static <S> List<S> load(Class<S> type, ClassLoader loader) {
+    return StreamSupport.stream(ServiceLoader.load(type, loader).spliterator(), false).toList();
+  }
+
+  /**
+   * SL022: the single registration of {@code type} - see {@link #services(Class)} - or empty. An
+   * empty result is remembered for the calling thread's context class loader, and the lookup is
+   * not repeated under that loader until {@link #forgetEmptyLookups(Class)} or
+   * {@link #resetAll()}; under another loader it is repeated. That bounds the class-path scans of
+   * a slot whose default applies to one per context class loader.
+   *
+   * @throws IllegalStateException when more than one implementation is registered
+   */
+  private <S> Optional<S> lookup(Class<S> type) {
+    ClassLoader context = Thread.currentThread().getContextClassLoader();
+    EmptyLookupHint hint = emptyLookupHint.get();
+    if (hint != null && hint.answers(context, type)) {
+      // lock-free fast path while a default is in force (SL022)
+      return Optional.empty();
+    }
+    synchronized (emptyLookups) {
+      Set<Class<?>> inVain = emptyLookups.get(context);
+      if (inVain != null && inVain.contains(type)) {
+        emptyLookupHint.set(new EmptyLookupHint(context, inVain));
+        return Optional.empty();
+      }
+    }
+    Optional<S> found = findSingleService(type, services(type));
+    if (found.isEmpty()) {
+      synchronized (emptyLookups) {
+        // immutable values, replaced on every change, so snapshot() can copy the map shallowly
+        Set<Class<?>> known = emptyLookups.merge(context, Set.of(type),
+            (recorded, added) -> recorded.contains(type)
+                ? recorded
+                : java.util.stream.Stream.concat(recorded.stream(), added.stream())
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet()));
+        emptyLookupHint.set(new EmptyLookupHint(context, known));
+      }
+    }
+    return found;
+  }
+
+  /** SL022: a setter of the slot {@code type} forgets the lookups that found nothing. */
+  private void forgetEmptyLookups(Class<?> type) {
+    synchronized (emptyLookups) {
+      emptyLookups.replaceAll((loader, types) -> types.contains(type)
+          ? types.stream().filter(known -> known != type)
+              .collect(java.util.stream.Collectors.toUnmodifiableSet())
+          : types);
+      emptyLookupHint.set(null);
+    }
+  }
+
+  /**
+   * SL022: sets the slot {@code type} explicitly - the five slots tracked in
+   * {@link #defaultedSlots}. The value is set and the default mark cleared under
+   * {@link #defaultedSlotsLock}, the lock {@link #registration} holds while it replaces a
+   * default, so a registration found concurrently never replaces an explicit choice - not even
+   * when the value set is the same instance as the default ({@link NoopRoleHierarchy#INSTANCE},
+   * {@link DefaultClientAddressResolver#INSTANCE}).
+   */
+  private <S> void setTracked(Class<S> type, AtomicReference<S> slot, S value) {
+    synchronized (defaultedSlotsLock) {
+      slot.set(value);
+      defaultedSlots.remove(type);
+    }
+    forgetEmptyLookups(type);
+  }
+
+  /**
+   * SL022: the empty lookups last recorded or confirmed for one context class loader, read
+   * without a lock. It answers only for the loader it was taken under - held weakly, so the hint
+   * keeps no loader reachable. Threads under different context class loaders take turns with the
+   * hint and otherwise fall back to the synchronised {@link #emptyLookups}.
+   */
+  private static final class EmptyLookupHint {
+    private final java.lang.ref.WeakReference<ClassLoader> loader;
+    private final boolean nullLoader;
+    private final Set<Class<?>> types;
+
+    EmptyLookupHint(ClassLoader loader, Set<Class<?>> types) {
+      this.loader = new java.lang.ref.WeakReference<>(loader);
+      this.nullLoader = loader == null;
+      this.types = types;
+    }
+
+    boolean answers(ClassLoader context, Class<?> type) {
+      if (!types.contains(type)) {
+        return false;
+      }
+      return context == null ? nullLoader : loader.get() == context;
+    }
+  }
+
+  /**
+   * SL022: the accessor of a slot tracked in {@link #defaultedSlots} once it is empty or holds
+   * its default ({@code cached}): a registration found now is adopted - it replaces the default -
+   * otherwise the default stays, or is installed when the slot is empty.
+   */
+  private <S> S registeredOrDefault(Class<S> type, AtomicReference<S> slot, S cached,
+                                    java.util.function.Supplier<? extends S> fallback) {
+    Optional<S> registered = registration(type, slot, cached);
+    if (registered.isPresent()) {
+      S current = slot.get();
+      return current != null ? current : registered.get();
+    }
+    return cached != null ? cached : installDefault(type, slot, fallback.get());
+  }
+
+  /**
+   * SL022: the {@code find...} side of a slot tracked in {@link #defaultedSlots} once it is
+   * empty or holds its default ({@code cached}): the registration found now, adopted into the
+   * slot, or empty.
+   */
+  private <S> Optional<S> registration(Class<S> type, AtomicReference<S> slot, S cached) {
+    Optional<S> registered = lookup(type);
+    registered.ifPresent(found -> {
+      if (cached == null) {
+        slot.compareAndSet(null, found);
+        return;
+      }
+      synchronized (defaultedSlotsLock) {
+        // a setter clears the mark: what it set is never replaced
+        if (defaultedSlots.contains(type)) {
+          replaceDefault(type, slot, cached, found);
+        }
+      }
+    });
+    return registered;
+  }
+
+  /**
+   * SL022: puts {@code fallback} into {@code slot} as the default of the slot {@code type}, marked
+   * in {@link #defaultedSlots}, unless the slot was filled meanwhile.
+   *
+   * @return what the slot holds afterwards
+   */
+  private <S> S installDefault(Class<?> type, AtomicReference<S> slot, S fallback) {
+    synchronized (defaultedSlotsLock) {
+      S current = slot.get();
+      if (current != null) {
+        return current;
+      }
+      defaultedSlots.add(type);
+      if (slot.compareAndSet(null, fallback)) {
+        announceFallback(type, fallback);
+      } else {
+        // a setter or a registration found on another thread won the race
+        defaultedSlots.remove(type);
+      }
+      return slot.get();
+    }
+  }
+
+  /**
+   * SL022: replaces the default {@code defaulted} of the slot {@code type} by a registration a
+   * later lookup found, and says so: state the default held - counters of an in-memory login
+   * policy, policies registered into the in-memory registry - does not carry over. Nothing
+   * happens when the slot no longer holds {@code defaulted}.
+   */
+  private <S> void replaceDefault(Class<?> type, AtomicReference<S> slot, S defaulted,
+                                  S registered) {
+    synchronized (defaultedSlotsLock) {
+      if (!slot.compareAndSet(defaulted, registered)) {
+        return;
+      }
+      defaultedSlots.remove(type);
+    }
+    Thread thread = Thread.currentThread();
+    HasLogger.staticLogger().warn("spi/late-registration: {} {} replaces the default {} of this "
+            + "context. An earlier lookup had found nothing, so the default was in use until now; "
+            + "state it held does not carry over. Found on thread '{}' with context class loader "
+            + "{}. Resolve the service while the application starts, or set it through the "
+            + "bootstrap.", type.getSimpleName(), registered.getClass().getName(),
+        defaulted.getClass().getName(), thread.getName(), thread.getContextClassLoader());
+  }
+
+  /**
+   * SL022: announces once per slot that a default applies because nothing was found while the
+   * calling thread's context class loader cannot see the class loader of jCustos. A registration
+   * that only another loader sees is missed in that case, until a lookup runs under that loader.
+   * A default chosen on a thread that does see jCustos is the ordinary case and not announced.
+   */
+  private void announceFallback(Class<?> type, Object fallback) {
+    Thread thread = Thread.currentThread();
+    ClassLoader context = thread.getContextClassLoader();
+    if (seesJCustos(context) || !announcedFallbacks.add(type)) {
+      return;
+    }
+    HasLogger.staticLogger().warn("spi/fallback-under-foreign-loader: no {} is registered; the "
+            + "default {} applies. The lookup ran on thread '{}', whose context class loader {} "
+            + "does not see the class loader of jCustos, so a registration visible only to the "
+            + "application's loader was not found; it is picked up by a later lookup under that "
+            + "loader. Resolve the service while the application starts, or set it through the "
+            + "bootstrap.", type.getSimpleName(), fallback.getClass().getName(), thread.getName(),
+        context);
+  }
+
+  /** Whether {@code context} is the class loader of jCustos or delegates to it. */
+  private static boolean seesJCustos(ClassLoader context) {
+    ClassLoader own = JCustosContext.class.getClassLoader();
+    if (own == null) {
+      return true;
+    }
+    for (ClassLoader loader = context; loader != null; loader = loader.getParent()) {
+      if (loader == own) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static <S> S requireSingleService(Class<S> serviceType, Iterable<? extends S> services) {

@@ -29,6 +29,18 @@ public interface StandaloneJCustosBootstrap
    * Replaces the default {@code ThreadLocalSubjectStore} with
    * {@code store} and wires it through {@code SubjectStores}.
    *
+   * <p>Without this call {@code install()} leaves a store set in
+   * {@code SubjectStores} beforehand in place and reports it with the
+   * source {@code pre-set}; otherwise it resolves the store registered
+   * through {@code META-INF/services} ({@code ThreadLocalSubjectStore}
+   * from {@code jCustos-standalone}) and reports it as
+   * {@code spi-registered}. No registration, or more than one, is
+   * reported as {@code missing-subject-store} or
+   * {@code ambiguous-subject-store}, an ERROR in every mode that refuses
+   * the start in {@code STRICT} (SL172, since 00.87.00; until then the
+   * report named a {@code ThreadLocalSubjectStore} as
+   * {@code bootstrap-default} that was never installed).
+   *
    * <p>A store that all threads share (one entry per process) suits an
    * application with exactly one user per process. It must not be
    * combined with {@code .threadPropagation(t -> t.inheritOnSubmit())}:

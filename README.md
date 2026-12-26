@@ -673,6 +673,13 @@ public @interface VisibleFor {
 }
 ```
 
+The bound class must implement `AccessEvaluator` or `AuthorizationEvaluator`. Since 00.87.00
+(SL021) a restriction bound to any other class is refused - the `@Secured` processor fails with
+`processing/restriction-without-evaluator`, the scanner throws `IllegalStateException` - instead
+of leaving the element open. An annotation that carries information for another component and
+restricts nothing declares `@JCustosAnnotation(value = MyAdvisor.class, kind =
+JCustosAnnotation.Kind.ADVICE)`, as `@PropagateToken` does.
+
 Or use the generic annotations from `jCustos-core`:
 
 ```java
@@ -1251,7 +1258,7 @@ method the index lists as guarded.
 | `JCustosEnforcer` | `jCustos-core/.../authorization/api` | Central enforcement entry point. Generic `enforce(Method, Class)` for the runtime/dynamic-proxy path; explicit `requirePermission` / `requireAllPermissions` / `requireAnyPermission` / `requireRole` / `requireAnyRole` for hand-written checks (generated wrappers call `enforce` since 00.84.30, SB13); `requirePolicy(…)` for hand-written policy checks with a caller-supplied context (00.84.30, SB11: publishes a `PolicyEvaluated` audit event per call; generated wrappers evaluate `@RequiresPolicy` through `enforce(Method, Class)` instead). Throws `AccessDeniedException` on deny. 00.84.00: under deny-by-default an element without a restriction is denied unless it or its class carries `@PublicRoute` (JS-SEC-081); `requirePolicy` needs a bound subject unless the policy allows anonymous calls (`PolicyBuilder.allowAnonymous()`, JS-SEC-157). |
 | `SecuredProxy` | `jCustos-standalone` | `SecuredProxy.wrap(Interface, impl)` returns a JDK dynamic proxy that routes every call through `JCustosEnforcer.enforce(method, declaringClass)`. `requireAllowed(Class, methodName)` is the single-shot variant for callbacks / lambdas; it refuses an overloaded name, which `requireAllowed(Class, methodName, parameterTypes...)` resolves by signature (since 00.87.00, ER41). |
 | `SecuredAnnotationProcessor` | `jCustos-processor` | Compile-time annotation processor. For each `@Secured` concrete class it emits `<Type>Secured extends <Type>` and guards every overridden method with `JCustosEnforcer.enforce(Method, Class)` + `super.<method>(…)`, as `SecuredProxy` does. Since 00.84.00 everything the native mapping did not cover — `@ProtectedBy`, custom and composed restrictions, restrictions inherited from supertypes, and un-annotated methods under deny-by-default — went through `enforce`; since 00.84.30 `@RequiresPolicy` (SB11) and the formerly natively lowered `@RequiresRole` / `@RequiresPermission` / `@RequiresAllPermissions` / `@RequiresAnyPermission` (SB13) do as well, so wrapper and proxy decide and audit every call alike (`AccessGranted` / `AccessDenied`, route `<class>#<method>`). Wrappers generated earlier keep their `require…` calls until they are recompiled. Built on `com.svenruppert:proxybuilder:00.11.01` (+ `proxybuilder-annotations:00.11.01`). |
-| `PermissionGuard` | `jCustos-core/.../authorization/api` | Stateless `hasPermission` / `requirePermission` (and role variants) on any `HasPermissions`/`HasRoles`. |
+| `PermissionGuard` | `jCustos-core/.../authorization/api` | Stateless `hasPermission` / `requirePermission` (and role variants) on any `HasPermissions`/`HasRoles`. Since 00.87.00 (SL023) they match as `JCustosEnforcer` does - terminal wildcards (`doc:*`) and the registered role hierarchy; `hasPermissionExactly` / `hasRoleExactly` compare literally. |
 | `SubjectIdResolver<U>` | `jCustos-core/.../authorization/api` | Phase 4c-Followup. Maps a typed user to `SubjectId` (+ optional `TenantId`). Apps register to unlock Vaadin's automatic JCustosVersion-snapshot capture in `LoginView`. |
 | `CurrentSubject` | `jCustos-core/.../authorization/api` | 00.84.00 (JS-SEC-097). The one facade for the current subject and its id, used by the Vaadin stack and `JCustosEnforcer`: the registered resolver's value, otherwise the identity handle `SimpleClassName@identityHash` — never `toString()`, never empty. |
 | `EndpointSecurity`, `BoundedJson`, `OAuth2FormPost` | `jCustos-core/.../net`, `.../util/json`, `.../oauth2/http` | 00.84.00 (JS-SEC-098). One https rule for every outgoing endpoint (plain http only to a loopback host and only with `-Djcustos.dev=true`, see *Tests* above), one bounded JSON reader (1 MiB, 64 levels, a repeated key refuses the document) and one token-endpoint form POST for every OAuth2, OIDC and propagation module. |

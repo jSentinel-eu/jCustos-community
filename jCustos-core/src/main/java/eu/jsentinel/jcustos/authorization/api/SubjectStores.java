@@ -59,6 +59,19 @@ public final class SubjectStores {
   }
 
   /**
+   * Returns the store the default context holds already, without a {@link java.util.ServiceLoader}
+   * lookup and without caching anything (SL172).
+   *
+   * @return the store held by the default context, or empty
+   * @see JCustosContext#configuredSubjectStore()
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Optional<SubjectStore> configuredSubjectStore() {
+    return JCustosServiceResolver.current().configuredSubjectStore();
+  }
+
+  /**
    * Replaces the active store of the default context. Intended for tests and
    * for the bootstraps.
    *

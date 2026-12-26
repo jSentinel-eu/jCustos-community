@@ -93,6 +93,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -2324,16 +2325,80 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         : registration(JCustosServiceResolver::resourceResolverRegistry)
             .getOrElse((ResourceResolverRegistry) null);
 
+    // SL024 (CWE-694): a name configured twice, or one the active registry holds already, used
+    // to replace the policy in force without a word. The collision is a finding: ERROR in STRICT
+    // and PRODUCTION, WARNING otherwise. SL024-D2 (option a): an ERROR refuses the start in both
+    // modes, before anything is registered - which policy is in force would otherwise depend on
+    // the order of registration, and a weaker policy registered first stayed. Otherwise the first
+    // policy stays and the second is not registered. The very same instance once more - a second
+    // install() with the same .policies(...), two adapter bootstraps sharing the default context
+    // - exchanges nothing and is skipped silently.
+    boolean refused = false;
+    List<Policy> policiesToRegister = new ArrayList<>();
     if (activePolicyRegistry != null) {
+      Map<String, Policy> configured = new java.util.HashMap<>();
       for (Policy policy : policies.policies()) {
-        activePolicyRegistry.register(policy);
+        Policy first = configured.putIfAbsent(policy.name(), policy);
+        Policy held = found(activePolicyRegistry.find(policy.name()));
+        if (first == policy || (first == null && held == policy)) {
+          continue;
+        }
+        boolean twice = first != null;
+        if (twice || held != null) {
+          refused |= report(warnings, FindingCode.POLICIES_DUPLICATE_POLICY, false,
+              "The policy name '" + policy.name() + "' is "
+                  + (twice ? "configured twice in .policies(...)" : "already registered in the "
+                  + "active policy registry") + "; the policy registered first stays in force "
+                  + "and this one is not registered (in STRICT and PRODUCTION the start is "
+                  + "refused). Two JCustosPolicies.ownerOrAdmin(...) policies of the same "
+                  + "resource type share a name.",
+              "Give each policy a name of its own (JCustosPolicies.namedOwnerOrAdmin(...)), or "
+                  + "exchange it on purpose through InMemoryPolicyRegistry.replace(...).");
+          continue;
+        }
+        policiesToRegister.add(policy);
       }
     }
+    List<ResourceResolver<?>> resolversToRegister = new ArrayList<>();
     if (activeResourceRegistry != null) {
+      Map<String, ResourceResolver<?>> configured = new java.util.HashMap<>();
       for (ResourceResolver<?> resolver : policies.resolvers()) {
-        activeResourceRegistry.register(resolver);
+        String type = resolver.resourceType();
+        ResourceResolver<?> first = type == null ? null : configured.putIfAbsent(type, resolver);
+        ResourceResolver<?> held = type == null ? null : found(activeResourceRegistry.find(type));
+        if (type != null && (first == resolver || (first == null && held == resolver))) {
+          continue;
+        }
+        boolean twice = first != null;
+        if (type != null && (twice || held != null)) {
+          refused |= report(warnings, FindingCode.POLICIES_DUPLICATE_RESOURCE_RESOLVER, false,
+              "The resource type '" + type + "' has "
+                  + (twice ? "two resolvers in .policies(...)" : "a resolver in the active "
+                  + "resource resolver registry already") + "; the resolver registered first "
+                  + "stays in force and " + resolver.getClass().getName()
+                  + " is not registered (in STRICT and PRODUCTION the start is refused).",
+              "Register one resolver per resource type, or exchange it on purpose through "
+                  + "InMemoryResourceResolverRegistry.replace(...).");
+          continue;
+        }
+        resolversToRegister.add(resolver);
       }
     }
+    if (refused) {
+      // nothing went into a registry, so the refused start leaves a pre-existing one untouched
+      throw new JCustosBootstrapException(warnings);
+    }
+    for (Policy policy : policiesToRegister) {
+      activePolicyRegistry.register(policy);
+    }
+    for (ResourceResolver<?> resolver : resolversToRegister) {
+      activeResourceRegistry.register(resolver);
+    }
+  }
+
+  /** SL024: the entry a registry's {@code find(...)} answered with, or {@code null}. */
+  private static <T> T found(Optional<T> found) {
+    return found == null ? null : found.orElse(null);
   }
 
   /**

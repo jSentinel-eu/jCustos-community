@@ -17,16 +17,32 @@
 package eu.jsentinel.jcustos.authorization.api;
 
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
+import eu.jsentinel.jcustos.authorization.api.permissions.PermissionMatcher;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleHierarchy;
+import eu.jsentinel.jcustos.authorization.api.roles.RoleMatcher;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Stateless permission/role checks. Use {@link #hasPermission} for UI
  * affordances (visibility, enablement) and {@link #requirePermission} as
  * the authoritative server-side guard before mutating actions.
+ *
+ * <p><strong>Matching (SL023, CWE-710).</strong> The checks follow the same rules as
+ * {@link JCustosEnforcer}, {@code @RequiresPermission} and {@code @RequiresRole}: a held
+ * permission covers a required one when it is equal to it or ends in the terminal wildcard
+ * {@code :*} and the required one starts with its prefix ({@link PermissionMatcher}), so
+ * {@code doc:*} covers {@code doc:delete} but not {@code docs:read}; a held role satisfies a
+ * required one when the registered {@link RoleHierarchy}
+ * ({@link JCustosServiceResolver#roleHierarchy()}, looked up at every check) implies it
+ * ({@link RoleMatcher}). Until 00.87.00 both compared exactly, so a subject the enforcer admits
+ * was refused here - and audited as denied. Without wildcards and without a registered hierarchy
+ * nothing changes. {@link #hasPermissionExactly} and {@link #hasRoleExactly} keep the literal
+ * comparison for a rule that needs it.
  *
  * <p>SB13 (CWE-778): {@link #requirePermission} and {@link #requireRole} publish an
  * {@code AccessDenied} audit event before they throw - route
@@ -51,7 +67,31 @@ public final class PermissionGuard {
 
   // ── Permissions ────────────────────────────────────────────────
 
+  /**
+   * Whether {@code subject} holds {@code permission} or a terminal wildcard covering it - the
+   * matching of {@link JCustosEnforcer} (SL023).
+   *
+   * @param subject    the subject checked; {@code null} holds nothing
+   * @param permission the permission required; {@code null} is never held
+   * @return {@code true} when a held permission covers {@code permission}
+   */
   public static boolean hasPermission(HasPermissions subject, PermissionName permission) {
+    if (subject == null || permission == null) return false;
+    return PermissionMatcher.containsAll(subject.permissionNames(), Set.of(permission));
+  }
+
+  /**
+   * Whether {@code subject} holds exactly {@code permission}; a wildcard does not count. For
+   * the rare rule that withholds a single action from a wildcard holder - every enforcement
+   * path of jCustos matches with wildcards (SL023).
+   *
+   * @param subject    the subject checked; {@code null} holds nothing
+   * @param permission the permission required; {@code null} is never held
+   * @return {@code true} when {@code permission} itself is held
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean hasPermissionExactly(HasPermissions subject, PermissionName permission) {
     if (subject == null || permission == null) return false;
     return subject.permissionNames().contains(permission);
   }
@@ -67,7 +107,34 @@ public final class PermissionGuard {
 
   // ── Roles ──────────────────────────────────────────────────────
 
+  /**
+   * Whether {@code subject} holds {@code role} or a role the registered {@link RoleHierarchy}
+   * makes imply it - the matching of {@link JCustosEnforcer} (SL023). The hierarchy is looked up
+   * at every call, so one registered later is honoured.
+   *
+   * @param subject the subject checked; {@code null} holds nothing
+   * @param role    the role required; {@code null} is never held
+   * @return {@code true} when a held role implies {@code role}
+   * @throws IllegalStateException when several role hierarchies are registered and none was set
+   */
   public static boolean hasRole(HasRoles subject, RoleName role) {
+    if (subject == null || role == null) return false;
+    return RoleMatcher.containsAnyImplied(subject.roleNames(), Set.of(role),
+        JCustosServiceResolver.roleHierarchy());
+  }
+
+  /**
+   * Whether {@code subject} holds exactly {@code role}; the role hierarchy is not consulted. For
+   * the rare rule that needs literal membership - every enforcement path of jCustos honours the
+   * hierarchy (SL023).
+   *
+   * @param subject the subject checked; {@code null} holds nothing
+   * @param role    the role required; {@code null} is never held
+   * @return {@code true} when {@code role} itself is held
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static boolean hasRoleExactly(HasRoles subject, RoleName role) {
     if (subject == null || role == null) return false;
     return subject.roleNames().contains(role);
   }

@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
+import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
@@ -27,9 +28,13 @@ import eu.jsentinel.jcustos.policy.api.SubjectPredicates;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -80,15 +85,79 @@ class InMemoryPolicyRegistryTest {
   }
 
   @Test
-  @DisplayName("re-registering the same name replaces the previous entry")
-  void reRegisterReplaces() {
+  @DisplayName("SL024: registering a taken name is refused and the first policy stays")
+  void reRegisterIsRefused() {
     InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
     Policy first = Policy.named("p").allowIf(c -> true).build();
     Policy second = Policy.named("p").allowIf(c -> false).deny("nope").build();
     registry.register(first);
-    registry.register(second);
 
+    IllegalStateException refused =
+        assertThrows(IllegalStateException.class, () -> registry.register(second));
+
+    assertTrue(refused.getMessage().contains("policy already registered: p"),
+        refused.getMessage());
+    assertSame(first, registry.find("p").orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL024: replace exchanges a policy on purpose and answers the previous one")
+  void replaceExchangesOnPurpose() {
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    Policy first = Policy.named("p").allowIf(c -> true).build();
+    Policy second = Policy.named("p").allowIf(c -> false).deny("nope").build();
+
+    assertTrue(registry.replace(first).isEmpty(), "a free name has nothing to replace");
+    assertSame(first, registry.replace(second).orElseThrow());
     assertSame(second, registry.find("p").orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL024: a second ownerOrAdmin of one resource type is refused; ROLE_ADMIN keeps "
+      + "access, ROLE_SUPPORT gains none")
+  void secondOwnerOrAdminOfOneTypeIsRefused() {
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    Policy documents = JCustosPolicies.ownerOrAdmin("document", "ownerId");
+    Policy support = JCustosPolicies.ownerOrAdmin("document", "ownerId", "ROLE_SUPPORT");
+    assertEquals(documents.name(), support.name(), "both derive document.owner-or-admin");
+    registry.register(documents);
+    boolean anonymousBefore = registry.allowsAnonymous(documents.name());
+
+    assertThrows(IllegalStateException.class, () -> registry.register(support));
+
+    String name = documents.name();
+    JCustosSubject admin = new JCustosSubject(
+        "u-admin", "admin", Set.of(new RoleName("ROLE_ADMIN")), Set.of());
+    JCustosSubject supporter = new JCustosSubject(
+        "u-support", "support", Set.of(new RoleName("ROLE_SUPPORT")), Set.of());
+    assertInstanceOf(PolicyDecision.Allowed.class,
+        registry.evaluate(name, ctxWithSubject(admin, name)));
+    assertInstanceOf(PolicyDecision.Denied.class,
+        registry.evaluate(name, ctxWithSubject(supporter, name)));
+    assertEquals(anonymousBefore, registry.allowsAnonymous(name),
+        "the anonymous flag of the name is unchanged");
+    assertFalse(registry.allowsAnonymous(name));
+  }
+
+  @Test
+  @DisplayName("SL024: replace writes the WARN line policy/replaced; register a free name does not")
+  void replaceWritesWarnLine() throws Exception {
+    InMemoryPolicyRegistry registry = new InMemoryPolicyRegistry();
+    Policy first = JCustosPolicies.ownerOrAdmin("document", "ownerId");
+    Policy second = JCustosPolicies.anonymous(
+        JCustosPolicies.ownerOrAdmin("document", "ownerId", "ROLE_SUPPORT"));
+
+    String quiet = captureStdErr(() -> {
+      registry.register(first);
+      return null;
+    });
+    String replaced = captureStdErr(() -> registry.replace(second));
+
+    assertFalse(quiet.contains("policy/replaced"), quiet);
+    assertTrue(replaced.contains("WARN"), replaced);
+    assertTrue(replaced.contains("policy/replaced: the policy 'document.owner-or-admin' was "
+        + "replaced (anonymous evaluation false -> true)"), replaced);
+    assertSame(second, registry.find("document.owner-or-admin").orElseThrow());
   }
 
   @Test
@@ -203,5 +272,18 @@ class InMemoryPolicyRegistryTest {
       assertTrue(b, "all threads should have observed at least one Allowed decision");
     }
     assertFalse(registry.find("allow-all").isEmpty());
+  }
+
+  /** The lines slf4j-simple, the logging backend of the tests, writes to System.err. */
+  static String captureStdErr(Callable<?> action) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(buffer, true, StandardCharsets.UTF_8));
+    try {
+      action.call();
+      return buffer.toString(StandardCharsets.UTF_8);
+    } finally {
+      System.setErr(original);
+    }
   }
 }

@@ -25,7 +25,6 @@ import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import com.vaadin.flow.component.UI;
 
-import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -162,11 +161,18 @@ public final class SecuredVisibility {
    * resolved: an empty requirement compares as admitted. Whether a
    * subject is bound at all is decided by {@link #apply apply(...)},
    * which denies every requirement without one (JS-SEC-135).
+   * <p>
+   * Since 00.87.00 (SL023) a required role is held when the registered role hierarchy makes a
+   * held role imply it, and a required permission when a held one covers it, the terminal
+   * wildcard {@code resource:*} included - through {@link PermissionGuard#hasRole} and
+   * {@link PermissionGuard#hasPermission}, which match as {@code JCustosEnforcer},
+   * {@code @RequiresRole} and {@code @RequiresPermission} do. Until then both were compared
+   * exactly, and a component stayed hidden for a subject the enforcement admits.
    *
    * @param requirement non-null
    * @param roles       caller's role view; may be {@code null}
    * @param permissions caller's permission view; may be {@code null}
-   * @return {@code true} when every required role and permission is present
+   * @return {@code true} when every required role and permission is held
    */
   public static boolean isAllowed(Requirement requirement,
                                   HasRoles roles,
@@ -175,9 +181,12 @@ public final class SecuredVisibility {
     if (requirement.isEmpty()) {
       return true;
     }
-    Set<RoleName> have = roles == null ? Set.of() : new HashSet<>(roles.roleNames());
-    if (!have.containsAll(requirement.requiredRoles())) {
-      return false;
+    // SL023 (CWE-710): every required role through the registered hierarchy, every required
+    // permission with terminal wildcards - the matching of JCustosEnforcer
+    for (RoleName needed : requirement.requiredRoles()) {
+      if (!PermissionGuard.hasRole(roles, needed)) {
+        return false;
+      }
     }
     for (PermissionName needed : requirement.requiredPermissions()) {
       if (!PermissionGuard.hasPermission(permissions, needed)) {

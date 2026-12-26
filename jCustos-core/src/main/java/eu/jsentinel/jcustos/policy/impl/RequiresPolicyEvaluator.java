@@ -28,6 +28,7 @@ import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
+import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
 import eu.jsentinel.jcustos.policy.api.PolicyDecision;
 import eu.jsentinel.jcustos.policy.api.PolicyDecisions;
@@ -81,9 +82,14 @@ import java.util.Optional;
  *       attributes (replacing a value the caller put there), so the resource
  *       predicates of the policy read the same answer
  *       ({@link PolicyContext#resourceResolution()}).</li>
- *   <li>Evaluate the named policy. If the policy is not registered, the
- *       registry returns a {@code Denied("unknown policy: ...")} — this
- *       evaluator never throws.</li>
+ *   <li>Evaluate the named policy. SL024 (CWE-367): the policy is read once through
+ *       {@link PolicyRegistry#find(String)}; that instance's
+ *       {@link Policy#allowsAnonymous()} (together with
+ *       {@link PolicyRegistry#allowsAnonymous(String)}, both must agree) and its
+ *       {@link Policy#evaluate(PolicyContext)} decide. Only when {@code find(..)}
+ *       does not answer is {@link PolicyRegistry#evaluate(String, PolicyContext)}
+ *       called. If the policy is not registered, the registry returns a
+ *       {@code Denied("unknown policy: ...")} — this evaluator never throws.</li>
  *   <li>Publish a {@link PolicyEvaluated} audit event so consumers get
  *       per-policy visibility on top of the adapter's coarse
  *       access-level audit.</li>
@@ -163,11 +169,22 @@ public final class RequiresPolicyEvaluator
     Optional<ResourceRef> resourceRef = extractResourceRef(context);
 
     PolicyRegistry registry = JCustosServiceResolver.policyRegistry();
+    // SL024 (CWE-367): the policy is read once, so its anonymous flag and its rules come from the
+    // same instance even when the registry exchanges it meanwhile. A registry whose find(...)
+    // knows nothing about the name keeps the path through allowsAnonymous and evaluate.
+    // The registry's own allowsAnonymous(..) answer is still required as well: a registry may
+    // refuse anonymous evaluation from a source of its own (an allow-list), and the AND of both
+    // answers can only fail closed.
+    Optional<Policy> found = registry.find(policyName);
+    Policy policy = found == null ? null : found.orElse(null);
+    boolean allowsAnonymous = policy != null
+        ? policy.allowsAnonymous() && registry.allowsAnonymous(policyName)
+        : registry.allowsAnonymous(policyName);
 
     // JS-SEC-157 (CWE-306, CWE-684): a policy path is an authenticated path. Without a subject
     // the policy is not consulted - a subject-free policy (timeWindow, ipAllowList) would grant
     // to anybody who matches. Only a policy that opted in explicitly decides anonymous requests.
-    if (context.subject().isEmpty() && !registry.allowsAnonymous(policyName)) {
+    if (context.subject().isEmpty() && !allowsAnonymous) {
       publish(PolicyDecision.denied(REASON_NO_SUBJECT),
           new PolicyContext(context, policyName, resourceRef, Map.of()));
       return AuthorizationDecision.unauthenticated(REASON_NO_SUBJECT);
@@ -192,7 +209,11 @@ public final class RequiresPolicyEvaluator
     PolicyContext policyContext = new PolicyContext(withResolution(context, resolution),
         policyName, resourceRef, policyAttributes(resolution));
 
-    PolicyDecision policyDecision = registry.evaluate(policyName, policyContext);
+    // SL024: the instance read above decides - PolicyRegistry.evaluate(name, ctx) runs only for a
+    // registry whose find(..) does not answer (contract change of the experimental SPI, 00.87.00).
+    PolicyDecision policyDecision = policy != null
+        ? policy.evaluate(policyContext)
+        : registry.evaluate(policyName, policyContext);
 
     publish(policyDecision, policyContext);
 

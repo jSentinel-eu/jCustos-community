@@ -61,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RequiresPolicyEvaluatorTest {
@@ -285,6 +286,115 @@ class RequiresPolicyEvaluatorTest {
     assertEquals(closed.name(), open.name());
     assertFalse(Policy.named("p").allowIf(c -> true).build().allowsAnonymous());
     assertFalse(registry.allowsAnonymous("not-registered"), "an unknown policy never allows anonymous");
+  }
+
+  @Test
+  @DisplayName("SL024: the anonymous flag and the rules come from the same policy instance")
+  void anonymousFlagAndRulesComeFromOnePolicy() {
+    // an anonymous status policy that never grants, exchanged right after the first lookup for
+    // an authenticated-only policy that grants everybody: the flag of the first must not open
+    // the rules of the second to an anonymous request
+    Policy anonymousClosed = Policy.named("status").allowIf(c -> false).deny("closed")
+        .allowAnonymous().build();
+    Policy authenticatedOpen = Policy.named("status").allowIf(c -> true).build();
+    InMemoryPolicyRegistry backing = new InMemoryPolicyRegistry();
+    backing.register(anonymousClosed);
+    JCustosServiceResolver.setPolicyRegistry(
+        new ExchangingPolicyRegistry(backing, authenticatedOpen));
+
+    AuthorizationDecision decision = new RequiresPolicyEvaluator()
+        .evaluate(anonymousCtx(), annotationFor("status"));
+
+    // the registry's own answer, asked after the exchange, refuses as well: fail closed
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, decision,
+        "the rules of the authenticated-only policy never meet the anonymous request");
+    assertSame(authenticatedOpen, backing.find("status").orElseThrow(),
+        "the exchange did happen during the evaluation");
+  }
+
+  @Test
+  @DisplayName("SL024: both instances opt in - the rules of the instance read once decide")
+  void rulesComeFromThePolicyReadOnce() {
+    Policy anonymousClosed = Policy.named("status").allowIf(c -> false).deny("closed")
+        .allowAnonymous().build();
+    Policy anonymousOpen = Policy.named("status").allowIf(c -> true).allowAnonymous().build();
+    InMemoryPolicyRegistry backing = new InMemoryPolicyRegistry();
+    backing.register(anonymousClosed);
+    JCustosServiceResolver.setPolicyRegistry(new ExchangingPolicyRegistry(backing, anonymousOpen));
+
+    AuthorizationDecision decision = new RequiresPolicyEvaluator()
+        .evaluate(anonymousCtx(), annotationFor("status"));
+
+    assertInstanceOf(AuthorizationDecision.Forbidden.class, decision,
+        "the policy read before the exchange decides, not the one exchanged in meanwhile");
+    assertSame(anonymousOpen, backing.find("status").orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL024: a registry whose find knows nothing keeps evaluating by name")
+  void registryWithoutFindStillEvaluatesByName() {
+    JCustosServiceResolver.setPolicyRegistry(new NameOnlyPolicyRegistry());
+    JCustosSubject user = new JCustosSubject("u-1", "user", Set.of(), Set.of());
+
+    assertInstanceOf(AuthorizationDecision.Granted.class, new RequiresPolicyEvaluator()
+        .evaluate(ctxWithSubject(user), annotationFor("external")));
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, new RequiresPolicyEvaluator()
+        .evaluate(anonymousCtx(), annotationFor("external")));
+  }
+
+  @Test
+  @DisplayName("SL024: a registry that refuses anonymous evaluation keeps an opted-in, found "
+      + "policy closed to anonymous requests")
+  void registryRefusalOfAnonymousIsHonoured() {
+    // a subject-free policy that grants everybody and opted in: only the registry's own
+    // allow-list stands between it and an anonymous caller (the JS-SEC-157 case)
+    InMemoryPolicyRegistry backing = new InMemoryPolicyRegistry();
+    backing.register(JCustosPolicies.anonymous(
+        Policy.named("status").allowIf(c -> true).build()));
+    JCustosServiceResolver.setPolicyRegistry(new AnonymousAllowListRegistry(backing, Set.of()));
+
+    AuthorizationDecision anonymous = new RequiresPolicyEvaluator()
+        .evaluate(anonymousCtx(), annotationFor("status"));
+    AuthorizationDecision.Unauthenticated refused =
+        assertInstanceOf(AuthorizationDecision.Unauthenticated.class, anonymous);
+    assertEquals(RequiresPolicyEvaluator.REASON_NO_SUBJECT, refused.reason());
+
+    JCustosSubject user = new JCustosSubject("u-1", "user", Set.of(), Set.of());
+    assertInstanceOf(AuthorizationDecision.Granted.class, new RequiresPolicyEvaluator()
+        .evaluate(ctxWithSubject(user), annotationFor("status")));
+
+    // on the registry's allow-list the found policy's own opt-in applies again
+    JCustosServiceResolver.setPolicyRegistry(
+        new AnonymousAllowListRegistry(backing, Set.of("status")));
+    assertInstanceOf(AuthorizationDecision.Granted.class, new RequiresPolicyEvaluator()
+        .evaluate(anonymousCtx(), annotationFor("status")));
+  }
+
+  @Test
+  @DisplayName("SL024: a registry on the allow-list does not open a policy that did not opt in")
+  void registryAllowListDoesNotOpenAPolicy() {
+    InMemoryPolicyRegistry backing = new InMemoryPolicyRegistry();
+    backing.register(Policy.named("status").allowIf(c -> true).build());
+    JCustosServiceResolver.setPolicyRegistry(
+        new AnonymousAllowListRegistry(backing, Set.of("status")));
+
+    assertInstanceOf(AuthorizationDecision.Unauthenticated.class, new RequiresPolicyEvaluator()
+        .evaluate(anonymousCtx(), annotationFor("status")));
+  }
+
+  @Test
+  @DisplayName("SL024: a policy found through find is evaluated directly; the registry's "
+      + "evaluate(name, ctx) is not called")
+  void foundPolicyBypassesRegistryEvaluate() {
+    InMemoryPolicyRegistry backing = new InMemoryPolicyRegistry();
+    backing.register(Policy.named("p").allowIf(c -> true).build());
+    AnonymousAllowListRegistry registry = new AnonymousAllowListRegistry(backing, Set.of());
+    JCustosServiceResolver.setPolicyRegistry(registry);
+    JCustosSubject user = new JCustosSubject("u-1", "user", Set.of(), Set.of());
+
+    assertInstanceOf(AuthorizationDecision.Granted.class, new RequiresPolicyEvaluator()
+        .evaluate(ctxWithSubject(user), annotationFor("p")));
+    assertEquals(0, registry.evaluations, "the contract of 00.87.00: find(..) decides");
   }
 
   @Test
@@ -796,6 +906,98 @@ class RequiresPolicyEvaluatorTest {
             "expected exactly one PolicyEvaluated event, got " + policyEvents.size());
       }
       return policyEvents.getFirst();
+    }
+  }
+
+  /**
+   * SL024: a real registry that exchanges the policy right after the first lookup, the order a
+   * concurrent {@code replace(...)} can produce between the anonymous check and the evaluation.
+   */
+  private static final class ExchangingPolicyRegistry
+      implements eu.jsentinel.jcustos.policy.spi.PolicyRegistry {
+    private final InMemoryPolicyRegistry backing;
+    private final Policy next;
+    private boolean exchanged;
+
+    ExchangingPolicyRegistry(InMemoryPolicyRegistry backing, Policy next) {
+      this.backing = backing;
+      this.next = next;
+    }
+
+    @Override
+    public void register(Policy policy) {
+      backing.register(policy);
+    }
+
+    @Override
+    public Optional<Policy> find(String name) {
+      Optional<Policy> found = backing.find(name);
+      if (!exchanged) {
+        exchanged = true;
+        backing.replace(next);
+      }
+      return found;
+    }
+
+    @Override
+    public PolicyDecision evaluate(String name, PolicyContext context) {
+      return backing.evaluate(name, context);
+    }
+  }
+
+  /**
+   * SL024: a real registry that keeps the anonymous release in an allow-list of its own and
+   * overrides {@code allowsAnonymous}; it counts the calls of its {@code evaluate(name, ctx)}.
+   */
+  private static final class AnonymousAllowListRegistry
+      implements eu.jsentinel.jcustos.policy.spi.PolicyRegistry {
+    private final InMemoryPolicyRegistry backing;
+    private final Set<String> anonymousAllowList;
+    private int evaluations;
+
+    AnonymousAllowListRegistry(InMemoryPolicyRegistry backing, Set<String> anonymousAllowList) {
+      this.backing = backing;
+      this.anonymousAllowList = anonymousAllowList;
+    }
+
+    @Override
+    public void register(Policy policy) {
+      backing.register(policy);
+    }
+
+    @Override
+    public Optional<Policy> find(String name) {
+      return backing.find(name);
+    }
+
+    @Override
+    public PolicyDecision evaluate(String name, PolicyContext context) {
+      evaluations++;
+      return backing.evaluate(name, context);
+    }
+
+    @Override
+    public boolean allowsAnonymous(String name) {
+      return anonymousAllowList.contains(name);
+    }
+  }
+
+  /** A registry that keeps its policies elsewhere: find knows nothing, evaluate by name. */
+  private static final class NameOnlyPolicyRegistry
+      implements eu.jsentinel.jcustos.policy.spi.PolicyRegistry {
+    @Override
+    public void register(Policy policy) {
+      throw new UnsupportedOperationException("read-only");
+    }
+
+    @Override
+    public Optional<Policy> find(String name) {
+      return Optional.empty();
+    }
+
+    @Override
+    public PolicyDecision evaluate(String name, PolicyContext context) {
+      return "external".equals(name) ? PolicyDecision.allowed("external") : PolicyDecision.denied("unknown");
     }
   }
 

@@ -24,9 +24,20 @@ import eu.jsentinel.jcustos.policy.spi.ResourceResolverRegistry;
  * <ul>
  *   <li>{@link #register(Policy)} — adds a policy to whatever
  *       registry is active (custom via {@link #registry(PolicyRegistry)}
- *       or the default {@code JCustosServiceResolver.policyRegistry()}).</li>
+ *       or the default {@code JCustosServiceResolver.policyRegistry()}).
+ *       A name may be registered once: a second policy of the same name,
+ *       in this builder or already in the active registry, is not
+ *       registered - the first stays in force - and is reported as
+ *       {@code policies/duplicate-policy}, a WARNING in DEVELOPMENT and
+ *       COMMUNITY_DEFAULTS; in STRICT and PRODUCTION it is an ERROR and the
+ *       start is refused before anything is registered (SL024, SL024-D2,
+ *       since 00.87.00). The same {@link Policy} instance once more - a
+ *       second {@code install()} with the same configuration - is no
+ *       collision and is skipped.</li>
  *   <li>{@link #resourceResolver(ResourceResolver)} — adds a resource
- *       resolver to whatever registry is active.</li>
+ *       resolver to whatever registry is active; a second resolver of a
+ *       resource type is handled alike and reported as
+ *       {@code policies/duplicate-resource-resolver}.</li>
  *   <li>{@link #registry(PolicyRegistry)} — replaces the active
  *       policy registry via
  *       {@code JCustosServiceResolver.setPolicyRegistry(...)}.</li>

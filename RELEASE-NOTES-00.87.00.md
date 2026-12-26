@@ -253,7 +253,7 @@ deploy.
 | `OperationVisibilityService(SecuredOperationRegistry, RoleHierarchy)` (new, experimental) | Uses the given hierarchy instead of the registered one; `null` is refused with `NullPointerException`. |
 | `RoleMatcher.containsAllImplied` (new, experimental) | Hierarchy-aware ALL matching of roles; an empty requirement is satisfied vacuously, as in `PermissionMatcher.containsAll`, so callers that must not grant on it reject it themselves. A `null` hierarchy throws `NullPointerException`. |
 | `PermissionBasedAccessEvaluator` (experimental) | Matches with `PermissionMatcher.containsAny` (ANY semantics, stated in the Javadoc), as `@RequiresAnyPermission` does, so a wildcard holder is admitted where only an exact grant was before; `doc:*` still does not cover `docs:read`. Without an active subject or with an empty requirement access is denied without consulting the authorization service (the empty requirement was already denied); an authorization service answering no permission collection is denied instead of failing with `NullPointerException`. |
-| Not part of this change (ER35-D1, option b) | `PermissionGuard`, `SecuredVisibility`, `SecureRouteEvaluator` and `SubjectPredicates` still compare exactly; they are handled by their own items (SL023, SL025, SC063). |
+| Not part of this change (ER35-D1, option b) | `PermissionGuard`, `SecuredVisibility`, `SecureRouteEvaluator` and `SubjectPredicates` still compare exactly; they are handled by their own items (SL023, SL025, SC063). `PermissionGuard`, `SecuredVisibility` and `SubjectPredicates` follow in this release (SL023, SL025, below). |
 | Tests | `MatcherParityTest` (`jCustos-core`) holds `@RequiresPermission`, `@RequiresAnyPermission`, a concrete `PermissionBasedAccessEvaluator`, `OperationVisibilityService` and `JCustosEnforcer` to the same answer for granted `{doc:*}` and required `doc:read`, for `docs:read`, for an exact grant and for an empty subject, and `@RequiresRole`, `OperationVisibilityService` and `JCustosEnforcer` for `StaticRoleHierarchy` `ADMIN -> EDITOR` in both directions. `OperationVisibilityServiceTest`, `PermissionBasedAccessEvaluatorTest` and `RoleMatcherContainsAllImpliedTest` cover the ALL/ANY semantics, the fail-closed paths and the late lookup of the hierarchy. |
 
 ### The remember-me checkbox of the login view is offered explicitly (ER44, decision ER44-D1)
@@ -959,6 +959,61 @@ deploy.
 | Bindings | `InMemoryJtiStore`, `InMemoryNonceStore` (testkit) and `JdkInMemoryStateStore` (`jCustos-oauth2`). `ReplayStoreContractsCatchTwoStepStoresTest` proves that a store which reads and then writes or deletes passes the sequential cases and fails the race. |
 | Documentation | README, FEATURES and `docs/security/deployment/cluster.md` name the contracts that exist instead of claiming one for every SPI. |
 
+### A restriction bound to a class that is no evaluator is refused (SL021, decision SL021-D1)
+
+| Area | Change |
+|---|---|
+| `@JCustosAnnotation` (CWE-1188, CWE-862), new attribute, experimental | `kind()` with `JCustosAnnotation.Kind.RESTRICTION` (default) and `ADVICE`. A binding declared `ADVICE` restricts nothing; every other binding must name an `AccessEvaluator` or an `AuthorizationEvaluator`. |
+| `JCustosAnnotationScanner`, behaviour change | From 00.84.00 every binding to a class that is not an evaluator was taken for "no restriction", so a restriction annotation bound to the wrong class left its element open and kept deny-by-default from applying. Such a binding now raises `IllegalStateException` naming the annotation and the bound class - written on the element, inherited from the class or carried by a composed annotation. The REST filter answers the request with the exception (500 through the application's error mapping), `RouteRestrictionResolver` refuses the navigation, and the REST handler discovery warns at start-up. |
+| `@Secured` processor | A misbound restriction on the class, a method or inside a composed annotation fails the compilation with `processing/restriction-without-evaluator`. A binding declared `ADVICE` is ignored as before. |
+| `@PropagateToken` | Declares `kind = Kind.ADVICE`; its behaviour is unchanged. |
+| Tests | `JCustosAnnotationScannerTest` (misbound on class, method, inherited and composed; advice and `@PropagateToken` stay no restriction), `SecuredAnnotationProcessorTest` (three compile cases), `RestMisboundRestrictionHttpTest` (real `HttpServer` on loopback: the misbound handler is never reached, with or without deny-by-default; an advice-only handler follows deny-by-default) `RouteRestrictionResolverTest` (view and layout) and `MisboundRestrictionBrowserlessTest` (Browserless navigation through the real router: a misbound view or layout is never instantiated and answered with the internal-error view, with or without deny-by-default; an advice-only view follows deny-by-default). |
+
+### Service lookups ask the class loader of jCustos when the context loader sees nothing (SL022)
+
+| Area | Change |
+|---|---|
+| `JCustosContext` (CWE-665), behaviour change | Every `ServiceLoader` lookup asks the thread-context class loader first and, when that loader finds no registration and is not the loader of jCustos, the loader of jCustos. A first lookup on a thread whose context loader does not see the application (a JDK-internal or pooled thread) used to fix a fallback for the life of the process, so a registered `RoleHierarchy`, `ClientAddressResolver`, `LoginAttemptPolicy`, `PolicyRegistry` or `SubjectIdResolver` was never used. A fallback chosen for want of a registration is now replaced by a registration found later under another loader (WARN `spi/late-registration`), and a fallback taken under a foreign loader is announced once per slot (WARN `spi/fallback-under-foreign-loader`). An empty result is remembered per context loader, so the lookups do not repeat on every call; while a default is in force, the accessors answer from a lock-free hint for the context loader asked last and take the lock of the remembered lookups only when the loader changes. A service set explicitly is never replaced: the setters of the defaulted slots set the value and clear the default mark under the lock that guards replacing a default, so a concurrent lookup cannot exchange an explicit choice - not even when it is the same instance as the default (`NoopRoleHierarchy.INSTANCE`, `DefaultClientAddressResolver.INSTANCE`). |
+| Tests | `JCustosContextClassLoaderTest`: a first lookup on a platform-loader thread followed by one under a loader with `META-INF/services` entries, an isolated copy of jCustos asked under a foreign loader, the single announcement, an explicitly set service, the default singleton set explicitly while it is in force, a remembered empty lookup forgotten by a setter, and end to end a real `HttpServer` on loopback behind a simulated proxy: after a first lookup on the common pool, failed logins from two `X-Forwarded-For` addresses keep separate address counters of a real `InMemoryLoginAttemptPolicy`. |
+
+### `PermissionGuard` and `SecuredVisibility` match as the enforcer does (SL023, decision SL023-D1)
+
+| Area | Change |
+|---|---|
+| `PermissionGuard` (CWE-710), behaviour change | `hasPermission`/`requirePermission` match with `PermissionMatcher` (terminal wildcard: `doc:*` covers `doc:delete`, not `docs:read`), `hasRole`/`requireRole` through the registered `RoleHierarchy`, looked up at every check - the rules of `JCustosEnforcer`, `@RequiresPermission` and `@RequiresRole`. A subject the enforcement admits used to be refused here and audited as denied. Without wildcards and without a hierarchy nothing changes. |
+| `PermissionGuard.hasPermissionExactly`, `hasRoleExactly` (new, experimental) | The literal comparison, for a rule that needs it. |
+| `SecuredVisibility.isAllowed`, `SecuredButton` and the other secured components | Required roles and permissions through `PermissionGuard`, so a component is shown to the subjects the enforcement admits. |
+| Tests | `MatcherParityTest` now holds `PermissionGuard`, `SubjectPredicates`, `JCustosPolicies.anyRoleOrPermission` and `ownerOrAdmin` to the enforcer's answer; `PermissionGuardMatchingTest`; `SecuredVisibilityTest` (wildcard, hierarchy). |
+
+### One policy per name and one resolver per resource type (SL024, decision SL024-D1)
+
+| Area | Change |
+|---|---|
+| `InMemoryPolicyRegistry`, `InMemoryResourceResolverRegistry` (CWE-694), behaviour change | `register(...)` refuses a policy whose name is taken, or a resolver whose resource type is taken, with `IllegalStateException`; the entry registered first stays. Until now the second silently replaced the first - two `JCustosPolicies.ownerOrAdmin(...)` policies of one resource type exchanged the rule in force and its anonymous flag. |
+| `replace(...)` (new, experimental) | The deliberate exchange, logged as WARN `policy/replaced` or `policy/resource-resolver-replaced`; answers the replaced entry. |
+| `PolicyRegistry`, `ResourceResolverRegistry` | The SPI contract asks implementations to refuse a duplicate instead of prescribing the replacement. |
+| `PolicyRegistry.evaluate(name, context)`, contract change of the experimental SPI | The enforcement paths (`@RequiresPolicy`, `JCustosEnforcer.requirePolicy(...)`) evaluate the policy `find(...)` returns directly and call `evaluate(name, context)` only when `find(...)` does not answer. Logic a custom registry adds in `evaluate` - decoration, audit, tenant scoping - no longer runs for a policy its `find(...)` returns. |
+| DX bootstrap (decision SL024-D2) | `.policies(...)` reports a name configured twice, or one the active registry holds already, as `policies/duplicate-policy`, and a resource type with two resolvers as `policies/duplicate-resource-resolver`. In DEVELOPMENT and COMMUNITY_DEFAULTS this is a WARNING: the first stays in force and the second is not registered. In STRICT and PRODUCTION it is an ERROR and the start is refused (`JCustosBootstrapException`) before any policy or resolver of `.policies(...)` is registered - otherwise the order of registration decided which rule applied, and a weaker policy registered first under the application's name stayed in force. The same `Policy` or resolver instance once more - a second `install()` with the same configuration, two adapter bootstraps sharing the default context - is no collision and is skipped without a finding. |
+| `JCustosPolicies.namedOwnerOrAdmin(policyName, resourceType, ownerAttribute, adminRoles...)` (new, experimental) | An owner-or-admin policy under a name of the caller's choice. A method of its own rather than an overload, because a varargs overload would silently capture existing three-string calls. |
+| `RequiresPolicyEvaluator` (CWE-367) | Reads the policy once through `find(...)`, so its anonymous flag and its rules come from the same instance; a registry whose `find(...)` knows nothing keeps evaluating by name. An anonymous request reaches a found policy only when both the policy's `allowsAnonymous()` and the registry's `allowsAnonymous(name)` say yes, so a registry that keeps the anonymous release in an allow-list of its own still refuses. |
+| Tests | `InMemoryPolicyRegistryTest` (refusal, `replace`, the scenario of the finding: a second `ownerOrAdmin("document", "ownerId", "ROLE_SUPPORT")` is refused, `ROLE_ADMIN` keeps access, `ROLE_SUPPORT` gains none, the anonymous flag is unchanged; the WARN line `policy/replaced` read from the logging backend), `InMemoryResourceResolverRegistryTest` (refusal, `replace`, WARN line `policy/resource-resolver-replaced`), `RequiresPolicyEvaluatorTest` (exchanges between flag and rules; a name-only registry; a registry whose `allowsAnonymous` override refuses an opted-in policy; `evaluate(name, context)` is not called for a found policy), `PolicyBootstrapTest` (duplicates in DEVELOPMENT, STRICT and PRODUCTION; nothing registered on a refused start; the same instances installed again), `RestDuplicatePolicyHttpTest` (real `RestSecurity.bootstrap()` and `HttpServer` on loopback: PRODUCTION refuses the start, DEVELOPMENT keeps the first policy - `ROLE_ADMIN` 200, `ROLE_SUPPORT` 403, anonymous 401 -, `namedOwnerOrAdmin` keeps both rules), `FindingCodeGateTableTest`. |
+
+### Policy predicates match roles and permissions as the enforcer does (SL025, decision SL025-D1)
+
+| Area | Change |
+|---|---|
+| `SubjectPredicates.hasRole`, `hasAnyRole`, `hasPermission` (CWE-863), behaviour change | Roles through the registered `RoleHierarchy`, looked up at evaluation time, permissions with terminal wildcards - in `allowIf` as in `denyIf`. An exclusion `denyIf(hasRole("ROLE_EDITOR"))` used to miss an administrator who inherits `ROLE_EDITOR`, and `denyIf(hasPermission("doc:read"))` a holder of `doc:*`. `JCustosPolicies.ownerOrAdmin` and `anyRoleOrPermission` follow. |
+| `SubjectPredicates.hasRoleExactly`, `hasPermissionExactly` (new) | The literal comparison. |
+| Tests | `SubjectPredicatesMatchingTest` (exclusions through hierarchy and wildcard, late hierarchy, exact variants, the factories) and `MatcherParityTest`. |
+
+### The standalone bootstrap reports the subject store in force (SL172, decision SL172-D1)
+
+| Area | Change |
+|---|---|
+| `StandaloneSecurity.bootstrap()` (CWE-684, CWE-392), behaviour change | Without `.subjectStore(...)` the bootstrap used to list a `ThreadLocalSubjectStore` it never installed, as `bootstrap-default`, and ran the SB59 check against it. It now leaves a store set before `install()` in place and lists it with the source `pre-set`, lists the store registered through `META-INF/services` as `spi-registered`, and reports no registration as `missing-subject-store` and several as `ambiguous-subject-store` - ERROR in every mode, so STRICT refuses the start instead of the first login failing. The SB59 finding `standalone/thread-propagation-with-shared-store` is checked against the store in force, so a shared pre-set store with `inheritOnSubmit()` is reported. |
+| `SubjectStores.configuredSubjectStore()`, `JCustosContext.configuredSubjectStore()` (new, experimental) | The store the context holds, without a `ServiceLoader` lookup and without caching. |
+| Tests | `StandaloneSubjectStoreReportTest` (pre-set, SB59 in DEVELOPMENT and STRICT, two registrations, the single registration, a login end to end, no registration in an isolated copy of jCustos) and `StandaloneJCustosBootstrapTest`. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1066,6 +1121,13 @@ maintainer's confirmation:
 | SL011-D2 (`abde2596`) | Which key hash does a bundle of unknown keys from one client address carry? | (a) `UNATTRIBUTED_KEY_HASH` and an empty subject once it stands for more than one refusal. |
 | SL014-D1 (`79fcf438`) | How is a `LoginAttemptStore` without atomic attempt operations handled? | (a) The four operations are abstract; the former defaults are `LegacyLoginAttemptStore`, reported by `isStoreAtomic()`, a WARN line and the finding `bruteforce/store-not-atomic` - a WARNING in PRODUCTION, an ERROR in STRICT only, although the finding asked for an ERROR in PRODUCTION as well |
 | SL015-D1 (`53d59a60`) | From which length and in which form is the user name of login audit events bounded? | (a) Unchanged up to 256 characters, beyond that 128 characters, `...` and the throttle's digest key; `LoginView` refuses such a name on the server |
+
+| SL021-D1 (`c9256c2e`) | How is a binding through `@JCustosAnnotation` marked as no restriction? | (a) An attribute `kind()` with `RESTRICTION` (default) and `ADVICE`; a restriction without an evaluator is refused |
+| SL023-D1 (`d1ecfe47`) | Do `PermissionGuard` and `SecuredVisibility` match wildcards and the role hierarchy as the enforcer does? | (a) Yes; `hasPermissionExactly` and `hasRoleExactly` keep the literal comparison |
+| SL024-D1 (`ef40ee25`) | What happens to a second policy name or resource type in the registry? | (a) Refused, the first stays; `replace(...)` for the deliberate exchange; bootstrap findings `policies/duplicate-*`; `namedOwnerOrAdmin(...)` |
+| SL024-D2 (`00d13b0f`) | Does a duplicate policy or resolver refuse the start in PRODUCTION too? | (a) Yes, in STRICT and PRODUCTION, before anything is registered; WARNING in DEVELOPMENT and COMMUNITY_DEFAULTS |
+| SL025-D1 (`8f129a34`) | Do the `SubjectPredicates` match the hierarchy and wildcards, in `denyIf` too? | (a) Yes; `hasRoleExactly` and `hasPermissionExactly` keep the literal comparison |
+| SL172-D1 (`bf37f6ad`) | How does the standalone bootstrap report the subject store without `.subjectStore(...)`? | (a) The store in force as `pre-set` or `spi-registered`; `missing-subject-store` and `ambiguous-subject-store` as ERROR in every mode |
 
 ## Upgrading
 
@@ -1905,3 +1967,50 @@ deploying, check:
 - **Bind the replay-store contracts (SL197).** A custom `JtiStore`, `NonceStore` or `StateStore`
   - in particular a shared one for several nodes - should implement `JtiStoreContract`,
   `NonceStoreContract` or `StateStoreContract` in a test class.
+- **Misbound restrictions are refused (SL021), behaviour and build change.** An annotation of
+  yours whose `@JCustosAnnotation` names a class that is neither an `AccessEvaluator` nor an
+  `AuthorizationEvaluator` now fails the `@Secured` compilation with
+  `processing/restriction-without-evaluator`, and the scanner refuses the elements it sits on with
+  `IllegalStateException`. If the annotation is meant to restrict, bind it to an evaluator; if it
+  carries information for another component, declare
+  `@JCustosAnnotation(value = ..., kind = JCustosAnnotation.Kind.ADVICE)`.
+- **Late service registrations are picked up (SL022), behaviour change.** A fallback chosen on a
+  thread whose context class loader did not see your registration is replaced once the
+  registration is found; the WARN lines `spi/late-registration` and
+  `spi/fallback-under-foreign-loader` name the slot. Nothing to change unless you relied on the
+  fallback.
+- **`PermissionGuard`, `SecuredVisibility` and `SubjectPredicates` match wildcards and the role
+  hierarchy (SL023, SL025), behaviour change.** Subjects holding `resource:*` or a role that
+  inherits the required one are now admitted by `hasPermission`/`hasRole`, the
+  `require...` guards and the secured components, and caught by `denyIf(hasRole(...))` and
+  `denyIf(hasPermission(...))`. Where a rule needs the literal comparison, switch to
+  `hasPermissionExactly`/`hasRoleExactly`.
+- **A duplicate policy name or resource type is refused (SL024), behaviour change.**
+  `InMemoryPolicyRegistry.register` and `InMemoryResourceResolverRegistry.register` throw
+  `IllegalStateException` for a taken name or type, and `.policies(...)` reports the collision
+  as `policies/duplicate-policy` or `policies/duplicate-resource-resolver`. In STRICT and
+  PRODUCTION the collision is an ERROR and **refuses the start** (SL024-D2); in DEVELOPMENT and
+  COMMUNITY_DEFAULTS it is a WARNING and the first entry stays. Give the second policy a name of
+  its own - `JCustosPolicies.namedOwnerOrAdmin(...)` for a second owner-or-admin policy of one
+  resource type - or call `replace(...)` where the exchange is intended. A custom registry should
+  refuse duplicates as well. Re-installation: a second `install()` in the same JVM, or two
+  adapter bootstraps sharing the default context, may pass the same `Policy` and resolver
+  instances again without a finding; building the policies afresh for the second `install()`
+  (a new `JCustosPolicies.ownerOrAdmin(...)` call) creates new instances under the taken names
+  and is reported - keep the instances, or reset the context (`JCustosServiceResolver.resetAll()`)
+  between the installations.
+- **`PolicyRegistry.evaluate(name, context)` is bypassed for a found policy (SL024), contract
+  change of an experimental SPI.** `@RequiresPolicy` and `JCustosEnforcer.requirePolicy(...)`
+  evaluate the instance `find(name)` returns directly, so its anonymous flag and its rules come
+  from one object; `evaluate(name, context)` runs only when `find(name)` does not answer. A
+  custom registry that decorates, audits or scopes the policy in `evaluate` returns the decorated
+  policy from `find(...)` instead, or answers `find(...)` with `Optional.empty()` to keep the
+  path through `evaluate`. The registry's `allowsAnonymous(name)` is still asked and must agree
+  with the policy's own flag before an anonymous request reaches the policy.
+- **The standalone bootstrap reports the subject store in force (SL172), behaviour change.**
+  Without `.subjectStore(...)` the `SubjectStore` entry of `JCustosRuntime.services()` names the
+  store the resolver hands out, with the source `pre-set` or `spi-registered` instead of
+  `bootstrap-default`; tools reading that value need adjusting. A class path with two
+  `SubjectStore` registrations (for example `jCustos-standalone` and `jCustos-vaadin`) is
+  reported as `ambiguous-subject-store` and refuses a STRICT start: pass the store to
+  `.subjectStore(...)` or remove one registration.

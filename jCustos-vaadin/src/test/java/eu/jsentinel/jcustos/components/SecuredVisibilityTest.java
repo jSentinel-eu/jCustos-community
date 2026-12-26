@@ -16,10 +16,12 @@
  */
 package eu.jsentinel.jcustos.components;
 
+import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.permissions.HasPermissions;
 import eu.jsentinel.jcustos.authorization.api.permissions.PermissionName;
 import eu.jsentinel.jcustos.authorization.api.roles.HasRoles;
 import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
+import eu.jsentinel.jcustos.authorization.api.roles.StaticRoleHierarchy;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -74,6 +76,38 @@ class SecuredVisibilityTest {
 
     SecuredVisibility.JCustosView v2 = view(Set.of(), Set.of(DOC_READ, DOC_DELETE));
     assertTrue(SecuredVisibility.isAllowed(req, v2.roles(), v2.permissions()));
+  }
+
+  @Test
+  @DisplayName("SL023: a terminal wildcard admits the component, as the enforcer does")
+  void wildcardPermissionAdmits() {
+    SecuredVisibility.Requirement req = SecuredVisibility.Requirement.permission(DOC_DELETE);
+    SecuredVisibility.JCustosView holder = view(Set.of(), Set.of(new PermissionName("document:*")));
+    SecuredVisibility.JCustosView sibling =
+        view(Set.of(), Set.of(new PermissionName("documents:*")));
+
+    assertTrue(SecuredVisibility.isAllowed(req, holder.roles(), holder.permissions()));
+    assertFalse(SecuredVisibility.isAllowed(req, sibling.roles(), sibling.permissions()));
+  }
+
+  @Test
+  @DisplayName("SL023: a role the registered hierarchy implies admits the component")
+  void inheritedRoleAdmits() {
+    JCustosServiceResolver.resetAll();
+    try {
+      JCustosServiceResolver.setRoleHierarchy(StaticRoleHierarchy.builder()
+          .role(ADMIN).inheritsFrom(EDITOR)
+          .build());
+      SecuredVisibility.Requirement editors = SecuredVisibility.Requirement.role(EDITOR);
+      SecuredVisibility.Requirement admins = SecuredVisibility.Requirement.role(ADMIN);
+
+      assertTrue(SecuredVisibility.isAllowed(editors, view(Set.of(ADMIN), Set.of()).roles(),
+          null), "ADMIN inherits EDITOR");
+      assertFalse(SecuredVisibility.isAllowed(admins, view(Set.of(EDITOR), Set.of()).roles(),
+          null), "the hierarchy is top-down");
+    } finally {
+      JCustosServiceResolver.resetAll();
+    }
   }
 
   @Test

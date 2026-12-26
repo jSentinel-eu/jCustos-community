@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.policy.impl;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.PolicyContext;
@@ -31,8 +32,13 @@ import static java.util.Objects.requireNonNull;
 /**
  * Thread-safe in-memory {@link PolicyRegistry}.
  * <p>
- * Re-registering a policy with the same name replaces the previous
- * entry. Concurrent reads and registrations are safe because the
+ * A name is registered once (SL024, CWE-694): {@link #register(Policy)} refuses a policy
+ * whose name is taken with {@link IllegalStateException}, and the policy registered first
+ * stays in force - its rules and its {@link Policy#allowsAnonymous()} flag. Until 00.87.00 the
+ * second registration replaced the first without a word, so two
+ * {@code JCustosPolicies.ownerOrAdmin(...)} policies of the same resource type exchanged the
+ * rule in force. {@link #replace(Policy)} is the deliberate exchange and is logged.
+ * Concurrent reads and registrations are safe because the
  * backing map is a {@link ConcurrentHashMap}.
  *
  * <p>This is the default implementation returned by
@@ -40,7 +46,7 @@ import static java.util.Objects.requireNonNull;
  * is registered.
  */
 @ExperimentalJCustosApi
-public final class InMemoryPolicyRegistry implements PolicyRegistry {
+public final class InMemoryPolicyRegistry implements PolicyRegistry, HasLogger {
 
   private final ConcurrentMap<String, Policy> policies = new ConcurrentHashMap<>();
 
@@ -48,10 +54,43 @@ public final class InMemoryPolicyRegistry implements PolicyRegistry {
   public InMemoryPolicyRegistry() {
   }
 
+  /**
+   * Registers {@code policy} under its name.
+   *
+   * @param policy policy; must not be {@code null}
+   * @throws IllegalStateException when a policy of the same name is registered already; the
+   *                               registered one stays (SL024)
+   */
   @Override
   public void register(Policy policy) {
     requireNonNull(policy, "policy must not be null");
-    policies.put(policy.name(), policy);
+    Policy present = policies.putIfAbsent(policy.name(), policy);
+    if (present != null) {
+      throw new IllegalStateException("policy already registered: " + policy.name()
+          + "; the policy registered first stays in force. Give the second policy a name of "
+          + "its own, or call replace(Policy) to exchange it on purpose.");
+    }
+  }
+
+  /**
+   * Puts {@code policy} in the place of the policy registered under its name, or registers it
+   * when the name is free - the deliberate exchange that {@link #register(Policy)} refuses
+   * (SL024). An exchange is logged as a WARN line naming the policy; the rules and the
+   * {@link Policy#allowsAnonymous()} flag of the new policy apply from the next evaluation.
+   *
+   * @param policy policy; must not be {@code null}
+   * @return the policy replaced, or empty when the name was free
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<Policy> replace(Policy policy) {
+    requireNonNull(policy, "policy must not be null");
+    Policy previous = policies.put(policy.name(), policy);
+    if (previous != null) {
+      logger().warn("policy/replaced: the policy '{}' was replaced (anonymous evaluation {} -> "
+              + "{})", policy.name(), previous.allowsAnonymous(), policy.allowsAnonymous());
+    }
+    return Optional.ofNullable(previous);
   }
 
   @Override

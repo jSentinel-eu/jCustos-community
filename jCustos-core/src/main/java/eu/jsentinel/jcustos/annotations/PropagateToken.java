@@ -25,12 +25,14 @@ import java.lang.annotation.Target;
  * {@code TokenExchangeStrategy}).
  *
  * <p>Meta-annotated with
- * {@link JCustosAnnotation @JCustosAnnotation(PropagateTokenAdvisor.class)}.
- * {@code PropagateTokenAdvisor} is not an evaluator, so since 00.84.00 the
- * restriction scanner ({@code JCustosAnnotationScanner}) does not take the
- * annotation for a restriction: it neither guards an element nor keeps
- * deny-by-default from applying to it. The propagation paths read it
- * directly from the method or the contract type.
+ * {@link JCustosAnnotation @JCustosAnnotation(value = PropagateTokenAdvisor.class,
+ * kind = JCustosAnnotation.Kind.ADVICE)}. The binding names an advisor, not an
+ * evaluator, and says so (SL021, since 00.87.00; from 00.84.00 the scanner inferred
+ * it from the bound class): the restriction scanner
+ * ({@code JCustosAnnotationScanner}) does not take the annotation for a
+ * restriction, it neither guards an element nor keeps deny-by-default from
+ * applying to it. The propagation paths read it directly from the method or the
+ * contract type.
  *
  * <p>Resolution at runtime (V00.74 Prompts 008 + 011 + 013):
  * <ul>
@@ -56,7 +58,7 @@ import java.lang.annotation.Target;
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target({ElementType.TYPE, ElementType.METHOD})
-@JCustosAnnotation(PropagateTokenAdvisor.class)
+@JCustosAnnotation(value = PropagateTokenAdvisor.class, kind = JCustosAnnotation.Kind.ADVICE)
 public @interface PropagateToken {
 
   /**

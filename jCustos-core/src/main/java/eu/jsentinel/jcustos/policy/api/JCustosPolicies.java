@@ -56,6 +56,15 @@ public final class JCustosPolicies {
    * otherwise the subject must own the resource (the resource
    * resolver's owner attribute equals the subject id).
    *
+   * <p>An admin role is held directly or through the registered role hierarchy
+   * ({@link SubjectPredicates#hasAnyRole}, SL025): a subject whose role implies one of
+   * {@code adminRoles} passes, as it passes {@code @RequiresRole}.
+   *
+   * <p>The name is derived from {@code resourceType} alone. Two calls for the same resource
+   * type - with other admin roles or another owner attribute - yield the same name, and the
+   * policy registry refuses the second registration (SL024). Use
+   * {@link #namedOwnerOrAdmin(String, String, String, String...)} to name such a policy.
+   *
    * @param resourceType   resource-type name as registered with the
    *                       {@code ResourceResolverRegistry}
    * @param ownerAttribute attribute key returned by the
@@ -69,11 +78,39 @@ public final class JCustosPolicies {
                                     String ownerAttribute,
                                     String... adminRoles) {
     Objects.requireNonNull(resourceType, "resourceType");
+    return namedOwnerOrAdmin(resourceType + ".owner-or-admin", resourceType, ownerAttribute,
+        adminRoles);
+  }
+
+  /**
+   * {@link #ownerOrAdmin(String, String, String...)} under a name of the caller's choice, for
+   * a second owner-or-admin policy of the same resource type (SL024). A method of its own, not
+   * an overload: with a varargs overload one more {@code String} parameter long, an existing
+   * call {@code ownerOrAdmin("document", "ownerId", "ROLE_SUPPORT")} would silently bind to it.
+   *
+   * @param policyName     non-blank policy name
+   * @param resourceType   resource-type name as registered with the
+   *                       {@code ResourceResolverRegistry}
+   * @param ownerAttribute attribute key returned by the
+   *                       {@code ResourceResolver} that holds the
+   *                       owner id
+   * @param adminRoles     one or more admin role names that always pass;
+   *                       {@code ROLE_ADMIN} when none is given
+   * @return ready-to-register policy named {@code policyName}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Policy namedOwnerOrAdmin(String policyName,
+                                         String resourceType,
+                                         String ownerAttribute,
+                                         String... adminRoles) {
+    Objects.requireNonNull(policyName, "policyName");
+    Objects.requireNonNull(resourceType, "resourceType");
     Objects.requireNonNull(ownerAttribute, "ownerAttribute");
     String[] roles = adminRoles == null || adminRoles.length == 0
         ? new String[]{"ROLE_ADMIN"}
         : adminRoles;
-    return Policy.named(resourceType + ".owner-or-admin")
+    return Policy.named(policyName)
         .allowIf(SubjectPredicates.hasAnyRole(roles))
         .orIf(ResourcePredicates.ownerMatchesSubject(resourceType, ownerAttribute))
         .deny("must be " + String.join("/", roles) + " or own the " + resourceType)
@@ -612,6 +649,10 @@ public final class JCustosPolicies {
    * Any-of: subject passes if it holds any of the given roles
    * or any of the given permissions. Useful when the policy
    * represents "anybody in this group".
+   *
+   * <p>Roles are matched through the registered role hierarchy and permissions with
+   * terminal wildcards ({@link SubjectPredicates}, SL025): a holder of {@code doc:*} passes a
+   * gate naming {@code doc:read}.
    *
    * @param policyName  non-blank policy name
    * @param roles       roles that pass the gate (any-of)

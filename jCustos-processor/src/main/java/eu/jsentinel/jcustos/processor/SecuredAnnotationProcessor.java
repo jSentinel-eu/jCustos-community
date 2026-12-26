@@ -192,11 +192,15 @@ import java.util.stream.Stream;
  * cannot cover it. {@link PublicRoute @PublicRoute} on the method is the
  * opt-out for both.
  *
- * <p>Only an annotation that {@link JCustosAnnotation @JCustosAnnotation}
- * binds to an {@link AccessEvaluator} or {@link AuthorizationEvaluator} is a
- * restriction, for the processor as for the run-time scanner. Any other
- * binding - core's {@code @PropagateToken} - is ignored, so it neither
- * guards a method nor keeps deny-by-default from applying. A restriction
+ * <p>An annotation that {@link JCustosAnnotation @JCustosAnnotation} binds
+ * with {@code kind = Kind.ADVICE} - core's {@code @PropagateToken} - is no
+ * restriction, for the processor as for the run-time scanner: it neither
+ * guards a method nor keeps deny-by-default from applying. Every other
+ * binding is a restriction and must name an {@link AccessEvaluator} or
+ * {@link AuthorizationEvaluator}; one that names another class fails the
+ * compilation with {@code processing/restriction-without-evaluator} (SL021,
+ * since 00.87.00 - before, it was ignored like advice, and the element it
+ * was meant to guard stayed open). A restriction
  * composed more than one level deep ({@code @AdminOnly @interface
  * SuperAdmin}) is a {@code processing/nested-composed-security-annotation}
  * compile error: the run-time scanner resolves composition one level deep
@@ -271,6 +275,12 @@ public final class SecuredAnnotationProcessor
   // SB43 (CWE-862): a restriction the run-time scanner cannot see through reflection.
   private static final String DIAG_NOT_RUNTIME_RETAINED =
       "processing/restriction-not-runtime-retained";
+  // SL021 (CWE-1188, CWE-862): a restriction binding to a class that is no evaluator.
+  private static final String DIAG_RESTRICTION_WITHOUT_EVALUATOR =
+      "processing/restriction-without-evaluator";
+  // SL021: the attribute of @JCustosAnnotation that marks a binding as advice, and its value.
+  private static final String ATTRIBUTE_KIND = "kind";
+  private static final String KIND_ADVICE = JCustosAnnotation.Kind.ADVICE.name();
   // SB44 (CWE-862, CWE-636): the wrapper source could not be written, so another class of its
   // name would be compiled in its place.
   private static final String DIAG_WRAPPER_NOT_WRITTEN = "processing/wrapper-not-written";
@@ -625,6 +635,7 @@ public final class SecuredAnnotationProcessor
         if (added) {
           covered &= verifyNoNestedComposition(method);
           covered &= verifyRuntimeRetained(method);
+          covered &= verifyEvaluatorBound(method);
         }
         Optional<String> reason = notWrappedBecause(method, excludedNames);
         if (reason.isPresent()) {
@@ -946,9 +957,11 @@ public final class SecuredAnnotationProcessor
     for (TypeElement type : typeClosure(securedType)) {
       enforceable &= verifyNoNestedComposition(type);
       enforceable &= verifyRuntimeRetained(type);
+      enforceable &= verifyEvaluatorBound(type);
       for (ExecutableElement method : ElementFilter.methodsIn(type.getEnclosedElements())) {
         enforceable &= verifyNoNestedComposition(method);
         enforceable &= verifyRuntimeRetained(method);
+        enforceable &= verifyEvaluatorBound(method);
         boolean overridden = moreDerived.stream()
             .anyMatch(derived -> elementUtils.overrides(derived, method, securedType));
         moreDerived.add(method);
@@ -1145,6 +1158,43 @@ public final class SecuredAnnotationProcessor
                 + involved.getSimpleName() + ".",
             element);
       }
+    }
+    return reported.isEmpty();
+  }
+
+  /**
+   * SL021 (CWE-1188, CWE-862): a restriction annotation whose {@code @JCustosAnnotation}
+   * names a class that is neither an {@link AccessEvaluator} nor an
+   * {@link AuthorizationEvaluator}, and that is not declared {@code kind = Kind.ADVICE}. The
+   * processor and the run-time scanner used to ignore such a binding like advice, so the
+   * element it was written to guard stayed open; the scanner now refuses it at run time, and
+   * the processor fails the compilation here. Checked are the annotation written on
+   * {@code element} and, for a composed one, the restriction its type carries.
+   *
+   * @return {@code true} when every restriction on {@code element} names an evaluator
+   */
+  private boolean verifyEvaluatorBound(Element element) {
+    Set<TypeElement> reported = new LinkedHashSet<>();
+    for (Binding binding : declaredBindings(element)) {
+      TypeElement restriction = binding.composedOf() != null
+          ? binding.composedOf()
+          : binding.annotationType();
+      Optional<TypeMirror> misbound = jCustosAnnotationOf(restriction)
+          .flatMap(this::misboundClass);
+      if (misbound.isEmpty() || !reported.add(restriction)) {
+        continue;
+      }
+      String via = restriction.equals(binding.annotationType())
+          ? ""
+          : " (through " + binding.display() + ")";
+      messager.printMessage(Diagnostic.Kind.ERROR,
+          DIAG_RESTRICTION_WITHOUT_EVALUATOR + ": @" + restriction.getSimpleName() + " on "
+              + element.getSimpleName() + via + " is bound to " + misbound.get()
+              + ", which is neither an AccessEvaluator nor an AuthorizationEvaluator; the "
+              + "element would not be guarded by it. Implement one of them, or mark the "
+              + "binding as non-restricting with @JCustosAnnotation(value = ..., kind = "
+              + "JCustosAnnotation.Kind.ADVICE).",
+          element);
     }
     return reported.isEmpty();
   }
@@ -1429,20 +1479,53 @@ public final class SecuredAnnotationProcessor
         .toList();
   }
 
+  /**
+   * Whether the binding is a restriction. SL021: a binding declared {@code kind = ADVICE}
+   * is none; every other binding is - also one whose class is no evaluator, which
+   * {@link #verifyEvaluatorBound(Element)} reports as an error, so the guarded side is kept.
+   */
   private boolean bindsEvaluator(AnnotationMirror jCustosAnnotation) {
+    return !isAdvice(jCustosAnnotation);
+  }
+
+  /** SL021: whether {@code @JCustosAnnotation} declares {@code kind = Kind.ADVICE}. */
+  private static boolean isAdvice(AnnotationMirror jCustosAnnotation) {
+    for (Map.Entry<? extends ExecutableElement, ? extends AnnotationValue> entry
+        : jCustosAnnotation.getElementValues().entrySet()) {
+      if (entry.getKey().getSimpleName().contentEquals(ATTRIBUTE_KIND)
+          && entry.getValue().getValue() instanceof VariableElement constant) {
+        return constant.getSimpleName().contentEquals(KIND_ADVICE);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * SL021: the bound class of a restriction binding when it is neither an
+   * {@link AccessEvaluator} nor an {@link AuthorizationEvaluator}; empty for advice, for an
+   * evaluator, and when the class cannot be resolved at this point (the binding then stays a
+   * restriction, the guarded side).
+   */
+  private Optional<TypeMirror> misboundClass(AnnotationMirror jCustosAnnotation) {
+    if (isAdvice(jCustosAnnotation)) {
+      return Optional.empty();
+    }
     for (Map.Entry<? extends ExecutableElement, ? extends AnnotationValue> entry
         : jCustosAnnotation.getElementValues().entrySet()) {
       if (entry.getKey().getSimpleName().contentEquals("value")
           && entry.getValue().getValue() instanceof TypeMirror bound) {
+        if (bound.getKind() == TypeKind.ERROR) {
+          return Optional.empty();
+        }
         TypeMirror erased = typeUtils.erasure(bound);
-        return Stream.of(AccessEvaluator.class, AuthorizationEvaluator.class)
-            .map(evaluator -> elementUtils.getTypeElement(evaluator.getCanonicalName()))
-            .anyMatch(evaluator -> evaluator != null
-                && typeUtils.isAssignable(erased, typeUtils.erasure(evaluator.asType())));
+        boolean evaluator = Stream.of(AccessEvaluator.class, AuthorizationEvaluator.class)
+            .map(type -> elementUtils.getTypeElement(type.getCanonicalName()))
+            .anyMatch(type -> type != null
+                && typeUtils.isAssignable(erased, typeUtils.erasure(type.asType())));
+        return evaluator ? Optional.empty() : Optional.of(bound);
       }
     }
-    // Not resolvable at this point: treat it as a restriction, the guarded side.
-    return true;
+    return Optional.empty();
   }
 
   /**

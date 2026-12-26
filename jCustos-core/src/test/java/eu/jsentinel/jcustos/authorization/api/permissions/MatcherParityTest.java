@@ -24,6 +24,7 @@ import eu.jsentinel.jcustos.authorization.api.AuthorizationDecision;
 import eu.jsentinel.jcustos.authorization.api.JCustosEnforcer;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.JCustosSubject;
+import eu.jsentinel.jcustos.authorization.api.PermissionGuard;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.authorization.api.operations.OperationVisibilityService;
@@ -34,6 +35,10 @@ import eu.jsentinel.jcustos.authorization.api.roles.RoleName;
 import eu.jsentinel.jcustos.authorization.api.roles.StaticRoleHierarchy;
 import eu.jsentinel.jcustos.authorization.navigation.AccessContext;
 import eu.jsentinel.jcustos.authorization.navigation.AccessDecision;
+import eu.jsentinel.jcustos.policy.api.JCustosPolicies;
+import eu.jsentinel.jcustos.policy.api.PolicyContext;
+import eu.jsentinel.jcustos.policy.api.PolicyDecision;
+import eu.jsentinel.jcustos.policy.api.SubjectPredicates;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -49,7 +54,10 @@ import static eu.jsentinel.jcustos.authorization.api.permissions.SubjectPermissi
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * ER35 acceptance: the annotation evaluators, the enforcer, the
+ * SL023 and SL025 add {@link PermissionGuard}, {@link SubjectPredicates} and the
+ * {@link JCustosPolicies} factories built on them to the parity.
+ *
+ * <p>ER35 acceptance: the annotation evaluators, the enforcer, the
  * {@link PermissionBasedAccessEvaluator} and the
  * {@link OperationVisibilityService} reach the same result for the same
  * subject and requirement - for wildcard permissions and for an inherited
@@ -97,6 +105,11 @@ class MatcherParityTest {
         .visibleFor(subject).isEmpty();
     boolean enforcer = enforcerAdmits(subject,
         () -> JCustosEnforcer.requirePermission(required));
+    // SL023: the programmatic guard; SL025: the policy predicate and the policy factory
+    boolean guard = PermissionGuard.hasPermission(subject, new PermissionName(required));
+    boolean predicate = SubjectPredicates.hasPermission(required).test(policyContextFor(subject));
+    boolean policy = JCustosPolicies.anyRoleOrPermission("parity", Set.of(), Set.of(required))
+        .evaluate(policyContextFor(subject)) instanceof PolicyDecision.Allowed;
 
     String label = granted + " -> " + required;
     assertEquals(expected, annotation, "@RequiresPermission " + label);
@@ -104,6 +117,9 @@ class MatcherParityTest {
     assertEquals(expected, base, "PermissionBasedAccessEvaluator " + label);
     assertEquals(expected, visible, "OperationVisibilityService " + label);
     assertEquals(expected, enforcer, "JCustosEnforcer " + label);
+    assertEquals(expected, guard, "PermissionGuard.hasPermission " + label);
+    assertEquals(expected, predicate, "SubjectPredicates.hasPermission " + label);
+    assertEquals(expected, policy, "JCustosPolicies.anyRoleOrPermission " + label);
   }
 
   @Test
@@ -146,11 +162,26 @@ class MatcherParityTest {
         .visibleFor(subject).isEmpty();
     boolean enforcer = enforcerAdmits(subject,
         () -> JCustosEnforcer.requireRole(required.value()));
+    // SL023: the programmatic guard; SL025: the policy predicates and the policy factories
+    boolean guard = PermissionGuard.hasRole(subject, required);
+    boolean predicate = SubjectPredicates.hasRole(required.value())
+        .test(policyContextFor(subject));
+    boolean anyPredicate = SubjectPredicates.hasAnyRole(required.value())
+        .test(policyContextFor(subject));
+    boolean policy = JCustosPolicies.anyRoleOrPermission("parity", Set.of(required.value()),
+        Set.of()).evaluate(policyContextFor(subject)) instanceof PolicyDecision.Allowed;
+    boolean ownerOrAdmin = JCustosPolicies.ownerOrAdmin("document", "ownerId", required.value())
+        .evaluate(policyContextFor(subject)) instanceof PolicyDecision.Allowed;
 
     String label = held + " -> " + required;
     assertEquals(expected, annotation, "@RequiresRole " + label);
     assertEquals(expected, visible, "OperationVisibilityService " + label);
     assertEquals(expected, enforcer, "JCustosEnforcer " + label);
+    assertEquals(expected, guard, "PermissionGuard.hasRole " + label);
+    assertEquals(expected, predicate, "SubjectPredicates.hasRole " + label);
+    assertEquals(expected, anyPredicate, "SubjectPredicates.hasAnyRole " + label);
+    assertEquals(expected, policy, "JCustosPolicies.anyRoleOrPermission " + label);
+    assertEquals(expected, ownerOrAdmin, "JCustosPolicies.ownerOrAdmin " + label);
   }
 
   @Test
@@ -172,6 +203,11 @@ class MatcherParityTest {
   }
 
   // ── helpers ────────────────────────────────────────────────────
+
+  /** A policy context of {@code subject} without a resource. */
+  private static PolicyContext policyContextFor(JCustosSubject subject) {
+    return new PolicyContext(contextFor(subject), "parity");
+  }
 
   private static AccessContext contextFor(JCustosSubject subject) {
     return new AccessContext(Optional.of(subject), "rest-endpoint", "/docs", "read", Map.of());

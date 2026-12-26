@@ -71,8 +71,11 @@ class StandaloneJCustosBootstrapTest {
         .filter(s -> s.spi() == SubjectStore.class)
         .findFirst().orElseThrow();
     assertEquals(ThreadLocalSubjectStore.class, storeEntry.impl());
-    assertTrue(storeEntry.defaulted(), "default ThreadLocalSubjectStore must be flagged defaulted=true");
-    assertEquals("bootstrap-default", storeEntry.source());
+    // SL172: the store the resolver hands out, found through META-INF/services - not a stand-in
+    // the bootstrap instantiated for the report
+    assertFalse(storeEntry.defaulted(), "the registered ThreadLocalSubjectStore is not a default");
+    assertEquals("spi-registered", storeEntry.source());
+    assertSame(SubjectStores.subjectStore().getClass(), storeEntry.impl());
   }
 
   @Test

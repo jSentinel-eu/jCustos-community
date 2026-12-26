@@ -210,6 +210,21 @@ public enum FindingCode {
   /** A role hierarchy with a cycle. */
   ROLES_HIERARCHY_CYCLE("roles/hierarchy-cycle", GateClass.FATAL),
 
+  // ---- policies (SL024) ----------------------------------------------------------------------
+
+  /**
+   * SL024: a policy name configured twice in {@code .policies(...)}, or already held by the
+   * active registry; the first policy stays and the second is not registered. An ERROR (STRICT,
+   * PRODUCTION) refuses the start before anything is registered (SL024-D2).
+   */
+  POLICIES_DUPLICATE_POLICY("policies/duplicate-policy", GateClass.BROKEN),
+  /**
+   * SL024: a resource type with two resolvers in {@code .policies(...)}, or one the active
+   * registry already resolves; the first resolver stays and the second is not registered. An
+   * ERROR (STRICT, PRODUCTION) refuses the start before anything is registered (SL024-D2).
+   */
+  POLICIES_DUPLICATE_RESOURCE_RESOLVER("policies/duplicate-resource-resolver", GateClass.BROKEN),
+
   // ---- credentials ---------------------------------------------------------------------------
 
   /** {@code .modern()} without {@code jCustos-crypto-bc} on the class path. */

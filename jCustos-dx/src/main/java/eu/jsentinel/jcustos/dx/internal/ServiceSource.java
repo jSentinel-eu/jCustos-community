@@ -43,6 +43,11 @@ public enum ServiceSource {
   SPI_DEFAULT("spi-default"),
   /** Found through {@code META-INF/services}, for example written by {@code @JCustosAutoService}. */
   SPI_REGISTERED("spi-registered"),
+  /**
+   * SL172: set in the resolver before the bootstrap ran - by application code, a test fixture or
+   * the bootstrap of another adapter - and left in place.
+   */
+  PRE_SET("pre-set"),
   /** The default outbound token strategy of {@code .propagation(...)}. */
   DEFAULT_STRATEGY("bootstrap-default-strategy"),
   /** A named outbound token strategy of {@code .propagation(...)}; detail: the name. */

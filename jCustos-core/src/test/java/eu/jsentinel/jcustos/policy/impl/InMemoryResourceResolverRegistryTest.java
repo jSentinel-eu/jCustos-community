@@ -74,14 +74,44 @@ class InMemoryResourceResolverRegistryTest {
   }
 
   @Test
-  @DisplayName("re-registering the same resourceType replaces the previous entry")
-  void reRegisterReplaces() {
+  @DisplayName("SL024: a second resolver of a resourceType is refused and the first stays")
+  void reRegisterIsRefused() {
     InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
     DocumentResolver first = new DocumentResolver();
     DocumentResolver second = new DocumentResolver();
     registry.register(first);
-    registry.register(second);
+
+    IllegalStateException refused =
+        assertThrows(IllegalStateException.class, () -> registry.register(second));
+
+    assertTrue(refused.getMessage().contains("type: document"), refused.getMessage());
+    assertSame(first, registry.find("document").orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL024: replace exchanges a resolver on purpose and answers the previous one")
+  void replaceExchangesOnPurpose() {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    DocumentResolver first = new DocumentResolver();
+    DocumentResolver second = new DocumentResolver();
+
+    assertTrue(registry.replace(first).isEmpty(), "a free type has nothing to replace");
+    assertSame(first, registry.replace(second).orElseThrow());
     assertSame(second, registry.find("document").orElseThrow());
+  }
+
+  @Test
+  @DisplayName("SL024: replace writes the WARN line policy/resource-resolver-replaced")
+  void replaceWritesWarnLine() throws Exception {
+    InMemoryResourceResolverRegistry registry = new InMemoryResourceResolverRegistry();
+    registry.register(new DocumentResolver());
+
+    String log = InMemoryPolicyRegistryTest.captureStdErr(
+        () -> registry.replace(new DocumentResolver()));
+
+    assertTrue(log.contains("WARN"), log);
+    assertTrue(log.contains("policy/resource-resolver-replaced: the resolver for type "
+        + "'document' was replaced"), log);
   }
 
   @Test

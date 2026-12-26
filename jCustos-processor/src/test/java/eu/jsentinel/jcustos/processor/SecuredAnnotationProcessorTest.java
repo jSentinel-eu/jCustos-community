@@ -1053,6 +1053,112 @@ class SecuredAnnotationProcessorTest {
         "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_0, MixedGatewayService.class);");
   }
 
+  // ── SL021 (00.87.00, CWE-1188, CWE-862): a restriction bound to a class that is no evaluator ──
+
+  /** Meant to restrict; bound to a class that implements neither evaluator. */
+  private static final JavaFileObject MISBOUND = JavaFileObjects.forSourceLines(
+      "demo.Misbound",
+      "package demo;",
+      "import eu.jsentinel.jcustos.authorization.annotations.JCustosAnnotation;",
+      "import java.lang.annotation.Retention;",
+      "import java.lang.annotation.RetentionPolicy;",
+      "",
+      "@Retention(RetentionPolicy.RUNTIME)",
+      "@JCustosAnnotation(Misbound.Check.class)",
+      "public @interface Misbound {",
+      "    final class Check {}",
+      "}");
+
+  @Test
+  @DisplayName("SL021: a restriction bound to a non-evaluator fails the compilation at the method")
+  void misboundRestrictionFailsTheBuild() {
+    JavaFileObject source = JavaFileObjects.forSourceLines(
+        "demo.MisboundService",
+        "package demo;",
+        "import eu.jsentinel.jcustos.authorization.annotations.Secured;",
+        "",
+        "@Secured",
+        "public class MisboundService {",
+        "    @Misbound",
+        "    public void deleteAll() {}",
+        "}");
+
+    Compilation result = compile(source, MISBOUND);
+
+    assertThat(result).failed();
+    assertThat(result).hadErrorContaining("processing/restriction-without-evaluator: @Misbound "
+        + "on deleteAll is bound to demo.Misbound.Check, which is neither an AccessEvaluator nor "
+        + "an AuthorizationEvaluator");
+    assertThat(result).hadErrorContaining("kind = JCustosAnnotation.Kind.ADVICE");
+  }
+
+  @Test
+  @DisplayName("SL021: a misbound restriction on the class and in a composed annotation fails as well")
+  void misboundRestrictionOnTheClassAndComposedFailsTheBuild() {
+    JavaFileObject composed = JavaFileObjects.forSourceLines(
+        "demo.ComposedMisbound",
+        "package demo;",
+        "import java.lang.annotation.Retention;",
+        "import java.lang.annotation.RetentionPolicy;",
+        "",
+        "@Retention(RetentionPolicy.RUNTIME)",
+        "@Misbound",
+        "public @interface ComposedMisbound {}");
+    JavaFileObject source = JavaFileObjects.forSourceLines(
+        "demo.MisboundClassService",
+        "package demo;",
+        "import eu.jsentinel.jcustos.authorization.annotations.Secured;",
+        "",
+        "@Secured",
+        "@Misbound",
+        "public class MisboundClassService {",
+        "    @ComposedMisbound",
+        "    public void purge() {}",
+        "}");
+
+    Compilation result = compile(source, MISBOUND, composed);
+
+    assertThat(result).failed();
+    assertThat(result).hadErrorContaining(
+        "processing/restriction-without-evaluator: @Misbound on MisboundClassService");
+    assertThat(result).hadErrorContaining("processing/restriction-without-evaluator: @Misbound "
+        + "on purge (through @ComposedMisbound (composed of @Misbound))");
+  }
+
+  @Test
+  @DisplayName("SL021: a binding declared ADVICE compiles without an error, like @PropagateToken")
+  void adviceBindingCompiles() {
+    JavaFileObject advice = JavaFileObjects.forSourceLines(
+        "demo.AuditTag",
+        "package demo;",
+        "import eu.jsentinel.jcustos.authorization.annotations.JCustosAnnotation;",
+        "import java.lang.annotation.Retention;",
+        "import java.lang.annotation.RetentionPolicy;",
+        "",
+        "@Retention(RetentionPolicy.RUNTIME)",
+        "@JCustosAnnotation(value = AuditTag.Advisor.class, kind = JCustosAnnotation.Kind.ADVICE)",
+        "public @interface AuditTag {",
+        "    final class Advisor {}",
+        "}");
+    JavaFileObject source = JavaFileObjects.forSourceLines(
+        "demo.TaggedService",
+        "package demo;",
+        "import eu.jsentinel.jcustos.authorization.annotations.Secured;",
+        "",
+        "@Secured",
+        "public class TaggedService {",
+        "    @AuditTag",
+        "    public void call() {}",
+        "}");
+
+    Compilation result = compile(source, advice);
+
+    assertThat(result).succeededWithoutWarnings();
+    assertContains(methodBody(generatedFileContent(result, "demo.TaggedServiceSecured"),
+            "public void call("),
+        "JCustosEnforcer.enforce(JCUSTOS_GUARD_METHOD_");
+  }
+
   // ── XR06 (00.84.00, CWE-862): restrictions the scanner applies to unwrapped methods ──
 
   private static final JavaFileObject RESTRICTED_CONTRACT = JavaFileObjects.forSourceLines(

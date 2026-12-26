@@ -139,7 +139,8 @@ class RestPolicyIntegrationTest {
   @Test
   @DisplayName("JS-SEC-157: a subject-free policy (ipAllowList) does not open the route to an anonymous request")
   void anonymousSubjectFreePolicyUnauthenticated() throws NoSuchMethodException {
-    registry.register(JCustosPolicies.ipAllowList(
+    // SL024: setUp registered "test.policy"; exchanging it is deliberate here
+    registry.replace(JCustosPolicies.ipAllowList(
         "test.policy", RestAccessContextFactory.CLIENT_ADDRESS_ATTRIBUTE, "10.0.0.0/8"));
     RecordingResponse response = new RecordingResponse();
     AtomicBoolean executed = new AtomicBoolean();
@@ -158,7 +159,8 @@ class RestPolicyIntegrationTest {
   @Test
   @DisplayName("JS-SEC-157: the same policy, opted in with JCustosPolicies.anonymous, admits the anonymous request")
   void anonymousOptInPolicyGranted() throws NoSuchMethodException {
-    registry.register(JCustosPolicies.anonymous(JCustosPolicies.ipAllowList(
+    // SL024: setUp registered "test.policy"; exchanging it is deliberate here
+    registry.replace(JCustosPolicies.anonymous(JCustosPolicies.ipAllowList(
         "test.policy", RestAccessContextFactory.CLIENT_ADDRESS_ATTRIBUTE, "10.0.0.0/8")));
     RecordingResponse response = new RecordingResponse();
     AtomicBoolean executed = new AtomicBoolean();

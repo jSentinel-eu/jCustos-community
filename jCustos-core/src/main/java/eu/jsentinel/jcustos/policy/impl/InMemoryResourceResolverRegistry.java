@@ -34,8 +34,10 @@ import static java.util.Objects.requireNonNull;
 /**
  * Thread-safe in-memory {@link ResourceResolverRegistry} backed by a
  * {@link ConcurrentHashMap}. Resolvers are keyed by their
- * {@link ResourceResolver#resourceType()}; re-registering replaces
- * the previous entry.
+ * {@link ResourceResolver#resourceType()}. A resource type is registered once (SL024,
+ * CWE-694): {@link #register(ResourceResolver)} refuses a second resolver of a type with
+ * {@link IllegalStateException}, and the first stays; until 00.87.00 the second replaced it
+ * without a word. {@link #replace(ResourceResolver)} is the deliberate exchange and is logged.
  *
  * <p>This is the default implementation returned by
  * {@code JCustosServiceResolver.resourceResolverRegistry()} when no
@@ -65,7 +67,8 @@ import static java.util.Objects.requireNonNull;
  * exception message nor the request-supplied id reaches the log (RF02).
  */
 @ExperimentalJCustosApi
-public final class InMemoryResourceResolverRegistry implements ResourceResolverRegistry {
+public final class InMemoryResourceResolverRegistry
+    implements ResourceResolverRegistry, HasLogger {
 
   private final ConcurrentMap<String, ResourceResolver<?>> resolvers = new ConcurrentHashMap<>();
 
@@ -73,15 +76,55 @@ public final class InMemoryResourceResolverRegistry implements ResourceResolverR
   public InMemoryResourceResolverRegistry() {
   }
 
+  /**
+   * Registers {@code resolver} for its resource type.
+   *
+   * @param resolver non-{@code null} resolver
+   * @throws IllegalArgumentException when its resource type is blank
+   * @throws IllegalStateException    when a resolver of the same resource type is registered
+   *                                  already; the registered one stays (SL024)
+   */
   @Override
   public void register(ResourceResolver<?> resolver) {
+    String type = resourceTypeOf(resolver);
+    ResourceResolver<?> present = resolvers.putIfAbsent(type, resolver);
+    if (present != null) {
+      throw new IllegalStateException("resource resolver already registered for type: " + type
+          + " (" + present.getClass().getName() + "); the resolver registered first stays in "
+          + "force. Call replace(ResourceResolver) to exchange it on purpose.");
+    }
+  }
+
+  /**
+   * Puts {@code resolver} in the place of the resolver registered for its resource type, or
+   * registers it when the type is free - the deliberate exchange that
+   * {@link #register(ResourceResolver)} refuses (SL024). An exchange is logged as a WARN line
+   * naming the resource type and the classes of both resolvers.
+   *
+   * @param resolver non-{@code null} resolver
+   * @return the resolver replaced, or empty when the type was free
+   * @throws IllegalArgumentException when its resource type is blank
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<ResourceResolver<?>> replace(ResourceResolver<?> resolver) {
+    String type = resourceTypeOf(resolver);
+    ResourceResolver<?> previous = resolvers.put(type, resolver);
+    if (previous != null) {
+      logger().warn("policy/resource-resolver-replaced: the resolver for type '{}' was replaced "
+          + "({} -> {})", type, previous.getClass().getName(), resolver.getClass().getName());
+    }
+    return Optional.ofNullable(previous);
+  }
+
+  private static String resourceTypeOf(ResourceResolver<?> resolver) {
     requireNonNull(resolver, "resolver must not be null");
     String type = resolver.resourceType();
     if (type == null || type.isBlank()) {
       throw new IllegalArgumentException(
           "resolver.resourceType() must not be blank: " + resolver.getClass().getName());
     }
-    resolvers.put(type, resolver);
+    return type;
   }
 
   @Override
