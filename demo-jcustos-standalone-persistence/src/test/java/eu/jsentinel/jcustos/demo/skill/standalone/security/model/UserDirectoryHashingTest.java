@@ -38,7 +38,7 @@ class UserDirectoryHashingTest {
     directory.addUser("grace", "Grace-pass-2026", new User(7L, "Grace", EnumSet.of(AuthorizationRole.USER)));
     String hash = directory.storedPasswordHash("grace").orElseThrow();
     assertTrue(hash.startsWith("$pwh$"), hash);
-    assertTrue(directory.findByCredentials(new Credentials("grace", "Grace-pass-2026")).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("grace", "Grace-pass-2026".toCharArray())).isPresent());
   }
 
   @Test
@@ -48,9 +48,9 @@ class UserDirectoryHashingTest {
     PersistentUserDirectory directory = new PersistentUserDirectory(new InMemoryUserDirectoryPersistence(), counting);
     directory.addUser("heidi", "Heidi-pass-2026", new User(8L, "Heidi", EnumSet.of(AuthorizationRole.USER)));
 
-    assertTrue(directory.findByCredentials(new Credentials("nobody", "whatever")).isEmpty());
+    assertTrue(directory.findByCredentials(new Credentials("nobody", "whatever".toCharArray())).isEmpty());
     assertEquals(1, counting.kdfRuns.get(), "unknown user");
-    assertTrue(directory.findByCredentials(new Credentials("heidi", "wrong")).isEmpty());
+    assertTrue(directory.findByCredentials(new Credentials("heidi", "wrong".toCharArray())).isEmpty());
     assertEquals(2, counting.kdfRuns.get(), "known user, wrong password");
   }
 
@@ -65,13 +65,13 @@ class UserDirectoryHashingTest {
     Optional<KdfExecutionLimiter.Lease> held = limiter.acquire();
     try {
       assertThrows(CredentialVerificationUnavailableException.class,
-          () -> directory.findByCredentials(new Credentials("ivan", "Ivan-pass-2026")));
+          () -> directory.findByCredentials(new Credentials("ivan", "Ivan-pass-2026".toCharArray())));
       assertThrows(CredentialVerificationUnavailableException.class,
-          () -> directory.findByCredentials(new Credentials("nobody", "whatever")));
+          () -> directory.findByCredentials(new Credentials("nobody", "whatever".toCharArray())));
     } finally {
       held.orElseThrow().close();
     }
-    assertTrue(directory.findByCredentials(new Credentials("ivan", "Ivan-pass-2026")).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("ivan", "Ivan-pass-2026".toCharArray())).isPresent());
   }
 
   /** Hand-written decorator over a real pipeline; counts KDF executions. */

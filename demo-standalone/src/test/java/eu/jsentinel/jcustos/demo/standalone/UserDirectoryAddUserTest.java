@@ -55,10 +55,10 @@ class UserDirectoryAddUserTest {
 
     assertTrue(refused.getMessage().contains("already exists"), refused.getMessage());
     assertEquals(hashBefore, directory.storedPasswordHash(NAME).orElseThrow());
-    User kept = directory.findByCredentials(new Credentials(NAME, PASSWORD)).orElseThrow();
+    User kept = directory.findByCredentials(new Credentials(NAME, PASSWORD.toCharArray())).orElseThrow();
     assertEquals(EnumSet.of(Role.MEMBER), kept.roles(), "the roles stay MEMBER");
     assertEquals("Original", kept.displayName());
-    assertTrue(directory.findByCredentials(new Credentials(NAME, "Takeover-pass-2026")).isEmpty(),
+    assertTrue(directory.findByCredentials(new Credentials(NAME, "Takeover-pass-2026".toCharArray())).isEmpty(),
         "the takeover password does not sign in");
   }
 

@@ -133,7 +133,8 @@ public final class UserDirectory implements HasLogger {
       return Optional.empty();
     }
     PasswordHashingService service = hashing();
-    char[] raw = credentials.password().toCharArray();
+    // SL108: a copy - the caller overwrites its own array after the login
+    char[] raw = credentials.password().clone();
     try {
       Stored stored = byUsername.get(credentials.username());
       Optional<String> storedHash = Optional.ofNullable(stored).map(Stored::passwordHash);

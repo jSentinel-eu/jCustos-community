@@ -44,12 +44,18 @@ public final class HardeningBootstrapExtension implements BootstrapExtension {
   /**
    * The first administrator's password passes {@link PasswordPreflight}
    * too (JS-SEC-134): the most privileged account is not the one exempt
-   * from the blocklist and the breach check. Before 00.84.00 the
-   * standalone preflight had no caller at all.
+   * from the blocklist and the breach check. Since 00.87.00 (SL095) through
+   * {@link PasswordPreflight#firstAdministratorPolicy(PasswordPolicy)}: a
+   * password the breach check could not judge is refused with
+   * {@link PasswordPreflight#RETRY_LATER_REASON} instead of counting as clean.
+   * The hook feeds the account policy (SL061), so every account the user
+   * directory creates is held to the same rule (decision SL095-D1). Before
+   * 00.84.00 the standalone preflight had no caller at all.
    */
   @Override
   public PasswordPolicy initialAdminPasswordPolicy(PasswordPolicy base) {
-    return PasswordPreflight.policy(base);
+    // SL095: BLOCK - refused with "try again later" while the breach check is unavailable
+    return PasswordPreflight.firstAdministratorPolicy(base);
   }
 
   @Override

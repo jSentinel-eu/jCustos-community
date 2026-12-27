@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.demo.skill.vaadin.security.services;
 
 import eu.jsentinel.jcustos.bootstrap.MinimumLengthPasswordPolicy;
 import eu.jsentinel.jcustos.bootstrap.PasswordPolicy;
+import eu.jsentinel.jcustos.credential.compromised.CompromisedPasswordResult;
 
 import java.util.OptionalInt;
 
@@ -33,12 +34,26 @@ import java.util.OptionalInt;
  * {@code META-INF/services/eu.jsentinel.jcustos.bootstrap.PasswordPolicy};
  * the persistence layer's {@code BootstrapWiring.passwordPolicy()} picks it
  * up for the first-administrator setup.
+ *
+ * <p>SL095 (CWE-636, since 00.87.00): a password the HIBP query could not
+ * judge is refused with {@link #RETRY_LATER} rather than accepted on the length
+ * rule alone ({@link PasswordPreflight#screenFirstAdministrator(char[])},
+ * {@code CheckFailurePolicy.BLOCK}). The setup can be repeated.
  */
 public final class PreflightPasswordPolicy implements PasswordPolicy {
 
   /** Rejection text; never names the list that matched (CWE-209). */
   public static final String REJECTED =
       "Password rejected: this password is on a known-bad list. Choose another.";
+
+  /**
+   * Rejection text when the breach check is unavailable (SL095); the password is not known to
+   * be bad.
+   *
+   * @since 00.87.00
+   */
+  public static final String RETRY_LATER =
+      "Password not accepted: the breach check is unavailable. Try again later.";
 
   /** Minimum password length, as in the base layer. */
   public static final int MIN_LENGTH = 8;
@@ -51,9 +66,13 @@ public final class PreflightPasswordPolicy implements PasswordPolicy {
     if (!lengthResult.valid()) {
       return lengthResult;
     }
-    return PasswordPreflight.isAcceptable(new String(password))
-        ? PasswordPolicyResult.ok()
-        : PasswordPolicyResult.violation(REJECTED);
+    // SL095: BLOCK - and no String copy of the password
+    return switch (PasswordPreflight.screenFirstAdministrator(password)) {
+      case CompromisedPasswordResult.Pwned ignored -> PasswordPolicyResult.violation(REJECTED);
+      case CompromisedPasswordResult.CheckFailed ignored ->
+          PasswordPolicyResult.violation(RETRY_LATER);
+      case CompromisedPasswordResult.Clean ignored -> PasswordPolicyResult.ok();
+    };
   }
 
   @Override

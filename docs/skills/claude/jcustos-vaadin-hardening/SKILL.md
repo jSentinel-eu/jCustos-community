@@ -356,13 +356,27 @@ tenant alone. Before 00.84.30 it ended nothing and still audited a
 The HIBP checker makes a `GET https://api.pwnedpasswords.com/range/<5-hex-prefix>`
 on every check. Behind a corporate firewall this hangs without a
 proxy. The template uses `Duration.ofSeconds(5)` as the request
-timeout — failure to reach HIBP returns `CheckFailed`, and the
-preflight's `CompositeCompromisedPasswordChecker` is built with
-`CheckFailurePolicy.ALLOW`, so it counts as "allow" (fail-open by
-design: a network outage should not block legitimate password
-changes). Use `CheckFailurePolicy.BLOCK` where an unchecked password
-must not be set; the change service then answers "try again later".
-Since 00.87.00 (SL034) the outage is not silent under `ALLOW` either:
+timeout — failure to reach HIBP returns `CheckFailed`. Since 00.87.00
+(SL095) the template decides it per path:
+
+- `PasswordPreflight.isAcceptable(...)` (the "New user" dialog, password
+  changes) builds the `CompositeCompromisedPasswordChecker` with
+  `CheckFailurePolicy.WARN` - the recommended default: the password counts
+  as not listed, so a network outage does not block legitimate password
+  changes, and every failed query is logged at WARN as
+  `credential/compromised-check-failed`.
+- The first administrator (`PreflightPasswordPolicy`) is screened with
+  `CheckFailurePolicy.BLOCK` (`PasswordPreflight.screenFirstAdministrator`)
+  and refused with "try again later" while the check is unavailable; the
+  setup can be repeated.
+- `CheckFailurePolicy.ALLOW`, the template's choice up to 00.86.00, needs a
+  stated reason.
+
+The inline block list also carries typical weak passwords of twelve and
+more characters (`password1234`, `qwertyqwerty`, ...), which pass every
+length rule; it only illustrates the layer - load a real list with
+`LocalBlocklistCompromisedPasswordChecker.fromFile(...)`.
+Since 00.87.00 (SL034) an outage is not silent under `ALLOW` either:
 `credential/compromised-check-failed` and the checker's own
 `hibp/range-status`, `hibp/range-rate-limited` or `hibp/range-unreachable`
 appear at WARN at most once a minute, the screen answers

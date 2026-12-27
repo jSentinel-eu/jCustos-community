@@ -172,3 +172,20 @@ method that Lombok adds after the wrapper was generated fails the build with
 | `{{SUBJECT_TYPE}}` | `User` |
 | `{{SUBJECT_PREFIX}}` | `My` |
 | `{{BOOTSTRAP_PROFILE}}` | `DEVELOPMENT` |
+
+`DEVELOPMENT` is the default of this base layer only, for local try-outs and
+the seed switch; it is not fit for production (SL086). The hardening layer
+`jcustos-standalone-hardening` sets `STRICT`. In every mode
+`Main.installSecurity()` refuses a runtime with an ERROR finding
+(`requireNoErrors`).
+
+Since 00.87.00 the `Main` template also registers a
+`SubjectClearingLogoutService` with `.logout(...)`, so the logout is audited
+as `LogoutPerformed` and the start no longer reports `logout/missing-service`
+(SL092), and it reads the login password through
+`eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt`: on a terminal
+without echo, into a `char[]` that is overwritten after the login, and
+`Credentials` carries the password as `char[]` (SL108, CWE-549, CWE-226).
+Without a terminal - input piped in - the CLI refuses to read a secret unless
+`-Djcustos.demo.visible-secret-input=true` is set; tests construct `Main`
+with `SecretPrompt.visibleInput(reader, out)`.

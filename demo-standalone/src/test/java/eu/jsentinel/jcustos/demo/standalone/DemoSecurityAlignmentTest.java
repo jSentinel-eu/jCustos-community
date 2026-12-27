@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.standalone;
 
+import eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -113,7 +114,8 @@ class DemoSecurityAlignmentTest {
   private static String run(String input) throws Exception {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     try (PrintStream print = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
-      new DemoApp(new BufferedReader(new StringReader(input)), print).run();
+      BufferedReader reader = new BufferedReader(new StringReader(input));
+      new DemoApp(reader, print, SecretPrompt.visibleInput(reader, print)).run();
     }
     return bytes.toString(StandardCharsets.UTF_8);
   }

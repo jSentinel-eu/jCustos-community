@@ -74,7 +74,7 @@ class PersistentAccountContractTest {
     assertTrue(directory.addUser("strong", STRONG,
         new User(11L, "Strong", EnumSet.of(AuthorizationRole.USER))).isSuccess());
     assertTrue(directory.storedPasswordHash("strong").orElseThrow().startsWith("$pwh$"));
-    assertTrue(directory.findByCredentials(new Credentials("strong", STRONG)).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("strong", STRONG.toCharArray())).isPresent());
   }
 
   @Test

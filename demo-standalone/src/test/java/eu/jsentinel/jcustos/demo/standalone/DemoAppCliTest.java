@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.standalone;
 
+import eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -168,13 +169,14 @@ class DemoAppCliTest {
   }
 
   @Test
-  @DisplayName("CLI prints the 'Username: ', 'Password: ' and '> ' prompts")
+  @DisplayName("CLI prints the 'Username: ', 'Password (input will be visible): ' and '> ' prompts")
   void promptsArePrinted() throws Exception {
     String out = runWith("alice\nalice\nquit\n");
 
     assertTrue(out.contains("Username: "),
         "username prompt must be printed: " + out);
-    assertTrue(out.contains("Password: "),
+    // SL108: piped input is read visibly, and the prompt says so
+    assertTrue(out.contains("Password" + SecretPrompt.VISIBLE_INPUT_NOTICE),
         "password prompt must be printed: " + out);
     assertTrue(out.contains("> "),
         "command prompt '> ' must be printed: " + out);
@@ -248,7 +250,7 @@ class DemoAppCliTest {
     BufferedReader in = new BufferedReader(new StringReader(stdin));
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     try (PrintStream out = new PrintStream(buf, true, StandardCharsets.UTF_8)) {
-      new DemoApp(in, out).run();
+      new DemoApp(in, out, SecretPrompt.visibleInput(in, out)).run();
     }
     return buf.toString(StandardCharsets.UTF_8);
   }

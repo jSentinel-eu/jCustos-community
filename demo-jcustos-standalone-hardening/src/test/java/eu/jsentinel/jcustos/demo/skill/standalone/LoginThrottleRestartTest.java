@@ -1,5 +1,6 @@
 package eu.jsentinel.jcustos.demo.skill.standalone;
 
+import eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.bootstrap.BootstrapConfiguration;
 import eu.jsentinel.jcustos.bootstrap.BootstrapMode;
@@ -158,7 +159,9 @@ class LoginThrottleRestartTest {
   private static String run(String input) throws IOException {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
     try (PrintStream out = new PrintStream(bytes, true, StandardCharsets.UTF_8)) {
-      new Main(new BufferedReader(new StringReader(input)), out).run();
+      BufferedReader reader = new BufferedReader(new StringReader(input));
+      // SL108: piped test input is read visibly; the terminal path is SecretPromptTest's
+      new Main(reader, out, SecretPrompt.visibleInput(reader, out)).run();
     }
     return bytes.toString(StandardCharsets.UTF_8);
   }

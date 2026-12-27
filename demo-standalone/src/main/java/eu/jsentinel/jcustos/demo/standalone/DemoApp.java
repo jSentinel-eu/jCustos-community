@@ -17,15 +17,20 @@
 package eu.jsentinel.jcustos.demo.standalone;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.dx.diagnostics.JCustosDiagnostics;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt;
 import eu.jsentinel.jcustos.dx.standalone.bootstrap.StandaloneSecurity;
+import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.standalone.SecuredProxy;
 import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.ServiceLoader;
 
@@ -83,13 +88,38 @@ import java.nio.charset.StandardCharsets;
  * started without the switch, and in {@code DEVELOPMENT} mode not even the
  * finding {@code authorization/allow-by-omission} said so.
  *
+ * <p>Logout (SL092, CWE-778, since 00.87.00): the bootstrap registers a
+ * {@link SubjectClearingLogoutService}; {@code loginFlow.logout()} hands every end of the
+ * session - {@code quit}, the end of the input, an aborted command loop - to it, and it
+ * audits {@code LogoutPerformed}. The start no longer reports {@code logout/missing-service}.
+ *
+ * <p>Secrets (SL108, CWE-549, CWE-226, since 00.87.00): the login password is read through a
+ * {@link SecretPrompt} - on a terminal without echo, into a {@code char[]} that is overwritten
+ * after the login. Without a terminal the CLI refuses to read it unless
+ * {@code -D}{@value #VISIBLE_SECRET_INPUT_PROPERTY}{@code =true} is set.
+ *
+ * <p>Mode: {@link #MODE} {@code DEVELOPMENT} is for local try-outs only and not fit for
+ * production (SL086); the seed switch depends on it.
+ *
  * <p>Run with: {@code mvn -pl demo-standalone exec:java -Dexec.mainClass=...}
  * or just from your IDE.
  */
 public final class DemoApp {
 
-  /** Bootstrap mode of this CLI. */
+  /**
+   * Bootstrap mode of this CLI. {@code DEVELOPMENT} is not fit for production (SL086): the
+   * findings that refuse the start in {@code STRICT} are only reported here.
+   */
   public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.DEVELOPMENT;
+
+  /**
+   * System property that allows the password to be read from piped standard input, visibly,
+   * when there is no terminal (SL108): {@value}. Unset, the CLI refuses to read a secret
+   * without a terminal.
+   *
+   * @since 00.87.00
+   */
+  public static final String VISIBLE_SECRET_INPUT_PROPERTY = "jcustos.demo.visible-secret-input";
 
   /** Login prompts per start; a lockout ends them earlier (SB80). */
   public static final int MAX_LOGIN_PROMPTS = 3;
@@ -99,10 +129,29 @@ public final class DemoApp {
   private final StandaloneLoginFlow<Credentials, User> loginFlow;
   private final LibraryService library;
   private final MemberDirectory members;
+  private final SecretPrompt secrets;
 
+  /**
+   * The CLI over {@code in} and {@code out}; the password comes from the terminal without
+   * echo, or - with {@value #VISIBLE_SECRET_INPUT_PROPERTY} set - visibly from {@code in}
+   * (SL108).
+   */
   public DemoApp(BufferedReader in, java.io.PrintStream out) {
+    this(in, out, Boolean.getBoolean(VISIBLE_SECRET_INPUT_PROPERTY)
+        ? SecretPrompt.terminalOrVisibleInput(in, out)
+        : SecretPrompt.terminal(in, out));
+  }
+
+  /**
+   * The CLI with the given source of secrets (SL108) - tests pass
+   * {@link SecretPrompt#visibleInput(BufferedReader, java.io.PrintStream)}.
+   *
+   * @since 00.87.00
+   */
+  public DemoApp(BufferedReader in, java.io.PrintStream out, SecretPrompt secrets) {
     this.in = in;
     this.out = out;
+    this.secrets = secrets;
     this.loginFlow = new StandaloneLoginFlow<>();
     // Runtime path: dynamic-proxy enforcement on an interface.
     this.library = SecuredProxy.wrap(LibraryService.class, new InMemoryLibraryService());
@@ -165,6 +214,8 @@ public final class DemoApp {
         .authentication(authn)
         .authorization(authz)
         .audit(a -> a.ringBuffer(256).logging())
+        // SL092: the logout is audited (LogoutPerformed) and logout/missing-service is gone
+        .logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), User.class))
         .install();
   }
 
@@ -211,10 +262,14 @@ public final class DemoApp {
     User user = loggedIn.get();
     out.println("Welcome, " + user.displayName() + ". Roles: " + user.roles());
     printHelp();
-    loop();
-    // SL178: reaches the registered LogoutService (listeners, LogoutPerformed), then clears
-    // the subject binding and the token slot
-    loginFlow.logout();
+    try {
+      loop();
+    } finally {
+      // SL178 / SL092: reaches the registered LogoutService (listeners, LogoutPerformed), then
+      // clears the subject binding and the token slot - on quit, at the end of the input and
+      // when the loop is aborted by a failure
+      loginFlow.logout();
+    }
     out.println("Logged out. Bye.");
   }
 
@@ -256,9 +311,15 @@ public final class DemoApp {
     out.print("Username: "); out.flush();
     String username = in.readLine();
     if (username == null) return new LoginStep.Stop();
-    out.print("Password: "); out.flush();
-    String password = in.readLine();
-    if (password == null) return new LoginStep.Stop();
+    // SL108: no echo, no String - the array is overwritten once the login has run
+    Result<char[], String> read = secrets.read("Password");
+    if (read instanceof Result.Failure<char[], String> failed) {
+      if (!SecretPrompt.END_OF_INPUT.equals(failed.error())) {
+        out.println(failed.error());
+      }
+      return new LoginStep.Stop();
+    }
+    char[] password = read.getOrThrow();
     StandaloneLoginFlow.LoginResult<User> result;
     try {
       result = loginFlow.login(new Credentials(username, password), username);
@@ -266,6 +327,8 @@ public final class DemoApp {
       // JS-SEC-126: the check was shed under load - nothing was counted; not a wrong password.
       out.println("Login temporarily unavailable. Try again later.");
       return new LoginStep.Stop();
+    } finally {
+      Arrays.fill(password, '\0');
     }
     // LockedOut is also the answer when the account was locked while the
     // password was being checked (JS-SEC-123): no subject is bound then.

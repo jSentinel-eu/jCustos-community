@@ -53,7 +53,7 @@ Do this before anything else, and stop when it fails:
 | `PersistentUserDirectory.java.tmpl` | shared (takes `UserDirectoryPersistence` + `PasswordHasher` via ctor) |
 | `UserDirectoryProvider.java.tmpl` | shared (wires `EclipseStoreUserDirectoryPersistence` + shutdown hook) |
 | `PersistenceBootstrapExtension.java.tmpl` | shared — store-backed audit, sessions and login throttle (SB80) |
-| `Main.java.tmpl` | OVERWRITE — adds the setup-token prompt path; up to three login prompts per start (SB80) |
+| `Main.java.tmpl` | OVERWRITE — adds the setup-token prompt path; up to three login prompts per start (SB80); registers a `SubjectClearingLogoutService` (SL092), refuses a runtime with an ERROR finding (`requireNoErrors`, SL086) and reads token and passwords through `SecretPrompt` without echo into `char[]` (SL108) |
 
 ## Slots
 
@@ -73,6 +73,16 @@ java -Dapp.storage.dir=$HOME/.myapp -jar myapp.jar
 
 Tests automatically get `target/test-data` via the Surefire block
 shipped in `pom-snippet.xml.tmpl`.
+
+`Main.java.tmpl` also takes `{{BOOTSTRAP_PROFILE}}` from the base layer
+`jcustos-standalone`, whose default is `DEVELOPMENT`. Rendered by this
+layer alone, the CLI therefore starts in `DEVELOPMENT`, where findings such
+as `bruteforce/noop-policy` are only warnings. The tested reference
+`demo-jcustos-standalone-persistence` is rendered with `STRICT`, as the
+hardening layer `jcustos-standalone-hardening` does (SL086). Set
+`{{BOOTSTRAP_PROFILE}}` = `STRICT` here as well unless the project is a local
+try-out; `requireNoErrors` refuses a runtime with an ERROR finding in every
+mode.
 
 ## Pitfalls
 
@@ -242,6 +252,10 @@ up separately, or move the user directory onto `JCustosStorageProvider.app()`.
   `BootstrapExtension.initialAdminPasswordPolicy(...)` contribution
   (the hardening layer adds its `PasswordPreflight`), and the directory's
   own rule where it has one - never less.
+- The CLI reads the token and the password into `char[]` (SL108);
+  `Main.createInitialAdmin(token, username, password)` overwrites both
+  arrays before it returns, whatever the outcome. The command still takes
+  the one-time token as a `String`, which is spent by the call.
 - Test seam: `BootstrapWiring.setInstance(BootstrapWiring.create(config,
   new InMemoryBootstrapTokenStore(), capturingOutput))` before the
   server starts, together with `JCustosStorageProvider.setPair(...)`

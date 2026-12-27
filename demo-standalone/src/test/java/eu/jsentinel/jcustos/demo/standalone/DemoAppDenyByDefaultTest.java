@@ -16,6 +16,7 @@
  */
 package eu.jsentinel.jcustos.demo.standalone;
 
+import eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -92,7 +93,7 @@ class DemoAppDenyByDefaultTest {
     AccessDeniedException anonymous = assertThrows(AccessDeniedException.class, reports::forgotten);
     assertTrue(anonymous.getMessage().startsWith("Denied by default"), anonymous.getMessage());
 
-    flow.login(new Credentials("admin", "admin"), "admin");
+    flow.login(new Credentials("admin", "admin".toCharArray()), "admin");
     AccessDeniedException signedIn = assertThrows(AccessDeniedException.class, reports::forgotten);
     assertTrue(signedIn.getMessage().startsWith("Denied by default"),
         "not even ADMIN passes a method nobody secured: " + signedIn.getMessage());
@@ -119,7 +120,7 @@ class DemoAppDenyByDefaultTest {
     BufferedReader in = new BufferedReader(new StringReader(stdin));
     ByteArrayOutputStream buf = new ByteArrayOutputStream();
     try (PrintStream out = new PrintStream(buf, true, StandardCharsets.UTF_8)) {
-      new DemoApp(in, out).run();
+      new DemoApp(in, out, SecretPrompt.visibleInput(in, out)).run();
     }
     return buf.toString(StandardCharsets.UTF_8);
   }

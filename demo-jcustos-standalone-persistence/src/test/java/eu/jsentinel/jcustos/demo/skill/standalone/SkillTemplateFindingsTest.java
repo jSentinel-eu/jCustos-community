@@ -9,15 +9,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The skill templates carry the fixes of SL061, SL062, SL069 and SL082, so a project generated
+ * The skill templates carry the fixes of SL061, SL062, SL069, SL082, SL086, SL092, SL095 and
+ * SL108, so a project generated
  * from them does not get the old behaviour back. The demos are tested by behaviour; this test
  * reads the templates and the demo sources of all adapters.
  */
-@DisplayName("Skill templates carry SL061 / SL062 / SL069 / SL082")
+@DisplayName("Skill templates carry SL061 / SL062 / SL069 / SL082 / SL086 / SL092 / SL095 / SL108")
 class SkillTemplateFindingsTest {
 
   private static final String SKILLS = "docs/skills/claude";
@@ -98,6 +100,88 @@ class SkillTemplateFindingsTest {
     String reader = Files.readString(references.resolve("SecurityAuditReader.java.tmpl"));
     assertTrue(reader.contains("null, UNLIMITED);"));
     assertTrue(reader.contains("window.subList(Math.max(0, window.size() - limit), window.size())"));
+  }
+
+  @Test
+  @DisplayName("SL095: no PasswordPreflight lets a failed breach check pass as ALLOW; the first administrator is BLOCK")
+  void preflightDoesNotFailOpenSilently() throws IOException {
+    Path root = repositoryRoot();
+    List<Path> sources = List.of(
+        root.resolve(SKILLS).resolve("jcustos-standalone-hardening/references/PasswordPreflight.java.tmpl"),
+        root.resolve(SKILLS).resolve("jcustos-rest-hardening/references/PasswordPreflight.java.tmpl"),
+        root.resolve(SKILLS).resolve("jcustos-vaadin-hardening/references/PasswordPreflight.java.tmpl"),
+        root.resolve("demo-jcustos-standalone-hardening/src/main/java/eu/jsentinel/jcustos/demo/skill/standalone/security/services/PasswordPreflight.java"),
+        root.resolve("demo-jcustos-rest-hardening/src/main/java/eu/jsentinel/jcustos/demo/skill/rest/security/services/PasswordPreflight.java"),
+        root.resolve("demo-jcustos-vaadin-hardening/src/main/java/eu/jsentinel/jcustos/demo/skill/vaadin/security/services/PasswordPreflight.java"));
+    for (Path source : sources) {
+      String text = Files.readString(source);
+      assertFalse(text.contains("CheckFailurePolicy.ALLOW"), source.toString());
+      assertTrue(text.contains("CheckFailurePolicy.WARN"), source.toString());
+      assertTrue(text.contains("CheckFailurePolicy.BLOCK"), source.toString());
+      assertTrue(text.contains("\"password1234\""), "long weak entries: " + source);
+    }
+    for (String skill : List.of("jcustos-standalone-hardening", "jcustos-rest-hardening")) {
+      assertTrue(Files.readString(root.resolve(SKILLS).resolve(skill)
+              .resolve("references/HardeningBootstrapExtension.java.tmpl"))
+          .contains("return PasswordPreflight.firstAdministratorPolicy(base);"), skill);
+    }
+    assertTrue(Files.readString(root.resolve(SKILLS)
+            .resolve("jcustos-vaadin-hardening/references/PreflightPasswordPolicy.java.tmpl"))
+        .contains("PasswordPreflight.screenFirstAdministrator(password)"));
+  }
+
+  @Test
+  @DisplayName("SL086 / SL092 / SL108: the Main templates evaluate the runtime, register a logout service and read secrets without echo")
+  void mainTemplatesCarryTheFixes() throws IOException {
+    Path root = repositoryRoot();
+    for (String skill : List.of("jcustos-standalone", "jcustos-standalone-persistence")) {
+      Path references = root.resolve(SKILLS).resolve(skill).resolve("references");
+      String main = Files.readString(references.resolve("Main.java.tmpl"));
+      assertTrue(main.contains("JCustosBootstrapMode.{{BOOTSTRAP_PROFILE}};"), skill);
+      assertTrue(main.contains("requireNoErrors(runtime);"), skill);
+      assertTrue(main.contains(".logout(logoutService(authn))"), skill);
+      assertTrue(main.contains("new SubjectClearingLogoutService<>("), skill);
+      assertTrue(main.contains("loginFlow.logout();"), skill);
+      assertTrue(main.contains("char[] password = readSecret(\"Password\");"), skill);
+      assertTrue(main.contains("Arrays.fill(password, '\\0');"), skill);
+      assertFalse(main.contains("String password = in.readLine();"), skill);
+    }
+    assertTrue(Files.readString(root.resolve(SKILLS)
+            .resolve("jcustos-standalone-persistence/references/Main.java.tmpl"))
+        .contains("char[] token = readSecret(\"Token\");"));
+    assertTrue(Files.readString(root.resolve(SKILLS)
+            .resolve("jcustos-standalone/references/Credentials.java.tmpl"))
+        .contains("record Credentials(String username, char[] password)"));
+    // the hardening layer renders the Main template with STRICT
+    assertTrue(Files.readString(root.resolve(SKILLS).resolve("jcustos-standalone-hardening/SKILL.md"))
+        .contains("| `{{BOOTSTRAP_PROFILE}}` | `STRICT` (never `DEVELOPMENT`) |"));
+  }
+
+  @Test
+  @DisplayName("SL086: the persistence template rendered with STRICT is the code of the tested reference CLI")
+  void persistenceMainTemplateRendersToTheReference() throws IOException {
+    Path root = repositoryRoot();
+    String rendered = Files.readString(root.resolve(SKILLS)
+            .resolve("jcustos-standalone-persistence/references/Main.java.tmpl"))
+        .replace("{{BASE_PACKAGE}}", "eu.jsentinel.jcustos.demo.skill.standalone")
+        .replace("{{SUBJECT_TYPE}}", "User")
+        .replace("{{BOOTSTRAP_PROFILE}}", "STRICT");
+    String reference = Files.readString(root.resolve(
+        "demo-jcustos-standalone-persistence/src/main/java/eu/jsentinel/jcustos/demo/skill/standalone/Main.java"));
+    assertEquals(codeOnly(reference), codeOnly(rendered),
+        "the template and the demo differ outside comments - regenerate the template from the demo");
+  }
+
+  /** The source without comment lines, so the template may explain its slot in its own words. */
+  private static String codeOnly(String source) {
+    return source.lines()
+        .filter(line -> {
+          String trimmed = line.strip();
+          return !(trimmed.startsWith("*") || trimmed.startsWith("/**") || trimmed.startsWith("//"));
+        })
+        .reduce(new StringBuilder(), (text, line) -> text.append(line).append('\n'),
+            StringBuilder::append)
+        .toString();
   }
 
   private static Path demoSource(Path root, String module, String adapter) {

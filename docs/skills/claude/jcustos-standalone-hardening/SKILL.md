@@ -61,9 +61,48 @@ Do this before anything else, and stop when it fails:
 | `SubjectIdResolverImpl.java.tmpl` | shared |
 | `VersionBumper.java.tmpl` | shared |
 | `PasswordPreflight.java.tmpl` | shared |
-| `HardeningBootstrapExtension.java.tmpl` | NEW — `BouncyCastleHashingServices.modern()` + sessions.securityVersion(...) + preflight for the first admin; contributes no login throttle, so the store-backed one of the persistence layer stays in force (SB80) |
+| `HardeningBootstrapExtension.java.tmpl` | NEW — `BouncyCastleHashingServices.modern()` + sessions.securityVersion(...) + preflight for the first admin (`firstAdministratorPolicy`, `BLOCK`, SL095); contributes no login throttle, so the store-backed one of the persistence layer stays in force (SB80) |
 | `services-JCustosVersionStore.tmpl` | shared |
 | `services-SubjectIdResolver.tmpl` | shared |
+
+## Slots
+
+This layer overrides one slot of the base skill `jcustos-standalone`:
+
+| Slot | Value in this layer |
+|---|---|
+| `{{BOOTSTRAP_PROFILE}}` | `STRICT` (never `DEVELOPMENT`) |
+
+Render `Main.java` of the persistence layer (or of the base layer) with
+`{{BOOTSTRAP_PROFILE}}` = `STRICT` (SL086, CWE-1188, since 00.87.00): a
+finding of severity ERROR - a `NoopLoginAttemptPolicy` registered later, a
+missing logout service - refuses the start with `JCustosBootstrapException`.
+`Main.installSecurity()` also refuses a runtime with an ERROR in any other
+mode (`requireNoErrors`), so `PRODUCTION` does not turn the refusal into a
+log line. The `Main` template registers the `LogoutService` that `STRICT`
+requires (`logout/missing-service`, decision SA24):
+`.logout(new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), ...))`,
+and `loginFlow.logout()` hands every end of the session to it, which audits
+`LogoutPerformed` (SL092). Up to 00.86.00 the hardening layer inherited
+`DEVELOPMENT`, where those findings are only warnings.
+
+## Breach check unavailable (SL095)
+
+`PasswordPreflight` decides a failed HIBP query per path (since 00.87.00):
+`isAcceptable(...)` and `policy(...)` use `CheckFailurePolicy.WARN` - the
+recommended default; the password counts as not listed and every failure is
+logged at WARN as `credential/compromised-check-failed`. The first
+administrator goes through `firstAdministratorPolicy(...)` with
+`CheckFailurePolicy.BLOCK` and is refused with
+`PasswordPreflight.RETRY_LATER_REASON` while the check is unavailable; the
+set-up can be repeated. Because the hook feeds the account policy (SL061),
+every account the directory creates follows that rule too (decision
+SL095-D1). `CheckFailurePolicy.ALLOW`, the template's choice up to 00.86.00,
+needs a stated reason. The inline block list carries typical weak passwords
+of twelve and more characters as well (`password1234`, `qwertyqwerty`, ...);
+with the minimum length of twelve the short entries never match. It only
+illustrates the layer - load a real list with
+`LocalBlocklistCompromisedPasswordChecker.fromFile(...)`.
 
 ## Audit log level (SB67)
 

@@ -47,26 +47,26 @@ class DemoAuthenticationServiceTest {
   @Test
   @DisplayName("checkCredentials returns false for an unknown user / wrong password")
   void unknownCredentialsRejected() {
-    assertFalse(service.checkCredentials(new Credentials("nobody", "x")));
-    assertFalse(service.checkCredentials(new Credentials("alice", "WRONG")));
+    assertFalse(service.checkCredentials(new Credentials("nobody", "x".toCharArray())));
+    assertFalse(service.checkCredentials(new Credentials("alice", "WRONG".toCharArray())));
   }
 
   @Test
   @DisplayName("checkCredentials returns true for a seeded user")
   void validCredentialsAccepted() {
-    assertTrue(service.checkCredentials(new Credentials("alice", "alice")));
+    assertTrue(service.checkCredentials(new Credentials("alice", "alice".toCharArray())));
   }
 
   @Test
   @DisplayName("loadSubject returns null for unknown / wrong credentials")
   void loadSubjectNullForUnknown() {
-    assertNull(service.loadSubject(new Credentials("nobody", "x")));
+    assertNull(service.loadSubject(new Credentials("nobody", "x".toCharArray())));
   }
 
   @Test
   @DisplayName("loadSubject returns the matching User")
   void loadSubjectReturnsUser() {
-    User user = service.loadSubject(new Credentials("alice", "alice"));
+    User user = service.loadSubject(new Credentials("alice", "alice".toCharArray()));
     assertNotNull(user);
     assertSame("alice", user.username());
   }

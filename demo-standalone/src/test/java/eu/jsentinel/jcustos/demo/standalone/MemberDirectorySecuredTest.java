@@ -63,7 +63,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("MEMBER can list members (member:list granted via MEMBER role)")
   void memberCanList() {
-    flow.login(new Credentials("alice", "alice"), "alice");
+    flow.login(new Credentials("alice", "alice".toCharArray()), "alice");
     assertEquals(0, members.listMembers().size(),
         "freshly constructed directory is empty");
   }
@@ -80,7 +80,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("LIBRARIAN can invite via member:invite (any-of branch)")
   void librarianCanInvite() {
-    flow.login(new Credentials("librarian", "librarian"), "librarian");
+    flow.login(new Credentials("librarian", "librarian".toCharArray()), "librarian");
     members.addMember("bob", "bob@example.org");
     assertTrue(members.listMembers().contains("bob"),
         "invite must succeed — LIBRARIAN holds member:invite (one of the candidates)");
@@ -89,7 +89,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("MEMBER cannot invite (neither member:add nor member:invite granted)")
   void memberCannotInvite() {
-    flow.login(new Credentials("alice", "alice"), "alice");
+    flow.login(new Credentials("alice", "alice".toCharArray()), "alice");
     assertThrows(AccessDeniedException.class,
         () -> members.addMember("eve", "eve@example.org"),
         "MEMBER lacks both candidate permissions, so requireAnyPermission(...) must deny");
@@ -100,7 +100,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("ADMIN can remove a member (both member:remove and member:audit-log held)")
   void adminCanRemoveMember() {
-    flow.login(new Credentials("admin", "admin"), "admin");
+    flow.login(new Credentials("admin", "admin".toCharArray()), "admin");
     members.addMember("charlie", "charlie@example.org");
     members.removeMember("charlie");
     assertFalse(members.listMembers().contains("charlie"),
@@ -110,7 +110,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("LIBRARIAN cannot remove a member (missing member:audit-log)")
   void librarianCannotRemoveMember() {
-    flow.login(new Credentials("librarian", "librarian"), "librarian");
+    flow.login(new Credentials("librarian", "librarian".toCharArray()), "librarian");
     members.addMember("dave", "dave@example.org");
     assertThrows(AccessDeniedException.class,
         () -> members.removeMember("dave"),
@@ -122,7 +122,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("ADMIN can resetAll() (single-role path)")
   void adminCanReset() {
-    flow.login(new Credentials("admin", "admin"), "admin");
+    flow.login(new Credentials("admin", "admin".toCharArray()), "admin");
     members.addMember("erin", "erin@example.org");
     members.resetAll();
     assertEquals(0, members.listMembers().size(),
@@ -132,7 +132,7 @@ class MemberDirectorySecuredTest {
   @Test
   @DisplayName("LIBRARIAN cannot resetAll() — role check is strictly ADMIN")
   void librarianCannotReset() {
-    flow.login(new Credentials("librarian", "librarian"), "librarian");
+    flow.login(new Credentials("librarian", "librarian".toCharArray()), "librarian");
     assertThrows(AccessDeniedException.class, members::resetAll,
         "@RequiresRole(\"ADMIN\") must reject any non-ADMIN subject");
   }

@@ -68,6 +68,23 @@ Do this before anything else, and stop when it fails:
 | `services-JCustosVersionStore.tmpl` | META-INF/services | shared |
 | `services-SubjectIdResolver.tmpl` | META-INF/services | shared |
 
+## Breach check unavailable (SL095)
+
+`PasswordPreflight` decides a failed HIBP query per path (since 00.87.00):
+`isAcceptable(...)` (account creation and password change in
+`UsersHandler`) and `policy(...)` use `CheckFailurePolicy.WARN` - the
+recommended default; the password counts as not listed and every failure is
+logged at WARN as `credential/compromised-check-failed`. The first
+administrator goes through `firstAdministratorPolicy(...)` with
+`CheckFailurePolicy.BLOCK` and is refused with
+`PasswordPreflight.RETRY_LATER_REASON` while the check is unavailable; the
+set-up can be repeated. `CheckFailurePolicy.ALLOW`, the template's choice up
+to 00.86.00, needs a stated reason. The inline block list also carries
+typical weak passwords of twelve and more characters (`password1234`,
+`qwertyqwerty`, ...), which pass the length rule; it only illustrates the
+layer - load a real list with
+`LocalBlocklistCompromisedPasswordChecker.fromFile(...)`.
+
 ## Drift flow
 
 ```

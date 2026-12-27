@@ -65,7 +65,7 @@ class DemoStandaloneJCustosTest {
   @DisplayName("Valid credentials bind a User into the SubjectStore")
   void loginSuccess() {
     StandaloneLoginFlow.LoginResult<User> result = flow.login(
-        new Credentials("alice", "alice"), "alice");
+        new Credentials("alice", "alice".toCharArray()), "alice");
 
     StandaloneLoginFlow.LoginResult.Success<User> success =
         assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class, result);
@@ -78,7 +78,7 @@ class DemoStandaloneJCustosTest {
   @DisplayName("Wrong password yields Rejected and leaves the SubjectStore empty")
   void loginRejected() {
     StandaloneLoginFlow.LoginResult<User> result = flow.login(
-        new Credentials("alice", "WRONG"), "alice");
+        new Credentials("alice", "WRONG".toCharArray()), "alice");
 
     assertInstanceOf(StandaloneLoginFlow.LoginResult.Rejected.class, result);
     assertFalse(SubjectStores.subjectStore().currentSubject(User.class).isPresent(),
@@ -88,7 +88,7 @@ class DemoStandaloneJCustosTest {
   @Test
   @DisplayName("logout removes the bound subject")
   void logoutClearsSubject() {
-    flow.login(new Credentials("alice", "alice"), "alice");
+    flow.login(new Credentials("alice", "alice".toCharArray()), "alice");
     assertTrue(SubjectStores.subjectStore().currentSubject(User.class).isPresent());
 
     flow.logout();
@@ -105,7 +105,7 @@ class DemoStandaloneJCustosTest {
     JCustosServiceResolver.setJCustosAuditService(audit);
     try {
       assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class,
-          flow.login(new Credentials("alice", "alice"), "alice"));
+          flow.login(new Credentials("alice", "alice".toCharArray()), "alice"));
       flow.logout();
       LogoutPerformed logout = audit.single(LogoutPerformed.class);
       assertEquals(LogoutScope.CurrentSession, logout.scope());
@@ -124,7 +124,7 @@ class DemoStandaloneJCustosTest {
   @Test
   @DisplayName("MEMBER can list and borrow but not add/remove books")
   void memberAccessMatrix() {
-    flow.login(new Credentials("alice", "alice"), "alice");
+    flow.login(new Credentials("alice", "alice".toCharArray()), "alice");
 
     // permission-based — allowed
     assertEquals(3, library.listBooks().size(),
@@ -145,7 +145,7 @@ class DemoStandaloneJCustosTest {
   @Test
   @DisplayName("LIBRARIAN can add books but cannot remove them (ADMIN-only)")
   void librarianAccessMatrix() {
-    flow.login(new Credentials("librarian", "librarian"), "librarian");
+    flow.login(new Credentials("librarian", "librarian".toCharArray()), "librarian");
 
     library.addBook("Operating Systems");
     assertTrue(library.listBooks().contains("Operating Systems"),
@@ -159,7 +159,7 @@ class DemoStandaloneJCustosTest {
   @Test
   @DisplayName("ADMIN can do everything, including removeBook")
   void adminCanRemove() {
-    flow.login(new Credentials("admin", "admin"), "admin");
+    flow.login(new Credentials("admin", "admin".toCharArray()), "admin");
 
     library.addBook("Distributed Systems");
     library.removeBook("Distributed Systems");

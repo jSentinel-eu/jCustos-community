@@ -17,7 +17,8 @@ import java.util.stream.Stream;
  * Password-acceptance check of the REST layer: {@code UsersHandler}
  * runs it on the password of a new account ({@code create}) and of a
  * password change ({@code changePassword}), and the first-administrator
- * bootstrap through {@link #policy(PasswordPolicy)}. The user directory
+ * bootstrap through {@link #firstAdministratorPolicy(PasswordPolicy)}, which
+ * refuses while the breach check is unavailable (SL095). The user directory
  * itself does not run it (SL061): code that creates accounts or sets
  * passwords past these paths calls {@link #isAcceptable(String)} itself.
  *
@@ -36,16 +37,33 @@ import java.util.stream.Stream;
  * <p>The first {@link CompromisedPasswordResult.Pwned} rejects the
  * password (generic message, never name the dictionary — CWE-209).
  *
- * <p>A failed HIBP query ({@link CompromisedPasswordResult.CheckFailed})
- * counts as clean: the composite is built with
- * {@link CheckFailurePolicy#ALLOW} — fail-open by design (CWE-359), so a
- * corporate firewall blocking the HIBP API does not block legitimate
- * password changes. A deployment that would rather refuse while the
- * check is unavailable builds it with {@link CheckFailurePolicy#BLOCK}
- * and refuses on {@code CheckFailed} as well.
+ * <p>A failed HIBP query ({@link CompromisedPasswordResult.CheckFailed}) is
+ * decided per path (SL095, CWE-636, CWE-778, since 00.87.00):
  *
- * <p>The demo list is inline. jCustos ships no list: a deployment loads
- * its own with
+ * <ul>
+ *   <li>{@link #isAcceptable(String)} and {@link #policy(PasswordPolicy)} build
+ *       the composite with {@link CheckFailurePolicy#WARN}: the password counts
+ *       as not listed, so a corporate firewall blocking the HIBP API does not
+ *       block legitimate password changes, and every failed query is logged at
+ *       WARN as {@code credential/compromised-check-failed}, so a check that
+ *       never runs does not go unnoticed.</li>
+ *   <li>{@link #firstAdministratorPolicy(PasswordPolicy)} builds it with
+ *       {@link CheckFailurePolicy#BLOCK}: the first administrator, the most
+ *       privileged account, is refused with {@link #RETRY_LATER_REASON} while
+ *       the check is unavailable. The set-up is interactive and can be
+ *       repeated.</li>
+ * </ul>
+ *
+ * <p>Until 00.87.00 both paths used {@link CheckFailurePolicy#ALLOW}, which
+ * logged a failure at most once a minute (and until SL034 only at DEBUG
+ * level), and the first administrator was created with a password that had
+ * only passed the length rule. {@code ALLOW} is a choice that needs a reason.
+ *
+ * <p>The demo list is inline and only illustrates the layer: with the
+ * enforced minimum length of twelve characters most of the
+ * common short passwords never reach it, so it also carries typical weak
+ * passwords of twelve and more characters (SL095, CWE-521). jCustos ships no
+ * list: a deployment loads a real one with
  * {@link LocalBlocklistCompromisedPasswordChecker#fromFile(java.nio.file.Path)}
  * (UTF-8, one password per line, {@code #} comments, bounded size).
  * {@code PasswordChangeService} and {@code PasswordResetService} take the
@@ -61,12 +79,32 @@ public final class PasswordPreflight {
           "welcome", "welcome1",
           "12345678", "123456789", "abc12345",
           "iloveyou", "monkey", "dragon",
-          "hunter2", "trustno1"));
+          "hunter2", "trustno1",
+          // SL095: weak passwords that pass the length rule of twelve characters
+          "password1234", "password12345", "passwordpassword",
+          "qwertyqwerty", "qwerty123456", "qwertyuiopasdf",
+          "123456789012", "1234567890123", "111111111111",
+          "administrator1", "administrator123", "adminadminadmin",
+          "letmeinletmein", "welcome12345", "iloveyou1234"));
 
-  private static volatile CompromisedPasswordChecker checker = compose(defaultOnlineChecker());
+  private static volatile CompromisedPasswordChecker online = defaultOnlineChecker();
+  private static volatile CompromisedPasswordChecker checker =
+      compose(online, CheckFailurePolicy.WARN);
+  private static volatile CompromisedPasswordChecker strictChecker =
+      compose(online, CheckFailurePolicy.BLOCK);
 
   /** Generic reason shown for a rejected password; never names the list (CWE-209). */
   public static final String REJECTION_REASON = "password rejected: on a known-bad list";
+
+  /**
+   * Reason shown when {@link #firstAdministratorPolicy(PasswordPolicy)} refuses a password
+   * because the breach check could not run (SL095): the password is not known to be bad, the
+   * set-up is to be repeated later.
+   *
+   * @since 00.87.00
+   */
+  public static final String RETRY_LATER_REASON =
+      "password not accepted: the breach check is unavailable, try again later";
 
   private PasswordPreflight() {
   }
@@ -113,21 +151,72 @@ public final class PasswordPreflight {
   }
 
   /**
+   * The preflight for the first administrator (SL095, CWE-521, CWE-636): {@code base}, then
+   * the local list and the online checker with {@link CheckFailurePolicy#BLOCK}. A listed
+   * password is refused with {@link #REJECTION_REASON}; a password the online checker could not
+   * judge is refused with {@link #RETRY_LATER_REASON}, so the most privileged account is never
+   * created on the length rule alone while the breach check is unavailable.
+   *
+   * @param base the length rule and every other rule below the preflight; non-null
+   * @return the policy
+   * @since 00.87.00
+   */
+  public static PasswordPolicy firstAdministratorPolicy(PasswordPolicy base) {
+    Objects.requireNonNull(base, "base");
+    return new PasswordPolicy() {
+      @Override
+      public PasswordPolicyResult validate(char[] password) {
+        PasswordPolicyResult first = base.validate(password);
+        if (!first.valid()) {
+          return first;
+        }
+        if (password == null || password.length == 0) {
+          return PasswordPolicyResult.violation(REJECTION_REASON);
+        }
+        CompromisedPasswordResult verdict;
+        try (SecretValue secret = SecretValue.ofChars(password)) {
+          verdict = strictChecker.check(secret);
+        }
+        return switch (verdict) {
+          case CompromisedPasswordResult.Pwned ignored ->
+              PasswordPolicyResult.violation(REJECTION_REASON);
+          case CompromisedPasswordResult.CheckFailed ignored ->
+              PasswordPolicyResult.violation(RETRY_LATER_REASON);
+          case CompromisedPasswordResult.Clean ignored -> PasswordPolicyResult.ok();
+        };
+      }
+
+      @Override
+      public OptionalInt minLength() {
+        return base.minLength();
+      }
+    };
+  }
+
+  /**
    * Test seam — replaces the online checker ({@code null} restores the
    * default), so tests do not call the HaveIBeenPwned API.
    */
   public static void useOnlineChecker(CompromisedPasswordChecker replacement) {
-    checker = compose(replacement == null ? defaultOnlineChecker() : replacement);
+    CompromisedPasswordChecker installed =
+        replacement == null ? defaultOnlineChecker() : replacement;
+    online = installed;
+    checker = compose(installed, CheckFailurePolicy.WARN);
+    strictChecker = compose(installed, CheckFailurePolicy.BLOCK);
   }
 
   private static boolean isAcceptable(SecretValue secret) {
     return !(checker.check(secret) instanceof CompromisedPasswordResult.Pwned);
   }
 
-  /** The local list first, then the online checker; a failed online query counts as clean. */
-  private static CompromisedPasswordChecker compose(CompromisedPasswordChecker online) {
+  /**
+   * The local list first, then the online checker; a failed online query is decided by
+   * {@code onFailure} (SL095: {@code WARN} or {@code BLOCK}, never a silent {@code ALLOW}).
+   */
+  private static CompromisedPasswordChecker compose(CompromisedPasswordChecker online,
+                                                    CheckFailurePolicy onFailure) {
     return online == null ? LOCAL
-        : CompositeCompromisedPasswordChecker.of(CheckFailurePolicy.ALLOW, LOCAL, online);
+        : CompositeCompromisedPasswordChecker.of(onFailure, LOCAL, online);
   }
 
   // true=true → return the HIBP checker; false → return null (online check skipped)

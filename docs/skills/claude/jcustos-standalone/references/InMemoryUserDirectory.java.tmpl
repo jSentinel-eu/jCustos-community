@@ -150,7 +150,8 @@ public final class InMemoryUserDirectory implements UserDirectory, HasLogger {
       return Optional.empty();
     }
     PasswordHashingService service = hashing.get();
-    char[] raw = credentials.password().toCharArray();
+    // SL108: a copy - the caller overwrites its own array after the login
+    char[] raw = credentials.password().clone();
     try {
       StoredUser stored = byUsername.get(credentials.username());
       // CWE-208: an unknown name costs one KDF run, like a wrong password.

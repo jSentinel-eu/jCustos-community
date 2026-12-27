@@ -89,7 +89,7 @@ class AccountContractTest {
     assertTrue(result.isSuccess());
     assertEquals(user, result.getOrThrow());
     assertTrue(directory.storedPasswordHash("sl061-strong").orElseThrow().startsWith("$pwh$"));
-    assertTrue(directory.findByCredentials(new Credentials("sl061-strong", STRONG)).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("sl061-strong", STRONG.toCharArray())).isPresent());
     assertEquals(createdBefore + 1, userCreated("sl061-strong"));
   }
 
@@ -150,9 +150,9 @@ class AccountContractTest {
             new User(51L, "Takeover", EnumSet.of(AuthorizationRole.ADMIN, AuthorizationRole.USER))));
 
     assertTrue(refused.getMessage().contains("already exists"), refused.getMessage());
-    assertTrue(directory.findByCredentials(new Credentials("sl062-name", STRONG)).isPresent(),
+    assertTrue(directory.findByCredentials(new Credentials("sl062-name", STRONG.toCharArray())).isPresent(),
         "the original password still works");
-    assertTrue(directory.findByCredentials(new Credentials("sl062-name", "Attacker-pass-2026")).isEmpty());
+    assertTrue(directory.findByCredentials(new Credentials("sl062-name", "Attacker-pass-2026".toCharArray())).isEmpty());
     assertEquals(original, directory.findById(50L).orElseThrow());
     assertTrue(directory.findById(51L).isEmpty());
     assertFalse(directory.hasAnyAdministrator(), "no ADMIN role came in through the replacement");
@@ -191,7 +191,7 @@ class AccountContractTest {
         hash, new User(81L, "Again", EnumSet.of(AuthorizationRole.ADMIN))));
     assertThrows(IllegalStateException.class, () -> directory.registerWithHashedPassword("sl062-other",
         hash, new User(80L, "Same id", EnumSet.of(AuthorizationRole.ADMIN))));
-    assertTrue(directory.findByCredentials(new Credentials("sl062-hashed", STRONG)).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("sl062-hashed", STRONG.toCharArray())).isPresent());
   }
 
   @Test
@@ -199,8 +199,8 @@ class AccountContractTest {
   void seedStillWorks() {
     InMemoryUserDirectory directory = new InMemoryUserDirectory();
     directory.seedInsecureDemoAccounts();
-    assertTrue(directory.findByCredentials(new Credentials("admin", "admin")).isPresent());
-    assertTrue(directory.findByCredentials(new Credentials("user", "user")).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("admin", "admin".toCharArray())).isPresent());
+    assertTrue(directory.findByCredentials(new Credentials("user", "user".toCharArray())).isPresent());
   }
 
   private static long userCreated(String username) {

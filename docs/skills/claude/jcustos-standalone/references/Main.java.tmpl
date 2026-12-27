@@ -1,14 +1,21 @@
 package {{BASE_PACKAGE}};
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
+import com.svenruppert.functional.result.Result;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationService;
+import eu.jsentinel.jcustos.authorization.api.SubjectStores;
 import eu.jsentinel.jcustos.credential.password.CredentialVerificationUnavailableException;
 import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapMode;
+import eu.jsentinel.jcustos.dx.runtime.JCustosBootstrapWarning;
 import eu.jsentinel.jcustos.dx.runtime.JCustosRuntime;
+import eu.jsentinel.jcustos.dx.runtime.Severity;
+import eu.jsentinel.jcustos.dx.standalone.bootstrap.SecretPrompt;
 import eu.jsentinel.jcustos.dx.standalone.bootstrap.StandaloneSecurity;
+import eu.jsentinel.jcustos.logout.LogoutService;
+import eu.jsentinel.jcustos.logout.SubjectClearingLogoutService;
 import eu.jsentinel.jcustos.standalone.SecuredProxy;
 import eu.jsentinel.jcustos.standalone.StandaloneLoginFlow;
 import {{BASE_PACKAGE}}.security.model.Credentials;
@@ -24,6 +31,8 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
 import java.util.ServiceLoader;
 
 /**
@@ -45,11 +54,40 @@ import java.util.ServiceLoader;
  * nothing. Accounts that outlive the process need a throttle that does
  * too — the persistence layer ({@code jcustos-standalone-persistence})
  * contributes one over the framework storage.
+ *
+ * <p>Mode: {@link #MODE} {@code DEVELOPMENT} is for local try-outs only and not fit
+ * for production - findings that refuse the start elsewhere are only warnings here, and
+ * the seed switch depends on it. The hardening layer runs {@code STRICT} (SL086).
+ * {@link #installSecurity()} refuses a start with an ERROR finding in any mode.
+ *
+ * <p>Logout (SL092, CWE-778, since 00.87.00): the bootstrap registers a
+ * {@link SubjectClearingLogoutService}; {@code loginFlow.logout()} hands every end of
+ * the session to it, and it audits {@code LogoutPerformed}.
+ *
+ * <p>Secrets (SL108, CWE-549, CWE-226, since 00.87.00): the login password is read
+ * through a {@link SecretPrompt} - on a terminal without echo, into a {@code char[]}
+ * that is overwritten after the login. Without a terminal the CLI refuses to read it
+ * unless {@code -D}{@value #VISIBLE_SECRET_INPUT_PROPERTY}{@code =true} is set.
  */
 public final class Main implements HasLogger {
 
-  /** Bootstrap mode of this CLI. */
+  /**
+   * Bootstrap mode of this CLI. {@code DEVELOPMENT} is not fit for production (SL086): the
+   * findings that refuse the start in {@code STRICT} are only reported here.
+   */
   public static final JCustosBootstrapMode MODE = JCustosBootstrapMode.{{BOOTSTRAP_PROFILE}};
+
+  /**
+   * System property that allows the password to be read from piped standard input, visibly,
+   * when there is no terminal (SL108): {@value}. Unset, the CLI refuses to read a secret
+   * without a terminal.
+   *
+   * @since 00.87.00
+   */
+  public static final String VISIBLE_SECRET_INPUT_PROPERTY = "jcustos.demo.visible-secret-input";
+
+  /** Message of {@link #requireNoErrors(JCustosRuntime)}, followed by the finding codes. */
+  static final String STARTUP_REFUSED = "security bootstrap reported ERROR findings, start refused: ";
 
   /** Login prompts per start; a lockout ends them earlier (SB80). */
   public static final int MAX_LOGIN_PROMPTS = 3;
@@ -62,10 +100,27 @@ public final class Main implements HasLogger {
   private final StandaloneLoginFlow<Credentials, {{SUBJECT_TYPE}}> loginFlow;
   private final DocumentService documents;
   private final AuditReader auditReader;
+  private final SecretPrompt secrets;
 
+  /**
+   * The CLI over {@code in} and {@code out}; the password comes from the terminal without
+   * echo, or - with {@value #VISIBLE_SECRET_INPUT_PROPERTY} set - visibly from {@code in}
+   * (SL108).
+   */
   public Main(BufferedReader in, PrintStream out) {
+    this(in, out, secretPrompt(in, out));
+  }
+
+  /**
+   * The CLI with the given source of secrets (SL108) - tests pass
+   * {@link SecretPrompt#visibleInput(BufferedReader, PrintStream)}.
+   *
+   * @since 00.87.00
+   */
+  public Main(BufferedReader in, PrintStream out, SecretPrompt secrets) {
     this.in = in;
     this.out = out;
+    this.secrets = secrets;
     this.loginFlow = new StandaloneLoginFlow<>();
     this.documents = SecuredProxy.wrap(DocumentService.class, new InMemoryDocumentService());
     // SL069: audit:read is checked like every document command - by the role table, audited
@@ -84,7 +139,12 @@ public final class Main implements HasLogger {
     new Main(reader, System.out).run();
   }
 
-  /** Installs the security stack; {@link #main} calls it before the CLI starts. */
+  /**
+   * Installs the security stack; {@link #main} calls it before the CLI starts.
+   *
+   * @return the installed runtime, free of ERROR findings
+   * @throws IllegalStateException when the runtime carries an ERROR finding (SL086)
+   */
   static JCustosRuntime installSecurity() {
     AuthenticationService<?, ?> authn = ServiceLoader.load(AuthenticationService.class)
         .findFirst().orElseThrow();
@@ -96,9 +156,43 @@ public final class Main implements HasLogger {
             .denyByDefault(true)
             .authentication(authn)
             .authorization(authz)
+            // SL092: the logout is audited (LogoutPerformed) and logout/missing-service is gone
+            .logout(logoutService(authn))
     ).install();
     HasLogger.staticLogger().info("{}", runtime.log());
+    // SL086: an ERROR refuses the start in every mode, not only where install() throws
+    requireNoErrors(runtime);
     return runtime;
+  }
+
+  /**
+   * Refuses a start with an ERROR finding (SL086). The bootstrap throws in {@code STRICT} on its
+   * own; in {@code PRODUCTION} it returns a runtime in the state {@code FAILED}, which must not
+   * start either.
+   *
+   * @param runtime the installed runtime
+   * @throws IllegalStateException naming the codes of the ERROR findings
+   */
+  static void requireNoErrors(JCustosRuntime runtime) {
+    List<String> errors = runtime.warnings().stream()
+        .filter(warning -> warning.severity() == Severity.ERROR)
+        .map(JCustosBootstrapWarning::code)
+        .toList();
+    if (!errors.isEmpty() || runtime.healthCheck().hasErrors()) {
+      throw new IllegalStateException(STARTUP_REFUSED + errors);
+    }
+  }
+
+  /** SL092: ends the subject's session and audits it as {@code LogoutPerformed}. */
+  private static <U> LogoutService logoutService(AuthenticationService<?, U> authn) {
+    return new SubjectClearingLogoutService<>(SubjectStores.subjectStore(), authn.subjectType());
+  }
+
+  /** SL108: the terminal without echo; visible piped input only when the property allows it. */
+  private static SecretPrompt secretPrompt(BufferedReader in, PrintStream out) {
+    return Boolean.getBoolean(VISIBLE_SECRET_INPUT_PROPERTY)
+        ? SecretPrompt.terminalOrVisibleInput(in, out)
+        : SecretPrompt.terminal(in, out);
   }
 
   void run() throws IOException {
@@ -119,10 +213,14 @@ public final class Main implements HasLogger {
     }
     out.println("Welcome, " + subject.name() + " — roles=" + subject.roles());
     printHelp();
-    loop(subject);
-    // SL178: reaches the registered LogoutService (listeners, LogoutPerformed), then clears
-    // the subject binding and the token slot
-    loginFlow.logout();
+    try {
+      loop(subject);
+    } finally {
+      // SL178 / SL092: reaches the registered LogoutService (listeners, LogoutPerformed), then
+      // clears the subject binding and the token slot - on quit, at the end of the input and
+      // when the loop is aborted by a failure
+      loginFlow.logout();
+    }
     out.println("Bye.");
   }
 
@@ -165,9 +263,8 @@ public final class Main implements HasLogger {
     out.flush();
     String username = in.readLine();
     if (username == null) return new LoginStep.Stop();
-    out.print("Password: ");
-    out.flush();
-    String password = in.readLine();
+    // SL108: no echo, no String - the array is overwritten once the login has run
+    char[] password = readSecret("Password");
     if (password == null) return new LoginStep.Stop();
     StandaloneLoginFlow.LoginResult<{{SUBJECT_TYPE}}> result;
     try {
@@ -176,6 +273,8 @@ public final class Main implements HasLogger {
       // JS-SEC-126: the check was shed under load - nothing was counted; not a wrong password.
       out.println("Login temporarily unavailable. Try again later.");
       return new LoginStep.Stop();
+    } finally {
+      Arrays.fill(password, '\0');
     }
     // LockedOut is also the answer when the account was locked while the
     // password was being checked (JS-SEC-123): no subject is bound then.
@@ -188,6 +287,23 @@ public final class Main implements HasLogger {
         yield new LoginStep.Stop();
       }
     };
+  }
+
+  /**
+   * SL108: one secret through the {@link SecretPrompt}; the caller overwrites it. A refusal
+   * (no terminal, input too long) is shown, the end of the input is silent.
+   *
+   * @return the secret, or {@code null} when none was read
+   */
+  private char[] readSecret(String label) {
+    Result<char[], String> read = secrets.read(label);
+    if (read instanceof Result.Failure<char[], String> failed) {
+      if (!SecretPrompt.END_OF_INPUT.equals(failed.error())) {
+        out.println(failed.error());
+      }
+      return null;
+    }
+    return read.getOrThrow();
   }
 
   private void printHelp() {
