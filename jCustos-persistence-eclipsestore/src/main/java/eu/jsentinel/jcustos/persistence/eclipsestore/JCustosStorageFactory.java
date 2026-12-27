@@ -18,7 +18,6 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.util.CapacityBound;
-import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
 import java.nio.file.Files;
@@ -162,8 +161,8 @@ public final class JCustosStorageFactory {
       framework = EclipseStoreJCustosStorage.initStorageManager(frameworkDir);
       // SB58 (CWE-667, CWE-362): the app half is locked against other processes as well
       appLock = StorageDirectoryLock.acquire(appDir);
-      appMgr  = EmbeddedStorage.start(appDir);
-      StorageTreeHardening.restrictStorageFiles(appDir, "persistence/storage-permissions");
+      // SL201: the app half writes its files owner-only from the first byte as well
+      appMgr  = StorageTreeHardening.startOwnerOnly(appDir, "persistence/storage-permissions");
       // The framework facade releases both locks in its close(), after the shutdown - Phase 2
       // of JCustosStoragePair.close() always runs, after the app storage has shut down.
       return new JCustosStoragePair(
@@ -221,8 +220,9 @@ public final class JCustosStorageFactory {
    * helper (was a private copy that duplicated the facade + events-module logic). The
    * framework sub-directory is intentionally <em>not</em> hardened here — it is hardened
    * downstream by {@link EclipseStoreJCustosStorage#initStorageManager(Path)}, so hardening
-   * it here too would harden it twice. Only the parent and the app sub-directory (opened via a
-   * bare {@code EmbeddedStorage.start}) need hardening at this level.
+   * it here too would harden it twice. Only the parent and the app sub-directory (opened via
+   * {@link StorageTreeHardening#startOwnerOnly}, which keeps every file Eclipse Store writes
+   * owner-only from its first byte, SL201) need hardening at this level.
    *
    * <p>JS-SEC-136 (CWE-276, CWE-732): existing directories are restricted too. The parent is
    * restricted when it belongs to the process user and reported otherwise; the two storage

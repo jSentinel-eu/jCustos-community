@@ -86,6 +86,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * cannot be rotated again. A durable store overrides {@code reopen}, a store that lives as long
  * as its process {@link #processScoped()}; a binding that does neither fails it (see
  * {@link StoreRestart}).</p>
+ *
+ * <p>Tenant scope (SL204, since 00.87.00): both variants of
+ * {@link RefreshTokenStore#deleteBySubject(TenantId, SubjectId)} are checked to stay within the
+ * tenant they are given. {@code deleteBySubjectTenantScoped} and
+ * {@code invalidBeforeMarkRefusesOlderRecords} store records of the same subject name in a second
+ * tenant before the deletion; a store that deletes by subject alone - a {@code DELETE} that
+ * filters on the subject column only - fails them.</p>
  */
 @DisplayName("RefreshTokenStore — contract")
 public interface RefreshTokenStoreContract {
@@ -136,8 +143,21 @@ public interface RefreshTokenStoreContract {
    * @return new record
    */
   default RefreshTokenRecord token(String hash, SubjectId subject) {
+    return token(hash, TenantId.DEFAULT, subject);
+  }
+
+  /**
+   * Builds a sample fresh token record in {@code tenant} (SL204).
+   *
+   * @param hash    token hash
+   * @param tenant  tenant the token is issued in
+   * @param subject subject
+   * @return new record
+   * @since 00.87.00
+   */
+  default RefreshTokenRecord token(String hash, TenantId tenant, SubjectId subject) {
     return new RefreshTokenRecord(
-        hash, TenantId.DEFAULT, subject, T0, EXPIRY,
+        hash, tenant, subject, T0, EXPIRY,
         Optional.empty(), Optional.empty());
   }
 
@@ -183,6 +203,35 @@ public interface RefreshTokenStoreContract {
 
     assertEquals(2, store.deleteBySubject(TenantId.DEFAULT, ALICE));
     assertTrue(store.findByHash("h4").isPresent());
+  }
+
+  @Test
+  @DisplayName("SL204: deleteBySubject drops the subject's records in the given tenant only")
+  default void deleteBySubjectTenantScoped() {
+    RefreshTokenStore store = newStore();
+    TenantId acme = new TenantId("acme");
+    store.save(token("default-active", ALICE));
+    store.save(token("default-replaced", ALICE));
+    store.markReplaced("default-replaced", "default-successor", T0.plusSeconds(60));
+    store.save(token("acme-active", acme, ALICE));
+    store.save(token("acme-replaced", acme, ALICE));
+    store.markReplaced("acme-replaced", "acme-successor", T0.plusSeconds(60));
+
+    assertEquals(2, store.deleteBySubject(TenantId.DEFAULT, ALICE),
+        "only the records of the subject in the default tenant are counted");
+    assertTrue(store.findByHash("default-active").isEmpty());
+    assertTrue(store.findByHash("default-replaced").isEmpty());
+    assertTrue(store.findByHash("acme-active").isPresent(),
+        "a record of the same subject name in another tenant must survive the deletion");
+    assertTrue(store.findByHash("acme-replaced").isPresent(),
+        "a replaced record of the same subject name in another tenant must survive the deletion");
+
+    store.save(token("default-again", ALICE));
+    assertEquals(2, store.deleteBySubject(acme, ALICE));
+    assertTrue(store.findByHash("acme-active").isEmpty());
+    assertTrue(store.findByHash("acme-replaced").isEmpty());
+    assertTrue(store.findByHash("default-again").isPresent(),
+        "deleting in another tenant must leave the default tenant alone");
   }
 
   @Test
@@ -289,9 +338,14 @@ public interface RefreshTokenStoreContract {
     RefreshTokenStore store = newStore();
     store.save(token("h1", ALICE));
     store.save(token("h-bob", BOB));
+    // SL204: the same subject name in another tenant, stored before the deletion
+    store.save(token("acme-alice-before", new TenantId("acme"), ALICE));
     Instant revokedAt = T0.plusSeconds(100);
 
-    assertEquals(1, store.deleteBySubject(TenantId.DEFAULT, ALICE, revokedAt));
+    assertEquals(1, store.deleteBySubject(TenantId.DEFAULT, ALICE, revokedAt),
+        "only the record of the subject in the default tenant is counted");
+    assertTrue(store.findByHash("acme-alice-before").isPresent(),
+        "a record of the same subject name in another tenant must survive the deletion");
 
     RefreshTokenRecord older = new RefreshTokenRecord("older", TenantId.DEFAULT, ALICE,
         revokedAt.minusMillis(1), EXPIRY, Optional.empty(), Optional.empty());

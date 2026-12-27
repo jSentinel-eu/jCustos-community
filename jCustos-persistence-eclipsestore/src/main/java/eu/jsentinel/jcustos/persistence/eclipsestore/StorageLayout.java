@@ -41,8 +41,11 @@ import java.util.Objects;
  * that is a symbolic link is refused. Since 00.85.00.
  *
  * <p>The compact constructor rejects {@code null} / blank names, names
- * containing path separators ({@code /}, {@code \}) or NUL bytes, and
- * the case where the framework and app sub-directories would collide.
+ * containing path separators ({@code /}, {@code \}) or NUL bytes, names
+ * that lead to another directory than one directly below the parent or the
+ * parent itself - {@code ".."} and any other name made of dots only besides
+ * {@code "."} (SL203, since 00.87.00) - and the case where the framework and
+ * app sub-directories would collide.
  * The collision case is reported via the Konzept §6 code
  * {@code persistence/storage-pair-subdir-collision} embedded in the
  * exception message.
@@ -62,6 +65,9 @@ public record StorageLayout(String frameworkSubdir, String appSubdir) {
    */
   public static final StorageLayout DEFAULT =
       new StorageLayout("jcustos-store", "app-store");
+
+  /** The name of a half that is the parent itself. */
+  private static final String CURRENT_DIRECTORY = ".";
 
   public StorageLayout {
     requireValidSubdirName(frameworkSubdir, "frameworkSubdir");
@@ -84,6 +90,12 @@ public record StorageLayout(String frameworkSubdir, String appSubdir) {
         || name.indexOf('\0') >= 0) {
       throw new IllegalArgumentException(
           label + " must not contain path separators or NUL");
+    }
+    // SL203: ".." leads above the parent; "." is the parent itself and stays allowed
+    if (!CURRENT_DIRECTORY.equals(name) && name.chars().allMatch(c -> c == '.')) {
+      throw new IllegalArgumentException(
+          label + " must name a directory below the parent or the parent itself ('"
+              + CURRENT_DIRECTORY + "'), not '" + name + "'");
     }
   }
 }

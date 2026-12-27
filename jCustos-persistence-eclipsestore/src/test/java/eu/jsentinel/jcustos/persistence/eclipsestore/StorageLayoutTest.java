@@ -69,6 +69,18 @@ class StorageLayoutTest {
   }
 
   @Test
+  void parentDirectoryName_throws() {
+    // SL203: ".." leads out of the parent; "." (the parent itself) stays allowed
+    IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+        () -> new StorageLayout("..", "app"));
+    assertTrue(ex.getMessage().contains("frameworkSubdir"), ex.getMessage());
+    assertThrows(IllegalArgumentException.class, () -> new StorageLayout("framework", ".."));
+    assertThrows(IllegalArgumentException.class, () -> new StorageLayout("...", "app"));
+    assertEquals(".", new StorageLayout(".", "users").frameworkSubdir());
+    assertEquals("..data", new StorageLayout("..data", "app").frameworkSubdir());
+  }
+
+  @Test
   void identicalSubdirs_throws() {
     IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
         () -> new StorageLayout("data", "data"));

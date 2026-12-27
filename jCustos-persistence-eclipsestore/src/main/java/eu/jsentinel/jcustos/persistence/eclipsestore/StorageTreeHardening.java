@@ -18,23 +18,38 @@ package eu.jsentinel.jcustos.persistence.eclipsestore;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
+import org.eclipse.store.storage.embedded.types.EmbeddedStorageFoundation;
+import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryFlag;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 /**
@@ -61,6 +76,16 @@ import java.util.function.Function;
  * for everyone; they are protected by the directory above them, and
  * {@link #restrictStorageFiles} takes the same rights away from them, so that a tree that is
  * copied or archived does not carry open modes with it.</p>
+ *
+ * <h2>Files created while the storage runs (SL201, CWE-276, CWE-732)</h2>
+ * <p>Up to 00.86.00 the storage files were restricted once, right after the start. Eclipse Store
+ * switches to a new data file at about 8 MB and creates files during housekeeping as well; those
+ * kept the process umask until the next start, so that most of the data of a process that ran
+ * for a while lay in files that group and others could read. Since 00.87.00 a storage started
+ * with {@link #startOwnerOnly} restricts every data and transaction file to its owner before the
+ * first byte is written into it, and the jCustos storages restrict their files once more after
+ * the shutdown. A file that cannot be restricted is not written into: the write fails and
+ * Eclipse Store stops the storage.</p>
  *
  * <h2>What an existing directory holds (SB84, CWE-283, CWE-345, CWE-732)</h2>
  * <p>Restricting a directory says nothing about who wrote what it already holds. Up to 00.84.30
@@ -102,6 +127,20 @@ import java.util.function.Function;
  * their own at any time - such an ancestor is reported with a warning, as only the deployment
  * can fix it.</p>
  *
+ * <p>SL203 (CWE-367, CWE-59): up to 00.86.00 owner, type and permissions were judged at the
+ * configured path, which was resolved only afterwards; a link above the storage directory that
+ * was swapped in between let the storage start in a directory nobody had checked. Since
+ * 00.87.00 the configured path is only checked for a link at its last element and for its
+ * owner, then resolved once, and owner, type, permissions and content are judged on the real
+ * directory - the one that is returned and opened. The configured path is resolved once more
+ * the way the operating system resolves it, link by link and without normalising it, and every
+ * directory a name is looked up in on the way - the holder of a link, also of one reached inside
+ * the target of another link - is verified like the ancestors of the real path: a link in a
+ * directory that someone else can write lets that user point the storage elsewhere before a
+ * restart. With
+ * the system property {@value #STRICT_PERMISSIONS_PROPERTY} set to {@code true} such a directory
+ * refuses the open instead of being reported.</p>
+ *
  * <h2>Backup targets (SB57, CWE-367)</h2>
  * <p>A backup target that already holds something must be refused without being changed, yet
  * be checked all the same: up to 00.84.20 such a target skipped every check, and an entry that
@@ -112,16 +151,56 @@ import java.util.function.Function;
  * backup of every jCustos storage since 00.85.00, {@link EclipseStoreJCustosStorage#backupTo}
  * among them - check first and decide on the content afterwards.</p>
  *
- * <p>On a filesystem without POSIX attributes all of this is a no-op: owner-only permissions
- * cannot be enforced there and the directory relies on its ACLs (JS-SEC-016).</p>
+ * <h2>Filesystems without POSIX attributes (SL202, CWE-276, CWE-778)</h2>
+ * <p>Owner-only permission bits cannot be set where the filesystem has no {@code posix}
+ * attribute view - Windows/NTFS, exFAT and FAT media, some CIFS and container mounts (JS-SEC-016).
+ * Up to 00.86.00 every check of this class was skipped there without a word. Since 00.87.00 a
+ * storage directory or backup target on such a filesystem is still resolved to its real path,
+ * refused when it is a symbolic link or not a directory, and - where the filesystem offers the
+ * {@code owner} view - refused when it belongs to another user; a directory jCustos creates gets
+ * an ACL that allows its owner only, where the filesystem offers the {@code acl} view. When
+ * owner-only access cannot be established - no ACL view, or an ACL that grants access to other
+ * principals - a warning with the code {@code <code>-unenforced} (for example
+ * {@code persistence/storage-permissions-unenforced}) names the directory, once per directory and
+ * process; restrict its ACL to the service account. With the system property
+ * {@value #STRICT_PERMISSIONS_PROPERTY} set to {@code true} the strict checks refuse such a
+ * directory instead. The checks of the storage entries (SB84) need the POSIX attributes and are
+ * not made there.</p>
  *
  * @since 00.79.40
  */
 @ExperimentalJCustosApi
 public final class StorageTreeHardening {
 
+  /**
+   * System property that turns the warnings about protection that cannot be established into
+   * refusals of the strict checks (SL202, SL203): owner-only access that cannot be enforced on a
+   * filesystem without POSIX attributes, and a directory on the path of the storage that another
+   * user can replace. Off unless set to {@code true}.
+   *
+   * @since 00.87.00
+   */
+  public static final String STRICT_PERMISSIONS_PROPERTY =
+      "jcustos.persistence.storage.strictPermissions";
+  /**
+   * Appended to the code of a check for the warning that owner-only access cannot be enforced on
+   * the filesystem of a directory (SL202), for example
+   * {@code persistence/storage-permissions-unenforced}.
+   *
+   * @since 00.87.00
+   */
+  public static final String UNENFORCED_SUFFIX = "-unenforced";
+
   private static final Set<PosixFilePermission> OWNER_ONLY_DIRECTORY =
       PosixFilePermissions.fromString("rwx------");
+  /** The mode a storage file is created with (SL201). */
+  private static final Set<PosixFilePermission> OWNER_ONLY_FILE =
+      PosixFilePermissions.fromString("rw-------");
+  /**
+   * SL202: the directories whose missing owner-only protection was reported already, so that one
+   * open, and every later one in the process, reports a directory once.
+   */
+  private static final Set<String> REPORTED_UNENFORCED = ConcurrentHashMap.newKeySet();
   /** Everything beyond the owner's bits. */
   private static final Set<PosixFilePermission> GROUP_OR_OTHERS = EnumSet.of(
       PosixFilePermission.GROUP_READ, PosixFilePermission.GROUP_WRITE,
@@ -149,10 +228,28 @@ public final class StorageTreeHardening {
   private static final String LOCK_FILE_NAME = StorageDirectoryLock.LOCK_FILE_NAME;
   /** The attribute of the {@code unix} view that counts the hard links of a file. */
   private static final String LINK_COUNT_ATTRIBUTE = "unix:nlink";
+  /**
+   * SL203: the most symbolic links the resolution of a configured path follows - the limit of
+   * Linux; the path itself was resolved by the operating system before, so a loop fails there.
+   */
+  static final int MAX_LINK_HOPS = 40;
+  /** A path element that names the directory it is in. */
+  private static final String CURRENT_DIRECTORY = ".";
+  /** A path element that names the parent of the directory it is in. */
+  private static final String PARENT_DIRECTORY = "..";
+  /** SL203: the role of a directory the configured path is looked up in, for the message. */
+  private static final String RESOLVED_THROUGH_ROLE =
+      "a directory the configured path of the storage directory is resolved through";
 
   /** What to do about a directory that is not owner-only or does not belong to the process. */
   private static final String DIRECTORY_REMEDY = "Hand the directory to the user the process"
       + " runs as and restrict it to 0700, or choose another directory.";
+  /** What to do about a directory on the path that another user can replace (SL203). */
+  private static final String PATH_REMEDY = "Keep the storage below directories that only the"
+      + " user the process runs as or root can change, and configure its real path.";
+  /** What to do about a directory whose owner-only access cannot be enforced (SL202). */
+  private static final String UNENFORCED_REMEDY = "Restrict the ACL of the directory to the"
+      + " service account, or choose a directory on a filesystem with POSIX permissions.";
   /** What to do about a storage whose content cannot be trusted (SB84). */
   private static final String CONTENT_REMEDY = "Verify the content, hand it to the user the"
       + " process runs as, restrict the directory and its storage files to their owner yourself"
@@ -171,6 +268,14 @@ public final class StorageTreeHardening {
     static Problem ofContent(String text) {
       return new Problem(text, CONTENT_REMEDY);
     }
+
+    static Problem ofPath(String text) {
+      return new Problem(text, PATH_REMEDY);
+    }
+
+    static Problem ofUnenforced(String text) {
+      return new Problem(text, UNENFORCED_REMEDY);
+    }
   }
 
   private StorageTreeHardening() {
@@ -183,8 +288,10 @@ public final class StorageTreeHardening {
    * owner-only, and an existing one that belongs to the process user is restricted
    * (JS-SEC-136). Best-effort: a directory that cannot be restricted — it belongs to another
    * user, or the filesystem refuses — is reported with a warning and never blocks the open;
-   * callers that must not open such a directory use {@link #requireOwnerOnly}. A no-op on
-   * non-POSIX filesystems (which rely on directory ACLs instead).
+   * callers that must not open such a directory use {@link #requireOwnerOnly}. On a filesystem
+   * without POSIX attributes (SL202, since 00.87.00) a directory it creates gets an owner-only
+   * ACL where the filesystem has ACLs, and a directory whose owner-only access cannot be
+   * established is reported with the code {@code logPrefix}{@value #UNENFORCED_SUFFIX}.
    *
    * @param dir             storage directory to harden; created if missing
    * @param logPrefix       stable log/audit code prefix for the warning
@@ -195,7 +302,7 @@ public final class StorageTreeHardening {
    */
   public static void hardenOwnerOnly(Path dir, String logPrefix, String storeDescription) {
     Optional<Problem> problem =
-        restrict(dir, logPrefix, StorageTreeHardening::processUser, false);
+        restrict(dir, logPrefix, storeDescription, StorageTreeHardening::processUser, false);
     if (problem.isPresent()) {
       HasLogger.staticLogger().warn("{}: {}; {}", logPrefix, problem.get().text(),
           storeDescription);
@@ -212,8 +319,11 @@ public final class StorageTreeHardening {
    * others may write and reach through the directories above it. Such a directory is refused
    * before its permissions are changed. The files Eclipse Store already keeps in the directory are
    * restricted as well ({@link #restrictStorageFiles}); one that cannot be restricted stops the
-   * open. A no-op on non-POSIX filesystems, where owner and permissions cannot be checked
-   * (JS-SEC-016).
+   * open. On a filesystem without POSIX attributes (JS-SEC-016) permissions cannot be set; there
+   * a symbolic link, a path that is not a directory and, where the owner can be read, a
+   * directory of another user are refused, and a directory whose owner-only access cannot be
+   * established is reported - or refused, with {@value #STRICT_PERMISSIONS_PROPERTY} set
+   * (SL202, since 00.87.00).
    *
    * @param dir              storage directory; created owner-only if missing
    * @param logPrefix        stable code that starts the exception message and the log lines
@@ -230,23 +340,30 @@ public final class StorageTreeHardening {
   }
 
   /**
-   * {@link #requireOwnerOnly}, returning the real path of the directory it checked: the
-   * configured path resolved once, after the checks (JS-SEC-136, CWE-367). A caller that opens
-   * the storage at the returned path opens the directory that was checked, even if a link
-   * above it is changed afterwards. Refuses a {@code dir} that is a symbolic link; reports a
-   * directory above it that another user can replace. Refuses, like
-   * {@link #requireOwnerOnly}, a directory whose content cannot be trusted (SB84): group or
-   * others could write it and it already holds a storage, or a storage entry in it is a
-   * symbolic link, belongs to another user, has more than one hard link, can be written and
-   * reached by group or others, or cannot be restricted to its owner. On a non-POSIX
-   * filesystem the path is returned as it is.
+   * {@link #requireOwnerOnly}, returning the real path of the directory it checked
+   * (JS-SEC-136, CWE-367). The configured path is checked for a symbolic link at its last
+   * element and for its owner, then resolved once; owner, type, permissions and content are
+   * judged on the real directory, and every change is made there (SL203, since 00.87.00). A
+   * caller that opens the storage at the returned path opens the directory that was checked,
+   * even if a link above it is changed afterwards. Refuses a {@code dir} that is a symbolic
+   * link; reports a directory above the real directory, or one the configured path is resolved
+   * through - the holder of a symbolic link, also of a link inside the target of another link -
+   * that another user can replace, and refuses it with
+   * {@value #STRICT_PERMISSIONS_PROPERTY} set. Refuses, like {@link #requireOwnerOnly}, a
+   * directory whose content cannot be trusted (SB84): group or others could write it and it
+   * already holds a storage, or a storage entry in it is a symbolic link, belongs to another
+   * user, has more than one hard link, can be written and reached by group or others, or
+   * cannot be restricted to its owner. On a filesystem without POSIX attributes the checks of
+   * {@link #requireOwnerOnly} for such a filesystem apply, and the real path is returned
+   * (SL202).
    *
    * @param dir              storage directory; created owner-only if missing
    * @param logPrefix        stable code that starts the exception message and the log lines
    * @param storeDescription short human phrase naming what the store holds
    * @return the real path of the checked directory
    * @throws IllegalStateException when the directory cannot be made owner-only, is a
-   *                               symbolic link, or its content cannot be trusted (SB84); since
+   *                               symbolic link, belongs to another user once resolved, or its
+   *                               content cannot be trusted (SB84); since
    *                               00.85.00 (RF04) {@code persistence/storage-pair-backup-incomplete}
    *                               when it holds the marker of an unfinished storage-pair backup
    *                               ({@code .jcustos-backup-in-progress}), before anything is changed
@@ -261,11 +378,15 @@ public final class StorageTreeHardening {
   static Path requireOwnerOnly(Path dir, String logPrefix, String storeDescription,
                                Function<Path, Optional<UserPrincipal>> whoAmI) {
     requireNoUnfinishedPairBackup(dir);
-    Optional<Problem> problem = restrict(dir, logPrefix, whoAmI, true);
+    // SL203 (CWE-367): the configured path is checked for a link and its owner without changing
+    // anything that exists, then resolved once; everything below judges and changes the real
+    // directory, so that a link swapped in between cannot hand over a directory nobody checked
+    Path real = requireOwnedDirectory(dir, logPrefix, storeDescription, whoAmI);
+    requireNoUnfinishedPairBackup(real);
+    Optional<Problem> problem = restrict(real, logPrefix, storeDescription, whoAmI, true);
     if (problem.isPresent()) {
       throw refusal(logPrefix, problem.get(), storeDescription);
     }
-    Path real = realPath(dir, logPrefix, storeDescription);
     if (isPosix(real)) {
       // SB84 (CWE-283): once more, now that only the owner can add anything - an entry slipped
       // in before the directory was restricted is caught here
@@ -302,20 +423,39 @@ public final class StorageTreeHardening {
     }
   }
 
-  /** Resolves {@code dir} once and verifies the directories above the result. */
-  private static Path realPath(Path dir, String logPrefix, String storeDescription) {
-    if (!isPosix(dir)) {
-      return dir;
-    }
+  /**
+   * Resolves {@code dir} once and verifies the directories above the result and the directories
+   * the configured path is resolved through, link by link (SL203). A directory that another user
+   * can replace is reported, or refused with {@value #STRICT_PERMISSIONS_PROPERTY} set. On a
+   * filesystem without POSIX attributes the path is resolved all the same (SL202).
+   */
+  private static Path realPath(Path dir, String logPrefix, String storeDescription,
+                               Function<Path, Optional<UserPrincipal>> whoAmI) {
+    Path real;
     try {
-      Path real = dir.toRealPath();
-      processUser(real).flatMap(self -> ancestorProblem(real, self)).ifPresent(problem ->
-          HasLogger.staticLogger().warn("{}: {}; {}", logPrefix, problem, storeDescription));
-      return real;
+      real = dir.toRealPath();
     } catch (IOException | RuntimeException unresolvable) {
       throw new IllegalStateException(logPrefix + ": could not resolve " + dir + ": "
           + unresolvable + "; " + storeDescription, unresolvable);
     }
+    if (!isPosix(real)) {
+      return real;
+    }
+    // SL203: the seam names the principal for the ancestor checks as well
+    Optional<UserPrincipal> self = whoAmI.apply(real);
+    if (self.isEmpty()) {
+      return real; // the owner checks of the caller refuse the directory
+    }
+    List<String> problems = new ArrayList<>();
+    ancestorProblem(real, self.get()).ifPresent(problems::add);
+    configuredChainProblem(dir, self.get()).ifPresent(problems::add);
+    for (String problem : problems) {
+      if (strictPermissions()) {
+        throw refusal(logPrefix, Problem.ofPath(problem), storeDescription);
+      }
+      HasLogger.staticLogger().warn("{}: {}; {}", logPrefix, problem, storeDescription);
+    }
+    return real;
   }
 
   /**
@@ -331,28 +471,138 @@ public final class StorageTreeHardening {
       return Optional.empty();
     }
     for (Path ancestor = real.getParent(); ancestor != null; ancestor = ancestor.getParent()) {
-      try {
-        Map<String, Object> unix =
-            Files.readAttributes(ancestor, "unix:mode,uid", LinkOption.NOFOLLOW_LINKS);
-        int mode = (Integer) unix.get("mode");
-        int uid = (Integer) unix.get("uid");
-        boolean sticky = (mode & STICKY_BIT) != 0;
-        if ((mode & GROUP_OR_OTHERS_WRITE) != 0 && !sticky) {
-          return Optional.of(ancestor + ", a directory above the storage directory, can be written"
-              + " by group or others (mode " + Integer.toOctalString(mode & MODE_BITS) + "),"
-              + " who can replace the storage directory");
-        }
-        UserPrincipal owner = Files.getOwner(ancestor, LinkOption.NOFOLLOW_LINKS);
-        if (uid != SUPERUSER_UID && !owner.equals(self)) {
-          return Optional.of(ancestor + ", a directory above the storage directory, belongs to '"
-              + owner.getName() + "', who can replace the storage directory");
-        }
-      } catch (IOException | RuntimeException unreadable) {
-        return Optional.of("could not verify " + ancestor + ", a directory above the storage"
-            + " directory: " + unreadable);
+      Optional<String> problem = replaceableDirectoryProblem(ancestor, self,
+          "a directory above the storage directory", "replace the storage directory",
+          LinkOption.NOFOLLOW_LINKS);
+      if (problem.isPresent()) {
+        return problem;
       }
     }
     return Optional.empty();
+  }
+
+  /**
+   * SL203 (CWE-367, CWE-59): the first directory that the configured path {@code dir} is
+   * resolved through, off the real path, and that someone else than {@code self} or the
+   * superuser can rename or replace entries in - the rule of {@link #ancestorProblem}. Such a
+   * directory escapes {@link #ancestorProblem}: whoever can write it replaces the entry the
+   * resolution looks up in it - a symbolic link, or a directory that a later {@code ".."} leaves
+   * again - and points the storage elsewhere before the next start.
+   *
+   * <p>The configured path is resolved the way the operating system resolves it, one element at
+   * a time and without normalising it first: a symbolic link is read
+   * ({@link Files#readSymbolicLink}) and its target - relative to the directory that holds the
+   * link, or absolute - takes its place, so that a link reached inside the target of another
+   * link is followed and its holder verified as well, and a {@code ".."} leaves the directory the
+   * resolution has reached, not the lexical parent. Every directory a name is looked up in is
+   * verified, unless it lies on the real path, which {@link #ancestorProblem} verifies. At most
+   * {@value #MAX_LINK_HOPS} links are followed. A filesystem without the {@code unix} attribute
+   * view is not checked. Nothing is changed.
+   *
+   * @param dir  the configured storage directory
+   * @param self the principal the directories may belong to besides the superuser
+   * @return what is wrong, as a phrase for a message; empty when nobody else can re-point the
+   *     path
+   * @since 00.87.00
+   */
+  static Optional<String> configuredChainProblem(Path dir, UserPrincipal self) {
+    if (!dir.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+      return Optional.empty();
+    }
+    Path absolute = dir.toAbsolutePath();
+    Deque<Path> pending = new ArrayDeque<>();
+    absolute.forEach(pending::addLast);
+    Path current = absolute.getRoot();
+    // the directories a name is looked up in, in the order of the resolution, with their role
+    Map<Path, String> lookedUpIn = new LinkedHashMap<>();
+    int hops = 0;
+    try {
+      while (!pending.isEmpty()) {
+        String name = pending.removeFirst().toString();
+        if (name.isEmpty() || CURRENT_DIRECTORY.equals(name)) {
+          continue;
+        }
+        if (PARENT_DIRECTORY.equals(name)) {
+          // current holds no link (each one is replaced by its target), so its parent is the
+          // directory the operating system reaches
+          Path parent = current.getParent();
+          current = parent == null ? current : parent;
+          continue;
+        }
+        Path element = current.resolve(name);
+        if (!Files.isSymbolicLink(element)) {
+          lookedUpIn.putIfAbsent(current, RESOLVED_THROUGH_ROLE);
+          current = element;
+          continue;
+        }
+        if (++hops > MAX_LINK_HOPS) {
+          return Optional.of("the configured path " + dir + " of the storage directory passes"
+              + " more than " + MAX_LINK_HOPS + " symbolic links");
+        }
+        String holderRole = "the directory that holds the symbolic link " + element
+            + " on the configured path of the storage directory";
+        lookedUpIn.merge(current, holderRole,
+            (known, link) -> RESOLVED_THROUGH_ROLE.equals(known) ? link : known);
+        Path target = Files.readSymbolicLink(element);
+        List<Path> names = new ArrayList<>();
+        target.forEach(names::add);
+        for (int index = names.size() - 1; index >= 0; index--) {
+          pending.addFirst(names.get(index));
+        }
+        if (target.isAbsolute()) {
+          current = target.getRoot();
+        }
+      }
+    } catch (IOException | RuntimeException unresolvable) {
+      return Optional.of("could not resolve the configured path " + dir + " of the storage"
+          + " directory: " + unresolvable);
+    }
+    Path resolved = current;
+    for (Map.Entry<Path, String> directory : lookedUpIn.entrySet()) {
+      if (resolved.startsWith(directory.getKey())) {
+        continue; // on the real path: the rule of ancestorProblem
+      }
+      Optional<String> problem = replaceableDirectoryProblem(directory.getKey(), self,
+          directory.getValue(), "point the storage elsewhere", LinkOption.NOFOLLOW_LINKS);
+      if (problem.isPresent()) {
+        return problem;
+      }
+    }
+    return Optional.empty();
+  }
+
+  /**
+   * JS-SEC-136, SL203: whether someone else than {@code self} or the superuser can rename or
+   * replace entries in {@code directory} - it belongs to another user, or group or others may
+   * write it without the sticky bit.
+   *
+   * @param role    what the directory is, for the message
+   * @param threat  what the other user can do, for the message
+   * @param options how the directory is read
+   * @return what is wrong, as a phrase for a message; empty when only {@code self} or the
+   *     superuser can change it
+   */
+  private static Optional<String> replaceableDirectoryProblem(Path directory, UserPrincipal self,
+                                                              String role, String threat,
+                                                              LinkOption... options) {
+    try {
+      Map<String, Object> unix = Files.readAttributes(directory, "unix:mode,uid", options);
+      int mode = (Integer) unix.get("mode");
+      int uid = (Integer) unix.get("uid");
+      boolean sticky = (mode & STICKY_BIT) != 0;
+      if ((mode & GROUP_OR_OTHERS_WRITE) != 0 && !sticky) {
+        return Optional.of(directory + ", " + role + ", can be written by group or others (mode "
+            + Integer.toOctalString(mode & MODE_BITS) + "), who can " + threat);
+      }
+      UserPrincipal owner = Files.getOwner(directory, options);
+      if (uid != SUPERUSER_UID && !owner.equals(self)) {
+        return Optional.of(directory + ", " + role + ", belongs to '" + owner.getName()
+            + "', who can " + threat);
+      }
+      return Optional.empty();
+    } catch (IOException | RuntimeException unreadable) {
+      return Optional.of("could not verify " + directory + ", " + role + ": " + unreadable);
+    }
   }
 
   /**
@@ -442,18 +692,19 @@ public final class StorageTreeHardening {
    *                              directory whose content cannot be trusted (SB84): group or
    *                              others could write it and it already holds a storage, or a
    *                              storage entry in it fails {@link #storageEntriesProblem}
-   * @return empty when {@code dir} is owner-only now (or the filesystem has no POSIX
-   *     attributes); otherwise what is wrong with it
+   * @return empty when {@code dir} is owner-only now - or, on a filesystem without POSIX
+   *     attributes, when it passed the checks made there and its missing owner-only protection
+   *     was at most reported (SL202); otherwise what is wrong with it
    */
-  private static Optional<Problem> restrict(Path dir, String logPrefix,
+  private static Optional<Problem> restrict(Path dir, String logPrefix, String storeDescription,
                                            Function<Path, Optional<UserPrincipal>> whoAmI,
                                            boolean refuseOpenWithContent) {
     if (!isPosix(dir)) {
-      return Optional.empty();
+      return restrictWithoutPosix(dir, logPrefix, storeDescription, whoAmI);
     }
     try {
       if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
-        Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY));
+        createOwnerOnlyDirectory(dir);
       }
       PosixFileAttributes attributes =
           Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -768,8 +1019,11 @@ public final class StorageTreeHardening {
    * belong to the principal {@code whoAmI} names; a missing one is created owner-only. Its
    * permissions and its entries are left as they are, so that a backup target that already
    * holds something can be refused untouched. The result is the real path, resolved once after
-   * the checks; everything that follows works on it, never on the configured path again. On a
-   * non-POSIX filesystem the path is returned as it is.
+   * the checks; everything that follows works on it, never on the configured path again. The
+   * directories above the real path and those the configured path is resolved through, link by
+   * link, are verified ({@link #ancestorProblem}, {@link #configuredChainProblem}). On a filesystem
+   * without POSIX attributes the link, type and owner checks of such a filesystem apply and the
+   * real path is returned (SL202).
    *
    * @param dir              directory to check; created owner-only if missing
    * @param logPrefix        stable code that starts the exception message and the log lines
@@ -781,23 +1035,23 @@ public final class StorageTreeHardening {
    */
   static Path requireOwnedDirectory(Path dir, String logPrefix, String storeDescription,
                                     Function<Path, Optional<UserPrincipal>> whoAmI) {
-    if (!isPosix(dir)) {
-      return dir;
-    }
     Optional<String> problem;
     try {
       if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
-        Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY));
+        createOwnerOnlyDirectory(dir);
       }
-      problem = ownershipProblem(dir,
-          Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS), whoAmI);
+      problem = isPosix(dir)
+          ? ownershipProblem(dir,
+              Files.readAttributes(dir, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS),
+              whoAmI)
+          : ownershipProblemWithoutPosix(dir, whoAmI);
     } catch (IOException | RuntimeException inspectFailure) {
       problem = Optional.of("could not inspect " + dir + ": " + inspectFailure);
     }
     if (problem.isPresent()) {
       throw refusal(logPrefix, Problem.ofDirectory(problem.get()), storeDescription);
     }
-    return realPath(dir, logPrefix, storeDescription);
+    return realPath(dir, logPrefix, storeDescription, whoAmI);
   }
 
   /**
@@ -808,7 +1062,7 @@ public final class StorageTreeHardening {
    */
   static void restrictOwnedDirectory(Path real, String logPrefix, String storeDescription,
                                      Function<Path, Optional<UserPrincipal>> whoAmI) {
-    Optional<Problem> problem = restrict(real, logPrefix, whoAmI, false);
+    Optional<Problem> problem = restrict(real, logPrefix, storeDescription, whoAmI, false);
     if (problem.isPresent()) {
       throw refusal(logPrefix, problem.get(), storeDescription);
     }
@@ -817,16 +1071,21 @@ public final class StorageTreeHardening {
   /**
    * SB57 (CWE-367): verifies, without changing anything, that {@code real} is still a directory
    * of the principal {@code whoAmI} names, not a symbolic link, and without rights for group or
-   * others - the check after something was written into it. A no-op on non-POSIX filesystems.
+   * others - the check after something was written into it. On a filesystem without POSIX
+   * attributes only link, type and owner are verified (SL202).
    *
    * @throws IllegalStateException when the directory is no longer owner-only
    */
   static void requireStillOwnerOnly(Path real, String logPrefix, String storeDescription,
                                     Function<Path, Optional<UserPrincipal>> whoAmI) {
+    Optional<String> problem;
     if (!isPosix(real)) {
+      problem = ownershipProblemWithoutPosix(real, whoAmI);
+      if (problem.isPresent()) {
+        throw refusal(logPrefix, Problem.ofDirectory(problem.get()), storeDescription);
+      }
       return;
     }
-    Optional<String> problem;
     try {
       PosixFileAttributes attributes =
           Files.readAttributes(real, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -852,6 +1111,251 @@ public final class StorageTreeHardening {
 
   private static boolean isPosix(Path path) {
     return path.getFileSystem().supportedFileAttributeViews().contains("posix");
+  }
+
+  /** SL202, SL203: whether {@value #STRICT_PERMISSIONS_PROPERTY} is set to {@code true}. */
+  static boolean strictPermissions() {
+    return Boolean.getBoolean(STRICT_PERMISSIONS_PROPERTY);
+  }
+
+  /**
+   * Creates {@code dir} and any missing parent: owner-only ({@code 0700}) on POSIX; elsewhere
+   * the new directory gets an ACL that allows its owner only, where the filesystem has ACLs
+   * (SL202). The ACL entry is inherited by the files and directories created in it.
+   */
+  private static void createOwnerOnlyDirectory(Path dir) throws IOException {
+    if (isPosix(dir)) {
+      Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY));
+      return;
+    }
+    Files.createDirectories(dir);
+    AclFileAttributeView acl =
+        Files.getFileAttributeView(dir, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+    if (acl == null) {
+      return; // reported by the caller: owner-only access cannot be enforced here
+    }
+    UserPrincipal owner = acl.getOwner();
+    acl.setAcl(List.of(AclEntry.newBuilder()
+        .setType(AclEntryType.ALLOW)
+        .setPrincipal(owner)
+        .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+        .setFlags(AclEntryFlag.FILE_INHERIT, AclEntryFlag.DIRECTORY_INHERIT)
+        .build()));
+  }
+
+  /**
+   * SL202 (CWE-276, CWE-778): the hardening of {@code dir} on a filesystem without POSIX
+   * attributes. A missing directory is created ({@link #createOwnerOnlyDirectory}); a symbolic
+   * link, a path that is not a directory and a directory of another user are refused
+   * ({@link #ownershipProblemWithoutPosix}). Whether the directory is owner-only is judged by
+   * its ACL ({@link #aclProblem}); when it is not, or there is no ACL, the missing protection
+   * is reported with {@code logPrefix}{@value #UNENFORCED_SUFFIX} once per directory, or
+   * refused with {@value #STRICT_PERMISSIONS_PROPERTY} set.
+   */
+  private static Optional<Problem> restrictWithoutPosix(Path dir, String logPrefix,
+      String storeDescription, Function<Path, Optional<UserPrincipal>> whoAmI) {
+    try {
+      if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+        createOwnerOnlyDirectory(dir);
+      }
+      Optional<String> notOwned = ownershipProblemWithoutPosix(dir, whoAmI);
+      if (notOwned.isPresent()) {
+        return notOwned.map(Problem::ofDirectory);
+      }
+      Optional<String> unenforced = aclProblem(dir);
+      if (unenforced.isEmpty()) {
+        return Optional.empty();
+      }
+      String text = "owner-only permissions cannot be enforced for " + dir + " on this"
+          + " filesystem: " + unenforced.get();
+      if (strictPermissions()) {
+        return Optional.of(Problem.ofUnenforced(text));
+      }
+      reportUnenforced(dir, logPrefix, text, storeDescription);
+      return Optional.empty();
+    } catch (IOException | RuntimeException hardenFailure) {
+      return Optional.of(Problem.ofDirectory(
+          "could not restrict " + dir + " to its owner: " + hardenFailure));
+    }
+  }
+
+  /**
+   * SL202: warns once per directory and process that owner-only access cannot be enforced for
+   * {@code dir}.
+   */
+  private static void reportUnenforced(Path dir, String logPrefix, String text,
+                                       String storeDescription) {
+    if (REPORTED_UNENFORCED.add(dir.toAbsolutePath().normalize().toUri().toString())) {
+      HasLogger.staticLogger().warn("{}{}: {}; restrict its ACL to the service account; {}",
+          logPrefix, UNENFORCED_SUFFIX, text, storeDescription);
+    }
+  }
+
+  /**
+   * SL202 (CWE-59, CWE-283): link, type and owner of {@code dir} on a filesystem without POSIX
+   * attributes, read without following a link. The owner is compared only where the filesystem
+   * offers the {@code owner} view. It has to be the principal {@code whoAmI} names, or the owner
+   * that a file created by this process gets ({@link #probeOwner}): on Windows, what an
+   * administrator creates often belongs to the group of the administrators rather than to the
+   * account. Nothing is created in {@code dir}, so that a backup target of another account is
+   * refused untouched (SB57).
+   *
+   * @return what is wrong, as a phrase for a message; empty when the directory may be used
+   */
+  static Optional<String> ownershipProblemWithoutPosix(Path dir,
+      Function<Path, Optional<UserPrincipal>> whoAmI) {
+    try {
+      BasicFileAttributes attributes =
+          Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (attributes.isSymbolicLink()) {
+        return Optional.of(dir + " is a symbolic link; the storage would open whatever it points"
+            + " to when it starts, not what was checked - configure the directory it points to");
+      }
+      if (!attributes.isDirectory()) {
+        return Optional.of(dir + " is not a directory");
+      }
+      if (!dir.getFileSystem().supportedFileAttributeViews().contains("owner")) {
+        return Optional.empty();
+      }
+      UserPrincipal owner = Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS);
+      if (whoAmI.apply(dir).filter(owner::equals).isPresent()
+          || probeOwner(dir).filter(owner::equals).isPresent()) {
+        return Optional.empty();
+      }
+      return Optional.of(dir + " belongs to '" + owner.getName() + "', not to the user this"
+          + " process runs as");
+    } catch (IOException | RuntimeException inspectFailure) {
+      return Optional.of("could not inspect " + dir + ": " + inspectFailure);
+    }
+  }
+
+  /**
+   * SL202: why {@code dir} is not owner-only by its ACL - the filesystem has no ACLs, or an
+   * entry allows access to another principal than the owner.
+   *
+   * @return the reason, as a phrase for a message; empty when only the owner is allowed access
+   */
+  private static Optional<String> aclProblem(Path dir) throws IOException {
+    AclFileAttributeView view =
+        Files.getFileAttributeView(dir, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+    if (view == null) {
+      return Optional.of("it has neither POSIX permissions nor an ACL");
+    }
+    UserPrincipal owner = view.getOwner();
+    List<String> others = view.getAcl().stream()
+        .filter(entry -> entry.type() == AclEntryType.ALLOW)
+        .map(AclEntry::principal)
+        .filter(principal -> !principal.equals(owner))
+        .map(UserPrincipal::getName)
+        .distinct()
+        .toList();
+    return others.isEmpty()
+        ? Optional.empty()
+        : Optional.of("its ACL allows access to " + String.join(", ", others));
+  }
+
+  /**
+   * SL202: the owner of a file this process creates, probed in the temporary directory of the
+   * process ({@code java.io.tmpdir}) - never in {@code dir}, whose owner is in question and which
+   * may belong to another account. The owner of a new file follows the process, not the
+   * directory, so the probe there answers for {@code dir} as well. Empty when {@code dir} is not
+   * on the default filesystem, whose principals the probe could not be compared with, or when no
+   * probe can be created; the caller then refuses the directory.
+   */
+  private static Optional<UserPrincipal> probeOwner(Path dir) {
+    if (dir.getFileSystem() != FileSystems.getDefault()) {
+      return Optional.empty();
+    }
+    Path probe = null;
+    try {
+      probe = Files.createTempFile(".storage-owner-", ".probe");
+      return Optional.of(Files.getOwner(probe, LinkOption.NOFOLLOW_LINKS));
+    } catch (IOException | RuntimeException probeFailed) {
+      return Optional.empty();
+    } finally {
+      if (probe != null) {
+        try {
+          Files.deleteIfExists(probe);
+        } catch (IOException ignored) {
+          // best effort — an empty probe file carries nothing
+        }
+      }
+    }
+  }
+
+  /**
+   * SL201 (CWE-276, CWE-732): starts Eclipse Store at {@code checkedDirectory} - the real path
+   * {@link #requireOwnerOnlyDirectory} returned - so that every data and transaction file is
+   * restricted to its owner before the first byte is written into it, including the files
+   * Eclipse Store creates while it runs: a new data file at about 8 MB, the target of a
+   * housekeeping transfer. A file that does not exist yet is created owner-only. A file that
+   * cannot be restricted is not written into; the write fails and Eclipse Store stops the
+   * storage. Right after the start, what the start created - the channel directories, the
+   * transaction log, the type dictionary - is restricted as well ({@link #restrictStorageFiles});
+   * when that fails, the storage is shut down again and the start is refused. Apart from the
+   * writer the storage is started exactly as {@code EmbeddedStorage.start(checkedDirectory)}
+   * starts it. On a filesystem without POSIX attributes the files are written unchanged: they
+   * inherit the ACL of the directory (SL202).
+   *
+   * @param checkedDirectory the checked real storage directory
+   * @param logPrefix        stable code that starts the message of a refused write or start
+   * @return the started storage manager
+   * @throws IllegalStateException when what the start created cannot be restricted to its
+   *                               owner; the storage is shut down then
+   * @since 00.87.00
+   */
+  public static EmbeddedStorageManager startOwnerOnly(Path checkedDirectory, String logPrefix) {
+    EmbeddedStorageFoundation<?> foundation = EmbeddedStorage.Foundation(checkedDirectory);
+    if (isPosix(checkedDirectory)) {
+      foundation.setWriterProvider(
+          OwnerOnlyStorageFileWriter.provider(foundation.getWriterProvider(), logPrefix));
+    }
+    EmbeddedStorageManager manager = foundation.start();
+    try {
+      // what the start has just created carries the process umask; take the open rights away
+      restrictStorageFiles(checkedDirectory, logPrefix, true);
+    } catch (RuntimeException restrictFailure) {
+      try {
+        manager.shutdown();
+      } catch (RuntimeException secondary) {
+        restrictFailure.addSuppressed(secondary);
+      }
+      throw restrictFailure;
+    }
+    return manager;
+  }
+
+  /**
+   * SL201: restricts one storage file to its owner before Eclipse Store writes into it; a file
+   * that does not exist yet is created owner-only. A no-op on a filesystem without POSIX
+   * attributes.
+   *
+   * @throws IllegalStateException when the file is a symbolic link or cannot be restricted
+   */
+  static void restrictStorageFile(Path file, String logPrefix) {
+    if (!isPosix(file)) {
+      return;
+    }
+    List<String> failures = new ArrayList<>();
+    try {
+      try {
+        Files.createFile(file, PosixFilePermissions.asFileAttribute(OWNER_ONLY_FILE));
+      } catch (FileAlreadyExistsException exists) {
+        // the usual case: Eclipse Store has just created it with the process umask
+      }
+      if (Files.isSymbolicLink(file)) {
+        failures.add(file + " is a symbolic link");
+      } else {
+        dropGroupAndOthers(file, failures);
+      }
+    } catch (IOException | RuntimeException restrictFailure) {
+      failures.add("could not restrict " + file + " to its owner: " + restrictFailure);
+    }
+    if (!failures.isEmpty()) {
+      throw new IllegalStateException(logPrefix + ": " + String.join("; ", failures)
+          + "; nothing was written into it. Hand the storage files to the user the process runs"
+          + " as and restrict them to their owner, or choose another directory.");
+    }
   }
 
   /**

@@ -16,6 +16,12 @@
  */
 package eu.jsentinel.jcustos.persistence.eclipsestore;
 
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
+import eu.jsentinel.jcustos.logout.SubjectId;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionRecord;
+import eu.jsentinel.jcustos.session.SessionStatus;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 import org.eclipse.store.storage.exceptions.StorageExceptionBackupFullBackupTargetNotEmpty;
@@ -26,10 +32,13 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -482,5 +491,124 @@ class EclipseStoreStorageExposureTest {
     try (EclipseStoreJCustosStorage reopened = EclipseStoreJCustosStorage.openAt(directory)) {
       assertTrue(reopened.sessionStore().findAll().isEmpty());
     }
+  }
+
+  // ── files created while the storage runs (SL201, CWE-276, CWE-732) ──
+
+  /** A session id this long makes about 140 saves fill a data file of Eclipse Store (8 MB). */
+  private static final String PADDING = "x".repeat(64 * 1024);
+  /** Upper bound of the saves; far beyond what two data files need. */
+  private static final int MAX_WRITES = 2_000;
+
+  /**
+   * Whether the umask of this process leaves rights for group or others on a new file: a probe
+   * file is created without any mode and read back. The test does not set the umask itself.
+   */
+  private boolean umaskLeavesOpenModes() throws IOException {
+    Path probe = Files.createFile(base.resolve("umask-probe"));
+    try {
+      return openBeyondOwner(probe);
+    } finally {
+      Files.delete(probe);
+    }
+  }
+
+  private static long dataFiles(Path storageDirectory) throws IOException {
+    try (Stream<Path> files = Files.list(storageDirectory.resolve("channel_0"))) {
+      return files.filter(file -> {
+        String name = file.getFileName().toString();
+        return name.startsWith("channel_0_") && name.endsWith(".dat");
+      }).count();
+    }
+  }
+
+  /** Like {@link #assertOwnerOnlyTree}, but passes over an entry the housekeeping removes meanwhile. */
+  private static void assertOwnerOnlyWhileRunning(Path directory) throws IOException {
+    for (Path entry : everythingBelow(directory)) {
+      Set<PosixFilePermission> permissions;
+      try {
+        permissions = Files.getPosixFilePermissions(entry);
+      } catch (NoSuchFileException vanished) {
+        continue;
+      }
+      assertFalse(permissions.stream().anyMatch(p -> p.name().startsWith("GROUP_")
+              || p.name().startsWith("OTHERS_")),
+          entry + " is accessible beyond its owner while the storage runs: "
+              + PosixFilePermissions.toString(permissions));
+    }
+  }
+
+  private static SessionRecord paddedSession(int index) {
+    Instant now = Instant.parse("2026-12-27T10:00:00Z");
+    return new SessionRecord(new SessionId("SYNTHETIC-" + index + "-" + PADDING),
+        new SubjectId("alice"), TenantId.DEFAULT, now, now, JCustosVersion.INITIAL,
+        SessionStatus.ACTIVE);
+  }
+
+  @Test
+  @DisplayName("SL201: a data file Eclipse Store creates while the security store runs is owner-only, before and after close")
+  void dataFilesCreatedWhileRunningAreOwnerOnly() throws IOException {
+    assumePosix();
+    assumeTrue(umaskLeavesOpenModes(),
+        "the umask of this process already keeps group and others out of new files");
+    Path store = base.resolve("growing");
+    try (EclipseStoreJCustosStorage storage = EclipseStoreJCustosStorage.openAt(store)) {
+      int written = 0;
+      while (dataFiles(store) < 2 && written < MAX_WRITES) {
+        storage.sessionStore().save(paddedSession(written++));
+      }
+      assertTrue(dataFiles(store) >= 2, "sanity: Eclipse Store switched to a second data file");
+      assertOwnerOnlyWhileRunning(store);
+    }
+    assertOwnerOnlyTree(store);
+  }
+
+  @Test
+  @DisplayName("SL201: a data file of the app half of a storage pair is owner-only as well")
+  void appHalfDataFilesAreOwnerOnly() throws IOException {
+    assumePosix();
+    assumeTrue(umaskLeavesOpenModes(),
+        "the umask of this process already keeps group and others out of new files");
+    Path parent = base.resolve("pair-growing");
+    Path app = parent.resolve(StorageLayout.DEFAULT.appSubdir());
+    try (JCustosStoragePair pair = JCustosStorageFactory.openAt(parent)) {
+      List<byte[]> domain = new ArrayList<>();
+      pair.app().setRoot(domain);
+      pair.app().storeRoot();
+      for (int i = 0; dataFiles(app) < 2 && i < 40; i++) {
+        domain.add(new byte[1024 * 1024]); // synthetic domain data, 1 MB a write
+        pair.app().store(domain);
+      }
+      assertTrue(dataFiles(app) >= 2, "sanity: Eclipse Store switched to a second data file");
+      assertOwnerOnlyWhileRunning(app);
+      assertOwnerOnlyWhileRunning(parent.resolve(StorageLayout.DEFAULT.frameworkSubdir()));
+    }
+    assertOwnerOnlyTree(app);
+  }
+
+  @Test
+  @DisplayName("SL201: a storage started by startOwnerOnly keeps every file it writes owner-only")
+  void startOwnerOnlyRestrictsEveryWrittenFile() throws IOException {
+    assumePosix();
+    assumeTrue(umaskLeavesOpenModes(),
+        "the umask of this process already keeps group and others out of new files");
+    Path store = StorageTreeHardening.requireOwnerOnlyDirectory(base.resolve("plain"),
+        "persistence/storage-permissions", "the store");
+    EmbeddedStorageManager manager =
+        StorageTreeHardening.startOwnerOnly(store, "persistence/storage-permissions");
+    try {
+      List<byte[]> data = new ArrayList<>();
+      manager.setRoot(data);
+      manager.storeRoot();
+      for (int i = 0; dataFiles(store) < 2 && i < 40; i++) {
+        data.add(new byte[1024 * 1024]);
+        manager.store(data);
+      }
+      assertTrue(dataFiles(store) >= 2, "sanity: Eclipse Store switched to a second data file");
+      assertOwnerOnlyWhileRunning(store);
+    } finally {
+      manager.shutdown();
+    }
+    assertOwnerOnlyTree(store);
   }
 }

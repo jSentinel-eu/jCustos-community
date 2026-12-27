@@ -55,7 +55,6 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionStore;
 import eu.jsentinel.jcustos.util.CapacityBound;
 import org.eclipse.serializer.persistence.types.Storer;
-import org.eclipse.store.storage.embedded.types.EmbeddedStorage;
 import org.eclipse.store.storage.embedded.types.EmbeddedStorageManager;
 import org.eclipse.store.storage.exceptions.StorageExceptionBackupFullBackupTargetNotEmpty;
 import org.eclipse.store.storage.exceptions.StorageExceptionIoWriting;
@@ -501,20 +500,17 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
     StorageDirectoryLock directoryLock = StorageDirectoryLock.acquire(checked);
     EmbeddedStorageManager manager;
     try {
-      manager = EmbeddedStorage.start(checked);
+      // SL201 (CWE-276, CWE-732): every file Eclipse Store writes while it runs - a new data
+      // file at about 8 MB, the target of a housekeeping transfer - is owner-only before the
+      // first byte goes into it, not only what exists right after the start
+      manager = StorageTreeHardening.startOwnerOnly(checked, STORAGE_PERMISSIONS_CODE);
     } catch (RuntimeException | Error startFailure) {
       directoryLock.close();
       throw startFailure;
     }
-    StartedStorage started = new StartedStorage(manager, directoryLock);
-    try {
-      // what the start has just created carries the process umask; take the open rights away
-      StorageTreeHardening.restrictStorageFiles(checked, STORAGE_PERMISSIONS_CODE);
-    } catch (RuntimeException restrictFailure) {
-      started.abandon(restrictFailure);
-      throw restrictFailure;
-    }
-    return started;
+    // what the start has created is restricted by startOwnerOnly, which refuses the start when
+    // that fails
+    return new StartedStorage(manager, directoryLock);
   }
 
   // ── earlier layout ───────────────────────────────────────────────
@@ -932,6 +928,13 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * <p>SB58: the directory lock is released even when the shutdown throws,
    * so that a failed shutdown does not keep the directory blocked until the
    * process ends; the shutdown failure still reaches the caller.
+   *
+   * <p>SL201: after the shutdown and before the locks are released, the
+   * storage files of every locked directory are restricted to their owner
+   * once more ({@link StorageTreeHardening#restrictStorageFiles}) - the
+   * fallback for a file Eclipse Store created without writing through the
+   * storage writer. A file that cannot be restricted is reported with a
+   * warning; the next open refuses it.
    */
   @Override
   public void close() {
@@ -944,7 +947,12 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
       try {
         manager.shutdown();
       } finally {
-        directoryLocks.forEach(StorageDirectoryLock::close);
+        try {
+          storageDirectories().forEach(directory ->
+              StorageTreeHardening.restrictStorageFiles(directory, STORAGE_PERMISSIONS_CODE));
+        } finally {
+          directoryLocks.forEach(StorageDirectoryLock::close);
+        }
       }
     } finally {
       lock.writeLock().unlock();
@@ -978,9 +986,13 @@ public final class EclipseStoreJCustosStorage implements AutoCloseable, HasLogge
    * token hashes. On POSIX the target is therefore created owner-only
    * ({@code 0700}), an existing empty target is restricted to its owner, and
    * the exported directories and files lose every right for group and
-   * others. On a filesystem without POSIX attributes owner-only permissions
-   * cannot be enforced (JS-SEC-016) — export into a directory whose ACL is
-   * restricted.</p>
+   * others. On a filesystem without POSIX attributes the modes cannot be set
+   * (JS-SEC-016) — export into a directory whose ACL is restricted. Since
+   * 00.87.00 (SL202) a new target gets an owner-only ACL where the filesystem
+   * offers ACLs, and a target whose access cannot be limited to its owner is
+   * reported once with {@code persistence/backup-permissions-unenforced}, or
+   * refused when {@value StorageTreeHardening#STRICT_PERMISSIONS_PROPERTY} is
+   * {@code true}.</p>
    *
    * <p>SB57 (CWE-367, CWE-276, CWE-530): a target that is a symbolic link, is
    * not a directory or belongs to another user is always refused, whether it

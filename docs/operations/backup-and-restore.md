@@ -100,8 +100,14 @@ secrets as the live store:
   target that someone else can write lets that user swap the target; jCustos reports such an
   ancestor with a warning.
 
-On a filesystem without POSIX attributes (Windows) the owner-only rules cannot be enforced
-(JS-SEC-016); choose a target whose ACL admits only the service account.
+On a filesystem without POSIX attributes (Windows, exFAT, FAT, some CIFS mounts) the modes cannot
+be set (JS-SEC-016). Since 00.87.00 (SL202) the target is still refused when it is a symbolic link,
+a file or, where the filesystem reports an owner, a directory of another account; a new target
+gets an ACL with one entry for its owner where the filesystem offers ACLs; and a target whose
+access cannot be limited to its owner is reported once with the WARN line
+`persistence/backup-permissions-unenforced`. Choose a target whose ACL admits only the service
+account. With `-Djcustos.persistence.storage.strictPermissions=true` such a target is refused
+instead of reported.
 
 The two halves of a pair are each consistent in themselves but are taken one after the other: a
 change that touches both at the same moment - a user created in the application storage and given
@@ -190,6 +196,10 @@ try (var pair = JCustosStorageFactory.openAt(backupDirectory, layout)) { ... }
    itself (`new StorageLayout(".", "users")` or `new StorageLayout("fw", ".")`), the parent is
    that storage directory and is checked as one (RF01): restore it owner-only as well.
 5. Check the restored state, then remove the damaged copy.
+
+The storage files are written owner-only from their first byte, including the data files Eclipse
+Store adds while it runs (SL201, since 00.87.00). A copy or an archive of a storage made with
+another tool keeps that only when it preserves the modes: use `cp -p`, `rsync -p` or `tar -p`.
 
 A backup can be opened while the storage it was taken from keeps running: each storage takes the
 lock of its own directory. This is the way to check a backup without touching production.

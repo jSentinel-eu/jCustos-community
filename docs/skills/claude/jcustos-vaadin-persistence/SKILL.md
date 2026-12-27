@@ -221,6 +221,20 @@ needed, `chmod -R go-rwx` the tree and `chmod 700` the directory
 yourself, and start again. Deployment tools that set the directory to
 `2775` on every deployment have to stop doing so.
 
+Since 00.87.00 the directory is judged where its path leads (SL203):
+a symbolic link on the configured path to a directory of another user
+is refused, and a link held by a directory that others can write is
+reported with a warning - the path is followed link by link as the
+system follows it, so this also covers a link inside the target of
+another link and a `..` after a link. Every data file Eclipse Store adds while it
+runs is owner-only from its first byte (SL201). On a filesystem
+without POSIX attributes (Windows) links, files and directories of
+another account are refused and a directory whose access cannot be
+limited to its owner is reported once with
+`persistence/storage-permissions-unenforced` (SL202). Set
+`-Djcustos.persistence.storage.strictPermissions=true` to refuse in
+both reported cases instead.
+
 With a storage pair whose layout places one half at the parent itself
 (`new StorageLayout(".", "users")`, the V00.70 layout, or
 `new StorageLayout("fw", ".")`), the parent *is* a storage directory and

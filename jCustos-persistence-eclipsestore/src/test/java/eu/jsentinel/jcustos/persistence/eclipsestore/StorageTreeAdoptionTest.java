@@ -420,11 +420,14 @@ class StorageTreeAdoptionTest {
       return;
     }
     assumeFalse(other.equals(self), "the test runs as root");
-    // the directory is the process user's own; what it holds was written under another account
+    // the directory is the process user's own; what it holds was written under another account.
+    // SL203: the principal is asked for the configured path, for the ancestors of the real path
+    // and for the real directory before the entries are judged
     AtomicInteger asked = new AtomicInteger();
     UserPrincipal writer = other;
+    int askedForTheDirectory = 3;
     Function<Path, Optional<UserPrincipal>> whoAmI =
-        dir -> Optional.of(asked.getAndIncrement() == 0 ? self : writer);
+        dir -> Optional.of(asked.getAndIncrement() < askedForTheDirectory ? self : writer);
     Map<Path, String> before = fingerprint(store);
 
     IllegalStateException refused = assertThrows(IllegalStateException.class,
@@ -435,7 +438,7 @@ class StorageTreeAdoptionTest {
         + " user this process runs as; the storage was not written by this application"),
         refused.getMessage());
     assertContentRemedy(refused);
-    assertTrue(asked.get() >= 2, "the entries were judged after the directory");
+    assertTrue(asked.get() > askedForTheDirectory, "the entries were judged after the directory");
     assertEquals(before, fingerprint(store));
 
     assertEquals(store.toRealPath(),

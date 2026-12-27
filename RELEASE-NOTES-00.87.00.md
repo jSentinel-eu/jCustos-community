@@ -1467,6 +1467,38 @@ deploy.
 | `StoredTable`, `StoredLog`, `SingleUsePurposeTable`, adapters | Preserve each stored object before they change it, once per operation, through a `WriteJournal`; the facade restores those objects in reverse order and the tables rebuild their indexes, the login-attempt store puts the counters of the keys an unlock touched back into its working state - every other key keeps its attempts in flight - and the security-key stores rebuild their indexes from the restored data. After a taken-back mutation of a table, its order of use (the least recently used rate-limit key) follows the insertion order again, as after a restart. |
 | Tests | `EclipseStoreFailedCommitTest` (new; a real manager behind a JDK proxy whose commits fail on demand, and a manager that was really shut down): a failed `assignRole` is gone in memory and absent on disk after a later successful write of the rate-limit store; after a shutdown a new role, API key and session are gone while a revocation and a failed login keep restricting until the restart and none of it reaches the disk; a failed revocation is kept and stored with the next write, also when a failing grant follows it; a session that evicted another to make room is taken back with the eviction, in the original order; a failed rotation leaves the old refresh token active and no successor; a failed rate-limit purge is taken back, a failed audit append is kept and stored with the next write; a single-use token and a reset link claimed while the commit fails stay closed, also after the reopen; a failed operator overview, abandoned attempt or success keeps the attempts in flight of every other key; a failed `resetAccount` and `reset` are taken back for the account they touched and leave the attempts in flight of other keys alone. `RestSecondFactorTokensFailedCommitTest` (`jCustos-dx-rest`, new): the real `RestSecondFactorTokens` over the Eclipse-Store single-use store - a failed factor that cannot be counted while every commit fails burns the interim token, and ten further `peek` and `redeem` calls are refused, in memory and after the reopen; the `SecondFactorFailedAfterPassword` envelope is kept and stored. `CommitFailingStorages` (test jar of `jCustos-persistence-eclipsestore`) opens a storage over the failing manager for other modules. |
 
+### Storage files are owner-only from the first byte, also those created while the storage runs (SL201)
+
+| Area | Change |
+|---|---|
+| `StorageTreeHardening.startOwnerOnly` (`jCustos-persistence-eclipsestore`, CWE-276, CWE-732), new, experimental | Starts Eclipse Store at a checked storage directory with a storage writer that restricts every data and transaction file to its owner before the first byte is written into it, and restricts what the start created; a file that cannot be restricted is not written into and the storage stops. Up to 00.86.00 the files were restricted once, right after the start: the data file Eclipse Store switches to at about 8 MB, and the files of the housekeeping, kept the process umask (`rw-r--r--` under `022`) until the next start, so that copies and archives of a running installation carried session handles and token hashes readable for group and others. The Javadoc of `StorageTreeHardening` and the 00.84.00 note "the data files lose their rights for group and others" promised more than that. The Javadoc now describes what holds; the statement of the 00.84.00 notes is corrected by this entry, the historic notes stay as they were published. |
+| `EclipseStoreJCustosStorage`, `JCustosStorageFactory` (both halves of a `JCustosStoragePair`) | Start through `startOwnerOnly`; `close()` restricts the storage files of every locked directory once more after the shutdown (fallback for a file created without the writer; a failure is a warning). No API change; existing storages are restricted at the next start as before. |
+| Tests | `EclipseStoreStorageExposureTest`: the security store, the app half of a pair and a storage started by `startOwnerOnly` write until Eclipse Store has switched to a second data file; no entry carries a right for group or others while the storage runs and after `close()`. Skipped where the umask already keeps group and others out. Without the writer the three tests fail on `channel_0_2.dat`. |
+
+### Storage hardening on a filesystem without POSIX attributes is reported, and checked where it can be (SL202, decision SL202-D1)
+
+| Area | Change |
+|---|---|
+| `StorageTreeHardening` (`jCustos-persistence-eclipsestore`, CWE-276, CWE-778), behaviour change | On a filesystem without the `posix` attribute view - Windows/NTFS, exFAT and FAT media, some CIFS and container mounts - every check of the storage tree used to be skipped without a word. Now the storage directory and a backup target are still resolved to their real path and refused with `persistence/storage-permissions` (`persistence/backup-permissions`) when they are a symbolic link, not a directory or, where the filesystem offers the `owner` view, belong to another user than the process user or the owner a file created by the process gets - probed in the temporary directory of the process (`java.io.tmpdir`), never in the directory in question, so that a backup target of another account stays untouched. A directory jCustos creates gets an ACL with one ALLOW entry for its owner, inherited by files and directories, where the filesystem offers the `acl` view. When owner-only access cannot be established - no ACL view, or an ACL entry that allows another principal - a WARN line `<code>-unenforced` (`persistence/storage-permissions-unenforced`, `persistence/backup-permissions-unenforced`) names the directory, once per directory and process. The entry checks of SB84 still need the POSIX attributes. |
+| `StorageTreeHardening.STRICT_PERMISSIONS_PROPERTY`, `UNENFORCED_SUFFIX`, new, experimental | The system property `jcustos.persistence.storage.strictPermissions=true` makes `requireOwnerOnlyDirectory` and the backup refuse such a directory instead of reporting it (decision SL202-D1, option a: off by default, so that existing Windows installations keep starting). |
+| Tests | `StorageTreeNonPosixTest` (new) on the real JDK zip filesystem, which offers only the `basic` and `zip` views: one `-unenforced` warning for `hardenOwnerOnly` and `requireOwnerOnlyDirectory` together, also for a backup target; a file is refused; on POSIX nothing is reported and an open directory is restricted, a written one refused, as before; with the strict switch the strict check refuses. The ACL path is checked on the source only, there is no Windows CI. |
+
+### The storage directory is judged after it is resolved; links on the configured path are verified (SL203, decision SL203-D1)
+
+| Area | Change |
+|---|---|
+| `StorageTreeHardening.requireOwnerOnlyDirectory` (`jCustos-persistence-eclipsestore`, CWE-367, CWE-59), behaviour change | Up to 00.86.00 type, owner and permissions were judged at the configured path, which was resolved only afterwards; a link above the storage directory swapped in between handed over a directory nobody had checked, and an empty directory of another user passed. Now the configured path is checked for a link at its last element and for its owner without changing anything, then resolved once, and type, owner, permissions and content are judged and restricted on the real directory - the one returned and opened, as the backup path (SB57) already did. A storage path whose resolved target belongs to another user or cannot be made owner-only is refused with `persistence/storage-permissions`. |
+| `StorageTreeHardening.configuredChainProblem`, ancestors | The configured path is resolved once more the way the operating system resolves it - element by element, without normalising it first, each symbolic link read and replaced by its target (relative to the directory that holds it, or absolute), at most 40 links - and every directory a name is looked up in on the way and that is not on the real path is verified like the ancestors of the real path (owner the process user or `root`, not writable for group or others without the sticky bit). This covers the holder of a link named on the configured path, the holder of a link reached inside the target of another link (`home/data -> open/link2 -> safe`), and a directory that a later `..` leaves again; an operator path such as `/srv/open/link/../store` is judged where the system leads it, not at the lexical `/srv/open/store`. Such a directory lets another user re-point the storage before a restart - to an empty directory, which loses revocations and lockouts - and escaped the ancestor check. It is reported with a warning, or refused with `jcustos.persistence.storage.strictPermissions=true` (decision SL203-D1, option a). The ancestor checks use the principal of the caller's check. |
+| `StorageLayout`, behaviour change | `".."` and every other name made of dots only besides `"."` are refused with `IllegalArgumentException`; they led out of the parent. |
+| Tests | `StorageTreeLinkHardeningTest`: a real directory that belongs to another principal than the configured path is refused with "belongs to"; a link in a world-writable directory is reported, and refused with the strict switch; so is a link reached inside the target of another link, absolute or relative, whose holder others may write (two-hop chain); `..` after a link is resolved from the link's target; a directory left again by `..` in a link target is verified; no report for a link in an owner-only directory or a path without links; the RF01 refusal of a linked parent with the layout `"."` holds; an ordinary directory keeps an entry across a reopen. `StorageLayoutTest`: `".."` is refused. `StorageTreeAdoptionTest` follows the new order in which the principal is asked. |
+
+### The refresh-token contract checks that `deleteBySubject` stays in its tenant (SL204)
+
+| Area | Change |
+|---|---|
+| `RefreshTokenStoreContract` (`jCustos-persistence-testkit`, CWE-653), stricter test | New `deleteBySubjectTenantScoped`: the same subject in the default tenant and in `acme`, active and replaced; deleting in one tenant counts and removes only its records, in both directions. `invalidBeforeMarkRefusesOlderRecords` stores a record of the subject in `acme` before the marking `deleteBySubject` and requires it afterwards. New `token(hash, tenant, subject)`. Up to 00.86.00 every record of the contract lived in the default tenant until after the deletion, so a store whose `DELETE` filtered on the subject alone passed and could sign the namesakes of another tenant out. |
+| Tests | `RefreshTokenStoreContractCatchesTenantBlindDeletionTest` (new): a real `InMemoryRefreshTokenStore` behind a store that deletes the subject in every tenant fails both tests; the in-memory store passes them. The Eclipse-Store binding passes them. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1603,6 +1635,8 @@ maintainer's confirmation:
 | SL170-D1 (`1a13c921`) | Does `withProducerBinding` refuse every key id the key store does not list in exactly this spelling, one not loaded yet included? | (a) Yes, every one; a successor key is bound after the reload that brings it. The optional alias check in the constructor is not added |
 | SL196-D1 (`5c94ebf2`) | What does the Eclipse-Store security store hold in memory when the commit of a mutation fails? | (c) Mutations that grant, or grant and take away, are taken back; mutations that only take access away - the claim of a single-use token included - keep restricting and are stored with the next successful write, as do audit appends and the login-attempt operations that cannot lift a lockout |
 | SL199-D1 (`d0db091e`) | How does the contract show that `secondNodeStore` returns the store itself? | (a) A test of its own, aborted with "not a shared backend"; the JS-SEC-166 tests keep running against the one instance |
+| SL202-D1 (`baa55d5b`) | How far does the storage hardening reach on a filesystem without POSIX attributes, and is the strict switch on by default? | (a) Warning once per directory, link, type and owner checks, an owner-only ACL for new directories; `jcustos.persistence.storage.strictPermissions` refuses instead, off by default |
+| SL203-D1 (`116c22c3`) | Does an unsafe directory on the path of the storage refuse the start? | (a) A warning by default, a refusal with `jcustos.persistence.storage.strictPermissions=true` |
 
 ## Upgrading
 
@@ -1632,6 +1666,30 @@ deploying, check:
   tokens and reset links and audit appends keep their effect in this process after a failed
   write, as before. Alerts that watch the ERROR line `persistence/storage-diverged` add
   `persistence/write-rolled-back`.
+- **The storage directory is judged after it is resolved (SL203), behaviour change.** A storage
+  path that leads through a symbolic link to a directory of another user, or to one that cannot
+  be made owner-only, is now refused with `persistence/storage-permissions`; up to 00.86.00 only
+  the configured path was judged. A path that leads through a symbolic link held by a directory
+  that someone else can write earns a new warning - also a link reached inside the target of
+  another link, and a path with `..` after a link, which is judged where the system leads it:
+  configure the real directory instead.
+  `new StorageLayout("..", …)` throws. Operators who want the open refused for such a path, and
+  on filesystems without POSIX permissions, set `-Djcustos.persistence.storage.strictPermissions=true`.
+- **Filesystems without POSIX permissions (SL202), behaviour change.** On Windows, exFAT, FAT,
+  CIFS and similar mounts the storage directory and the backup target are now refused when they
+  are a symbolic link, not a directory, or belong to another account; a new directory gets an
+  owner-only ACL; and a WARN line `persistence/storage-permissions-unenforced` or
+  `persistence/backup-permissions-unenforced` reports a directory whose access cannot be limited
+  to its owner. Hand the directory to the service account and restrict its ACL; configure the
+  real path rather than a junction or link.
+- **Storage files are written owner-only (SL201).** No action needed: existing storages are
+  restricted at the next start as before, and every file written afterwards is owner-only.
+  Until the update is deployed, copy or archive a running installation only with the rights
+  kept (`cp -p`, `rsync -p`, `tar -p`).
+- **`RefreshTokenStoreContract` checks the tenant of `deleteBySubject` (SL204), stricter test
+  for store implementors.** A refresh-token store whose `deleteBySubject` ignores the tenant now
+  fails `deleteBySubjectTenantScoped` and `invalidBeforeMarkRefusesOlderRecords`. Filter the
+  deletion on tenant and subject.
 - **`DeadLetteredEvent` has a fourth component (SL156), source change.** Record patterns that
   deconstruct `DeadLetteredEvent` add `unauthenticated`; the three-argument constructor remains.
   The canonical form of a dead letter about an authenticated envelope is unchanged. Alert
