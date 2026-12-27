@@ -48,7 +48,13 @@ public interface JCustosEventDeadLetterStore {
    * no key to have one rejected. Implementations therefore have to bound the
    * number of open records they retain (JS-SEC-109, CWE-770) — the shipped
    * in-memory store evicts the oldest open record once its capacity is
-   * reached.
+   * reached. Since 00.87.00 (SL158) they also have to bound the volume those
+   * records hold, counted with {@link JCustosEventDeadLetter#retainedBytes()}:
+   * a record is as large as the transport lets an envelope be, so a bound on
+   * the number alone still lets a few large envelopes exhaust the heap or the
+   * disk. The shipped stores evict the oldest open records until both bounds
+   * hold and do not retain a single record that exceeds the whole volume
+   * bound. {@code DeadLetterStoreContract} checks both bounds.
    *
    * <p>Implementations may fold the record into an open record of the same
    * rejection exactly as {@link #storeOrMerge} does; the shipped stores do.
@@ -80,8 +86,9 @@ public interface JCustosEventDeadLetterStore {
    * the shipped in-memory store does.
    *
    * @param deadLetter the candidate record
-   * @return {@code deadLetter} itself if it was stored, otherwise the open
-   *     record it duplicates
+   * @return {@code deadLetter} itself if it was stored — or, since 00.87.00,
+   *     if it was not retained because it alone exceeds the volume bound of
+   *     the store — otherwise the open record it duplicates
    * @since 00.84.00
    */
   default JCustosEventDeadLetter storeOrMerge(JCustosEventDeadLetter deadLetter) {

@@ -32,6 +32,8 @@ import eu.jsentinel.jcustos.events.api.EventMetadata;
 import eu.jsentinel.jcustos.events.api.JCustosEvent;
 import eu.jsentinel.jcustos.events.api.JCustosEventSeverity;
 import eu.jsentinel.jcustos.events.api.SignedJCustosEventEnvelope;
+import eu.jsentinel.jcustos.events.store.RejectionReason;
+import eu.jsentinel.jcustos.events.types.DeadLetteredEvent;
 import eu.jsentinel.jcustos.events.types.EnvelopeRejectedEvent;
 import eu.jsentinel.jcustos.events.types.EventBusSelfObservabilityEvent;
 import eu.jsentinel.jcustos.events.types.ReplayDetectedEvent;
@@ -297,15 +299,33 @@ public final class SelfObservabilityEvents {
    * the producer and tenant the envelope claims are not facts; the key id it
    * carries is.</p>
    *
+   * <p>Since 00.87.00 (SL156) the {@link DeadLetteredEvent} twin of such a
+   * rejection — raised when the consume policy dead-letters it — is one of
+   * them as well: a dead letter whose
+   * {@link DeadLetteredEvent#envelopeUnauthenticated()} flag is set and whose
+   * reason is not {@link RejectionReason#PRODUCER_NOT_ALLOWED}. That reason
+   * is where a dead letter of {@link #REASON_KEY_NOT_AUTHORIZED} lands, so it
+   * stays recorded like its {@link EnvelopeRejectedEvent} twin (XR10-D2); the
+   * authenticated {@code ProducerNotAllowed} carries no flag. The decision
+   * never rests on the {@link #UNVERIFIED_ID_PREFIX} or the tenant: the id of
+   * an authenticated envelope is chosen by its sender and may begin with the
+   * prefix.</p>
+   *
    * @param event any event
-   * @return {@code true} for a {@link SignatureInvalidEvent} and for an
+   * @return {@code true} for a {@link SignatureInvalidEvent}, for an
    *     {@link EnvelopeRejectedEvent} whose reason is unknown key, revoked
-   *     key or expired key
+   *     key or expired key, and for a {@link DeadLetteredEvent} of an
+   *     unauthenticated envelope whose reason is not
+   *     {@code PRODUCER_NOT_ALLOWED}
    * @since 00.84.00
    */
   public static boolean isUnauthenticatedRejection(JCustosEvent event) {
     if (event instanceof SignatureInvalidEvent) {
       return true;
+    }
+    if (event instanceof DeadLetteredEvent deadLettered) {
+      return deadLettered.envelopeUnauthenticated()
+          && !RejectionReason.PRODUCER_NOT_ALLOWED.name().equals(deadLettered.reason());
     }
     return event instanceof EnvelopeRejectedEvent rejected
         && rejected.reason() != null

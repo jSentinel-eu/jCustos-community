@@ -46,6 +46,17 @@ import java.util.Optional;
  * {@link InMemorySequenceStore} and the Eclipse-Store store of the enterprise
  * edition do both.</p>
  *
+ * <p>Capacity (SL160, CWE-770, since 00.87.00): the tenant of a scope is text
+ * the signer of an envelope chooses, so implementations have to bound the
+ * number of scopes they hold. A full store refuses a <em>new</em> scope —
+ * {@link #compareAndAdvance} answers {@code false}, {@link #reserveNext} and
+ * {@link #updateSequence} throw — and keeps serving the scopes it holds. It
+ * must not evict a scope to make room: an evicted scope accepts its first
+ * sequence again, which reopens envelopes it had already consumed to replay.
+ * The shipped stores hold at most
+ * {@code CapacityBound.DEFAULT_MAX_ENTRIES} scopes unless configured
+ * otherwise.</p>
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi

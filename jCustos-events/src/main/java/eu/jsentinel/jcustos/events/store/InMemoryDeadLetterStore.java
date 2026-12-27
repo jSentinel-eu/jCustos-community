@@ -57,6 +57,19 @@ import java.util.Objects;
  * counts it ({@link #evictedCount()}) and logs
  * {@code events/dead-letter-evicted}.
  *
+ * <p>SL158 (CWE-770, since 00.87.00): the number of records alone did not
+ * bound the memory — each record holds a whole envelope, as large as the
+ * transport lets it be. The store therefore also keeps the volume of its open
+ * records ({@link JCustosEventDeadLetter#retainedBytes()}, summed in
+ * {@link #retainedBytes()}) within {@link #maxRetainedBytes()},
+ * {@link #DEFAULT_MAX_RETAINED_BYTES} by default, and evicts the oldest
+ * records until both bounds hold; the eviction WARN names the bound that
+ * triggered it. A single record larger than the whole byte budget is not
+ * retained at all: it is counted ({@link #oversizedCount()}) and logged as
+ * {@code events/dead-letter-oversized}, and the {@code DeadLettered} event of
+ * the rejection is still raised. Raise the budget together with the body
+ * limit of the transport if such envelopes must be kept.
+ *
  * @since 00.75.00
  */
 @ExperimentalJCustosApi
@@ -72,6 +85,17 @@ public final class InMemoryDeadLetterStore implements JCustosEventDeadLetterStor
   public static final int DEFAULT_CAPACITY = 1_000;
 
   /**
+   * Default volume of open dead letters retained: 16 MiB, counted with
+   * {@link JCustosEventDeadLetter#retainedBytes()}. Sixteen times the default
+   * body limit of the enterprise publish endpoint, so with that limit a
+   * record is never too large to be kept.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final long DEFAULT_MAX_RETAINED_BYTES = 16L << 20;
+
+  /**
    * The eviction WARN is emitted on the 1st eviction and every Nth thereafter,
    * so a flood cannot flood the log in turn.
    */
@@ -84,25 +108,51 @@ public final class InMemoryDeadLetterStore implements JCustosEventDeadLetterStor
   }
 
   private final int capacity;
+  private final long maxRetainedBytes;
   private final Map<DeadLetterId, JCustosEventDeadLetter> records = new LinkedHashMap<>();
   private final Map<Rejection, DeadLetterId> openByRejection = new HashMap<>();
   private final Map<DeadLetterId, Long> occurrences = new HashMap<>();
+  private final Map<DeadLetterId, Long> sizes = new HashMap<>();
+  private long retainedBytes;
   private long evicted;
+  private long oversized;
 
-  /** Creates a store retaining at most {@link #DEFAULT_CAPACITY} open records. */
+  /**
+   * Creates a store retaining at most {@link #DEFAULT_CAPACITY} open records
+   * of together at most {@link #DEFAULT_MAX_RETAINED_BYTES}.
+   */
   public InMemoryDeadLetterStore() {
     this(DEFAULT_CAPACITY);
   }
 
   /**
+   * Creates a store retaining at most {@code capacity} open records of
+   * together at most {@link #DEFAULT_MAX_RETAINED_BYTES} (the byte budget
+   * since 00.87.00).
+   *
    * @param capacity the maximum number of open records retained; at least 1
    * @since 00.84.00
    */
   public InMemoryDeadLetterStore(int capacity) {
+    this(capacity, DEFAULT_MAX_RETAINED_BYTES);
+  }
+
+  /**
+   * @param capacity the maximum number of open records retained; at least 1
+   * @param maxRetainedBytes the maximum volume of open records retained,
+   *     counted with {@link JCustosEventDeadLetter#retainedBytes()}; at least 1
+   * @since 00.87.00
+   */
+  public InMemoryDeadLetterStore(int capacity, long maxRetainedBytes) {
     if (capacity < 1) {
       throw new IllegalArgumentException("capacity must be >= 1, was " + capacity);
     }
+    if (maxRetainedBytes < 1) {
+      throw new IllegalArgumentException(
+          "maxRetainedBytes must be >= 1, was " + maxRetainedBytes);
+    }
     this.capacity = capacity;
+    this.maxRetainedBytes = maxRetainedBytes;
   }
 
   /**
@@ -126,28 +176,49 @@ public final class InMemoryDeadLetterStore implements JCustosEventDeadLetterStor
       occurrences.merge(existing, 1L, Long::sum);
       return records.get(existing);
     }
+    long size = deadLetter.retainedBytes();
+    if (size > maxRetainedBytes) {
+      // SL158: no eviction can make room for it, and keeping it would break
+      // the bound; the rejection stays visible through its DeadLettered event.
+      oversized++;
+      if (oversized % EVICTION_LOG_INTERVAL == 1) {
+        logger().warn("events/dead-letter-oversized: a dead letter of {} bytes exceeds the"
+                + " byte budget of {} of the dead-letter store and was not retained ({} so far)."
+                + " Raise the budget together with the body limit of the transport.",
+            size, maxRetainedBytes, oversized);
+      }
+      return deadLetter;
+    }
     records.put(deadLetter.id(), deadLetter);
     openByRejection.put(rejection, deadLetter.id());
     occurrences.put(deadLetter.id(), 1L);
-    evictBeyondCapacity();
+    sizes.put(deadLetter.id(), size);
+    retainedBytes += size;
+    evictBeyondBounds();
     return deadLetter;
   }
 
   // Oldest first: the newest rejections are the ones an operator is about to
   // look at, and an attacker who can fill the store should not be able to
-  // keep the current ones out.
-  private void evictBeyondCapacity() {
+  // keep the current ones out. The newest record fits the byte budget on its
+  // own, so the loop stops before it reaches it.
+  private void evictBeyondBounds() {
     Iterator<JCustosEventDeadLetter> oldestFirst = records.values().iterator();
-    while (records.size() > capacity && oldestFirst.hasNext()) {
+    while ((records.size() > capacity || retainedBytes > maxRetainedBytes)
+        && oldestFirst.hasNext()) {
+      boolean byCount = records.size() > capacity;
       JCustosEventDeadLetter oldest = oldestFirst.next();
       oldestFirst.remove();
       forget(oldest);
       evicted++;
       if (evicted % EVICTION_LOG_INTERVAL == 1) {
         logger().warn("events/dead-letter-evicted: the dead-letter store holds its maximum"
-                + " of {} open records — the oldest was evicted ({} evicted so far)."
+                + " of {} — the oldest was evicted ({} evicted so far)."
                 + " Resolve open dead letters or find out who is flooding the ingest path.",
-            capacity, evicted);
+            byCount
+                ? capacity + " open records"
+                : maxRetainedBytes + " bytes of open records",
+            evicted);
       }
     }
   }
@@ -155,6 +226,10 @@ public final class InMemoryDeadLetterStore implements JCustosEventDeadLetterStor
   private void forget(JCustosEventDeadLetter removed) {
     openByRejection.remove(new Rejection(removed.envelope(), removed.reason()), removed.id());
     occurrences.remove(removed.id());
+    Long size = sizes.remove(removed.id());
+    if (size != null) {
+      retainedBytes -= size;
+    }
   }
 
   @Override
@@ -188,6 +263,36 @@ public final class InMemoryDeadLetterStore implements JCustosEventDeadLetterStor
    */
   public int capacity() {
     return capacity;
+  }
+
+  /**
+   * @return the maximum volume of open records retained, in bytes as
+   *     {@link JCustosEventDeadLetter#retainedBytes()} counts them
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public long maxRetainedBytes() {
+    return maxRetainedBytes;
+  }
+
+  /**
+   * @return the volume of the open records retained now; never above
+   *     {@link #maxRetainedBytes()}
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public synchronized long retainedBytes() {
+    return retainedBytes;
+  }
+
+  /**
+   * @return how many dead letters were not retained because each alone was
+   *     larger than {@link #maxRetainedBytes()}, over this store's lifetime
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public synchronized long oversizedCount() {
+    return oversized;
   }
 
   /**

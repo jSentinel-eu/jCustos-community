@@ -38,13 +38,22 @@ public enum KeyStatus {
   /** Current signing key; also valid for verification. */
   ACTIVE,
 
-  /** No longer used for signing but still accepted for verification (rotation grace). */
+  /**
+   * No longer used for signing but still accepted for verification during the
+   * grace window of a rotation. Whether that window is bounded depends on the
+   * resolver; {@code InMemoryKeyManagement} bounds it since 00.87.00 (SL159)
+   * and reports {@link #EXPIRED} afterwards. A compromised key is
+   * {@link #REVOKED revoked}, not left to its grace window.
+   */
   ACCEPTED_FOR_VERIFICATION,
 
   /** Explicitly revoked; signatures under this key must be rejected. */
   REVOKED,
 
-  /** Past its validity window. */
+  /**
+   * Past its validity window — for a rotated-out key of
+   * {@code InMemoryKeyManagement}: past its grace window.
+   */
   EXPIRED,
 
   /** No key is known for the given id. */

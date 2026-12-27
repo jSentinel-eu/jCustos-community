@@ -33,6 +33,14 @@ import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
  * {@link RuntimeException} is isolated by the {@link JCustosAlertPublisher}
  * (logged, never propagated), so a failing sink cannot break event dispatch.
  *
+ * <p>The WARN line {@code events/alert-sink-failed} names the exception class
+ * and its message reduced to one line: control, separator and format
+ * characters become {@code '?'} (ER58, SL155, CWE-117), since a message may
+ * quote fields of the alert that a client chose, such as the user name of a
+ * failed sign-in. Even so, a sink should not put alert fields — subject,
+ * tenant, target address — into the text of its exceptions; the log line
+ * already names the event type.</p>
+ *
  * @since 00.80.00
  */
 @FunctionalInterface

@@ -42,6 +42,7 @@ import eu.jsentinel.jcustos.events.sequence.SequenceValidator;
 import eu.jsentinel.jcustos.events.sequence.SequenceViolationStrategy;
 import eu.jsentinel.jcustos.events.signature.SignatureAlgorithms;
 import eu.jsentinel.jcustos.events.store.InMemoryDeadLetterStore;
+import eu.jsentinel.jcustos.events.store.RejectionReason;
 import eu.jsentinel.jcustos.events.types.DeadLetteredEvent;
 import eu.jsentinel.jcustos.events.types.EnvelopeRejectedEvent;
 import eu.jsentinel.jcustos.events.types.LoginSucceededEvent;
@@ -56,10 +57,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -243,6 +246,155 @@ class UnauthenticatedRejectionFloodTest {
         "a DeadLettered event only for a rejection that was reported");
     assertEquals(limit, chained.stream().filter(EnvelopeRejectedEvent.class::isInstance).count());
     assertEquals(2 * limit, alerts.size(), "the alert stream stays bounded");
+    // SL156: the dead-letter twin is keyless noise as well
+    assertTrue(chained.stream().allMatch(SelfObservabilityEvents::isUnauthenticatedRejection),
+        "every reported event, the DeadLettered twins included, is recognised as keyless noise");
+  }
+
+  /**
+   * SL156: dead-letters 15 distinct envelopes of one keyless failure kind and
+   * returns what a listener behind the bus saw.
+   */
+  private List<JCustosEvent> deadLetterKeyless(ConsumeFailurePolicy.FailureKind kind,
+      ConsumePipeline consumer, IntFunction<SignedJCustosEventEnvelope> envelopes,
+      Class<? extends JCustosEventVerificationResult> expected) {
+    InMemoryDeadLetterStore store = new InMemoryDeadLetterStore();
+    ConsumeFailureHandler handler = new ConsumeFailureHandler(ConsumeFailurePolicy.custom()
+        .with(kind, ConsumeFailureAction.REJECT_AND_DEAD_LETTER)
+        .build(), store, bus, now::get);
+    for (int i = 0; i < 15; i++) {
+      SignedJCustosEventEnvelope envelope = envelopes.apply(i);
+      JCustosEventVerificationResult result = consumer.verify(envelope, now.get());
+      assertInstanceOf(expected, result);
+      assertEquals(ConsumeFailureAction.REJECT_AND_DEAD_LETTER, handler.handle(envelope, result));
+    }
+    assertEquals(15, store.findOpen(Integer.MAX_VALUE).size(), "every record is kept");
+    assertEquals(15, chained.stream().filter(DeadLetteredEvent.class::isInstance).count());
+    return List.copyOf(chained);
+  }
+
+  private static void assertAllKeylessNoise(List<JCustosEvent> events) {
+    for (JCustosEvent event : events) {
+      assertTrue(SelfObservabilityEvents.isUnauthenticatedRejection(event),
+          "not recognised as keyless noise, so an audit chain would record it: " + event);
+      if (event instanceof DeadLetteredEvent deadLettered) {
+        assertEquals(Boolean.TRUE, deadLettered.unauthenticated());
+        assertTrue(deadLettered.envelopeId().startsWith(SelfObservabilityEvents.UNVERIFIED_ID_PREFIX));
+      }
+    }
+  }
+
+  @Test
+  @DisplayName("SL156: the DeadLettered twin of an unknown-key rejection is keyless noise")
+  void deadLetteredUnknownKeyIsKeylessNoise() {
+    List<JCustosEvent> seen = deadLetterKeyless(ConsumeFailurePolicy.FailureKind.UNKNOWN_KEY,
+        fx.consumePipeline(), this::junk, JCustosEventVerificationResult.UnknownKey.class);
+    assertEquals(30, seen.size());
+    assertAllKeylessNoise(seen);
+    // An alert publisher behind the same filter as the audit chain receives nothing.
+    List<JCustosAlert> filtered = new ArrayList<>();
+    JCustosAlertPublisher filteredAlerts = new JCustosAlertPublisher(filtered::add);
+    seen.stream().filter(e -> !SelfObservabilityEvents.isUnauthenticatedRejection(e))
+        .forEach(filteredAlerts::onJCustosEvent);
+    assertTrue(filtered.isEmpty(), "no alert passes the keyless-noise filter");
+    assertEquals(30, alerts.size(), "the unfiltered publisher alerts on both twins");
+  }
+
+  @Test
+  @DisplayName("SL156: the DeadLettered twin of an invalid-signature rejection is keyless noise")
+  void deadLetteredInvalidSignatureIsKeylessNoise() {
+    List<JCustosEvent> seen = deadLetterKeyless(
+        ConsumeFailurePolicy.FailureKind.INVALID_SIGNATURE, fx.consumePipeline(),
+        n -> BusFixtures.rebuild(genuine).tenantId(VICTIM)
+            .envelopeId(EventEnvelopeId.of("forged-" + n)).build(),
+        JCustosEventVerificationResult.InvalidSignature.class);
+    assertAllKeylessNoise(seen);
+    assertTrue(seen.stream().filter(DeadLetteredEvent.class::isInstance)
+        .allMatch(e -> RejectionReason.INVALID_SIGNATURE.name()
+            .equals(((DeadLetteredEvent) e).reason())));
+  }
+
+  @Test
+  @DisplayName("SL156: the DeadLettered twins of revoked-key and expired-key rejections are keyless noise")
+  void deadLetteredRevokedAndExpiredKeyAreKeylessNoise() {
+    // An expired key is dead-lettered under KEY_REVOKED; the flag, not the reason, decides.
+    fx.keyManagement.rotate(KeyId.of("eventbus-2"), Duration.ZERO);
+    List<JCustosEvent> expired = deadLetterKeyless(
+        ConsumeFailurePolicy.FailureKind.KEY_EXPIRED, fx.consumePipeline(),
+        n -> BusFixtures.rebuild(genuine).envelopeId(EventEnvelopeId.of("old-key-" + n)).build(),
+        JCustosEventVerificationResult.KeyExpired.class);
+    assertAllKeylessNoise(expired);
+    assertTrue(expired.stream().filter(DeadLetteredEvent.class::isInstance)
+        .allMatch(e -> RejectionReason.KEY_REVOKED.name()
+            .equals(((DeadLetteredEvent) e).reason())));
+
+    chained.clear();
+    fx.keyManagement.revoke(BusFixtures.KEY);
+    List<JCustosEvent> revoked = deadLetterKeyless(
+        ConsumeFailurePolicy.FailureKind.KEY_REVOKED, fx.consumePipeline(),
+        n -> BusFixtures.rebuild(genuine).envelopeId(EventEnvelopeId.of("revoked-" + n)).build(),
+        JCustosEventVerificationResult.KeyRevoked.class);
+    assertAllKeylessNoise(revoked);
+  }
+
+  @Test
+  @DisplayName("SL156: the dead letter of an expired but genuine envelope is no keyless noise and keeps the canonical form of before")
+  void deadLetteredAuthenticatedEnvelopeIsRecorded() {
+    InMemoryDeadLetterStore store = new InMemoryDeadLetterStore();
+    ConsumeFailureHandler handler = new ConsumeFailureHandler(
+        ConsumeFailurePolicy.operationalDefaults(), store, bus, now::get);
+    Instant late = BusFixtures.T0.plus(Duration.ofMinutes(6));
+    JCustosEventVerificationResult expired = fx.consumePipeline().verify(genuine, late);
+    assertInstanceOf(JCustosEventVerificationResult.Expired.class, expired);
+    handler.handle(genuine, expired);
+
+    DeadLetteredEvent deadLettered = chained.stream()
+        .filter(DeadLetteredEvent.class::isInstance).map(DeadLetteredEvent.class::cast)
+        .findFirst().orElseThrow();
+    assertNull(deadLettered.unauthenticated(), "an authenticated envelope carries no flag");
+    assertEquals(genuine.envelopeId().value(), deadLettered.envelopeId());
+    assertFalse(SelfObservabilityEvents.isUnauthenticatedRejection(deadLettered),
+        "a rejection of an authenticated envelope is chained");
+  }
+
+  @Test
+  @DisplayName("SL156 / XR10-D2: the dead letter of a key holder's impersonation stays recorded")
+  void deadLetteredKeyNotAuthorizedIsRecorded() {
+    InMemoryDeadLetterStore store = new InMemoryDeadLetterStore();
+    ConsumeFailureHandler handler = new ConsumeFailureHandler(ConsumeFailurePolicy.custom()
+        .with(ConsumeFailurePolicy.FailureKind.KEY_NOT_AUTHORIZED_FOR_PRODUCER,
+            ConsumeFailureAction.REJECT_AND_DEAD_LETTER)
+        .build(), store, bus, now::get);
+    ConsumePipeline bound = new ConsumePipeline(new UnboundResolver(fx.keyManagement),
+        SignatureAlgorithms.defaults(), fx.consumeReplay, fx.consumeSequence,
+        new SequenceValidator(), SequenceViolationStrategy.REJECT, fx.allowAll);
+    JCustosEventVerificationResult impersonation = bound.verify(genuine, now.get());
+    assertInstanceOf(JCustosEventVerificationResult.KeyNotAuthorizedForProducer.class,
+        impersonation);
+    handler.handle(genuine, impersonation);
+
+    DeadLetteredEvent deadLettered = chained.stream()
+        .filter(DeadLetteredEvent.class::isInstance).map(DeadLetteredEvent.class::cast)
+        .findFirst().orElseThrow();
+    assertTrue(deadLettered.envelopeUnauthenticated(),
+        "its claimed producer and tenant are not facts");
+    assertEquals(RejectionReason.PRODUCER_NOT_ALLOWED.name(), deadLettered.reason());
+    assertFalse(SelfObservabilityEvents.isUnauthenticatedRejection(deadLettered),
+        "only the holder of a usable key can cause it, so an audit chain records it");
+  }
+
+  @Test
+  @DisplayName("SL156: the classification rests on the flag, never on the id prefix or the tenant")
+  void classificationIgnoresTheIdPrefix() {
+    EventMetadata meta = EventMetadata.create(SelfObservabilityEvents.UNAUTHENTICATED_TENANT,
+        JCustosEvent.SYSTEM_SUBJECT, BusFixtures.T0, JCustosEventSeverity.ERROR);
+    assertFalse(SelfObservabilityEvents.isUnauthenticatedRejection(
+            new DeadLetteredEvent(meta, "unverified:chosen-by-the-sender", "UNKNOWN_KEY")),
+        "an authenticated sender may choose an id with the prefix");
+    assertTrue(SelfObservabilityEvents.isUnauthenticatedRejection(
+        new DeadLetteredEvent(meta, "unverified:x", "UNKNOWN_KEY", Boolean.TRUE)));
+    assertNull(new DeadLetteredEvent(meta, "x", "EXPIRED", Boolean.FALSE).unauthenticated(),
+        "false is normalised to the absent component");
   }
 
   @Test

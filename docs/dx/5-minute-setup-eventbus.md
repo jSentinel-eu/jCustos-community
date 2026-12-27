@@ -364,6 +364,50 @@ methods atomically to make store failures retryable. The contracts in
 report a failure only if nothing was kept; broadcast or acknowledge after
 `verifyAndAccept` returned `Valid`, not inside the sink.
 
+**Grant producers only the tenants they serve (since 00.87.00, SL160).** The
+tenant of a signed envelope is text the signer chooses; the key binds the
+producer, not the tenant. `allow(producer, type)` admits that producer for
+every tenant, so a leaked producer key can sign envelopes for any number of
+invented tenants, and every one of them opens a new sequence scope on the
+consumer. Where the tenants of a producer are known, grant them one by one:
+
+```java
+var policy = AllowListProducerPolicy.builder()
+    .allowForTenant(producer, LoginSucceededEvent.TYPE, TenantId.of("acme"))
+    .build();
+```
+
+The sequence stores are bounded as well: `new InMemorySequenceStore()` holds
+at most `CapacityBound.DEFAULT_MAX_ENTRIES` (100 000) scopes,
+`new InMemorySequenceStore(capacity)` a bound of your choice. A full store
+refuses a *new* scope - the consumer rejects the envelope as
+`SequenceViolation` and does not mark it seen, a publish throws an
+`IllegalStateException` with `events/sequence-store-capacity-exceeded` - and
+keeps serving the scopes it holds; it logs the code once at `WARN`, and
+`size()` reports the current number. It never evicts a scope: an evicted scope
+would accept its first sequence again. A consumer with more scopes than the
+default sets the capacity explicitly.
+
+**Key rotation and revocation (since 00.87.00, SL159).** After
+`InMemoryKeyManagement.rotate(newKeyId)` the previous key verifies for
+`DEFAULT_ROTATION_GRACE` (one hour, the default acceptance window) and is
+`EXPIRED` afterwards - envelopes signed with it are rejected as `KeyExpired`.
+`rotate(newKeyId, grace)` sets the window; `Duration.ZERO` retires the old key
+at once. Up to 00.86 a rotated-out key was accepted for the life of the
+process. A key that is known or suspected to be compromised is `revoke`d, which
+takes effect immediately. `rotate` refuses a key id the manager has used
+before (`IllegalArgumentException`).
+
+**Dead-letter volume (since 00.87.00, SL158).** A dead-letter store keeps whole
+envelopes, so besides the number of open records (`DEFAULT_CAPACITY`, 1 000)
+it bounds their volume: `InMemoryDeadLetterStore.DEFAULT_MAX_RETAINED_BYTES`
+(16 MiB), `new InMemoryDeadLetterStore(capacity, maxRetainedBytes)` for other
+bounds. The oldest records are evicted until both bounds hold; a single
+record larger than the whole budget is not kept but counted
+(`oversizedCount()`, `WARN events/dead-letter-oversized`), and its rejection
+is still announced on the bus. Raise the budget together with the body limit
+of the transport if such envelopes must be kept.
+
 ## 6. Opt-in: persistence + REST/SSE bridge
 
 * **Persistent, restart-safe stores** — add `jCustos-events-persistence-eclipsestore`
@@ -379,6 +423,11 @@ report a failure only if nothing was kept; broadcast or acknowledge after
   write cost small. The first open by 00.87.00 migrates the storage to the new
   layout; 00.86 cannot open it afterwards - take a `backupTo` before the
   upgrade (enterprise `docs/operations/backup-and-restore.md`).
+  Since 00.87.00 the persistent stores carry the same bounds as the in-memory
+  ones: `sequenceStore()` holds at most 100 000 scopes (`sequenceStore(int)`
+  for another bound; a storage that already holds more keeps them and refuses
+  new ones), and `deadLetterStore()` bounds the volume of its open records to
+  16 MiB besides their number (`deadLetterStore(int, long)`; SL158, SL160).
 * **REST/SSE bridge** — add `jCustos-events-rest`, register
   `SseStreamHttpHandler` at `GET /api/events/stream` (replay-from-cursor + live
   tail) and `EventPublishHttpHandler` at `POST /api/events` (permission-gated,

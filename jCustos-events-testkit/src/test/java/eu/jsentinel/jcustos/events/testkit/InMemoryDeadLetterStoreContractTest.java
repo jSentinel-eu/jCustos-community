@@ -28,7 +28,17 @@ package eu.jsentinel.jcustos.events.testkit;
 import eu.jsentinel.jcustos.events.store.InMemoryDeadLetterStore;
 import eu.jsentinel.jcustos.events.store.JCustosEventDeadLetterStore;
 
+import java.util.Optional;
+
 class InMemoryDeadLetterStoreContractTest implements DeadLetterStoreContract {
-  public JCustosEventDeadLetterStore newDeadLetterStore() { return new InMemoryDeadLetterStore(); }
-  public JCustosEventDeadLetterStore newDeadLetterStore(int capacity) { return new InMemoryDeadLetterStore(capacity); }
+  @Override
+  public JCustosEventDeadLetterStore newDeadLetterStore() {
+    return new InMemoryDeadLetterStore();
+  }
+
+  @Override
+  public Optional<JCustosEventDeadLetterStore> newBoundedStore(int maxOpenRecords,
+      long maxRetainedBytes) {
+    return Optional.of(new InMemoryDeadLetterStore(maxOpenRecords, maxRetainedBytes));
+  }
 }

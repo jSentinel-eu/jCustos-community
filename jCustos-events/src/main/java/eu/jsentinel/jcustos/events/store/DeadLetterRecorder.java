@@ -126,7 +126,9 @@ public final class DeadLetterRecorder implements HasLogger {
    *     ({@code JCustosEventVerificationResult.envelopeAuthenticated()}); if
    *     not, the {@link DeadLetteredEvent} is raised under
    *     {@link SelfObservabilityEvents#UNAUTHENTICATED_TENANT} with the id
-   *     from {@link SelfObservabilityEvents#unverifiedId(String)}
+   *     from {@link SelfObservabilityEvents#unverifiedId(String)}, and since
+   *     00.87.00 (SL156) it carries
+   *     {@link DeadLetteredEvent#unauthenticated()} {@code TRUE}
    * @return the record that stands for the rejection — the newly stored one,
    *     or the open record this rejection repeats
    * @throws RuntimeException whatever the store throws — a failed store write
@@ -153,8 +155,10 @@ public final class DeadLetterRecorder implements HasLogger {
               ? envelope.tenantId()
               : SelfObservabilityEvents.UNAUTHENTICATED_TENANT,
           JCustosEvent.SYSTEM_SUBJECT, now, JCustosEventSeverity.ERROR);
+      // SL156: the event carries the fact the recorder was given, so a
+      // listener can leave out the twin of a keyless rejection.
       observability.publishObservability(new DeadLetteredEvent(metadata,
-          reportedId, reason.name()));
+          reportedId, reason.name(), envelopeAuthenticated ? null : Boolean.TRUE));
     } catch (RuntimeException failure) {
       // CWE-117: the failure text may quote attacker-influenced input, so it
       // is reduced to one line like the envelope id.

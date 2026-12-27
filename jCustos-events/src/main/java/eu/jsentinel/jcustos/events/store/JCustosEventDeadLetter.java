@@ -57,6 +57,37 @@ public record JCustosEventDeadLetter(
   }
 
   /**
+   * The volume this record holds, as dead-letter stores count it against
+   * their byte budget (SL158, CWE-770): the bytes of the canonical payload and
+   * of the signature, plus two bytes per character of the envelope's text
+   * fields and of the payload hash. Fixed-size parts — times, the sequence,
+   * the object headers — are left out, so the value is a lower bound of the
+   * heap the record occupies, dominated by the payload for any record that
+   * matters to the budget.
+   *
+   * @return the retained volume in bytes, always positive
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public long retainedBytes() {
+    SignedJCustosEventEnvelope e = envelope;
+    long chars = (long) e.envelopeId().value().length()
+        + e.eventId().value().length()
+        + e.eventType().value().length()
+        + e.tenantId().value().length()
+        + e.subjectId().value().length()
+        + e.producerId().value().length()
+        + e.correlationId().value().length()
+        + (e.causationId() == null ? 0 : e.causationId().value().length())
+        + e.keyId().value().length()
+        + e.signatureAlgorithm().value().length()
+        + e.payloadContentType().value().length()
+        + e.payloadHashAlgorithm().value().length()
+        + e.canonicalPayloadHash().length();
+    return (long) e.canonicalPayload().length + e.signature().length + 2 * chars;
+  }
+
+  /**
    * Factory assigning a random {@link DeadLetterId}.
    *
    * @param envelope the rejected envelope

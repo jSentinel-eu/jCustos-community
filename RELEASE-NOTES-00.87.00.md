@@ -1304,6 +1304,52 @@ deploy.
 | `jCustos-oauth2` (`pom.xml`) | The comments no longer name registrations and an SPI implementation the module does not contain. `GoogleProfile` (Javadoc) says what the profile does not check. |
 | Tests | `ModuleDescriptionClaimsTest` (`jCustos-identity-vendor-github`, 10): parses the real POMs of the nine modules with the JDK XML parser and reads their sources under `src/main/java`; a claim term (`email_verified`, PKCE, multi-tenant issuer, `okta:*`, audience tolerance, group membership, subject source, `OidcAuthenticated` evaluator, login-listener) passes only negated or when a main source carries the evidence; type names in descriptions and POM comments must exist. A counter-check rejects each of the seven descriptions of 00.86.00. `GitHubProfileTest`: a UserInfo with `login`, `name` and `email` but without a numeric id is refused, as the description now states. |
 
+### Alert sinks keep alert fields out of their exception texts (SL155)
+
+| Area | Change |
+|---|---|
+| `JCustosAlertSink` (Javadoc, CWE-117) | The scrubbing of the WARN `events/alert-sink-failed` shipped with ER58 (`662e2d62`), and the exception class only in the audit-service WARN with SL003 (`69a4531a`); the Javadoc now states that the WARN line reduces a sink's exception message to one line and that a sink should not put alert fields into its exception texts. No code change. |
+
+### Dead letters of unauthenticated envelopes are recognised as keyless noise (SL156)
+
+| Area | Change |
+|---|---|
+| `DeadLetteredEvent` (`jCustos-events`, CWE-400) | New optional last component `unauthenticated` (`Boolean`, `TRUE` or `null`) and accessor `envelopeUnauthenticated()` (experimental, `@since 00.87.00`). `DeadLetterRecorder` sets it when the envelope was never authenticated. A `null` flag is left out of the canonical form, so a dead letter of an authenticated envelope signs and chains byte for byte as in 00.86.00. The three-argument constructor remains. |
+| `SelfObservabilityEvents.isUnauthenticatedRejection` | Also answers `true` for a `DeadLetteredEvent` with the flag, except for `PRODUCER_NOT_ALLOWED` (a key holder signing in another producer's name stays visible, XR10-D2). Until now the dead-letter twin of every keyless rejection passed the filter of alert channels and the audit chain, so a flood of junk envelopes under a dead-lettering policy reached both. The classification reads the flag, never the `unverified:` prefix or the tenant. |
+| Tests | `UnauthenticatedRejectionFloodTest` (six more): dead letters of unknown keys, invalid signatures, revoked and expired keys are keyless noise and reach no filtered alert publisher; an authenticated envelope and a key-not-authorised one are not; the id prefix alone classifies nothing. `DeadLetteredEventCanonicalFormTest`: the canonical bytes equal those of the 00.86.00 release; with the flag the attribute `unauthenticated` is signed. |
+
+### The dead-letter contract declares its bound and races `storeOrMerge` (SL157)
+
+| Area | Change |
+|---|---|
+| `DeadLetterStoreContract` (`jCustos-events-testkit`, CWE-1068) | The optional hook `newDeadLetterStore(int)`, whose absence skipped the capacity check silently, is replaced by `newBoundedStore(int maxOpenRecords, long maxRetainedBytes)`. Its default **fails** with a message naming the hook; a store that is unbounded by design returns `Optional.empty()`, which skips the bound checks visibly. New checks: `byteBudgetBoundsRetainedVolume` (SL158) and `storeOrMergeIsAtomicUnderContention` (eight threads, one rejection, exactly one open record per round). |
+| Tests | `DeadLetterStoreContractBoundTest`: the undeclared hook fails, `Optional.empty()` is skipped, `null` fails, a store bounded by count only fails the byte budget, and a store inheriting the non-atomic default `storeOrMerge` fails the contention check. |
+
+### The dead-letter store bounds the volume of its records (SL158, decision SL158-D1)
+
+| Area | Change |
+|---|---|
+| `InMemoryDeadLetterStore` (`jCustos-events`, CWE-770) | Besides the number of open records (1 000) the store bounds their volume: `DEFAULT_MAX_RETAINED_BYTES` (16 MiB), new constructor `(capacity, maxRetainedBytes)`. The oldest records are evicted until both bounds hold. A single record larger than the whole budget is not kept; it is counted (`oversizedCount()`), logged as a throttled WARN `events/dead-letter-oversized`, and its rejection is still announced as `DeadLettered`. New accessors `maxRetainedBytes()`, `retainedBytes()`. Until now 1 000 envelopes of the bridge's body limit could hold about a gigabyte. |
+| `JCustosEventDeadLetter` | New `retainedBytes()` (experimental): payload, signature and two bytes per character of the text fields. |
+| `JCustosEventDeadLetterStore` (Javadoc) | `store` requires a volume bound of every implementation. |
+| Tests | `DeadLetterFloodTest` (two more): 1 000 signed, expired 512 KiB envelopes through the real consume pipeline and failure handler stay within the budget at every step, the newest is kept; an oversized record is counted, not kept, and evicts nothing. The contract check of SL157. |
+
+### A rotated-out key verifies for a grace window only (SL159, decision SL159-D1)
+
+| Area | Change |
+|---|---|
+| `InMemoryKeyManagement` (`jCustos-events`, CWE-324, CWE-672) | `rotate(newKeyId)` keeps the previous key `ACCEPTED_FOR_VERIFICATION` for `DEFAULT_ROTATION_GRACE` (one hour, experimental) and reports it `EXPIRED` afterwards; the consume pipeline then rejects its envelopes as `KeyExpired`. New `rotate(newKeyId, grace)`; `Duration.ZERO` retires the old key at once. `rotate` refuses a key id the manager has used before - the current one, a rotated-out or a revoked one - so a revoked key cannot become active again. New constructors with a `Supplier<Instant>` clock. Until now a rotated-out key, and with it a leaked one, verified for the life of the process. |
+| `KeyStatus` (Javadoc) | `ACCEPTED_FOR_VERIFICATION` and `EXPIRED` describe the window. |
+| Tests | `KeyRotationGraceTest` (5): envelopes signed with the stolen previous key verify inside the window and are rejected as `KeyExpired` after it; `revoke` ends the window at once; the default of one hour; one window per generation; reused ids and a negative grace refused without changing the state. |
+
+### The in-memory sequence store holds a bounded number of scopes (SL160)
+
+| Area | Change |
+|---|---|
+| `InMemorySequenceStore` (`jCustos-events`, CWE-770) | At most `CapacityBound.DEFAULT_MAX_ENTRIES` (100 000) `(tenant, producer)` scopes, new constructor `(capacity)`, accessors `capacity()` and `size()`. A full store refuses a *new* scope - `compareAndAdvance` answers `false`, so the consumer rejects the envelope as `SequenceViolation` without marking it seen; `reserveNext` and `updateSequence` throw `IllegalStateException` with `events/sequence-store-capacity-exceeded` - and logs the code once at WARN. It never evicts a scope, which would accept its first sequence again. Removing a scope frees its slot. Until now a key holder whose producer is allowed for any tenant could open a scope per invented tenant without limit. |
+| `JCustosEventSequenceStore` (Javadoc), event-bus guide | The capacity contract; the guide recommends `allowForTenant` where the tenants of a producer are known. |
+| Tests | `InMemorySequenceStoreCapacityTest` (4): every path refuses a new scope when full and keeps the known ones; removals free slots; 16 threads creating 1 000 scopes fill exactly 100; the default bound. `SequenceScopeFloodTest` (2): 100 invented tenants through the real consume pipeline, the 101st rejected without a replay mark, a known scope continuing; a publish beyond the bound fails without using up a sequence. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1433,12 +1479,41 @@ maintainer's confirmation:
 | SL206-D2 (`4a590c21`) | Under which key are REST refusals bundled, and which route does a bundle carry? | (a) Event type, reason, client address or session reference, and sink; the first event of an interval keeps its route, the later ones carry none |
 | SL205-D1 (`94aa782b`) | How does the OpenAPI metadata describe the effective rule per operation? | (a) A new component `operations` keyed by signature with `OperationSecurity`; `classLevel()` and `methods()` stay as information, the three-argument constructor remains |
 | SL207-D1 (`412a1ade`) | Where is the route of `SessionStale` scrubbed? | (a) At the producer, `JCustosVersionEnforcer` |
+| SL158-D1 (`bfe2705b`) | How does the dead-letter store treat a record larger than its whole byte budget? | (b) Not kept, but counted and logged; its `DeadLettered` event is still published. A truncated entry (option a) can follow later |
+| SL159-D1 (`d5bab9b8`) | Which status has a rotated-out key of `InMemoryKeyManagement` after its grace window? | (a) `EXPIRED`, still resolvable, so envelopes are rejected as `KeyExpired`; default window one hour |
 
 ## Upgrading
 
 Raise the jCustos modules to 00.87.00 and resolve from `repo.jsentinel.eu/releases` first. Before
 deploying, check:
 
+- **`DeadLetteredEvent` has a fourth component (SL156), source change.** Record patterns that
+  deconstruct `DeadLetteredEvent` add `unauthenticated`; the three-argument constructor remains.
+  The canonical form of a dead letter about an authenticated envelope is unchanged. Alert
+  channels and audit chains that filter with `SelfObservabilityEvents.isUnauthenticatedRejection`
+  no longer receive the dead letters of keyless envelopes.
+- **`DeadLetterStoreContract` changed its hook (SL157), breaking for store implementors.**
+  `newDeadLetterStore(int)` is gone; override `newBoundedStore(int maxOpenRecords, long
+  maxRetainedBytes)` and return the store bounded by both, or `Optional.empty()` for a store that
+  is unbounded by design. Without an override the bound checks fail. The new contention check
+  fails a store that inherits the default `storeOrMerge`: implement it as one atomic step.
+- **Dead-letter stores bound the volume of their records (SL158), behaviour change.** The
+  in-memory store keeps at most 16 MiB of open records besides their number and evicts the
+  oldest; a single record above the budget is not kept but counted (`oversizedCount()`). Raise the
+  budget with `new InMemoryDeadLetterStore(capacity, maxRetainedBytes)` together with the body
+  limit of the transport if such envelopes must be kept. Own stores bound their volume as well
+  (`JCustosEventDeadLetterStore.store`).
+- **A rotated-out key expires (SL159), behaviour change.** After
+  `InMemoryKeyManagement.rotate(newKeyId)` the previous key verifies for one hour, then its
+  envelopes are rejected as `KeyExpired`. Consumers that still receive envelopes of the old
+  generation later (queues, retries, delayed replicas) pass a longer window to
+  `rotate(newKeyId, grace)`. `rotate` refuses a key id used before; rotate to a fresh id.
+- **The in-memory sequence store is bounded (SL160), behaviour change.** It holds 100 000
+  `(tenant, producer)` scopes; beyond that a new scope is refused (consume: `SequenceViolation`,
+  publish: `IllegalStateException` with `events/sequence-store-capacity-exceeded`) while known
+  ones go on. A consumer serving more scopes passes a larger capacity to
+  `new InMemorySequenceStore(capacity)`; grant producers their tenants with `allowForTenant`
+  where they are known.
 - **Abuse detection counts IPv6 per /64 (SL033), behaviour change.** `InMemoryAbuseDetectionService`
   counts the `CLIENT_ADDRESS` dimension per address bucket: every IPv6 address of one /64 now
   draws on one budget, so several hosts behind one /64 - a company network, a carrier-grade
