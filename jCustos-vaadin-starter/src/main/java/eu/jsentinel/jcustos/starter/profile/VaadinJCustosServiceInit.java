@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.ObservableJCustosVersionStore;
 import eu.jsentinel.jcustos.session.vaadin.JCustosVersionEnforcerListener;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionChangeBridge;
+import eu.jsentinel.jcustos.starter.errors.JCustosAccessDeniedView;
 import eu.jsentinel.jcustos.starter.errors.JCustosErrorHandler;
 import eu.jsentinel.jcustos.starter.errors.JCustosInternalErrorView;
 import com.vaadin.flow.component.Component;
@@ -75,6 +76,14 @@ import static java.util.Objects.requireNonNull;
  *       reach the session's error handler. Until 00.87.00 such an exception showed its root
  *       cause in the page, in production mode as well. An error view of the application for
  *       {@code Exception} is kept; the start log names the part as skipped then.</li>
+ *   <li>{@link Part#ACCESS_DENIED_VIEW} - the error view of a denied navigation
+ *       ({@link JCustosAccessDeniedView#install(ServiceInitEvent, boolean)}, SL209, since
+ *       00.87.00): the view of {@code VaadinSecurity.bootstrap().errorView(...)} is registered
+ *       for {@code SecurityException}; without one, and unless
+ *       {@link Options#withoutAccessDeniedView()}, {@link JCustosAccessDeniedView}, which
+ *       answers 403. An error view of the application for {@code SecurityException} is kept.
+ *       Until 00.87.00 a denial showed the error view for {@code Exception} - status 500 and
+ *       an ERROR line per denial - and the configured view was never used.</li>
  *   <li>{@link Part#OIDC_SESSION_REGISTRY_CLEANUP} - when a registry was passed through
  *       {@link Options#withOidcSessionRegistry(SessionRegistry)} and
  *       {@code jCustos-identity-oidc-vaadin} is on the class path: its
@@ -119,6 +128,13 @@ public final class VaadinJCustosServiceInit {
      * @since 00.87.00
      */
     ERROR_VIEW,
+    /**
+     * The error view for {@code SecurityException}: the view of {@code .errorView(...)} or
+     * {@link JCustosAccessDeniedView} (SL209).
+     *
+     * @since 00.87.00
+     */
+    ACCESS_DENIED_VIEW,
     /** {@code VaadinSessionRegistryCleanup} of the OIDC module. */
     OIDC_SESSION_REGISTRY_CLEANUP
   }
@@ -133,10 +149,27 @@ public final class VaadinJCustosServiceInit {
    *                            00.87.00)
    * @param oidcSessionRegistry the registry the application registers its OIDC sessions in,
    *                            or {@code null}; default {@code null}
+   * @param accessDeniedView    whether {@link JCustosAccessDeniedView} is registered for a
+   *                            denied navigation when {@code .errorView(...)} configured none;
+   *                            default {@code true} (SL209, since 00.87.00). A configured view
+   *                            is registered in any case.
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  public record Options(boolean errorHandler, boolean errorView, SessionRegistry oidcSessionRegistry) {
+  public record Options(boolean errorHandler, boolean errorView, SessionRegistry oidcSessionRegistry,
+                        boolean accessDeniedView) {
+
+    /**
+     * The shape of the 00.87.00 drafts before SL209; the access-denied view is installed.
+     *
+     * @param errorHandler        see {@link #errorHandler()}
+     * @param errorView           see {@link #errorView()}
+     * @param oidcSessionRegistry see {@link #oidcSessionRegistry()}
+     * @since 00.87.00
+     */
+    public Options(boolean errorHandler, boolean errorView, SessionRegistry oidcSessionRegistry) {
+      this(errorHandler, errorView, oidcSessionRegistry, true);
+    }
 
     /**
      * The shape of 00.84.00 to 00.86.00; the error view is installed.
@@ -148,9 +181,12 @@ public final class VaadinJCustosServiceInit {
       this(errorHandler, true, oidcSessionRegistry);
     }
 
-    /** @return the error handler and the error view, no OIDC session registry */
+    /**
+     * @return the error handler, the error view and the access-denied view, no OIDC session
+     *     registry
+     */
     public static Options defaults() {
-      return new Options(true, true, null);
+      return new Options(true, true, null, true);
     }
 
     /**
@@ -159,7 +195,7 @@ public final class VaadinJCustosServiceInit {
      * @return these options without {@link JCustosErrorHandler}
      */
     public Options withoutErrorHandler() {
-      return new Options(false, errorView, oidcSessionRegistry);
+      return new Options(false, errorView, oidcSessionRegistry, accessDeniedView);
     }
 
     /**
@@ -172,7 +208,21 @@ public final class VaadinJCustosServiceInit {
      */
     @ExperimentalJCustosApi
     public Options withoutErrorView() {
-      return new Options(errorHandler, false, oidcSessionRegistry);
+      return new Options(errorHandler, false, oidcSessionRegistry, accessDeniedView);
+    }
+
+    /**
+     * For an application that answers a denied navigation with its own error view for
+     * {@code SecurityException} and registers it itself. Without that view a denial shows the
+     * error view for {@code java.lang.Exception} (status 500). A view configured through
+     * {@code .errorView(...)} is registered all the same.
+     *
+     * @return these options without {@link JCustosAccessDeniedView}
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Options withoutAccessDeniedView() {
+      return new Options(errorHandler, errorView, oidcSessionRegistry, false);
     }
 
     /**
@@ -181,7 +231,7 @@ public final class VaadinJCustosServiceInit {
      */
     public Options withOidcSessionRegistry(SessionRegistry registry) {
       return new Options(errorHandler, errorView,
-          requireNonNull(registry, "registry must not be null"));
+          requireNonNull(registry, "registry must not be null"), accessDeniedView);
     }
   }
 
@@ -241,6 +291,16 @@ public final class VaadinJCustosServiceInit {
     } else {
       HasLogger.staticLogger().info("starter/error-view-skipped: withoutErrorView() - an "
           + "exception thrown while a view is entered shows the error view registered for it");
+    }
+
+    // SL209 (CWE-684, CWE-778): a denial is answered by the error view for SecurityException
+    String deniedSkipped = JCustosAccessDeniedView.install(event, options.accessDeniedView())
+        .fold(view -> null, code -> code);
+    if (deniedSkipped == null) {
+      installed.add(Part.ACCESS_DENIED_VIEW);
+    } else {
+      HasLogger.staticLogger().info("starter/access-denied-view-skipped ({}): the error view for "
+          + "SecurityException is left as it is", deniedSkipped);
     }
 
     if (options.oidcSessionRegistry() != null

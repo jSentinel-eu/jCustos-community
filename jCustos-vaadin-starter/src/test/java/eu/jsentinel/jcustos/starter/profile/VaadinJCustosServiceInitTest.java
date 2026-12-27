@@ -69,6 +69,7 @@ class VaadinJCustosServiceInitTest {
   void start() {
     JCustosServiceResolver.resetAll();
     SubjectStores.reset();
+    eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.reset();
     MockVaadin.setup(new Routes());
     service = (VaadinServletService) VaadinService.getCurrent();
   }
@@ -96,7 +97,8 @@ class VaadinJCustosServiceInitTest {
 
     // SB91: until 00.85.00 the enforcer was left out here, so a store registered afterwards
     // was never enforced
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ERROR_VIEW), parts);
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ERROR_VIEW,
+        Part.ACCESS_DENIED_VIEW), parts);
     assertEquals(1, enforcers(event).size());
     assertInstanceOf(JCustosErrorHandler.class, errorHandlerOfANewSession(),
         "every session created afterwards gets the reference error handler");
@@ -110,7 +112,8 @@ class VaadinJCustosServiceInitTest {
 
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class);
 
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ERROR_VIEW), parts);
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ERROR_VIEW,
+        Part.ACCESS_DENIED_VIEW), parts);
     assertEquals(1, enforcers(event).size(), "the request handler for UIDL requests and downloads");
     assertTrue(event.getAddedVaadinRequestInterceptor().anyMatch(JCustosVersionEnforcerListener.class::isInstance),
         "the request interceptor for push messages");
@@ -126,7 +129,7 @@ class VaadinJCustosServiceInitTest {
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class);
 
     assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.VERSION_CHANGE_BRIDGE, Part.ERROR_HANDLER,
-        Part.ERROR_VIEW), parts);
+        Part.ERROR_VIEW, Part.ACCESS_DENIED_VIEW), parts);
     assertEquals(1, observable.listenerCount());
     MockVaadin.tearDown();
     assertEquals(0, observable.listenerCount(), "the service-destroy listener removes the subscription");
@@ -141,8 +144,8 @@ class VaadinJCustosServiceInitTest {
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class,
         Options.defaults().withoutErrorHandler());
 
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_VIEW), parts,
-        "SB91: the enforcer is always installed; SL213: the error view stays");
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_VIEW, Part.ACCESS_DENIED_VIEW), parts,
+        "SB91: the enforcer is always installed; SL213, SL209: the error views stay");
     assertFalse(errorHandlerOfANewSession() instanceof JCustosErrorHandler);
   }
 
@@ -154,7 +157,8 @@ class VaadinJCustosServiceInitTest {
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class,
         Options.defaults().withoutErrorView());
 
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER), parts);
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ACCESS_DENIED_VIEW),
+        parts);
     assertEquals(InternalServerError.class, ApplicationRouteRegistry.getInstance(service.getContext())
         .getConfiguration().getExceptionHandlerByClass(Exception.class));
   }
@@ -168,6 +172,35 @@ class VaadinJCustosServiceInitTest {
     assertTrue(again.contains(Part.ERROR_VIEW), again.toString());
     assertEquals(JCustosInternalErrorView.class, ApplicationRouteRegistry.getInstance(service.getContext())
         .getConfiguration().getExceptionHandlerByClass(Exception.class));
+  }
+
+  @Test
+  @DisplayName("SL209 the default: JCustosAccessDeniedView is the error view for SecurityException; withoutAccessDeniedView() leaves it out")
+  void defaults_accessDeniedViewForSecurityException() {
+    Set<Part> withoutView = VaadinJCustosStarter.serviceInit(new ServiceInitEvent(service),
+        LoginTarget.class, Options.defaults().withoutAccessDeniedView());
+    assertFalse(withoutView.contains(Part.ACCESS_DENIED_VIEW), withoutView.toString());
+    assertEquals(null, ApplicationRouteRegistry.getInstance(service.getContext())
+        .getConfiguration().getExceptionHandlerByClass(SecurityException.class));
+
+    Set<Part> parts = VaadinJCustosStarter.serviceInit(new ServiceInitEvent(service),
+        LoginTarget.class);
+    assertTrue(parts.contains(Part.ACCESS_DENIED_VIEW), parts.toString());
+    assertEquals(eu.jsentinel.jcustos.starter.errors.JCustosAccessDeniedView.class,
+        ApplicationRouteRegistry.getInstance(service.getContext())
+            .getConfiguration().getExceptionHandlerByClass(SecurityException.class));
+  }
+
+  @Test
+  @DisplayName("SL209 Options: the former constructors keep the access-denied view")
+  void options_formerConstructorsKeepTheAccessDeniedView() {
+    assertTrue(new Options(true, null).accessDeniedView());
+    assertTrue(new Options(true, true, null).accessDeniedView());
+    assertTrue(Options.defaults().accessDeniedView());
+    assertFalse(Options.defaults().withoutAccessDeniedView().accessDeniedView());
+    assertFalse(Options.defaults().withoutAccessDeniedView().withoutErrorHandler()
+        .withoutErrorView().withOidcSessionRegistry(new RecordingSessionRegistry())
+        .accessDeniedView());
   }
 
   @Test

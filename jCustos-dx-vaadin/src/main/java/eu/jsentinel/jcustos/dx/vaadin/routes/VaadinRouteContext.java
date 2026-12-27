@@ -17,7 +17,11 @@
 package eu.jsentinel.jcustos.dx.vaadin.routes;
 
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
+import com.vaadin.flow.component.Component;
+import com.vaadin.flow.internal.ReflectTools;
+import com.vaadin.flow.router.HasErrorParameter;
 
+import java.lang.reflect.Modifier;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
@@ -27,19 +31,24 @@ import java.util.concurrent.atomic.AtomicReference;
  * V00.74 fluent bootstrap collects:
  *
  * <ul>
- *   <li>{@link #errorView()} — the Vaadin {@code Component} class to
- *       render when navigation is denied (alternative to the framework
- *       default redirect).</li>
- *   <li>{@link #afterLoginRoute()} — the route name to navigate to
- *       after a successful login. The Vaadin starter reads this from
- *       its login-flow callbacks.</li>
- *   <li>{@link #passwordResetRoute()} — the route name of the
- *       application's password-reset view. Linked from the login view's
- *       "forgot password" affordance.</li>
+ *   <li>{@link #errorView()} — the error view for a denied navigation: a
+ *       non-abstract {@link Component} implementing
+ *       {@code HasErrorParameter<SecurityException>}. The authorisation
+ *       listener answers a denial with a reroute to the error view for
+ *       {@link SecurityException}; {@code VaadinJCustosStarter.serviceInit(...)}
+ *       (part {@code ACCESS_DENIED_VIEW}) registers the published class as
+ *       that error view (SL209, since 00.87.00). Until 00.87.00 the class was
+ *       published but never read, and a denial showed Vaadin's
+ *       {@code InternalServerError}.</li>
+ *   <li>{@link #afterLoginRoute()} and {@link #passwordResetRoute()} — deprecated
+ *       for removal since 00.87.00 (SL209, decision SL209-D1): nothing in jCustos
+ *       reads them. The login view's {@code navigateToApp()} decides where a
+ *       successful login leads, and the application links its own
+ *       password-reset view. They stay readable for application code that
+ *       reads them itself.</li>
  * </ul>
  *
- * <p>Read by downstream Vaadin starter / app code at attach time;
- * written by {@code VaadinJCustosBootstrapImpl} once during
+ * <p>Written by {@code VaadinJCustosBootstrapImpl} once during
  * {@code install()}.
  *
  * <p><strong>Process-global, conflict-protected (ER43, CWE-1108).</strong>
@@ -65,11 +74,40 @@ public final class VaadinRouteContext {
   /**
    * Publishes the configured error-view component class.
    *
-   * @param errorViewClass non-null class
+   * @param errorViewClass non-null class; a non-abstract {@link Component} implementing
+   *                       {@code HasErrorParameter<SecurityException>} (SL209, since 00.87.00)
+   * @throws IllegalArgumentException if the class is no such error view (SL209)
    * @throws IllegalStateException if a different error view is already published (ER43)
    */
   public static void publishErrorView(Class<?> errorViewClass) {
-    publish(ERROR_VIEW, Objects.requireNonNull(errorViewClass, "errorViewClass"), "error view");
+    publish(ERROR_VIEW, requireSecurityErrorView(errorViewClass), "error view");
+  }
+
+  /**
+   * SL209 (CWE-684): checks that {@code errorViewClass} can be the error view of a denied
+   * navigation - a non-abstract {@link Component} implementing {@link HasErrorParameter} for
+   * exactly {@link SecurityException}, the exception the authorisation listener reroutes a
+   * denial with. A view for a supertype such as {@code Exception} would take over every
+   * navigation error; a view for a subtype is never chosen for a denial.
+   *
+   * @param errorViewClass the class to check; non-null
+   * @return {@code errorViewClass} as a component class
+   * @throws IllegalArgumentException if the class is no such error view
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static Class<? extends Component> requireSecurityErrorView(Class<?> errorViewClass) {
+    Objects.requireNonNull(errorViewClass, "errorViewClass");
+    if (!Component.class.isAssignableFrom(errorViewClass)
+        || !HasErrorParameter.class.isAssignableFrom(errorViewClass)
+        || Modifier.isAbstract(errorViewClass.getModifiers())
+        || !SecurityException.class.equals(
+            ReflectTools.getGenericInterfaceType(errorViewClass, HasErrorParameter.class))) {
+      throw new IllegalArgumentException("The error view " + errorViewClass.getName()
+          + " must be a non-abstract Component implementing HasErrorParameter<SecurityException>: "
+          + "a denied navigation is rerouted to the error view for SecurityException.");
+    }
+    return errorViewClass.asSubclass(Component.class);
   }
 
   /**
@@ -77,7 +115,10 @@ public final class VaadinRouteContext {
    *
    * @param route non-null, non-blank route name (without leading slash)
    * @throws IllegalStateException if a different after-login route is already published (ER43)
+   * @deprecated since 00.87.00, for removal (SL209): nothing in jCustos reads the route; the
+   *     login view's {@code navigateToApp()} decides where a successful login leads
    */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public static void publishAfterLoginRoute(String route) {
     publish(AFTER_LOGIN, Objects.requireNonNull(route, "route"), "after-login route");
   }
@@ -88,7 +129,10 @@ public final class VaadinRouteContext {
    * @param route non-null, non-blank route name (without leading slash)
    * @throws IllegalStateException if a different password-reset route is already published
    *     (ER43)
+   * @deprecated since 00.87.00, for removal (SL209): nothing in jCustos reads the route; the
+   *     application links its password-reset view itself
    */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public static void publishPasswordResetRoute(String route) {
     publish(PASSWORD_RESET, Objects.requireNonNull(route, "route"), "password-reset route");
   }
@@ -139,12 +183,20 @@ public final class VaadinRouteContext {
     return Optional.ofNullable(ERROR_VIEW.get());
   }
 
-  /** @return the configured after-login route, if any */
+  /**
+   * @return the configured after-login route, if any
+   * @deprecated since 00.87.00, for removal (SL209): nothing in jCustos reads the route
+   */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public static Optional<String> afterLoginRoute() {
     return Optional.ofNullable(AFTER_LOGIN.get());
   }
 
-  /** @return the configured password-reset route, if any */
+  /**
+   * @return the configured password-reset route, if any
+   * @deprecated since 00.87.00, for removal (SL209): nothing in jCustos reads the route
+   */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public static Optional<String> passwordResetRoute() {
     return Optional.ofNullable(PASSWORD_RESET.get());
   }

@@ -38,8 +38,8 @@ import java.util.Set;
  * denied; mark the public ones - home, login, setup - with {@code @PublicRoute}.
  * <p>
  * {@link #serviceInit(ServiceInitEvent, Class)} wires what needs the Vaadin service - the
- * security-version check, its proactive reaction, the reference error handler and error view
- * - in one call
+ * security-version check, its proactive reaction, the reference error handler and error view,
+ * and the error view of a denied navigation - in one call
  * from the application's {@code VaadinServiceInitListener}; see {@link VaadinJCustosServiceInit}.
  *
  * @since 00.72.00
@@ -65,15 +65,26 @@ public sealed interface VaadinJCustosStarter
    * (always; it resolves the version store per request, SB91), its proactive reaction (when
    * the store registered now is an {@code ObservableJCustosVersionStore}), the reference
    * error handler and, in place of Vaadin's {@code InternalServerError}, the reference error
-   * view for exceptions thrown while a view is entered (SL213, since 00.87.00). Call it from the application's {@code VaadinServiceInitListener}, after the
-   * bootstrap's {@code install()} and in the same listener - the {@code ServiceLoader} does
-   * not order two listeners:
+   * view for exceptions thrown while a view is entered (SL213, since 00.87.00), and the error
+   * view of a denied navigation - the one of {@code .errorView(...)} or
+   * {@code JCustosAccessDeniedView}, status 403 (SL209, since 00.87.00). Call it from the
+   * application's {@code VaadinServiceInitListener}, after the bootstrap's {@code install()}
+   * and in the same listener - the {@code ServiceLoader} does not order two listeners:
    * <pre>
    *   public void serviceInit(ServiceInitEvent event) {
-   *     VaadinSecurity.bootstrap().use(VaadinJCustosStarter.productionDefaults()) ... .install();
+   *     JCustosRuntime runtime = VaadinSecurity.bootstrap()
+   *         .use(VaadinJCustosStarter.productionDefaults()) ... .install();
+   *     // install() has logged every finding; act on them where the application must
+   *     if (runtime.healthCheck().overall() == Health.FAILED) {
+   *       ... // alert, or refuse to serve
+   *     }
    *     VaadinJCustosStarter.serviceInit(event, MyLoginView.class);
    *   }
    * </pre>
+   * Keep the returned {@code JCustosRuntime}: in {@code PRODUCTION} a configuration error does
+   * not stop the start, it is a finding on the runtime. {@code install()} logs each finding on
+   * the level of its severity and a summary line (SL215, since 00.87.00); the runtime is the
+   * place to evaluate them, for a health check or an alert.
    *
    * @param event         the service-init event; non-null
    * @param rerouteTarget where a session whose security version drifted is sent; non-null

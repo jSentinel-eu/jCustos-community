@@ -18,7 +18,9 @@ import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinJCustosBootstrap;
  * application's {@code LoginView} when it is unambiguous (JS-SEC-168, CWE-1188).
  * <ul>
  *   <li>{@code PRODUCTION} reports an incomplete security configuration as errors on the
- *       runtime; the application still starts.</li>
+ *       runtime; the application still starts. {@code install()} logs every finding on the
+ *       level of its severity, the errors at ERROR (SL215, since 00.87.00); keep the returned
+ *       runtime to act on them.</li>
  *   <li>{@code denyByDefault(true)}: a route without a security annotation is denied unless
  *       it carries {@code @PublicRoute}. Until 00.84.00 the profile set the mode only, and an
  *       unannotated route was public.</li>

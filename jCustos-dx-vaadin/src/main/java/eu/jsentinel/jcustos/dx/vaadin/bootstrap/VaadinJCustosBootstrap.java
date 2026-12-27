@@ -134,40 +134,62 @@ public interface VaadinJCustosBootstrap
   }
 
   /**
-   * V00.74: Configures the Vaadin {@code Component} class to render
-   * when navigation is denied. Published to
-   * {@link eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext}
-   * for the starter's authorization listener to consume at attach
-   * time (alternative to the framework default redirect).
+   * V00.74: Configures the error view a denied navigation is shown. The authorisation listener
+   * answers a denial with a reroute to the error view for {@link SecurityException}; the class
+   * is published to {@link eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext}, and
+   * {@code VaadinJCustosStarter.serviceInit(...)} registers it as that error view (part
+   * {@code ACCESS_DENIED_VIEW}). Without this option the starter registers its
+   * {@code JCustosAccessDeniedView}, which answers 403; an error view of the application for
+   * {@code SecurityException} takes precedence over both. An application that does not use the
+   * starter registers the view itself, for example with
+   * {@code RouteConfiguration.forApplicationScope()}, or lets Vaadin find it on the class path.
+   * <p>
+   * SL209 (since 00.87.00, CWE-684): the class must be a non-abstract {@code Component}
+   * implementing {@code HasErrorParameter<SecurityException>}; another class is refused at once
+   * with {@link IllegalArgumentException}. Until 00.87.00 the class was published, reported as a
+   * registered service and never read, so a denial still showed Vaadin's
+   * {@code InternalServerError}. The view must carry no restriction and must not be rendered in
+   * a restricted layout; the bootstrap reports such a view as {@code vaadin/error-view-restricted}
+   * (SB62).
    *
-   * @param errorViewClass non-null component class
+   * @param errorViewClass non-null error view class
    * @return this builder
+   * @throws IllegalArgumentException if the class is no {@code HasErrorParameter<SecurityException>}
+   *     component (SL209)
    * @since 00.74.00
    */
   VaadinJCustosBootstrap errorView(Class<?> errorViewClass);
 
   /**
-   * V00.74: Configures the route name to navigate to after a
-   * successful login. Published to
-   * {@link eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext}
-   * for the starter's login-flow callback to consume.
+   * V00.74: Records a route name to navigate to after a successful login.
    *
    * @param route non-blank route name (without leading slash)
    * @return this builder
    * @since 00.74.00
+   * @deprecated since 00.87.00, for removal (SL209, decision SL209-D1): nothing in jCustos reads
+   *     the route - the login view's {@code navigateToApp()} decides where a successful login
+   *     leads. Until 00.87.00 the route was reported as a registered service; now
+   *     {@code install()} reports {@code vaadin/route-hint-not-consumed} (WARNING, ERROR in
+   *     STRICT) and the route is no longer listed among the services. The value is still
+   *     published to {@code VaadinRouteContext} for application code that reads it.
    */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   VaadinJCustosBootstrap afterLoginRoute(String route);
 
   /**
-   * V00.74: Configures the route name of the password-reset view.
-   * Published to
-   * {@link eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext}
-   * so the application's login view can link to it.
+   * V00.74: Records the route name of the password-reset view.
    *
    * @param route non-blank route name (without leading slash)
    * @return this builder
    * @since 00.74.00
+   * @deprecated since 00.87.00, for removal (SL209, decision SL209-D1): no login view of jCustos
+   *     links the route - the application links its password-reset view itself. Until 00.87.00
+   *     the route was reported as a registered service; now {@code install()} reports
+   *     {@code vaadin/route-hint-not-consumed} (WARNING, ERROR in STRICT) and the route is no
+   *     longer listed among the services. The value is still published to
+   *     {@code VaadinRouteContext} for application code that reads it.
    */
+  @Deprecated(since = "00.87.00", forRemoval = true)
   VaadinJCustosBootstrap passwordResetRoute(String route);
 
   /**

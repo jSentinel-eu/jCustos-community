@@ -461,12 +461,14 @@ class VaadinJCustosBootstrapTest {
   }
 
   @Test
-  void afterLoginRoute_publishesToContextAndRuntime() {
+  @DisplayName("SL209: .afterLoginRoute(...) is published but reported as not consumed, not as a service")
+  void afterLoginRoute_isReportedAsNotConsumed() {
     eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.reset();
     FakeAuthenticationService<String, String> authn = FakeAuthenticationService.forType(String.class);
     FakeAuthorizationService<String> authz = new FakeAuthorizationService<>();
 
     JCustosRuntime runtime = VaadinSecurity.bootstrap()
+        .mode(JCustosBootstrapMode.PRODUCTION)
         .authentication(authn)
         .authorization(authz)
         .afterLoginRoute("dashboard")
@@ -476,17 +478,22 @@ class VaadinJCustosBootstrapTest {
         eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.afterLoginRoute()
             .orElseThrow());
     assertTrue(runtime.services().stream()
-        .anyMatch(s -> eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.class.equals(s.spi())
-            && "bootstrap-after-login=dashboard".equals(s.source())));
+        .noneMatch(s -> s.source().startsWith("bootstrap-after-login")), runtime.log());
+    assertTrue(runtime.warnings().stream()
+        .anyMatch(w -> VaadinJCustosBootstrapImpl.CODE_ROUTE_HINT_NOT_CONSUMED.equals(w.code())
+            && w.severity() == Severity.WARNING
+            && w.message().contains(".afterLoginRoute(\"dashboard\")")), runtime.log());
   }
 
   @Test
-  void passwordResetRoute_publishesToContextAndRuntime() {
+  @DisplayName("SL209: .passwordResetRoute(...) is published but reported as not consumed, not as a service")
+  void passwordResetRoute_isReportedAsNotConsumed() {
     eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.reset();
     FakeAuthenticationService<String, String> authn = FakeAuthenticationService.forType(String.class);
     FakeAuthorizationService<String> authz = new FakeAuthorizationService<>();
 
     JCustosRuntime runtime = VaadinSecurity.bootstrap()
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
         .authentication(authn)
         .authorization(authz)
         .passwordResetRoute("password-reset")
@@ -496,8 +503,74 @@ class VaadinJCustosBootstrapTest {
         eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.passwordResetRoute()
             .orElseThrow());
     assertTrue(runtime.services().stream()
-        .anyMatch(s -> eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.class.equals(s.spi())
-            && "bootstrap-password-reset=password-reset".equals(s.source())));
+        .noneMatch(s -> s.source().startsWith("bootstrap-password-reset")), runtime.log());
+    assertTrue(runtime.warnings().stream()
+        .anyMatch(w -> VaadinJCustosBootstrapImpl.CODE_ROUTE_HINT_NOT_CONSUMED.equals(w.code())
+            && w.severity() == Severity.WARNING), runtime.log());
+  }
+
+  @Test
+  @DisplayName("SL209: in STRICT a route hint without a reader refuses the start")
+  void routeHint_refusesStrict() {
+    eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.reset();
+    JCustosBootstrapException refused = assertThrows(JCustosBootstrapException.class, () ->
+        VaadinSecurity.bootstrap()
+            .mode(JCustosBootstrapMode.STRICT)
+            .authentication(FakeAuthenticationService.forType(String.class))
+            .authorization(new FakeAuthorizationService<String>())
+            .afterLoginRoute("dashboard")
+            .install());
+    assertTrue(refused.warnings().stream()
+        .anyMatch(w -> VaadinJCustosBootstrapImpl.CODE_ROUTE_HINT_NOT_CONSUMED.equals(w.code())
+            && w.severity() == Severity.ERROR), refused.getMessage());
+    assertTrue(eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.afterLoginRoute()
+        .isEmpty(), "the refused start publishes nothing");
+  }
+
+  @Test
+  @DisplayName("SL209: .errorView(...) refuses a class that is no HasErrorParameter<SecurityException>")
+  void errorView_refusesAClassThatIsNoSecurityErrorView() {
+    for (Class<?> wrong : java.util.List.of(String.class,
+        eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.NotAnErrorView.class,
+        eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.ExceptionErrorView.class,
+        AbstractAccessDeniedView.class)) {
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> VaadinSecurity.bootstrap().errorView(wrong), wrong.getName());
+      assertTrue(refused.getMessage().contains("HasErrorParameter<SecurityException>"),
+          refused.getMessage());
+    }
+    assertThrows(IllegalArgumentException.class, () ->
+        eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.publishErrorView(
+            eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.NotAnErrorView.class));
+    assertTrue(eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.errorView().isEmpty());
+  }
+
+  @Test
+  @DisplayName("SL209 with SB62: a restricted error view of .errorView(...) is reported")
+  void errorView_restrictedIsReported() {
+    eu.jsentinel.jcustos.dx.vaadin.routes.VaadinRouteContext.reset();
+    JCustosRuntime runtime = VaadinSecurity.bootstrap()
+        .mode(JCustosBootstrapMode.DEVELOPMENT)
+        .authentication(FakeAuthenticationService.forType(String.class))
+        .authorization(new FakeAuthorizationService<String>())
+        .errorView(RestrictedAccessDeniedView.class)
+        .install();
+    assertTrue(runtime.warnings().stream()
+        .anyMatch(w -> "vaadin/error-view-restricted".equals(w.code())
+            && w.message().contains(RestrictedAccessDeniedView.class.getName())), runtime.log());
+  }
+
+  /** SL209: an abstract error view cannot be instantiated by the router. */
+  @com.vaadin.flow.component.Tag(com.vaadin.flow.component.Tag.DIV)
+  abstract static class AbstractAccessDeniedView extends com.vaadin.flow.component.Component
+      implements com.vaadin.flow.router.HasErrorParameter<SecurityException> {
+  }
+
+  /** SL209: an error view under a restriction - never shown to the visitor it denies (SB62). */
+  @eu.jsentinel.jcustos.authorization.annotations.RequiresRole("ADMIN")
+  @eu.jsentinel.jcustos.dx.vaadin.errorviewcheck.ScopedErrorViewFilter.Scoped
+  public static final class RestrictedAccessDeniedView
+      extends eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.FirstAccessDeniedView {
   }
 
   @Test
@@ -512,8 +585,11 @@ class VaadinJCustosBootstrapTest {
         () -> VaadinSecurity.bootstrap().passwordResetRoute(""));
   }
 
-  /** Test-only stand-in for a real Vaadin error view; class identity is all that matters here. */
-  private static final class MyErrorView { }
+  /** SL209: an error view must be a HasErrorParameter<SecurityException> component. */
+  @eu.jsentinel.jcustos.dx.vaadin.errorviewcheck.ScopedErrorViewFilter.Scoped
+  public static final class MyErrorView
+      extends eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.FirstAccessDeniedView {
+  }
 
   // ── JS-SEC-068 (CWE-306): the session-management route needs an access requirement ──
 

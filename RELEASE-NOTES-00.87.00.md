@@ -1686,6 +1686,27 @@ deploy.
 | README, `FEATURES.md`, standalone demos, skill templates | README describes the new flow; `FEATURES.md` names `StandaloneLoginFlow` as a source of `LogoutPerformed`; the four standalone demos and the `Main.java.tmpl` templates of the `jcustos-standalone` and `jcustos-standalone-persistence` skills note what `loginFlow.logout()` triggers. |
 | Tests | `StandaloneLoginFlowLogoutAuditTest` (new): with a `SubjectClearingLogoutService` one `LogoutPerformed` (subject, `CurrentSession`), the listener once, store and token slot empty; without a service the flow's own event; no event without a login and none for a second logout; a throwing service leaves no binding and no token and is audited as `LogoutIncomplete`, not as `LogoutPerformed`; a `SubjectStore` whose lookup throws still has its binding removed and the token slot cleared. `StandaloneLogoutAuditBootstrapTest` (new, `jCustos-dx-standalone`): through `StandaloneSecurity.bootstrap().logout(...)`, login and `loginFlow.logout()` give one `LoginSucceeded`, one `LogoutPerformed` and one listener call. Demo tests: `DemoAppCliTest` and `DemoStandaloneJCustosTest` (`demo-standalone`), `StandaloneSkillDemoTest` (`demo-jcustos-standalone`) and `StandaloneSetupTest` (`demo-jcustos-standalone-hardening`, `demo-jcustos-standalone-persistence`) check that the audit contains `LogoutPerformed` after `loginFlow.logout()`. |
 
+### A denied navigation is answered with 403 by the configured or the starter's access-denied view (SL209, decision SL209-D1)
+
+| Area | Change |
+|---|---|
+| `JCustosAccessDeniedView` (`jCustos-vaadin-starter`, new, experimental, CWE-684, CWE-209, CWE-778) | The error view for `SecurityException`, the exception the authorisation listener reroutes a denied navigation with. Until 00.87.00 jCustos registered none, so the error view for `java.lang.Exception` answered every denial - Vaadin's `InternalServerError` or, since SL213, `JCustosInternalErrorView` - with status 500 and an ERROR line; a signed-in visitor could fill the error log and the 500 statistics at will by opening a route he may not see. The new view answers 403, shows the text of `jcustos.error.access-denied` (fallback "You do not have access to this page.") and nothing of the exception, and logs one WARN line without the exception and the location; the listener has audited the denial already. It carries Vaadin's default-handler marker, no restriction and no layout. `install(ServiceInitEvent, boolean)` returns a `Result` with the codes `starter/access-denied-view-routes-absent`, `starter/access-denied-view-own-view`, `vaadin/error-view-conflict`, `starter/access-denied-view-not-wanted` and `starter/access-denied-view-registration-failed`. |
+| `VaadinJCustosServiceInit` (`jCustos-vaadin-starter`), behaviour change | New part `Part.ACCESS_DENIED_VIEW`: `VaadinJCustosStarter.serviceInit(...)` registers the view of `.errorView(...)` for `SecurityException`, or `JCustosAccessDeniedView` when none is configured. An error view of the application for `SecurityException` is kept; if it differs from the configured one, the start log says `vaadin/error-view-conflict`. `Options` gains the component `accessDeniedView` and `withoutAccessDeniedView()` (a configured view is registered all the same); the former constructors remain and keep the view. |
+| `VaadinJCustosBootstrap.errorView(Class)` (`jCustos-dx-vaadin`), behaviour change | The class must be a non-abstract `Component` implementing `HasErrorParameter<SecurityException>`; another class is refused with `IllegalArgumentException` when the option is set. Until 00.87.00 the value was published to `VaadinRouteContext`, listed as the service `bootstrap-error-view` and never read. A restricted configured view is reported as `vaadin/error-view-restricted` (SB62) although the starter registers it only after `install()`. |
+| `VaadinRouteContext` (`jCustos-dx-vaadin`) | `publishErrorView` checks the class the same way; new `requireSecurityErrorView(Class)` (experimental). `publishAfterLoginRoute`, `publishPasswordResetRoute`, `afterLoginRoute()` and `passwordResetRoute()` are deprecated for removal. The Javadoc no longer claims that the starter reads the after-login route. |
+| `VaadinJCustosBootstrap.afterLoginRoute(String)`, `passwordResetRoute(String)`, deprecated for removal | Nothing in jCustos reads the two routes (decision SL209-D1, option b: no new redirect logic, and `LoginView` in `jCustos-vaadin` cannot read a holder of `jCustos-dx-vaadin`). They are no longer listed among the services (`bootstrap-after-login=...`, `bootstrap-password-reset=...`); `install()` reports `vaadin/route-hint-not-consumed` instead - WARNING, ERROR in `STRICT`. The value is still published for application code that reads it. |
+| Documentation | `docs/dx/5-minute-setup-vaadin.md`: the part table and the section "Denied navigation". |
+| Tests | `JCustosAccessDeniedViewBrowserlessTest` (5, new; browserless service with a real router, `InternalServerError` among the error routes, the real `AuthorizationListener`, a real bootstrap and a subject with the role `USER` on a route that requires `ADMIN`): the view of `.errorView(...)` is shown; without one `JCustosAccessDeniedView` with its text, no exception text, a WARN and no ERROR line, status 403; with `withoutAccessDeniedView()` the denial ends in `JCustosInternalErrorView` as before (control); an error view of the application is kept, with `vaadin/error-view-conflict` for a different configured one. `VaadinJCustosBootstrapTest`: both route hints are reported and not listed, `STRICT` refuses them, `.errorView(...)` refuses a non-view, an error view for `Exception`, an abstract view and a plain class, a restricted configured view is reported. `VaadinJCustosServiceInitTest`: the part, `withoutAccessDeniedView()`, the former `Options` constructors. The holder tests use real access-denied views. |
+
+### Every bootstrap finding is logged, also when the application discards the runtime (SL215)
+
+| Area | Change |
+|---|---|
+| `AbstractJCustosBootstrap.installAtomically` (`jCustos-dx`; Vaadin, REST and standalone), behaviour change, CWE-778, CWE-1188 | `install()` logs each finding on the level of its severity - ERROR as `error`, WARNING as `warn`, INFO as `debug` - as `jCustos bootstrap (<mode>) [<severity>] <code>: <message> Fix: <fix>`, then one summary line at INFO (`JCustosRuntime.summary()`). A start refused with `JCustosBootstrapException` logs its findings and `jCustos bootstrap (<mode>): start refused | ...` at ERROR before the exception leaves `install()`, so the reason is in the log also when the exception is swallowed. Until 00.87.00 the findings reached only the returned `JCustosRuntime`; in `PRODUCTION`, which starts with errors by contract, an application that discarded the runtime - as the Javadoc example of `VaadinJCustosStarter.serviceInit(...)` did - started without a single line about them. `bootstrap/mode-defaulted` (SL120) is logged once, with the others. New protected `logFindings(List, JCustosBootstrapMode)` and the constant `FINDINGS_LOG_PREFIX`. |
+| `JCustosBootstrapMode`, `ProductionDefaults`, `VaadinJCustosStarter` Javadoc | State that the findings are always logged; the `serviceInit` example keeps the runtime and evaluates it. |
+| Documentation | `docs/dx/5-minute-setup-vaadin.md`: the bootstrap example no longer logs `runtime.log()` itself and evaluates the health instead. |
+| Tests | `VaadinBootstrapFindingsLogTest` (4, new; real bootstrap, slf4j-simple output on `System.err`): in `PRODUCTION` with the session inventory without a requirement and without a logout service `install()` returns, and each ERROR finding (`session-management-view-without-requirement`, `logout/missing-service`, ...) is exactly one ERROR line, plus one summary line; in `STRICT` the ERROR lines and the refusal line are logged before the exception; in `DEVELOPMENT` the same finding is a WARN line; the starter Javadoc example keeps the runtime. `StandaloneBootstrapFindingsLogTest` and `RestBootstrapFindingsLogTest` (2 each, new): the same for the two other adapters. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1837,6 +1858,7 @@ maintainer's confirmation:
 | SL125-D1 (`b05a2e40`) | Does the wrapper index list guarded methods with erased parameter types in 00.87.00? | (b) No, planned with the DX reader of SC021-D1; the compile-time coverage check already refuses a merged overload |
 | SL126-D1 (`f8353163`) | What does the bootstrap wire next to `sessions/missing-store` for `.storeBacked(null)`? | (a) Only the store is skipped; policy, version store and subject id resolver stay wired |
 | SL220-D1 (`b6da0f34`) | Where does the Vaadin adapter set the binding cookie, and is the binding required by default? | (a) Automatically in `VaadinSessionStateStore.bind(..)`, required by default; opt-out `userAgentBindingRequired()` |
+| SL209-D1 (`699beff6`) | How are `errorView`, `afterLoginRoute` and `passwordResetRoute` of the Vaadin bootstrap treated - wired or withdrawn? | (b) `errorView` is wired (registered for `SecurityException`, the starter's `JCustosAccessDeniedView` with 403 as default); the two routes are deprecated and reported as `vaadin/route-hint-not-consumed` |
 
 ## Upgrading
 
@@ -3150,3 +3172,19 @@ deploying, check:
 - **A merged `@Secured` overload writes no wrapper (SL125).** A build that already failed with
   `processing/method-not-wrapped` since SC021 now also leaves no `<Type>Secured` source; rename
   one overload or guard the call through `JCustosEnforcer`.
+- **A denied Vaadin navigation answers 403 instead of 500 (SL209), behaviour change.** With
+  `VaadinJCustosStarter.serviceInit(...)` a denial shows `JCustosAccessDeniedView` (or the view of
+  `.errorView(...)`) with status 403 and a WARN line, no longer the error view for `Exception` with
+  500 and an ERROR line. Adapt monitoring rules that counted denials as 500s; an application error
+  view for `SecurityException` is kept, `Options.defaults().withoutAccessDeniedView()` keeps the
+  former behaviour.
+- **`.errorView(...)` accepts only an access-denied view (SL209), breaking for applications that
+  pass another class.** Pass a non-abstract component implementing
+  `HasErrorParameter<SecurityException>`; the same holds for `VaadinRouteContext.publishErrorView`.
+- **`.afterLoginRoute(...)` and `.passwordResetRoute(...)` are deprecated (SL209), breaking for
+  STRICT applications that use them.** Nothing read them; `install()` reports
+  `vaadin/route-hint-not-consumed`, an ERROR in `STRICT`. Implement `navigateToApp()` of the
+  `LoginView` subclass, link the password-reset view from the login view and remove both calls.
+- **Bootstrap findings are logged (SL215).** `install()` now writes every finding and a summary to
+  the log. An application that logs `runtime.log()` itself sees the findings twice; remove its own
+  line or keep it for the full service list.

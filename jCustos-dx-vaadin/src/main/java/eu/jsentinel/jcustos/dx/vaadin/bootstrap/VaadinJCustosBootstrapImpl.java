@@ -73,6 +73,14 @@ final class VaadinJCustosBootstrapImpl
   static final String CODE_LIFETIME_DELEGATION_NOT_APPLICABLE =
       "vaadin/session-lifetime-delegation-not-applicable";
 
+  /**
+   * SL209: a deprecated route hint ({@code .afterLoginRoute(...)}, {@code .passwordResetRoute(...)})
+   * that nothing in jCustos reads; WARNING, ERROR in STRICT.
+   *
+   * @since 00.87.00
+   */
+  static final String CODE_ROUTE_HINT_NOT_CONSUMED = "vaadin/route-hint-not-consumed";
+
   private Class<?> subjectType;
   private String loginRoute;
   private String stepUpRoute;
@@ -145,17 +153,20 @@ final class VaadinJCustosBootstrapImpl
 
   @Override
   public VaadinJCustosBootstrap errorView(Class<?> errorViewClass) {
-    this.errorView = Objects.requireNonNull(errorViewClass, "errorViewClass");
+    // SL209 (CWE-684): only a HasErrorParameter<SecurityException> is ever shown for a denial
+    this.errorView = VaadinRouteContext.requireSecurityErrorView(errorViewClass);
     return this;
   }
 
   @Override
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public VaadinJCustosBootstrap afterLoginRoute(String route) {
     this.afterLoginRoute = requireNonBlankRoute(route, "afterLoginRoute");
     return this;
   }
 
   @Override
+  @Deprecated(since = "00.87.00", forRemoval = true)
   public VaadinJCustosBootstrap passwordResetRoute(String route) {
     this.passwordResetRoute = requireNonBlankRoute(route, "passwordResetRoute");
     return this;
@@ -215,6 +226,7 @@ final class VaadinJCustosBootstrapImpl
    * current {@code VaadinService}; it only forgets the assurance of an ended session.
    */
   @Override
+  @SuppressWarnings("removal")
   protected Runnable captureAdapterState() {
     boolean managementPublished = SessionManagementContext.isPublished();
     SessionStore revocationStore = VaadinSessionRevocation.findSessionStore().orElse(null);
@@ -259,6 +271,7 @@ final class VaadinJCustosBootstrapImpl
     };
   }
 
+  @SuppressWarnings("removal")
   private JCustosRuntime installOnce() {
     List<RegisteredJCustosService> services = new ArrayList<>();
     List<JCustosBootstrapWarning> warnings = new ArrayList<>();
@@ -400,9 +413,9 @@ final class VaadinJCustosBootstrapImpl
       }
     }
 
-    // V00.74 (A2.1): publish Vaadin route hints for the starter to
-    // pick up at attach time. errorView is mandatory-class, the two
-    // route names are mandatory-non-blank (validated on the setter).
+    // V00.74 (A2.1): publish the Vaadin route hints. SL209 (CWE-684): the error view is
+    // registered for SecurityException by VaadinJCustosStarter.serviceInit(...); the two route
+    // names have no reader, so they are reported instead of being listed as services.
     if (errorView != null) {
       VaadinRouteContext.publishErrorView(errorView);
       services.add(new RegisteredJCustosService(
@@ -410,15 +423,16 @@ final class VaadinJCustosBootstrapImpl
     }
     if (afterLoginRoute != null) {
       VaadinRouteContext.publishAfterLoginRoute(afterLoginRoute);
-      services.add(new RegisteredJCustosService(
-          VaadinRouteContext.class, String.class,
-          ServiceSource.AFTER_LOGIN.value(afterLoginRoute), false));
+      reportRouteHintNotConsumed(".afterLoginRoute(\"" + afterLoginRoute + "\")",
+          "Implement navigateToApp() of your LoginView subclass and remove .afterLoginRoute(...).",
+          warnings);
     }
     if (passwordResetRoute != null) {
       VaadinRouteContext.publishPasswordResetRoute(passwordResetRoute);
-      services.add(new RegisteredJCustosService(
-          VaadinRouteContext.class, String.class,
-          ServiceSource.PASSWORD_RESET.value(passwordResetRoute), false));
+      reportRouteHintNotConsumed(".passwordResetRoute(\"" + passwordResetRoute + "\")",
+          "Link the password-reset view from your login view and remove "
+              + ".passwordResetRoute(...).",
+          warnings);
     }
 
     // SA12-2-D1: editions learn the mode here and may add findings or refuse the start
@@ -481,6 +495,22 @@ final class VaadinJCustosBootstrapImpl
               + "VaadinServiceInitListener."));
     }
     return Optional.of(new AdapterAssurance(store, VaadinAuthenticationAssurance::current));
+  }
+
+  /**
+   * SL209 (CWE-684): {@code .afterLoginRoute(...)} and {@code .passwordResetRoute(...)} are
+   * published to {@link VaadinRouteContext}, but no class of jCustos reads them. Until 00.87.00
+   * both were listed among the registered services, so the runtime report claimed an effect
+   * that did not exist.
+   * <ul>
+   *   <li>{@code vaadin/route-hint-not-consumed} - WARNING; ERROR in STRICT.</li>
+   * </ul>
+   */
+  private void reportRouteHintNotConsumed(String option, String fix,
+                                          List<JCustosBootstrapWarning> warnings) {
+    GateClass.UNSAFE.warningIn(state.mode(), CODE_ROUTE_HINT_NOT_CONSUMED,
+        option + " is deprecated and has no effect: no class of jCustos reads the route.",
+        fix).ifPresent(warnings::add);
   }
 
   /**
@@ -675,15 +705,23 @@ final class VaadinJCustosBootstrapImpl
    *   <li>{@code vaadin/error-view-restricted} - one finding per restricted error view;
    *       WARNING, ERROR in STRICT and PRODUCTION.</li>
    * </ul>
-   * Skipped when the route registry cannot be read where {@code install()} runs; the login
-   * route check reports that case as {@code vaadin/route-check-unavailable}.
+   * The registry check is skipped when the route registry cannot be read where
+   * {@code install()} runs; the login route check reports that case as
+   * {@code vaadin/route-check-unavailable}. The error view of {@code .errorView(...)} is checked
+   * in any case (SL209): the starter registers it only after {@code install()}.
    */
   private void checkErrorViews(List<JCustosBootstrapWarning> warnings) {
-    ErrorViewRestrictionCheck.check().peek(restricted -> restricted.forEach(finding ->
+    List<ErrorViewRestrictionCheck.RestrictedErrorView> restricted = new ArrayList<>(
+        ErrorViewRestrictionCheck.check().fold(found -> found, unreadable -> List.of()));
+    // SL209: the error view of .errorView(...) is registered only later, by the starter
+    if (errorView != null && restricted.stream().noneMatch(r -> r.errorView() == errorView)) {
+      restricted.addAll(ErrorViewRestrictionCheck.check(List.of(errorView)));
+    }
+    restricted.forEach(finding ->
         GateClass.BROKEN.warningIn(state.mode(),
             VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED,
             ErrorViewRestrictionCheck.message(finding),
-            VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED_FIX).ifPresent(warnings::add)));
+            VaadinDiagnosticContributor.ERROR_VIEW_RESTRICTED_FIX).ifPresent(warnings::add));
   }
 
   /**

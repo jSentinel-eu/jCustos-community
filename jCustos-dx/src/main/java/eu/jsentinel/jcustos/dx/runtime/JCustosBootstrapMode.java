@@ -28,10 +28,15 @@ package eu.jsentinel.jcustos.dx.runtime;
  *       explicitly allowed, and deviations from the secure defaults are
  *       only INFO.</li>
  *   <li>{@link #PRODUCTION} – all critical SPIs must be set; missing ones
- *       are recorded as warnings on the {@link JCustosRuntime}.</li>
+ *       are recorded as findings on the {@link JCustosRuntime}, and the
+ *       application still starts.</li>
  *   <li>{@link #STRICT} – any missing critical SPI is rejected via
  *       {@code JCustosBootstrapException}.</li>
  * </ul>
+ * <p>In every mode {@code install()} also logs each finding on the level of
+ * its severity (ERROR, WARN, DEBUG for INFO) and a summary line, a refused
+ * start before the exception leaves it (SL215, since 00.87.00). Until
+ * 00.87.00 the findings reached only the returned runtime.
  *
  * @since 00.72.00
  * @apiNote V00.73 — promoted to stable. Enum constants added in a

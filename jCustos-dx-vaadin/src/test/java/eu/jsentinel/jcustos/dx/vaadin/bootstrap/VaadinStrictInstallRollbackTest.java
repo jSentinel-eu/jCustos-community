@@ -55,7 +55,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class VaadinStrictInstallRollbackTest {
 
   /** Stands in for an error view; the route hint only stores the class. */
-  public static final class RefusedErrorView {
+  @eu.jsentinel.jcustos.dx.vaadin.errorviewcheck.ScopedErrorViewFilter.Scoped
+  @com.vaadin.flow.component.Tag(com.vaadin.flow.component.Tag.DIV)
+  public static final class RefusedErrorView extends com.vaadin.flow.component.Component
+      implements com.vaadin.flow.router.HasErrorParameter<SecurityException> {
+    @Override
+    public int setErrorParameter(com.vaadin.flow.router.BeforeEnterEvent event,
+        com.vaadin.flow.router.ErrorParameter<SecurityException> parameter) {
+      return com.svenruppert.dependencies.core.net.HttpStatus.FORBIDDEN.code();
+    }
   }
 
   @BeforeEach

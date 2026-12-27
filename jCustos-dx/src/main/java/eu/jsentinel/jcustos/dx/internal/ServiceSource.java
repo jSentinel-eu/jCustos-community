@@ -86,9 +86,15 @@ public enum ServiceSource {
   ACTIVATED("bootstrap-activated"),
   /** The error view. */
   ERROR_VIEW("bootstrap-error-view"),
-  /** The route after login; detail: the route. */
+  /**
+   * The route after login; detail: the route. No longer emitted since 00.87.00 (SL209): the
+   * route has no reader and is reported as {@code vaadin/route-hint-not-consumed} instead.
+   */
   AFTER_LOGIN("bootstrap-after-login", "="),
-  /** The password reset route; detail: the route. */
+  /**
+   * The password reset route; detail: the route. No longer emitted since 00.87.00 (SL209), as
+   * {@link #AFTER_LOGIN}.
+   */
   PASSWORD_RESET("bootstrap-password-reset", "="),
 
   // ---- standalone adapter --------------------------------------------------------------------

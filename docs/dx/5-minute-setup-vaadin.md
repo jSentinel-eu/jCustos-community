@@ -65,6 +65,7 @@ public final class MyAuthorizationService
 ## 3. Bootstrap the app
 
 ```java
+import eu.jsentinel.jcustos.dx.runtime.Health;
 import eu.jsentinel.jcustos.dx.vaadin.bootstrap.VaadinSecurity;
 import eu.jsentinel.jcustos.policy.api.Policy;
 import eu.jsentinel.jcustos.policy.api.SubjectPredicates;
@@ -85,10 +86,20 @@ public final class JCustosInit {
                 .deny("must be ADMIN or EDITOR")
                 .build()))
         .install();
-    HasLogger.staticLogger().info("{}", runtime.log());
+    // install() logs every finding on its own level and a summary line (SL215, 00.87.00);
+    // keep the runtime to act on the findings, for example in a health check
+    if (runtime.healthCheck().overall() == Health.FAILED) {
+      throw new IllegalStateException("security configuration incomplete: " + runtime.summary());
+    }
   }
 }
 ```
+
+`install()` writes each finding to the log - ERROR as `error`, WARNING as `warn`, INFO as
+`debug` - with its code and suggested fix, then one summary line; a `STRICT` start that is
+refused logs its findings before `JCustosBootstrapException` leaves `install()`. Until 00.87.00
+nothing was logged unless the application wrote `runtime.log()` itself; an application that still
+does so sees the findings twice.
 
 Fail-closed wiring, as the demos and skills ship it since 00.84.00:
 
@@ -196,7 +207,7 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
 ### One call at service init (00.84.00)
 
 What needs the Vaadin service - the security-version check, its proactive reaction, the error
-handler and the error view - is wired by one call from the application's `VaadinServiceInitListener` (registered in
+handler, the error view and the view of a denied navigation - is wired by one call from the application's `VaadinServiceInitListener` (registered in
 `META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`), after the bootstrap:
 
 ```java
@@ -217,6 +228,7 @@ public final class AppServiceInitListener implements VaadinServiceInitListener {
 | `VaadinJCustosVersionChangeBridge` - drift acted on at once (R8) | a store is registered at the time of the call and it is an `ObservableJCustosVersionStore` |
 | `JCustosErrorHandler` on every new session | always, unless `Options.defaults().withoutErrorHandler()` |
 | `JCustosInternalErrorView` for `java.lang.Exception` (since 00.87.00, SL213) | Vaadin's `InternalServerError` is the error view for `Exception` - an error view of the application is kept - unless `Options.defaults().withoutErrorView()` |
+| Error view for `SecurityException` - the view of `.errorView(...)`, else `JCustosAccessDeniedView` (since 00.87.00, SL209) | no error view of the application is registered for `SecurityException`; the default view unless `Options.defaults().withoutAccessDeniedView()` |
 | `VaadinSessionRegistryCleanup` of the OIDC module | `Options.defaults().withOidcSessionRegistry(registry)` and `jCustos-identity-oidc-vaadin` on the class path |
 
 `serviceInit(...)` returns the installed parts and logs them (`starter/service-init: installed
@@ -350,6 +362,22 @@ the application for `java.lang.Exception` is kept, and the start log names the p
 leaves Vaadin's view in place. In a servlet container that scans the class path for
 `HasErrorParameter` implementations Vaadin finds the view on its own; an error view of the
 application for `Exception` takes precedence there too.
+
+**Denied navigation (00.87.00, SL209).** The authorisation listener answers a navigation it
+denies with a reroute to the error view for `SecurityException`. Until 00.87.00 jCustos
+registered none, so the error view for `Exception` answered: status 500 and one ERROR line per
+denial, which a signed-in visitor could repeat at will. `VaadinJCustosStarter.serviceInit(...)`
+now registers the view of `VaadinSecurity.bootstrap().errorView(MyAccessDeniedView.class)` -
+a non-abstract component implementing `HasErrorParameter<SecurityException>`; another class is
+refused with `IllegalArgumentException` - or, without one, `JCustosAccessDeniedView`: status
+403, the text of `jcustos.error.access-denied` (fallback *"You do not have access to this
+page."*), nothing of the exception, one WARN line. An error view of the application for
+`SecurityException` is kept; if it differs from the one of `.errorView(...)`, the start log says
+`vaadin/error-view-conflict`. The error view must carry no restriction and must not be rendered
+in a restricted layout (see above). `.afterLoginRoute(...)` and `.passwordResetRoute(...)` are
+deprecated: nothing reads them, and `install()` reports `vaadin/route-hint-not-consumed`
+(WARNING, ERROR in STRICT). Implement `navigateToApp()` of the `LoginView` subclass and link the
+password-reset view from it instead.
 
 ### Translating the login view and the logout confirmation (00.84.20)
 

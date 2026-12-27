@@ -315,6 +315,13 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
    * {@link eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapExtension} publishes on its own.
    * The rollback does not close the window between a publication and the throw: requests must
    * not be served before {@code install()} has returned.
+   * <p>
+   * SL215 (since 00.87.00, CWE-778): every finding is logged here, for all three adapters -
+   * see {@link #logFindings(List, JCustosBootstrapMode)} - followed by one summary line; a
+   * start refused with {@link eu.jsentinel.jcustos.dx.bootstrap.JCustosBootstrapException} logs
+   * its findings before the exception leaves {@code install()}. Until 00.87.00 the findings
+   * reached only the returned {@link JCustosRuntime}, so a {@code PRODUCTION} start whose caller
+   * discarded the runtime left its errors unseen.
    *
    * @param body the adapter's install body; non-null
    * @return the runtime the body returned
@@ -348,8 +355,19 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       }
     });
     try {
-      return body.get();
+      JCustosRuntime runtime = body.get();
+      // SL215 (CWE-778): the findings reach the log without the caller's help
+      logFindings(runtime.warnings(), runtime.mode());
+      HasLogger.staticLogger().info("{} ({}): {}", FINDINGS_LOG_PREFIX, runtime.mode(),
+          runtime.summary());
+      return runtime;
     } catch (RuntimeException refused) {
+      if (refused instanceof JCustosBootstrapException bootstrapRefusal) {
+        // SL215: logged before the exception leaves, so a swallowed refusal still has its reason
+        logFindings(bootstrapRefusal.warnings(), state.mode());
+        HasLogger.staticLogger().error("{} ({}): start refused | {}", FINDINGS_LOG_PREFIX,
+            state.mode(), findingCounts(bootstrapRefusal.warnings()));
+      }
       for (Runnable restorer : restorers) {
         try {
           restorer.run();
@@ -359,6 +377,49 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
       }
       throw refused;
     }
+  }
+
+  /**
+   * SL215: the prefix of every line {@link #logFindings(List, JCustosBootstrapMode)} and the
+   * summary of {@link #installAtomically(Supplier)} write.
+   *
+   * @since 00.87.00
+   */
+  public static final String FINDINGS_LOG_PREFIX = "jCustos bootstrap";
+
+  /**
+   * SL215 (CWE-778, CWE-1188): writes each finding on the level of its severity -
+   * {@link Severity#ERROR} as {@code error}, {@link Severity#WARNING} as {@code warn},
+   * {@link Severity#INFO} as {@code debug} - with mode, code, message and suggested fix:
+   * {@code jCustos bootstrap (<mode>) [<severity>] <code>: <message> Fix: <fix>}. A finding
+   * carries what {@link JCustosRuntime#log()} carries - class names, route names, codes - and
+   * never a credential or a value a visitor supplied.
+   *
+   * @param warnings the findings; non-null
+   * @param mode     the mode of the start; non-null
+   * @since 00.87.00
+   */
+  protected static void logFindings(List<JCustosBootstrapWarning> warnings,
+                                    JCustosBootstrapMode mode) {
+    Objects.requireNonNull(warnings, "warnings");
+    Objects.requireNonNull(mode, "mode");
+    for (JCustosBootstrapWarning finding : warnings) {
+      String format = "{} ({}) [{}] {}: {} Fix: {}";
+      Object[] arguments = {FINDINGS_LOG_PREFIX, mode, finding.severity(), finding.code(),
+          finding.message(), finding.suggestedFix()};
+      switch (finding.severity()) {
+        case ERROR -> HasLogger.staticLogger().error(format, arguments);
+        case WARNING -> HasLogger.staticLogger().warn(format, arguments);
+        // INFO
+        default -> HasLogger.staticLogger().debug(format, arguments);
+      }
+    }
+  }
+
+  private static String findingCounts(List<JCustosBootstrapWarning> warnings) {
+    return warnings.stream().filter(w -> w.severity() == Severity.ERROR).count() + " errors | "
+        + warnings.stream().filter(w -> w.severity() == Severity.WARNING).count() + " warnings | "
+        + warnings.stream().filter(w -> w.severity() == Severity.INFO).count() + " INFO";
   }
 
   /**
@@ -425,7 +486,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
   /**
    * SL120 (CWE-1188): a bootstrap that never calls {@code .mode(...)} runs as
    * {@link JCustosBootstrapMode#COMMUNITY_DEFAULTS}. That is reported as the WARNING
-   * {@code bootstrap/mode-defaulted} and logged once per start at WARN, so the choice that was
+   * {@code bootstrap/mode-defaulted} and logged once per start at WARN (with the other
+   * findings, SL215), so the choice that was
    * never made is visible in {@link JCustosRuntime#warnings()}, the health check and the log.
    * Until 00.87.00 nothing told the application that the mode had been defaulted.
    *
@@ -439,9 +501,8 @@ public abstract class AbstractJCustosBootstrap<B extends CommonJCustosBootstrap<
         + "runs as COMMUNITY_DEFAULTS.";
     String fix = "Call .mode(JCustosBootstrapMode.PRODUCTION) or "
         + ".mode(JCustosBootstrapMode.DEVELOPMENT).";
+    // logged at WARN with every other finding by installAtomically (SL215), so only once
     report(warnings, FindingCode.BOOTSTRAP_MODE_DEFAULTED, message, fix);
-    HasLogger.staticLogger().warn("{}: {} {}", FindingCode.BOOTSTRAP_MODE_DEFAULTED.code(),
-        message, fix);
   }
 
   /**

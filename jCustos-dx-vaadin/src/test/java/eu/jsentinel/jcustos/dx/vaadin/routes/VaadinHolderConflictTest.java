@@ -15,8 +15,8 @@ import eu.jsentinel.jcustos.components.SecuredVisibility.Requirement;
 import eu.jsentinel.jcustos.session.InMemorySessionStore;
 import eu.jsentinel.jcustos.session.SessionRecord;
 import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
-import com.vaadin.flow.component.html.Div;
-import com.vaadin.flow.component.html.Span;
+import eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.FirstAccessDeniedView;
+import eu.jsentinel.jcustos.dx.vaadin.routes.AccessDeniedTestViews.SecondAccessDeniedView;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -108,18 +108,18 @@ class VaadinHolderConflictTest {
   @Test
   @DisplayName("VaadinRouteContext: a different value throws and keeps the first; an equal value passes")
   void routeHintsRefuseADifferentValue() {
-    VaadinRouteContext.publishErrorView(Div.class);
+    VaadinRouteContext.publishErrorView(FirstAccessDeniedView.class);
     VaadinRouteContext.publishAfterLoginRoute("home");
     VaadinRouteContext.publishPasswordResetRoute("reset");
 
     assertDoesNotThrow(() -> {
-      VaadinRouteContext.publishErrorView(Div.class);
+      VaadinRouteContext.publishErrorView(FirstAccessDeniedView.class);
       VaadinRouteContext.publishAfterLoginRoute("home");
       VaadinRouteContext.publishPasswordResetRoute("reset");
-      VaadinRouteContext.requireCompatible(Div.class, "home", "reset");
+      VaadinRouteContext.requireCompatible(FirstAccessDeniedView.class, "home", "reset");
       VaadinRouteContext.requireCompatible(null, null, null);
     });
-    assertThrows(IllegalStateException.class, () -> VaadinRouteContext.publishErrorView(Span.class));
+    assertThrows(IllegalStateException.class, () -> VaadinRouteContext.publishErrorView(SecondAccessDeniedView.class));
     assertThrows(IllegalStateException.class,
         () -> VaadinRouteContext.publishAfterLoginRoute("dashboard"));
     assertThrows(IllegalStateException.class,
@@ -127,7 +127,7 @@ class VaadinHolderConflictTest {
     assertThrows(IllegalStateException.class,
         () -> VaadinRouteContext.requireCompatible(null, "dashboard", null));
 
-    assertEquals(Optional.of(Div.class), VaadinRouteContext.errorView());
+    assertEquals(Optional.of(FirstAccessDeniedView.class), VaadinRouteContext.errorView());
     assertEquals(Optional.of("home"), VaadinRouteContext.afterLoginRoute());
     assertEquals(Optional.of("reset"), VaadinRouteContext.passwordResetRoute());
 
