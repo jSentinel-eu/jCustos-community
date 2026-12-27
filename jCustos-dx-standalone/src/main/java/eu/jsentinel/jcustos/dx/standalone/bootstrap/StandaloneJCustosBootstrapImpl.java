@@ -58,6 +58,18 @@ final class StandaloneJCustosBootstrapImpl
    */
   static final String AMBIGUOUS_SUBJECT_STORE = "ambiguous-subject-store";
 
+  /**
+   * SL174 (00.87.00): the process-global {@link StandaloneThreadPropagationContext} already holds
+   * a different strategy; the start is refused in every mode.
+   */
+  static final String THREAD_PROPAGATION_CONFLICT = "standalone/thread-propagation-conflict";
+
+  /**
+   * SL174 (00.87.00): the process-global {@link StandaloneInteractiveLoginContext} already holds
+   * a different configuration; the start is refused in every mode.
+   */
+  static final String INTERACTIVE_LOGIN_CONFLICT = "standalone/interactive-login-conflict";
+
   private SubjectStore subjectStore;
   private ThreadPropagationStrategy threadPropagation;
   private InteractiveLoginConfiguration interactiveLogin;
@@ -170,8 +182,12 @@ final class StandaloneJCustosBootstrapImpl
     // methods (e.g. sessions emit standalone/sessions-not-applicable INFO).
     applyCommonConfiguration(AdapterKind.STANDALONE, services, warnings);
 
+    // SL174 (CWE-665): a holder that already carries a different value is a finding, checked
+    // before anything is published into it, so the refusal names its cause
+    boolean holderConflict = reportHolderConflicts(warnings);
+
     // V00.74 (A2.3): publish thread-propagation strategy.
-    if (threadPropagation != null) {
+    if (threadPropagation != null && !holderConflict) {
       StandaloneThreadPropagationContext.publish(threadPropagation);
       services.add(new RegisteredJCustosService(
           StandaloneThreadPropagationContext.class,
@@ -184,12 +200,17 @@ final class StandaloneJCustosBootstrapImpl
       }
     }
     // V00.74 (A2.3): publish interactive-login configuration.
-    if (interactiveLogin != null) {
+    if (interactiveLogin != null && !holderConflict) {
       StandaloneInteractiveLoginContext.publish(interactiveLogin);
       services.add(new RegisteredJCustosService(
           StandaloneInteractiveLoginContext.class,
           InteractiveLoginConfiguration.class,
           ServiceSource.INTERACTIVE_LOGIN.value(), false));
+    }
+    // SL174-D1: a holder conflict refuses the start in every mode, like an ambiguous
+    // registration (ER32-D1); installAtomically puts back what this start changed
+    if (holderConflict) {
+      throw new JCustosBootstrapException(warnings);
     }
 
     // SA12-2-D1: editions learn the mode here and may add findings or refuse the start
@@ -258,6 +279,46 @@ final class StandaloneJCustosBootstrapImpl
           .ifPresent(warnings::add);
     }
     return null;
+  }
+
+  /**
+   * SL174 (00.87.00, CWE-665): the thread-propagation and interactive-login holders are
+   * process-global and refuse a different value ({@link StandaloneThreadPropagationContext#publish}
+   * and {@link StandaloneInteractiveLoginContext#publish}, R06). Until 00.87.00 a second
+   * bootstrap in the same JVM with another strategy or configuration failed inside
+   * {@code publish(...)} with a bare {@link IllegalStateException} that carried no findings. The
+   * conflict is now reported before anything is published, as {@link #THREAD_PROPAGATION_CONFLICT}
+   * or {@link #INTERACTIVE_LOGIN_CONFLICT} - an ERROR in every mode - and the caller refuses the
+   * start with {@link JCustosBootstrapException}. The value already held stays in force.
+   *
+   * @return {@code true} when at least one conflict was reported
+   */
+  private boolean reportHolderConflicts(List<JCustosBootstrapWarning> warnings) {
+    int before = warnings.size();
+    ThreadPropagationStrategy heldStrategy =
+        StandaloneThreadPropagationContext.strategy().orElse(null);
+    if (threadPropagation != null && heldStrategy != null
+        && !heldStrategy.equals(threadPropagation)) {
+      GateClass.FATAL.warningIn(state.mode(), THREAD_PROPAGATION_CONFLICT,
+          "threadPropagation(...) asks for " + threadPropagation.mode() + ", but the "
+              + "process-global StandaloneThreadPropagationContext already holds "
+              + heldStrategy.mode() + " from an earlier bootstrap in this JVM.",
+          "Run one bootstrap per JVM with one thread-propagation strategy, or call "
+              + "StandaloneThreadPropagationContext.reset() before an intentional re-init.")
+          .ifPresent(warnings::add);
+    }
+    InteractiveLoginConfiguration heldLogin =
+        StandaloneInteractiveLoginContext.configuration().orElse(null);
+    if (interactiveLogin != null && heldLogin != null && !heldLogin.equals(interactiveLogin)) {
+      GateClass.FATAL.warningIn(state.mode(), INTERACTIVE_LOGIN_CONFLICT,
+          "interactiveLogin(...) differs from the configuration the process-global "
+              + "StandaloneInteractiveLoginContext already holds from an earlier bootstrap in "
+              + "this JVM.",
+          "Run one bootstrap per JVM with one interactive-login configuration, or call "
+              + "StandaloneInteractiveLoginContext.reset() before an intentional re-init.")
+          .ifPresent(warnings::add);
+    }
+    return warnings.size() > before;
   }
 
   /**

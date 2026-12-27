@@ -20,6 +20,7 @@ import eu.jsentinel.jcustos.authorization.annotations.JCustosAnnotation;
 import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.api.AccessEvaluator;
 import eu.jsentinel.jcustos.authorization.api.AuthorizationEvaluator;
+import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 
 import java.lang.annotation.Annotation;
 import java.lang.annotation.Repeatable;
@@ -289,6 +290,25 @@ public final class JCustosAnnotationScanner {
    */
   public Optional<AnnotationAccessEvaluatorPair<Annotation>> scan(AnnotatedElement element) {
     return cache.computeIfAbsent(element, this::doScan);
+  }
+
+  /**
+   * The restriction written on {@code element} itself - directly or as a composed annotation -
+   * without anything it inherits from a supertype, its class or a declaration it overrides.
+   * {@link #scan(AnnotatedElement)} answers which restriction applies; this method answers
+   * which one the element declares. {@code SecuredProxy} uses it to find restrictions on a
+   * delegate class that the proxy would not enforce (SL175).
+   *
+   * @param element the annotated element; non-null
+   * @return the pair, or empty if the element declares no restriction of its own
+   * @throws IllegalStateException if more than one restriction annotation is found, or a
+   *                               repeatable restriction is repeated (SB14)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public Optional<AnnotationAccessEvaluatorPair<Annotation>> scanOwn(AnnotatedElement element) {
+    Objects.requireNonNull(element, "element must not be null");
+    return scanDeclared(element);
   }
 
   private Optional<AnnotationAccessEvaluatorPair<Annotation>> doScan(AnnotatedElement element) {

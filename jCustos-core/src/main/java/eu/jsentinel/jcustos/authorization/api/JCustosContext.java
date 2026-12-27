@@ -52,6 +52,7 @@ import eu.jsentinel.jcustos.session.JCustosVersionStore;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 
+import java.lang.reflect.Modifier;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -117,6 +118,9 @@ import java.util.stream.StreamSupport;
  */
 @ExperimentalJCustosApi
 public final class JCustosContext {
+
+  /** SL173: the static factory {@link ServiceLoader} prefers in a named module. */
+  private static final String PROVIDER_FACTORY_METHOD = "provider";
 
   private final AtomicReference<AuthenticationService<?, ?>> authenticationServiceRef =
       new AtomicReference<>();
@@ -743,7 +747,19 @@ public final class JCustosContext {
    * {@link #setLoginAttemptPolicy(LoginAttemptPolicy)}. Unlike
    * {@link #loginAttemptPolicy()} this neither creates the default nor logs.
    *
+   * <p>SL173 (since 00.87.00, CWE-392): while no policy is held, the registrations are judged
+   * by their type ({@link ServiceLoader.Provider#type()}) and none is instantiated, so the
+   * diagnostics run of {@code JCustosDiagnostics.inspect()} can ask without triggering the
+   * constructor of a registered policy. Until 00.87.00 the lookup instantiated the registration.
+   * One form of registration cannot be judged by its type: a provider in a named module that
+   * declares a public static {@code provider()} factory, whose {@code Provider#type()} is the
+   * class declaring the factory, not the policy it returns. Such a registration is still
+   * instantiated, as before 00.87.00, so a factory that returns a {@link NoopLoginAttemptPolicy}
+   * is reported.
+   *
    * @return {@code true} when the effective policy is the no-op
+   * @throws IllegalStateException when no policy is held and more than one implementation is
+   *                               registered, as before
    * @since 00.84.00
    */
   public boolean isLoginThrottlingDisabled() {
@@ -751,11 +767,42 @@ public final class JCustosContext {
     if (cached != null) {
       return cached instanceof NoopLoginAttemptPolicy;
     }
-    return findSingleService(
-        LoginAttemptPolicy.class,
-        services(LoginAttemptPolicy.class))
-        .filter(NoopLoginAttemptPolicy.class::isInstance)
-        .isPresent();
+    List<ServiceLoader.Provider<LoginAttemptPolicy>> registered =
+        serviceProviders(LoginAttemptPolicy.class);
+    if (registered.size() > 1) {
+      throw multipleServiceTypes(LoginAttemptPolicy.class,
+          registered.stream().map(ServiceLoader.Provider::type).toList());
+    }
+    if (registered.isEmpty()) {
+      return false;
+    }
+    ServiceLoader.Provider<LoginAttemptPolicy> only = registered.getFirst();
+    if (isProviderFactory(only.type())) {
+      // SL173: the type declares provider(), it is not the policy; only the instance can tell
+      return only.get() instanceof NoopLoginAttemptPolicy;
+    }
+    return NoopLoginAttemptPolicy.class.isAssignableFrom(only.type());
+  }
+
+  /**
+   * SL173: whether {@link ServiceLoader} obtains the provider from a public static
+   * {@code provider()} method of {@code type} rather than from its constructor - which it does
+   * only for a type in a named module. Its {@link ServiceLoader.Provider#type()} is then the
+   * class declaring the factory, and says nothing about the instance the factory returns.
+   *
+   * @param type the type a {@link ServiceLoader.Provider} reports
+   * @return {@code true} when the registration has to be instantiated to be judged
+   */
+  static boolean isProviderFactory(Class<?> type) {
+    if (!type.getModule().isNamed()) {
+      return false;
+    }
+    try {
+      int modifiers = type.getDeclaredMethod(PROVIDER_FACTORY_METHOD).getModifiers();
+      return Modifier.isPublic(modifiers) && Modifier.isStatic(modifiers);
+    } catch (NoSuchMethodException noFactory) {
+      return false;
+    }
   }
 
   /**
@@ -2100,6 +2147,29 @@ public final class JCustosContext {
   }
 
   /**
+   * SL173: the registrations {@link #services(Class)} would instantiate, looked up under the
+   * same class loaders, without instantiating any of them.
+   *
+   * @param type the service type
+   * @param <S>  the service type
+   * @return the registered providers, possibly empty
+   */
+  static <S> List<ServiceLoader.Provider<S>> serviceProviders(Class<S> type) {
+    ClassLoader context = Thread.currentThread().getContextClassLoader();
+    List<ServiceLoader.Provider<S>> found = loadProviders(type, context);
+    ClassLoader own = JCustosContext.class.getClassLoader();
+    if (!found.isEmpty() || context == own) {
+      return found;
+    }
+    return loadProviders(type, own);
+  }
+
+  private static <S> List<ServiceLoader.Provider<S>> loadProviders(Class<S> type,
+                                                                   ClassLoader loader) {
+    return ServiceLoader.load(type, loader).stream().toList();
+  }
+
+  /**
    * SL022: the single registration of {@code type} - see {@link #services(Class)} - or empty. An
    * empty result is remembered for the calling thread's context class loader, and the lookup is
    * not repeated under that loader until {@link #forgetEmptyLookups(Class)} or
@@ -2333,10 +2403,22 @@ public final class JCustosContext {
             + "via the ServiceLoader mechanism.");
   }
 
+  /** SL173: {@link #multipleServices} for registrations known by their type only. */
+  private static IllegalStateException multipleServiceTypes(Class<?> serviceType,
+                                                            List<? extends Class<?>> types) {
+    return multipleImplementations(serviceType, types.stream()
+        .map(Class::getName)
+        .collect(Collectors.joining(", ")));
+  }
+
   private static IllegalStateException multipleServices(Class<?> serviceType, Iterable<?> services) {
-    String implementations = StreamSupport.stream(services.spliterator(), false)
+    return multipleImplementations(serviceType, StreamSupport.stream(services.spliterator(), false)
         .map(service -> service.getClass().getName())
-        .collect(Collectors.joining(", "));
+        .collect(Collectors.joining(", ")));
+  }
+
+  private static IllegalStateException multipleImplementations(Class<?> serviceType,
+                                                               String implementations) {
     return new IllegalStateException(
         "Unable to resolve " + serviceType.getSimpleName() + " — "
             + "multiple implementations found in META-INF/services/"

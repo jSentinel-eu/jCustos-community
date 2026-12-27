@@ -52,6 +52,29 @@ class JCustosAnnotationScannerTest {
   }
 
   @Test
+  @DisplayName("SL175: scanOwn reads the element's own restriction and nothing it inherits")
+  void scanOwn_ignoresInheritedRestrictions() throws Exception {
+    assertTrue(scanner.scanOwn(ProtectedView.class).isPresent(), "declared on the class itself");
+    assertTrue(scanner.scan(OwnScanChild.class).isPresent(), "scan() inherits the base restriction");
+    assertTrue(scanner.scanOwn(OwnScanChild.class).isEmpty(), "scanOwn() does not");
+    Method run = OwnScanChild.class.getDeclaredMethod("run");
+    assertTrue(scanner.scan(run).isPresent(), "scan() falls back to the class restriction");
+    assertTrue(scanner.scanOwn(run).isEmpty(), "scanOwn() does not");
+    Method guarded = OwnScanChild.class.getDeclaredMethod("guarded");
+    assertEquals(RequiresRole.class, scanner.scanOwn(guarded).orElseThrow()
+        .annotation().annotationType());
+  }
+
+  public static class OwnScanChild extends ProtectedView {
+    public void run() {
+    }
+
+    @RequiresRole("ADMIN")
+    public void guarded() {
+    }
+  }
+
+  @Test
   @DisplayName("class with restriction annotation returns pair")
   void withAnnotation_returnsPair() {
     var result = scanner.scan(ProtectedView.class);

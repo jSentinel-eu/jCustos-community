@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -193,6 +194,50 @@ class StandaloneLoginFlowTest {
         SubjectStores.subjectStore().currentSubject(String.class).orElseThrow());
   }
 
+  @Test
+  @DisplayName("SL176: a throwing audit service is logged on WARN with event type and exception class only")
+  void throwingAuditSinkIsReported() {
+    JCustosServiceResolver.setJCustosAuditService(new ThrowingAuditService());
+    RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
+    SafeAuditPublisher publisher = new SafeAuditPublisher(StandaloneLoginFlow.class, logger);
+    StandaloneLoginFlow<String, String> flow =
+        new StandaloneLoginFlow<>(auth, Clock.fixed(T0, ZoneOffset.UTC), publisher);
+
+    StandaloneLoginFlow.LoginResult<String> result = flow.login("alice", "alice");
+
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.Success.class, result,
+        "the login result is unaffected by the failing audit service");
+    assertEquals("alice",
+        SubjectStores.subjectStore().currentSubject(String.class).orElseThrow());
+    assertEquals(1, publisher.failures(), "the lost LoginSucceeded is counted");
+    String line = logger.firstMessage();
+    assertTrue(line.contains(SafeAuditPublisher.SINK_FAILURE_CODE), line);
+    assertTrue(line.contains("LoginSucceeded"), line);
+    assertTrue(line.contains(IllegalStateException.class.getName()), line);
+    assertFalse(line.contains("alice"), "no user name in the line: " + line);
+    assertFalse(line.contains(ThrowingAuditService.SECRET_DETAIL),
+        "no exception message in the line: " + line);
+  }
+
+  @Test
+  @DisplayName("SL176: a LoginFailed lost on a lockout in flight is reported as well")
+  void throwingAuditSinkOnLockoutInFlightIsReported() {
+    JCustosServiceResolver.setJCustosAuditService(new ThrowingAuditService());
+    JCustosServiceResolver.setLoginAttemptPolicy(new LockingOnConfirmPolicy());
+    RecordingSlf4jLogger logger = new RecordingSlf4jLogger();
+    SafeAuditPublisher publisher = new SafeAuditPublisher(StandaloneLoginFlow.class, logger);
+    StandaloneLoginFlow<String, String> flow =
+        new StandaloneLoginFlow<>(auth, Clock.fixed(T0, ZoneOffset.UTC), publisher);
+
+    StandaloneLoginFlow.LoginResult<String> result = flow.login("alice", "alice");
+
+    assertInstanceOf(StandaloneLoginFlow.LoginResult.LockedOut.class, result);
+    assertEquals(1, publisher.failures());
+    String line = logger.firstMessage();
+    assertTrue(line.contains("LoginFailed"), line);
+    assertFalse(line.contains("alice"), line);
+  }
+
   // ── Logout ─────────────────────────────────────────────────────
 
   @Test
@@ -256,6 +301,30 @@ class StandaloneLoginFlowTest {
       failureReasons.add(reason);
       recordFailure(ctx);
     }
+  }
+
+  /** SL176: a real audit service whose backend refuses every write. */
+  private static final class ThrowingAuditService implements JCustosAuditService {
+    static final String SECRET_DETAIL = "secret-detail";
+
+    @Override public void publish(AuditEvent event) { throw new IllegalStateException(SECRET_DETAIL); }
+
+    @Override public List<AuditEvent> query(AuditQuery q) { return List.of(); }
+  }
+
+  /** SL176: the key is locked while the credential check runs. */
+  private static final class LockingOnConfirmPolicy implements LoginAttemptPolicy {
+    @Override public LoginAttemptDecision beforeAttempt(LoginAttemptContext ctx) {
+      return LoginAttemptDecision.allowed();
+    }
+
+    @Override public LoginAttemptDecision confirmSuccess(LoginAttemptContext ctx) {
+      return LoginAttemptDecision.lockedOut(Duration.ofMinutes(5), 5);
+    }
+
+    @Override public void recordSuccess(LoginAttemptContext ctx) { }
+
+    @Override public void recordFailure(LoginAttemptContext ctx) { }
   }
 
   /** Tiny in-memory SubjectStore so tests don't rely on SPI resolution. */

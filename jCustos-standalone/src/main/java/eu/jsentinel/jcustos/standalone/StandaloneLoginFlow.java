@@ -21,7 +21,7 @@ import eu.jsentinel.jcustos.audit.LoginFailed;
 import eu.jsentinel.jcustos.audit.LoginSucceeded;
 import eu.jsentinel.jcustos.audit.LogoutIncomplete;
 import eu.jsentinel.jcustos.audit.LogoutPerformed;
-import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
 import eu.jsentinel.jcustos.authentication.AuthenticationService;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
@@ -163,6 +163,11 @@ public final class StandaloneLoginFlow<T, U> {
 
   private final AuthenticationService<T, U> authenticationService;
   private final Clock clock;
+  /**
+   * SL176 (CWE-778, CWE-755): publishes this flow's audit events; a failing audit service is
+   * counted and reported as {@code audit/sink-failure} instead of being dropped without a trace.
+   */
+  private final SafeAuditPublisher auditPublisher;
 
   /**
    * Uses the SPI-resolved {@link AuthenticationService} and the system
@@ -177,8 +182,15 @@ public final class StandaloneLoginFlow<T, U> {
    * so tests can avoid SPI registration churn.
    */
   public StandaloneLoginFlow(AuthenticationService<T, U> authenticationService, Clock clock) {
+    this(authenticationService, clock, new SafeAuditPublisher(StandaloneLoginFlow.class));
+  }
+
+  /** Test seam (SL176): routes the audit events through the given publisher. */
+  StandaloneLoginFlow(AuthenticationService<T, U> authenticationService, Clock clock,
+                      SafeAuditPublisher auditPublisher) {
     this.authenticationService = Objects.requireNonNull(authenticationService, "authenticationService");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.auditPublisher = Objects.requireNonNull(auditPublisher, "auditPublisher");
   }
 
   /**
@@ -424,13 +436,14 @@ public final class StandaloneLoginFlow<T, U> {
     return Instant.now(clock);
   }
 
-  private static void audit(eu.jsentinel.jcustos.audit.AuditEvent event) {
-    JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
-    try {
-      sink.publish(event);
-    } catch (RuntimeException ignored) {
-      // never block login because the audit sink failed
-    }
+  /**
+   * Publishes an audit event of this flow. A failing audit service never blocks the login or
+   * logout; since 00.87.00 (SL176, CWE-778) the failure is counted and logged on WARN as
+   * {@code audit/sink-failure} with the event type and the exception class only - no event
+   * field, no user name, no exception message. Until then it was dropped without a trace.
+   */
+  private void audit(eu.jsentinel.jcustos.audit.AuditEvent event) {
+    auditPublisher.publish(null, event);
   }
 
   /**

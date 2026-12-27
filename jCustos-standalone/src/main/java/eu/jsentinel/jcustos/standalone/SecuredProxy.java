@@ -16,17 +16,27 @@
  */
 package eu.jsentinel.jcustos.standalone;
 
+import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
 import eu.jsentinel.jcustos.authorization.api.AccessDeniedException;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosEnforcer;
+import eu.jsentinel.jcustos.authorization.impl.AnnotationAccessEvaluatorPair;
+import eu.jsentinel.jcustos.authorization.impl.JCustosAnnotationScanner;
 
+import java.lang.annotation.Annotation;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -96,6 +106,9 @@ import java.util.stream.Collectors;
  */
 public final class SecuredProxy {
 
+  /** SL175: reads the restrictions of the delegate class when the proxy is built. */
+  private static final JCustosAnnotationScanner SCANNER = new JCustosAnnotationScanner();
+
   private SecuredProxy() {
   }
 
@@ -104,10 +117,33 @@ public final class SecuredProxy {
    * annotations declared on {@code interfaceType} (class-level or per
    * method).
    *
+   * <p><strong>Restrictions must be declared on the interface</strong>
+   * (SL175, since 00.87.00, CWE-862). Every call is checked against the
+   * interface method and the interface, never against the delegate's class:
+   * a {@code @RequiresRole}, {@code @RequiresPermission} or other
+   * {@code @JCustosAnnotation} restriction written on the implementation
+   * class, a superclass, one of their methods, or on another interface the
+   * delegate implements - a sub-interface of {@code interfaceType} or one of
+   * its (default) methods - is not enforced. Until 00.87.00 such a
+   * restriction was skipped without a word, and without deny-by-default the
+   * method was open to every caller. {@code wrap} now compares, for every
+   * method of {@code interfaceType}, the restriction the proxy enforces with
+   * the one the delegate side declares for that method - the method's own,
+   * otherwise the one of its class or interface - and refuses the delegate
+   * with {@link IllegalArgumentException} when they differ - the run-time
+   * counterpart of the {@code @Secured} processor's
+   * {@code processing/unenforceable-security-annotation}. A delegate that
+   * repeats the interface's restrictions, class-level and per method, is
+   * allowed; a lambda, a hidden or synthetic class and a JDK dynamic proxy as
+   * delegate are not examined.
+   *
    * @param interfaceType the interface the proxy implements
-   * @param delegate      the real implementation
+   * @param delegate      the real implementation; non-null
    * @param <T>           the interface type
    * @return a proxy implementing {@code interfaceType}
+   * @throws IllegalArgumentException if {@code interfaceType} is not an interface, or the
+   *                                  delegate's class declares a restriction the proxy would not
+   *                                  enforce
    */
   @SuppressWarnings("unchecked")
   public static <T> T wrap(Class<T> interfaceType, T delegate) {
@@ -115,10 +151,171 @@ public final class SecuredProxy {
       throw new IllegalArgumentException(
           "SecuredProxy.wrap requires an interface; got: " + interfaceType.getName());
     }
+    Objects.requireNonNull(delegate, "delegate");
+    requireRestrictionsOnInterface(interfaceType, delegate.getClass());
     return (T) Proxy.newProxyInstance(
         interfaceType.getClassLoader(),
         new Class<?>[]{interfaceType},
         new Handler(interfaceType, delegate));
+  }
+
+  /**
+   * SL175: refuses a delegate class whose own restrictions the proxy would not enforce.
+   * <p>
+   * The delegate side is every type the delegate's class is, except {@code interfaceType} and
+   * its super-interfaces, which the proxy reads itself: the class, its superclasses and the
+   * other interfaces it implements, such as a sub-interface of {@code interfaceType}. For each
+   * method of {@code interfaceType}, the restriction the delegate side declares is the one
+   * written ({@link JCustosAnnotationScanner#scanOwn}) on a delegate-side declaration of that
+   * method - the method that runs ({@link JCustosAnnotationScanner#effectiveMethod}), which may
+   * be a default method of a sub-interface, and every declaration in the delegate side it
+   * overrides; only when none declares one, the restrictions written on the delegate-side types
+   * that have the method as a member - every class of the chain, and the other interfaces that
+   * declare or inherit it. {@link PublicRoute} on a method does not lift a class-level
+   * restriction in {@link JCustosEnforcer}, so it is not a restriction of its own here either.
+   * Every restriction found must equal the one the handler enforces for the method - the
+   * interface method, then the interface, as {@link JCustosEnforcer} resolves it - or it is
+   * not enforced. A delegate that mirrors the interface, class-level and per method, is
+   * therefore accepted.
+   */
+  private static void requireRestrictionsOnInterface(Class<?> interfaceType,
+                                                     Class<?> delegateClass) {
+    if (Proxy.isProxyClass(delegateClass) || delegateClass.isHidden()
+        || delegateClass.isSynthetic()) {
+      // lambdas and proxies carry no restrictions of their own
+      return;
+    }
+    Set<Class<?>> enforcedTypes = interfacesOf(interfaceType);
+    List<Class<?>> delegateTypes = new ArrayList<>();
+    for (Class<?> type = delegateClass; type != null && type != Object.class;
+         type = type.getSuperclass()) {
+      delegateTypes.add(type);
+    }
+    for (Class<?> implemented : interfacesOf(delegateClass)) {
+      if (!enforcedTypes.contains(implemented)) {
+        // SL175: a sub-interface or another interface of the delegate is not read by the proxy
+        delegateTypes.add(implemented);
+      }
+    }
+    List<String> unenforced = new ArrayList<>();
+    for (Method method : interfaceType.getMethods()) {
+      if (Modifier.isStatic(method.getModifiers())) {
+        continue;
+      }
+      Optional<AnnotationAccessEvaluatorPair<Annotation>> enforced;
+      try {
+        enforced = SCANNER.scan(method, interfaceType).or(() -> SCANNER.scan(interfaceType));
+      } catch (IllegalStateException unresolvable) {
+        // SB12 / SB14: the interface side cannot be resolved, and every call of this method
+        // fails closed in JCustosEnforcer; nothing on the delegate side can open it
+        continue;
+      }
+      List<Declared> declared = methodRestrictions(method, delegateClass, delegateTypes,
+          enforcedTypes);
+      if (declared.isEmpty()) {
+        declared = typeRestrictions(method, delegateTypes);
+      }
+      for (Declared restriction : declared) {
+        if (!enforced.equals(Optional.of(restriction.pair()))) {
+          unenforced.add(describe(restriction.pair(), restriction.declaredOn(), method));
+        }
+      }
+    }
+    if (!unenforced.isEmpty()) {
+      throw new IllegalArgumentException("SecuredProxy.wrap: "
+          + String.join("; ", unenforced.stream().distinct().toList())
+          + " - SecuredProxy checks the interface " + interfaceType.getName()
+          + " only; declare the restriction on the interface");
+    }
+  }
+
+  /** A restriction the delegate side declares, and where, for the message. */
+  private record Declared(AnnotationAccessEvaluatorPair<Annotation> pair, String declaredOn) {
+  }
+
+  /**
+   * The restrictions written on the delegate-side declarations of {@code method}: the method
+   * that runs on {@code delegateClass} - a default method of a sub-interface included - and every
+   * declaration with its signature in a delegate-side type.
+   */
+  private static List<Declared> methodRestrictions(Method method, Class<?> delegateClass,
+                                                   List<Class<?>> delegateTypes,
+                                                   Set<Class<?>> enforcedTypes) {
+    Set<Method> declarations = new LinkedHashSet<>();
+    Method runs = JCustosAnnotationScanner.effectiveMethod(method, delegateClass);
+    if (!enforcedTypes.contains(runs.getDeclaringClass())) {
+      declarations.add(runs);
+    }
+    for (Class<?> type : delegateTypes) {
+      declaredMethod(type, method).ifPresent(declarations::add);
+    }
+    List<Declared> found = new ArrayList<>();
+    for (Method declaration : declarations) {
+      SCANNER.scanOwn(declaration).ifPresent(pair -> found.add(new Declared(pair,
+          "the method " + declaration.getDeclaringClass().getName() + "."
+              + declaration.getName())));
+    }
+    return found;
+  }
+
+  /**
+   * The restrictions written on the delegate-side types that have {@code method} as a member:
+   * every class of the delegate's chain, and every other interface that declares or inherits
+   * the method.
+   */
+  private static List<Declared> typeRestrictions(Method method, List<Class<?>> delegateTypes) {
+    List<Declared> found = new ArrayList<>();
+    for (Class<?> type : delegateTypes) {
+      if (type.isInterface() && !hasMember(type, method)) {
+        // a restriction of an unrelated interface covers that interface's methods only
+        continue;
+      }
+      SCANNER.scanOwn(type).ifPresent(pair -> found.add(new Declared(pair,
+          (type.isInterface() ? "the interface " : "the class ") + type.getName())));
+    }
+    return found;
+  }
+
+  /** Whether the interface {@code type} declares or inherits {@code method}'s signature. */
+  private static boolean hasMember(Class<?> type, Method method) {
+    try {
+      type.getMethod(method.getName(), method.getParameterTypes());
+      return true;
+    } catch (NoSuchMethodException notAMember) {
+      return false;
+    }
+  }
+
+  /** Every interface {@code type} is or implements, directly or through a supertype. */
+  private static Set<Class<?>> interfacesOf(Class<?> type) {
+    Set<Class<?>> interfaces = new LinkedHashSet<>();
+    collectInterfaces(type, interfaces);
+    return interfaces;
+  }
+
+  private static void collectInterfaces(Class<?> type, Set<Class<?>> interfaces) {
+    if (type == null || (type.isInterface() && !interfaces.add(type))) {
+      return;
+    }
+    collectInterfaces(type.getSuperclass(), interfaces);
+    for (Class<?> implemented : type.getInterfaces()) {
+      collectInterfaces(implemented, interfaces);
+    }
+  }
+
+  /** The declaration of {@code method}'s signature in {@code type} itself, if any. */
+  private static Optional<Method> declaredMethod(Class<?> type, Method method) {
+    try {
+      return Optional.of(type.getDeclaredMethod(method.getName(), method.getParameterTypes()));
+    } catch (NoSuchMethodException notDeclared) {
+      return Optional.empty();
+    }
+  }
+
+  private static String describe(AnnotationAccessEvaluatorPair<Annotation> declared,
+                                 String declaredOn, Method method) {
+    return "restriction @" + declared.annotation().annotationType().getSimpleName() + " on "
+        + declaredOn + " is not enforced for " + method.getName() + "()";
   }
 
   /**

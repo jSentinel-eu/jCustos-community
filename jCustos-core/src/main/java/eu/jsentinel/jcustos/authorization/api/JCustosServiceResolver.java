@@ -299,7 +299,9 @@ public final class JCustosServiceResolver {
   /**
    * Whether login throttling has been switched off by registering a
    * {@code NoopLoginAttemptPolicy} (JS-SEC-124). Neither creates the
-   * default policy nor logs.
+   * default policy nor logs, and since 00.87.00 (SL173) it judges a
+   * {@code META-INF/services} registration by its type without
+   * instantiating it.
    *
    * @return {@code true} when the effective policy is the no-op
    * @since 00.84.00

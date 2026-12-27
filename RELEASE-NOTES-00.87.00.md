@@ -1707,6 +1707,38 @@ deploy.
 | Documentation | `docs/dx/5-minute-setup-vaadin.md`: the bootstrap example no longer logs `runtime.log()` itself and evaluates the health instead. |
 | Tests | `VaadinBootstrapFindingsLogTest` (4, new; real bootstrap, slf4j-simple output on `System.err`): in `PRODUCTION` with the session inventory without a requirement and without a logout service `install()` returns, and each ERROR finding (`session-management-view-without-requirement`, `logout/missing-service`, ...) is exactly one ERROR line, plus one summary line; in `STRICT` the ERROR lines and the refusal line are logged before the exception; in `DEVELOPMENT` the same finding is a WARN line; the starter Javadoc example keeps the runtime. `StandaloneBootstrapFindingsLogTest` and `RestBootstrapFindingsLogTest` (2 each, new): the same for the two other adapters. |
 
+### The standalone diagnostics report the login throttling in force (SL173)
+
+| Area | Change |
+|---|---|
+| `StandaloneDiagnosticContributor` (`jCustos-dx-standalone`), behaviour change, CWE-392, CWE-684 | `JCustosDiagnostics.inspect()` no longer lists `MissingRecommendedService(LoginAttemptPolicy)` when no policy is registered through `META-INF/services`: since 00.84.00 (JS-SEC-124) the resolver throttles with an `InMemoryLoginAttemptPolicy` in that case, and the entry - whose hint `.loginAttemptPolicy(...)` could not remove it - was a permanent false alarm. Instead the contributor reports the `ServiceWarning` `bruteforce/noop-policy` (the code of the bootstrap report) when the effective policy is `NoopLoginAttemptPolicy`, registered through `META-INF/services` or set through `.bruteForce(...)` / `JCustosServiceResolver.setLoginAttemptPolicy(...)`; until now that state passed `inspect()` without a word. Several registrations are reported as `ambiguous-login-attempt-policy` instead of a contributor failure. |
+| `JCustosContext.isLoginThrottlingDisabled()` / `JCustosServiceResolver.isLoginThrottlingDisabled()` (`jCustos-core`) | While no policy is held, a registration is judged by its type (`ServiceLoader.Provider#type()`) and no longer instantiated, so the diagnostics run stays free of constructor side effects as `JCustosDiagnostics` promises. A provider in a named module that declares a public static `provider()` factory is the exception: its type is the class declaring the factory, so it is still instantiated, and a factory returning a `NoopLoginAttemptPolicy` is still reported. Two registrations still throw `IllegalStateException`, naming both. |
+| Tests | `StandaloneDiagnosticContributorTest` (real `ServiceLoader` over a temporary `META-INF/services` directory as context class loader): nothing registered gives neither entry nor warning; a Noop service file, a Noop through the bootstrap and a Noop through the resolver give one warning each; a throttling policy through `.bruteForce(...)` gives none, also over a Noop registration; a registered policy whose constructor counts is never instantiated; two registrations are `ambiguous-login-attempt-policy`. `LoginThrottlingDisabledLookupTest` (`jCustos-core`) holds the type-only lookup and the recognition of a `provider()` factory in a named module (`java.base`'s `SelectorProvider`), which a class-path class with such a method is not. |
+
+### Holder conflicts of the standalone bootstrap are findings (SL174, decision SL174-D1)
+
+| Area | Change |
+|---|---|
+| `StandaloneSecurity.bootstrap().install()` (`jCustos-dx-standalone`), behaviour change, CWE-665 | A strategy for `.threadPropagation(...)` or a configuration for `.interactiveLogin(...)` that differs from the one the process-global `StandaloneThreadPropagationContext` or `StandaloneInteractiveLoginContext` already holds from an earlier bootstrap in the JVM is checked before anything is published into the holders and reported as `standalone/thread-propagation-conflict` or `standalone/interactive-login-conflict` - an ERROR in every mode. The start is refused in every mode with `JCustosBootstrapException` carrying the findings (decision SL174-D1, option a, like ER32-D1); the value already held stays in force, and the rollback of SL119 puts back everything else. Until 00.87.00 the second start failed inside `publish(...)` with a bare `IllegalStateException` without findings. An equal strategy or configuration is still idempotent. The rollback of a refused `STRICT` start itself has been in place since SL119. |
+| Tests | `StandaloneHolderConflictTest` (new; real stores and holders): a refused `STRICT` start with a shared `InMemorySubjectStore`, `denyByDefault(true)` and `inheritOnSubmit()` reports `standalone/thread-propagation-with-shared-store` and leaves authentication, deny-by-default, both holders and the subject store as they were; a corrected second start succeeds; a different strategy after a first `none()` start is `standalone/thread-propagation-conflict` in every mode and keeps the first strategy; a different interactive-login configuration is `standalone/interactive-login-conflict`; an equal strategy is no conflict; `DEVELOPMENT` installs the shared-store combination with a WARNING. |
+
+### `SecuredProxy.wrap` refuses restrictions it would not enforce (SL175)
+
+| Area | Change |
+|---|---|
+| `SecuredProxy.wrap(Class, Object)` (`jCustos-standalone`), behaviour change, CWE-862 | The proxy checks every call against the interface method and the interface, never against the delegate. A `@RequiresRole`, `@RequiresPermission` or other `@JCustosAnnotation` restriction on the implementation class, one of its superclasses, an implementing method, or another interface of the delegate - a sub-interface of the wrapped interface restricted class-level, or a restricted default method of such a sub-interface that supplies the body - was skipped without a word, and without deny-by-default the method was open to every caller. `wrap` now compares, for every interface method, the restriction the delegate side declares for it - the method's own, otherwise the one of each delegate-side class and of each other interface that has the method as a member - with the one the proxy enforces, and refuses the delegate with `IllegalArgumentException` naming the class or interface, the method and the annotation - the run-time counterpart of `processing/unenforceable-security-annotation` of the `@Secured` processor. A delegate that repeats the interface's restrictions, class-level and per method, is allowed; a lambda, a hidden or synthetic class and a JDK dynamic proxy are not examined. A `null` delegate is refused with `NullPointerException` when the proxy is built instead of at the first call. |
+| `JCustosAnnotationScanner.scanOwn(AnnotatedElement)` (`jCustos-core`, new, experimental) | The restriction an element declares itself, directly or composed, without anything it inherits. |
+| README | The `SecuredProxy` section states that the interface method and the interface are scanned, not the implementation, and that restrictions on the delegate are refused. |
+| Tests | `SecuredTest` (`jCustos-standalone`): a class-level restriction on the delegate, one on the implementing method only, one inherited from a delegate superclass, a different one than on the interface, a class-level restriction on a sub-interface the delegate implements and a restricted default method of a sub-interface that runs for the delegate are refused at `wrap`; the same restriction on both sides is wrapped and denies an anonymous call; a delegate that mirrors an interface with a class-level `USER` and a method-level `ADMIN` is wrapped and enforces both, while a mirror that misses the method-level `ADMIN` is refused for that method only; the restriction of an unrelated interface of the delegate does not count for the wrapped methods; a lambda and an annotation-free delegate are unaffected; deny-by-default still refuses an unannotated method. `JCustosAnnotationScannerTest`: `scanOwn` ignores inherited restrictions. |
+
+### Failing audit services of the standalone login and the audit tee are reported (SL176, follows ER33)
+
+| Area | Change |
+|---|---|
+| `StandaloneLoginFlow` (`jCustos-standalone`), CWE-778, CWE-755 | `LoginSucceeded`, the `LoginFailed` of a lockout while the attempt was in flight, `LogoutPerformed` and `LogoutIncomplete` go through a `SafeAuditPublisher`. A `RuntimeException` of the audit service still does not change the login or logout result, but is counted and logged on WARN as `audit/sink-failure` with the event type and the exception class - no event field, no user name, no exception message. Until 00.87.00 it was dropped without a trace. |
+| `TeeingJCustosAuditService` (`jCustos-dx`, internal), CWE-778 | The tee the bootstrap builds for a store-backed service with sink-only siblings publishes to the primary and to each sibling through its own `SafeAuditPublisher`; a failing service is logged as `audit/sink-failure` naming its class, and the remaining services still receive the event. |
+| Tests | `StandaloneLoginFlowTest`: a real audit service that throws `IllegalStateException("secret-detail")` leaves the login successful and the subject bound, and produces exactly one WARN line with `LoginSucceeded` and the exception class but neither the user name nor the message; the same for the `LoginFailed` of a lockout in flight. `TeeingJCustosAuditServiceTest` (new, `jCustos-dx`): a throwing primary and a throwing sibling give one line each, the healthy sibling (`RingBufferAuditSink` behind `CompositeAuditService`) keeps the event, nothing propagates. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1859,6 +1891,8 @@ maintainer's confirmation:
 | SL126-D1 (`f8353163`) | What does the bootstrap wire next to `sessions/missing-store` for `.storeBacked(null)`? | (a) Only the store is skipped; policy, version store and subject id resolver stay wired |
 | SL220-D1 (`b6da0f34`) | Where does the Vaadin adapter set the binding cookie, and is the binding required by default? | (a) Automatically in `VaadinSessionStateStore.bind(..)`, required by default; opt-out `userAgentBindingRequired()` |
 | SL209-D1 (`699beff6`) | How are `errorView`, `afterLoginRoute` and `passwordResetRoute` of the Vaadin bootstrap treated - wired or withdrawn? | (b) `errorView` is wired (registered for `SecurityException`, the starter's `JCustosAccessDeniedView` with 403 as default); the two routes are deprecated and reported as `vaadin/route-hint-not-consumed` |
+| SL175-D1 (`e529ddee`) | Which other interfaces of the delegate does `SecuredProxy.wrap` examine for restrictions it would not enforce? | (a) Method-level restrictions and default methods on every other interface of the delegate count; a class-level restriction of an interface counts only for the methods that interface declares or inherits |
+| SL174-D1 (`e7535468`) | How does the standalone bootstrap report a conflict with its process-global holders? | (a) As the ERROR `standalone/thread-propagation-conflict` / `standalone/interactive-login-conflict`, refusing the start with `JCustosBootstrapException` in every mode, like ER32-D1 |
 
 ## Upgrading
 
@@ -3188,3 +3222,24 @@ deploying, check:
 - **Bootstrap findings are logged (SL215).** `install()` now writes every finding and a summary to
   the log. An application that logs `runtime.log()` itself sees the findings twice; remove its own
   line or keep it for the full service list.
+- **`SecuredProxy.wrap` refuses restrictions on the delegate (SL175), breaking for applications
+  that annotate the implementation.** A restriction on the implementation class, a superclass, an
+  implementing method or a sub-interface the implementation implements (class-level, or on a
+  default method that supplies the body) was never enforced by the proxy; `wrap` now throws
+  `IllegalArgumentException` naming it. Move the annotations to the wrapped interface (or its
+  methods), or wrap the delegate with the sub-interface. A delegate that repeats the interface's
+  restrictions exactly is still accepted; a delegate whose restriction for a method differs from
+  the interface's is refused even where the interface's own restriction already protected that
+  method, because the two restrictions disagree.
+- **Standalone holder conflicts are a `JCustosBootstrapException` (SL174), breaking for code that
+  catches `IllegalStateException`.** A second `StandaloneSecurity.bootstrap().install()` in one
+  JVM with a different `.threadPropagation(...)` or `.interactiveLogin(...)` is refused in every
+  mode with `JCustosBootstrapException` and the finding `standalone/thread-propagation-conflict` or
+  `standalone/interactive-login-conflict`. Catch `JCustosBootstrapException`, or call `reset()` on
+  the holder before an intentional re-init.
+- **`inspect()` no longer lists a missing `LoginAttemptPolicy` (SL173).** Health gates that
+  filtered the entry `MissingRecommendedService(LoginAttemptPolicy)` can drop the filter; a gate
+  that reacts to warnings now fires on `bruteforce/noop-policy` when throttling is switched off.
+- **Failing audit services appear on WARN (SL176).** An own `JCustosAuditService` that throws
+  during a standalone login or behind the bootstrap's audit tee is now logged as
+  `audit/sink-failure`; the login result is unchanged.

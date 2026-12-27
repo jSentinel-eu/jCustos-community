@@ -977,10 +977,24 @@ secured.removeBook("x");         // throws AccessDeniedException for non-ADMIN
 ```
 
 `SecuredProxy.wrap(...)` returns a JDK dynamic-proxy implementing the
-interface. Every call scans the method (then the declaring class) for a
+interface. Every call scans the interface method (then the interface) for a
 `@JCustosAnnotation`-meta-annotated annotation, runs the matching
 evaluator, and either delegates to the real implementation or throws
 `AccessDeniedException`. `Object` methods bypass enforcement.
+
+Declare the restrictions on the interface. The implementation is not
+scanned at call time, so `wrap(...)` refuses a delegate that declares a
+restriction the proxy does not enforce for a method, with
+`IllegalArgumentException` naming the class or interface, the method and the
+annotation (since 00.87.00, SL175). The delegate side is the implementation
+class, its superclasses and every other interface it implements - a
+sub-interface of the wrapped interface, or one of its default methods,
+included. Per method, the restriction that counts there is the method's own,
+otherwise the one of its class or interface, and it has to equal the
+restriction the proxy enforces. A delegate that repeats the interface's
+restrictions, class-level and per method, is therefore allowed; the
+restriction of an interface that does not have the method as a member does
+not count for it.
 
 A default method of the interface that the implementation does not
 override is checked and then runs on the proxy, so the methods it calls

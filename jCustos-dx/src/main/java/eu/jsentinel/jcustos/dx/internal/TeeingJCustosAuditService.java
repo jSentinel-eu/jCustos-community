@@ -10,9 +10,12 @@
  */
 package eu.jsentinel.jcustos.dx.internal;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.AuditEvent;
 import eu.jsentinel.jcustos.audit.AuditQuery;
 import eu.jsentinel.jcustos.audit.JCustosAuditService;
+import eu.jsentinel.jcustos.audit.SafeAuditPublisher;
+import org.slf4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,21 +35,43 @@ import java.util.Objects;
  * {@code (RingBufferAuditSink, AuditSink...)} cannot model that
  * mix; the workaround is documented in Konzept §6.2.
  *
- * <p>A failing sibling never propagates — audit failure must not
- * interrupt the security flow.
+ * <p>A failing primary or sibling never propagates — audit failure must not
+ * interrupt the security flow. SL176 (since 00.87.00, CWE-778, CWE-755): each
+ * failure is counted and logged on WARN as {@code audit/sink-failure}, naming the
+ * failing service class, the event type and the exception class (no event field,
+ * no exception message; see {@link SafeAuditPublisher}). Until 00.87.00 both
+ * failures were dropped without a trace.
  *
  * @since 00.73.00
  */
-final class TeeingJCustosAuditService implements JCustosAuditService {
+final class TeeingJCustosAuditService implements JCustosAuditService, HasLogger {
 
   private final JCustosAuditService primary;
   private final List<JCustosAuditService> siblings;
+  /** SL176: one publisher per target, so the WARN line names the service that failed. */
+  private final List<SafeAuditPublisher> publishers;
 
   TeeingJCustosAuditService(JCustosAuditService primary, JCustosAuditService... siblings) {
+    this(null, primary, siblings);
+  }
+
+  /**
+   * Test seam (SL176): routes the {@code audit/sink-failure} lines through {@code logger};
+   * {@code null} uses this class's own logger.
+   */
+  TeeingJCustosAuditService(Logger logger, JCustosAuditService primary,
+                            JCustosAuditService... siblings) {
     this.primary = Objects.requireNonNull(primary, "primary");
     this.siblings = siblings == null
         ? List.of()
         : List.copyOf(Arrays.asList(siblings));
+    Logger target = logger != null ? logger : logger();
+    List<SafeAuditPublisher> all = new ArrayList<>();
+    all.add(new SafeAuditPublisher(this.primary.getClass(), target));
+    for (JCustosAuditService sibling : this.siblings) {
+      all.add(new SafeAuditPublisher(sibling.getClass(), target));
+    }
+    this.publishers = List.copyOf(all);
   }
 
   @Override
@@ -54,18 +79,15 @@ final class TeeingJCustosAuditService implements JCustosAuditService {
     if (event == null) {
       return;
     }
-    try {
-      primary.publish(event);
-    } catch (RuntimeException ignored) {
-      // never propagate
+    publishers.getFirst().publish(primary, event);
+    for (int i = 0; i < siblings.size(); i++) {
+      publishers.get(i + 1).publish(siblings.get(i), event);
     }
-    for (JCustosAuditService sibling : siblings) {
-      try {
-        sibling.publish(event);
-      } catch (RuntimeException ignored) {
-        // never propagate
-      }
-    }
+  }
+
+  /** @return publications lost on the primary and all siblings since construction */
+  long failures() {
+    return publishers.stream().mapToLong(SafeAuditPublisher::failures).sum();
   }
 
   @Override
