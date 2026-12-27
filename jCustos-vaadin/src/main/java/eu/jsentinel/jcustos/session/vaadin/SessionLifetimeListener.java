@@ -80,7 +80,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       grid paging, {@code @ClientCallable} (JS-SEC-082, CWE-613) - and on every download,
  *       upload and {@code StreamResource} request ({@code DownloadHandler},
  *       {@code UploadHandler}, {@code StreamResource}, {@code StreamReceiver}; exit review
- *       XR03). Heartbeats, page loads and static resources are not checked;</li>
+ *       XR03) - and on every heartbeat (SL211, since 00.87.00), so a view that only receives
+ *       server push still ends at its idle timeout or absolute lifetime, at the latest one
+ *       heartbeat interval later (Vaadin's default is five minutes). Page loads and static
+ *       resources are not checked here;</li>
  *   <li>as a {@link VaadinRequestInterceptor} on every client message that travels through
  *       the push channel, which is how {@code Transport.WEBSOCKET} delivers them and which
  *       never reaches a request handler (JS-SEC-155, CWE-613).</li>
@@ -433,8 +436,9 @@ public class SessionLifetimeListener
    * the check. For an expired or revoked session it drops the subject, audits, closes the
    * Vaadin session, invalidates the HTTP session and <em>consumes</em> the request: a client
    * message is answered with Vaadin's session-expired message and its RPC invocations are
-   * never executed; a download or upload is answered with {@code 403} and never served.
-   * Heartbeats, page loads and static resources pass unchecked.
+   * never executed; a download or upload is answered with {@code 403} and never served, and so
+   * is a heartbeat (SL211). A heartbeat is checked but is no activity. Page loads and static
+   * resources pass unchecked.
    *
    * @return {@code true} when the session was ended and the request answered
    * @since 00.84.00
@@ -446,8 +450,8 @@ public class SessionLifetimeListener
       return false;
     }
     // SC018 (CWE-613): checked, but no request is activity by arriving - neither a UIDL message
-    // (it may be an automatic confirmUpdate) nor a download or upload (XR03); user input is
-    // recorded by the input listeners when the RPC runs, after this check
+    // (it may be an automatic confirmUpdate) nor a download or upload (XR03) nor a heartbeat
+    // (SL211); user input is recorded by the input listeners when the RPC runs, after this check
     boolean ended = SessionTermination.underLock(session, Boolean.FALSE, locked -> {
       Optional<Ending> ending = endIfDue(locked, false);
       ending.ifPresent(due -> SessionTermination.closeInvalidateAndDestroy(locked));

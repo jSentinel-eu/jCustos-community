@@ -21,6 +21,7 @@ import eu.jsentinel.jcustos.session.ObservableJCustosVersionStore;
 import eu.jsentinel.jcustos.session.vaadin.JCustosVersionEnforcerListener;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionChangeBridge;
 import eu.jsentinel.jcustos.starter.errors.JCustosErrorHandler;
+import eu.jsentinel.jcustos.starter.errors.JCustosInternalErrorView;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.server.ServiceInitEvent;
 import com.vaadin.flow.server.SessionDestroyListener;
@@ -43,6 +44,8 @@ import static java.util.Objects.requireNonNull;
  * parts of jCustos that need the service: the security-version check, the reference error
  * handler, the cleanup of the OIDC session registry. A part that was forgotten failed open -
  * a revoked role kept working, an exception message reached the browser - and nothing said so.
+ * The exception message of a failing navigation reached it even with the error handler
+ * installed, until the error view joined it in 00.87.00 (SL213).
  * {@link #install(ServiceInitEvent, Class, Options)} wires each part whose prerequisite is
  * there and logs, once per service, what it installed and what it skipped:
  * <ol>
@@ -63,7 +66,15 @@ import static java.util.Objects.requireNonNull;
  *       needs the store now; an observable store registered later is reported with a WARN line
  *       at the first login.</li>
  *   <li>{@link Part#ERROR_HANDLER} - unless {@link Options#withoutErrorHandler()}:
- *       {@link JCustosErrorHandler#install(ServiceInitEvent)} (JS-SEC-067).</li>
+ *       {@link JCustosErrorHandler#install(ServiceInitEvent)} (JS-SEC-067) - the reference
+ *       for errors from listeners and {@code UI.access} commands.</li>
+ *   <li>{@link Part#ERROR_VIEW} - unless {@link Options#withoutErrorView()}, and only when
+ *       Vaadin's {@code InternalServerError} is the error view for {@code java.lang.Exception}:
+ *       {@link JCustosInternalErrorView#install(ServiceInitEvent)} (SL213, since 00.87.00) -
+ *       the reference for exceptions thrown while a view is created or entered, which never
+ *       reach the session's error handler. Until 00.87.00 such an exception showed its root
+ *       cause in the page, in production mode as well. An error view of the application for
+ *       {@code Exception} is kept; the start log names the part as skipped then.</li>
  *   <li>{@link Part#OIDC_SESSION_REGISTRY_CLEANUP} - when a registry was passed through
  *       {@link Options#withOidcSessionRegistry(SessionRegistry)} and
  *       {@code jCustos-identity-oidc-vaadin} is on the class path: its
@@ -102,6 +113,12 @@ public final class VaadinJCustosServiceInit {
     VERSION_CHANGE_BRIDGE,
     /** {@link JCustosErrorHandler} on every new session. */
     ERROR_HANDLER,
+    /**
+     * {@link JCustosInternalErrorView} for {@code java.lang.Exception} (SL213).
+     *
+     * @since 00.87.00
+     */
+    ERROR_VIEW,
     /** {@code VaadinSessionRegistryCleanup} of the OIDC module. */
     OIDC_SESSION_REGISTRY_CLEANUP
   }
@@ -111,16 +128,29 @@ public final class VaadinJCustosServiceInit {
    *
    * @param errorHandler        whether {@link JCustosErrorHandler} is installed; default
    *                            {@code true}
+   * @param errorView           whether {@link JCustosInternalErrorView} replaces Vaadin's
+   *                            {@code InternalServerError}; default {@code true} (SL213, since
+   *                            00.87.00)
    * @param oidcSessionRegistry the registry the application registers its OIDC sessions in,
    *                            or {@code null}; default {@code null}
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
-  public record Options(boolean errorHandler, SessionRegistry oidcSessionRegistry) {
+  public record Options(boolean errorHandler, boolean errorView, SessionRegistry oidcSessionRegistry) {
 
-    /** @return the error handler, no OIDC session registry */
+    /**
+     * The shape of 00.84.00 to 00.86.00; the error view is installed.
+     *
+     * @param errorHandler        see {@link #errorHandler()}
+     * @param oidcSessionRegistry see {@link #oidcSessionRegistry()}
+     */
+    public Options(boolean errorHandler, SessionRegistry oidcSessionRegistry) {
+      this(errorHandler, true, oidcSessionRegistry);
+    }
+
+    /** @return the error handler and the error view, no OIDC session registry */
     public static Options defaults() {
-      return new Options(true, null);
+      return new Options(true, true, null);
     }
 
     /**
@@ -129,7 +159,20 @@ public final class VaadinJCustosServiceInit {
      * @return these options without {@link JCustosErrorHandler}
      */
     public Options withoutErrorHandler() {
-      return new Options(false, oidcSessionRegistry);
+      return new Options(false, errorView, oidcSessionRegistry);
+    }
+
+    /**
+     * For an application that relies on Vaadin's {@code InternalServerError}. Prefer an error
+     * view of the application's own for {@code java.lang.Exception}: it is kept in any case, and
+     * Vaadin's view writes the root cause of the exception into the page.
+     *
+     * @return these options without {@link JCustosInternalErrorView}
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public Options withoutErrorView() {
+      return new Options(errorHandler, false, oidcSessionRegistry);
     }
 
     /**
@@ -137,7 +180,8 @@ public final class VaadinJCustosServiceInit {
      * @return these options with the cleanup of {@code registry}
      */
     public Options withOidcSessionRegistry(SessionRegistry registry) {
-      return new Options(errorHandler, requireNonNull(registry, "registry must not be null"));
+      return new Options(errorHandler, errorView,
+          requireNonNull(registry, "registry must not be null"));
     }
   }
 
@@ -183,6 +227,20 @@ public final class VaadinJCustosServiceInit {
     if (options.errorHandler()) {
       JCustosErrorHandler.install(event);
       installed.add(Part.ERROR_HANDLER);
+    }
+
+    if (options.errorView()) {
+      // SL213 (CWE-209): exceptions of the navigation never reach the session's error handler
+      String skipped = JCustosInternalErrorView.install(event).fold(view -> null, code -> code);
+      if (skipped == null) {
+        installed.add(Part.ERROR_VIEW);
+      } else {
+        HasLogger.staticLogger().info("starter/error-view-skipped ({}): the error view for "
+            + "java.lang.Exception is left as it is", skipped);
+      }
+    } else {
+      HasLogger.staticLogger().info("starter/error-view-skipped: withoutErrorView() - an "
+          + "exception thrown while a view is entered shows the error view registered for it");
     }
 
     if (options.oidcSessionRegistry() != null

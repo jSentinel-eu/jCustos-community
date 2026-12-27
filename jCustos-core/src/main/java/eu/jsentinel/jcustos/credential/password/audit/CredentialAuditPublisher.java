@@ -163,10 +163,13 @@ public final class CredentialAuditPublisher implements HasLogger {
     } catch (RuntimeException ex) {
       // R036: never let audit-sink failures break the login path (CWE-778), but
       // a swallowed failure is a security-relevant blind spot — log it at WARN.
-      // No secrets in the message: only the event type.
+      // No secrets in the message: only the event type. SL210 (CWE-532): of the failure the
+      // class only at WARN - its message may repeat the event it was given; the stack trace
+      // goes to DEBUG.
       logger().warn(
-          "audit/sink-failure: credential audit event {} not published",
-          event.getClass().getSimpleName(), ex);
+          "audit/sink-failure: credential audit event {} not published: {}",
+          event.getClass().getSimpleName(), ex.getClass().getName());
+      logger().debug("audit/sink-failure: stack trace", ex);
     }
   }
 }

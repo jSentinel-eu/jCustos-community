@@ -32,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.jsentinel.jcustos.oidc.api.LogoutRequest;
+import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectRefusedException;
 import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectValidator;
 
 import java.net.URI;
@@ -80,6 +81,8 @@ class RpInitiatedLogoutRedirectValidationTest {
 
     assertTrue(ex.getMessage().contains("attacker.test"),
         "the message should name the rejected target, was: " + ex.getMessage());
+    // SL208: a type of its own, so an adapter logs a reason code instead of this message
+    assertTrue(ex instanceof PostLogoutRedirectRefusedException, ex.getClass().getName());
   }
 
   @Test
@@ -129,6 +132,7 @@ class RpInitiatedLogoutRedirectValidationTest {
         "until 00.84.00 the no-argument constructor forwarded any target (open redirect)");
 
     assertTrue(ex.getMessage().contains("attacker.test"), ex.getMessage());
+    assertTrue(ex instanceof PostLogoutRedirectRefusedException, "SL208: " + ex.getClass().getName());
     assertTrue(ex.getMessage().contains("no allowlist is configured"),
         "the message should name the missing allowlist, was: " + ex.getMessage());
   }

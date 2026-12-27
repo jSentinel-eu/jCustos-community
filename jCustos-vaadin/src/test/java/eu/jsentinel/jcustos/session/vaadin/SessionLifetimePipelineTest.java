@@ -17,15 +17,22 @@
 package eu.jsentinel.jcustos.session.vaadin;
 
 import eu.jsentinel.jcustos.audit.SessionExpired;
+import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStore;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
+import eu.jsentinel.jcustos.authorization.api.tenant.TenantId;
 import eu.jsentinel.jcustos.authorization.vaadin.VaadinSessionSubjectStore;
 import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.logout.vaadin.DefaultVaadinLogoutGateway;
 import eu.jsentinel.jcustos.logout.vaadin.VaadinLogoutService;
+import eu.jsentinel.jcustos.session.InMemorySessionStore;
+import eu.jsentinel.jcustos.session.JCustosVersion;
+import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.SessionRecord;
+import eu.jsentinel.jcustos.session.SessionStatus;
 import eu.jsentinel.jcustos.session.TimeoutSessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.RequestPipeline.Exchange;
 import eu.jsentinel.jcustos.session.vaadin.RequestPipeline.PushOutcome;
@@ -232,24 +239,76 @@ class SessionLifetimePipelineTest {
   }
 
   @Test
-  @DisplayName("a heartbeat is neither an activity signal nor enforced")
-  void heartbeat_isIgnored() {
+  @DisplayName("SL211: heartbeats are no activity - a tab that only sends heartbeats runs into the idle timeout")
+  void heartbeats_areNoActivity_idleTimeoutEndsTheSession() {
     login("alice");
     assertFalse(pipeline.fire(view, "privileged").sessionExpired());
 
-    // heartbeats alone do not keep the session alive ...
-    for (int i = 0; i < 5; i++) {
+    // heartbeats inside the idle timeout: answered normally, the session stays open ...
+    for (int i = 0; i < 4; i++) {
       clock.advance(Duration.ofMinutes(6));
-      assertNull(pipeline.heartbeat().failure());
+      Exchange heartbeat = pipeline.heartbeat();
+      assertNull(heartbeat.failure());
+      assertEquals(200, heartbeat.status(), "a heartbeat inside the limits is answered normally");
     }
-    clock.advance(Duration.ofMinutes(6));
-    // ... and a heartbeat past the timeout is not what ends it
-    assertFalse(pipeline.heartbeat().sessionExpired());
-    assertTrue(audit.events().isEmpty(), "a heartbeat is not evaluated");
+    assertTrue(audit.events().isEmpty());
     assertEquals(Optional.of("alice"), subjects.currentSubject(String.class));
 
-    assertTrue(pipeline.fire(view, "privileged").sessionExpired(), "the next client message is");
+    // ... but they did not advance the activity: 36 minutes after the last user message
+    clock.advance(Duration.ofMinutes(12));
+    Exchange late = pipeline.heartbeat();
+
+    assertNull(late.failure(), "the request must not fail");
+    assertEquals(403, late.status(), "Vaadin's own answer to a heartbeat of an expired session");
+    assertEquals(SessionTermination.SESSION_EXPIRED_MESSAGE, late.errorMessage());
     assertEquals(SessionExpired.REASON_IDLE_TIMEOUT, audit.single(SessionExpired.class).reason());
+    assertTrue(subjects.currentSubject(String.class).isEmpty(), "the subject is dropped");
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the Vaadin session is closed");
+    assertNull(session.getSession(), "the HTTP session is invalidated");
+  }
+
+  @Test
+  @DisplayName("SL211: a heartbeat past the absolute lifetime ends a session that only receives push")
+  void heartbeat_pastTheAbsoluteLifetime_endsTheSession() {
+    login("alice");
+    // a person keeps the session alive until just before the cap ...
+    for (int i = 0; i < 28; i++) {
+      clock.advance(Duration.ofMinutes(25));
+      assertFalse(pipeline.interact(view, "privileged").sessionExpired());
+    }
+    // ... then only the heartbeat of the open tab reaches the server
+    clock.advance(Duration.ofMinutes(25));
+    Exchange heartbeat = pipeline.heartbeat();
+
+    assertNull(heartbeat.failure());
+    assertEquals(403, heartbeat.status(), "until 00.86.00 the heartbeat passed unchecked");
+    assertEquals(SessionExpired.REASON_ABSOLUTE_LIFETIME, audit.single(SessionExpired.class).reason());
+    assertTrue(subjects.currentSubject(String.class).isEmpty());
+    assertNotEquals(VaadinSessionState.OPEN, session.getState());
+  }
+
+  @Test
+  @DisplayName("SL211: a revocation made on another node ends a tab that only sends heartbeats")
+  void heartbeat_ofASessionRevokedElsewhere_endsTheSession() {
+    InMemorySessionStore store = new InMemorySessionStore();
+    VaadinSessionRevocation.useSessionStore(store);
+    login("alice");
+    Instant now = Instant.now();
+    SessionRecord record = new SessionRecord(SessionId.of(pipeline.httpSessionId()),
+        SubjectId.of("resolved-alice"), TenantId.DEFAULT, now, now, JCustosVersion.INITIAL,
+        SessionStatus.ACTIVE);
+    store.save(record);
+    assertEquals(200, pipeline.heartbeat().status(), "the record is active");
+
+    // the administrator revoked the session on another node: only the store knows
+    store.save(record.withStatus(SessionStatus.REVOKED));
+    Exchange heartbeat = pipeline.heartbeat();
+
+    assertEquals(403, heartbeat.status(), heartbeat.errorMessage());
+    assertEquals(VaadinSessionRevocation.REASON_REVOKED,
+        audit.single(SessionInvalidated.class).reason());
+    assertTrue(subjects.currentSubject(String.class).isEmpty());
+    assertNotEquals(VaadinSessionState.OPEN, session.getState());
   }
 
   @Test

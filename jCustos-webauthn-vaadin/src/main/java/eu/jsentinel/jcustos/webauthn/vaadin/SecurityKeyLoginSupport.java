@@ -129,6 +129,14 @@ public class SecurityKeyLoginSupport extends Composite<VerticalLayout>
   public static final String BINDING_FAILED = "webauthn/binding-failed";
   /** Refusal code: the session id did not rotate; the session has been ended. */
   public static final String ROTATION_FAILED = "webauthn/rotation-failed";
+  /**
+   * Refusal code: the security-version snapshot could not be captured while drift detection is
+   * configured; the session has been ended (SL212, CWE-636).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SNAPSHOT_CAPTURE_FAILED = "webauthn/snapshot-capture-failed";
 
   /**
    * Finds the application's subject object of an account the key proved - what
@@ -286,6 +294,12 @@ public class SecurityKeyLoginSupport extends Composite<VerticalLayout>
     // SC020 (CWE-367): the snapshot is the version read when the key proved the account
     LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(rotationHook,
         LoginSessionRotation.securityVersionOfBoundSubject().orElse(null));
+    if (rotation.snapshotCaptureFailed()) {
+      // SL212 (CWE-636): afterLogin has ended the session - a session whose security version
+      // cannot be compared would keep revoked rights
+      refused(SNAPSHOT_CAPTURE_FAILED, SecurityKeyMessages.REJECTED);
+      return;
+    }
     if (rotation.previousSessionId() != null && !rotation.rotated()) {
       // XR09-2 (CWE-384): as for a password login - fail closed
       logger().warn("Passkey sign-in refused: the session id could not be rotated");

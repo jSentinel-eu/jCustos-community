@@ -29,7 +29,8 @@ import java.util.Optional;
  * {@code acrValues}) checks (SB82). The base view then rotates the HTTP session id - the login
  * never stays on the session id the browser arrived with (JS-SEC-146, CWE-384) - and forwards to
  * the dashboard. If the ID token is missing or refused (since 00.86.00), or the id cannot be
- * rotated, the login is undone, the session ended and the view forwards to {@link #errorTarget()}.
+ * rotated, the login is undone, the session ended and the view forwards to {@link #errorTarget()},
+ * the {@code OidcLoginErrorView}, which starts no new flow by itself (SL094).
  *
  * <p>The {@code redirect_uri} registered at the IdP MUST be {@code .../oauth2/callback}, and
  * every IdP gets a redirect URI of its own.
@@ -72,8 +73,13 @@ public class OidcCallbackView extends AbstractOAuth2CallbackView {
     return "dashboard";
   }
 
+  /**
+   * SL094 (CWE-799): a page that starts no flow by itself. {@code "login"} - the
+   * {@code OidcLoginView} - redirects to the IdP in its {@code beforeEnter}, so a refused
+   * callback sent there looped between the application and the IdP.
+   */
   @Override
   protected String errorTarget() {
-    return "login";
+    return OidcLoginErrorView.ROUTE;
   }
 }

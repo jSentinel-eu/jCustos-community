@@ -56,21 +56,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * SL052 (CWE-117): the WARN lines of the password change, the password reset and the emergency
- * status change scrub the user name and the text of the caught exception. A user name with a
- * line break - the core does not restrict the characters of a name - and an exception message
- * of a foreign listener, store or audit sink can no longer forge a second log line.
+ * status change scrub the user name. A user name with a line break - the core does not restrict
+ * the characters of a name - can no longer forge a second log line. Since 00.87.00 (SL210,
+ * CWE-532) the lines report the <em>class</em> of the caught exception only: the message of a
+ * foreign listener, store or audit sink may repeat the account or a secret it was given, and
+ * until then it reached the log, scrubbed but complete.
  *
  * <p>Real stores and services; the failing collaborators are a listener lambda, a JDK proxy over
  * the real {@code InMemoryResetTokenStore} and an audit sink that throws. The slf4j-simple output
  * on {@code System.err} is captured.</p>
  */
-@DisplayName("SL052 - credential WARN lines neither carry a raw user name nor a raw exception text")
+@DisplayName("SL052, SL210 - credential WARN lines carry neither a raw user name nor the exception text")
 class CredentialLogInjectionTest {
 
   private static final String NAME = "x\r\nFORGED LINE";
   private static final String SCRUBBED_NAME = "x??FORGED?LINE";
   private static final String MESSAGE = "boom\nFORGED AGAIN";
-  private static final String SCRUBBED_MESSAGE = "boom?FORGED?AGAIN";
   private static final String CURRENT = "the current password";
   private static final String NEXT = "a brand new password";
 
@@ -176,7 +177,10 @@ class CredentialLogInjectionTest {
     assertEquals(1, matching.size(), () -> "exactly one line for " + eventKey + " in:\n" + log);
     String line = matching.getFirst();
     assertTrue(line.contains(SCRUBBED_NAME), () -> "the name is scrubbed: " + line);
-    assertTrue(line.contains(SCRUBBED_MESSAGE), () -> "the exception text is scrubbed: " + line);
+    assertTrue(line.contains(IllegalStateException.class.getName()),
+        () -> "the exception class is reported: " + line);
+    assertFalse(log.contains("boom"),
+        () -> "SL210: the exception text, scrubbed or not, must not reach the log:\n" + log);
     assertFalse(log.contains("\r"), "no carriage return may reach the log");
     assertFalse(log.contains(" "), "no line separator may reach the log");
     assertTrue(lines.stream().noneMatch(text -> text.startsWith("FORGED")

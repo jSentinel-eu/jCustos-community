@@ -104,8 +104,19 @@ elsewhere; the RP must terminate that user's sessions. Three pieces:
 
 1. **`VaadinBackChannelSessionRegistry implements SessionRegistry`** — a static
    registry mapping `(issuer, sid)` → the user's `WrappedSession`, captured at login.
-   `terminate(...)` calls `WrappedSession.invalidate()` out-of-band (it is thread-safe;
-   the user's next Vaadin request fails → re-auth). Cleaned on session destroy.
+   `terminate(...)` ends each session through `VaadinSessionRevocation.terminate(SessionId.of(ref), null)`
+   (since 00.87.00, SL094): under the session's lock the subject, the version snapshot and a
+   bound token credential are cleared, `SessionInvalidated` is audited, the Vaadin session is
+   closed and the HTTP session invalidated. A session the `SessionLifetimeListener` does not
+   track is invalidated directly, and a failure is logged with its exception class - no silent
+   `catch (RuntimeException ignored)` any more. The receiver adds `SessionInvalidated` with the
+   reason `BackChannelLogout` for every ended session. Cleaned on session destroy.
+
+   **Migration from an earlier rendering (00.87.00, SL094):** a project that rendered this
+   template before 00.87.00 replaces the body of `terminate(...)` with the one in
+   `VaadinBackChannelSessionRegistry.java.tmpl`. Until then a back-channel logout invalidated
+   the HTTP session without clearing the subject under the session lock, audited nothing and
+   swallowed every failure.
 2. **`BackChannelLogoutHandler implements RequestHandler`** — intercepts
    `POST {{BACKCHANNEL_PATH}}`, reads the `logout_token` form param, runs
    `BackChannelLogoutReceiver(new DefaultLogoutTokenValidator(logoutJwtValidator, ISSUER, CLIENT_ID, jtiStore), registry).receive(token)`,

@@ -45,6 +45,7 @@ import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.LogFieldScrubber;
 import eu.jsentinel.jcustos.oidc.api.LogoutInitiator;
 import eu.jsentinel.jcustos.oidc.api.LogoutRequest;
+import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectRefusedException;
 import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectValidator;
 
 import java.net.URI;
@@ -76,7 +77,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 00.84.00 the no-argument constructor forwarded whatever it was given, and both OIDC logout
  * adapters used it, so the provider's registration was the only check. The no-argument
  * constructor now refuses every {@code post_logout_redirect_uri} with the same
- * {@link IllegalArgumentException} an allowlist raises for a target it does not contain, and
+ * {@link PostLogoutRedirectRefusedException} (an {@link IllegalArgumentException}; its own type
+ * since 00.87.00, SL208) an allowlist raises for a target it does not contain, and
  * announces the first such refusal in a JVM with the WARN {@value #UNVALIDATED_REDIRECT_WARNING}.
  * A {@link LogoutRequest} without a {@code post_logout_redirect_uri} is not affected: the
  * provider ends its session and shows its own page, and nothing is logged. Until the exit
@@ -103,7 +105,7 @@ public final class RpInitiatedLogoutInitiator implements LogoutInitiator {
 
   /**
    * An initiator without an allowlist: {@link #buildLogoutUri} refuses every
-   * {@code post_logout_redirect_uri} with an {@link IllegalArgumentException} and builds a
+   * {@code post_logout_redirect_uri} with a {@link PostLogoutRedirectRefusedException} and builds a
    * logout request without one as before (JS-SEC-089, CWE-601). The first refused target in a
    * JVM logs the WARN {@value #UNVALIDATED_REDIRECT_WARNING}; an initiator that is only asked
    * for logouts without a target logs nothing.
@@ -142,8 +144,9 @@ public final class RpInitiatedLogoutInitiator implements LogoutInitiator {
         // provider's default page would hide both. A missing allowlist is the
         // second case (JS-SEC-089). The target may come from the request and the
         // message ends up in logs: java.net.URI admits format characters such as
-        // U+202E, so the text is scrubbed (CWE-117).
-        throw new IllegalArgumentException(
+        // U+202E, so the text is scrubbed (CWE-117). SL208: an exception type of its own, so
+        // the adapter logs a reason code instead of parsing or repeating this message.
+        throw new PostLogoutRedirectRefusedException(
             "post_logout_redirect_uri is not allowed: "
                 + LogFieldScrubber.scrubMessage(uri.toString())
                 + (redirectValidator == NO_ALLOWLIST

@@ -298,6 +298,29 @@ class SecurityKeyLoginSupportBrowserlessTest extends BrowserlessTest {
     assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no proof of the key stays");
   }
 
+  @Test
+  @DisplayName("SL212: a snapshot that cannot be recorded after the passkey refuses the sign-in and ends the session")
+  void snapshotCaptureFailure_endsTheSession() {
+    JCustosServiceResolver.setJCustosVersionStore(new InMemoryJCustosVersionStore());
+    EmulatedBrowser bobKey = newKey();
+    fixture.register("bob", bobKey);
+    TestViews.KeyLoginView view = loginView();
+    // the directory behind the resolver goes away while the session id rotates
+    TestViews.whileRotating = () -> JCustosServiceResolver.setSubjectIdResolver(
+        (SubjectIdResolver<String>) subject -> {
+          throw new IllegalStateException("directory unavailable for " + subject);
+        });
+
+    answerWithKey(passkey(), bobKey);
+
+    assertFalse(view.navigated, "until 00.87.00 the sign-in completed without a snapshot");
+    assertEquals(Optional.of(SecurityKeyLoginSupport.SNAPSHOT_CAPTURE_FAILED), view.passkey.lastRefusal());
+    assertTrue(invalidations().contains(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED),
+        invalidations().toString());
+    assertTrue(VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).isEmpty());
+    assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no proof of the key stays");
+  }
+
   private java.util.List<String> invalidations() {
     return audit.events().stream().filter(SessionInvalidated.class::isInstance)
         .map(event -> ((SessionInvalidated) event).reason()).toList();

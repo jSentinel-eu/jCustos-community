@@ -335,7 +335,7 @@ public final class CredentialLifecycleService implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/change-listener-failed: listener failed after user '{}' was "
           + "moved to {}: {}", LogFieldScrubber.scrub(username), target,
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
   }
 
@@ -356,7 +356,7 @@ public final class CredentialLifecycleService implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/status-change-reset-links-not-retired: open reset links of user"
           + " '{}' could not be retired after the move to {}: {}",
-          LogFieldScrubber.scrub(username), target, LogFieldScrubber.scrubCause(failure));
+          LogFieldScrubber.scrub(username), target, failure.getClass().getName());
     }
   }
 

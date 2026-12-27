@@ -18,6 +18,8 @@ package eu.jsentinel.jcustos.session.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
+import eu.jsentinel.jcustos.authorization.LoginSessionRotation.SnapshotCapture;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer.EnforcementOutcome;
@@ -51,10 +53,18 @@ import static java.util.Objects.requireNonNull;
  * Registered ahead of {@code AuthorizationListener} (priority
  * {@code Integer.MAX_VALUE}) so a drifted session is refused
  * before any annotation evaluation runs. Reads the per-session
- * snapshot from {@link VaadinJCustosVersionContext}; sessions
- * without a recorded snapshot pass through untouched (the
- * application opted out by not calling
- * {@link VaadinJCustosVersionContext#record record} after login).
+ * snapshot from {@link VaadinJCustosVersionContext}.
+ *
+ * <p><strong>A session without a snapshot (SL212, since 00.87.00; CWE-636, CWE-613).</strong>
+ * Until 00.87.00 such a session passed every check untouched - also when its snapshot was
+ * missing only because the store or the {@code SubjectIdResolver} failed at the login, so a
+ * later revocation of the account's rights never reached it. Now the check records the
+ * missing snapshot through {@code LoginSessionRotation.captureMissingSnapshot()} when a
+ * {@code JCustosVersionStore} and a {@code SubjectIdResolver} are registered and a subject is
+ * bound; when that fails as well, it audits {@code SessionInvalidated} with
+ * {@code LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED} and ends the session as on a
+ * drift. Without a registered store or resolver, or without a subject, a session without a
+ * snapshot still passes: drift detection is not in use.
  *
  * <p>On drift during a navigation:
  * <ol>
@@ -83,7 +93,9 @@ import static java.util.Objects.requireNonNull;
  * and the message is <em>not</em> executed: the client receives Vaadin's session-expired
  * message (JS-SEC-155, CWE-613). A download, an upload or a {@code StreamResource} request of
  * a drifted session is ended the same way and answered with {@code 403} instead of being
- * served (exit review XR03). Heartbeats, page loads and static resources are not checked.
+ * served (exit review XR03). A heartbeat is checked as well and answered with {@code 403}
+ * (SL211, since 00.87.00), so a tab that only receives server push learns of a drift at the
+ * latest one heartbeat interval later. Page loads and static resources are not checked.
  * A check that throws stops an XHR request through Vaadin's error handling; on the push
  * channel it ends the session, because the push handler would execute the message
  * otherwise (exit review XR05).
@@ -172,6 +184,11 @@ public final class JCustosVersionEnforcerListener
     Optional<VaadinJCustosVersionContext.Snapshot> snapshotOpt =
         VaadinJCustosVersionContext.current();
     if (snapshotOpt.isEmpty()) {
+      VaadinSession session = VaadinSession.getCurrent();
+      if (endsWithoutSnapshot(session)) {
+        SessionTermination.closeAndInvalidate(session);
+        event.rerouteTo(rerouteTargetOnStale);
+      }
       return;
     }
     Optional<JCustosVersionEnforcer> currentEnforcer = enforcer.get();
@@ -373,12 +390,33 @@ public final class JCustosVersionEnforcerListener
     // nothing to release - the check holds the session lock only while it runs
   }
 
+  /**
+   * SL212 (CWE-636, CWE-613): for the locked, current session without a snapshot - records the
+   * missing snapshot, or, when that fails while drift detection is configured, audits the end
+   * and clears the identity. The caller closes the session then.
+   *
+   * @return {@code true} when the session must be ended
+   */
+  private boolean endsWithoutSnapshot(VaadinSession session) {
+    if (session == null
+        || LoginSessionRotation.captureMissingSnapshot() != SnapshotCapture.FAILED) {
+      return false;
+    }
+    logger().warn("Security-version check: the session has a subject but no snapshot, and none "
+        + "could be captured; the session is ended ({})",
+        LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED);
+    VaadinSessionRevocation.auditInvalidated(session,
+        LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED);
+    SessionTermination.clearIdentity(session);
+    return true;
+  }
+
   /** Drops the identity of the locked, current session when its snapshot drifted. */
   private boolean dropIdentityIfStale(VaadinSession session) {
     Optional<VaadinJCustosVersionContext.Snapshot> snapshotOpt =
         VaadinJCustosVersionContext.current(session);
     if (snapshotOpt.isEmpty()) {
-      return false;
+      return endsWithoutSnapshot(session);
     }
     Optional<JCustosVersionEnforcer> currentEnforcer = enforcer.get();
     if (currentEnforcer.isEmpty()) {

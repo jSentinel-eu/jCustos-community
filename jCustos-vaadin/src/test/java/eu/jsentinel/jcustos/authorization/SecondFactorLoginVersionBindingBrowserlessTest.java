@@ -19,6 +19,7 @@ package eu.jsentinel.jcustos.authorization;
 import com.svenruppert.functional.result.Result;
 import com.vaadin.browserless.BrowserlessTest;
 import com.vaadin.flow.server.VaadinSession;
+import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.audit.SecondFactorFailedAfterPassword;
 import eu.jsentinel.jcustos.authentication.assurance.AuthenticationProof;
 import eu.jsentinel.jcustos.authentication.assurance.ProofMethod;
@@ -170,6 +171,32 @@ class SecondFactorLoginVersionBindingBrowserlessTest extends BrowserlessTest {
     assertTrue(CurrentSubject.current().isEmpty());
     assertEquals(SecondFactorLogin.VERSION_UNAVAILABLE,
         audit.single(SecondFactorFailedAfterPassword.class).failureCode());
+  }
+
+  @Test
+  @DisplayName("SL212 a snapshot that cannot be recorded after the second factor refuses the login and ends the session")
+  void snapshotCaptureFails_refusesTheLogin() {
+    AtomicBoolean resolverDown = new AtomicBoolean(false);
+    JCustosServiceResolver.setSubjectIdResolver((SubjectIdResolver<String>) subject -> {
+      if (resolverDown.get()) {
+        throw new IllegalStateException("directory unavailable for " + subject);
+      }
+      return SubjectId.of(subject);
+    });
+    PendingSecondFactor pending = begin("alice");
+
+    // the directory goes away right after the rotation, before the snapshot is recorded
+    Result<PendingSecondFactor, String> done = SecondFactorLogin.complete(pending,
+        AuthenticationProof.totp(Instant.now()), (previous, current) -> resolverDown.set(true));
+
+    assertEquals(SecondFactorLogin.SNAPSHOT_CAPTURE_FAILED, failureOf(done),
+        "until 00.87.00 the login completed without a snapshot and was never checked for drift");
+    assertTrue(CurrentSubject.current().isEmpty(), "nothing stays bound");
+    assertTrue(VaadinJCustosVersionContext.current(VaadinSession.getCurrent()).isEmpty());
+    assertEquals(1, audit.all(SessionInvalidated.class).stream()
+        .filter(event -> LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason()))
+        .count(), "the end of the session is audited once, next to the rotation: " + audit.events());
+    assertTrue(VaadinAuthenticationAssurance.current().isEmpty(), "no assurance is kept");
   }
 
   @Test

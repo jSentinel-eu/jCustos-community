@@ -10,6 +10,7 @@
  */
 package eu.jsentinel.jcustos.starter.profile;
 
+import eu.jsentinel.jcustos.starter.errors.JCustosInternalErrorView;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
 import eu.jsentinel.jcustos.authorization.api.SubjectStores;
@@ -20,6 +21,8 @@ import eu.jsentinel.jcustos.session.vaadin.JCustosVersionEnforcerListener;
 import eu.jsentinel.jcustos.starter.errors.JCustosErrorHandler;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosServiceInit.Options;
 import eu.jsentinel.jcustos.starter.profile.VaadinJCustosServiceInit.Part;
+import com.vaadin.flow.router.InternalServerError;
+import com.vaadin.flow.server.startup.ApplicationRouteRegistry;
 import com.vaadin.browserless.internal.MockVaadin;
 import com.vaadin.browserless.internal.Routes;
 import com.vaadin.browserless.mocks.MockHttpSession;
@@ -93,7 +96,7 @@ class VaadinJCustosServiceInitTest {
 
     // SB91: until 00.85.00 the enforcer was left out here, so a store registered afterwards
     // was never enforced
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER), parts);
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ERROR_VIEW), parts);
     assertEquals(1, enforcers(event).size());
     assertInstanceOf(JCustosErrorHandler.class, errorHandlerOfANewSession(),
         "every session created afterwards gets the reference error handler");
@@ -107,7 +110,7 @@ class VaadinJCustosServiceInitTest {
 
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class);
 
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER), parts);
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER, Part.ERROR_VIEW), parts);
     assertEquals(1, enforcers(event).size(), "the request handler for UIDL requests and downloads");
     assertTrue(event.getAddedVaadinRequestInterceptor().anyMatch(JCustosVersionEnforcerListener.class::isInstance),
         "the request interceptor for push messages");
@@ -122,7 +125,8 @@ class VaadinJCustosServiceInitTest {
 
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class);
 
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.VERSION_CHANGE_BRIDGE, Part.ERROR_HANDLER), parts);
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.VERSION_CHANGE_BRIDGE, Part.ERROR_HANDLER,
+        Part.ERROR_VIEW), parts);
     assertEquals(1, observable.listenerCount());
     MockVaadin.tearDown();
     assertEquals(0, observable.listenerCount(), "the service-destroy listener removes the subscription");
@@ -137,8 +141,43 @@ class VaadinJCustosServiceInitTest {
     Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class,
         Options.defaults().withoutErrorHandler());
 
-    assertEquals(EnumSet.of(Part.VERSION_ENFORCER), parts, "SB91: the enforcer is always installed");
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_VIEW), parts,
+        "SB91: the enforcer is always installed; SL213: the error view stays");
     assertFalse(errorHandlerOfANewSession() instanceof JCustosErrorHandler);
+  }
+
+  @Test
+  @DisplayName("SL213 withoutErrorView(): Vaadin's InternalServerError stays the error view for Exception")
+  void withoutErrorView_noErrorViewInstalled() {
+    ServiceInitEvent event = new ServiceInitEvent(service);
+
+    Set<Part> parts = VaadinJCustosStarter.serviceInit(event, LoginTarget.class,
+        Options.defaults().withoutErrorView());
+
+    assertEquals(EnumSet.of(Part.VERSION_ENFORCER, Part.ERROR_HANDLER), parts);
+    assertEquals(InternalServerError.class, ApplicationRouteRegistry.getInstance(service.getContext())
+        .getConfiguration().getExceptionHandlerByClass(Exception.class));
+  }
+
+  @Test
+  @DisplayName("SL213 the default: JCustosInternalErrorView replaces InternalServerError; a second call keeps it")
+  void defaults_errorViewReplacesInternalServerError() {
+    VaadinJCustosStarter.serviceInit(new ServiceInitEvent(service), LoginTarget.class);
+    Set<Part> again = VaadinJCustosStarter.serviceInit(new ServiceInitEvent(service), LoginTarget.class);
+
+    assertTrue(again.contains(Part.ERROR_VIEW), again.toString());
+    assertEquals(JCustosInternalErrorView.class, ApplicationRouteRegistry.getInstance(service.getContext())
+        .getConfiguration().getExceptionHandlerByClass(Exception.class));
+  }
+
+  @Test
+  @DisplayName("SL213 Options: the 00.84.00 constructor keeps the error view")
+  void options_legacyConstructorKeepsTheErrorView() {
+    assertTrue(new Options(true, null).errorView());
+    assertFalse(Options.defaults().withoutErrorView().errorView());
+    assertFalse(Options.defaults().withoutErrorView().withoutErrorHandler().errorView());
+    assertFalse(Options.defaults().withoutErrorView()
+        .withOidcSessionRegistry(new RecordingSessionRegistry()).errorView());
   }
 
   @Test

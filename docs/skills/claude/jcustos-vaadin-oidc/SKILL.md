@@ -1,6 +1,6 @@
 ---
 name: jcustos-vaadin-oidc
-description: Layer-4 follow-up to `jcustos-vaadin` — replaces the local username/password `AuthenticationService` with **OpenID Connect federated login** (SSO) against an external IdP, using the released V00.76–V00.79 identity stack. Wires the OIDC authorization-code + PKCE flow end-to-end in a Vaadin app: a "Login with <IdP>" route that starts the flow (`AuthorizationCodeFlow.startRequest`), an `@Route("oauth2/callback")` view that exchanges the code, validates the ID token (signature/iss/aud/nonce/exp via `DefaultIdTokenValidator` + `HttpJwksClient`), maps the validated claims to a `JCustosSubject` through a one-line **vendor profile** (Keycloak / Entra / Auth0 / Okta / Google / GitHub), binds it into the Vaadin session, and an RP-initiated logout route (`AbstractOidcLogoutView`). Bootstrap is additive via the layer-1 `BootstrapExtension` SPI — `VaadinSecurity.bootstrap().oidc(o -> o.issuer(...).clientId(...).vendor(...))` — so the roles/permissions/views/audit from `jcustos-vaadin` keep working; only the *authentication source* changes from local to federated. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions OIDC, OpenID Connect, SSO, single sign-on, "login with Google / Microsoft / Entra / Azure AD / Keycloak / Auth0 / Okta / GitHub", social login, federated login, identity provider, IdP, `OidcBootstrap`, `.oidc(...)`, `VaadinSecurity.bootstrap().oidc`, `IdTokenValidator`, `OidcDiscoveryClient`, vendor profile, `KeycloakProfile`, `EntraProfile`, authorization-code flow, PKCE, `/oauth2/callback`, "replace my login form with SSO", "delegate auth to Keycloak". Adds dependencies (`jCustos-identity-oidc`, `jCustos-identity-oidc-vaadin`, `jCustos-oauth2`, `jCustos-oauth2-vaadin`, `jCustos-jwt`, one `jCustos-identity-vendor-<idp>` module), ~8 templates (`OidcClients` wiring + `OidcClientAuth` for a confidential or a public client — the client secret is loaded at run time, never asked for or rendered + `OidcBootstrapExtension` + `OidcLoginView` + `OidcCallbackView` + `OidcLogoutView` + nonce-store helper) and 1 append-safe META-INF/services entry. Does NOT cover DPoP / mTLS / PAR / JAR / JWE-encrypted-ID-tokens / back-channel logout — those are the layer-5 `jcustos-vaadin-oidc-hardening` skill (the V00.79 deep-hardening surface).
+description: Layer-4 follow-up to `jcustos-vaadin` — replaces the local username/password `AuthenticationService` with **OpenID Connect federated login** (SSO) against an external IdP, using the released V00.76–V00.79 identity stack. Wires the OIDC authorization-code + PKCE flow end-to-end in a Vaadin app: a "Login with <IdP>" route that starts the flow (`AuthorizationCodeFlow.startRequest`), an `@Route("oauth2/callback")` view that exchanges the code, validates the ID token (signature/iss/aud/nonce/exp via `DefaultIdTokenValidator` + `HttpJwksClient`), maps the validated claims to a `JCustosSubject` through a one-line **vendor profile** (Keycloak / Entra / Auth0 / Okta / Google / GitHub), binds it into the Vaadin session, and an RP-initiated logout route (`AbstractOidcLogoutView`). Bootstrap is additive via the layer-1 `BootstrapExtension` SPI — `VaadinSecurity.bootstrap().oidc(o -> o.issuer(...).clientId(...).vendor(...))` — so the roles/permissions/views/audit from `jcustos-vaadin` keep working; only the *authentication source* changes from local to federated. Prerequisite: a project that already ran `jcustos-vaadin`. Use PROACTIVELY when the user mentions OIDC, OpenID Connect, SSO, single sign-on, "login with Google / Microsoft / Entra / Azure AD / Keycloak / Auth0 / Okta / GitHub", social login, federated login, identity provider, IdP, `OidcBootstrap`, `.oidc(...)`, `VaadinSecurity.bootstrap().oidc`, `IdTokenValidator`, `OidcDiscoveryClient`, vendor profile, `KeycloakProfile`, `EntraProfile`, authorization-code flow, PKCE, `/oauth2/callback`, "replace my login form with SSO", "delegate auth to Keycloak". Adds dependencies (`jCustos-identity-oidc`, `jCustos-identity-oidc-vaadin`, `jCustos-oauth2`, `jCustos-oauth2-vaadin`, `jCustos-jwt`, one `jCustos-identity-vendor-<idp>` module), ~8 templates (`OidcClients` wiring + `OidcClientAuth` for a confidential or a public client — the client secret is loaded at run time, never asked for or rendered + `OidcBootstrapExtension` + `OidcLoginView` + `OidcCallbackView` + `OidcLoginErrorView` + `OidcLogoutView` + nonce-store helper) and 1 append-safe META-INF/services entry. Does NOT cover DPoP / mTLS / PAR / JAR / JWE-encrypted-ID-tokens / back-channel logout — those are the layer-5 `jcustos-vaadin-oidc-hardening` skill (the V00.79 deep-hardening surface).
 metadata:
   jcustos-version: "00.87.00"
 ---
@@ -151,6 +151,7 @@ Every file in `references/` ends with `.tmpl`. Substitute then write.
 | `BootstrapBuilder.java.tmpl` | `…/security/bootstrap/BootstrapBuilder.java` — **replacement**: conditionally chain `.oidc(o -> extensions.forEach(e -> e.contributeOidc(o)))` only when `extensions.stream().anyMatch(BootstrapExtension::wantsOidc)` (calling `.oidc(noop)` would fail STRICT for a missing issuer) | replace |
 | `OidcLoginView.java.tmpl` | `…/views/OidcLoginView.java` (`@Route("login")` + `@PublicRoute` — starts the flow + redirects) | new (replaces `MyLoginView`) |
 | `OidcCallbackView.java.tmpl` | `…/views/OidcCallbackView.java` (`@Route("oauth2/callback")` + `@PublicRoute`, extends `AbstractOAuth2CallbackView` — passes `iss`, rotates the session id) | new |
+| `OidcLoginErrorView.java.tmpl` | `…/views/OidcLoginErrorView.java` (`@Route("login-error")` + `@PublicRoute` — the `errorTarget()` of the callback; starts no flow by itself, a button leads back to `OidcLoginView`) | new (since 00.87.00, SL094) |
 | `OidcLogoutView.java.tmpl` | `…/views/OidcLogoutView.java` (`@Route("logout")` + `@PublicRoute`, extends `AbstractOidcLogoutView`) | new |
 | `services-BootstrapExtension.tmpl` | append `{{BASE_PACKAGE}}.security.bootstrap.OidcBootstrapExtension` to the existing `…bootstrap.BootstrapExtension` services file (append-safe) | append |
 
@@ -204,7 +205,8 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
 3. **Callback (`OidcCallbackView` @Route("oauth2/callback"), extends `AbstractOAuth2CallbackView`)**:
    the base view reads `code` / `state` / `error` / `iss` and refuses a response with
    several `iss` values; it calls `flow.handleCallback(new CallbackParams(code, state, error, errDesc, iss))`.
-   The view implements `flow()`, `successTarget()` (`"dashboard"`), `errorTarget()` (`"login"`) and
+   The view implements `flow()`, `successTarget()` (`"dashboard"`), `errorTarget()`
+   (`OidcLoginErrorView.ROUTE`, `"login-error"`; until 00.87.00 `"login"`, see below) and
    `onTokens(CallbackResult result)`:
    - `var idt = validateIdToken(result, idTokenValidator, ISSUER, CLIENT_ID);` — on failure bind
      nothing and return. `validateIdToken` (since 00.86.00) builds the expectations with
@@ -260,6 +262,16 @@ No new annotation-processor paths (the AutoService processor from `jcustos-vaadi
    login is undone and the view forwards to `errorTarget()`. A callback that does not extend
    the base view must call `LoginSessionRotation.afterLogin()` itself and pass `iss` into
    `CallbackParams`.
+
+   **The error target starts no flow (00.87.00, SL094, CWE-799).** `OidcLoginView` redirects to
+   the IdP in its `beforeEnter`. With `errorTarget()` returning `"login"`, every refused
+   callback - an IdP that answers `access_denied`, an ID token that keeps failing validation -
+   started the next authorization request at once, and the browser looped between the
+   application and the IdP. The callback now forwards to `OidcLoginErrorView`, which shows a
+   short message and a "Sign in again" button and starts nothing by itself. The refusal is
+   audited by the base view (`LoginFailed` with a fixed reason code, since SL183). **Migration
+   from an earlier rendering:** render `OidcLoginErrorView.java.tmpl` and change
+   `errorTarget()` in the existing `OidcCallbackView` to `return OidcLoginErrorView.ROUTE;`.
 4. **Logout (`OidcLogoutView` extends `AbstractOidcLogoutView`)**: `endSessionEndpoint()` from `md.endSessionEndpoint().orElseThrow()`; `logoutRequest()` returns `new LogoutRequest(storedIdToken, Optional.of(POST_LOGOUT_URI), Optional.empty())` (`idTokenHint` is non-null — pass `""` if absent); `initiator()` returns `new RpInitiatedLogoutInitiator(PostLogoutRedirectValidator.allowOnly(URI.create(POST_LOGOUT_URI)))`, the one target the view sends (JS-SEC-089, CWE-601). The override is required: the base class's default initiator has no allowlist and refuses every `post_logout_redirect_uri`, and the view then ends only the local session, sends the browser to `/login` and leaves the IdP session open (CWE-613) — the next "Login with &lt;IdP&gt;" on that browser signs the same user in without a password. The base view ends the local session in every case — subject, token credential and snapshot cleared, `LogoutPerformed` audited, Vaadin session closed, HTTP session invalidated — and, with the allowlisted target, redirects to the provider (JS-SEC-147); no `onBeforeLogout()` override is needed. Navigating to `/logout` alone logs nobody out: every sign-out link or button uses `AbstractOidcLogoutView.logoutLocation(OidcLogoutView.class)`, which carries a single-use token bound to the session; without it the view asks for a confirmation click (CWE-352):
    ```java
    Button signOut = new Button("Sign out",
@@ -514,8 +526,8 @@ orchestration.
    Ask if >1 missing. Never ask for the client secret.
 3. Merge `pom-snippet.xml.tmpl` (oidc + oauth2(+vaadin) + jwt + vendor module).
 4. Render `OidcClients`, one `OidcClientAuth` variant (per client type),
-   `OidcBootstrapExtension`, `OidcLoginView`, `OidcCallbackView`, `OidcLogoutView`; for a
-   confidential client tell the user where to provide the secret at run time.
+   `OidcBootstrapExtension`, `OidcLoginView`, `OidcCallbackView`, `OidcLoginErrorView`,
+   `OidcLogoutView`; for a confidential client tell the user where to provide the secret at run time.
 5. Append the `OidcBootstrapExtension` line to the `BootstrapExtension` services file.
 6. Replace `MyLoginView` with `OidcLoginView` (or add a button) and point the
    `MainLayout` sign-in action at `/login`; the sign-out action navigates to

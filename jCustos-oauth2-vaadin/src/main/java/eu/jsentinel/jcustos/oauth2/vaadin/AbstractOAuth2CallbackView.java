@@ -107,7 +107,10 @@ import java.util.Optional;
  * is not optional and the view <em>fails closed</em>: when the id cannot be rotated or a UI
  * that existed before the login cannot be removed, the login is undone - subject, snapshot and token credential cleared, {@code SessionInvalidated}
  * audited with the reason {@value #REASON_ROTATION_FAILED}, the session closed and the HTTP
- * session invalidated - and the view forwards to {@link #errorTarget()}.
+ * session invalidated - and the view forwards to {@link #errorTarget()}. A security-version
+ * snapshot that cannot be captured while a {@code JCustosVersionStore} is registered ends the
+ * login the same way (SL212, since 00.87.00), with the audit reason
+ * {@code SnapshotCaptureFailed} and the refusal {@code oauth2/version-snapshot-failed}.
  *
  * <p><strong>Repeated parameters (JS-SEC-098, CWE-1041).</strong> The view reads the callback
  * with {@link AuthorizationCodeFlow.CallbackParams#fromMultiValued(Map)}, the factory the REST
@@ -476,6 +479,17 @@ public abstract class AbstractOAuth2CallbackView extends Div
       // login - unconditionally, and before the user reaches the application.
       LoginSessionRotation.Outcome rotation =
           LoginSessionRotation.afterLogin(this::onSessionRotated, boundVersion);
+      if (rotation.snapshotCaptureFailed()) {
+        // SL212 (CWE-636, CWE-613): afterLogin has ended the session - tokens of a session whose
+        // security version cannot be compared would keep revoked rights
+        logger().warn("OAuth2 login aborted: the security-version snapshot could not be captured "
+            + "after the callback.");
+        pendingFacts = null;
+        pendingUpstream = null;
+        auditRefused(FederatedLoginAudit.REASON_SNAPSHOT_CAPTURE_FAILED);
+        event.forwardTo(errorTarget());
+        return;
+      }
       if (!rotation.rotated()) {
         // Fail closed: tokens bound to a session id an attacker may know are worse than a
         // failed login.

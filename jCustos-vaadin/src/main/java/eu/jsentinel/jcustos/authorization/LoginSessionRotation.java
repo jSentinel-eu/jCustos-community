@@ -39,6 +39,7 @@ import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.SessionDecision;
 import eu.jsentinel.jcustos.session.SessionPolicy;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import eu.jsentinel.jcustos.session.vaadin.VersionEnforcement;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.server.VaadinRequest;
@@ -142,6 +143,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * succeed, {@code LoginView} and the OAuth2 callback undo the login and end the session with
  * the reason {@value #REASON_ROTATION_FAILED}.
  *
+ * <p><strong>The security-version snapshot fails closed (SL212, since 00.87.00; CWE-636,
+ * CWE-613, CWE-755).</strong> With a {@link JCustosVersionStore} and a {@link SubjectIdResolver}
+ * registered, the snapshot is what the drift check compares; a session without one is never
+ * checked. Until 00.87.00 an exception of the resolver, the store or the recording was logged
+ * and the login stood - a later revocation of the account's rights never reached the session.
+ * Now {@link #afterLogin(RotationHook, JCustosVersion)} ends the session in that case,
+ * audits {@code SessionInvalidated} with {@value #REASON_SNAPSHOT_CAPTURE_FAILED} and reports
+ * {@link SnapshotCapture#FAILED} in the {@link Outcome}; the login paths of this release refuse
+ * the login then. Only without a store or without a resolver is a session without snapshot an
+ * opt-out ({@link SnapshotCapture#NOT_CONFIGURED}).
+ *
  * @since 00.84.00
  */
 @ExperimentalJCustosApi
@@ -158,6 +170,18 @@ public final class LoginSessionRotation {
    * @since 00.84.00
    */
   public static final String REASON_ROTATION_FAILED = "RotationAfterLoginFailed";
+
+  /**
+   * Audit reason of the {@code SessionInvalidated} event when a session is ended because its
+   * security-version snapshot could not be captured while drift detection is configured (SL212,
+   * CWE-636, CWE-613): at the login by {@link #afterLogin(RotationHook, JCustosVersion)}, later by
+   * {@code JCustosVersionEnforcerListener} and {@code VaadinJCustosVersionChangeBridge} for a
+   * session that has a subject but no snapshot.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String REASON_SNAPSHOT_CAPTURE_FAILED = "SnapshotCaptureFailed";
 
   /**
    * Audit reason of the additional {@code SessionInvalidated} event emitted when the rotation
@@ -221,6 +245,29 @@ public final class LoginSessionRotation {
   }
 
   /**
+   * What became of the security-version snapshot of a login (SL212).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public enum SnapshotCapture {
+    /** The snapshot was recorded with the session. */
+    CAPTURED,
+    /**
+     * No {@link JCustosVersionStore} or no {@link SubjectIdResolver} is registered: drift
+     * detection is not in use, and the session has no snapshot by design.
+     */
+    NOT_CONFIGURED,
+    /** No Vaadin session or no subject is bound: there is nothing to record. */
+    NO_SUBJECT,
+    /**
+     * Store and resolver are registered, but the resolver, the store or the recording failed.
+     * {@link #afterLogin(RotationHook, JCustosVersion)} has ended the session.
+     */
+    FAILED
+  }
+
+  /**
    * What {@link #afterLogin(RotationHook)} did.
    *
    * @param sessionBound      {@code false} when no {@link VaadinSession} is bound to the
@@ -235,12 +282,38 @@ public final class LoginSessionRotation {
    * @param detachedUis       the number of UIs other than the current one that were closed
    *                          and removed from the session after the id changed (SB65, since
    *                          00.84.30); {@code 0} when the id did not change
+   * @param snapshotCapture   what became of the security-version snapshot (SL212, since
+   *                          00.87.00); {@link SnapshotCapture#FAILED} means the session has
+   *                          been ended and the login must not stand
    * @since 00.84.00
    */
   @ExperimentalJCustosApi
   public record Outcome(boolean sessionBound, boolean rotated,
                         String previousSessionId, String currentSessionId,
-                        int detachedUis) {
+                        int detachedUis, SnapshotCapture snapshotCapture) {
+
+    /**
+     * @throws NullPointerException when {@code snapshotCapture} is {@code null}
+     */
+    public Outcome {
+      Objects.requireNonNull(snapshotCapture, "snapshotCapture must not be null");
+    }
+
+    /**
+     * The shape of 00.84.30 to 00.86.00: an outcome without a statement on the snapshot,
+     * {@link SnapshotCapture#NOT_CONFIGURED}.
+     *
+     * @param sessionBound      see {@link #sessionBound()}
+     * @param rotated           see {@link #rotated()}
+     * @param previousSessionId see {@link #previousSessionId()}
+     * @param currentSessionId  see {@link #currentSessionId()}
+     * @param detachedUis       see {@link #detachedUis()}
+     */
+    public Outcome(boolean sessionBound, boolean rotated,
+                   String previousSessionId, String currentSessionId, int detachedUis) {
+      this(sessionBound, rotated, previousSessionId, currentSessionId, detachedUis,
+          SnapshotCapture.NOT_CONFIGURED);
+    }
 
     /**
      * The shape of 00.84.00: an outcome without removed UIs.
@@ -253,6 +326,16 @@ public final class LoginSessionRotation {
     public Outcome(boolean sessionBound, boolean rotated,
                    String previousSessionId, String currentSessionId) {
       this(sessionBound, rotated, previousSessionId, currentSessionId, 0);
+    }
+
+    /**
+     * @return {@code true} when the security-version snapshot could not be captured and the
+     *     session has been ended (SL212): the caller refuses the login
+     * @since 00.87.00
+     */
+    @ExperimentalJCustosApi
+    public boolean snapshotCaptureFailed() {
+      return snapshotCapture == SnapshotCapture.FAILED;
     }
   }
 
@@ -289,6 +372,13 @@ public final class LoginSessionRotation {
    * binding - passes it here. When the store holds a higher version by now, the first checked
    * request of the session ends it with {@code SessionStale}.
    *
+   * <p>SL212 (CWE-636, CWE-613): when drift detection is configured and the snapshot cannot be
+   * captured, the session is ended here - the assurance forgotten, the subject, the snapshot and
+   * a bound token credential cleared, {@code SessionInvalidated} audited with
+   * {@value #REASON_SNAPSHOT_CAPTURE_FAILED}, the Vaadin session closed and the HTTP session
+   * invalidated - and the outcome reports {@link SnapshotCapture#FAILED}. The caller refuses
+   * the login then; it does not end the session a second time.
+   *
    * @param hook     receives the old and the new session id after a rotation; may be
    *                 {@code null}
    * @param expected the version read for the subject bound now, when its credentials were
@@ -305,8 +395,74 @@ public final class LoginSessionRotation {
     // factor; SecondFactorLogin.complete has taken its own state before it gets here
     SecondFactorLogin.clear();
     Outcome outcome = rotateAndNotify(hook);
-    captureJCustosVersionSnapshot(expected);
-    return outcome;
+    SnapshotCapture capture = captureJCustosVersionSnapshot(expected);
+    if (capture == SnapshotCapture.FAILED) {
+      // SL212 (CWE-636, CWE-613): a session whose security version nobody can compare would keep
+      // revoked rights until it ends - fail closed, as for a rotation that failed (XR09-D1)
+      HasLogger.staticLogger().warn("Login refused: the security-version snapshot could not be "
+          + "captured, so a later revocation of the account's rights would not reach the session; "
+          + "the session is ended ({})", REASON_SNAPSHOT_CAPTURE_FAILED);
+      VaadinAuthenticationAssurance.forgetCurrent();
+      VaadinSessionRevocation.endCurrentSession(REASON_SNAPSHOT_CAPTURE_FAILED);
+    }
+    return new Outcome(outcome.sessionBound(), outcome.rotated(), outcome.previousSessionId(),
+        outcome.currentSessionId(), outcome.detachedUis(), capture);
+  }
+
+  /**
+   * SL212 (CWE-636, CWE-613): records the security-version snapshot of the session bound to the
+   * current thread when it has none - the second chance of the drift check for a session whose
+   * subject was bound without {@link #afterLogin(RotationHook, JCustosVersion)}, or whose
+   * capture failed. The snapshot is the version the store holds now. The caller holds the
+   * session lock. Called by {@code JCustosVersionEnforcerListener}, which ends the session on
+   * {@link SnapshotCapture#FAILED}.
+   *
+   * <p>A session without a subject returns {@link SnapshotCapture#NO_SUBJECT} before the store
+   * and the resolver are looked up, so a lookup that throws never ends an anonymous session.
+   *
+   * <p><strong>Limit:</strong> because the snapshot is the version of <em>now</em>, a revocation
+   * that raised the version between the binding of the subject and this first checked request
+   * becomes part of the snapshot and is not seen as drift. Only revocations after this capture
+   * are enforced. Such a session used to pass for good, so this is no relaxation; a deployment
+   * that must see the earlier revocation binds subjects through
+   * {@link #afterLogin(RotationHook, JCustosVersion)} with the version read at the credential
+   * check, or registers an {@code ObservableJCustosVersionStore} with the
+   * {@code VaadinJCustosVersionChangeBridge}, which ends the sessions of the subject when the
+   * version is raised.
+   *
+   * @return {@link SnapshotCapture#CAPTURED} when the session has a snapshot now - recorded here
+   *     or before; {@link SnapshotCapture#NOT_CONFIGURED} without a store or a resolver;
+   *     {@link SnapshotCapture#NO_SUBJECT} without a session or a bound subject;
+   *     {@link SnapshotCapture#FAILED} when the resolver, the store or the recording failed
+   *     (logged with the exception class)
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static SnapshotCapture captureMissingSnapshot() {
+    VaadinSession session = VaadinSession.getCurrent();
+    if (session == null) {
+      return SnapshotCapture.NO_SUBJECT;
+    }
+    if (VaadinJCustosVersionContext.current(session).isPresent()) {
+      return SnapshotCapture.CAPTURED;
+    }
+    // An anonymous session has nothing to compare: it must pass before any lookup, so a lookup
+    // that throws (an ambiguous SubjectIdResolver registration) never ends a session that has
+    // no subject - the public login page and its heartbeats stay usable.
+    if (CurrentSubject.current().isEmpty()) {
+      return SnapshotCapture.NO_SUBJECT;
+    }
+    try {
+      if (JCustosServiceResolver.findJCustosVersionStore().isEmpty()
+          || JCustosServiceResolver.findSubjectIdResolver().isEmpty()) {
+        return SnapshotCapture.NOT_CONFIGURED;
+      }
+    } catch (RuntimeException lookupFailure) {
+      HasLogger.staticLogger().warn("JCustosVersion snapshot capture failed: {}",
+          lookupFailure.getClass().getName());
+      return SnapshotCapture.FAILED;
+    }
+    return captureJCustosVersionSnapshot(null);
   }
 
   /**
@@ -690,11 +846,12 @@ public final class LoginSessionRotation {
   }
 
   /**
-   * Phase 4c-Followup: best-effort capture of the
+   * Phase 4c-Followup: capture of the
    * {@link JCustosVersion} snapshot into
    * {@link VaadinJCustosVersionContext} so the
    * {@code JCustosVersionEnforcerListener} can detect drift on
-   * subsequent requests.
+   * subsequent requests. Since 00.87.00 a failed capture is reported,
+   * and the login fails closed (SL212).
    * <p>
    * Runs after the rotation so the recorded {@code sessionId}
    * matches the new servlet session. The capture is a strict
@@ -711,9 +868,11 @@ public final class LoginSessionRotation {
    * {@code JCustosVersionEnforcerListener} ({@link VersionEnforcement}) is reported with a
    * WARN line once per service: the snapshot would never be compared (SB91). The login goes
    * on, and the snapshot is captured all the same.
-   * Any exception thrown by the resolver, the store, or
-   * {@link VaadinJCustosVersionContext#record} is swallowed —
-   * snapshot capture must never block the login flow.
+   * An exception thrown by the resolver, the store, or
+   * {@link VaadinJCustosVersionContext#record} is logged with its class - never its message,
+   * which may name the account (SL210) - and reported as {@link SnapshotCapture#FAILED}; since
+   * 00.87.00 the login then fails closed (SL212). Until then the exception was swallowed and
+   * the session lived on without a snapshot, unchecked.
    * <p>
    * SC020 (CWE-367): with {@code expected} set the snapshot is that version, read when the
    * credentials were verified, not the version the store holds now; a change in between is
@@ -721,12 +880,13 @@ public final class LoginSessionRotation {
    *
    * @param expected the version read when the credentials were verified; {@code null} reads
    *                 the current one
+   * @return what became of the snapshot
    */
-  private static void captureJCustosVersionSnapshot(JCustosVersion expected) {
+  private static SnapshotCapture captureJCustosVersionSnapshot(JCustosVersion expected) {
     try {
       Optional<JCustosVersionStore> storeOpt = JCustosServiceResolver.findJCustosVersionStore();
       if (storeOpt.isEmpty()) {
-        return;
+        return SnapshotCapture.NOT_CONFIGURED;
       }
       Optional<SubjectIdResolver<Object>> resolverOpt =
           JCustosServiceResolver.findSubjectIdResolver();
@@ -742,16 +902,16 @@ public final class LoginSessionRotation {
               + "captured and mid-session role/permission revocation will not be enforced. "
               + "Register a SubjectIdResolver.");
         }
-        return;
+        return SnapshotCapture.NOT_CONFIGURED;
       }
       warnWhenNotEnforced(storeOpt.get());
       Object subject = CurrentSubject.current().orElse(null);
       if (subject == null) {
-        return;
+        return SnapshotCapture.NO_SUBJECT;
       }
       VaadinSession session = VaadinSession.getCurrent();
       if (session == null) {
-        return;
+        return SnapshotCapture.NO_SUBJECT;
       }
       SubjectIdResolver<Object> resolver = resolverOpt.get();
       SubjectId subjectId = resolver.resolve(subject);
@@ -764,9 +924,13 @@ public final class LoginSessionRotation {
       // JS-SEC-117: the snapshot's id only labels the SessionStale event of a drift.
       VaadinJCustosVersionContext.record(session, subjectId, tenant, snapshot,
           SessionRef.ofNullable(sessionId));
+      return SnapshotCapture.CAPTURED;
     } catch (RuntimeException captureFailure) {
+      // SL210 (XR09-3, CWE-532): the class only - the message of a resolver or a store may name
+      // the subject or the tenant it was asked for
       HasLogger.staticLogger().warn("JCustosVersion snapshot capture failed: {}",
-          captureFailure.toString());
+          captureFailure.getClass().getName());
+      return SnapshotCapture.FAILED;
     }
   }
 

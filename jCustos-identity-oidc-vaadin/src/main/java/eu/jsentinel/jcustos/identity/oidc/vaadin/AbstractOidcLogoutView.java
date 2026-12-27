@@ -29,6 +29,7 @@ import eu.jsentinel.jcustos.identity.oidc.RpInitiatedLogoutInitiator;
 import eu.jsentinel.jcustos.logout.LogoutScope;
 import eu.jsentinel.jcustos.oidc.api.LogoutInitiator;
 import eu.jsentinel.jcustos.oidc.api.LogoutRequest;
+import eu.jsentinel.jcustos.oidc.api.PostLogoutRedirectRefusedException;
 import eu.jsentinel.jcustos.session.SessionContext;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
 import com.vaadin.flow.component.UI;
@@ -139,6 +140,26 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
   @ExperimentalJCustosApi
   public static final String KEY_CONFIRMATION_BUTTON = "jcustos.logout.confirmation.button";
 
+  /**
+   * Reason code of the WARN line written when the end-session redirect cannot be computed - an
+   * override of {@link #initiator()}, {@link #endSessionEndpoint()} or {@link #logoutRequest()}
+   * threw (SL208). The line names this code and the class of the exception, never its message.
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LOG_LOGOUT_REDIRECT_FAILED = "oidc/logout-redirect-failed";
+
+  /**
+   * Reason code of the WARN line written when the initiator refused the
+   * {@code post_logout_redirect_uri} ({@link PostLogoutRedirectRefusedException}, JS-SEC-089).
+   * The line never repeats the refused target (SL208).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String LOG_LOGOUT_REDIRECT_REFUSED = "oidc/logout-redirect-refused";
+
   private static final String FALLBACK_CONFIRMATION_MESSAGE = "Do you want to sign out?";
   private static final String FALLBACK_CONFIRMATION_BUTTON = "Sign out";
 
@@ -147,10 +168,18 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
 
   private static final SecureRandom RANDOM = new SecureRandom();
 
-  /** @return the OP {@code end_session_endpoint} (from discovery / config). */
+  /**
+   * @implSpec Called once per logout, inside the guarded computation of the redirect; an
+   *     exception is handled as for {@link #logoutRequest()} - logged with its class only.
+   * @return the OP {@code end_session_endpoint} (from discovery / config).
+   */
   protected abstract URI endSessionEndpoint();
 
   /**
+   * @implSpec Called once per logout, inside the guarded computation of the redirect. A
+   *     {@code RuntimeException} thrown here leads to {@link #localLogoutTarget()}; it is logged
+   *     with its class and {@value #LOG_LOGOUT_REDIRECT_FAILED} only, never with its message,
+   *     which may quote the ID token or a request parameter (SL208, CWE-117, CWE-532).
    * @return the logout parameters (id_token_hint, post_logout_redirect_uri, state). A
    *     {@code post_logout_redirect_uri} is sent only if {@link #initiator()} allows it.
    */
@@ -175,7 +204,9 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
    *
    * @implSpec Called once per logout, inside the guarded computation of the redirect: a
    *     {@code RuntimeException} or a {@code null} result leads to {@link #localLogoutTarget()}
-   *     like a refused target.
+   *     like a refused target. The exception is logged with its class only (SL208); a refused
+   *     target ({@link PostLogoutRedirectRefusedException}) with
+   *     {@value #LOG_LOGOUT_REDIRECT_REFUSED}, never with the target.
    * @return the initiator for this logout; never {@code null}
    * @since 00.84.00
    */
@@ -333,10 +364,19 @@ public abstract class AbstractOidcLogoutView extends Div implements BeforeEnterO
       // JS-SEC-089 (CWE-601): the initiator decides which post_logout_redirect_uri may be sent.
       LogoutInitiator initiator = Objects.requireNonNull(initiator(), "initiator()");
       redirect = initiator.buildLogoutUri(endSessionEndpoint(), logoutRequest()).toString();
+    } catch (PostLogoutRedirectRefusedException refused) {
+      // SL208 (CWE-117, CWE-532): a reason code - the message names the refused target, which
+      // may come from the request
+      logger().warn("{}: the initiator refused the post_logout_redirect_uri. The local session is "
+          + "ended and the browser is sent to the local logout target instead of the identity "
+          + "provider.", LOG_LOGOUT_REDIRECT_REFUSED);
     } catch (RuntimeException redirectFailure) {
-      logger().warn("OIDC logout: the end-session redirect could not be computed ({}). The local "
-          + "session is ended and the browser is sent to the local logout target instead of the "
-          + "identity provider.", redirectFailure.toString());
+      // SL208 (RF33, XR09-3; CWE-117, CWE-532): the class only - the message of an exception from
+      // the application's initiator(), endSessionEndpoint() or logoutRequest() may quote the ID
+      // token or a request parameter, line breaks included
+      logger().warn("{}: the end-session redirect could not be computed ({}). The local session is "
+          + "ended and the browser is sent to the local logout target instead of the identity "
+          + "provider.", LOG_LOGOUT_REDIRECT_FAILED, redirectFailure.getClass().getName());
     } finally {
       tearDownLocalIdentity(session);
       sendBrowserTo(ui, redirect);

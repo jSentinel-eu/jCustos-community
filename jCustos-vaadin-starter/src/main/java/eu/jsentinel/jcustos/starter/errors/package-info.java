@@ -1,7 +1,11 @@
 /**
- * Error handling of the Vaadin starter: {@link eu.jsentinel.jcustos.starter.errors.JCustosErrorHandler}
- * shows the user a reference instead of the exception and logs the stack trace under it
- * (JS-SEC-067, CWE-209).
+ * Error handling of the Vaadin starter, on both paths an exception can take to the browser
+ * (CWE-209): {@link eu.jsentinel.jcustos.starter.errors.JCustosErrorHandler} - the session's
+ * error handler - covers errors from listeners and {@code UI.access} commands (JS-SEC-067);
+ * {@link eu.jsentinel.jcustos.starter.errors.JCustosInternalErrorView} covers exceptions
+ * thrown while a view is created or entered, which Vaadin's router hands to an error view
+ * instead (SL213, since 00.87.00). Both show the user a reference instead of the exception and
+ * log the stack trace under it.
  *
  * @since 00.84.00
  */

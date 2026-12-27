@@ -1029,7 +1029,7 @@ public final class PasswordResetService implements HasLogger {
       } catch (RuntimeException failure) {
         logger().warn("credential/reset-history-not-recorded: the new password of user '{}'"
                 + " could not be recorded in the password history: {}",
-            LogFieldScrubber.scrub(account), LogFieldScrubber.scrubCause(failure));
+            LogFieldScrubber.scrub(account), failure.getClass().getName());
       }
     }
 
@@ -1054,7 +1054,7 @@ public final class PasswordResetService implements HasLogger {
         logger().warn("credential/rotation-not-recorded: the password of user '{}' was"
             + " reset, but the credential store did not record the new secret, so the"
             + " credential stays {}: {}", LogFieldScrubber.scrub(account),
-            statusBefore, LogFieldScrubber.scrubCause(refused));
+            statusBefore, refused.getClass().getName());
       }
     }
     // JS-SEC-121: the reset completed; there is no earlier status to return to.
@@ -1063,14 +1063,14 @@ public final class PasswordResetService implements HasLogger {
     // JS-SEC-128 (CWE-613): whatever was obtained with the old password is
     // handed to the listener for revocation. The password is already replaced,
     // so a failing listener is logged and does not turn the reset into a failure.
-    // SL052 (CWE-117): the name and the text of the failure are scrubbed.
+    // SL052 (CWE-117): the name is scrubbed; SL210 (CWE-532): of the failure the class only.
     try {
       changeListener.credentialChanged(account,
           CredentialChangeListener.Cause.PASSWORD_RESET, now);
     } catch (RuntimeException failure) {
       logger().warn("credential/reset-listener-failed: listener failed after the "
               + "password reset of user '{}': {}", LogFieldScrubber.scrub(account),
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
     // SL043: the adapter learns which account the link belonged to, for its own follow-up.
     return new PasswordResetConsumeResult.Succeeded(account);
@@ -1222,9 +1222,10 @@ public final class PasswordResetService implements HasLogger {
       abuseDetection.complete(attempt, outcome);
     } catch (RuntimeException failure) {
       // The request itself is decided; a counter that could not be updated
-      // must not turn an issued link into an error.
+      // must not turn an issued link into an error. SL210 (CWE-532): the class only - the
+      // throttle is keyed by the requested address, and its message may repeat the key.
       logger().warn("credential/reset-throttle-record-failed: {}",
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
   }
 
@@ -1233,9 +1234,9 @@ public final class PasswordResetService implements HasLogger {
     try {
       abuseDetection.abandon(attempt);
     } catch (RuntimeException failure) {
-      // The request is refused either way.
+      // The request is refused either way. SL210 (CWE-532): the class only, as above.
       logger().warn("credential/reset-throttle-abandon-failed: {}",
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
   }
 
@@ -1299,7 +1300,7 @@ public final class PasswordResetService implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/reset-context-unavailable: the password context of user '{}'"
               + " could not be built: {}", LogFieldScrubber.scrub(record.username()),
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
       return Result.failure(CONTEXT_UNAVAILABLE);
     }
     if (context == null) {

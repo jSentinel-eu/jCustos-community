@@ -1,0 +1,43 @@
+package {{BASE_PACKAGE}}.views;
+
+import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.html.Paragraph;
+import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import com.vaadin.flow.router.Route;
+import eu.jsentinel.jcustos.authorization.annotations.PublicRoute;
+
+/**
+ * Where a failed federated login ends - the {@code errorTarget()} of {@link OidcCallbackView}
+ * (SL094, CWE-799). It starts no flow by itself: only the button sends the browser back to
+ * {@code OidcLoginView}, which redirects to the IdP. Until the template had this page the
+ * callback forwarded a refused login straight to {@code "login"}, whose {@code beforeEnter}
+ * starts the next authorization request at once - an IdP that keeps answering with an error,
+ * or a callback that keeps being refused, sent the browser round in a loop between the
+ * application and the IdP. The page names no reason: the callback's audit
+ * ({@code LoginFailed} with a fixed reason code) carries it, the browser does not need it.
+ * {@code @PublicRoute}: the visitor is not logged in.
+ */
+@PublicRoute
+@Route(OidcLoginErrorView.ROUTE)
+public class OidcLoginErrorView extends VerticalLayout {
+
+  /** Route of the page; {@link OidcCallbackView#errorTarget()} returns it. */
+  public static final String ROUTE = "login-error";
+
+  /** Element id of the button that starts a new login. */
+  public static final String BTN_SIGN_IN_AGAIN_ID = "login-error-sign-in-again";
+
+  /** Text of the page; translate it with the application's i18n if it has one. */
+  static final String MESSAGE = "The sign-in could not be completed.";
+
+  /** Text of the button. */
+  static final String SIGN_IN_AGAIN = "Sign in again";
+
+  public OidcLoginErrorView() {
+    Paragraph message = new Paragraph(MESSAGE);
+    Button signInAgain = new Button(SIGN_IN_AGAIN,
+        click -> getUI().ifPresent(ui -> ui.navigate(OidcLoginView.class)));
+    signInAgain.setId(BTN_SIGN_IN_AGAIN_ID);
+    add(message, signInAgain);
+  }
+}

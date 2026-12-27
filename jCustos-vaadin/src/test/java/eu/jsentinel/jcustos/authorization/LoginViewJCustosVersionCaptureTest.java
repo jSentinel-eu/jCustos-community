@@ -24,8 +24,10 @@ import eu.jsentinel.jcustos.logout.SubjectId;
 import eu.jsentinel.jcustos.session.InMemoryJCustosVersionStore;
 import eu.jsentinel.jcustos.session.JCustosVersion;
 import eu.jsentinel.jcustos.session.JCustosVersionKey;
+import eu.jsentinel.jcustos.session.vaadin.InterruptibleVersionStore;
 import eu.jsentinel.jcustos.session.vaadin.VaadinJCustosVersionContext;
 import eu.jsentinel.jcustos.audit.LoginFailed;
+import eu.jsentinel.jcustos.audit.SessionInvalidated;
 import eu.jsentinel.jcustos.session.JCustosVersionEnforcer;
 import eu.jsentinel.jcustos.test.InMemorySubjectStore;
 import eu.jsentinel.jcustos.test.RecordingAuditSink;
@@ -38,7 +40,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
@@ -47,6 +52,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -165,8 +171,10 @@ class LoginViewJCustosVersionCaptureTest {
   }
 
   @Test
-  @DisplayName("resolver exceptions are swallowed — login flow is not blocked")
-  void resolverExceptionSwallowed() throws Exception {
+  @DisplayName("SL212 a resolver that throws refuses the login: no session without a snapshot")
+  void resolverException_refusesTheLogin() throws Exception {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
     InMemoryVaadinSession session = bindSession();
     InMemorySubjectStore subjectStore = new InMemorySubjectStore();
     SubjectStores.setSubjectStore(subjectStore);
@@ -174,19 +182,118 @@ class LoginViewJCustosVersionCaptureTest {
 
     JCustosServiceResolver.setJCustosVersionStore(new InMemoryJCustosVersionStore());
     JCustosServiceResolver.setSubjectIdResolver(new SubjectIdResolver<String>() {
-      @Override public SubjectId resolve(String s) { throw new RuntimeException("boom"); }
+      @Override public SubjectId resolve(String s) {
+        throw new IllegalStateException("directory lookup failed for " + s);
+      }
     });
 
     TestLoginView view = new TestLoginView();
     view.acceptCredentials = true;
 
-    invokeValidate(view);
+    String log = capturedLog(() -> invokeValidate(view));
     VaadinSession.setCurrent(session);
 
-    // capture skipped, but validate() must have reached navigateToApp
-    assertTrue(view.navigatedToApp,
-        "login flow must complete even when snapshot capture throws");
+    // until 00.87.00 the login completed and the session was never checked for drift
+    assertFalse(view.navigatedToApp, "the application must not be reached");
+    assertEquals(1, view.failedReactions);
+    assertTrue(subjectStore.currentSubject(String.class).isEmpty(), "the login is undone");
     assertTrue(VaadinJCustosVersionContext.current(session).isEmpty());
+    assertEquals(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED,
+        audit.single(SessionInvalidated.class).reason());
+    assertTrue(log.contains(IllegalStateException.class.getName()), log);
+    assertFalse(log.contains("directory lookup failed"), "SL210: the class only: " + log);
+  }
+
+  @Test
+  @DisplayName("SL212 a version store that fails at the login refuses it; the next login with the store back succeeds")
+  void failingStore_refusesTheLogin_untilTheStoreIsBack() throws Exception {
+    RecordingAuditSink audit = new RecordingAuditSink();
+    JCustosServiceResolver.setJCustosAuditService(audit);
+    InMemoryVaadinSession session = bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    InterruptibleVersionStore versionStore = new InterruptibleVersionStore();
+    JCustosVersionKey aliceKey = new JCustosVersionKey(TenantId.DEFAULT, new SubjectId(ALICE));
+    versionStore.delegate.increment(aliceKey);
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    JCustosServiceResolver.setSubjectIdResolver(stringSubjectIdResolver());
+
+    TestLoginView first = new TestLoginView();
+    first.acceptCredentials = true;
+    first.bindOnCheck = subjectStore;
+    versionStore.unavailable = true;
+    invokeValidate(first);
+    VaadinSession.setCurrent(session);
+
+    assertFalse(first.navigatedToApp, "a login whose version cannot be recorded must not stand");
+    assertEquals(1, first.failedReactions);
+    assertTrue(subjectStore.currentSubject(String.class).isEmpty());
+    assertEquals(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED,
+        audit.single(SessionInvalidated.class).reason());
+
+    // the store is reachable again: a fresh session logs in as usual
+    audit.clear();
+    InMemoryVaadinSession next = bindSession();
+    versionStore.unavailable = false;
+    TestLoginView second = new TestLoginView();
+    second.acceptCredentials = true;
+    second.bindOnCheck = subjectStore;
+    invokeValidate(second);
+    VaadinSession.setCurrent(next);
+
+    assertTrue(second.navigatedToApp);
+    assertEquals(new JCustosVersion(1L),
+        VaadinJCustosVersionContext.current(next).orElseThrow().snapshot());
+    assertTrue(audit.all(SessionInvalidated.class).stream()
+        .noneMatch(event -> LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason())));
+  }
+
+  @Test
+  @DisplayName("SL212 Outcome: the 00.84.30 constructors report NOT_CONFIGURED, a null capture is refused")
+  void outcome_constructors() {
+    LoginSessionRotation.Outcome five = new LoginSessionRotation.Outcome(true, true, "a", "b", 2);
+    LoginSessionRotation.Outcome four = new LoginSessionRotation.Outcome(true, true, "a", "b");
+    assertEquals(LoginSessionRotation.SnapshotCapture.NOT_CONFIGURED, five.snapshotCapture());
+    assertEquals(LoginSessionRotation.SnapshotCapture.NOT_CONFIGURED, four.snapshotCapture());
+    assertFalse(five.snapshotCaptureFailed());
+    assertTrue(new LoginSessionRotation.Outcome(true, true, "a", "b", 0,
+        LoginSessionRotation.SnapshotCapture.FAILED).snapshotCaptureFailed());
+    assertThrows(NullPointerException.class,
+        () -> new LoginSessionRotation.Outcome(true, true, "a", "b", 0, null));
+  }
+
+  @Test
+  @DisplayName("SL212 captureMissingSnapshot: records a missing snapshot, reports a failure, leaves an opted-out session alone")
+  void captureMissingSnapshot_outcomes() {
+    InMemoryVaadinSession session = bindSession();
+    InMemorySubjectStore subjectStore = new InMemorySubjectStore();
+    SubjectStores.setSubjectStore(subjectStore);
+    subjectStore.setCurrentSubject(ALICE, String.class);
+    JCustosServiceResolver.setSubjectIdResolver(stringSubjectIdResolver());
+
+    assertEquals(LoginSessionRotation.SnapshotCapture.NOT_CONFIGURED,
+        LoginSessionRotation.captureMissingSnapshot(), "no store: drift detection is not in use");
+
+    InterruptibleVersionStore versionStore = new InterruptibleVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    versionStore.unavailable = true;
+    assertEquals(LoginSessionRotation.SnapshotCapture.FAILED,
+        LoginSessionRotation.captureMissingSnapshot());
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty());
+
+    versionStore.unavailable = false;
+    assertEquals(LoginSessionRotation.SnapshotCapture.CAPTURED,
+        LoginSessionRotation.captureMissingSnapshot());
+    assertEquals(JCustosVersion.INITIAL,
+        VaadinJCustosVersionContext.current(session).orElseThrow().snapshot());
+    versionStore.unavailable = true;
+    assertEquals(LoginSessionRotation.SnapshotCapture.CAPTURED,
+        LoginSessionRotation.captureMissingSnapshot(), "an existing snapshot is kept, the store not asked");
+
+    subjectStore.deleteCurrentSubject(String.class);
+    VaadinJCustosVersionContext.clear(session);
+    assertEquals(LoginSessionRotation.SnapshotCapture.NO_SUBJECT,
+        LoginSessionRotation.captureMissingSnapshot());
   }
 
   @Test
@@ -324,6 +431,24 @@ class LoginViewJCustosVersionCaptureTest {
 
     assertTrue(view.navigatedToApp);
     assertEquals(new JCustosVersion(1L), VaadinJCustosVersionContext.current(session).orElseThrow().snapshot());
+  }
+
+  /** What the real slf4j-simple logger writes to {@code System.err} while {@code action} runs. */
+  private static String capturedLog(ThrowingRunnable action) throws Exception {
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      action.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
   }
 
   // ── Reflection helpers (mirror LoginViewTest) ─────────────────

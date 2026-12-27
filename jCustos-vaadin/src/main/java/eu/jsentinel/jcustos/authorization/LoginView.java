@@ -134,7 +134,10 @@ import java.util.function.Consumer;
  * cleared, {@code SessionInvalidated} audited with the reason
  * {@link LoginSessionRotation#REASON_ROTATION_FAILED}, the session closed and the HTTP session
  * invalidated - and {@link #reactOnFailedLogin()} is called. Until then the view warned and
- * continued on the pre-login id. A login sent over a WebSocket-only push channel
+ * continued on the pre-login id. A security-version snapshot that cannot be captured while a
+ * {@code JCustosVersionStore} and a {@code SubjectIdResolver} are registered undoes the login
+ * the same way, with the reason {@link LoginSessionRotation#REASON_SNAPSHOT_CAPTURE_FAILED}
+ * (SL212, since 00.87.00). A login sent over a WebSocket-only push channel
  * ({@code Transport.WEBSOCKET}) cannot rotate the id and is therefore refused; use
  * {@code Transport.WEBSOCKET_XHR}, the Vaadin default.
  * <p>
@@ -608,9 +611,10 @@ public abstract class LoginView
           reactOnLockedOut(lockout);
         } catch (RuntimeException reactionFailure) {
           // The session of this UI has just been ended; a reaction that cannot render in it
-          // must not turn the refusal into an error page.
+          // must not turn the refusal into an error page. SL210 (XR09-3, CWE-532): the class
+          // only - the message may carry the user name the reaction worked on.
           logger().warn("reactOnLockedOut failed after the login was undone: {}",
-              reactionFailure.toString());
+              reactionFailure.getClass().getName());
         }
         return;
       }
@@ -653,6 +657,18 @@ public abstract class LoginView
     // reading (no drift detection, or a store that failed after the check) it is read now
     LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(this::onSessionRotated,
         verified.map(LoginSessionRotation.VersionReading::version).orElse(null));
+    if (rotation.snapshotCaptureFailed()) {
+      // SL212 (CWE-636, CWE-613): afterLogin has ended the session - a login whose security
+      // version cannot be compared would keep revoked rights until it ends
+      logger().warn("Login refused: the security-version snapshot could not be captured.");
+      try {
+        reactOnFailedLogin();
+      } catch (RuntimeException reactionFailure) {
+        logger().warn("reactOnFailedLogin failed after the login was undone: {}",
+            reactionFailure.getClass().getName());
+      }
+      return;
+    }
     if (rotation.previousSessionId() != null && !rotation.rotated()) {
       // XR09-2 (CWE-384): fail closed, as the OAuth2 callback does - a subject bound to a
       // session id an attacker may have planted is worse than a failed login. A Vaadin
@@ -891,8 +907,10 @@ public abstract class LoginView
       policy.abandonAttempt(attempt);
     } catch (RuntimeException policyFailure) {
       // The reservation lapses on its own; the exception of the check must not be replaced.
+      // SL210 (XR09-3, CWE-532): the class only - the policy is keyed by what was entered, and
+      // its message may repeat it.
       HasLogger.staticLogger().warn("LoginAttemptPolicy.abandonAttempt failed: {}",
-          policyFailure.toString());
+          policyFailure.getClass().getName());
     }
   }
 
@@ -928,8 +946,9 @@ public abstract class LoginView
       }
       clearBoundIdentity();
     } catch (RuntimeException undoFailure) {
+      // SL210 (XR09-3, CWE-532): the class only - the message may name the account
       logger().warn("A login refused by the LoginAttemptPolicy could not be undone "
-          + "completely: {}", undoFailure.toString());
+          + "completely: {}", undoFailure.getClass().getName());
     }
   }
 

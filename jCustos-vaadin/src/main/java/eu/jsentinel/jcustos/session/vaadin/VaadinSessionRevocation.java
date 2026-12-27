@@ -617,6 +617,19 @@ public final class VaadinSessionRevocation {
     audit(subjectId, sessionId, REASON_REVOKED);
   }
 
+  /**
+   * SL212 (CWE-636, CWE-613): audits {@code SessionInvalidated} with {@code reason} for the
+   * session bound to the current thread, before its identity is cleared - for a session that
+   * the drift check ends because it has a subject but no security-version snapshot. The caller
+   * holds the session lock and ends the session.
+   *
+   * @param session the session; the one bound to the current thread
+   * @param reason  the audit reason; non-null
+   */
+  static void auditInvalidated(VaadinSession session, String reason) {
+    audit(auditSubjectId(null), SessionTermination.sessionIdOf(session), reason);
+  }
+
   private static void audit(String subjectId, String sessionId, String reason) {
     try {
       JCustosAuditService sink = JCustosServiceResolver.securityAuditService();

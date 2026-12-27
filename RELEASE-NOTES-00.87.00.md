@@ -1499,6 +1499,63 @@ deploy.
 | `RefreshTokenStoreContract` (`jCustos-persistence-testkit`, CWE-653), stricter test | New `deleteBySubjectTenantScoped`: the same subject in the default tenant and in `acme`, active and replaced; deleting in one tenant counts and removes only its records, in both directions. `invalidBeforeMarkRefusesOlderRecords` stores a record of the subject in `acme` before the marking `deleteBySubject` and requires it afterwards. New `token(hash, tenant, subject)`. Up to 00.86.00 every record of the contract lived in the default tenant until after the deletion, so a store whose `DELETE` filtered on the subject alone passed and could sign the namesakes of another tenant out. |
 | Tests | `RefreshTokenStoreContractCatchesTenantBlindDeletionTest` (new): a real `InMemoryRefreshTokenStore` behind a store that deletes the subject in every tenant fails both tests; the in-memory store passes them. The Eclipse-Store binding passes them. |
 
+### Navigation errors show a reference instead of their root cause (SL213, decision SL213-D1)
+
+| Area | Change |
+|---|---|
+| `JCustosInternalErrorView` (`jCustos-vaadin-starter`, new, experimental, CWE-209) | The error view for an exception thrown while a view is created or entered - constructor, `beforeEnter`, `setParameter`, a `BeforeEnterListener`. Such an exception never reaches the session's `JCustosErrorHandler`; Vaadin's router showed its `InternalServerError`, which writes the root cause into the page in production mode as well, and the stack trace outside it. The new view logs `Unhandled navigation error, reference <16 Base32 characters>` at ERROR with the stack trace, shows the reference text of `JCustosErrorHandler` (`jcustos.error.reference`) and nothing of the exception, and answers 500. It extends `InternalServerError` and carries Vaadin's default-handler marker, so an error view of the application for `Exception` takes precedence, also in a container that scans the class path. `install(ServiceInitEvent)` registers it in place of `InternalServerError` and returns a `Result` with the codes `starter/error-view-routes-absent`, `starter/error-view-own-view` and `starter/error-view-registration-failed`. |
+| `VaadinJCustosServiceInit` (`jCustos-vaadin-starter`), behaviour change | New part `Part.ERROR_VIEW`, installed by `VaadinJCustosStarter.serviceInit(...)` when `InternalServerError` is the error view for `java.lang.Exception`; an error view of the application is kept and the start log names the part as skipped. `Options` gains the component `errorView` and `withoutErrorView()`; the two-argument constructor remains and keeps the view. |
+| `JCustosErrorHandler`, `package-info` | The Javadoc names both paths - the session handler for listeners and `UI.access`, the error view for the navigation. |
+| Documentation | `docs/dx/5-minute-setup-vaadin.md`: the part table, the error section and the translation key. |
+| Tests | `JCustosInternalErrorViewBrowserlessTest` (9; browserless service with a real router and `InternalServerError` among the error routes, installed through `VaadinJCustosStarter.serviceInit`): a throwing constructor, `beforeEnter` (leaking cause) and `setParameter`, each with `productionMode` true and false, show the reference sentence only - no secret, no address, no SQL, no "root cause" - and the log carries the shown reference and the stack trace; `withoutErrorView()` leaves `InternalServerError`, which shows the secret (control); an error view of the application is kept. `VaadinJCustosServiceInitTest`: `ERROR_VIEW` among the parts, `withoutErrorView()`, a second call, the former `Options` constructor. |
+
+### A login whose security-version snapshot cannot be recorded is refused (SL212, decision SL212-D1)
+
+| Area | Change |
+|---|---|
+| `LoginSessionRotation` (`jCustos-vaadin`), behaviour change, fail closed (CWE-636, CWE-613) | With a `JCustosVersionStore` and a `SubjectIdResolver` registered, an exception of the resolver, the store or the recording during `afterLogin(...)` was logged with its message and the login stood without a snapshot; the drift check passes a session without one, so a later revocation of the account's rights never reached it. Now `afterLogin` ends the session - assurance forgotten, subject, snapshot and token credential cleared, `SessionInvalidated` with the new reason `REASON_SNAPSHOT_CAPTURE_FAILED` (`SnapshotCaptureFailed`), Vaadin session closed, HTTP session invalidated - and reports it in the `Outcome`. The failure is logged with its exception class only (SL210). |
+| `LoginSessionRotation.Outcome`, `SnapshotCapture` (new, experimental) | `Outcome` gains the component `snapshotCapture` (`CAPTURED`, `NOT_CONFIGURED`, `NO_SUBJECT`, `FAILED`) and `snapshotCaptureFailed()`; the four- and five-argument constructors remain and report `NOT_CONFIGURED`. New `captureMissingSnapshot()` records the snapshot of the current session when it has none. |
+| `LoginView`, `SecondFactorLogin`, `AbstractOAuth2CallbackView`, `SecurityKeyLoginSupport`, behaviour change | Refuse the login when the snapshot capture failed: `LoginView` calls `reactOnFailedLogin()`, `SecondFactorLogin.complete` returns the new code `second-factor/snapshot-capture-failed`, the OAuth2 callback audits `LoginFailed` with the new `FederatedLoginAudit.REASON_SNAPSHOT_CAPTURE_FAILED` (`oauth2/version-snapshot-failed`) and forwards to `errorTarget()`, the passkey login refuses with `webauthn/snapshot-capture-failed`. |
+| `JCustosVersionEnforcerListener`, behaviour change | A session with a subject but without a snapshot is no longer passed while drift detection is configured: the check records the missing snapshot - on navigation, client message, push message, download and heartbeat - and, when that fails, audits `SessionInvalidated(SnapshotCaptureFailed)` and ends the session as on a drift. Without a registered store or resolver, or without a subject, such a session passes as before; a session without a subject passes before the store and the resolver are looked up, so a lookup that throws (an ambiguous `SubjectIdResolver` registration) never ends an anonymous session or its login page. Limit: the snapshot recorded then is the version of that request, so a revocation between the binding of the subject and its first checked request is not seen as drift - only later ones are. Such sessions used to pass for good; to see the earlier revocation as well, bind subjects through `afterLogin(hook, expected)` with the version read at the credential check, or register an `ObservableJCustosVersionStore` with the `VaadinJCustosVersionChangeBridge`. |
+| `VaadinJCustosVersionChangeBridge`, behaviour change | A change of a subject's version reaches its sessions without a snapshot: with a registered version store they are ended (audited as above) instead of only having their components refreshed. |
+| Tests | `LoginViewJCustosVersionCaptureTest`: a throwing resolver refuses the login and logs the class only (replaces the test that asserted the login stood); a store that is unreachable at the login refuses it, the next login with the store back succeeds; the `Outcome` constructors; `captureMissingSnapshot` in all four outcomes. `SecondFactorLoginVersionBindingBrowserlessTest`: a resolver failing after the rotation refuses the completion with `SNAPSHOT_CAPTURE_FAILED`; the same in `OAuth2CallbackSessionRotationTest` (`LoginFailed` with `oauth2/version-snapshot-failed`, error target reached) and `SecurityKeyLoginSupportBrowserlessTest` (`webauthn/snapshot-capture-failed`). `JCustosVersionEnforcerPipelineTest` (real request path): a session without a snapshot is ended on its next client message and on a navigation while the store fails; with the store available the snapshot is recorded and a later drift found; without a registered store it passes; an anonymous session passes a client message, a heartbeat and a navigation while the `SubjectIdResolver` lookup throws (two registrations through a real class loader), with nothing audited and the session open. `VaadinJCustosVersionChangeBridgePipelineTest`: a store registered after the session was opened, a version change ends the session without a snapshot. A real in-memory store whose reads fail on demand (`InterruptibleVersionStore`) stands for the unreachable database. |
+
+### A heartbeat ends an expired, revoked or drifted session (SL211, decision SL211-D1)
+
+| Area | Change |
+|---|---|
+| `SessionTermination` (`jCustos-vaadin`), behaviour change (CWE-613) | The heartbeat (`v-r=heartbeat`) is no longer among the unchecked request types. A tab that only receives server push sends nothing else, so a dashboard or wall screen outlived its idle timeout, its absolute lifetime, a security-version drift and a revocation made on another node. A heartbeat of an ended session is answered with `403` and `Session expired`, uncached - Vaadin's own answer, on which the client shows its session-expired notice. |
+| `SessionLifetimeListener`, `JCustosVersionEnforcerListener` | Check the heartbeat, which is no activity: it never moves the idle timer (SC018). The delay is at most one heartbeat interval (Vaadin's default: five minutes). No server-side timer (SL211-D1). |
+| Documentation | `docs/dx/5-minute-setup-vaadin.md`: views that only receive push. |
+| Tests | `SessionLifetimePipelineTest` (real request path): heartbeats inside the idle timeout are answered normally but do not keep the session alive - the heartbeat after 36 minutes without a user message ends it (`SessionExpired(IdleTimeout)`, `403`); a heartbeat past the absolute lifetime ends the session; a record marked `REVOKED` in the store ends the session on its next heartbeat. `JCustosVersionEnforcerPipelineTest`: a heartbeat of a drifted session ends it with `SessionStale`. The former test `heartbeat_isIgnored`, which asserted the old behaviour, is replaced. |
+
+### Exceptions of the login view, the lockout view and the credential services are logged with their class (SL210, decision SL210-D1)
+
+| Area | Change |
+|---|---|
+| `LoginView` (`jCustos-vaadin`), CWE-532 | `reactOnLockedOut`, a failing `LoginAttemptPolicy.abandonAttempt` and the undoing of a login logged `exception.toString()` - with the message, which a policy or reaction may fill with the user name typed into the form, a password typed into the user name field included. Now the class only. |
+| `LockoutManagementView`, `PasswordResetService` (`jCustos-core`), `LoginSessionRotation` | The same for a failing audit of a refused unlock, for `completeAttempt`/`abandonAttempt` of the reset (until now scrubbed, still with the message) and for the snapshot capture. `SessionManagementView` was corrected with SC018 (commit `60e5f44b`). |
+| Package `eu.jsentinel.jcustos.credential` (`jCustos-core`), CWE-532, CWE-209 | Every WARN line that reported `LogFieldScrubber.scrubCause(failure)` - the message on one line, but complete (SL052) - reports the class only (SL210-D1): `PasswordChangeService` (history, rotation, reset links, listener, context, throttle), `PasswordResetService` (history, rotation, listener, context), `SingleUseTokenService` (audit, throttle), `CredentialLifecycleService`, `MassCredentialStatusChange`, `RevokingCredentialChangeListener`. The message of a history store, a reset-link store, a throttle or a change listener may repeat the account, the requested address or the secret it was given. `CredentialAuditPublisher` logs a failing audit sink with its class at WARN and the stack trace at DEBUG (until now the exception, message included, at WARN). `CredentialStatusSignInGate.judge` fails with the exception class instead of `toString()`; `maySignIn` logged that text unscrubbed. `Pbkdf2PasswordHashProvider` passes `getMessage()` into its own exception and result, not into a log call; it is unchanged. The package `eu.jsentinel.jcustos.authentication` keeps the SL052 rule (`scrubCause`); it is outside the scope of SL210. |
+| Tests | `LoginViewExceptionClassOnlyLogBrowserlessTest` (3; browserless `LoginView`, a real policy whose `abandonAttempt` quotes the key): a deferred check, an unavailable credential store and a lockout with a throwing reaction log the class and not the typed secret. `VaadinLogArgumentsGuardTest`: a source guard over `jCustos-vaadin` that refuses `toString()`, `getMessage()`, `getLocalizedMessage()` and `scrubCause(` of a caught exception and a trailing exception argument at INFO, WARN or ERROR in log calls, with a self-test. `CredentialLogArgumentsGuardTest` (SL052) holds the credential package to the same rule - `scrubCause(` and a trailing exception at INFO, WARN or ERROR refused - and keeps the SL052 rule for the authentication package; self-test for both modes. `CredentialLogInjectionTest`: the four WARN lines carry the scrubbed name and the exception class, and no longer the exception text, scrubbed or not. |
+
+### The OIDC logout logs a refused or failed redirect with a reason code (SL208)
+
+| Area | Change |
+|---|---|
+| `AbstractOidcLogoutView` (`jCustos-identity-oidc-vaadin`), CWE-117, CWE-532 | The WARN line of a redirect that could not be computed carried `exception.toString()`: the message of an application's `logoutRequest()`, `endSessionEndpoint()` or `initiator()` can quote the ID token or a request parameter, line breaks included, and the refusal of the initiator named the refused target. Now the line names the new constant `LOG_LOGOUT_REDIRECT_FAILED` (`oidc/logout-redirect-failed`) with the exception class, or `LOG_LOGOUT_REDIRECT_REFUSED` (`oidc/logout-redirect-refused`) for a refused target without repeating it. The local logout is unchanged. |
+| `PostLogoutRedirectRefusedException` (`jCustos-core`, new, experimental) | Thrown by `RpInitiatedLogoutInitiator` for a refused `post_logout_redirect_uri`; it extends `IllegalArgumentException`, so callers that catch that type are unaffected. |
+| Tests | `OidcLogoutViewTest`: a throwing `logoutRequest()` with a token and a forged line, a target that `URI.create` refuses, a throwing `endSessionEndpoint()` and `initiator()`, and the default initiator refusing an attacker's target - the log carries the code and the class, never the token, the forged line or the target. `RpInitiatedLogoutRedirectValidationTest` pins the exception type. |
+
+### OIDC skill templates: an error page without a flow, a back-channel teardown through the library (SL094, decision SL094-D1)
+
+| Area | Change |
+|---|---|
+| Skill `jcustos-vaadin-oidc` (CWE-799) | New template `OidcLoginErrorView.java.tmpl` (`@Route("login-error")`, `@PublicRoute`): a message and a "Sign in again" button, no flow started by itself. `OidcCallbackView.errorTarget()` returns it; until now it returned `"login"`, whose `beforeEnter` starts the next authorization request, so a refused callback looped between the application and the provider. |
+| Skill `jcustos-vaadin-oidc-hardening` (CWE-613, CWE-778) | `VaadinBackChannelSessionRegistry.terminate` ends each session through `VaadinSessionRevocation.terminate(SessionId.of(ref), null)` - identity cleared under the session lock, `SessionInvalidated` audited, session closed and destroyed - and falls back to `WrappedSession.invalidate()` for a session the `SessionLifetimeListener` does not track; failures are logged with their class instead of being swallowed (SL094-D1). |
+| Library | The audit of federated logins, refused callbacks and back-channel logouts (points 1 to 3 of the finding) came with SL183 (commit `6d24dd2c`). |
+| Migration | Both `SKILL.md` files describe the change for projects rendered earlier. |
+| Tests | `OidcErrorTargetSkillTemplateTest` (3): the callback's error target is the error page, not the route of the view that starts the flow; the error page is public and starts no flow; the registry ends sessions through `VaadinSessionRevocation` and swallows nothing. |
+
 ## Decisions
 
 Implemented with the recommended option; the decision items are in the tracker and await the
@@ -1637,6 +1694,11 @@ maintainer's confirmation:
 | SL199-D1 (`d0db091e`) | How does the contract show that `secondNodeStore` returns the store itself? | (a) A test of its own, aborted with "not a shared backend"; the JS-SEC-166 tests keep running against the one instance |
 | SL202-D1 (`baa55d5b`) | How far does the storage hardening reach on a filesystem without POSIX attributes, and is the strict switch on by default? | (a) Warning once per directory, link, type and owner checks, an owner-only ACL for new directories; `jcustos.persistence.storage.strictPermissions` refuses instead, off by default |
 | SL203-D1 (`116c22c3`) | Does an unsafe directory on the path of the storage refuse the start? | (a) A warning by default, a refusal with `jcustos.persistence.storage.strictPermissions=true` |
+| SL094-D1 (`639487cd`) | How does the back-channel registry of the hardening skill end a session? | (a) Through `VaadinSessionRevocation.terminate(SessionId.of(ref), null)`, falling back to `WrappedSession.invalidate()`; failures logged with their class |
+| SL210-D1 (`0721b95a`) | Does the rule "log the class of a caught exception only" hold for the credential package of `jCustos-core` as well? | (a) Yes: `scrubCause` and a trailing exception at INFO, WARN or ERROR are refused there; the authentication package keeps the SL052 rule |
+| SL211-D1 (`6ee7c7a0`) | How are views that only receive push held to the session limits? | (a) The heartbeat is checked but is no activity; no server-side timer |
+| SL212-D1 (`8f8e856a`) | What happens when the security-version snapshot of a login cannot be recorded? | (a) Fail closed: the login is refused and the session ended; the drift check records a missing snapshot or ends the session; the bridge ends a session without a snapshot on a version change |
+| SL213-D1 (`c1af9117`) | How does the starter keep exception messages of the navigation out of the page? | (a) `JCustosInternalErrorView`, registered in place of Vaadin's `InternalServerError` only; `Part.ERROR_VIEW` and `Options.withoutErrorView()` |
 
 ## Upgrading
 
@@ -2847,3 +2909,42 @@ deploying, check:
   handling, an `okta:*` filter and GitHub `login` as subject source. No vendor profile ever did
   any of it (PKCE is a switch of the OAuth2 flow, `pkceRequired`, not of a profile). Review account-linking code that relied on those texts: check `email_verified`
   and the hosted domain in your own mapping, and key GitHub accounts on the numeric id.
+- **A login whose security-version snapshot cannot be recorded is refused (SL212), behaviour
+  change, fail closed.** With a `JCustosVersionStore` and a `SubjectIdResolver` registered, a
+  store or resolver that fails during the login now refuses it and ends the session
+  (`SessionInvalidated` with `SnapshotCaptureFailed`; OAuth2 `oauth2/version-snapshot-failed`,
+  second factor `second-factor/snapshot-capture-failed`, passkey `webauthn/snapshot-capture-failed`)
+  instead of letting a session without a snapshot through. An unreachable version store therefore
+  blocks logins - monitor it like the credential store. A session that has a subject but no
+  snapshot - one an application bound without the login flow - is now given a snapshot on its
+  next request, or ended when that fails. Code that deconstructs `LoginSessionRotation.Outcome`
+  in a record pattern adds the sixth component `snapshotCapture`; the constructors remain.
+- **A heartbeat ends an expired, revoked or drifted session (SL211), behaviour change.** A tab
+  that is left open without interaction - a dashboard updated by `@Push` - now ends at its idle
+  timeout, at the latest one heartbeat interval later, instead of staying signed in for as long as
+  it is open. Give a monitor view that must stay signed in a longer idle timeout in its
+  `SessionPolicy`; load balancers and proxies that pass heartbeats see `403` for ended sessions.
+- **Navigation errors show a reference page (SL213), behaviour change.**
+  `VaadinJCustosStarter.serviceInit(...)` replaces Vaadin's `InternalServerError` with
+  `JCustosInternalErrorView`: an exception while a view is entered shows the reference text, not
+  its root cause, and the stack trace is in the log under the reference. Applications with their
+  own error view for `Exception` keep it. Tests or monitors that look for the text "There was an
+  exception while trying to navigate" look for the reference instead; to keep Vaadin's view, pass
+  `Options.defaults().withoutErrorView()`. `VaadinJCustosServiceInit.Part` gains `ERROR_VIEW`: an
+  exhaustive `switch` over it adds a case; code that deconstructs `Options` in a record pattern
+  adds the component `errorView` (the two-argument constructor remains).
+- **Logout redirect failures are logged with a reason code (SL208).** Alert rules on the WARN text
+  "the end-session redirect could not be computed" with the exception message match
+  `oidc/logout-redirect-failed` (with the exception class) or `oidc/logout-redirect-refused`
+  instead. `RpInitiatedLogoutInitiator` throws `PostLogoutRedirectRefusedException`, a subclass of
+  `IllegalArgumentException`.
+- **WARN lines of the login view, the lockout view and the credential services lose the
+  exception message (SL210).** Searches for the text of an exception thrown by a
+  `LoginAttemptPolicy`, a `reactOnLockedOut` override, a change or reset listener, a history or
+  reset-link store, a throttle or an audit sink search for its class. A failing credential audit
+  sink is logged with its class at WARN; its stack trace is at DEBUG. The failure text of
+  `CredentialStatusSignInGate.judge` is the exception class.
+- **OIDC skill templates (SL094).** Projects rendered from `jcustos-vaadin-oidc` before 00.87.00
+  render `OidcLoginErrorView` and return `OidcLoginErrorView.ROUTE` from `errorTarget()`; projects
+  rendered from `jcustos-vaadin-oidc-hardening` take the new `terminate(...)` of
+  `VaadinBackChannelSessionRegistry`. Both `SKILL.md` files describe the change.

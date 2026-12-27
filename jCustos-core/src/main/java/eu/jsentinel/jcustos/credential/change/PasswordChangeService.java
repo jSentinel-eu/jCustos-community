@@ -730,7 +730,7 @@ public final class PasswordChangeService implements HasLogger {
       } catch (RuntimeException failure) {
         logger().warn("credential/change-history-not-recorded: the new password of user '{}'"
                 + " could not be recorded in the password history: {}",
-            LogFieldScrubber.scrub(account), LogFieldScrubber.scrubCause(failure));
+            LogFieldScrubber.scrub(account), failure.getClass().getName());
       }
     }
 
@@ -749,7 +749,7 @@ public final class PasswordChangeService implements HasLogger {
         logger().warn("credential/rotation-not-recorded: the password of user '{}' was"
             + " changed, but the credential store did not record the new secret, so the"
             + " credential stays {}: {}", LogFieldScrubber.scrub(account),
-            CredentialStatus.MUST_CHANGE, LogFieldScrubber.scrubCause(refused));
+            CredentialStatus.MUST_CHANGE, refused.getClass().getName());
       }
     }
 
@@ -761,8 +761,9 @@ public final class PasswordChangeService implements HasLogger {
     // JS-SEC-123 (CWE-178): both are addressed with the record's own name. The
     // reset service keys its links on it, and with the spelling of the command
     // a change requested as "ALICE" would leave the links of "alice" open.
-    // SL052 (CWE-117): the name and the text of the failure are scrubbed - neither
-    // the store nor a foreign listener vouches for what they contain.
+    // SL052 (CWE-117): the name is scrubbed - neither the store nor a foreign listener
+    // vouches for what it contains. SL210 (CWE-532): of the failure the class only; its
+    // message may repeat the account or the secret it was given.
     ResetTokenStore resetTokenStore = seams.resetTokenStore();
     if (resetTokenStore != null) {
       try {
@@ -770,7 +771,7 @@ public final class PasswordChangeService implements HasLogger {
       } catch (RuntimeException failure) {
         logger().warn("credential/change-reset-links-not-retired: open reset links of "
             + "user '{}' could not be retired after the password change: {}",
-            LogFieldScrubber.scrub(account), LogFieldScrubber.scrubCause(failure));
+            LogFieldScrubber.scrub(account), failure.getClass().getName());
       }
     }
     try {
@@ -779,7 +780,7 @@ public final class PasswordChangeService implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/change-listener-failed: listener failed after the "
               + "password change of user '{}': {}", LogFieldScrubber.scrub(account),
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
 
     return new PasswordChangeResult.Succeeded(
@@ -802,7 +803,7 @@ public final class PasswordChangeService implements HasLogger {
     } catch (RuntimeException failure) {
       logger().warn("credential/change-context-unavailable: the password context of user '{}'"
               + " could not be built: {}", LogFieldScrubber.scrub(record.username()),
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
       return Result.failure(CONTEXT_UNAVAILABLE);
     }
     if (context == null) {
@@ -832,7 +833,7 @@ public final class PasswordChangeService implements HasLogger {
       // The change itself is decided; a counter that could not be updated must not
       // turn its result into an error.
       logger().warn("credential/change-throttle-record-failed: {}",
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
   }
 
@@ -842,7 +843,7 @@ public final class PasswordChangeService implements HasLogger {
       abuseDetection.abandon(attempt);
     } catch (RuntimeException failure) {
       logger().warn("credential/change-throttle-abandon-failed: {}",
-          LogFieldScrubber.scrubCause(failure));
+          failure.getClass().getName());
     }
   }
 

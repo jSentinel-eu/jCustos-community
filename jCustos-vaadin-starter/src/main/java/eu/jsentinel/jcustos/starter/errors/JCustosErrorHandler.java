@@ -42,7 +42,12 @@ import static java.util.Objects.requireNonNull;
  * and logs the stack trace under that reference (JS-SEC-067, CWE-209).
  * <p>
  * An error that escapes application code - a click listener, a value-change listener, a
- * {@code UI.access} command - reaches the session's error handler. Applications that replace
+ * {@code UI.access} command - reaches the session's error handler. An exception thrown while a
+ * view is created or entered - its constructor, {@code beforeEnter}, {@code setParameter}, a
+ * {@code BeforeEnterListener} - does <em>not</em>: Vaadin's router shows the error view
+ * registered for it, which {@link JCustosInternalErrorView} covers (SL213, since 00.87.00;
+ * the starter registers it with {@code VaadinJCustosStarter.serviceInit(...)}). Both together
+ * keep the exception message out of the browser. Applications that replace
  * Vaadin's {@link DefaultErrorHandler} with their own commonly lose two things: the
  * forwarding to a {@link HasErrorParameter} view, and the separation between what the log
  * receives and what the user sees; a handler that puts {@code throwable.getMessage()} into a
@@ -233,7 +238,11 @@ public class JCustosErrorHandler implements ErrorHandler, HasLogger {
         && InternalServerError.class.isAssignableFrom(target.get().getNavigationTarget());
   }
 
-  private String referenceText(UI ui, String reference) {
+  /**
+   * The text that shows {@code reference}: the translation of {@value #MESSAGE_KEY}, else
+   * {@value #FALLBACK_MESSAGE}. Shared with {@link JCustosInternalErrorView}.
+   */
+  static String referenceText(UI ui, String reference) {
     try {
       String translated = ui.getTranslation(MESSAGE_KEY, reference);
       // a miss comes back as the key ("!{key}!", "!en: key", "key"); a text without the
@@ -243,8 +252,8 @@ public class JCustosErrorHandler implements ErrorHandler, HasLogger {
         return translated;
       }
     } catch (RuntimeException translationFailure) {
-      logger().debug("The translation of {} failed ({}); the English text is shown", MESSAGE_KEY,
-          translationFailure.getClass().getName());
+      HasLogger.staticLogger().debug("The translation of {} failed ({}); the English text is shown",
+          MESSAGE_KEY, translationFailure.getClass().getName());
     }
     return MessageFormat.format(FALLBACK_MESSAGE, reference);
   }

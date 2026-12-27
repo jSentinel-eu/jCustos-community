@@ -38,7 +38,8 @@ import java.util.Set;
  * denied; mark the public ones - home, login, setup - with {@code @PublicRoute}.
  * <p>
  * {@link #serviceInit(ServiceInitEvent, Class)} wires what needs the Vaadin service - the
- * security-version check, its proactive reaction, the reference error handler - in one call
+ * security-version check, its proactive reaction, the reference error handler and error view
+ * - in one call
  * from the application's {@code VaadinServiceInitListener}; see {@link VaadinJCustosServiceInit}.
  *
  * @since 00.72.00
@@ -62,8 +63,9 @@ public sealed interface VaadinJCustosStarter
   /**
    * Wires the starter's service parts with the default options: the security-version check
    * (always; it resolves the version store per request, SB91), its proactive reaction (when
-   * the store registered now is an {@code ObservableJCustosVersionStore}) and the reference
-   * error handler. Call it from the application's {@code VaadinServiceInitListener}, after the
+   * the store registered now is an {@code ObservableJCustosVersionStore}), the reference
+   * error handler and, in place of Vaadin's {@code InternalServerError}, the reference error
+   * view for exceptions thrown while a view is entered (SL213, since 00.87.00). Call it from the application's {@code VaadinServiceInitListener}, after the
    * bootstrap's {@code install()} and in the same listener - the {@code ServiceLoader} does
    * not order two listeners:
    * <pre>
@@ -85,7 +87,8 @@ public sealed interface VaadinJCustosStarter
 
   /**
    * As {@link #serviceInit(ServiceInitEvent, Class)}, with options - without the error
-   * handler, or with the cleanup of an OIDC session registry.
+   * handler, without the error view (since 00.87.00), or with the cleanup of an OIDC session
+   * registry.
    *
    * @param event         the service-init event; non-null
    * @param rerouteTarget where a session whose security version drifted is sent; non-null

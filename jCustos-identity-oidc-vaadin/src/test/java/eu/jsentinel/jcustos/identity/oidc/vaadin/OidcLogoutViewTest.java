@@ -275,6 +275,81 @@ class OidcLogoutViewTest {
   }
 
   @Test
+  @DisplayName("(b) SL208: a throwing logoutRequest() is logged with its class and a reason code, never with its message")
+  void throwingLogoutRequest_messageNotLogged() {
+    LogoutView.logoutRequest = () -> {
+      throw new IllegalStateException("token eyJhbGciOi.synthetic\nFORGED LINE");
+    };
+    LogoutView.localTarget = "/signed-out";
+
+    String log = capturedLog(() -> ui.navigate(AbstractOidcLogoutView.logoutLocation(LogoutView.class)));
+
+    assertLoggedOutLocally();
+    assertEquals("/signed-out", redirectLocation(), "the browser goes to the local target");
+    assertTrue(log.contains(AbstractOidcLogoutView.LOG_LOGOUT_REDIRECT_FAILED), log);
+    assertTrue(log.contains(IllegalStateException.class.getName()), log);
+    assertFalse(log.contains("eyJ") || log.contains("FORGED LINE"),
+        "the message of the application's exception must not reach the log: " + log);
+  }
+
+  @Test
+  @DisplayName("(b) SL208: a return target with a line break that URI.create refuses forges no log line")
+  void returnTargetWithLineBreak_forgesNoLogLine() {
+    LogoutView.logoutRequest = () -> new LogoutRequest("ID-TOKEN",
+        Optional.of(URI.create("x\n2026-12-22 WARN admin logged in")), Optional.empty());
+
+    String log = capturedLog(() -> ui.navigate(AbstractOidcLogoutView.logoutLocation(LogoutView.class)));
+
+    assertLoggedOutLocally();
+    assertEquals("/login", redirectLocation());
+    assertTrue(log.contains(IllegalArgumentException.class.getName()), log);
+    assertFalse(log.contains("admin logged in"), "no forged second line: " + log);
+  }
+
+  @Test
+  @DisplayName("(b) SL208: a throwing endSessionEndpoint() or initiator() is logged with its class only")
+  void throwingEndpointOrInitiator_messageNotLogged() {
+    LogoutView.endSessionEndpoint = () -> {
+      throw new IllegalStateException("discovery of https://idp.example/?hint=eyJhbGciOi failed");
+    };
+    String endpointLog = capturedLog(
+        () -> ui.navigate(AbstractOidcLogoutView.logoutLocation(LogoutView.class)));
+    assertLoggedOutLocally();
+    assertTrue(endpointLog.contains(AbstractOidcLogoutView.LOG_LOGOUT_REDIRECT_FAILED), endpointLog);
+    assertFalse(endpointLog.contains("eyJ"), endpointLog);
+
+    // a fresh session with a subject for the second override
+    stop();
+    sentToBrowser.clear();
+    start();
+    LogoutView.initiator = () -> {
+      throw new IllegalStateException("no initiator for alice@example.test");
+    };
+    String initiatorLog = capturedLog(
+        () -> ui.navigate(AbstractOidcLogoutView.logoutLocation(LogoutView.class)));
+    assertLoggedOutLocally();
+    assertEquals("/login", redirectLocation());
+    assertTrue(initiatorLog.contains(IllegalStateException.class.getName()), initiatorLog);
+    assertFalse(initiatorLog.contains("alice@example.test"), initiatorLog);
+  }
+
+  @Test
+  @DisplayName("(d) SL208: a refused post_logout_redirect_uri is logged with its reason code, never with the target")
+  void refusedTarget_isLoggedWithItsReasonCode() {
+    LogoutView.initiator = null; // the base class default: no allowlist
+    LogoutView.logoutRequest = () -> new LogoutRequest("ID-TOKEN",
+        Optional.of(URI.create("https://attacker.example/harvest?leak=eyJhbGciOi")), Optional.empty());
+
+    String log = capturedLog(() -> ui.navigate(AbstractOidcLogoutView.logoutLocation(LogoutView.class)));
+
+    assertLoggedOutLocally();
+    assertEquals("/login", redirectLocation());
+    assertTrue(log.contains(AbstractOidcLogoutView.LOG_LOGOUT_REDIRECT_REFUSED), log);
+    assertFalse(log.contains("attacker.example") || log.contains("eyJ"),
+        "the view does not repeat the refused target: " + log);
+  }
+
+  @Test
   @DisplayName("(b) the hook runs after the subject was cleared and before the session is closed")
   void hook_runsBetweenSubjectClearAndSessionClose() {
     boolean[] observed = new boolean[2];
@@ -457,6 +532,19 @@ class OidcLogoutViewTest {
     assertTrue(VaadinJCustosVersionContext.current(session).isPresent());
     assertTrue(VaadinFederatedLogin.current().isPresent());
     assertEquals(VaadinSessionState.OPEN, session.getState());
+  }
+
+  /** What the real slf4j-simple logger writes to {@code System.err} while {@code action} runs. */
+  private static String capturedLog(Runnable action) {
+    PrintStream original = System.err;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      action.run();
+    } finally {
+      System.setErr(original);
+    }
+    return captured.toString(StandardCharsets.UTF_8);
   }
 
   /**

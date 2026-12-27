@@ -307,6 +307,33 @@ class OAuth2CallbackSessionRotationTest {
   }
 
   @Test
+  @DisplayName("SL212 fail closed: a snapshot that cannot be recorded undoes the login and reaches the error target")
+  void snapshotCaptureFails_loginIsAborted() {
+    InMemoryJCustosVersionStore versions = new InMemoryJCustosVersionStore();
+    JCustosServiceResolver.setJCustosVersionStore(versions);
+    // the directory behind the resolver goes away while the session id rotates - after the
+    // version was read at binding, before the snapshot is recorded
+    CallbackView.whileRotating = () -> JCustosServiceResolver.<String>setSubjectIdResolver(subject -> {
+      throw new IllegalStateException("directory unavailable for " + subject);
+    });
+    String state = flow.startRequest(AuthorizationCodeFlow.StartRequestParams.empty()).stateKey();
+
+    UI.getCurrent().navigate("sa46/callback?code=auth-code&state=" + state);
+
+    assertNotNull(CallbackView.rotatedTo, "the session id rotated");
+    assertTrue(SubjectStores.subjectStore().currentSubject(String.class).isEmpty(),
+        "until 00.87.00 the login stood without a snapshot and was never checked for drift");
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty());
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(), "the session is ended");
+    assertTrue(audit.all(SessionInvalidated.class).stream().anyMatch(event ->
+        LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED.equals(event.reason())), audit.events().toString());
+    assertEquals(FederatedLoginAudit.REASON_SNAPSHOT_CAPTURE_FAILED, audit.single(LoginFailed.class).reason());
+    assertTrue(audit.events().stream().noneMatch(LoginSucceeded.class::isInstance));
+    assertInstanceOf(ErrorLandingView.class, UI.getCurrent().getInternals().getActiveRouterTargetsChain().get(0),
+        "the user lands on the error target, not in the application");
+  }
+
+  @Test
   @DisplayName("fail closed: when the id cannot be rotated the login is undone and the error target is reached")
   void rotationImpossible_loginIsAborted() {
     String sessionId = session.getSession().getId();

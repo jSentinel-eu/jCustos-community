@@ -155,6 +155,13 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
   login logs a WARN line (SB91).
   Register the store as an `ObservableJCustosVersionStore` and the open session of a user whose
   roles change ends at once instead of on the next click (R8, see below).
+- **Views that only receive push end as well.** Since 00.87.00 the heartbeat an open tab
+  sends is checked like a client message, but it is no activity (SL211): a dashboard or a
+  wall screen that is only updated by `@Push` / `ui.access(...)` ends at its idle timeout, its
+  absolute lifetime, a security-version drift or a revocation made on another node - at the
+  latest one heartbeat interval later (Vaadin's default is five minutes). The heartbeat of an
+  ended session is answered with `403`, and the client shows its session-expired notice. A
+  monitor view that has to stay signed in needs a longer idle timeout in its `SessionPolicy`.
 - **An ended session ends for every tab.** Since 00.84.30 an idle timeout, an exceeded
   absolute lifetime, a revocation or a drift that a navigation finds first - a page load with
   `vaadin.eagerServerLoad=true`, or a server-side `UI.navigate` in `ui.access` - closes the
@@ -181,12 +188,15 @@ Fail-closed wiring, as the demos and skills ship it since 00.84.00:
 - **Unhandled errors.** The starter's `JCustosErrorHandler` (experimental, see below; installed
   by `VaadinJCustosStarter.serviceInit(...)`): an exception that escapes a listener shows the
   user a reference instead of its message, and the log keeps the stack trace under that
-  reference (JS-SEC-067).
+  reference (JS-SEC-067). An exception thrown while a view is created or entered never reaches
+  that handler; since 00.87.00 `serviceInit(...)` also replaces Vaadin's `InternalServerError`
+  - which writes the root cause into the page, in production mode as well - with
+  `JCustosInternalErrorView`, which shows the same reference text (SL213).
 
 ### One call at service init (00.84.00)
 
 What needs the Vaadin service - the security-version check, its proactive reaction, the error
-handler - is wired by one call from the application's `VaadinServiceInitListener` (registered in
+handler and the error view - is wired by one call from the application's `VaadinServiceInitListener` (registered in
 `META-INF/services/com.vaadin.flow.server.VaadinServiceInitListener`), after the bootstrap:
 
 ```java
@@ -206,6 +216,7 @@ public final class AppServiceInitListener implements VaadinServiceInitListener {
 | `JCustosVersionEnforcerListener` - drift refused on navigation, UIDL, push and download | always; it resolves the `JCustosVersionStore` (`.sessions(s -> s.securityVersion(...))`, `META-INF/services`) per request and passes every request while none is registered (since 00.85.00) |
 | `VaadinJCustosVersionChangeBridge` - drift acted on at once (R8) | a store is registered at the time of the call and it is an `ObservableJCustosVersionStore` |
 | `JCustosErrorHandler` on every new session | always, unless `Options.defaults().withoutErrorHandler()` |
+| `JCustosInternalErrorView` for `java.lang.Exception` (since 00.87.00, SL213) | Vaadin's `InternalServerError` is the error view for `Exception` - an error view of the application is kept - unless `Options.defaults().withoutErrorView()` |
 | `VaadinSessionRegistryCleanup` of the OIDC module | `Options.defaults().withOidcSessionRegistry(registry)` and `jCustos-identity-oidc-vaadin` on the class path |
 
 `serviceInit(...)` returns the installed parts and logs them (`starter/service-init: installed
@@ -324,6 +335,22 @@ dialog, with a support address - subclass it, override `showReference(UI, String
 subclass with `event.getSource().addSessionInitListener(e -> e.getSession().setErrorHandler(new
 MyErrorHandler()))`.
 
+**Exceptions while a view is entered (00.87.00, SL213).** An exception from a view's
+constructor, its `beforeEnter`, its `setParameter` or a `BeforeEnterListener` does not reach the
+session's error handler: Vaadin's router shows the error view registered for the nearest
+exception type, by default Vaadin's `InternalServerError`, which writes *"There was an exception
+while trying to navigate to '...' with the root cause '...'"* into the page - in production mode
+as well - and the stack trace outside it. `VaadinJCustosStarter.serviceInit(...)` registers
+`JCustosInternalErrorView` in its place: the log receives `Unhandled navigation error, reference
+...` at ERROR with the stack trace, the page shows the reference text above and nothing of the
+exception, the response status is 500. To register it on its own, call
+`JCustosInternalErrorView.install(event)` from the `VaadinServiceInitListener`. An error view of
+the application for `java.lang.Exception` is kept, and the start log names the part as skipped
+(`starter/error-view-skipped (starter/error-view-own-view)`). `Options.defaults().withoutErrorView()`
+leaves Vaadin's view in place. In a servlet container that scans the class path for
+`HasErrorParameter` implementations Vaadin finds the view on its own; an error view of the
+application for `Exception` takes precedence there too.
+
 ### Translating the login view and the logout confirmation (00.84.20)
 
 The library `LoginView` and the confirmation of `AbstractOidcLogoutView` (module
@@ -344,7 +371,7 @@ English text of 00.84.00, so an application without translations sees no change.
 | `jcustos.login.clear` | Clear | the button that empties the fields |
 | `jcustos.logout.confirmation.message` | Do you want to sign out? | text above the confirmation button of the OIDC logout route |
 | `jcustos.logout.confirmation.button` | Sign out | the confirmation button of the OIDC logout route |
-| `jcustos.error.reference` | An unexpected error occurred. Please quote reference {0} when you report it. | notification of `JCustosErrorHandler`; `{0}` is the reference |
+| `jcustos.error.reference` | An unexpected error occurred. Please quote reference {0} when you report it. | notification of `JCustosErrorHandler` and page of `JCustosInternalErrorView`; `{0}` is the reference |
 
 Only `jcustos.error.reference` takes a parameter. The keys are constants as well:
 `LoginView.KEY_*` and `AbstractOidcLogoutView.KEY_CONFIRMATION_*`. The login view follows the

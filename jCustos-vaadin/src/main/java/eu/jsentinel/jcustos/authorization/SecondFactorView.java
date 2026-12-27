@@ -497,6 +497,7 @@ public abstract class SecondFactorView
    * {@link SecondFactorLogin}: {@link SecondFactorLogin#NOT_PENDING},
    * {@link SecondFactorLogin#PENDING_MISMATCH}, {@link SecondFactorLogin#FACTOR_NOT_OFFERED}, {@link SecondFactorLogin#BINDING_FAILED},
    * {@link SecondFactorLogin#ROTATION_FAILED} (the session has been ended),
+   * {@link SecondFactorLogin#SNAPSHOT_CAPTURE_FAILED} (the session has been ended; since 00.87.00),
    * {@link SecondFactorLogin#TOO_MANY_FAILURES}, {@link SecondFactorLogin#CREDENTIAL_CHANGED} (the
    * password, the lock state or the roles of the account changed after the password step;
    * since 00.87.00), {@link SecondFactorLogin#VERSION_UNAVAILABLE} (since 00.87.00), or

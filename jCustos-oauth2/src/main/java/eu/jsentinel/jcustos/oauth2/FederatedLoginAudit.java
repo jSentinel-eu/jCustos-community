@@ -83,7 +83,8 @@ import java.util.function.Supplier;
  *       {@link #REASON_STATE_INVALID}, {@link #REASON_ISSUER_MISMATCH},
  *       {@link #REASON_AUTHORIZATION_DENIED}, {@link #REASON_TOKEN_ENDPOINT},
  *       {@link #REASON_ID_TOKEN_PREFIX} plus the code of the ID-token validator, and in the
- *       Vaadin adapter {@link #REASON_STEP_UP_EXPIRED} and {@link #REASON_ROTATION_FAILED}.</li>
+ *       Vaadin adapter {@link #REASON_STEP_UP_EXPIRED}, {@link #REASON_ROTATION_FAILED} and
+ *       {@link #REASON_SNAPSHOT_CAPTURE_FAILED}.</li>
  *   <li>A completed federated login is a {@link LoginSucceeded} with the local account and the
  *       reference of the session (decision SL183-D1).</li>
  *   <li>A refused logout token is an {@link AccessDenied} on the route
@@ -131,6 +132,13 @@ public final class FederatedLoginAudit implements HasLogger {
   public static final String REASON_STEP_UP_EXPIRED = "oauth2/step-up-expired";
   /** The session id could not be rotated after the callback; the login was undone (Vaadin). */
   public static final String REASON_ROTATION_FAILED = "oauth2/rotation-failed";
+  /**
+   * The security-version snapshot could not be captured after the callback while drift
+   * detection is configured; the session was ended (Vaadin, SL212).
+   *
+   * @since 00.87.00
+   */
+  public static final String REASON_SNAPSHOT_CAPTURE_FAILED = "oauth2/version-snapshot-failed";
   /** Route of the {@link AccessDenied} of a refused logout token. */
   public static final String BACK_CHANNEL_LOGOUT_ROUTE = "oidc/backchannel-logout";
   /** Reason of the {@link SessionInvalidated} of a session a logout token ended. */

@@ -184,6 +184,15 @@ public final class SecondFactorLogin {
   public static final String ROTATION_FAILED = "second-factor/rotation-failed";
 
   /**
+   * Failure code of {@link #complete}: the security-version snapshot could not be captured
+   * while drift detection is configured; the session is ended (SL212, CWE-636).
+   *
+   * @since 00.87.00
+   */
+  @ExperimentalJCustosApi
+  public static final String SNAPSHOT_CAPTURE_FAILED = "second-factor/snapshot-capture-failed";
+
+  /**
    * Failure code of {@link #begin} and {@link #complete}: the security version of the account
    * could not be read, or a pending login holds none although drift detection is configured
    * (SC020). Nothing is pending or bound then.
@@ -496,8 +505,9 @@ public final class SecondFactorLogin {
    *                 {@code null}
    * @return the completed state; on failure {@value #NO_SESSION}, {@value #NOT_PENDING},
    *         {@value #PENDING_MISMATCH}, {@value #FACTOR_NOT_OFFERED},
-   *         {@value #CREDENTIAL_CHANGED}, {@value #VERSION_UNAVAILABLE}, {@value #BINDING_FAILED}
-   *         or {@value #ROTATION_FAILED} - no subject is bound then
+   *         {@value #CREDENTIAL_CHANGED}, {@value #VERSION_UNAVAILABLE}, {@value #BINDING_FAILED},
+   *         {@value #ROTATION_FAILED} or {@value #SNAPSHOT_CAPTURE_FAILED} - no subject is bound
+   *         then
    */
   public static Result<PendingSecondFactor, String> complete(
       PendingSecondFactor expected, AuthenticationProof proof,
@@ -556,6 +566,12 @@ public final class SecondFactorLogin {
     }
     LoginSessionRotation.Outcome rotation = LoginSessionRotation.afterLogin(hook,
         held.passwordVersion() == null ? null : held.passwordVersion().version());
+    if (rotation.snapshotCaptureFailed()) {
+      // SL212 (CWE-636): afterLogin has ended the session
+      HasLogger.staticLogger().warn("Login refused after the second factor: the security-version "
+          + "snapshot could not be captured.");
+      return Result.failure(SNAPSHOT_CAPTURE_FAILED);
+    }
     if (rotation.previousSessionId() != null && !rotation.rotated()) {
       // XR09-2 (CWE-384): as for a login without a second factor - fail closed
       HasLogger.staticLogger().warn("Login refused after the second factor: the session id could "

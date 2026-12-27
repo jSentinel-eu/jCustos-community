@@ -18,6 +18,7 @@ package eu.jsentinel.jcustos.session.vaadin;
 
 import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.SessionRef;
+import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.authorization.api.CurrentSubject;
 import eu.jsentinel.jcustos.authorization.api.ExperimentalJCustosApi;
 import eu.jsentinel.jcustos.authorization.api.JCustosServiceResolver;
@@ -74,9 +75,17 @@ import static java.util.Objects.requireNonNull;
  *       route parameters - every UI of the session is
  *       sent to the reroute target - typically the login view - and the Vaadin session is
  *       closed, the HTTP session invalidated and destroyed.</li>
- *   <li><strong>No drift</strong> - a session without a snapshot whose subject resolves to the
- *       key, or a session that logged in again after the change: its secured components are
- *       evaluated again through {@link SecuredVisibility#refreshAll(UI)}.</li>
+ *   <li><strong>No snapshot while drift detection is configured</strong> (SL212, since
+ *       00.87.00; CWE-636) - a session whose subject resolves to the key but that has no
+ *       snapshot although a {@code JCustosVersionStore} is registered, typically because the
+ *       capture at the login failed: nobody can tell whether it still holds the withdrawn
+ *       roles, so it is ended the same way, audited as {@code SessionInvalidated} with
+ *       {@code LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED}. Until 00.87.00 its
+ *       components were only refreshed and the session went on.</li>
+ *   <li><strong>No drift</strong> - a session that logged in again after the change, or, without
+ *       a registered version store, a session without a snapshot whose subject resolves to the
+ *       key: its secured components are evaluated again through
+ *       {@link SecuredVisibility#refreshAll(UI)}.</li>
  * </ul>
  * Each reaction runs in {@link UI#access} under the lock of the target session: at once when
  * that session is idle, otherwise as soon as its current request releases the lock. A UI that
@@ -301,7 +310,19 @@ public final class VaadinJCustosVersionChangeBridge implements JCustosVersionCha
           return;
         }
       }
-      if (keyOf(session).filter(key::equals).isPresent()) {
+      boolean showsKey = keyOf(session).filter(key::equals).isPresent();
+      if (snapshot.isEmpty() && showsKey
+          && JCustosServiceResolver.findJCustosVersionStore().isPresent()) {
+        // SL212 (CWE-636, CWE-613): the version of this subject moved on, and the session has
+        // no snapshot to tell whether it still holds the withdrawn roles - end it
+        logger().warn("A security-version change reached a session without a snapshot; the "
+            + "session is ended ({})", LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED);
+        VaadinSessionRevocation.auditInvalidated(session,
+            LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED);
+        endSession(session);
+        return;
+      }
+      if (showsKey) {
         SecuredVisibility.refreshAll(ui);
       }
       remember(ui);

@@ -482,8 +482,9 @@ public class LockoutManagementView extends Composite<VerticalLayout> implements 
       JCustosAuditService sink = JCustosServiceResolver.securityAuditService();
       sink.publish(new AccessDenied(Instant.now(Clock.systemUTC()), actor, AUDIT_ROUTE, reason));
     } catch (RuntimeException auditFailure) {
+      // SL210 (XR09-3, CWE-532): the class only - the message of the sink may name the account
       logger().warn("lockout-management: AccessDenied audit for a refused unlock failed: {}",
-          auditFailure.toString());
+          auditFailure.getClass().getName());
     }
   }
 

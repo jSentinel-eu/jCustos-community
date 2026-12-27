@@ -43,16 +43,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * SL052 (CWE-117): a source guard over the package {@code eu.jsentinel.jcustos.credential}, and
  * since SL019 over {@code eu.jsentinel.jcustos.authentication} as well.
  * Inside a {@code logger().…(…)} call, the text of a caught exception -
- * {@code failure.toString()}, {@code failure.getMessage()} - must not be passed raw; it goes
- * through {@code LogFieldScrubber.scrubCause(failure)} instead. The message of an exception
- * thrown by a listener, a store or an audit sink is foreign text and may carry a line break
- * that forges a second log line.
+ * {@code failure.toString()}, {@code failure.getMessage()} - must not be passed raw. The message
+ * of an exception thrown by a listener, a store or an audit sink is foreign text and may carry a
+ * line break that forges a second log line.
+ *
+ * <p>SL210 (CWE-532, CWE-209; decision SL210-D1, since 00.87.00): the credential package goes
+ * further and reports the <em>class</em> of a caught exception only, as {@code jCustos-vaadin}
+ * does ({@code VaadinLogArgumentsGuardTest}). {@code LogFieldScrubber.scrubCause(failure)}
+ * keeps the message on one line, but keeps it - and the message of a history store, a reset-link
+ * store, a throttle or a change listener may repeat the account, the requested address or the
+ * secret it was given. The authentication package keeps the SL052 rule ({@code scrubCause}
+ * allowed); it is outside the scope of SL210.</p>
  *
  * <p>The guard knows the names of the catch parameters of each file and looks for those
  * names followed by {@code .toString()}, {@code .getMessage()} or
- * {@code .getLocalizedMessage()} within the arguments of a log call.</p>
+ * {@code .getLocalizedMessage()} - and, for the credential package, for {@code scrubCause(} -
+ * within the arguments of a log call.</p>
  */
-@DisplayName("SL052 - no raw exception text in the log calls of the credential package")
+@DisplayName("SL052, SL210 - no exception text in the log calls of the credential package")
 class CredentialLogArgumentsGuardTest {
 
   private static final Path CREDENTIAL_SOURCES =
@@ -63,36 +71,40 @@ class CredentialLogArgumentsGuardTest {
   private static final Pattern CATCH_PARAMETER =
       Pattern.compile("catch\\s*\\(\\s*(?:final\\s+)?[\\w.|\\s]+?\\s+(\\w+)\\s*\\)");
   private static final Pattern LOG_CALL =
-      Pattern.compile("(?:logger|staticLogger)\\(\\)\\s*\\.\\s*(?:trace|debug|info|warn|error)\\s*\\(");
+      Pattern.compile("(?:logger|staticLogger)\\(\\)\\s*\\.\\s*(trace|debug|info|warn|error)\\s*\\(");
+  /** SL210: {@code debug} and {@code trace} may carry the stack trace for diagnosis. */
+  private static final Set<String> STACK_TRACE_LEVELS = Set.of("trace", "debug");
 
   @Test
-  @DisplayName("every log call of the credential package scrubs the exception text it reports")
+  @DisplayName("SL210: every log call of the credential package reports the class of a caught exception only")
   void noRawExceptionTextInLogCalls() throws IOException {
-    assertNoViolations(CREDENTIAL_SOURCES);
+    assertNoViolations(CREDENTIAL_SOURCES, true);
   }
 
   @Test
   @DisplayName("SL019: every log call of the authentication package scrubs the exception text it reports")
   void noRawExceptionTextInAuthenticationLogCalls() throws IOException {
-    assertNoViolations(AUTHENTICATION_SOURCES);
+    assertNoViolations(AUTHENTICATION_SOURCES, false);
   }
 
-  private static void assertNoViolations(Path sources) throws IOException {
+  private static void assertNoViolations(Path sources, boolean classOnly) throws IOException {
     assertTrue(Files.isDirectory(sources),
         "the guard runs in the module directory of jCustos-core");
     List<String> violations = new ArrayList<>();
     try (Stream<Path> files = Files.walk(sources)) {
       for (Path file : files.filter(p -> p.toString().endsWith(".java")).toList()) {
-        violations.addAll(violationsIn(file, Files.readString(file)));
+        violations.addAll(violationsIn(file, Files.readString(file), classOnly));
       }
     }
+    String remedy = classOnly ? "log failure.getClass().getName()"
+        : "use LogFieldScrubber.scrubCause(...)";
     assertTrue(violations.isEmpty(),
-        () -> "log calls pass a raw exception text; use LogFieldScrubber.scrubCause(...):\n  "
+        () -> "log calls pass the text of a caught exception; " + remedy + ":\n  "
             + String.join("\n  ", violations));
   }
 
   @Test
-  @DisplayName("the guard itself finds a raw failure.toString() and accepts the scrubbed form")
+  @DisplayName("the guard itself finds a raw failure.toString(), refuses scrubCause in class-only mode and accepts the class")
   void guardFindsTheRawForm() {
     String raw = """
         try { run(); } catch (RuntimeException failure) {
@@ -105,11 +117,33 @@ class CredentialLogArgumentsGuardTest {
           logger().warn("x/failed: {}", LogFieldScrubber.scrubCause(refused));
         }
         """;
-    assertFalse(violationsIn(Path.of("Raw.java"), raw).isEmpty());
-    assertTrue(violationsIn(Path.of("Scrubbed.java"), scrubbed).isEmpty());
+    String classOnly = """
+        try { run(); } catch (RuntimeException failure) {
+          logger().warn("x/failed: {}", failure.getClass().getName());
+        }
+        """;
+    assertFalse(violationsIn(Path.of("Raw.java"), raw, false).isEmpty());
+    assertFalse(violationsIn(Path.of("Raw.java"), raw, true).isEmpty());
+    assertTrue(violationsIn(Path.of("Scrubbed.java"), scrubbed, false).isEmpty());
+    assertFalse(violationsIn(Path.of("Scrubbed.java"), scrubbed, true).isEmpty(),
+        "SL210: in the credential package the scrubbed message is refused as well");
+    assertTrue(violationsIn(Path.of("ClassOnly.java"), classOnly, true).isEmpty());
+    String trailingException = """
+        try { run(); } catch (RuntimeException failure) {
+          logger().warn("x/failed", failure);
+        }
+        """;
+    String debugStackTrace = """
+        try { run(); } catch (RuntimeException failure) {
+          logger().debug("x/failed, stack trace", failure);
+        }
+        """;
+    assertFalse(violationsIn(Path.of("Trailing.java"), trailingException, true).isEmpty(),
+        "SL210: a trailing exception at WARN prints its message");
+    assertTrue(violationsIn(Path.of("Debug.java"), debugStackTrace, true).isEmpty());
   }
 
-  private static List<String> violationsIn(Path file, String source) {
+  private static List<String> violationsIn(Path file, String source, boolean classOnly) {
     Set<String> caught = new LinkedHashSet<>();
     Matcher catches = CATCH_PARAMETER.matcher(source);
     while (catches.find()) {
@@ -120,11 +154,17 @@ class CredentialLogArgumentsGuardTest {
       return violations;
     }
     Pattern raw = Pattern.compile("\\b(?:" + String.join("|", caught)
-        + ")\\s*\\.\\s*(?:toString|getMessage|getLocalizedMessage)\\s*\\(\\s*\\)");
+        + ")\\s*\\.\\s*(?:toString|getMessage|getLocalizedMessage)\\s*\\(\\s*\\)"
+        + (classOnly ? "|\\bscrubCause\\s*\\(" : ""));
+    // SL210: a catch parameter as the last argument of an info, warn or error call prints its
+    // message with the stack trace
+    Pattern trailing = Pattern.compile(",\\s*(?:" + String.join("|", caught) + ")\\s*$");
     Matcher calls = LOG_CALL.matcher(source);
     while (calls.find()) {
-      String arguments = arguments(source, calls.end());
-      if (raw.matcher(arguments).find()) {
+      String arguments = arguments(source, calls.end()).strip();
+      boolean trailingRefused = classOnly && !STACK_TRACE_LEVELS.contains(calls.group(1));
+      if (raw.matcher(arguments).find()
+          || (trailingRefused && trailing.matcher(arguments).find())) {
         int line = (int) source.substring(0, calls.start()).lines().count();
         violations.add(file + ":" + Math.max(line, 1));
       }

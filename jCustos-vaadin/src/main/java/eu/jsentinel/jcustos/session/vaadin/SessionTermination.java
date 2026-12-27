@@ -56,13 +56,17 @@ final class SessionTermination {
 
   /**
    * Values of the request-type parameter {@code v-r} the request handlers of the checks leave
-   * alone (exit review XR03): the heartbeat carries no user action and is no activity; the
-   * bootstrap request ({@code init}) performs a navigation, which the navigation listeners
-   * check; a push request is checked by the request interceptor; the translation file and
-   * the page for an outdated browser are static.
+   * alone (exit review XR03): the bootstrap request ({@code init}) performs a navigation, which
+   * the navigation listeners check; a push request is checked by the request interceptor; the
+   * translation file and the page for an outdated browser are static.
+   *
+   * <p>The heartbeat is checked since 00.87.00 (SL211, CWE-613), but it is no activity: a tab
+   * that only receives server push sends nothing else, and while the heartbeat passed unchecked
+   * such a view outlived its idle timeout, its absolute lifetime, a security-version drift and a
+   * revocation made on another node. Checking and activity are separate (SC018): no request
+   * advances the activity by arriving.
    */
   private static final Set<String> UNCHECKED_REQUEST_TYPES = Set.of(
-      HandlerHelper.RequestType.HEARTBEAT.getIdentifier(),
       HandlerHelper.RequestType.INIT.getIdentifier(),
       HandlerHelper.RequestType.PUSH.getIdentifier(),
       HandlerHelper.RequestType.TRANSLATION_FILE.getIdentifier(),
@@ -88,7 +92,8 @@ final class SessionTermination {
    *       {@code StreamReceiver} - whatever request-type parameter it carries, because that
    *       handler runs before the heartbeat and UIDL handlers and does not look at it;</li>
    *   <li>every other request that carries a request type, except the
-   *       {@linkplain #UNCHECKED_REQUEST_TYPES unchecked ones} - UIDL above all.</li>
+   *       {@linkplain #UNCHECKED_REQUEST_TYPES unchecked ones} - UIDL above all, and the
+   *       heartbeat a tab sends while it is open (SL211, since 00.87.00).</li>
    * </ul>
    * A request without a request type outside the stream paths is a page load or a static
    * resource and is not checked here; the navigation it leads to is, and an ending found
@@ -114,6 +119,16 @@ final class SessionTermination {
     String pathInfo = request.getPathInfo();
     return pathInfo != null && !pathInfo.isEmpty()
         && pathInfo.substring(1).startsWith(StreamRequestHandler.DYN_RES_PREFIX);
+  }
+
+  /**
+   * SL211 (CWE-613): the keep-alive request an open tab sends every heartbeat interval -
+   * five minutes by default - also when it only receives server push.
+   *
+   * @return {@code true} for a heartbeat request
+   */
+  static boolean isHeartbeat(VaadinRequest request) {
+    return HandlerHelper.isRequestType(request, HandlerHelper.RequestType.HEARTBEAT);
   }
 
   /**
@@ -276,10 +291,12 @@ final class SessionTermination {
    * so the client reloads instead of the UIDL handler executing the RPC invocations the
    * request carries. A download or upload receives {@code 403} with
    * {@value #SESSION_EXPIRED_MESSAGE}, uncached - the answer Vaadin gives itself to a plain
-   * HTTP request of an expired session; the stream handler never runs.
+   * HTTP request of an expired session; the stream handler never runs. A heartbeat receives
+   * the same answer (SL211): it is what Vaadin's own heartbeat handler sends for an expired
+   * session, and the client shows its session-expired notice on it.
    */
   static void answerEnded(VaadinRequest request, VaadinResponse response) throws IOException {
-    if (isStreamRequest(request)) {
+    if (isStreamRequest(request) || isHeartbeat(request)) {
       response.setHeader(CACHE_CONTROL_HEADER, NO_CACHE);
       response.setContentType(MediaType.TEXT_PLAIN.mime());
       response.sendError(HttpStatus.FORBIDDEN.code(), SESSION_EXPIRED_MESSAGE);

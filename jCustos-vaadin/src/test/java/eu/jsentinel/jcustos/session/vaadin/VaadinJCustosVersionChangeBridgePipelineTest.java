@@ -16,6 +16,8 @@
  */
 package eu.jsentinel.jcustos.session.vaadin;
 
+import eu.jsentinel.jcustos.audit.SessionInvalidated;
+import eu.jsentinel.jcustos.authorization.LoginSessionRotation;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.audit.SessionStale;
 import eu.jsentinel.jcustos.authorization.LoginListeners;
@@ -243,6 +245,30 @@ class VaadinJCustosVersionChangeBridgePipelineTest {
     assertFalse(view.delete.isEnabled(), "the button follows the withdrawn role without a request");
     assertEquals(VaadinSessionState.OPEN, session.getState(), "without a snapshot the session stays open");
     assertTrue(audit.all(SessionStale.class).isEmpty());
+  }
+
+  @Test
+  @DisplayName("SL212 a session without a snapshot while a version store is registered: a change of its subject ends it")
+  void noSnapshot_withRegisteredStore_changeEndsTheSession() {
+    JCustosServiceResolver.setSubjectIdResolver((SubjectIdResolver<String>) SubjectId::new);
+    StubAuthorizationService.put("alice", Set.of(ADMIN), Set.of());
+    pipeline.navigate(BridgeWorkView.class);
+    assertTrue(VaadinJCustosVersionContext.current(session).isEmpty(),
+        "precondition: no store registered at the navigation, so no snapshot was recorded");
+    // the store is registered after the session was opened (SB91) - from now on drift detection
+    // is in use, and this session cannot be compared
+    JCustosServiceResolver.setJCustosVersionStore(versionStore);
+    audit.clear();
+    pipeline.releaseLock();
+
+    versionStore.increment(ALICE_KEY);
+
+    pipeline.reacquireLock();
+    assertNotEquals(VaadinSessionState.OPEN, session.getState(),
+        "until 00.86.00 the components were refreshed and the session went on");
+    assertEquals(LoginSessionRotation.REASON_SNAPSHOT_CAPTURE_FAILED,
+        audit.single(SessionInvalidated.class).reason());
+    assertTrue(subjects.currentSubject(String.class).isEmpty());
   }
 
   @Test

@@ -129,10 +129,10 @@ public final class CredentialStatusSignInGate implements SubjectSignInGate, HasL
    */
   @Override
   public boolean maySignIn(TenantId tenant, SubjectId subject) {
-    return judge(tenant, subject).fold(admitted -> admitted, failure -> {
+    return judge(tenant, subject).fold(admitted -> admitted, failureClass -> {
       logger().warn("authentication/sign-in-gate-failed: the account of subject '{}' could "
           + "not be read; the subject is refused: {}",
-          LogFieldScrubber.scrub(subject.value()), failure);
+          LogFieldScrubber.scrub(subject.value()), failureClass);
       return false;
     });
   }
@@ -141,7 +141,8 @@ public final class CredentialStatusSignInGate implements SubjectSignInGate, HasL
    * @return success {@code true} for an account whose status lets the
    *     password sign-in proceed; success {@code false} for a {@code null}
    *     subject, an unmapped or unknown account and any other status; a
-   *     failure when the mapping or the store threw (RF04)
+   *     failure when the mapping or the store threw (RF04), carrying the class of the
+   *     exception only (SL210, since 00.87.00)
    */
   @Override
   public Result<Boolean, String> judge(TenantId tenant, SubjectId subject) {
@@ -158,8 +159,10 @@ public final class CredentialStatusSignInGate implements SubjectSignInGate, HasL
           && lifecycle.decide(record.get().status())
               instanceof CredentialLifecycleDecision.Proceed);
     } catch (RuntimeException failure) {
-      // SB08 fails closed; RF04: an unreadable account is not an inactive one.
-      return Result.failure(failure.toString());
+      // SB08 fails closed; RF04: an unreadable account is not an inactive one. SL210
+      // (CWE-532): the class only - the message of the mapping or the store may repeat the
+      // user name it was asked for, and callers log this failure.
+      return Result.failure(failure.getClass().getName());
     }
   }
 }

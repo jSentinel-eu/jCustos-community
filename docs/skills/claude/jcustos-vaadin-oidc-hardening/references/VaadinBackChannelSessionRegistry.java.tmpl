@@ -1,8 +1,11 @@
 package {{BASE_PACKAGE}}.security.oidc;
 
+import com.svenruppert.dependencies.core.logger.HasLogger;
 import eu.jsentinel.jcustos.audit.SessionRef;
 import eu.jsentinel.jcustos.identity.oidc.InMemorySessionRegistry;
 import eu.jsentinel.jcustos.oidc.api.SessionRegistry;
+import eu.jsentinel.jcustos.session.SessionId;
+import eu.jsentinel.jcustos.session.vaadin.VaadinSessionRevocation;
 import com.vaadin.flow.server.WrappedSession;
 
 import java.util.Map;
@@ -13,9 +16,19 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Vaadin-side {@link SessionRegistry} for OIDC Back-Channel Logout. The jCustos SPI is
  * sessionId-string-based; this pairs it with a live {@code sessionId → WrappedSession}
- * map so {@link #terminate} can invalidate the actual Vaadin session out-of-band (from
- * the unauthenticated back-channel thread). {@link WrappedSession#invalidate()} is
- * thread-safe; the user's next Vaadin request fails and forces re-authentication.
+ * map so {@link #terminate} can end the actual Vaadin session out-of-band (from the
+ * unauthenticated back-channel thread).
+ *
+ * <p>{@link #terminate} ends each session through
+ * {@link VaadinSessionRevocation#terminate(SessionId, String)} (SL094): under the lock of the
+ * target session the subject, the security-version snapshot and a bound token credential are
+ * cleared, {@code SessionInvalidated} is audited, the Vaadin session is closed, the HTTP
+ * session invalidated and destroyed. That needs the {@code SessionLifetimeListener}
+ * ({@code .sessions(...)} in the bootstrap), which tracks the live sessions; a session it does
+ * not know is invalidated directly as before. A failure is logged with its exception class -
+ * never its message, which may carry the session id - and never silently swallowed. The
+ * receiver audits {@code SessionInvalidated} with the reason {@code BackChannelLogout} for
+ * every session this method returns.
  *
  * <p>Both indexes are keyed by the reference of the session id ({@link SessionRef},
  * JS-SEC-117), never by the id itself: the session id is the session cookie, the registry
@@ -26,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * call {@link #forget(String)} from a session-destroy listener to avoid leaking
  * references, or register the library's {@code VaadinSessionRegistryCleanup}.
  */
-public final class VaadinBackChannelSessionRegistry implements SessionRegistry {
+public final class VaadinBackChannelSessionRegistry implements SessionRegistry, HasLogger {
 
   private static final Map<String, WrappedSession> SESSIONS = new ConcurrentHashMap<>();
   private static final InMemorySessionRegistry KEYS = new InMemorySessionRegistry();
@@ -61,15 +74,32 @@ public final class VaadinBackChannelSessionRegistry implements SessionRegistry {
     Set<String> ids = KEYS.terminate(issuer, subject, sid);
     for (String id : ids) {
       WrappedSession session = SESSIONS.remove(id);
-      if (session != null) {
-        try {
-          session.invalidate();
-        } catch (RuntimeException ignored) {
-          // session already gone / concurrently invalidated — nothing to do
+      try {
+        // SL094: the library teardown - identity cleared, audited, closed and destroyed
+        if (VaadinSessionRevocation.terminate(SessionId.of(id), null)) {
+          continue;
         }
+      } catch (RuntimeException terminationFailure) {
+        logger().warn("Back-channel logout: the session could not be ended through "
+            + "VaadinSessionRevocation ({}); its HTTP session is invalidated",
+            terminationFailure.getClass().getName());
+      }
+      if (session != null) {
+        invalidate(session);
       }
     }
     return ids;
+  }
+
+  private void invalidate(WrappedSession session) {
+    try {
+      session.invalidate();
+    } catch (IllegalStateException alreadyInvalidated) {
+      logger().debug("Back-channel logout: the HTTP session was already invalidated");
+    } catch (RuntimeException invalidationFailure) {
+      logger().warn("Back-channel logout: the HTTP session could not be invalidated ({})",
+          invalidationFailure.getClass().getName());
+    }
   }
 
   /** Removes a session that ended on its own from both indexes (bounded registry, JS-SEC-078). */
